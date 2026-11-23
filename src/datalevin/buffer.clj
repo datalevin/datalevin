@@ -100,9 +100,11 @@
   (^ByteBuffer [buffer capacity]
    (resize-buffer! buffer capacity Integer/MAX_VALUE))
   (^ByteBuffer [^ByteBuffer buffer ^long capacity ^long maximum]
-   (let [cached (when (> capacity (.capacity buffer))
-                  (.cachedBuffer (ScratchBufferPool/shared) (int capacity)))
-         replacement (if (and cached (<= (.capacity ^ByteBuffer cached) maximum))
+   (let [cached      (when (> capacity (.capacity buffer))
+                       (.cachedBuffer (ScratchBufferPool/shared)
+                                      (int capacity)))
+         replacement (if (and cached
+                              (<= (.capacity ^ByteBuffer cached) maximum))
                        cached
                        (do
                          (release-buffer! cached)

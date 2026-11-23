@@ -1110,9 +1110,12 @@
   ([aid value vt buffer] (encode-avg aid value vt buffer nil))
   ([aid value vt ^ByteBuffer buffer ^objects utf8-context]
    (let [kind (case vt
-                :db.type/string (when (and utf8-context (string? value)) :string)
-                :db.type/keyword (when (and utf8-context (keyword? value)) :name)
-                :db.type/symbol (when (and utf8-context (symbol? value)) :name)
+                :db.type/string
+                (when (and utf8-context (string? value)) :string)
+                :db.type/keyword
+                (when (and utf8-context (keyword? value)) :name)
+                :db.type/symbol
+                (when (and utf8-context (symbol? value)) :name)
                 (when (and (or (nil? vt) (identical? vt :data))
                            (identical? ByteOrder/BIG_ENDIAN (.order buffer)))
                   :data))]
@@ -1124,9 +1127,10 @@
        (if (identical? kind :data)
          (data-avg aid value)
          (when (<= (long (if (identical? kind :string)
-                            (count value)
-                            (+ (count (namespace value)) (count (name value)) 1)))
-                    c/+val-bytes-wo-hdr+)
+                           (count value)
+                           (+ (count (namespace value))
+                              (count (name value)) 1)))
+                   c/+val-bytes-wo-hdr+)
            (.clear buffer)
            (put-int buffer aid)
            (put-byte buffer (val-header value vt))
@@ -1138,16 +1142,18 @@
                  start (.position buffer)
                  encoded?
                  (case kind
-                   :string (.put encoder buffer value c/+val-bytes-wo-hdr+)
-                   :name (let [n (namespace value) nm (name value)]
-                           (and (<= (+ (count n) (count nm) 1) c/+val-bytes-wo-hdr+)
-                                (or (nil? n)
-                                    (.put encoder buffer n (dec c/+val-bytes-wo-hdr+)))
-                                (do
-                                  (put-byte buffer c/separator)
-                                  (.put encoder buffer nm
-                                    (int (- c/+val-bytes-wo-hdr+
-                                            (- (.position buffer) start))))))))]
+                   :string
+                   (.put encoder buffer value c/+val-bytes-wo-hdr+)
+                   :name
+                   (let [n (namespace value) nm (name value)]
+                     (and (<= (+ (count n) (count nm) 1) c/+val-bytes-wo-hdr+)
+                          (or (nil? n)
+                              (.put encoder buffer n (dec c/+val-bytes-wo-hdr+)))
+                          (do
+                            (put-byte buffer c/separator)
+                            (.put encoder buffer nm
+                                  (int (- c/+val-bytes-wo-hdr+
+                                          (- (.position buffer) start))))))))]
              (when encoded?
                (put-byte buffer c/separator)
                (put-byte buffer c/false-value)

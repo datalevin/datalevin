@@ -22,17 +22,18 @@
    [java.util.concurrent ScheduledExecutorService ScheduledFuture TimeUnit]))
 
 (def ^:private duplicate-local-open-msg
-  "Please do not open multiple LMDB connections to the same DB
-           in the same process. Instead, a LMDB connection should be held onto
-           and managed like a stateful resource. Refer to the documentation of
-           `datalevin.core/open-kv` for more details.")
+  "Please do not open multiple LMDB connections to the same DB in the same
+process. Instead, a LMDB connection should be held onto and managed like a
+stateful resource. Refer to the documentation of `datalevin.core/open-kv`
+for more details.")
 
 (defn sync-key [dir] (->> dir hash (str "lmdb-sync-") keyword))
 
 (deftype AsyncSync [dir lmdb write-lock]
   IAsyncWork
   (work-key [_] (sync-key dir))
-  (do-work [_]
+  (do-work
+    [_]
     ;; Timer cancellation cannot retract work already queued in the executor.
     ;; Native teardown holds this same lock for the entire environment close.
     (locking write-lock

@@ -228,13 +228,9 @@
                  (AtomicBoolean. false))))
 
 (defn- enqueue-work!
-  [^ConcurrentHashMap work-queues
-   ^LinkedBlockingQueue event-queue
-   ^Semaphore backlog
-   work
-   p
-   cb]
-  (let [k  (work-key work)]
+  [^ConcurrentHashMap work-queues ^LinkedBlockingQueue event-queue
+   ^Semaphore backlog work p cb]
+  (let [k (work-key work)]
     (assert (keyword? k) "work-key should return a keyword")
     (assert (or (nil? cb) (ifn? cb)) "callback should be nil or a function")
     (.acquire backlog)
@@ -345,14 +341,16 @@
   [executor work]
   (if (instance? AsyncExecutor executor)
     (let [^AsyncExecutor e executor
-          cb             (callback work)]
-      (enqueue-work! (.-work-queues e) (.-event-queue e) (.-backlog e) work nil cb)
+          cb               (callback work)]
+      (enqueue-work!
+        (.-work-queues e) (.-event-queue e) (.-backlog e) work nil cb)
       nil)
     (do
       (exec executor work)
       nil)))
 
-(defn shutdown-executor []
+(defn shutdown-executor
+  []
   (locking executor-atom
     (when-let [e @executor-atom]
       (stop e)

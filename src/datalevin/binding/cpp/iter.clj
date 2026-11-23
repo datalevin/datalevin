@@ -54,7 +54,8 @@
 
 (deftype KV [^BufVal kp ^BufVal vp key-codec value-compressor rtx]
   IKV
-  (k [_]
+  (k
+    [_]
     (let [bf (.outBuf kp)]
       (if-let [compressor key-codec]
         (let [^ByteBuffer cbf (l/key-bf rtx)]
@@ -85,20 +86,21 @@
                       rtx
                       ^RangeContext ctx]
   Iterable
-  (iterator [_]
-    (let [forward? (dtlv-bool (.-forward? ctx))
-          include-start? (dtlv-bool (.-include-start? ctx))
-          include-stop? (dtlv-bool (.-include-stop? ctx))
-          sk (dtlv-val (.-start-bf ctx))
-          ek (dtlv-val (.-stop-bf ctx))
-          k (.key cur)
-          v (.val cur)
+  (iterator
+    [_]
+    (let [forward?         (dtlv-bool (.-forward? ctx))
+          include-start?   (dtlv-bool (.-include-start? ctx))
+          include-stop?    (dtlv-bool (.-include-stop? ctx))
+          sk               (dtlv-val (.-start-bf ctx))
+          ek               (dtlv-val (.-stop-bf ctx))
+          k                (.key cur)
+          v                (.val cur)
           value-compressor (dbi-value-codec db)
-          iter (DTLV$dtlv_key_iter.)]
+          iter             (DTLV$dtlv_key_iter.)]
       (Util/checkRc
-       (DTLV/dtlv_key_iter_create
-        iter (.ptr cur) (.ptr k) (.ptr v)
-        ^int forward? ^int include-start? ^int include-stop? sk ek))
+        (DTLV/dtlv_key_iter_create
+          iter (.ptr cur) (.ptr k) (.ptr v)
+          ^int forward? ^int include-start? ^int include-stop? sk ek))
       (reify
         Iterator
         (hasNext [_] (dtlv-rc (DTLV/dtlv_key_iter_has_next iter)))
@@ -114,21 +116,22 @@
                             rtx
                             ^RangeContext ctx]
   Iterable
-  (iterator [_]
-    (let [sk (dtlv-val (.-start-bf ctx))
-          ek (dtlv-val (.-stop-bf ctx))
-          k (.key cur)
-          v (.val cur)
+  (iterator
+    [_]
+    (let [sk               (dtlv-val (.-start-bf ctx))
+          ek               (dtlv-val (.-stop-bf ctx))
+          k                (.key cur)
+          v                (.val cur)
           value-compressor (dbi-value-codec db)
-          iter (DTLV$dtlv_key_rank_sample_iter.)
-          samples (alength indices)]
+          iter             (DTLV$dtlv_key_rank_sample_iter.)
+          samples          (alength indices)]
       ;; Native creation copies the indices; this buffer is not iterator-owned.
       (with-open [sizets (SizeTPointer. samples)]
         (dotimes [i samples] (.put sizets i (aget indices i)))
         (Util/checkRc
-         (DTLV/dtlv_key_rank_sample_iter_create
-          ^DTLV$dtlv_key_rank_sample_iter iter
-          sizets samples (.ptr cur) (.ptr k) (.ptr v) sk ek)))
+          (DTLV/dtlv_key_rank_sample_iter_create
+            ^DTLV$dtlv_key_rank_sample_iter iter
+            sizets samples (.ptr cur) (.ptr k) (.ptr v) sk ek)))
       (reify
         Iterator
         (hasNext [_] (dtlv-rc (DTLV/dtlv_key_rank_sample_iter_has_next iter)))
@@ -143,29 +146,30 @@
                        rtx
                        ctx]
   Iterable
-  (iterator [_]
+  (iterator
+    [_]
     (let [[^RangeContext kctx ^RangeContext vctx] ctx
 
-          forward-key? (dtlv-bool (.-forward? kctx))
+          forward-key?       (dtlv-bool (.-forward? kctx))
           include-start-key? (dtlv-bool (.-include-start? kctx))
-          include-stop-key? (dtlv-bool (.-include-stop? kctx))
-          sk (dtlv-val (.-start-bf kctx))
-          ek (dtlv-val (.-stop-bf kctx))
-          forward-val? (dtlv-bool (.-forward? vctx))
+          include-stop-key?  (dtlv-bool (.-include-stop? kctx))
+          sk                 (dtlv-val (.-start-bf kctx))
+          ek                 (dtlv-val (.-stop-bf kctx))
+          forward-val?       (dtlv-bool (.-forward? vctx))
           include-start-val? (dtlv-bool (.-include-start? vctx))
-          include-stop-val? (dtlv-bool (.-include-stop? vctx))
-          sv (dtlv-val (.-start-bf vctx))
-          ev (dtlv-val (.-stop-bf vctx))
-          k (.key cur)
-          v (.val cur)
-          value-compressor (dbi-value-codec db)
-          iter (DTLV$dtlv_list_iter.)]
+          include-stop-val?  (dtlv-bool (.-include-stop? vctx))
+          sv                 (dtlv-val (.-start-bf vctx))
+          ev                 (dtlv-val (.-stop-bf vctx))
+          k                  (.key cur)
+          v                  (.val cur)
+          value-compressor   (dbi-value-codec db)
+          iter               (DTLV$dtlv_list_iter.)]
       (Util/checkRc
-       (DTLV/dtlv_list_iter_create
-        iter (.ptr cur) (.ptr k) (.ptr v)
-        ^int forward-key? ^int include-start-key? ^int include-stop-key? sk ek
-        ^int forward-val? ^int include-start-val? ^int include-stop-val?
-        sv ev))
+        (DTLV/dtlv_list_iter_create
+          iter (.ptr cur) (.ptr k) (.ptr v)
+          ^int forward-key? ^int include-start-key? ^int include-stop-key? sk ek
+          ^int forward-val? ^int include-start-val? ^int include-stop-val?
+          sv ev))
       (reify
         Iterator
         (hasNext [_] (dtlv-rc (DTLV/dtlv_list_iter_has_next iter)))
@@ -181,21 +185,22 @@
                              rtx
                              ^RangeContext ctx]
   Iterable
-  (iterator [_]
-    (let [sk      (dtlv-val (.-start-bf ctx))
-          ek      (dtlv-val (.-stop-bf ctx))
-          k       (.key cur)
-          v       (.val cur)
+  (iterator
+    [_]
+    (let [sk               (dtlv-val (.-start-bf ctx))
+          ek               (dtlv-val (.-stop-bf ctx))
+          k                (.key cur)
+          v                (.val cur)
           value-compressor (dbi-value-codec db)
-          iter    (DTLV$dtlv_list_rank_sample_iter.)
-          samples (alength indices)]
+          iter             (DTLV$dtlv_list_rank_sample_iter.)
+          samples          (alength indices)]
       ;; Native creation copies the indices; this buffer is not iterator-owned.
       (with-open [sizets (SizeTPointer. samples)]
         (dotimes [i samples] (.put sizets i (aget indices i)))
         (Util/checkRc
-         (DTLV/dtlv_list_rank_sample_iter_create
-          ^DTLV$dtlv_list_rank_sample_iter iter
-          sizets samples (.ptr cur) (.ptr k) (.ptr v) sk ek)))
+          (DTLV/dtlv_list_rank_sample_iter_create
+            ^DTLV$dtlv_list_rank_sample_iter iter
+            sizets samples (.ptr cur) (.ptr k) (.ptr v) sk ek)))
       (reify
         Iterator
         (hasNext [_] (dtlv-rc (DTLV/dtlv_list_rank_sample_iter_has_next iter)))
@@ -210,18 +215,19 @@
                                       rtx
                                       ^RangeContext ctx]
   Iterable
-  (iterator [_]
-    (let [include-start? (dtlv-bool (.-include-start? ctx))
-          include-stop?  (dtlv-bool (.-include-stop? ctx))
-          sk             (dtlv-val (.-start-bf ctx))
-          ek             (dtlv-val (.-stop-bf ctx))
+  (iterator
+    [_]
+    (let [include-start?   (dtlv-bool (.-include-start? ctx))
+          include-stop?    (dtlv-bool (.-include-stop? ctx))
+          sk               (dtlv-val (.-start-bf ctx))
+          ek               (dtlv-val (.-stop-bf ctx))
           ;; Decoding a giant value can issue a nested read on the same
           ;; transaction. Keep cursor outputs separate from its scratch buffers.
-          k              (BufVal. 0)
-          v              (BufVal. 0)
+          k                (BufVal. 0)
+          v                (BufVal. 0)
           value-compressor (dbi-value-codec db)
-          iter           (DTLV$dtlv_list_key_range_full_val_iter.)
-          borrowed       (->KV k v (dbi-key-codec db) value-compressor rtx)]
+          iter             (DTLV$dtlv_list_key_range_full_val_iter.)
+          borrowed         (->KV k v (dbi-key-codec db) value-compressor rtx)]
       (try
         (Util/checkRc
           (DTLV/dtlv_list_key_range_full_val_iter_create
@@ -251,20 +257,21 @@
                               ^Cursor cur
                               rtx]
   IListRandKeyValIterable
-  (val-iterator [_]
-    (let [^BufVal k (.key cur)
-          ^BufVal v (.val cur)
+  (val-iterator
+    [_]
+    (let [^BufVal k        (.key cur)
+          ^BufVal v        (.val cur)
           value-compressor (dbi-value-codec db)
-          iter (DTLV$dtlv_list_val_full_iter.)]
+          iter             (DTLV$dtlv_list_val_full_iter.)]
       (Util/checkRc
-       (DTLV/dtlv_list_val_full_iter_create iter (.ptr cur) (.ptr k) (.ptr v)))
+        (DTLV/dtlv_list_val_full_iter_create iter (.ptr cur) (.ptr k) (.ptr v)))
       (reify
         IListRandKeyValIterator
         (seek-key [_ x t]
           (l/put-read-key db rtx x t)
           (dtlv-rc
-           (DTLV/dtlv_list_val_full_iter_seek
-            iter (.ptr ^BufVal (rtx-key-buf rtx)))))
+            (DTLV/dtlv_list_val_full_iter_seek
+              iter (.ptr ^BufVal (rtx-key-buf rtx)))))
         (has-next-val [_]
           (dtlv-rc (DTLV/dtlv_list_val_full_iter_has_next iter)))
         (next-val [_] (v-bf v value-compressor rtx))

@@ -197,7 +197,8 @@
   [key-codec rtx range-type k1 k2 kt]
   (put-bufval (iter/rtx-start-key-buf rtx) k1 kt key-codec (l/key-bf rtx))
   (put-bufval (iter/rtx-stop-key-buf rtx) k2 kt key-codec (l/key-bf rtx))
-  (l/range-table range-type (iter/rtx-start-key-buf rtx) (iter/rtx-stop-key-buf rtx)))
+  (l/range-table range-type (iter/rtx-start-key-buf rtx)
+                 (iter/rtx-stop-key-buf rtx)))
 
 (defn list-range-info*
   [key-codec rtx k-range-type k1 k2 kt v-range-type v1 v2 vt
@@ -259,7 +260,8 @@
   (encodedValueInput [_] (if value-codec v-comp-bf (.inBuf vp)))
 
   IValueScratch
-  (trim-value-scratch! [_]
+  (trim-value-scratch!
+    [_]
     (when (> (.capacity ^ByteBuffer (.inBuf vp)) bf/max-retained-buffer-capacity)
       (let [old-v-comp-bf v-comp-bf]
         (set! value-capacity-hint (long (.capacity ^ByteBuffer (.inBuf vp))))
@@ -268,9 +270,10 @@
         (clean-buffer-quiet! old-v-comp-bf))))
 
   IMultipleBuffer
-  (multipleValBuffer [_ size]
-    (let [size             (long size)
-          ^BufVal current  multiple-vp
+  (multipleValBuffer
+    [_ size]
+    (let [size                   (long size)
+          ^BufVal current        multiple-vp
           ^long current-capacity (if current
                                    (.capacity ^ByteBuffer (.inBuf current))
                                    0)]
@@ -278,24 +281,26 @@
                 (> size (long ave-multiple-max-buffer-bytes)))
         (raise "Invalid AVE multiple-value buffer size" {:size size}))
       (when (< current-capacity size)
-        (let [doubled-capacity (if (pos? current-capacity)
-                                 (min (long ave-multiple-max-buffer-bytes)
-                                      (* 2 current-capacity))
-                                 size)
-              new-capacity     (long (max size doubled-capacity))
+        (let [doubled-capacity    (if (pos? current-capacity)
+                                    (min (long ave-multiple-max-buffer-bytes)
+                                         (* 2 current-capacity))
+                                    size)
+              new-capacity        (long (max size doubled-capacity))
               ^BufVal replacement (new-bufval new-capacity)]
           (set! multiple-vp replacement)
           (close-bufval-quiet! current)
           (when-let [observer (buffer-allocation-observer)]
             (observer new-capacity))))
       multiple-vp))
-  (multipleWriteCursor [_ txn]
+  (multipleWriteCursor
+    [_ txn]
     (when-not multiple-vals
       (set! multiple-vals (DTLV$MDB_val. 2)))
     (Cursor/create txn db kp vp multiple-vals))
 
   IBuffer
-  (put-key [this x t]
+  (put-key
+    [this x t]
     (try
       (put-bufval kp x t key-codec k-comp-bf)
       (catch BufferOverflowException _
@@ -303,14 +308,16 @@
       (catch Exception e
         (raise "Error putting r/w key buffer of "
                (.dbi-name this) ": " e {:value x :type t}))))
-  (put-val [this x t]
+  (put-val
+    [this x t]
     (try
       ;; A remembered size is only a cache hint, never a request to allocate.
       ;; Repeated large writes avoid both remeasuring and allocating the value.
       (when (> value-capacity-hint bf/max-retained-buffer-capacity)
         (.tryCachedCapacity vp value-capacity-hint))
       (when (and value-codec (nil? v-comp-bf))
-        (set! v-comp-bf (bf/allocate-buffer (.capacity ^ByteBuffer (.inBuf vp)))))
+        (set! v-comp-bf
+              (bf/allocate-buffer (.capacity ^ByteBuffer (.inBuf vp)))))
       (put-bufval vp x t value-codec v-comp-bf)
       (catch BufferOverflowException _
         (let [size          (val-size x)
@@ -330,7 +337,8 @@
                (.dbi-name this) ": " e {:value x :type t}))))
 
   IIdBuffer
-  (putKeyId [this id]
+  (putKeyId
+    [this id]
     (try
       (put-id-bufval kp id key-codec k-comp-bf)
       (catch BufferOverflowException _
@@ -338,10 +346,12 @@
       (catch Exception e
         (raise "Error putting r/w key buffer of "
                (.dbi-name this) ": " e {:value id :type :id}))))
-  (putValId [this id]
+  (putValId
+    [this id]
     (try
       (when (and value-codec (nil? v-comp-bf))
-        (set! v-comp-bf (bf/allocate-buffer (.capacity ^ByteBuffer (.inBuf vp)))))
+        (set! v-comp-bf
+              (bf/allocate-buffer (.capacity ^ByteBuffer (.inBuf vp)))))
       (put-id-bufval vp id value-codec v-comp-bf)
       (catch BufferOverflowException _
         ;; Preserve the generic buffer-growth behavior on the exceptional path.
@@ -351,73 +361,85 @@
                (.dbi-name this) ": " e {:value id :type :id}))))
 
   IWriteCursor
-  (writeCursor [_ txn]
-    (Cursor/create txn db kp vp))
+  (writeCursor [_ txn] (Cursor/create txn db kp vp))
 
   IDB
   (dbi [_] db)
   (dbi-name [_] (.getName db))
-  (put-read-key [_ rtx x t]
+  (put-read-key
+    [_ rtx x t]
     (let [rtx rtx]
       (try
         (put-bufval (iter/rtx-key-buf rtx) x t key-codec (l/key-bf rtx))
         (catch BufferOverflowException _
           (raise "Key cannot be larger than 511 bytes after encoding."
                  {:input x})))))
-  (put [this txn flags]
+  (put
+    [this txn flags]
     (try (.put db txn kp vp (kv-flags flags))
          (finally (trim-value-scratch! this))))
   (put [this txn] (.put this txn nil))
-  (del [this txn all?]
+  (del
+    [this txn all?]
     (try (if all? (.del db txn kp nil) (.del db txn kp vp))
          (finally (trim-value-scratch! this))))
   (del [this txn] (.del this txn true))
-  (get-kv [_ rtx]
+  (get-kv
+    [_ rtx]
     (let [^BufVal kp (iter/rtx-key-buf rtx)
           ^BufVal vp (iter/rtx-val-buf rtx)
-          rc (DTLV/mdb_get (.get ^Txn (iter/rtx-txn rtx))
-                           (.get db) (.ptr kp) (.ptr vp))]
+          rc         (DTLV/mdb_get (.get ^Txn (iter/rtx-txn rtx))
+                                   (.get db) (.ptr kp) (.ptr vp))]
       (Util/checkRc ^int rc)
       (when-not (= rc DTLV/MDB_NOTFOUND)
         (iter/v-bf vp value-codec rtx))))
-  (get-key-rank [_ rtx]
+  (get-key-rank
+    [_ rtx]
     (with-open [^LongPointer rp (LongPointer. 1)]
       (let [^BufVal kp (iter/rtx-key-buf rtx)
-            rc (DTLV/mdb_get_key_rank (.get ^Txn (iter/rtx-txn rtx))
-                                      (.get db) (.ptr kp) nil rp)]
+            rc         (DTLV/mdb_get_key_rank (.get ^Txn (iter/rtx-txn rtx))
+                                              (.get db) (.ptr kp) nil rp)]
         (Util/checkRc ^int rc)
         (when-not (= rc DTLV/MDB_NOTFOUND)
           (.get rp)))))
-  (get-key-by-rank [_ rtx rank]
+  (get-key-by-rank
+    [_ rtx rank]
     (let [^BufVal kp (iter/rtx-key-buf rtx)
           ^BufVal vp (iter/rtx-val-buf rtx)
-          rc (DTLV/mdb_get_rank (.get ^Txn (iter/rtx-txn rtx))
-                                (.get db) (long rank) (.ptr kp) (.ptr vp))]
+          rc         (DTLV/mdb_get_rank (.get ^Txn (iter/rtx-txn rtx))
+                                        (.get db) (long rank) (.ptr kp) (.ptr vp))]
       (Util/checkRc ^int rc)
       (when-not (= rc DTLV/MDB_NOTFOUND)
         [(l/k (iter/->KV kp vp key-codec value-codec rtx))
          (iter/v-bf vp value-codec rtx)])))
-  (iterate-key [this rtx cur [range-type k1 k2] k-type]
+  (iterate-key
+    [this rtx cur [range-type k1 k2] k-type]
     (let [ctx (key-range-info* key-codec rtx range-type k1 k2 k-type)]
       (iter/->KeyIterable lmdb this cur rtx ctx)))
-  (iterate-key-sample [this rtx cur indices [range-type k1 k2] k-type]
+  (iterate-key-sample
+    [this rtx cur indices [range-type k1 k2] k-type]
     (let [ctx (key-range-info* key-codec rtx range-type k1 k2 k-type)]
       (iter/->KeySampleIterable lmdb this indices cur rtx ctx)))
-  (iterate-list [this rtx cur [k-range-type k1 k2] k-type
-                 [v-range-type v1 v2] v-type]
+  (iterate-list
+    [this rtx cur [k-range-type k1 k2] k-type
+     [v-range-type v1 v2] v-type]
     (let [ctx (list-range-info*
                 key-codec rtx k-range-type k1 k2 k-type v-range-type v1 v2 v-type
                 value-codec)]
       (iter/->ListIterable lmdb this cur rtx ctx)))
-  (iterate-list-sample [this rtx cur indices [k-range-type k1 k2] k-type]
+  (iterate-list-sample
+    [this rtx cur indices [k-range-type k1 k2] k-type]
     (let [ctx (key-range-info* key-codec rtx k-range-type k1 k2 k-type)]
       (iter/->ListSampleIterable lmdb this indices cur rtx ctx)))
-  (iterate-list-key-range-val-full [this rtx cur [range-type k1 k2] k-type]
+  (iterate-list-key-range-val-full
+    [this rtx cur [range-type k1 k2] k-type]
     (let [ctx (key-range-info* key-codec rtx range-type k1 k2 k-type)]
       (iter/->ListKeyRangeFullValIterable lmdb this cur rtx ctx)))
-  (iterate-list-val-full [this rtx cur]
+  (iterate-list-val-full
+    [this rtx cur]
     (iter/->ListFullValIterable lmdb this cur rtx))
-  (iterate-kv [this rtx cur k-range k-type v-type]
+  (iterate-kv
+    [this rtx cur k-range k-type v-type]
     (if dupsort?
       (let [range-type (first k-range)]
         (if (and (keyword? range-type)
@@ -425,7 +447,8 @@
           (.iterate-list this rtx cur k-range k-type [:all] v-type)
           (.iterate-list-key-range-val-full this rtx cur k-range k-type)))
       (.iterate-key this rtx cur k-range k-type)))
-  (get-cursor [_ rtx]
+  (get-cursor
+    [_ rtx]
     (let [^Txn txn (iter/rtx-txn rtx)]
       (.getCursor txn db (iter/rtx-key-buf rtx) (iter/rtx-val-buf rtx))))
   (cursor-count [_ cur] (.count ^Cursor cur))
@@ -433,7 +456,8 @@
   (return-cursor [_ cur] (.release ^Cursor cur))
 
   ICloseableResource
-  (close-resource! [_]
+  (close-resource!
+    [_]
     (close-bufval-quiet! kp)
     (close-bufval-quiet! vp)
     (close-bufval-quiet! multiple-vp)

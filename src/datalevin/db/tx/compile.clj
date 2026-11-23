@@ -1,24 +1,34 @@
+;;
 ;; Copyright (c) Huahai Yang. All rights reserved.
-;; Distributed under the Eclipse Public License 2.0.
+;; The use and distribution terms for this software are covered by the
+;; Eclipse Public License 2.0 (https://opensource.org/license/epl-2-0)
+;; which can be found in the file LICENSE at the root of this distribution.
+;; By using this software in any fashion, you are agreeing to be bound by
+;; the terms of this license.
+;; You must not remove this notice, or any other, from this software.
+;;
 (ns ^:no-doc datalevin.db.tx.compile
   "Transaction analysis and owned operand lowering. compile-tx is a pure probe:
   no database, writer, entity allocation, pending view or runtime callbacks."
-  (:require [datalevin.bits :as b]
-            [datalevin.custom-datalog :as cd]
-            [datalevin.datom :as d]
-            [datalevin.db.tx.plan :as plan]
-            [datalevin.index :as idx]
-            [datalevin.prepare :as prepare])
-  (:import [datalevin.datom Datom]
-           [datalevin.db.tx.plan AttrInfo BlindEntity BlindSource BlindTemplate
-            MixedInsert MixedOperands MixedUpdate ScalarEntityRead ScalarSequence]
-           [datalevin.utl QueryKey$EquivSet QueryKey$KeySet]
-           [clojure.lang MapEntry]
-           [java.util ArrayList Collection HashMap HashSet Set]
-           [org.eclipse.collections.api.block HashingStrategy]
-           [org.eclipse.collections.impl.set.strategy.mutable UnifiedSetWithHashingStrategy]
-           [org.eclipse.collections.impl.set.mutable.primitive LongHashSet]
-           [org.eclipse.collections.impl.list.mutable FastList]))
+  (:require
+   [datalevin.bits :as b]
+   [datalevin.custom-datalog :as cd]
+   [datalevin.datom :as d]
+   [datalevin.db.tx.plan :as plan]
+   [datalevin.index :as idx]
+   [datalevin.prepare :as prepare])
+  (:import
+   [datalevin.datom Datom]
+   [datalevin.db.tx.plan AttrInfo BlindEntity BlindSource BlindTemplate
+    MixedInsert MixedOperands MixedUpdate ScalarEntityRead ScalarSequence]
+   [datalevin.utl QueryKey$EquivSet QueryKey$KeySet]
+   [clojure.lang MapEntry]
+   [java.util ArrayList Collection HashMap HashSet Set]
+   [org.eclipse.collections.api.block HashingStrategy]
+   [org.eclipse.collections.impl.set.strategy.mutable
+    UnifiedSetWithHashingStrategy]
+   [org.eclipse.collections.impl.set.mutable.primitive LongHashSet]
+   [org.eclipse.collections.impl.list.mutable FastList]))
 
 (def ^:private ordinary-scalar-types
   #{nil :db.type/long :db.type/string :db.type/keyword :db.type/symbol

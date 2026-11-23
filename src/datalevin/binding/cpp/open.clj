@@ -92,26 +92,29 @@
 
 (defn load-info-from-kv
   [lmdb]
-  (let [dbis (into {}
-                   (map (fn [[[_ dbi-name] opts]] [dbi-name opts]))
-                   (get-range lmdb c/kv-info
-                              [:closed
-                               [:dbis :db.value/sysMin]
-                               [:dbis :db.value/sysMax]]
-                              [:keyword :string]))
+  (let [dbis  (into {}
+                    (map (fn [[[_ dbi-name] opts]] [dbi-name opts]))
+                    (get-range lmdb c/kv-info
+                               [:closed
+                                [:dbis :db.value/sysMin]
+                                [:dbis :db.value/sysMax]]
+                               [:keyword :string]))
         types (into {}
                     (map (fn [[[_ type-name] definition]] [type-name definition]))
                     (get-range lmdb c/kv-info
                                [:closed [:types c/v0] [:types c/vmax]]
                                [:keyword :keyword]))
-        info (into {}
-                   (i/range-keep lmdb c/kv-info decode-kv-info-entry
-                                 [:all] :raw :raw true))]
+        info  (into {}
+                    (i/range-keep lmdb c/kv-info decode-kv-info-entry
+                                  [:all] :raw :raw true))]
     (c/canonicalize-wal-opts
-     (assoc info :dbis dbis :types types
-            :custom-dbis (into #{} (keep (fn [[name opts]]
-                                          (when (or (:key-type opts) (:value-type opts))
-                                            name))) dbis)))))
+      (assoc info :dbis dbis :types types
+             :custom-dbis (into #{}
+                                (keep (fn [[name opts]]
+                                        (when (or (:key-type opts)
+                                                  (:value-type opts))
+                                          name)))
+                                dbis)))))
 
 (defn init-info
   [lmdb new-info]
@@ -130,6 +133,5 @@
         ;; Raw KV stores do not have the Datalog options DBI. Retain the
         ;; effective profile in kv-info before the WAL runtime starts so an
         ;; omitted profile on the next open cannot silently change durability.
-        (transact-kv lmdb c/kv-info
-                     [[:put :wal-durability-profile profile]]))
+        (transact-kv lmdb c/kv-info [[:put :wal-durability-profile profile]]))
       (assoc info :wal-durability-profile profile))))

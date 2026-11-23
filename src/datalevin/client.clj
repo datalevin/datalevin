@@ -28,11 +28,12 @@
    [java.nio ByteBuffer]
    [java.nio.channels SocketChannel Selector SelectionKey]
    [java.nio.file Files OpenOption StandardOpenOption LinkOption]
-   [java.util Set UUID WeakHashMap Collections LinkedHashMap]
+   [java.util Map Set UUID WeakHashMap Collections LinkedHashMap]
    [datalevin.prepared Request]
    [java.util.concurrent ConcurrentHashMap TimeUnit]
    [java.util.concurrent.locks ReentrantLock]
-   [java.util.concurrent.atomic AtomicBoolean AtomicInteger AtomicLong AtomicReference]
+   [java.util.concurrent.atomic AtomicBoolean AtomicInteger AtomicLong
+    AtomicReference]
    [java.net InetSocketAddress StandardSocketOptions URI]))
 
 (defprotocol ^:no-doc IConnection
@@ -78,15 +79,16 @@
 
 (defn- new-client-state
   []
-  (let [state (ClientState. (AtomicReference.) (AtomicReference.) (AtomicReference.) (AtomicReference.)
-                            (ConcurrentHashMap.)
-                            (AtomicReference.) (AtomicBoolean. false)
-                            (AtomicReference.) (ConcurrentHashMap.) (AtomicReference.))]
+  (let [state (ClientState. (AtomicReference.) (AtomicReference.)
+                            (AtomicReference.) (AtomicReference.)
+                            (ConcurrentHashMap.) (AtomicReference.)
+                            (AtomicBoolean. false) (AtomicReference.)
+                            (ConcurrentHashMap.) (AtomicReference.))]
     (.put client-state-refs state true)
     state))
 
-(defn- client-state ^ClientState
-  [client]
+(defn- client-state
+  ^ClientState [client]
   (when client
     (if (instance? IClientInternals client)
       (.clientState ^IClientInternals client)
@@ -120,19 +122,21 @@
 (defn- request-read-cache
   [client db-name]
   (when db-name
-    (when-let [caches (.get ^AtomicReference (.-read-caches (client-state client)))]
+    (when-let [caches (.get ^AtomicReference (.-read-caches
+                                               (client-state client)))]
       (get caches db-name))))
 
 (defn- call-with-cache-invalidation
   [client req execute]
   (let [db-name (or (:db-name req) (first (:args req)))
-        cache (when-not (cmd/read-only? (:type req))
-                (request-read-cache client db-name))]
+        cache   (when-not (cmd/read-only? (:type req))
+                  (request-read-cache client db-name))]
     (try
       (read-cache/mutate cache execute)
       (finally
         (when (#{:close :close-kv} (:type req))
-          (when-let [caches (.get ^AtomicReference (.-read-caches (client-state client)))]
+          (when-let [caches (.get ^AtomicReference (.-read-caches
+                                                     (client-state client)))]
             (.remove ^ConcurrentHashMap caches db-name)))))))
 
 (defmacro ^:private with-cache-invalidation
@@ -173,11 +177,10 @@
       (.clear ^ConcurrentHashMap (.-read-endpoints state))
       (.set ^AtomicReference (.-retry-settings state) nil)
       (.set ^AtomicReference (.-endpoint state) nil)))
-  (doseq [^java.util.Map m [fallback-client-states ha-retry-clients
-                            ha-known-db-endpoints
-                            ha-retry-open-targets ha-retry-disabled-clients
-                            ha-write-retry-settings
-                            index-open-options]]
+  (doseq [^Map m [fallback-client-states ha-retry-clients
+                  ha-known-db-endpoints ha-retry-open-targets
+                  ha-retry-disabled-clients ha-write-retry-settings
+                  index-open-options]]
     (.clear m))
   nil)
 
@@ -249,12 +252,14 @@
 (defmacro ^:no-doc with-request [client request & body]
   `(cr/with-budget (request-budget ~client ~request) ~@body))
 
-(defmacro ^:private with-connection-io [[lock closed released cleanup timeout] & body]
+(defmacro ^:private with-connection-io
+  [[lock closed released cleanup timeout] & body]
   `(let [^ReentrantLock lock# ~lock]
      (try
        (when-not (.tryLock lock# (cr/remaining-ms ~timeout)
                            TimeUnit/MILLISECONDS)
-         (raise "Timeout waiting for connection I/O" {:error :socket/timeout}))
+         (raise "Timeout waiting for connection I/O"
+                {:error :socket/timeout}))
        (catch InterruptedException error#
          (.interrupt (Thread/currentThread))
          (throw error#)))
@@ -296,27 +301,31 @@
       (vreset! receive-buffer bf)
       (try
         (p/write-message-growing! ch receive-buffer msg wire-opts time-out)
-        (p/receive-ch! ch receive-buffer wire-opts (min time-out (cr/remaining-ms time-out))
-                      (when-not (.isBlocking ch) read-selector))
+        (p/receive-ch! ch receive-buffer wire-opts
+                       (min time-out (cr/remaining-ms time-out))
+                       (when-not (.isBlocking ch) read-selector))
         (finally (set! bf @receive-buffer)))))
 
   IConnection
   (send-n-receive [this msg]
     (cr/track-exchange! msg)
-    (with-connection-io [io-lock closed context-closed (.releaseBuffers this) time-out]
+    (with-connection-io [io-lock closed context-closed
+                         (.releaseBuffers this) time-out]
       (cr/with-wire-request msg
         (try
-          (let [wire-opts (.get wire-options)
+          (let [wire-opts   (.get wire-options)
                 prepared-id (::prepared/id (meta msg))
-                enabled? (and prepared-id
+                enabled?    (and
+                              prepared-id
                               (if (= :tx-data-prepared (:type msg))
                                 (:prepared-write? wire-opts)
-                                (and (:prepared-read? wire-opts)
-                                     (case (:type msg)
-                                       :update-kv (:prepared-update? wire-opts)
-                                       :q (:prepared-query? wire-opts)
-                                       true))))
-                id (when enabled? prepared-id)]
+                                (and
+                                  (:prepared-read? wire-opts)
+                                  (case (:type msg)
+                                    :update-kv (:prepared-update? wire-opts)
+                                    :q         (:prepared-query? wire-opts)
+                                    true))))
+                id          (when enabled? prepared-id)]
             (loop [register? (and enabled? (nil? (.get prepared-handles id)))]
               (let [wire-msg
                     (if enabled?
@@ -331,21 +340,27 @@
                           (:ha-read-min-tx msg)
                           (assoc :ha-read-min-tx (:ha-read-min-tx msg))))
                       (if prepared-id (with-meta msg nil) msg))
-                    response (if (and (= :tx-data-prepared (:type msg)) (not (:prepared-write? wire-opts)))
-                               {:type :error-response :message "Prepared writes are not supported by this peer"
-                                :err-data {:error :prepared/unsupported}}
-                               (.exchange ^IConnectionIO this wire-msg wire-opts))]
+                    response
+                    (if (and (= :tx-data-prepared (:type msg))
+                             (not (:prepared-write? wire-opts)))
+                      {:type     :error-response
+                       :message  "Prepared writes are not supported by this peer"
+                       :err-data {:error :prepared/unsupported}}
+                      (.exchange ^IConnectionIO this wire-msg wire-opts))]
                 (if (and enabled? (not register?)
                          (= :error-response (:type response))
-                         (= :prepared/missing (get-in response [:err-data :error])))
+                         (= :prepared/missing
+                            (get-in response [:err-data :error])))
                   (do (.remove prepared-handles id) (recur true))
                   (do
                     (when (and register?
-                               (#{:command-complete :copy-out-response} (:type response)))
-                    ;; A compact pull decoder may already have installed the
-                    ;; result layout in this same bounded handle cache.
+                               (#{:command-complete :copy-out-response}
+                                 (:type response)))
+                      ;; A compact pull decoder may already have installed the
+                      ;; result layout in this same bounded handle cache.
                       (prepared/remember! prepared-handles id
-                                          (or (.get prepared-handles id) true)))
+                                          (or (.get prepared-handles id)
+                                              true)))
                     response)))))
           (catch Exception e
             (when (nv/decoding-error? e) (throw e))
@@ -354,13 +369,15 @@
                             (assoc (ex-data e) :msg msg) e)))))))
 
   (send-only [this msg]
-    (with-connection-io [io-lock closed context-closed (.releaseBuffers this) time-out]
+    (with-connection-io [io-lock closed context-closed (.releaseBuffers this)
+                         time-out]
       (cr/with-wire-request msg
         (try
           (context/with-context context
             (vreset! receive-buffer bf)
             (try
-              (p/write-message-growing! ch receive-buffer msg (.get wire-options) time-out)
+              (p/write-message-growing! ch receive-buffer msg
+                                        (.get wire-options) time-out)
               (finally (set! bf @receive-buffer))))
           (catch Exception e
             (throw (ex-info (str "Error sending message: " (ex-message e))
@@ -368,11 +385,13 @@
 
   (receive [this]
     (try
-      (with-connection-io [io-lock closed context-closed (.releaseBuffers this) time-out]
+      (with-connection-io [io-lock closed context-closed (.releaseBuffers this)
+                           time-out]
         (context/with-context context
           (vreset! receive-buffer bf)
           (try
-            (p/receive-ch! ch receive-buffer (.get wire-options) (min time-out (cr/remaining-ms time-out))
+            (p/receive-ch! ch receive-buffer (.get wire-options)
+                           (min time-out (cr/remaining-ms time-out))
                            (when-not (.isBlocking ch) read-selector))
             (finally (set! bf @receive-buffer)))))
       (catch Exception e
@@ -416,11 +435,11 @@
   ([^SocketChannel ch time-out ^ByteBuffer bf]
    (let [options (AtomicReference. (p/default-wire-opts))
          handles (prepared/handle-cache)
-         conn (Connection. ch (long time-out) bf (volatile! nil)
-                           (context/create handles)
-                           (ByteBuffer/allocate 1) options (volatile! bf)
-                           handles (ReentrantLock.) (AtomicBoolean. false)
-                           (AtomicBoolean. false))]
+         conn    (Connection. ch (long time-out) bf (volatile! nil)
+                              (context/create handles)
+                              (ByteBuffer/allocate 1) options (volatile! bf)
+                              handles (ReentrantLock.) (AtomicBoolean. false)
+                              (AtomicBoolean. false))]
      (.put connection-wire-opts ch options)
      conn)))
 
@@ -438,16 +457,17 @@
     (throw (InterruptedException. "Interrupted while connecting to server")))
   (cr/check! :connect))
 
-(defn- ^SocketChannel connect-socket
+(defn- connect-socket
   "Connect to the server, owning partial transports until success. Optional
   transport factories allow deterministic testing of pending connects."
   ([host port timeout-ms]
    (connect-socket host port timeout-ms nil))
   ([^String host port timeout-ms {:keys [open-channel open-selector]}]
-   (let [budget           (cr/current)
-         timeout-ms       (long (max 1 (long timeout-ms)))
-         deadline-ns      (let [local (+ (System/nanoTime) (* 1000000 timeout-ms))]
-                            (if budget (min local (cr/deadline)) local))
+   (let [budget            (cr/current)
+         timeout-ms        (long (max 1 (long timeout-ms)))
+         deadline-ns       (let [local (+ (System/nanoTime)
+                                          (* 1000000 timeout-ms))]
+                             (if budget (min local (cr/deadline)) local))
          ^SocketChannel ch (if open-channel (open-channel) (SocketChannel/open))]
      (try
        (check-connect!)
@@ -460,28 +480,33 @@
          (check-connect!)
          (when (>= (System/nanoTime) deadline-ns)
            (raise "Unable to connect to server: timed out"
-                  {:error :socket/timeout :phase :connect :timeout-ms timeout-ms}))
+                  {:error      :socket/timeout :phase :connect
+                   :timeout-ms timeout-ms}))
          (if (.connect ch address)
            (do
              (check-connect!)
              (.configureBlocking ch true)
              ch)
            (let [^Selector selector (cr/track-transport!
-                                     (if open-selector (open-selector) (Selector/open)))
+                                      (if open-selector
+                                        (open-selector)
+                                        (Selector/open)))
                  connected?
                  (try
                    (.register ch selector SelectionKey/OP_CONNECT)
                    (loop []
                      (check-connect!)
-                     (let [remaining-ms (max 0 (quot (+ 999999 (- deadline-ns
-                                                                    (System/nanoTime)))
-                                                       1000000))]
+                     (let [remaining-ms (max 0
+                                             (quot (+ 999999
+                                                      (- deadline-ns
+                                                         (System/nanoTime)))
+                                                   1000000))]
                        (when-not (pos? remaining-ms)
                          (raise "Unable to connect to server: timed out"
-                                {:host host
-                                 :port port
+                                {:host       host
+                                 :port       port
                                  :timeout-ms timeout-ms
-                                 :error :socket/timeout}))
+                                 :error      :socket/timeout}))
                        (let [ready (.select selector remaining-ms)]
                          ;; Interrupted selectors return immediately, sometimes
                          ;; alongside readiness. Never retry or publish then.
@@ -507,7 +532,7 @@
          (cr/untrack-transport! ch)
          (cr/check! :connect)
          (throw (ex-info (str "Unable to connect to server: " (ex-message e))
-                         (merge (ex-data e) {:host host :port port
+                         (merge (ex-data e) {:host       host :port port
                                              :timeout-ms timeout-ms}) e)))))))
 
 (defn- ^:redef new-connection
@@ -521,18 +546,20 @@
                      (bf/allocate-buffer c/+buffer-size+))
        (catch Throwable t
          (cleanup-after-failure! t #(try (.close ch)
-                                        (finally (clear-conn-wire-opts! ch))))
+                                         (finally
+                                           (clear-conn-wire-opts! ch))))
          (throw t))))))
 
 (defn- set-client-id
   [conn client-id wire-options]
   (let [{:keys [type message wire-capabilities]}
-        (send-n-receive conn {:type              :set-client-id
-                              :client-id         client-id
-                              :wire-capabilities (p/local-wire-capabilities wire-options)})]
+        (send-n-receive
+          conn {:type              :set-client-id
+                :client-id         client-id
+                :wire-capabilities (p/local-wire-capabilities wire-options)})]
     (when-not (= type :set-client-id-ok) (raise message {}))
-    (set-conn-wire-opts! conn
-                         (p/negotiate-wire-opts wire-capabilities wire-options))))
+    (set-conn-wire-opts!
+      conn (p/negotiate-wire-opts wire-capabilities wire-options))))
 
 (defn- cleanup-after-failure!
   [^Throwable failure cleanup]
@@ -584,7 +611,8 @@
 
 (declare borrow-connection)
 
-(deftype ^:no-doc ConnectionPool [host port client-id pool-size time-out wire-options
+(deftype ^:no-doc ConnectionPool [host port client-id pool-size time-out
+                                  wire-options
                                   ^objects slots
                                   ^ConcurrentHashMap owners
                                   ^ThreadLocal preferred
@@ -607,7 +635,8 @@
         (locking waiters (.notifyAll waiters))
         (let [failure (volatile! nil)]
           (doseq [^ConnectionSlot slot slots]
-            (when-let [conn (.getAndSet ^AtomicReference (.-connection slot) nil)]
+            (when-let [conn (.getAndSet ^AtomicReference (.-connection slot)
+                                        nil)]
               (try
                 (close conn)
                 (catch Throwable t
@@ -651,9 +680,9 @@
 
 (defn- await-connection-slot
   [^ConnectionPool pool]
-  (let [budget (cr/current)
+  (let [budget                 (cr/current)
         ^AtomicInteger waiters (.-waiters pool)
-        deadline (+ (System/nanoTime) (* 1000000 (long (.-time-out pool))))]
+        deadline               (+ (System/nanoTime) (* 1000000 (long (.-time-out pool))))]
     (locking waiters
       (.incrementAndGet waiters)
       (try
@@ -663,7 +692,9 @@
           ;; Recheck after publishing the waiter so a concurrent release
           ;; between the first scan and this monitor cannot be lost.
           (or (claim-connection-slot pool)
-              (let [remaining (- (if budget (min deadline (cr/deadline)) deadline)
+              (let [remaining (- (if budget
+                                   (min deadline (cr/deadline))
+                                   deadline)
                                  (System/nanoTime))]
                 (when (<= remaining 0)
                   (raise "Timeout in obtaining a connection" {}))
@@ -726,16 +757,17 @@
 
 (defn- connection-pool
   ([host port client-id pool-size time-out]
-   (connection-pool host port client-id pool-size time-out (p/client-wire-opts nil)))
+   (connection-pool host port client-id pool-size time-out
+                    (p/client-wire-opts nil)))
   ([host port client-id pool-size time-out wire-options]
    (->ConnectionPool host port client-id pool-size time-out wire-options
-                      (into-array ConnectionSlot
-                                  (repeatedly pool-size
-                                              #(ConnectionSlot.
-                                                 (AtomicReference.)
-                                                 (AtomicBoolean. false))))
-                      (ConcurrentHashMap.) (ThreadLocal.) (AtomicBoolean. false)
-                      (AtomicInteger. 0) (AtomicLong. 0))))
+                     (into-array ConnectionSlot
+                                 (repeatedly pool-size
+                                             #(ConnectionSlot.
+                                                (AtomicReference.)
+                                                (AtomicBoolean. false))))
+                     (ConcurrentHashMap.) (ThreadLocal.) (AtomicBoolean. false)
+                     (AtomicInteger. 0) (AtomicLong. 0))))
 
 (defn- authenticate
   "Send an authenticate message to server, and wait to receive the response.
@@ -746,8 +778,10 @@
    ;; an existing client must instead respect that request's remaining budget.
    (let [budget (cr/current)]
      (authenticate host port username password time-out
-                   (if budget time-out
-                       (max (long time-out) (long c/default-connection-timeout))))))
+                   (if budget
+                     time-out
+                     (max (long time-out)
+                          (long c/default-connection-timeout))))))
   ([host port username password connect-time-out receive-time-out]
    (cr/with-budget (cr/budget receive-time-out 0 nil nil)
      (loop [delay-ms 25]
@@ -779,16 +813,18 @@
 
 (defn- new-connectionpool
   ([host port client-id pool-size time-out]
-   (new-connectionpool host port client-id pool-size time-out (p/client-wire-opts nil)))
+   (new-connectionpool host port client-id pool-size time-out
+                       (p/client-wire-opts nil)))
   ([host port client-id pool-size time-out wire-options]
    (assert (> ^long pool-size 0)
            "Number of connections must be greater than zero")
-   (let [^ConnectionPool pool (connection-pool
-                               host port client-id pool-size time-out wire-options)
-         ^objects slots (.-slots pool)]
+   (let [^ConnectionPool pool (connection-pool host port client-id pool-size
+                                               time-out wire-options)
+         ^objects slots       (.-slots pool)]
      (try
        (dotimes [i pool-size]
-         (let [conn (new-registered-connection host port client-id time-out wire-options)]
+         (let [conn (new-registered-connection host port client-id time-out
+                                               wire-options)]
            (install-pool-connection! pool (aget slots i) conn)))
        pool
        (catch Throwable t
@@ -859,7 +895,8 @@
   ([conn req copy-out-response]
    (if (and file-copy/*receiver* (= :copy (:type req)))
      (try
-       (file-copy/receive! file-copy/*receiver* #(receive conn) copy-out-response)
+       (file-copy/receive! file-copy/*receiver* #(receive conn)
+                           copy-out-response)
        (catch Throwable failure
          (cleanup-after-failure! failure #(close conn))
          (throw failure)))
@@ -871,7 +908,7 @@
                (let [{:keys [type]} msg]
                  (if (= type :copy-done)
                    (merge
-                     {:type :command-complete
+                     {:type   :command-complete
                       :result (let [items (persistent! data)]
                                 (case (:copy-result-type copy-out-response)
                                   :map (into {} items)
@@ -928,7 +965,7 @@
       (raise "Unable to copy in:" e
                {:req req :count (count data)}))))
 
-(declare open-database disconnect-retry-clients!)
+(declare open-database)
 
 (defn- transport-replay-safe?
   [{:keys [type writing? client-op-id client-op-hash client-op-response-kind]}]
@@ -952,16 +989,17 @@
     (let [budget (cr/current)]
       (when (and budget (not (.get ^AtomicBoolean (:uncertain? budget))))
         (throw e)))
-    (let [message "Write outcome is unknown after transport failure; request was not retried"
-          error   {:error :ha/write-indeterminate
-                   :reason :transport-failure
-                   :indeterminate? true
-                   :retryable? false
-                   :db-name (or (:db-name req) (first (:args req)))
-                   :type (:type req)
-                   :endpoint endpoint}]
+    (let [message
+          "Write outcome is unknown after transport failure; request was not retried"
+          error {:error          :ha/write-indeterminate
+                 :reason         :transport-failure
+                 :indeterminate? true
+                 :retryable?     false
+                 :db-name        (or (:db-name req) (first (:args req)))
+                 :type           (:type req)
+                 :endpoint       endpoint}]
       (throw (ex-info message
-                      (merge req {:err-data error
+                      (merge req {:err-data       error
                                   :server-message message
                                   :indeterminate? true})
                       e)))))
@@ -986,15 +1024,18 @@
                           ^ClientState state]
   IClientInternals
   (clientState [_] state)
-  (renewSession [client observed-pool deadline-ns]
+  (renewSession
+    [client observed-pool deadline-ns]
     (renew-session! client observed-pool deadline-ns))
-  (publishSession [client observed-pool attempt client-id replacement]
+  (publishSession
+    [client observed-pool attempt client-id replacement]
     (locking client
       ;; HA requests can carry the parent's budget. The renewing child's own
       ;; terminal state must be checked under the same lock as disconnect.
       (when (.get ^AtomicBoolean (.-closed state))
-        (raise "This client is closed" {:error :client/closed
-                                        :termination-reason :client-disconnected}))
+        (raise "This client is closed"
+               {:error              :client/closed
+                :termination-reason :client-disconnected}))
       (cr/check! :publication)
       (when (and (identical? (.-pool ^Client client) observed-pool)
                  (identical? (.get ^AtomicReference (.-renewal state)) attempt))
@@ -1007,7 +1048,8 @@
         true)))
   (disposeClient [client] (disconnect-client! client false))
 
-  (requestBound [client req]
+  (requestBound
+    [client req]
     (let [success? (volatile! false)
           read?    (and (not (:writing? req)) (cmd/read-only? (:type req)))]
       (loop [busy-delay-ms 25]
@@ -1018,87 +1060,94 @@
         (let [^ConnectionPool pool' (.-pool ^Client client)
               ;; A read can retry after EOF; mutations still probe idle
               ;; sockets before sending anything with an ambiguous outcome.
-              conn                 (try
-                                     (if (and read? (instance? ConnectionPool pool'))
-                                       (borrow-connection pool' false)
-                                       (get-connection pool'))
-                                     (catch Exception e
-                                       (cr/rethrow-interrupted! e)
-                                       ;; A concurrent renewal can retire the
-                                       ;; observed pool while checkout waits.
-                                       ;; No request was sent; use the new pool.
-                                       (when (identical? (.-pool ^Client client) pool')
-                                         (throw e))
-                                       nil))
-              response             (when (and conn
-                                              (or (nil? (:admin-required-capabilities req))
-                                                  (admin-support-for-pool? client req pool')))
-                                     (try
-                                       (send-n-receive conn req)
-                                       (catch Exception e
-                                         (cr/failed-exchange! req)
-                                         (cleanup-after-failure! e #(close conn))
-                                         (when (or (cr/interrupted? e)
-                                                   (nv/decoding-error? e)
-                                                   (write-indeterminate? e)
-                                                   (not (transport-replay-safe? req)))
-                                           (release-connection pool' conn)
-                                           (reject-unsafe-transport-replay!
-                                            req (str host ":" port) e))
-                                         nil)))
-              res                  (try
-                                     (when-let [{:keys [type] :as result}
-                                                response]
-                                       (cr/response! req result)
-                                       (vreset! success? true)
-                                       (case type
-                                         :copy-out-response (copy-out conn req result)
-                                         :command-complete  result
-                                         :error-response    result
-                                         :reopen
-                                         (let [{:keys [db-name db-type]} result]
-                                           (when (= :admin-status (:type req))
-                                             (raise "Admin status cannot reopen a database"
-                                                    {:error :admin/unexpected-reopen
-                                                     :db-name db-name}))
-                                           (vreset! success? false)
-                                           {:request-status :reopen
-                                            :db-name        db-name
-                                            :db-type        db-type})
-                                         :reconnect
-                                         (do
-                                           (close conn)
-                                           (vreset! success? false)
-                                           {:request-status :reconnect})))
-                                     (catch Exception e
-                                       (cr/failed-exchange! req)
-                                       (reject-unsafe-transport-replay!
-                                        req (str host ":" port) e)
-                                       (throw e))
-                                     (finally
-                                       (when conn (release-connection pool' conn))))
-              res'                 (case (:request-status res)
-                                     :reconnect
-                                     (do
-                                       (.renewSession client pool' (cr/deadline))
-                                       nil)
+              conn
+              (try
+                (if (and read?
+                         (instance? ConnectionPool pool'))
+                  (borrow-connection pool' false)
+                  (get-connection pool'))
+                (catch Exception e
+                  (cr/rethrow-interrupted! e)
+                  ;; A concurrent renewal can retire the
+                  ;; observed pool while checkout waits.
+                  ;; No request was sent; use the new pool.
+                  (when (identical? (.-pool ^Client client) pool')
+                    (throw e))
+                  nil))
+              response
+              (when (and conn
+                         (or (nil? (:admin-required-capabilities req))
+                             (admin-support-for-pool? client req pool')))
+                (try
+                  (send-n-receive conn req)
+                  (catch Exception e
+                    (cr/failed-exchange! req)
+                    (cleanup-after-failure! e #(close conn))
+                    (when (or (cr/interrupted? e)
+                              (nv/decoding-error? e)
+                              (write-indeterminate? e)
+                              (not (transport-replay-safe? req)))
+                      (release-connection pool' conn)
+                      (reject-unsafe-transport-replay!
+                        req (str host ":" port) e))
+                    nil)))
+              res
+              (try
+                (when-let [{:keys [type] :as result}
+                           response]
+                  (cr/response! req result)
+                  (vreset! success? true)
+                  (case type
+                    :copy-out-response (copy-out conn req result)
+                    :command-complete  result
+                    :error-response    result
+                    :reopen
+                    (let [{:keys [db-name db-type]} result]
+                      (when (= :admin-status (:type req))
+                        (raise "Admin status cannot reopen a database"
+                               {:error   :admin/unexpected-reopen
+                                :db-name db-name}))
+                      (vreset! success? false)
+                      {:request-status :reopen
+                       :db-name        db-name
+                       :db-type        db-type})
+                    :reconnect
+                    (do
+                      (close conn)
+                      (vreset! success? false)
+                      {:request-status :reconnect})))
+                (catch Exception e
+                  (cr/failed-exchange! req)
+                  (reject-unsafe-transport-replay!
+                    req (str host ":" port) e)
+                  (throw e))
+                (finally
+                  (when conn (release-connection pool' conn))))
+              res'
+              (case (:request-status res)
+                :reconnect
+                (do
+                  (.renewSession client pool' (cr/deadline))
+                  nil)
 
-                                     :reopen
-                                     (let [{:keys [db-name db-type]} res]
-                                       (if (:admin-required-capabilities req)
-                                         (open-database client db-name db-type nil nil false
-                                                        (assoc (select-keys req
-                                                                [:expected-db-id :expected-db-type
-                                                                 :admin-required-capabilities])
-                                                               :existing-only? true))
-                                         (open-database client db-name db-type))
-                                       nil)
+                :reopen
+                (let [{:keys [db-name db-type]} res]
+                  (if (:admin-required-capabilities req)
+                    (open-database client db-name db-type nil nil false
+                                   (assoc (select-keys
+                                            req
+                                            [:expected-db-id :expected-db-type
+                                             :admin-required-capabilities])
+                                          :existing-only? true))
+                    (open-database client db-name db-type))
+                  nil)
 
-                                     res)]
+                res)]
           (when (= :command-complete (:type res)) (cr/response! req res))
           ;; The deadline limits retries, not an already completed response.
           (cond
-            (and (not (:admin-required-capabilities req)) (retryable-server-busy? res'))
+            (and (not (:admin-required-capabilities req))
+                 (retryable-server-busy? res'))
             (do
               (vreset! success? false)
               (recur (wait-server-busy-retry busy-delay-ms)))
@@ -1110,7 +1159,8 @@
             (do (cr/check! :retry) (recur busy-delay-ms)))))))
 
   IClient
-  (request [client req]
+  (request
+    [client req]
     (with-request client req
       (cr/register-request! req)
       (with-cache-invalidation client req
@@ -1120,74 +1170,83 @@
             (binding [nv/*wire-reader* reader]
               (.requestBound client req)))))))
 
-  (copy-in [client req data batch-size]
+  (copy-in
+    [client req data batch-size]
     (with-cache-invalidation client req
-      (call-with-request client req
-                       (fn []
-                         (cr/register-request! req)
-                         (binding [nv/*wire-reader* (or (request-native-reader client req)
-                                                        nv/*wire-reader*)]
-                           (loop [busy-delay-ms 25]
-                             (cr/check! :copy-in)
-                             (let [pool' (.-pool ^Client client)
-                                   conn (try (get-connection pool')
-                                             (catch Exception e
-                                               (cr/rethrow-interrupted! e)
-                                               (when (identical? (.-pool ^Client client) pool') (throw e))
-                                               nil))
-                                   result
-                                   (when conn
-                                     (try
-                                       (let [{:keys [type] :as response} (send-n-receive conn req)]
-                      ;; A copy-in header has not committed the payload. Its
-                      ;; final response, rather than admission, resolves it.
-                                         (when-not (= :copy-in-response type) (cr/response! req response))
-                                         (case type
-                                           :copy-in-response (let [result (copy-in* conn req data batch-size)]
-                                                               (cr/response! req result)
-                                                               result)
-                        ;; These responses precede payload acceptance. Retrying
-                        ;; after renewal/reopen cannot replay a mutation.
-                                           (:reconnect :reopen) (assoc response ::retry-unexecuted? true)
-                                           (:command-complete :error-response) response
-                                           (raise "Server refuses to accept copy in" {:req req})))
-                                       (catch Exception e
-                                         (cr/failed-exchange! req)
-                                         (cleanup-after-failure! e #(close conn))
-                                         (throw e))
-                                       (finally (release-connection pool' conn))))]
-                               (cond
-                                 (retryable-server-busy? result)
-                                 (recur (wait-server-busy-retry busy-delay-ms))
+      (call-with-request
+        client req
+        (fn []
+          (cr/register-request! req)
+          (binding [nv/*wire-reader* (or (request-native-reader client req)
+                                         nv/*wire-reader*)]
+            (loop [busy-delay-ms 25]
+              (cr/check! :copy-in)
+              (let [pool' (.-pool ^Client client)
+                    conn  (try (get-connection pool')
+                               (catch Exception e
+                                 (cr/rethrow-interrupted! e)
+                                 (when (identical? (.-pool ^Client client) pool')
+                                   (throw e))
+                                 nil))
+                    result
+                    (when conn
+                      (try
+                        (let [{:keys [type] :as response} (send-n-receive conn req)]
+                          ;; A copy-in header has not committed the payload. Its
+                          ;; final response, rather than admission, resolves it.
+                          (when-not (= :copy-in-response type)
+                            (cr/response! req response))
+                          (case type
+                            :copy-in-response
+                            (let [result (copy-in* conn req data batch-size)]
+                              (cr/response! req result)
+                              result)
+                            ;; These responses precede payload acceptance. Retrying
+                            ;; after renewal/reopen cannot replay a mutation.
+                            (:reconnect :reopen)
+                            (assoc response ::retry-unexecuted? true)
+                            (:command-complete :error-response)
+                            response
+                            (raise "Server refuses to accept copy in"
+                                   {:req req})))
+                        (catch Exception e
+                          (cr/failed-exchange! req)
+                          (cleanup-after-failure! e #(close conn))
+                          (throw e))
+                        (finally (release-connection pool' conn))))]
+                (cond
+                  (retryable-server-busy? result)
+                  (recur (wait-server-busy-retry busy-delay-ms))
 
-                                 (and conn (not (::retry-unexecuted? result)))
-                                 result
+                  (and conn (not (::retry-unexecuted? result)))
+                  result
 
-                                 :else
-                                 (do
-                                   (cr/check! :retry)
-                                   (case (:type result)
-                                     :reconnect (.renewSession client pool' (cr/deadline))
-                                     :reopen (open-database client (:db-name result) (:db-type result))
-                                     nil)
-                                   (recur busy-delay-ms))))))))))
+                  :else
+                  (do
+                    (cr/check! :retry)
+                    (case (:type result)
+                      :reconnect (.renewSession client pool' (cr/deadline))
+                      :reopen    (open-database client (:db-name result)
+                                                (:db-type result))
+                      nil)
+                    (recur busy-delay-ms))))))))))
 
-  (disconnect [client]
-    (disconnect-client! client true))
+  (disconnect [client] (disconnect-client! client true))
 
   (disconnected? [client]
     (loop []
       (let [observed (.-pool ^Client client)
-            closed? (or (.get ^AtomicBoolean (.-closed state)) (closed-pool? observed))]
+            closed?  (or (.get ^AtomicBoolean (.-closed state))
+                         (closed-pool? observed))]
         ;; Renewal publishes its replacement before retiring the old pool.
         ;; Do not report the retired pool's terminal state as the client's.
         (if (identical? observed (.-pool ^Client client))
           closed?
           (recur)))))
 
-  (get-pool [client] pool)
+  (get-pool [_] pool)
 
-  (get-id [client] id))
+  (get-id [_] id))
 
 #_{:clj-kondo/ignore [:redefined-var]}
 (defn ^:no-doc ->Client
@@ -1232,10 +1291,11 @@
         (do (cr/await! client :recovery) (recur))))))
 
 (defn- renew-session! [^Client client observed-pool deadline-ns]
-  (let [^ClientState state (client-state client)
+  (let [^ClientState state         (client-state client)
         ^AtomicReference reference (.-renewal state)]
     (cr/with-budget (assoc (cr/budget 1 0 (.-closed state) nil)
-                           :deadline (long deadline-ns) :maximum (long deadline-ns))
+                           :deadline (long deadline-ns)
+                           :maximum (long deadline-ns))
       (let [[owner? attempt]
             (locking client
               (cr/check! :renewal)
@@ -1243,7 +1303,8 @@
                 (check-pool-open! observed-pool)
                 (if-let [pending (.get reference)]
                   [false pending]
-                  (let [pending (assoc (recovery-attempt client) :pool observed-pool)]
+                  (let [pending (assoc (recovery-attempt client)
+                                       :pool observed-pool)]
                     (.set reference pending)
                     [true pending]))))]
         (when attempt
@@ -1251,19 +1312,21 @@
             (binding [cr/*transport-owners*
                       (conj cr/*transport-owners* (:transport-owner attempt))]
               (let [candidate (volatile! nil)
-                    failure (volatile! nil)
-                    result (volatile! nil)]
+                    failure   (volatile! nil)
+                    result    (volatile! nil)]
                 (try
-                  (let [remaining (cr/remaining-ms (.-time-out client))
-                        client-id (authenticate (.-host client) (.-port client)
-                                                (.-username client) (.-password client)
-                                                remaining remaining)
+                  (let [remaining   (cr/remaining-ms (.-time-out client))
+                        client-id   (authenticate (.-host client) (.-port client)
+                                                  (.-username client)
+                                                  (.-password client)
+                                                  remaining remaining)
                         replacement (new-connectionpool
-                                     (.-host client) (.-port client) client-id
-                                     (.-pool-size client) (.-time-out client)
-                                     (pool-wire-options observed-pool))]
+                                      (.-host client) (.-port client) client-id
+                                      (.-pool-size client) (.-time-out client)
+                                      (pool-wire-options observed-pool))]
                     (vreset! candidate replacement)
-                    (when (.publishSession client observed-pool attempt client-id replacement)
+                    (when (.publishSession client observed-pool attempt
+                                           client-id replacement)
                       (vreset! candidate nil)
                       (close-pool observed-pool)))
                   (catch Throwable t
@@ -1307,37 +1370,44 @@
       (try (cleanup)
            (catch Throwable t
              (if-let [primary @failure]
-               (when-not (identical? primary t) (.addSuppressed ^Throwable primary t))
+               (when-not (identical? primary t)
+                 (.addSuppressed ^Throwable primary t))
                (vreset! failure t)))))
     (when-let [t @failure] (throw t))))
 
 (defn- disconnect-client! [^Client client notify?]
-  (let [outer-budget (cr/current)
-        budget (or *disconnect-budget*
-                   (let [b (cr/budget (min 100 (long (.-time-out client))) 0 nil nil)
-                         deadline (if outer-budget
-                                    (min (long (:deadline b)) (cr/deadline))
-                                    (:deadline b))]
-                     (assoc b :deadline deadline :maximum deadline)))
+  (let [outer-budget       (cr/current)
+        budget
+        (or *disconnect-budget*
+            (let [b        (cr/budget (min 100 (long (.-time-out client)))
+                                      0 nil nil)
+                  deadline (if outer-budget
+                             (min (long (:deadline b)) (cr/deadline))
+                             (:deadline b))]
+              (assoc b :deadline deadline :maximum deadline)))
         ^ClientState state (client-state client)
         [pool owned transports]
         (locking client
           (.set ^AtomicBoolean (.-closed state) true)
-          (let [attempts (cond-> (vec (.values ^ConcurrentHashMap (.-creating state)))
+          (let [attempts (cond-> (vec (.values ^ConcurrentHashMap
+                                               (.-creating state)))
                            (.get ^AtomicReference (.-renewal state))
                            (conj (.get ^AtomicReference (.-renewal state))))]
             (doseq [pending attempts]
               (deliver (:result pending)
-                       (ex-info "This client is closed" {:error :client/closed
-                                                          :termination-reason :client-disconnected})))
+                       (ex-info "This client is closed"
+                                {:error              :client/closed
+                                 :termination-reason :client-disconnected})))
             (.notifyAll ^Object client)
             [(get-pool client) (.remove ha-retry-clients client)
-             (vec (mapcat #(get-in % [:transport-owner :resources]) attempts))]))]
+             (vec (mapcat #(get-in % [:transport-owner :resources])
+                          attempts))]))]
     (cr/with-local-budget budget
       (binding [*disconnect-budget* budget cr/*request* budget]
         (cleanup-all!
           (concat
-            (map (fn [^java.io.Closeable transport] #(.close transport)) transports)
+            (map (fn [^java.io.Closeable transport] #(.close transport))
+                 transports)
             [(fn [] (when notify? (notify-disconnect! pool)))
              #(close-pool pool)]
             (map (fn [child]
@@ -1424,7 +1494,8 @@
   (when (instance? Client client)
     (let [pool (get-pool client)]
       [(.-host ^Client client) (.-port ^Client client) (get-id client)
-       (when (instance? ConnectionPool pool) (.get ^AtomicLong (.-generation ^ConnectionPool pool)))
+       (when (instance? ConnectionPool pool)
+         (.get ^AtomicLong (.-generation ^ConnectionPool pool)))
        pool])))
 
 (defn- remember-admin-support!
@@ -1436,11 +1507,12 @@
 
 (defn- admin-support-for-pool?
   [client req pool]
-  (let [{:keys [session capabilities]} (.get ^AtomicReference
-                                           (.-admin-support (client-state client)))]
+  (let [{:keys [session capabilities]}
+        (.get ^AtomicReference (.-admin-support (client-state client)))]
     (and session (identical? pool (peek session))
          (= session (admin-session client))
-         (every? #(contains? capabilities %) (:admin-required-capabilities req)))))
+         (every? #(contains? capabilities %)
+                 (:admin-required-capabilities req)))))
 
 (defn- ensure-admin-support!
   [client req]
@@ -1448,23 +1520,25 @@
     (if (and (instance? Client client)
              (admin-support-for-pool? client req (get-pool client)))
       true
-      (let [session (admin-session client)
-            db-name (or (:db-name req) (first (:args req)))
-            response (request client {:type :admin-status :args [db-name {:runtime? false}]
+      (let [session  (admin-session client)
+            db-name  (or (:db-name req) (first (:args req)))
+            response (request client {:type     :admin-status
+                                      :args     [db-name {:runtime? false}]
                                       :writing? false})
-            result (:result response)]
+            result   (:result response)]
         (when (and (= :error-response (:type response))
                    (not (s/includes? (or (:message response) "")
                                      "Unknown message type :admin-status")))
           (raise (:message response)
-                 {:error (get-in response [:err-data :error])
-                  :err-data (:err-data response) :server-message (:message response)}))
+                 {:error          (get-in response [:err-data :error])
+                  :err-data       (:err-data response)
+                  :server-message (:message response)}))
         (when-not (and (= :command-complete (:type response))
                        (set? (:admin-capabilities result))
                        (every? #(contains? (:admin-capabilities result) %)
                                (:admin-required-capabilities req)))
           (raise "Server does not support the required administration capabilities"
-                 {:error :admin/unsupported-server
+                 {:error    :admin/unsupported-server
                   :required (:admin-required-capabilities req)}))
         (remember-admin-support! client session result)
         (if (and session (not= session (admin-session client))) (recur) true)))))
@@ -1484,22 +1558,26 @@
    (let [cache-options (merge (.get ^AtomicReference
                                     (.-read-cache-options (client-state client)))
                               (:client-opts opts))
+
          _ (when-let [registry (get-in opts [:runtime-opts :udf-registry])]
              (.put (native-reader-cache client) db-name
                    (udf/native-value-reader registry)))
+
          ;; Runtime handles belong to the caller and must never cross the wire.
          opts (dissoc (or opts (get (.get index-open-options client)
                                     [db-name db-type]))
                       :runtime-opts :client-opts)
          {:keys [type message result err-data]}
-         (request client
-                  (merge maintenance (cond
+         (request
+           client
+           (merge maintenance
+                  (cond
                     (= db-type c/db-store-kv)
                     {:type :open-kv :db-name db-name :opts opts}
                     (= db-type c/db-store-datalog)
                     (cond-> {:type :open :db-name db-name}
-                      schema (assoc :schema schema)
-                      opts   (assoc :opts (assoc opts :db-name db-name))
+                      schema          (assoc :schema schema)
+                      opts            (assoc :opts (assoc opts :db-name db-name))
                       return-db-info? (assoc :return-db-info? true))
                     :else
                     {:type (if (= db-type "index")
@@ -1513,24 +1591,25 @@
      (when (#{c/db-store-kv c/db-store-datalog} db-type)
        (.putIfAbsent (client-read-caches client) db-name
                      (read-cache/read-cache
-                       (or (:read-cache-limit cache-options) (:cache-limit opts) 512)
+                       (or (:read-cache-limit cache-options)
+                           (:cache-limit opts) 512)
                        (:read-cache-check-interval-ms cache-options))))
      (when (#{"engine" "index"} db-type)
        (remember-index-options! client
                                 (if (= db-type "index")
                                   :new-vector-index :new-search-engine)
                                 [db-name opts]))
-     (cache-known-ha-db-endpoints! client db-name
-                                   (concat
-                                     (or (map :endpoint (:ha-members opts)) [])
-                                     (or (map :endpoint
-                                              (get-in result [:opts :ha-members]))
-                                         [])
-                                     (or (:ha-retry-endpoints result) [])
-                                     (when-let [endpoint
-                                                (:ha-authoritative-leader-endpoint
-                                                  result)]
-                                       [endpoint])))
+     (cache-known-ha-db-endpoints!
+       client db-name
+       (concat
+         (or (map :endpoint (:ha-members opts)) [])
+         (or (map :endpoint (get-in result [:opts :ha-members]))
+             [])
+         (or (:ha-retry-endpoints result) [])
+         (when-let [endpoint
+                    (:ha-authoritative-leader-endpoint
+                     result)]
+           [endpoint])))
      (when return-db-info?
        result))))
 
@@ -1592,25 +1671,28 @@
          host      (.getHost uri)
          port      (parse-port uri)
          client-id (authenticate host port username password time-out)
-         pool      (new-connectionpool host port client-id pool-size time-out wire-options)]
+         pool      (new-connectionpool host port client-id pool-size time-out
+                                       wire-options)]
      (initialize-client!
        pool
        #(->Client username password host port pool-size time-out client-id pool)
        (fn [client]
          (.set ^AtomicReference (.-read-cache-options (client-state client))
-               (select-keys opts [:read-cache-limit :read-cache-check-interval-ms]))
+               (select-keys opts [:read-cache-limit
+                                  :read-cache-check-interval-ms]))
          (set-client-ha-write-retry-settings! client time-out opts))))))
 
 (defn ^:no-doc wire-client-options
   "Connection policy expressed as client options, for derived clients."
   [client]
   (when (instance? Client client)
-    (let [opts (pool-wire-options (get-pool client))
+    (let [opts    (pool-wire-options (get-pool client))
           maximum (p/message-size-limit opts)]
       (cond-> {:wire-compression (or (:compression opts) :none)
                :wire-compression-threshold (:compression-threshold opts)
                :wire-compression-level (:compression-level opts)}
-        (not= maximum (p/message-size-limit nil)) (assoc :max-message-size maximum)))))
+        (not= maximum (p/message-size-limit nil))
+        (assoc :max-message-size maximum)))))
 
 (defn close-client
   "Close a remote client and release its connection pool. Safe to call more
@@ -1754,16 +1836,16 @@
          (not (some #(= endpoint %) endpoints)))
     (conj endpoint)))
 
-(defn- ^ConcurrentHashMap known-ha-db-endpoint-cache
-  [client]
+(defn- known-ha-db-endpoint-cache
+  ^ConcurrentHashMap [client]
   (locking ha-known-db-endpoints
     (or (.get ha-known-db-endpoints client)
         (let [cache (ConcurrentHashMap.)]
           (.put ha-known-db-endpoints client cache)
           cache))))
 
-(defn- ^ConcurrentHashMap preferred-ha-read-endpoint-cache
-  [client]
+(defn- preferred-ha-read-endpoint-cache
+  ^ConcurrentHashMap [client]
   (.-read-endpoints (client-state client)))
 
 (defn- known-ha-db-endpoints
@@ -1807,7 +1889,8 @@
   (when (and client (string? db-name))
     (if (and (string? endpoint) (not (s/blank? endpoint)))
       (.put (preferred-ha-read-endpoint-cache client) db-name endpoint)
-      (when-let [^ConcurrentHashMap cache (preferred-ha-read-endpoint-cache client)]
+      (when-let [^ConcurrentHashMap cache
+                 (preferred-ha-read-endpoint-cache client)]
         (.remove cache db-name))))
   client)
 
@@ -1931,8 +2014,9 @@
   [{:keys [username password pool-size time-out wire-options]
     :as   retry-context} host port]
   (let [client-id (authenticate host port username password time-out)
-        pool      (new-connectionpool host port client-id pool-size time-out
-                                      (or wire-options (p/client-wire-opts nil)))]
+        pool      (new-connectionpool
+                    host port client-id pool-size time-out
+                    (or wire-options (p/client-wire-opts nil)))]
     (-> (->Client username password host port pool-size time-out
                   client-id pool)
         (inherit-native-readers! (:client retry-context))
@@ -2038,8 +2122,8 @@
       (when (string? db-name)
         [db-name db-type]))))
 
-(defn- ^java.util.Set retry-client-open-target-set
-  [retry-client]
+(defn- retry-client-open-target-set
+  ^Set [retry-client]
   (locking ha-retry-open-targets
     (or (.get ha-retry-open-targets retry-client)
         (let [targets (Collections/newSetFromMap (ConcurrentHashMap.))]
@@ -2069,12 +2153,13 @@
   (when (and (instance? Client client)
              (some? (get-pool client))
              (disconnected? client))
-    (raise "This client is closed" {:client-id (get-id client)
-                                    :error :client/closed
-                                    :termination-reason :client-disconnected})))
+    (raise "This client is closed"
+           {:client-id          (get-id client)
+            :error              :client/closed
+            :termination-reason :client-disconnected})))
 
-(defn- ^ConcurrentHashMap retry-client-cache
-  [client]
+(defn- retry-client-cache
+  ^ConcurrentHashMap [client]
   (locking client
     (check-retry-parent-open! client)
     (locking ha-retry-clients
@@ -2137,20 +2222,16 @@
       (when-let [retry-client (.remove cache endpoint)]
         (safe-disconnect-retry-client! retry-client disconnect-fn)))))
 
-(defn- disconnect-retry-clients!
-  [client disconnect-fn]
-  (when-let [cache (.remove ha-retry-clients client)]
-    (doseq [retry-client (.values ^ConcurrentHashMap cache)]
-      (safe-disconnect-retry-client! retry-client disconnect-fn))
-    (.clear ^ConcurrentHashMap cache)))
-
 (defn- prepare-retry-client
   [req retry-context host port disconnect-fn new-client-fn]
-  (let [endpoint (endpoint-key host port)
-        base-client (:client retry-context)
-        state (when base-client (client-state base-client))
-        ^ConcurrentHashMap pending (when state (.-creating ^ClientState state))]
-    (cr/with-budget (cr/budget (or (:time-out retry-context) c/default-connection-timeout)
+  (let [endpoint                   (endpoint-key host port)
+        base-client                (:client retry-context)
+        state                      (when base-client
+                                     (client-state base-client))
+        ^ConcurrentHashMap pending (when state
+                                     (.-creating ^ClientState state))]
+    (cr/with-budget (cr/budget (or (:time-out retry-context)
+                                   c/default-connection-timeout)
                                0 (when state (.-closed ^ClientState state)) req)
       (loop []
         (cr/check! :endpoint-creation)
@@ -2161,7 +2242,8 @@
                   (let [cached (cached-retry-client base-client endpoint)]
                     (cond
                       (and cached
-                           (not (retry-client-timeout-mismatch? cached retry-context))
+                           (not (retry-client-timeout-mismatch?
+                                  cached retry-context))
                            (not (retry-client-disconnected? cached)))
                       [:cached cached]
                       (.get pending endpoint) [:wait (.get pending endpoint)]
@@ -2173,8 +2255,10 @@
                 [:owner (recovery-attempt nil) nil])]
           (case kind
             :cached
-            {:client (ensure-retry-client-open! value req) :cached? true
-             :endpoint endpoint :base-client base-client}
+            {:client      (ensure-retry-client-open! value req)
+             :cached?     true
+             :endpoint    endpoint
+             :base-client base-client}
 
             :wait
             (do
@@ -2187,8 +2271,8 @@
                       (cond-> cr/*transport-owners*
                         base-client (conj (:transport-owner value)))]
               (let [candidate (volatile! nil)
-                    failure (volatile! nil)
-                    result (volatile! nil)]
+                    failure   (volatile! nil)
+                    result    (volatile! nil)]
                 (try
                   (when base-client
                     (evict-retry-client! base-client endpoint disconnect-fn))
@@ -2202,16 +2286,20 @@
                       (locking base-client
                         (check-retry-parent-open! base-client)
                         (cr/check! :endpoint-publication)
-                        (when-not (and (identical? observed-pool
-                                                    (when (satisfies? IClient base-client)
-                                                      (get-pool base-client)))
-                                       (identical? value (.get pending endpoint)))
-                          (raise "Recovery was superseded" {:error :client/stale-recovery}))
+                        (when-not (and
+                                    (identical?
+                                      observed-pool
+                                      (when (satisfies? IClient base-client)
+                                        (get-pool base-client)))
+                                    (identical? value (.get pending endpoint)))
+                          (raise "Recovery was superseded"
+                                 {:error :client/stale-recovery}))
                         (cache-retry-client! base-client endpoint created)
-                        (when-let [^Set resources (get-in value [:transport-owner :resources])]
+                        (when-let [^Set resources
+                                   (get-in value [:transport-owner :resources])]
                           (.clear resources))))
                     (vreset! candidate nil)
-                    {:client created :cached? (some? base-client)
+                    {:client   created  :cached?     (some? base-client)
                      :endpoint endpoint :base-client base-client})
                   (catch Throwable t
                     (vreset! failure t)
@@ -2221,9 +2309,10 @@
                     (try
                       (when-let [created @candidate]
                         (clear-retry-client-open-targets! created)
-                        (let [dispose! #(if (instance? IClientInternals created)
-                                          (.disposeClient ^IClientInternals created)
-                                          (disconnect-fn created))]
+                        (let [dispose!
+                              #(if (instance? IClientInternals created)
+                                 (.disposeClient ^IClientInternals created)
+                                 (disconnect-fn created))]
                           (if-let [t @failure]
                             (cleanup-after-failure! t dispose!)
                             (dispose!))))
@@ -2246,13 +2335,14 @@
               (request-fn client req)]
           (cr/response! req response)
           (if (= type :error-response)
-            {:kind :error
-             :message message
+            {:kind     :error
+             :message  message
              :err-data err-data}
-            {:kind :success
+            {:kind   :success
              ;; Copy-out transaction metadata lives outside :result. Decode
              ;; it before the retry API discards the response envelope.
-             :result (if (#{:tx-data :tx-data+db-info :tx-data-ack :tx-data-prepared} (:type req))
+             :result (if (#{:tx-data :tx-data+db-info :tx-data-ack
+                            :tx-data-prepared} (:type req))
                        (decode-tx-response response)
                        result)}))
         (catch Exception e
@@ -2270,139 +2360,148 @@
     (catch Exception e
       (cr/rethrow-interrupted! e)
       (when (or (nv/decoding-error? e) (write-indeterminate? e)) (throw e))
-      {:kind :exception
+      {:kind      :exception
        :exception e})))
 
 (defn- retry-ha-write-request*
   ([req message err-data retry-context request-fn disconnect-fn new-client-fn]
    (retry-ha-write-request*
-    req
-    message
-    err-data
-    retry-context
-    request-fn
-    disconnect-fn
-    new-client-fn
-    (constantly nil)))
+     req
+     message
+     err-data
+     retry-context
+     request-fn
+     disconnect-fn
+     new-client-fn
+     (constantly nil)))
   ([req message err-data retry-context request-fn disconnect-fn new-client-fn
     on-success-endpoint!]
-   (let [budget (cr/current)
-         self-key (endpoint-key (:host retry-context) (:port retry-context))
-         _ (cr/enter-ha!)
-         local-deadline (+ (System/nanoTime)
-                           (* 1000000 (long (or (:ha-write-retry-timeout-ms retry-context)
-                                               (derived-default-ha-write-retry-timeout-ms
-                                                 (:time-out retry-context))))))
-         deadline-ns (if budget (min local-deadline (cr/deadline)) local-deadline)
+   (let [budget      (cr/current)
+         self-key    (endpoint-key (:host retry-context) (:port retry-context))
+         _           (cr/enter-ha!)
+         local-deadline
+         (+ (System/nanoTime)
+            (* 1000000
+               (long (or (:ha-write-retry-timeout-ms retry-context)
+                         (derived-default-ha-write-retry-timeout-ms
+                           (:time-out retry-context))))))
+         deadline-ns (if budget
+                       (min local-deadline (cr/deadline))
+                       local-deadline)
          [pending _]
          (collect-ha-retry-endpoints
-          #{self-key}
-          (:ha-retry-endpoints err-data))
+           #{self-key}
+           (:ha-retry-endpoints err-data))
          [round-order seen]
          (collect-ha-retry-endpoints
-          #{}
-          (append-ha-retry-endpoint
-           (:ha-retry-endpoints err-data)
-           self-key))]
+           #{}
+           (append-ha-retry-endpoint
+             (:ha-retry-endpoints err-data)
+             self-key))]
      (binding [cr/*stage-deadline* (if cr/*stage-deadline*
-                                     (min deadline-ns (long cr/*stage-deadline*))
+                                     (min deadline-ns
+                                          (long cr/*stage-deadline*))
                                      deadline-ns)]
-      (loop [round        1
-            remaining    pending
-            round-order  round-order
-            seen         seen
-            round-retry-after-ms
-            (merge-ha-retry-after-ms nil err-data)
-            last-message message
-            last-err     err-data
-            attempts     []]
-       (cr/check! :ha-retry)
-       (when-let [client (:client retry-context)]
-         (check-retry-parent-open! client))
-       (if-let [{:keys [endpoint host port]} (first remaining)]
-         (let [remaining-ms (quot (+ 999999 (- deadline-ns (System/nanoTime))) 1000000)]
-           (if (<= remaining-ms 0)
-             (raise-normal-request-error
-              req last-message last-err
-              {:ha-retry-attempts attempts
-               :ha-retry-rounds round})
-             (let [attempt-context
-                   (if budget retry-context
-                       (retry-context-with-attempt-timeout retry-context remaining-ms))
-                   outcome
-                   (attempt-ha-endpoint-request
-                    req attempt-context host port
-                    request-fn disconnect-fn new-client-fn)]
-               (cond
-                 (= :success (:kind outcome))
-                 (do
-                   (on-success-endpoint! endpoint)
-                   (:result outcome))
+       (loop [round        1
+              remaining    pending
+              round-order  round-order
+              seen         seen
+              round-retry-after-ms
+              (merge-ha-retry-after-ms nil err-data)
+              last-message message
+              last-err     err-data
+              attempts     []]
+         (cr/check! :ha-retry)
+         (when-let [client (:client retry-context)]
+           (check-retry-parent-open! client))
+         (if-let [{:keys [endpoint host port]} (first remaining)]
+           (let [remaining-ms (quot (+ 999999 (- deadline-ns (System/nanoTime)))
+                                    1000000)]
+             (if (<= remaining-ms 0)
+               (raise-normal-request-error
+                 req last-message last-err
+                 {:ha-retry-attempts attempts
+                  :ha-retry-rounds   round})
+               (let [attempt-context
+                     (if budget
+                       retry-context
+                       (retry-context-with-attempt-timeout
+                         retry-context remaining-ms))
+                     outcome
+                     (attempt-ha-endpoint-request
+                       req attempt-context host port
+                       request-fn disconnect-fn new-client-fn)]
+                 (cond
+                   (= :success (:kind outcome))
+                   (do
+                     (on-success-endpoint! endpoint)
+                     (:result outcome))
 
-                 (= :exception (:kind outcome))
-                 (recur round
-                        (rest remaining)
+                   (= :exception (:kind outcome))
+                   (recur round
+                          (rest remaining)
+                          round-order
+                          seen
+                          round-retry-after-ms
+                          last-message
+                          last-err
+                          (conj attempts
+                                {:endpoint endpoint
+                                 :type     :exception
+                                 :message  (ex-message (:exception outcome))}))
+
+                   :else
+                   (let [retry-err     (:err-data outcome)
+                         retry-message (:message outcome)]
+                     (if (retryable-ha-reject? retry-err)
+                       (let [[extra seen']
+                             (collect-ha-retry-endpoints
+                               seen
+                               (:ha-retry-endpoints retry-err))
+                             round-order'
+                             (into round-order extra)]
+                         (recur round
+                                (concat (rest remaining) extra)
+                                round-order'
+                                seen'
+                                (merge-ha-retry-after-ms
+                                  round-retry-after-ms retry-err)
+                                retry-message
+                                retry-err
+                                (conj attempts
+                                      {:endpoint endpoint
+                                       :type     :error-response
+                                       :reason   (:reason retry-err)})))
+                       (raise-normal-request-error
+                         req retry-message retry-err
+                         {:ha-retry-attempts
+                          (conj attempts
+                                {:endpoint endpoint
+                                 :type     :error-response
+                                 :reason   (:reason retry-err)})})))))))
+           (let [remaining-ms (quot (+ 999999 (- deadline-ns (System/nanoTime)))
+                                    1000000)]
+             (if (or (empty? round-order)
+                     (<= remaining-ms 0))
+               (raise-normal-request-error
+                 req last-message last-err
+                 {:ha-retry-attempts attempts
+                  :ha-retry-rounds   round})
+               (do
+                 (let [retry-delay-ms
+                       (long
+                         (next-ha-write-retry-round-delay-ms
+                           retry-context remaining-ms round-retry-after-ms))]
+                   (when (pos? ^long retry-delay-ms)
+                     (Thread/sleep ^long retry-delay-ms)))
+                 (recur (inc round)
+                        round-order
                         round-order
                         seen
-                        round-retry-after-ms
+                        0
                         last-message
                         last-err
-                        (conj attempts
-                              {:endpoint endpoint
-                               :type :exception
-                               :message (ex-message (:exception outcome))}))
-
-                 :else
-                 (let [retry-err     (:err-data outcome)
-                       retry-message (:message outcome)]
-                   (if (retryable-ha-reject? retry-err)
-                     (let [[extra seen']
-                           (collect-ha-retry-endpoints
-                            seen
-                            (:ha-retry-endpoints retry-err))
-                           round-order'
-                           (into round-order extra)]
-                       (recur round
-                              (concat (rest remaining) extra)
-                              round-order'
-                              seen'
-                              (merge-ha-retry-after-ms
-                               round-retry-after-ms retry-err)
-                              retry-message
-                              retry-err
-                              (conj attempts
-                                    {:endpoint endpoint
-                                     :type :error-response
-                                     :reason (:reason retry-err)})))
-                     (raise-normal-request-error
-                      req retry-message retry-err
-                      {:ha-retry-attempts
-                       (conj attempts
-                             {:endpoint endpoint
-                              :type :error-response
-                              :reason (:reason retry-err)})})))))))
-         (let [remaining-ms (quot (+ 999999 (- deadline-ns (System/nanoTime))) 1000000)]
-           (if (or (empty? round-order)
-                   (<= remaining-ms 0))
-             (raise-normal-request-error
-              req last-message last-err
-              {:ha-retry-attempts attempts
-               :ha-retry-rounds round})
-             (do
-               (let [retry-delay-ms
-                     (long
-                      (next-ha-write-retry-round-delay-ms
-                       retry-context remaining-ms round-retry-after-ms))]
-                 (when (pos? ^long retry-delay-ms)
-                   (Thread/sleep ^long retry-delay-ms)))
-               (recur (inc round)
-                      round-order
-                      round-order
-                      seen
-                      0
-                      last-message
-                      last-err
-                      attempts))))))))))
+                        attempts))))))))))
 
 (defn- ^:redef try-preferred-ha-write-request*
   [client req retry-context request-fn disconnect-fn new-client-fn retry-fn]
@@ -2468,21 +2567,23 @@
   (when (or (nv/decoding-error? throwable) (write-indeterminate? throwable))
     (throw throwable))
   (when-let [retry-context (client-retry-context client)]
-    (let [self-endpoint (endpoint-key (:host retry-context) (:port retry-context))
+    (let [self-endpoint   (endpoint-key (:host retry-context)
+                                        (:port retry-context))
           retry-endpoints (->> known-endpoints
                                (remove #(= self-endpoint %))
                                vec)]
       (when (seq retry-endpoints)
         (let [retry-result
               (#'retry-ha-write-request*
-               req
-               (or (ex-message throwable) "HA write target became unavailable")
-               {:error :ha/write-rejected
-                :reason :endpoint-unreachable
-                :retryable? true
-                :ha-retry-endpoints retry-endpoints}
-               retry-context request-fn disconnect #'new-client-for-endpoint
-               #(#'set-preferred-ha-endpoint! client %))]
+                req
+                (or (ex-message throwable)
+                    "HA write target became unavailable")
+                {:error              :ha/write-rejected
+                 :reason             :endpoint-unreachable
+                 :retryable?         true
+                 :ha-retry-endpoints retry-endpoints}
+                retry-context request-fn disconnect #'new-client-for-endpoint
+                #(#'set-preferred-ha-endpoint! client %))]
           (cond-> {:type :command-complete :result retry-result}
             (map? retry-result)
             (merge (select-keys retry-result [:db-info :new-attributes]))))))))
@@ -2611,25 +2712,26 @@
   ([client call args writing?]
    (normal-request-impl client call args writing? nil))
   ([client call args writing? ^Request prepared-request]
-   (let [write-route?        (or writing? (cmd/ha-write? call))
-         read-route?         (and (not writing?) (cmd/read-only? call))
-         read-min-tx         (when (and read-route?
+   (let [write-route?       (or writing? (cmd/ha-write? call))
+         read-route?        (and (not writing?) (cmd/read-only? call))
+         read-min-tx        (when (and read-route?
                                        (integer? *ha-read-min-tx*))
                               (long *ha-read-min-tx*))
-         req                 (cond-> {:type call
-                                      :args args
-                                      :writing? writing?}
-                               prepared-request
-                               (with-meta (.-metadata prepared-request))
-                               read-min-tx
-                               (assoc :ha-read-min-tx read-min-tx))
-         db-name             (request-db-name req)
-         read-routing-context (when (and read-route? db-name
-                                         (preferred-ha-read-endpoint client db-name))
-                                (client-routing-context client))
-         routing-context     (and write-route? (client-routing-context client))
-         retry-context       (and write-route? (client-retry-context client))
-         preferred-endpoint  (and write-route?
+         req                (cond-> {:type call
+                                     :args args
+                                     :writing? writing?}
+                              prepared-request
+                              (with-meta (.-metadata prepared-request))
+                              read-min-tx
+                              (assoc :ha-read-min-tx read-min-tx))
+         db-name            (request-db-name req)
+         read-routing-context
+         (when (and read-route? db-name
+                    (preferred-ha-read-endpoint client db-name))
+           (client-routing-context client))
+         routing-context    (and write-route? (client-routing-context client))
+         retry-context      (and write-route? (client-retry-context client))
+         preferred-endpoint (and write-route?
                                  (not retry-context)
                                  (read-preferred-ha-endpoint client))
          preferred-read-attempt
@@ -2641,15 +2743,15 @@
              request
              disconnect
              new-client-for-endpoint))
-         preferred-attempt   (when retry-context
-                               (try-preferred-ha-write-request*
-                                 client
-                                 req
-                                 retry-context
-                                 request
-                                 disconnect
-                                 new-client-for-endpoint
-                                 retry-ha-write-request))]
+         preferred-attempt  (when retry-context
+                              (try-preferred-ha-write-request*
+                                client
+                                req
+                                retry-context
+                                request
+                                disconnect
+                                new-client-for-endpoint
+                                retry-ha-write-request))]
      (cond
        (:handled? preferred-read-attempt)
        (:result preferred-read-attempt)
@@ -2658,40 +2760,40 @@
        (:result preferred-attempt)
 
        (and preferred-endpoint routing-context)
-         (let [{:keys [host port]} (parse-ha-endpoint preferred-endpoint)
-               outcome (and host port
-                            (attempt-ha-endpoint-request
-                              req
-                              routing-context
-                              host
-                              port
-                              request
-                              disconnect
-                              new-client-for-endpoint))]
-           (case (:kind outcome)
-             :success
-             (:result outcome)
+       (let [{:keys [host port]} (parse-ha-endpoint preferred-endpoint)
+             outcome             (and host port
+                                      (attempt-ha-endpoint-request
+                                        req
+                                        routing-context
+                                        host
+                                        port
+                                        request
+                                        disconnect
+                                        new-client-for-endpoint))]
+         (case (:kind outcome)
+           :success
+           (:result outcome)
 
-             :error
-             (raise-normal-request-error
-               req
-               (:message outcome)
-               (:err-data outcome)
-               {:ha-pinned-endpoint preferred-endpoint})
+           :error
+           (raise-normal-request-error
+             req
+             (:message outcome)
+             (:err-data outcome)
+             {:ha-pinned-endpoint preferred-endpoint})
 
-             :exception
-             (raise-normal-request-error
-               req
-               (or (some-> outcome :exception ex-message)
-                   "Pinned HA request failed")
-               {:error :ha/pinned-request-failed
-                :endpoint preferred-endpoint}
-               nil)
+           :exception
+           (raise-normal-request-error
+             req
+             (or (some-> outcome :exception ex-message)
+                 "Pinned HA request failed")
+             {:error    :ha/pinned-request-failed
+              :endpoint preferred-endpoint}
+             nil)
 
-             (let [{:keys [type message result err-data]} (request client req)]
-               (if (= type :error-response)
-                 (raise-normal-request-error req message err-data nil)
-                 result))))
+           (let [{:keys [type message result err-data]} (request client req)]
+             (if (= type :error-response)
+               (raise-normal-request-error req message err-data nil)
+               result))))
 
        :else
        (try
@@ -2737,15 +2839,20 @@
   ([client call args writing? prepared-request]
    (with-request client {:type call :args args :writing? writing?}
      (cr/check! :request)
-     (let [cache (when (and (not writing?) (read-cache/cacheable-call? call args)
-                            ;; Receiver bindings can change without a storage commit.
-                            (not (native-reader-bound? client (first args))))
-                   (request-read-cache client (first args)))
-           execute #(normal-request-impl client call args writing? prepared-request)]
+     (let [cache   (when (and
+                           (not writing?)
+                           (read-cache/cacheable-call? call args)
+                           ;; Receiver bindings can change without storage
+                           ;; commit.
+                           (not (native-reader-bound? client (first args))))
+                     (request-read-cache client (first args)))
+           execute #(normal-request-impl client call args writing?
+                                         prepared-request)]
        (if (and cache (not (disconnected? client)))
          (read-cache/read-result
            cache [call args] c/*remote-db-last-modified-check-interval-ms*
-           #(normal-request-impl client :kv-read-cache-token [(first args)] false)
+           #(normal-request-impl client :kv-read-cache-token [(first args)]
+                                 false)
            execute)
          (execute))))))
 
@@ -2857,12 +2964,13 @@
   ([client call args]
    (endpoint-request client {:type call :args args :writing? false}))
   ([client req]
-   (let [session (admin-session client)
+   (let [session                                (admin-session client)
          {:keys [type message result err-data]} (request client req)]
      (if (= type :error-response)
        (raise-normal-request-error req message err-data nil)
        (do
-         (when (= :admin-status (:type req)) (remember-admin-support! client session result))
+         (when (= :admin-status (:type req))
+           (remember-admin-support! client session result))
          result)))))
 
 (defn admin-status
@@ -2877,8 +2985,11 @@
   identity through retries and existing-only opens. Capability discovery has its
   own initial budget; session rechecks share the maintenance request's budget."
   [client {:keys [db-name db-id db-type]} {:keys [dry-run?] :as opts}]
-  (let [req {:type :gc-txlog-segments! :args [db-name nil opts] :writing? false
-             :expected-db-id db-id :expected-db-type db-type
+  (let [req {:type                        :gc-txlog-segments!
+             :args                        [db-name nil opts]
+             :writing?                    false
+             :expected-db-id              db-id
+             :expected-db-type            db-type
              :admin-required-capabilities (cond-> #{:guarded-maintenance}
                                             dry-run? (conj :wal-gc-dry-run))}]
     (ensure-admin-support! client req)
@@ -2886,8 +2997,10 @@
       client req
       #(try (endpoint-request client req)
             (catch Exception e
-              (throw (ex-info (ex-message e)
-                              (assoc (ex-data e) :admin/maintenance-sent? (cr/exchanged?)) e)))))))
+              (throw
+                (ex-info (ex-message e)
+                         (assoc (ex-data e) :admin/maintenance-sent?
+                                (cr/exchanged?)) e)))))))
 
 (defn copy-to-file
   "Receive an LMDB payload into an explicit incomplete file using bounded memory.
@@ -2902,53 +3015,70 @@
   :standalone? requires guarded standalone-copy support before any copy request."
   ([client db-name file] (copy-to-file client db-name file {}))
   ([client db-name file {:keys [compact? writing? standalone?] :as opts}]
-   (let [req (cond-> (merge (select-keys opts [:expected-db-id :expected-db-type
-                                             :admin-required-capabilities])
-                            {:type :copy :mode :request :writing? (boolean writing?)
-                             :args [(u/lisp-case db-name) (boolean compact?)]})
-               standalone? (assoc :standalone? true
-                                  :admin-required-capabilities #{:guarded-maintenance :standalone-copy}))
+   (let [req
+         (cond->
+             (merge (select-keys opts [:expected-db-id :expected-db-type
+                                       :admin-required-capabilities])
+                    {:type :copy :mode :request :writing? (boolean writing?)
+                     :args [(u/lisp-case db-name) (boolean compact?)]})
+           standalone? (assoc :standalone? true
+                              :admin-required-capabilities
+                              #{:guarded-maintenance :standalone-copy}))
          file (.toAbsolutePath (file-copy/path file))
-         version-file (if (contains? opts :version-file) (:version-file opts)
-                          (.resolve (.getParent file) ^String c/version-file-name))]
-     (when (:admin-required-capabilities req) (ensure-admin-support! client req))
+         version-file
+         (if (contains? opts :version-file)
+           (:version-file opts)
+           (.resolve (.getParent file) ^String c/version-file-name))]
+     (when (:admin-required-capabilities req)
+       (ensure-admin-support! client req))
      (call-with-request
        client req
        (fn []
          (cr/check! :copy-open-sink)
-         (let [receiver (file-copy/receiver file (cond-> opts standalone? (assoc :require-binary? true)))]
+         (let [receiver (file-copy/receiver
+                          file (cond-> opts
+                                 standalone? (assoc :require-binary? true)))]
            (try
              (let [response (binding [file-copy/*receiver* receiver]
                               (request client req))]
                (when (= :error-response (:type response))
-                 (raise-normal-request-error req (:message response) (:err-data response) nil))
-               (when-not (and (= :command-complete (:type response)) (file-copy/completed? receiver))
-                 (throw (ex-info "Client did not complete file reception" {:error :copy/incomplete})))
+                 (raise-normal-request-error req (:message response)
+                                             (:err-data response) nil))
+               (when-not (and (= :command-complete (:type response))
+                              (file-copy/completed? receiver))
+                 (throw (ex-info "Client did not complete file reception"
+                                 {:error :copy/incomplete})))
                (when version-file
                  (cr/check! :copy-version)
                  (let [version (file-copy/storage-version response)]
                    (file-copy/with-local-io
                      (if standalone?
-                       (Files/writeString (file-copy/path version-file) version
-                         (into-array OpenOption [StandardOpenOption/CREATE StandardOpenOption/WRITE
-                                                 StandardOpenOption/TRUNCATE_EXISTING
-                                                 LinkOption/NOFOLLOW_LINKS]))
+                       (Files/writeString
+                         (file-copy/path version-file) version
+                         (into-array OpenOption
+                                     [StandardOpenOption/CREATE
+                                      StandardOpenOption/WRITE
+                                      StandardOpenOption/TRUNCATE_EXISTING
+                                      LinkOption/NOFOLLOW_LINKS]))
                        (spit (.toFile (file-copy/path version-file)) version)))))
                response)
              (catch Throwable failure
                (cleanup-after-failure! failure #(file-copy/close! receiver))
                (if standalone?
-                 (throw (ex-info (ex-message failure)
-                                 (assoc (ex-data failure) :admin/maintenance-sent? (cr/exchanged?))
-                                 failure))
+                 (throw
+                   (ex-info (ex-message failure)
+                            (assoc (ex-data failure)
+                                   :admin/maintenance-sent? (cr/exchanged?))
+                            failure))
                  (throw failure))))))))))
 
 (defn admin-backup!
   "Receive a guarded standalone copy of the discovered database into an
   incomplete file. Preserve catalog identity through reconnects and opens."
   [client {:keys [db-name db-id db-type]} file]
-  (copy-to-file client db-name file
-                {:standalone? true :expected-db-id db-id :expected-db-type db-type}))
+  (copy-to-file client db-name file {:standalone?      true
+                                     :expected-db-id   db-id
+                                     :expected-db-type db-type}))
 
 (defn assign-role
   "Assign a role to a user. "

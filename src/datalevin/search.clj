@@ -1649,7 +1649,7 @@
     (when (doc-filter doc-ref) doc-ref)))
 
 (defn- add-score
-  [^SearchEngine engine doc-filter [score doc-id :as result]]
+  [^SearchEngine engine doc-filter [score :as result]]
   (when-let [doc-ref (get-doc-ref engine doc-filter result)]
     [doc-ref score]))
 

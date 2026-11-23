@@ -1,18 +1,27 @@
+;;
 ;; Copyright (c) Huahai Yang. All rights reserved.
-;; Distributed under the Eclipse Public License 2.0.
+;; The use and distribution terms for this software are covered by the
+;; Eclipse Public License 2.0 (https://opensource.org/license/epl-2-0)
+;; which can be found in the file LICENSE at the root of this distribution.
+;; By using this software in any fashion, you are agreeing to be bound by
+;; the terms of this license.
+;; You must not remove this notice, or any other, from this software.
+;;
 (ns ^:no-doc datalevin.client.copy
   "Bounded file reception over the existing copy-out framing."
-  (:require [clojure.string :as str]
-            [datalevin.constants :as c]
-            [datalevin.client.request :as cr]
-            [datalevin.util :as u])
-  (:import [java.io File IOException]
-           [java.nio ByteBuffer]
-           [java.nio.channels FileChannel SeekableByteChannel]
-           [java.nio.file Files LinkOption OpenOption Path Paths StandardOpenOption]
-           [java.security MessageDigest]
-           [java.util Base64]
-           [java.util.concurrent.atomic AtomicBoolean]))
+  (:require
+   [clojure.string :as str]
+   [datalevin.constants :as c]
+   [datalevin.client.request :as cr]
+   [datalevin.util :as u])
+  (:import
+   [java.io File IOException Closeable]
+   [java.nio ByteBuffer]
+   [java.nio.channels FileChannel SeekableByteChannel]
+   [java.nio.file Files LinkOption OpenOption Path Paths StandardOpenOption]
+   [java.security MessageDigest]
+   [java.util Base64]
+   [java.util.concurrent.atomic AtomicBoolean]))
 
 (def ^:dynamic *receiver*
   "Caller-owned file sink, local to one synchronous copy request. Never sent on wire."
@@ -52,12 +61,14 @@
 (defn receiver
   [file {:keys [sink-factory require-binary?] :or {sink-factory file-sink}}]
   (let [digest (MessageDigest/getInstance "SHA-256")
-        sink (with-local-io (sink-factory (path file)))]
+        sink   (with-local-io (sink-factory (path file)))]
     (when-not (instance? SeekableByteChannel sink)
-      (when (instance? java.io.Closeable sink) (.close ^java.io.Closeable sink))
-      (throw (ex-info "Copy sink must be a SeekableByteChannel" {:error :copy/invalid-sink})))
+      (when (instance? Closeable sink) (.close ^Closeable sink))
+      (throw (ex-info "Copy sink must be a SeekableByteChannel"
+                      {:error :copy/invalid-sink})))
     (->Receiver sink digest (AtomicBoolean.)
-                (volatile! {:phase :new :bytes 0 :chunks 0 :tail "" :padded? false})
+                (volatile! {:phase   :new :bytes 0 :chunks 0 :tail ""
+                            :padded? false})
                 (boolean require-binary?))))
 
 (defn close!
@@ -84,7 +95,8 @@
       (.truncate sink 0)
       (.position sink 0))
     (.reset ^MessageDigest (:digest receiver))
-    (vreset! (:state receiver) {:phase :waiting-header :bytes 0 :chunks 0 :tail "" :padded? false})))
+    (vreset! (:state receiver) {:phase :waiting-header :bytes   0 :chunks 0
+                                :tail  ""              :padded? false})))
 
 (defn completed? [^Receiver receiver] (= :complete (:phase @(:state receiver))))
 
@@ -100,26 +112,30 @@
       (fail! :copy/missing-storage-version
              "Copy server did not report a storage version" {}))
     (when-not (and (string? version)
-                  (re-matches c/version-regex version)
-                  (every? some? (map parse-long (str/split version #"\."))))
+                   (re-matches c/version-regex version)
+                   (every? some? (map parse-long (str/split version #"\."))))
       (fail! :copy/invalid-storage-version
-             "Copy server reported an invalid storage version" {:storage-version version}))
+             "Copy server reported an invalid storage version"
+             {:storage-version version}))
     version))
 
 (defn- write-bytes!
   [^Receiver receiver ^bytes bytes]
-  (let [buffer (ByteBuffer/wrap bytes)
+  (let [buffer                    (ByteBuffer/wrap bytes)
         ^SeekableByteChannel sink (:sink receiver)
-        ^MessageDigest digest (:digest receiver)]
+        ^MessageDigest digest     (:digest receiver)]
     (loop []
       (when (.hasRemaining buffer)
         (cr/check! :copy-sink-write)
-        (let [offset (.position buffer)
+        (let [offset  (.position buffer)
               written (int (with-local-io (.write sink buffer)))]
-          (when-not (and (pos? written) (= written (- (.position buffer) offset)))
-            (fail! :copy/sink-stalled "Copy sink made no progress" {:written written}))
+          (when-not (and (pos? written)
+                         (= written (- (.position buffer) offset)))
+            (fail! :copy/sink-stalled "Copy sink made no progress"
+                   {:written written}))
           (.update digest bytes offset written)
-          (vswap! (:state receiver) update :bytes #(Math/addExact (long %) (long written)))
+          (vswap! (:state receiver) update
+                  :bytes #(Math/addExact (long %) (long written)))
           (recur))))))
 
 (defn- decode-base64!
@@ -158,24 +174,34 @@
     (decode-base64! receiver (:tail @(:state receiver)))
     (vswap! (:state receiver) assoc :tail ""))
   (let [{written :bytes chunks :chunks} @(:state receiver)
-        checksum (u/hexify (.digest ^MessageDigest (:digest receiver)))
-        expected (:checksum done)
+
+        checksum       (u/hexify (.digest ^MessageDigest (:digest receiver)))
+        expected       (:checksum done)
         expected-bytes (:bytes done)
-        algorithm (or (:checksum-algo done) (:checksum-algo header))]
+        algorithm      (or (:checksum-algo done) (:checksum-algo header))]
     (when (and algorithm (not= :sha-256 algorithm))
-      (fail! :copy/unsupported-checksum "Unsupported copy checksum algorithm" {:checksum-algo algorithm}))
-    (when (and binary? (not (and (= :sha-256 algorithm) (valid-count? expected-bytes) (string? expected)
-                                  (re-matches #"(?i)[0-9a-f]{64}" expected))))
-      (fail! :copy/missing-integrity "Binary copy requires SHA-256 and byte-count metadata" {}))
+      (fail! :copy/unsupported-checksum "Unsupported copy checksum algorithm"
+             {:checksum-algo algorithm}))
+    (when (and binary?
+               (not (and (= :sha-256 algorithm)
+                         (valid-count? expected-bytes) (string? expected)
+                         (re-matches #"(?i)[0-9a-f]{64}" expected))))
+      (fail! :copy/missing-integrity
+             "Binary copy requires SHA-256 and byte-count metadata" {}))
     (when (and (some? expected-bytes)
-               (or (not (valid-count? expected-bytes)) (not= expected-bytes written)))
+               (or (not (valid-count? expected-bytes))
+                   (not= expected-bytes written)))
       (fail! :copy/size-mismatch "Copy size mismatch"
              {:expected-bytes expected-bytes :actual-bytes written}))
-    (when (and expected (or (not (string? expected)) (not (.equalsIgnoreCase ^String checksum expected))))
+    (when (and expected
+               (or (not (string? expected))
+                   (not (.equalsIgnoreCase ^String checksum expected))))
       (fail! :copy/checksum-mismatch "Copy checksum mismatch"
              {:expected-checksum expected :actual-checksum checksum}))
-    (when (and binary? (contains? done :chunks)
-               (or (not (valid-count? (:chunks done))) (not= chunks (:chunks done))))
+    (when (and binary?
+               (contains? done :chunks)
+               (or (not (valid-count? (:chunks done)))
+                   (not= chunks (:chunks done))))
       (fail! :copy/chunk-count-mismatch "Copy chunk count mismatch"
              {:expected-chunks (:chunks done) :actual-chunks chunks}))
     (when (and (some? (:copy-format done))
@@ -190,9 +216,10 @@
     (vswap! (:state receiver) assoc :phase :complete)
     (merge (dissoc header :type :copy-result-type :result)
            (dissoc done :type :result)
-           {:type :command-complete :result nil :bytes written :chunks chunks
-            :checksum-algo :sha-256 :checksum checksum
-            :verified? (boolean (and expected (some? expected-bytes)))})))
+           {:type          :command-complete :result   nil
+            :bytes         written           :chunks   chunks
+            :checksum-algo :sha-256          :checksum checksum
+            :verified?     (boolean (and expected (some? expected-bytes)))})))
 
 (defn receive!
   "Write one decoded frame at a time. No chunk collection is retained. Legacy
@@ -205,10 +232,12 @@
     (cr/check! :copy-header)
     (let [binary? (= :binary-chunks (:copy-format header))]
       (when (and (:copy-format header) (not binary?))
-        (fail! :copy/unsupported-format "Unsupported copy format" {:copy-format (:copy-format header)}))
+        (fail! :copy/unsupported-format "Unsupported copy format"
+               {:copy-format (:copy-format header)}))
       (when (and (:require-binary? receiver)
                  (or (not binary?) (not= :sha-256 (:checksum-algo header))))
-        (fail! :copy/unsupported-format "Copy requires binary chunks with SHA-256" {}))
+        (fail! :copy/unsupported-format "Copy requires binary chunks with SHA-256"
+               {}))
       (when (and (:checksum-algo header) (not= :sha-256 (:checksum-algo header)))
         (fail! :copy/unsupported-checksum "Unsupported copy checksum algorithm"
                {:checksum-algo (:checksum-algo header)}))
@@ -218,7 +247,8 @@
           (if (map? message)
             (if (= :copy-done (:type message))
               (finish! receiver header message binary?)
-              (fail! :copy/server-error "Server error during copy" {:response message}))
+              (fail! :copy/server-error "Server error during copy"
+                     {:response message}))
             (do
               (when-not (sequential? message)
                 (fail! :copy/invalid-chunk "Expected a batch of copy chunks" {}))
@@ -234,5 +264,6 @@
     (catch Throwable failure
       (try (close! receiver)
            (catch Throwable cleanup
-             (when-not (identical? failure cleanup) (.addSuppressed failure cleanup))))
+             (when-not (identical? failure cleanup)
+               (.addSuppressed failure cleanup))))
       (throw failure))))
