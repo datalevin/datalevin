@@ -10,31 +10,34 @@
 (ns ^:no-doc datalevin.db.tx.execute
   "Execute normalized scalar, blind and patch operands against the current writer.
   Raw-form binding lives in tx.bind; ordered/dynamic attempts live in tx.dynamic."
-  (:require [datalevin.constants :as c]
-            [datalevin.datom :as d :refer [datom]]
-            [datalevin.db.tx.compile :as compile]
-            [datalevin.db.tx.common :as txcommon]
-            [datalevin.db.tx.prepare :as txprep]
-            [datalevin.db.tx.plan :as plan]
-            [datalevin.storage :as s]
-            [datalevin.idoc :as idoc]
-            [datalevin.index :as idx]
-            [datalevin.interface :refer [opts]]
-            [datalevin.prepare :as coreprep]
-            [datalevin.validate :as vld])
-  (:import [datalevin.datom Datom]
-           [datalevin.db.tx.plan BlindEntity ScalarEntityRead ScalarSequence]
-           [datalevin.utl QueryKey$EquivSet]
-           [clojure.lang LazilyPersistentVector]
-           [org.eclipse.collections.impl.list.mutable FastList]
-           [org.eclipse.collections.impl.map.mutable.primitive LongObjectHashMap]
-           [org.eclipse.collections.impl.set.sorted.mutable TreeSortedSet]
-           [java.util Arrays HashSet]))
+  (:require
+   [datalevin.constants :as c]
+   [datalevin.datom :as d :refer [datom]]
+   [datalevin.db.tx.compile :as compile]
+   [datalevin.db.tx.common :as txcommon]
+   [datalevin.db.tx.prepare :as txprep]
+   [datalevin.db.tx.plan :as plan]
+   [datalevin.storage :as s]
+   [datalevin.idoc :as idoc]
+   [datalevin.index :as idx]
+   [datalevin.interface :refer [opts]]
+   [datalevin.prepare :as coreprep]
+   [datalevin.validate :as vld])
+  (:import
+   [datalevin.datom Datom]
+   [datalevin.db.tx.plan BlindEntity ScalarEntityRead ScalarSequence]
+   [datalevin.utl QueryKey$EquivSet]
+   [clojure.lang LazilyPersistentVector]
+   [org.eclipse.collections.impl.list.mutable FastList]
+   [org.eclipse.collections.impl.map.mutable.primitive LongObjectHashMap]
+   [org.eclipse.collections.impl.set.sorted.mutable TreeSortedSet]
+   [java.util Arrays HashSet]))
 
 (defn read-scalar-entity
   [store eid ^ScalarEntityRead layout]
-  (first (s/select-entities store [eid] (.-names layout) (.-aids layout)
-                            false idx/avg-buffer->prepared-value)))
+  (first (s/select-entities
+           store [eid] (.-names layout) (.-aids layout)
+           false idx/avg-buffer->prepared-value)))
 
 (defn- read-scalar-update-entity
   [db eid ^ScalarEntityRead layout]
@@ -42,25 +45,27 @@
     (if-let [^LongObjectHashMap pending (txcommon/scalar-pending-index)]
       (if-let [^java.util.HashMap pending (.get pending (long eid))]
         (let [^objects names (.-names layout)
-              ^longs aids (.-aids layout)
-              n (alength names)]
+              ^longs aids    (.-aids layout)
+              n              (alength names)]
           (loop [idx 0 values {} remaining []]
             (if (< idx n)
               (let [attr (aget names idx)]
                 (if-let [^Datom datom (.get pending attr)]
                   (recur (unchecked-inc idx)
-                         (assoc values attr (when (d/datom-added datom) (.-v datom)))
+                         (assoc values attr (when (d/datom-added datom)
+                                              (.-v datom)))
                          remaining)
                   (recur (unchecked-inc idx) values (conj remaining idx))))
               (if (empty? values)
                 (read-scalar-entity store eid layout)
-                (merge (when (seq remaining)
-                         (first (s/select-entities
-                                  store [eid]
-                                  (object-array (map #(aget names %) remaining))
-                                  (long-array (map #(aget aids %) remaining))
-                                  false idx/avg-buffer->prepared-value)))
-                       values)))))
+                (merge
+                  (when (seq remaining)
+                    (first (s/select-entities
+                             store [eid]
+                             (object-array (map #(aget names %) remaining))
+                             (long-array (map #(aget aids %) remaining))
+                             false idx/avg-buffer->prepared-value)))
+                  values)))))
         (read-scalar-entity store eid layout))
       (if (txcommon/resolver-index-active? db)
         (let [^TreeSortedSet eavt (:eavt db)
@@ -70,8 +75,8 @@
           (if (.isEmpty pending)
             (read-scalar-entity store eid layout)
             (let [^objects names (.-names layout)
-                  ^longs aids (.-aids layout)
-                  n (alength names)]
+                  ^longs aids    (.-aids layout)
+                  n              (alength names)]
               (loop [idx 0 values {} remaining []]
                 (if (< idx n)
                   (let [attr (aget names idx)
@@ -85,37 +90,40 @@
                       ;; addition regardless of index sort order. Seek only the
                       ;; requested attributes, avoiding unrelated pending datoms.
                       (recur (unchecked-inc idx)
-                             (assoc values attr (:v (first (filter d/datom-added pending))))
+                             (assoc values attr
+                                    (:v (first (filter d/datom-added pending))))
                              remaining)))
                   (if (empty? values)
                     (read-scalar-entity store eid layout)
-                    (merge (when (seq remaining)
-                             (first (s/select-entities
-                                      store [eid]
-                                      (object-array (map #(aget names %) remaining))
-                                      (long-array (map #(aget aids %) remaining))
-                                      false idx/avg-buffer->prepared-value)))
-                           values)))))))
+                    (merge
+                      (when (seq remaining)
+                        (first (s/select-entities
+                                 store [eid]
+                                 (object-array (map #(aget names %) remaining))
+                                 (long-array (map #(aget aids %) remaining))
+                                 false idx/avg-buffer->prepared-value)))
+                      values)))))))
         (read-scalar-entity store eid layout)))))
 
 (defn- scalar-update-datoms
   [db entries tx-id entry-offset]
   (let [entry-offset (long entry-offset)
-        n (count entries)
-        attr-offset (inc entry-offset)
+        n            (count entries)
+        attr-offset  (inc entry-offset)
         value-offset (+ 2 entry-offset)]
     (if (= n 1)
-      (let [entry (nth entries 0)
-            e (nth entry entry-offset)
-            attr (nth entry attr-offset)
-            value (nth entry value-offset)
+      (let [entry     (nth entries 0)
+            e         (nth entry entry-offset)
+            attr      (nth entry attr-offset)
+            value     (nth entry value-offset)
             old-value (txcommon/preparation-first-v db e attr)]
         (txcommon/emit-transition conj [] e attr old-value value tx-id))
       (if-let [^objects buffer
                (when (and (<= n 16)
                           (instance? datalevin.db.tx.common.ScalarDatomBuffer
                                      txcommon/*batch-prepare*))
-                 (txcommon/acquire-scalar-datom-buffer! txcommon/*batch-prepare* (* 2 n)))]
+                 (txcommon/acquire-scalar-datom-buffer!
+                   txcommon/*batch-prepare* (* 2 n)))]
         (try
           (let [append (fn [out datom]
                          (let [out (long out)]
@@ -123,10 +131,10 @@
                            (unchecked-inc out)))]
             (loop [i 0 out 0]
               (if (< i n)
-                (let [entry (nth entries i)
-                      e (nth entry entry-offset)
-                      attr (nth entry attr-offset)
-                      value (nth entry value-offset)
+                (let [entry     (nth entries i)
+                      e         (nth entry entry-offset)
+                      attr      (nth entry attr-offset)
+                      value     (nth entry value-offset)
                       old-value (txcommon/preparation-first-v db e attr)]
                   (recur (unchecked-inc i)
                          (long (txcommon/emit-transition
@@ -138,16 +146,18 @@
                       (Arrays/copyOf buffer (int out)))))))
           (finally
             (Arrays/fill buffer (int 0) (int (* 2 n)) nil)
-            (txcommon/release-scalar-datom-buffer! txcommon/*batch-prepare* buffer)))
+            (txcommon/release-scalar-datom-buffer!
+              txcommon/*batch-prepare* buffer)))
         (loop [i 0 out (transient [])]
           (if (< i n)
-            (let [entry (nth entries i)
-                  e (nth entry entry-offset)
-                  attr (nth entry attr-offset)
-                  value (nth entry value-offset)
+            (let [entry     (nth entries i)
+                  e         (nth entry entry-offset)
+                  attr      (nth entry attr-offset)
+                  value     (nth entry value-offset)
                   old-value (txcommon/preparation-first-v db e attr)]
               (recur (unchecked-inc i)
-                     (txcommon/emit-transition conj! out e attr old-value value tx-id)))
+                     (txcommon/emit-transition
+                       conj! out e attr old-value value tx-id)))
             (persistent! out)))))))
 
 (defn scalar-entities-within-bound?
@@ -166,29 +176,30 @@
    (execute-scalar-region db entries layouts tx-id specialize? 0))
   ([db entries layouts tx-id specialize? entry-offset]
    (let [entry-offset (long entry-offset)
-         n (count entries)
-         attr-offset (inc entry-offset)
+         n            (count entries)
+         attr-offset  (inc entry-offset)
          value-offset (+ 2 entry-offset)]
      (if (and specialize? (nil? layouts))
        (scalar-update-datoms db entries tx-id entry-offset)
        (let [old-values
              (reduce-kv
-              (fn [values eid layout]
-                (assoc values eid (read-scalar-update-entity db eid layout)))
-              {} layouts)]
+               (fn [values eid layout]
+                 (assoc values eid (read-scalar-update-entity db eid layout)))
+               {} layouts)]
          (loop [i 0, out (transient [])]
            (if (< i n)
-             (let [entry (nth entries i)
-                   e (nth entry entry-offset)
-                   attr (nth entry attr-offset)
-                   value (nth entry value-offset)
+             (let [entry       (nth entries i)
+                   e           (nth entry entry-offset)
+                   attr        (nth entry attr-offset)
+                   value       (nth entry value-offset)
                    ;; Explicit additions select this loop and retain their
                    ;; supplied transaction ID in the next operand slot.
-                   tx-id (long (or (nth entry (inc value-offset) nil) tx-id))
+                   tx-id       (long (or (nth entry (inc value-offset) nil)
+                                         tx-id))
                    annotations (nth entry (+ value-offset 2) nil)
-                   old-value (if (contains? layouts e)
-                               (get (get old-values e) attr)
-                               (txcommon/preparation-first-v db e attr))]
+                   old-value   (if (contains? layouts e)
+                                 (get (get old-values e) attr)
+                                 (txcommon/preparation-first-v db e attr))]
                (recur (unchecked-inc i)
                       (txcommon/emit-transition
                         conj! out e attr old-value value tx-id annotations)))
@@ -202,57 +213,81 @@
   ([report operands tx-id]
    (execute-scalar-sequence report operands tx-id txcommon/preparation-first-v))
   ([report ^ScalarSequence operands tx-id read-old]
-  (let [entries (.-entries operands) ^ints slots (.-slots operands)
-        values (object-array (int (.-slot-count operands)))
-        initialized (boolean-array (alength values)) db (:db-after report)]
-    (loop [i 0 out (transient [])]
-      (if (< i (count entries))
-        (let [entry (nth entries i) e (nth entry 0) attr (nth entry 1)
-              value (nth entry 2) slot (aget slots i)
-              old (if (aget initialized slot) (aget values slot)
-                      (read-old db e attr))
-              before (count out)
-              out (txcommon/emit-transition conj! out e attr old value
-                    (long (or (nth entry 3 nil) tx-id)) (nth entry 4 nil))]
-          ;; Retain physical old-value references on a redundant addition.
-          (aset values slot (if (= before (count out)) old value))
-          (aset-boolean initialized slot true)
-          (recur (unchecked-inc i) out))
-        (assoc report :db-after (assoc db :max-tx tx-id) :tx-data (persistent! out)
-                      :tempids {:db/current-tx tx-id}))))))
+   (let [entries     (.-entries operands)
+         ^ints slots (.-slots operands)
+         values      (object-array (int (.-slot-count operands)))
+         initialized (boolean-array (alength values)) db (:db-after report)]
+     (loop [i 0 out (transient [])]
+       (if (< i (count entries))
+         (let [entry  (nth entries i)
+               e      (nth entry 0)
+               attr   (nth entry 1)
+               value  (nth entry 2)
+               slot   (aget slots i)
+               old    (if (aget initialized slot) (aget values slot)
+                          (read-old db e attr))
+               before (count out)
+               out
+               (txcommon/emit-transition
+                 conj! out e attr old value
+                 (long (or (nth entry 3 nil) tx-id)) (nth entry 4 nil))]
+           ;; Retain physical old-value references on a redundant addition.
+           (aset values slot (if (= before (count out)) old value))
+           (aset-boolean initialized slot true)
+           (recur (unchecked-inc i) out))
+         (assoc report :db-after (assoc db :max-tx tx-id)
+                :tx-data (persistent! out)
+                :tempids {:db/current-tx tx-id}))))))
 
 (defn execute-scalar-program
   "Execute typed add/CAS/retract instructions through owned E/A datom slots.
   Initial reads honor the writer's pending view. Forwarded datoms preserve CAS
   diagnostics, giant retraction references and redundant-addition semantics."
   ([report operands tx-id]
-   (execute-scalar-program report operands tx-id txcommon/preparation-first-datom))
+   (execute-scalar-program
+     report operands tx-id txcommon/preparation-first-datom))
   ([report ^ScalarSequence operands tx-id read-old]
-   (let [entries (.-entries operands) ^ints slots (.-slots operands)
-         values (object-array (int (.-slot-count operands)))
-         initialized (boolean-array (alength values)) db (:db-after report)]
+   (let [entries     (.-entries operands)
+         ^ints slots (.-slots operands)
+         values      (object-array (int (.-slot-count operands)))
+         initialized (boolean-array (alength values))
+         db          (:db-after report)]
      (loop [i 0 out (transient [])]
        (if (< i (count entries))
-         (let [[e attr opcode match value tx annotations raw-value] (nth entries i)
-               slot (aget slots i)
-               ^Datom old (if (aget initialized slot) (aget values slot) (read-old db e attr))
-               old-value (idx/datom-prepared-value old)
-               addition? (#{:add :cas} opcode)
+         (let [[e attr opcode match value tx annotations raw-value]
+               (nth entries i)
+               slot       (aget slots i)
+               ^Datom old (if (aget initialized slot)
+                            (aget values slot)
+                            (read-old db e attr))
+               old-value  (idx/datom-prepared-value old)
+               addition?  (#{:add :cas} opcode)
+
                _ (when (= :cas opcode)
-                   (vld/validate-cas-value false e attr match raw-value (when old [old])))
-               before (count out)
-               out (if addition?
-                     (txcommon/emit-transition conj! out e attr old-value value
-                       (long (or tx tx-id)) annotations)
-                     (if (and old (or (= :clear opcode) (nil? match)
-                                     (zero? (long (d/compare-index-values (.-v old) match)))))
-                       (conj! out (idx/retraction e attr old-value tx-id)) out))
+                   (vld/validate-cas-value
+                     false e attr match raw-value (when old [old])))
+
+               before   (count out)
+               out
+               (if addition?
+                 (txcommon/emit-transition
+                   conj! out e attr old-value value (long (or tx tx-id))
+                   annotations)
+                 (if (and old
+                          (or (= :clear opcode)
+                              (nil? match)
+                              (zero? (long (d/compare-index-values (.-v old)
+                                                                   match)))))
+                   (conj! out (idx/retraction e attr old-value tx-id)) out))
                changed? (not= before (count out))]
-           (aset values slot (if changed? (when addition? (nth out (dec (count out)))) old))
+           (aset values slot (if changed?
+                               (when addition? (nth out (dec (count out))))
+                               old))
            (aset-boolean initialized slot true)
            (recur (unchecked-inc i) out))
-         (assoc report :db-after (assoc db :max-tx tx-id) :tx-data (persistent! out)
-                       :tempids {:db/current-tx tx-id}))))))
+         (assoc report :db-after (assoc db :max-tx tx-id)
+                :tx-data (persistent! out)
+                :tempids {:db/current-tx tx-id}))))))
 
 (defn execute-scalar-report
   "Emit already-bound scalar operands into a fresh adapter-owned report.
@@ -262,20 +297,21 @@
    (execute-scalar-report report entries layouts tx-id specialize? 0))
   ([report entries layouts tx-id specialize? entry-offset]
    (when (and (empty? (:tx-data report)) (empty? (:tempids report)))
-     (let [db (:db-after report)
-           tx-data (execute-scalar-region db entries layouts tx-id specialize? entry-offset)]
+     (let [db      (:db-after report)
+           tx-data (execute-scalar-region
+                     db entries layouts tx-id specialize? entry-offset)]
        (assoc report :db-after (assoc db :max-tx tx-id) :tx-data tx-data
-                     :tempids {:db/current-tx tx-id})))))
+              :tempids {:db/current-tx tx-id})))))
 
 (defn execute-blind-inserts
   "Bind normalized new-entity operands and emit datoms without reading raw forms.
   The caller owns the writer, current allocation maxima and epoch validation."
   [report ^FastList entities auto-entity-time?]
   (when (and (empty? (:tx-data report)) (empty? (:tempids report)))
-    (let [db                 (:db-after report)
-          tx-id              (inc (long (:max-tx db)))
-          tx-time            (when auto-entity-time? (System/currentTimeMillis))
-          entity-count       (.size entities)
+    (let [db           (:db-after report)
+          tx-id        (inc (long (:max-tx db)))
+          tx-time      (when auto-entity-time? (System/currentTimeMillis))
+          entity-count (.size entities)
           [tx-data tempids max-eid]
           (loop [i        0
                  tx-data  (transient [])
@@ -283,20 +319,19 @@
                  next-eid (long (:max-eid db))]
             (if (< i entity-count)
               (let [^BlindEntity entity (.get entities i)
-                    eid      (unchecked-inc next-eid)
-                    tempid   (.-tempid entity)
-                    ^FastList attrs (.-attrs entity)
-                    attr-count (.size attrs)
-                    tx-data (cond-> tx-data
-                              auto-entity-time?
-                              (conj! (Datom. eid :db/created-at tx-time
-                                             tx-id 0 nil))
-
-                              auto-entity-time?
-                              (conj! (Datom. eid :db/updated-at tx-time
-                                             tx-id 0 nil)))
+                    eid                 (unchecked-inc next-eid)
+                    tempid              (.-tempid entity)
+                    ^FastList attrs     (.-attrs entity)
+                    attr-count          (.size attrs)
                     tx-data
-                    (loop [j 0
+                    (cond-> tx-data
+                      auto-entity-time?
+                      (conj! (Datom. eid :db/created-at tx-time tx-id 0 nil))
+
+                      auto-entity-time?
+                      (conj! (Datom. eid :db/updated-at tx-time tx-id 0 nil)))
+                    tx-data
+                    (loop [j       0
                            tx-data tx-data]
                       (if (< j attr-count)
                         (recur (+ j 2)
@@ -311,11 +346,12 @@
                               tempids)]
                 (recur (unchecked-inc i) tx-data tempids eid))
               [(persistent! tx-data) (persistent! tempids) next-eid]))
-          tempids            (assoc tempids :db/current-tx tx-id)
-          db-after           (-> db
-                                 (assoc :max-eid max-eid)
-                                 (assoc :max-tx tx-id))
-          result             (assoc report :db-after db-after :tx-data tx-data :tempids tempids)]
+          tempids  (assoc tempids :db/current-tx tx-id)
+          db-after (-> db
+                       (assoc :max-eid max-eid)
+                       (assoc :max-tx tx-id))
+          result   (assoc report :db-after db-after
+                          :tx-data tx-data :tempids tempids)]
       result)))
 
 (defn blind-unique-values-absent?
@@ -332,7 +368,8 @@
 (defn- append-blind-identity-upsert!
   [db ^BlindEntity entity identity-attr eid tx-id layout tx-data]
   (let [^FastList attrs (.-attrs entity)
-        old-values (when layout (read-scalar-entity (:store db) eid layout))]
+        old-values      (when layout
+                          (read-scalar-entity (:store db) eid layout))]
     (loop [i 0 tx-data tx-data]
       (if (< i (.size attrs))
         (let [attr  (.get attrs i)
@@ -343,7 +380,8 @@
                               (get old-values attr)
                               (txcommon/preparation-first-v db eid attr))]
               (recur (+ i 2)
-                     (txcommon/emit-transition conj! tx-data eid attr old-value value tx-id)))))
+                     (txcommon/emit-transition
+                       conj! tx-data eid attr old-value value tx-id)))))
         tx-data))))
 
 (defn execute-blind-identity-upsert
@@ -351,14 +389,16 @@
   batches retain point reads; other callers may supply the existing read layout."
   [report ^BlindEntity entity identity-attr eid layout]
   (when (and (empty? (:tx-data report)) (empty? (:tempids report)))
-    (let [db (:db-after report)
-          tx-id (inc (long (:max-tx db)))
-          layout (when-not (txcommon/resolver-index-active? db) layout)
-          tx-data (persistent! (append-blind-identity-upsert!
-                                 db entity identity-attr eid tx-id layout (transient [])))
-          tempid (.-tempid entity)
-          tempids (cond-> {:db/current-tx tx-id}
-                    (and tempid (not (txprep/auto-tempid? tempid))) (assoc tempid eid))
+    (let [db       (:db-after report)
+          tx-id    (inc (long (:max-tx db)))
+          layout   (when-not (txcommon/resolver-index-active? db) layout)
+          tx-data  (persistent!
+                     (append-blind-identity-upsert!
+                       db entity identity-attr eid tx-id layout (transient [])))
+          tempid   (.-tempid entity)
+          tempids  (cond-> {:db/current-tx tx-id}
+                     (and tempid (not (txprep/auto-tempid? tempid)))
+                     (assoc tempid eid))
           db-after (cond-> (assoc db :max-tx tx-id)
                      (> (long eid) (long (:max-eid db))) (assoc :max-eid eid))]
       (assoc report :db-after db-after :tx-data tx-data :tempids tempids))))
@@ -369,9 +409,9 @@
   an updated fresh report, or nil for ambiguous AVs/owners without changing state."
   [report ^FastList entities ^FastList identity-avs store-schema]
   (when (and (empty? (:tx-data report)) (empty? (:tempids report)))
-    (let [db (:db-after report)
-          seen-avs (QueryKey$EquivSet.)
-          seen-eids (HashSet.)
+    (let [db                    (:db-after report)
+          seen-avs              (QueryKey$EquivSet.)
+          seen-eids             (HashSet.)
           ^FastList resolutions (FastList. (.size entities))
           max-eid
           (loop [i 0 max-eid (long (:max-eid db))]
@@ -379,11 +419,13 @@
               (when-let [[a v :as av]
                          (if identity-avs
                            (.get identity-avs i)
-                           (compile/blind-identity-upsert-av store-schema
-                             (.get entities i)))]
+                           (compile/blind-identity-upsert-av
+                             store-schema (.get entities i)))]
                 (when (.add seen-avs (plan/unique-av-key av))
                   (let [stored-eid (txcommon/av-first-e db a v)
-                        eid (if stored-eid (long stored-eid) (inc max-eid))]
+                        eid        (if stored-eid
+                                     (long stored-eid)
+                                     (inc max-eid))]
                     (when (.add seen-eids eid)
                       (.add resolutions [a eid (some? stored-eid)])
                       (recur (inc i) (if stored-eid max-eid eid))))))
@@ -393,20 +435,21 @@
               [tx-data tempids]
               (loop [i 0 tx-data (transient []) tempids (transient {})]
                 (if (< i (.size entities))
-                  (let [^BlindEntity entity (.get entities i)
+                  (let [^BlindEntity entity         (.get entities i)
                         [identity-attr eid stored?] (.get resolutions i)
-                        ^FastList attrs (.-attrs entity)
-                        tx-data (if stored?
-                                  (append-blind-identity-upsert!
-                                    db entity identity-attr eid tx-id nil tx-data)
-                                  (loop [j 0 tx-data tx-data]
-                                    (if (< j (.size attrs))
-                                      (recur (+ j 2)
-                                             (conj! tx-data
-                                                    (d/datom eid (.get attrs j)
-                                                             (.get attrs (inc j)) tx-id)))
-                                      tx-data)))
-                        tempid (.-tempid entity)]
+                        ^FastList attrs             (.-attrs entity)
+                        tx-data
+                        (if stored?
+                          (append-blind-identity-upsert!
+                            db entity identity-attr eid tx-id nil tx-data)
+                          (loop [j 0 tx-data tx-data]
+                            (if (< j (.size attrs))
+                              (recur (+ j 2)
+                                     (conj! tx-data
+                                            (d/datom eid (.get attrs j)
+                                                     (.get attrs (inc j)) tx-id)))
+                              tx-data)))
+                        tempid                      (.-tempid entity)]
                     (recur (inc i) tx-data
                            (if (and tempid (not (txprep/auto-tempid? tempid)))
                              (assoc! tempids tempid eid) tempids)))
@@ -426,33 +469,38 @@
    (let [{raw-doc :doc paths :paths}
          (idoc/apply-patch (or (idx/logical-value old-doc) {}) operations)
          annotations {:idoc/patch {:paths paths}}
-         entity (or source (with-meta [:db/add e attr raw-doc] annotations))]
+         entity      (or source
+                         (with-meta [:db/add e attr raw-doc] annotations))]
      (vld/validate-val raw-doc entity)
      (with-meta
        (datom e attr (coreprep/correct-value-with-props
-                      (if store (opts store) (:opts ctx))
-                      (get (:schema ctx) attr) attr raw-doc) tx-id)
+                       (if store (opts store) (:opts ctx))
+                       (get (:schema ctx) attr) attr raw-doc) tx-id)
        annotations))))
 
 (defn- execute-patch-document
   [initial-report prepared e old-doc]
-  (let [db (:db-after initial-report)
-        entry (assoc (first (:entries prepared)) 0 e)
+  (let [db           (:db-after initial-report)
+        entry        (assoc (first (:entries prepared)) 0 e)
         [_ attr ops] entry
-        tx-id       (inc (long (:max-tx db)))
-        base-report (assoc initial-report :db-after (assoc db :max-tx tx-id)
-                                           :tx-data [] :tempids {:db/current-tx tx-id})]
+        tx-id        (inc (long (:max-tx db)))
+        base-report  (assoc initial-report
+                            :db-after (assoc db :max-tx tx-id)
+                            :tx-data [] :tempids {:db/current-tx tx-id})]
     (if (empty? ops)
       base-report
-      (let [add (prepare-patch-addition (:ctx prepared) entry old-doc tx-id (:store db))
+      (let [add      (prepare-patch-addition
+                       (:ctx prepared) entry old-doc tx-id (:store db))
             db-after (cond-> (:db-after base-report)
                        (nil? old-doc)
                        (assoc :max-eid
                               (max (long (:max-eid db)) (long e))))
-            tx-data (cond
-                      (nil? old-doc) [add]
-                      (= (idx/logical-value old-doc) (.-v ^Datom add)) []
-                      :else [(idx/retraction e attr old-doc tx-id) add])]
+            tx-data
+            (cond
+              (nil? old-doc)       [add]
+              (= (idx/logical-value old-doc)
+                 (.-v ^Datom add)) []
+              :else                [(idx/retraction e attr old-doc tx-id) add])]
         (assoc base-report :db-after db-after :tx-data tx-data)))))
 
 (defn execute-patch-region
@@ -480,8 +528,7 @@
   callers retain the existing commit path's pending-state staging."
   ([report] (stage-compiled-report! report false))
   ([report preserve-overlays?]
-  (let [db (:db-after report)
-        db (if preserve-overlays? db (clear-tx-cache db))]
-    (doseq [datom (:tx-data report)] (txcommon/stage-batch-datom! db datom))
-    report)))
-
+   (let [db (:db-after report)
+         db (if preserve-overlays? db (clear-tx-cache db))]
+     (doseq [datom (:tx-data report)] (txcommon/stage-batch-datom! db datom))
+     report)))

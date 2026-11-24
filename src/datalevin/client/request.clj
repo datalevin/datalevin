@@ -1,11 +1,20 @@
+;;
 ;; Copyright (c) Huahai Yang. All rights reserved.
-;; Distributed under the Eclipse Public License 2.0.
+;; The use and distribution terms for this software are covered by the
+;; Eclipse Public License 2.0 (https://opensource.org/license/epl-2-0)
+;; which can be found in the file LICENSE at the root of this distribution.
+;; By using this software in any fashion, you are agreeing to be bound by
+;; the terms of this license.
+;; You must not remove this notice, or any other, from this software.
+;;
 (ns ^:no-doc datalevin.client.request
   "A caller-owned budget shared by transport, restoration, and HA attempts."
-  (:require [datalevin.command :as cmd])
-  (:import [java.io Closeable]
-           [java.util Set]
-           [java.util.concurrent.atomic AtomicBoolean AtomicReference]))
+  (:require
+   [datalevin.command :as cmd])
+  (:import
+   [java.io Closeable]
+   [java.util Set]
+   [java.util.concurrent.atomic AtomicBoolean AtomicReference]))
 
 (def ^:dynamic *request* nil)
 (def ^:dynamic *stage-deadline* nil)
@@ -51,60 +60,74 @@
 
 (defrecord Budget [^long deadline ^long maximum ^long timeout-ms
                    ^AtomicBoolean closed ^AtomicBoolean ha?
-                   ^AtomicReference request ^AtomicBoolean sent? ^AtomicBoolean uncertain?
-                   ^AtomicBoolean tracked?])
+                   ^AtomicReference request ^AtomicBoolean sent?
+                   ^AtomicBoolean uncertain? ^AtomicBoolean tracked?])
 
-(defn local-budget ^Budget []
+(defn local-budget ^Budget
+  []
   (when-let [^objects state (.get request-local)] (aget state 0)))
 
-(defn set-local-budget! [value]
+(defn set-local-budget!
+  [value]
   (let [^objects state (or (.get request-local)
-                          (when value
-                            (let [state (object-array 3)]
-                              (.set request-local state)
-                              state)))]
+                           (when value
+                             (let [state (object-array 3)]
+                               (.set request-local state)
+                               state)))]
     (when (and state (not (identical? value (aget state 0))))
       (aset state 0 value)
       (aset state 1 nil)
       (aset state 2 nil))))
 
-(defn current ^Budget []
+(defn current
+  ^Budget []
   (let [^objects state (.get request-local)]
     (if (and state (aget state 0))
       (let [frame (clojure.lang.Var/getThreadBindingFrame)]
         (if (identical? frame (aget state 1))
           (aget state 2)
-          (let [value (if (.getThreadBinding #'*request*) *request* (aget state 0))]
+          (let [value (if (.getThreadBinding #'*request*)
+                        *request*
+                        (aget state 0))]
             (aset state 1 frame)
             (aset state 2 value)
             value)))
       *request*)))
+
 (defn wire-request [] (.get wire-local))
+
 (defn set-wire-request! [value] (.set wire-local value))
 
-(defmacro with-wire-request [message & body]
+(defmacro with-wire-request
+  [message & body]
   `(let [previous# (wire-request)]
      (set-wire-request! ~message)
      (try ~@body (finally (set-wire-request! previous#)))))
 
-(defn budget [timeout-ms ha-ms closed request]
-  (let [now (System/nanoTime)
+(defn budget
+  [timeout-ms ha-ms closed request]
+  (let [now      (System/nanoTime)
         deadline (+ now (* 1000000 (long timeout-ms)))]
     (->Budget deadline (+ deadline (* 1000000 (long ha-ms))) timeout-ms
               closed (AtomicBoolean. false) (AtomicReference. request)
-              (AtomicBoolean. false) (AtomicBoolean. false) (AtomicBoolean. false))))
+              (AtomicBoolean. false) (AtomicBoolean. false)
+              (AtomicBoolean. false))))
 
-(defn- budget-deadline ^long [^Budget b]
+(defn- budget-deadline
+  ^long [^Budget b]
   (let [outer (if (.get ^AtomicBoolean (.-ha? b)) (.-maximum b) (.-deadline b))]
     (if *stage-deadline* (min outer (long *stage-deadline*)) outer)))
 
 (defn deadline ^long [] (budget-deadline (current)))
 
-(defn closed? []
+(defn closed?
+  []
   (boolean (when-let [^Budget b (current)]
-             (when-let [^AtomicBoolean closed (.-closed b)] (.get closed)))))
+             (when-let [^AtomicBoolean closed (.-closed b)]
+               (.get closed)))))
 
-(defn expired? []
+(defn expired?
+  []
   (when-let [b (current)] (>= (System/nanoTime) (budget-deadline b))))
 
 (defn interrupted?
@@ -124,18 +147,20 @@
     (.interrupt (Thread/currentThread))
     (throw error)))
 
-(defn- check-budget! [^Budget b phase]
+(defn- check-budget!
+  [^Budget b phase]
   (when b
     (when (.isInterrupted (Thread/currentThread))
       (throw (InterruptedException. "Request interrupted")))
     (when-let [^AtomicBoolean closed (.-closed b)]
       (when (.get closed)
         (throw (ex-info "This client is closed"
-                       {:error :client/closed :termination-reason :client-disconnected}))))
+                        {:error              :client/closed
+                         :termination-reason :client-disconnected}))))
     (when (>= (System/nanoTime) (budget-deadline b))
       (throw (ex-info "Timeout in making request"
-                      {:error :socket/timeout :phase phase
-                       :timeout-ms (.-timeout-ms b)
+                      {:error              :socket/timeout :phase phase
+                       :timeout-ms         (.-timeout-ms b)
                        :termination-reason :deadline-exceeded})))))
 
 (defn check! [phase] (check-budget! (current) phase))
@@ -145,10 +170,13 @@
   ^long [fallback]
   (if-let [b (current)]
     (do (check-budget! b :wait)
-        (max 1 (quot (+ 999999 (- (budget-deadline b) (System/nanoTime))) 1000000)))
+        (max 1
+             (quot (+ 999999 (- (budget-deadline b) (System/nanoTime)))
+                   1000000)))
     (long fallback)))
 
-(defn enter-ha! []
+(defn enter-ha!
+  []
   (when-let [^Budget b (current)] (.set ^AtomicBoolean (.-ha? b) true))
   (check! :ha-retry))
 
@@ -159,7 +187,8 @@
   (let [ns-left (max 1 (- (deadline) (System/nanoTime)))]
     (.wait ^Object monitor (quot ns-left 1000000) (int (rem ns-left 1000000)))))
 
-(defn- same-command? [request message]
+(defn- same-command?
+  [request message]
   (and request (= (:type request) (:type message))
        (= (or (:db-name request) (nth (:args request) 0 nil))
           (or (:db-name message) (nth (:args message) 0 nil)))))
@@ -169,24 +198,28 @@
   [message]
   (when-let [^Budget b (current)]
     (let [^AtomicReference ref (.-request b)
-          request (.get ref)]
-      (when (and (same-command? request message) (nil? (:client-op-id request)))
+          request              (.get ref)]
+      (when (and (same-command? request message)
+                 (nil? (:client-op-id request)))
         (.compareAndSet ref request message)))))
 
-(defn- original? [^Budget b message]
+(defn- original?
+  [^Budget b message]
   (when-let [request (.get ^AtomicReference (.-request b))]
     (and (= (:type request) (:type message))
          (= (:client-op-id request) (:client-op-id message))
          (= (or (:db-name request) (nth (:args request) 0 nil))
             (or (:db-name message) (nth (:args message) 0 nil))))))
 
-(defn sending! []
+(defn sending!
+  []
   (when-let [^Budget b (current)]
     (let [message (wire-request)]
       (when (and (not (cmd/read-only? (:type message))) (original? b message))
         (.set ^AtomicBoolean (.-sent? b) true)))))
 
-(defn track-exchange! [message]
+(defn track-exchange!
+  [message]
   (when-let [^Budget b (current)]
     (when (and (or (not (cmd/read-only? (:type message)))
                    (:admin-required-capabilities message))
@@ -197,7 +230,8 @@
   "Whether the enclosing mutation or guarded maintenance reached an exchange.
   Tracking a read-only copy does not change its transport replay rules."
   []
-  (boolean (when-let [^Budget b (current)] (.get ^AtomicBoolean (.-tracked? b)))))
+  (boolean (when-let [^Budget b (current)]
+             (.get ^AtomicBoolean (.-tracked? b)))))
 
 (defn failed-attempt! []
   (when-let [^Budget b (current)]
@@ -209,14 +243,17 @@
   progress. Conservatively retain uncertainty when their exchange fails."
   [request]
   (when-let [^Budget b (current)]
-    (when (and (not (cmd/read-only? (:type request))) (original? b request)
+    (when (and (not (cmd/read-only? (:type request)))
+               (original? b request)
                (not (.get ^AtomicBoolean (.-tracked? b))))
       (.set ^AtomicBoolean (.-uncertain? b) true)))
   (failed-attempt!))
 
-(defn response! [request response]
+(defn response!
+  [request response]
   (when-let [^Budget b (current)]
-    (when (and (not (cmd/read-only? (:type request))) (original? b request))
+    (when (and (not (cmd/read-only? (:type request)))
+               (original? b request))
       (when-not (#{:copy-in-response :copy-out-response} (:type response))
         (.set ^AtomicBoolean (.-sent? b) false))
       (when (= :command-complete (:type response))
@@ -229,20 +266,23 @@
     (.interrupt (Thread/currentThread)))
   (let [^Budget b (current)]
     (if (and b (.get ^AtomicBoolean (.-uncertain? b)))
-      (let [req (.get ^AtomicReference (.-request b))
+      (let [req      (.get ^AtomicReference (.-request b))
             existing (:err-data (ex-data error))
-            data (merge existing
-                        (select-keys req [:client-op-id :client-op-hash
-                                          :client-op-response-kind])
-                        {:error :ha/write-indeterminate :indeterminate? true
-                         :outcome :unknown :retryable? false :type (:type req)
-                         :db-name (or (:db-name req) (first (:args req)))
-                         :termination-reason
-                         (cond (closed?) :client-disconnected
-                               (expired?) :deadline-exceeded
-                               (interrupted? error) :request-interrupted
-                               :else (or (:termination-reason (ex-data error))
-                                         :recovery-failed))})]
+            data
+            (merge existing
+                   (select-keys req [:client-op-id :client-op-hash
+                                     :client-op-response-kind])
+                   {:error   :ha/write-indeterminate :indeterminate? true
+                    :outcome :unknown                :retryable?     false
+                    :type    (:type req)
+                    :db-name (or (:db-name req) (first (:args req)))
+                    :termination-reason
+                    (cond (closed?)            :client-disconnected
+                          (expired?)           :deadline-exceeded
+                          (interrupted? error) :request-interrupted
+                          :else                (or (:termination-reason
+                                                    (ex-data error))
+                                                   :recovery-failed))})]
         (ex-info "Write outcome is unknown; a fresh invocation is not a safe retry"
                  (merge (ex-data error) data {:err-data data})
                  (if (= :ha/write-indeterminate (:error existing))
@@ -250,12 +290,14 @@
                    error)))
       error)))
 
-(defmacro with-local-budget [value & body]
+(defmacro with-local-budget
+  [value & body]
   `(let [previous# (local-budget)]
      (set-local-budget! ~value)
      (try ~@body (finally (set-local-budget! previous#)))))
 
-(defmacro with-budget [value & body]
+(defmacro with-budget
+  [value & body]
   `(if-let [existing# (current)]
      (if (identical? existing# *request*)
        (with-local-budget existing# ~@body)
@@ -268,4 +310,3 @@
               (catch Throwable error#
                 (failed-attempt!)
                 (throw (failure error#))))))))
-

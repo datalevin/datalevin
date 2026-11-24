@@ -14,6 +14,7 @@
    [datalevin.datom :as d :refer [datom]]
    [datalevin.db.tx.plan :as plan]
    [datalevin.interface :as i :refer [rschema]]
+   [datalevin.util :as u :refer [concatv]]
    [datalevin.index :as idx]
    [datalevin.validate :as vld])
   (:import
@@ -29,8 +30,9 @@
   otherwise construct it only for a changed value. Prepared old values retain
   their physical reference on retraction, never on the addition."
   ([append out old-value ^Datom addition]
-   (emit-transition append out (.-e addition) (.-a addition) old-value
-                    (.-v addition) (d/datom-tx addition) addition nil))
+   (emit-transition
+     append out (.-e addition) (.-a addition) old-value
+     (.-v addition) (d/datom-tx addition) addition nil))
   ([append out e attr old-value value tx-id]
    (emit-transition append out e attr old-value value tx-id nil nil))
   ([append out e attr old-value value tx-id annotations]
@@ -56,10 +58,12 @@
   store. The source remains stable across execution, retries and publication."
   ([db] (copy-resolver-indexes db db))
   ([source target]
-   (reduce (fn [view key]
-             (let [^SortedSet index (key source)]
-               (assoc view key (doto (TreeSortedSet. (.comparator index)) (.addAll index)))))
-           target [:eavt :avet])))
+   (reduce
+     (fn [view key]
+       (let [^SortedSet index (key source)]
+         (assoc view key (doto (TreeSortedSet. (.comparator index))
+                           (.addAll index)))))
+     target [:eavt :avet])))
 
 (defn resolver-index-active?
   "Whether this DB's indexes describe the active resolver attempt. Committed
@@ -116,7 +120,7 @@
    (if-let [^LongObjectHashMap pending (scalar-pending-index)]
      ;; Scalar preparation has cardinality-one E/A keys. The latest datom,
      ;; including a retraction, replaces its entire pending attribute state.
-     (let [e (.-e datom)
+     (let [e              (.-e datom)
            ^HashMap attrs (or (.get pending e)
                               (let [attrs (HashMap. 4)]
                                 (.put pending e attrs)
@@ -127,9 +131,10 @@
                (plan/unique-av-key [(.-a datom) (.-v datom)]) datom)))
      (let [^TreeSortedSet eavt (:eavt db)
            ^TreeSortedSet avet (:avet db)
-           ^SortedSet cached (.subSet eavt
-                                     (d/datom (.-e datom) (.-a datom) (.-v datom) tx0)
-                                     (d/datom (.-e datom) (.-a datom) (.-v datom) txmax))]
+           ^SortedSet cached
+           (.subSet eavt
+                    (d/datom (.-e datom) (.-a datom) (.-v datom) tx0)
+                    (d/datom (.-e datom) (.-a datom) (.-v datom) txmax))]
        (while (not (.isEmpty cached))
          (let [old (.first cached)] (.remove eavt old) (.remove avet old)))
        ;; Keep the retraction bit: it masks an older native value until the
@@ -151,10 +156,12 @@
   "Let the resolver overlay's latest datom replace an older native value."
   [db datoms]
   (if (resolver-index-active? db)
-    (remove (fn [^Datom d]
-              (not (.isEmpty (.subSet ^TreeSortedSet (:eavt db)
-                                     (datom (.-e d) (.-a d) (.-v d) tx0)
-                                     (datom (.-e d) (.-a d) (.-v d) txmax))))) datoms)
+    (remove
+      (fn [^Datom d]
+        (not (.isEmpty (.subSet ^TreeSortedSet (:eavt db)
+                                (datom (.-e d) (.-a d) (.-v d) tx0)
+                                (datom (.-e d) (.-a d) (.-v d) txmax)))))
+      datoms)
     datoms))
 
 (defn cached-av-first-e
@@ -191,7 +198,8 @@
            (idx/preparation-first-v (:store db) e a)))
      (if (resolver-index-active? db)
        (let [^SortedSet cached (.subSet ^TreeSortedSet (:eavt db)
-                                       (datom e a nil tx0) (datom e a nil txmax))]
+                                        (datom e a nil tx0)
+                                        (datom e a nil txmax))]
          (if (.isEmpty cached)
            (if read-stored (read-stored e a)
                (idx/preparation-first-v (:store db) e a))
@@ -208,8 +216,9 @@
   "Read a scalar slot with its original stamp and metadata for CAS diagnostics.
   Collected scalar writes are authoritative before their indexes materialize."
   [db e a]
-  (if-let [^Datom pending (when-let [^LongObjectHashMap index (scalar-pending-index)]
-                          (some-> ^HashMap (.get index (long e)) (.get a)))]
+  (if-let [^Datom pending
+           (when-let [^LongObjectHashMap index (scalar-pending-index)]
+             (some-> ^HashMap (.get index (long e)) (.get a)))]
     (when (d/datom-added pending) pending)
     (ea-first-datom db e a)))
 
@@ -256,10 +265,11 @@
   [db e a]
   (let [stored (i/slice (:store db) :eav (datom e a v0) (datom e a vmax))]
     (if (resolver-index-active? db)
-      (vec (concat (filter d/datom-added
-                           (.subSet ^TreeSortedSet (:eavt db)
-                                    (datom e a nil tx0) (datom e a nil txmax)))
-                   (visible-stored db stored)))
+      (concatv
+        (filter d/datom-added
+                (.subSet ^TreeSortedSet (:eavt db)
+                         (datom e a nil tx0) (datom e a nil txmax)))
+        (visible-stored db stored))
       stored)))
 
 (defn e-datoms
@@ -267,10 +277,11 @@
   [db e]
   (let [stored (i/e-datoms (:store db) e)]
     (if (resolver-index-active? db)
-      (vec (concat (filter d/datom-added
-                           (.subSet ^TreeSortedSet (:eavt db)
-                                    (datom e nil nil tx0) (datom e nil nil txmax)))
-                   (visible-stored db stored)))
+      (concatv
+        (filter d/datom-added
+                (.subSet ^TreeSortedSet (:eavt db)
+                         (datom e nil nil tx0) (datom e nil nil txmax)))
+        (visible-stored db stored))
       stored)))
 
 (defn v-datoms
@@ -278,20 +289,19 @@
   [db e]
   (let [stored (i/v-datoms (:store db) e)]
     (if (resolver-index-active? db)
-      (vec (concat (filter d/datom-added
-                           ;; Reference attributes are always indexed. Seek each
-                           ;; A/V range instead of scanning unrelated writes.
-                           (mapcat (fn [a]
-                                     (.subSet ^TreeSortedSet (:avet db)
-                                              (datom e0 a e tx0)
-                                              (datom emax a e txmax)))
-                                   (:db.type/ref (rschema (:store db)))))
-                   (visible-stored db stored)))
+      (concatv
+        (filter d/datom-added
+                ;; Reference attributes are always indexed. Seek each
+                ;; A/V range instead of scanning unrelated writes.
+                (mapcat (fn [a]
+                          (.subSet ^TreeSortedSet (:avet db)
+                                   (datom e0 a e tx0)
+                                   (datom emax a e txmax)))
+                        (:db.type/ref (rschema (:store db)))))
+        (visible-stored db stored))
       stored)))
 
-(defn attrs-by
-  [db property]
-  ((rschema (:store db)) property))
+(defn attrs-by [db property] ((rschema (:store db)) property))
 
 (defn is-attr?
   ^Boolean [db attr property]
@@ -310,29 +320,17 @@
           (and (some? value) (.isArray (class value)))
           (and (coll? value) (not (map? value)))))))
 
-(defn ref?
-  ^Boolean [db attr]
-  (is-attr? db attr :db.type/ref))
+(defn ref? ^Boolean [db attr] (is-attr? db attr :db.type/ref))
 
-(defn component?
-  ^Boolean [db attr]
-  (is-attr? db attr :db/isComponent))
+(defn component? ^Boolean [db attr] (is-attr? db attr :db/isComponent))
 
-(defn tuple-attr?
-  ^Boolean [db attr]
-  (is-attr? db attr :db/tupleAttrs))
+(defn tuple-attr? ^Boolean [db attr] (is-attr? db attr :db/tupleAttrs))
 
-(defn tuple-type?
-  ^Boolean [db attr]
-  (is-attr? db attr :db/tupleType))
+(defn tuple-type? ^Boolean [db attr] (is-attr? db attr :db/tupleType))
 
-(defn tuple-types?
-  ^Boolean [db attr]
-  (is-attr? db attr :db/tupleTypes))
+(defn tuple-types? ^Boolean [db attr] (is-attr? db attr :db/tupleTypes))
 
-(defn tuple-source?
-  ^Boolean [db attr]
-  (is-attr? db attr :db/attrTuples))
+(defn tuple-source? ^Boolean [db attr] (is-attr? db attr :db/attrTuples))
 
 (declare entid-strict)
 
@@ -360,23 +358,25 @@
   The ordinary attempt cache holds only native results; pending writes always
   override them. Callers retain lookup syntax and attribute validation."
   [db attr value]
-  (let [store (:store db)
+  (let [store                 (:store db)
         ^LookupRefCache cache *lookup-ref-cache*]
-    (if (and (nil? *batch-prepare*) cache (identical? store (.-store cache))
+    (if (and (nil? *batch-prepare*)
+             cache
+             (identical? store (.-store cache))
              (identical? (Thread/currentThread) (.-owner cache))
              ;; Dates, byte arrays and custom values may change in user code.
              (immutable-lookup-value? value))
       (let [^HashMap entries (.-entries cache)
-            key [attr value]
-            cached (.getOrDefault entries key ::uncached)]
+            key              [attr value]
+            cached           (.getOrDefault entries key ::uncached)]
         ;; Cache only the native result. Pending additions and retractions may
         ;; change ownership after any lookup within this attempt.
-        (av-first-e db attr value
-                    (if-not (identical? cached ::uncached)
-                      cached
-                      (let [eid (i/av-first-e store attr value)]
-                        (.put entries key eid)
-                        eid))))
+        (av-first-e
+          db attr value (if-not (identical? cached ::uncached)
+                          cached
+                          (let [eid (i/av-first-e store attr value)]
+                            (.put entries key eid)
+                            eid))))
       (av-first-e db attr value))))
 
 (defn entid

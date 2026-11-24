@@ -30,7 +30,8 @@
 
 (defn- inter-fn? [x] (= :datalevin/inter-fn (:type (meta x))))
 
-(defn- function-source [f]
+(defn- function-source
+  [f]
   (let [source (:source (meta f))]
     ;; inter-fn emits a let even when none of the available locals is captured.
     (if (and (#{'let 'clojure.core/let} (first source))
@@ -38,27 +39,29 @@
       (nth source 2)
       source)))
 
-(defn- check-keys! [m allowed context]
+(defn- check-keys!
+  [m allowed context]
   (when-not (map? m)
     (raise "Expected a custom type definition map"
            {:error :custom-type/definition :context context :value m}))
   (when-let [unknown (seq (remove allowed (keys m)))]
     (raise "Unsupported custom type option(s) " (vec unknown)
-           {:error :custom-type/definition :context context
+           {:error       :custom-type/definition :context context
             :unsupported (vec unknown)})))
 
-(defn- normalize-callable [f kind]
+(defn- normalize-callable
+  [f kind]
   (cond
     (inter-fn? f)
-    (let [source (function-source f)
+    (let [source         (function-source f)
           ;; interpret depends on core, so resolve it only at API call time.
           compile-source (requiring-resolve
-                          'datalevin.interpret/compile-inter-fn-source)
-          _ (compile-source source)
-          form (if (#{'let 'clojure.core/let} (first source))
-                 (nth source 2) source)
-          args (if (symbol? (second form)) (nth form 2) (second form))
-          fixed (take-while #(not= '& %) args)]
+                           'datalevin.interpret/compile-inter-fn-source)
+          _              (compile-source source)
+          form           (if (#{'let 'clojure.core/let} (first source))
+                           (nth source 2) source)
+          args           (if (symbol? (second form)) (nth form 2) (second form))
+          fixed          (take-while #(not= '& %) args)]
       (when-not (if (some #{'&} args) (<= (count fixed) 1) (= 1 (count args)))
         (raise "Custom type functions must accept one argument"
                {:error :custom-type/arity :kind kind :source source}))
@@ -81,8 +84,8 @@
            {:error :custom-type/name :type-name type-name}))
   (check-keys! definition #{:version :index :payload} :definition)
   (let [{:keys [version index] :or {version 1}} definition
-        payload (get definition :payload :nippy)
-        backing (:type index)]
+        payload                                 (get definition :payload :nippy)
+        backing                                 (:type index)]
     (when-not (and (int? version) (pos? (long version)))
       (raise "Custom type version must be a positive integer"
              {:error :custom-type/version :version version}))
@@ -101,13 +104,15 @@
     (b/with-serialized-bf
       [buffer
        {:version version
-        :index {:type backing
-                :order-fn (normalize-callable (:order-fn index) :order-fn)}
+        :index   {:type     backing
+                  :order-fn (normalize-callable (:order-fn index) :order-fn)}
         :payload (if (= :nippy payload)
                    :nippy
-                   {:serialize (normalize-callable (:serialize payload) :serializer)
-                    :deserialize (normalize-callable (:deserialize payload)
-                                                     :deserializer)})}]
+                   {:serialize
+                    (normalize-callable (:serialize payload) :serializer)
+                    :deserialize
+                    (normalize-callable (:deserialize payload)
+                                        :deserializer)})}]
       (b/deserialize-bf buffer))))
 
 (defn- same-source?
@@ -135,7 +140,8 @@
          (= (.flags ^Pattern a) (.flags ^Pattern b)))
     :else (= a b)))
 
-(defn- same-callable? [a b]
+(defn- same-callable?
+  [a b]
   (if (and (:inter-fn/source a) (:inter-fn/source b))
     (or (Arrays/equals ^bytes (:inter-fn/source a) ^bytes (:inter-fn/source b))
         (do
@@ -145,16 +151,20 @@
                         (b/deserialize (:inter-fn/source b)))))
     (= a b)))
 
-(defn same-definition? [a b]
+(defn same-definition?
+  [a b]
   (and (= (:version a) (:version b))
        (= (get-in a [:index :type]) (get-in b [:index :type]))
-       (same-callable? (get-in a [:index :order-fn]) (get-in b [:index :order-fn]))
+       (same-callable? (get-in a [:index :order-fn])
+                       (get-in b [:index :order-fn]))
        (if (or (= :nippy (:payload a)) (= :nippy (:payload b)))
          (= (:payload a) (:payload b))
-         (every? #(same-callable? (get-in a [:payload %]) (get-in b [:payload %]))
+         (every? #(same-callable? (get-in a [:payload %])
+                                  (get-in b [:payload %]))
                  [:serialize :deserialize]))))
 
-(defn- local-info [kv]
+(defn- local-info
+  [kv]
   (when-not (satisfies? i/ILMDB kv)
     (raise "Expected a KV handle"
            {:error :custom-type/handle}))
@@ -163,8 +173,7 @@
       (raise "Custom type registration currently requires a local KV handle"
              {:error :custom-type/remote-unsupported})))
 
-(defn- runtime-cache [kv]
-  (:custom-type-cache @(local-info kv)))
+(defn- runtime-cache [kv] (:custom-type-cache @(local-info kv)))
 
 (defn- type-cache
   "Keep staged definitions and resolver functions in the native writer's cache.
@@ -211,28 +220,36 @@
           (l/return-cursor dbi cur)
           (l/close-cursor dbi cur))))))
 
-(defn- registry-at [kv rtx]
-  (let [cache (type-cache kv)
-        revision (long (or (metadata-value-at kv rtx c/kv-info revision-key :keyword) 0))
-        cached (:registry @cache)]
+(defn- registry-at
+  [kv rtx]
+  (let [cache    (type-cache kv)
+        revision (long
+                   (or (metadata-value-at kv rtx c/kv-info revision-key :keyword)
+                       0))
+        cached   (:registry @cache)]
     (if (= revision (:revision cached))
       cached
       (let [snapshot
             {:revision revision
-             :types (into {} (map (fn [[[_ name] definition]] [name definition]))
-                          (metadata-range-at kv rtx c/kv-info
-                                             [:closed [:types c/v0] [:types c/vmax]]
-                                             registry-key-type))}]
+             :types    (into {}
+                             (map (fn [[[_ name] definition]] [name definition]))
+                             (metadata-range-at
+                               kv rtx c/kv-info
+                               [:closed [:types c/v0] [:types c/vmax]]
+                               registry-key-type))}]
         (swap! cache (fn [state]
-                       (if (<= (long (get-in state [:registry :revision] -1)) revision)
+                       (if (<= (long (get-in state [:registry :revision] -1))
+                               revision)
                          {:registry snapshot}
                          state)))
         snapshot))))
 
-(defn- persisted-revision ^long [kv]
+(defn- persisted-revision ^long
+  [kv]
   (long (or (i/get-value kv c/kv-info revision-key :keyword :data) 0)))
 
-(defn- read-types [kv]
+(defn- read-types
+  [kv]
   (into {} (map (fn [[[_ type-name] definition]] [type-name definition]))
         (i/get-range kv c/kv-info
                      [:closed [:types c/v0] [:types c/vmax]]
@@ -244,7 +261,7 @@
   (let [cache (type-cache kv)]
     (if (l/writing? kv)
       (let [revision (persisted-revision kv)
-            cached (:registry @cache)]
+            cached   (:registry @cache)]
         (if (= revision (:revision cached))
           cached
           (let [snapshot {:revision revision :types (read-types kv)}]
@@ -254,18 +271,19 @@
             snapshot)))
       (loop []
         (let [revision (persisted-revision kv)
-              cached (:registry @cache)]
+              cached   (:registry @cache)]
           (if (= revision (:revision cached))
             cached
             (let [types (read-types kv)]
               ;; Separate native reads may straddle another process's commit.
               (if (= revision (persisted-revision kv))
                 (let [snapshot {:revision revision :types types}]
-                  (swap! cache (fn [state]
-                                 (if (<= (long (get-in state [:registry :revision] -1))
-                                         revision)
-                                   {:registry snapshot}
-                                   state)))
+                  (swap! cache
+                         (fn [state]
+                           (if (<= (long (get-in state [:registry :revision] -1))
+                                   revision)
+                             {:registry snapshot}
+                             state)))
                   snapshot)
                 (recur)))))))))
 
@@ -299,16 +317,19 @@
       (i/register-type kv type-name definition))
     (register-local-type kv type-name definition)))
 
-(defn- materialize [kv type-name kind descriptor runtime-opts]
+(defn- materialize
+  [kv type-name kind descriptor runtime-opts]
   (if-let [source (:inter-fn/source descriptor)]
     (let [compile-source (requiring-resolve
-                          'datalevin.interpret/compile-inter-fn-source)]
+                           'datalevin.interpret/compile-inter-fn-source)]
       (compile-source (b/deserialize source)))
-    (udf/materialize (:udf-registry runtime-opts)
-                     {:kv kv :type-name type-name :kind kind :embedded? true}
-                     descriptor false)))
+    (udf/materialize
+      (:udf-registry runtime-opts)
+      {:kv kv :type-name type-name :kind kind :embedded? true}
+      descriptor false)))
 
-(defn- valid-order-key? [value backing]
+(defn- valid-order-key?
+  [value backing]
   (try
     (and (if (vector? backing)
            ;; A type vector declares a fixed arity, including a one-slot tuple.
@@ -317,14 +338,15 @@
          (b/valid-data? value backing))
     (catch Exception _ false)))
 
-(defn- invoke-function [callable type-name kind value]
+(defn- invoke-function
+  [callable type-name kind value]
   (try
     (@callable value)
     (catch Exception e
-      (let [data (ex-data e)
+      (let [data    (ex-data e)
             ;; Resolvers receive the live handle; error responses must not.
-            data (cond-> data
-                   (map? (:context data)) (update :context dissoc :kv))
+            data    (cond-> data
+                      (map? (:context data)) (update :context dissoc :kv))
             ;; Java interface proxies can wrap host exceptions in an exception
             ;; without a message. Preserve the host error in the public error.
             message (or (some #(not-empty (ex-message %))
@@ -337,50 +359,60 @@
                                {:type-name type-name :kind kind})
                         e))))))
 
-(defn- check-native-type! [type-name value]
+(defn- check-native-type!
+  [type-name value]
   (when (and (instance? NativeValue value)
              (not= (str type-name) (.typeName ^NativeValue value)))
     (raise "Native value belongs to a different custom type"
-           {:error :custom-type/native-type :type-name type-name
+           {:error      :custom-type/native-type :type-name type-name
             :value-type (.typeName ^NativeValue value)})))
 
-(defn- compile-type [kv type-name definition runtime-opts]
-  (let [backing (get-in definition [:index :type])
-        order (delay (materialize kv type-name :order-fn
-                                  (get-in definition [:index :order-fn]) runtime-opts))
-        payload (:payload definition)
-        serialize (delay (if (= :nippy payload) b/serialize
-                             (materialize kv type-name :serializer
-                                          (:serialize payload) runtime-opts)))
-        deserialize (delay (if (= :nippy payload) b/deserialize
-                               (materialize kv type-name :deserializer
-                                            (:deserialize payload) runtime-opts)))
+(defn- compile-type
+  [kv type-name definition runtime-opts]
+  (let [backing        (get-in definition [:index :type])
+        order
+        (delay (materialize kv type-name :order-fn
+                            (get-in definition [:index :order-fn]) runtime-opts))
+        payload        (:payload definition)
+        serialize
+        (delay (if (= :nippy payload) b/serialize
+                   (materialize kv type-name :serializer
+                                (:serialize payload) runtime-opts)))
+        deserialize
+        (delay (if (= :nippy payload) b/deserialize
+                   (materialize kv type-name :deserializer
+                                (:deserialize payload) runtime-opts)))
         deserialize-bf (delay b/deserialize-bf)
         deserialize-value
         (fn [payload]
           (when-not (bytes? payload)
             (raise "Custom deserializer requires a byte array"
                    {:error :custom-type/payload :type-name type-name}))
-          (let [value (invoke-function deserialize type-name :deserializer payload)]
+          (let [value (invoke-function
+                        deserialize type-name :deserializer payload)]
             (check-native-type! type-name value)
             value))]
-    {:type-name type-name
-     :definition definition
-     :order-fn (fn [value]
-                 (check-native-type! type-name value)
-                 (let [key (invoke-function order type-name :order-fn value)]
-                   (when-not (valid-order-key? key backing)
-                     (raise "Custom order function returned an invalid backing value"
-                            {:error :custom-type/order-key :type-name type-name
-                             :backing-type backing :value key}))
-                   key))
-     :serialize (fn [value]
-                  (check-native-type! type-name value)
-                  (let [payload (invoke-function serialize type-name :serializer value)]
-                    (when-not (bytes? payload)
-                      (raise "Custom serializer must return a byte array"
-                             {:error :custom-type/payload :type-name type-name}))
-                    payload))
+    {:type-name   type-name
+     :definition  definition
+     :order-fn
+     (fn [value]
+       (check-native-type! type-name value)
+       (let [key (invoke-function order type-name :order-fn value)]
+         (when-not (valid-order-key? key backing)
+           (raise "Custom order function returned an invalid backing value"
+                  {:error        :custom-type/order-key
+                   :type-name    type-name
+                   :backing-type backing
+                   :value        key}))
+         key))
+     :serialize
+     (fn [value]
+       (check-native-type! type-name value)
+       (let [payload (invoke-function serialize type-name :serializer value)]
+         (when-not (bytes? payload)
+           (raise "Custom serializer must return a byte array"
+                  {:error :custom-type/payload :type-name type-name}))
+         payload))
      :deserialize deserialize-value
      ;; Storage consumes this decoder while the snapshot is still active.
      ;; User-defined codecs retain their public owned byte-array contract.
@@ -392,18 +424,21 @@
            value))
        (fn [buffer] (deserialize-value (b/get-bytes buffer))))}))
 
-(defn- resolve-cached-type [kv type-name runtime-opts registry]
+(defn- resolve-cached-type
+  [kv type-name runtime-opts registry]
   (let [{:keys [revision types]} registry
-        definition (or (get types type-name)
-                       (raise "Custom type is not registered " type-name
-                              {:error :custom-type/not-found :type-name type-name}))
-        udf-registry (:udf-registry runtime-opts)
+        definition
+        (or (get types type-name)
+            (raise "Custom type is not registered " type-name
+                   {:error :custom-type/not-found :type-name type-name}))
+        udf-registry             (:udf-registry runtime-opts)
         ;; Resolved functions can capture their context's writer handle. Batch
         ;; members share a native transaction but their handles expire separately.
-        token [revision udf-registry (udf/generation udf-registry)
-               (when (l/writing? kv) kv)]
-        cache (type-cache kv)
-        cached (get-in @cache [:compiled type-name])]
+        token
+        [revision udf-registry (udf/generation udf-registry)
+         (when (l/writing? kv) kv)]
+        cache                    (type-cache kv)
+        cached                   (get-in @cache [:compiled type-name])]
     (if (= token (:token cached))
       (:type cached)
       (let [compiled (compile-type kv type-name definition runtime-opts)]

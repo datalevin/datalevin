@@ -38,8 +38,8 @@
                 ^:unsynchronized-mutable ^int _hash
                 ^:unsynchronized-mutable _meta]
   IDatom
-  (datom-tx [d] (if (pos? tx) tx (- tx)))
-  (datom-added [d] (pos? tx))
+  (datom-tx [_] (if (pos? tx) tx (- tx)))
+  (datom-added [_] (pos? tx))
 
   IStorageReference
   (storage-reference [_]
@@ -67,7 +67,7 @@
     (if (instance? StorageMeta _meta) (.-metadata ^StorageMeta _meta) _meta))
 
   clojure.lang.IObj
-  (withMeta [this meta]
+  (withMeta [_ meta]
     (Datom. e a v tx _hash
             (if (instance? StorageMeta _meta)
               (StorageMeta. meta (.-reference ^StorageMeta _meta)) meta)))
@@ -77,8 +77,8 @@
 
   clojure.lang.IPersistentCollection
   (equiv [d o] (and (instance? Datom o) (equiv-datom d o)))
-  (empty [d] (empty-datom))
-  (count [d] 5)
+  (empty [_] (empty-datom))
+  (count [_] 5)
   (cons [d [k v]] (assoc-datom d k v))
 
   clojure.lang.Indexed
@@ -94,10 +94,10 @@
   (containsKey [_ k] (#{:e :a :v :tx :added} k))
   (assoc [d k v] (assoc-datom d k v)))
 
-(defn ^Datom datom
-  ([e a v] (Datom. e a v tx0 0 nil))
-  ([e a v tx] (Datom. e a v tx 0 nil))
-  ([e a v tx added]
+(defn datom
+  (^Datom [e a v] (Datom. e a v tx0 0 nil))
+  (^Datom [e a v tx] (Datom. e a v tx 0 nil))
+  (^Datom [e a v tx added]
    (Datom. e a v (if added tx (- ^long tx)) 0 nil)))
 
 (defn delete
@@ -113,13 +113,15 @@
   [expected actual]
   (QueryKey/equiv expected actual))
 
-(defn- hash-datom [^Datom d]
+(defn- hash-datom
+  [^Datom d]
   (let [v (.-v d)]
     (-> (hash (.-e d))
         (combine-hashes (hash (.-a d)))
         (combine-hashes (QueryKey/equivHash v)))))
 
-(defn- equiv-datom [^Datom d ^Datom o]
+(defn- equiv-datom
+  [^Datom d ^Datom o]
   (and (== (.-e d) (.-e o))
        (= (.-a d) (.-a o))
        (value-equal? (.-v d) (.-v o))))
@@ -168,9 +170,10 @@
      4 (datom-added d)
      not-found)))
 
-(defn- ^Datom empty-datom [] (datom 0 nil nil 0 0))
+(defn- empty-datom ^Datom [] (datom 0 nil nil 0 0))
 
-(defn- ^Datom assoc-datom [^Datom d k v]
+(defn- assoc-datom ^Datom
+  [^Datom d k v]
   (let [m  (meta d)
         d' (case k
              :e     (datom v (.-a d) (.-v d) (datom-tx d) (datom-added d))
@@ -186,7 +189,8 @@
 
 (defn datom-from-reader ^Datom [vec] (apply datom vec))
 
-(defmethod print-method Datom [^Datom d, ^java.io.Writer w]
+(defmethod print-method Datom
+  [^Datom d, ^java.io.Writer w]
   (.write w (str "#datalevin/Datom "))
   (binding [*out* w]
     (pr [(.-e d) (.-a d) (.-v d)])))
@@ -195,7 +199,8 @@
 ;; datom cmp macros/funcs
 ;;
 
-(defn nil-check-cmp-fn [cmp-fn]
+(defn nil-check-cmp-fn
+  [cmp-fn]
   (fn nil-check-cmp [o1 o2]
     (if (nil? o1) 0
         (if (nil? o2) 0
@@ -222,7 +227,8 @@
              0)))
        n))))
 
-(defn- millisecond-instant? [x]
+(defn- millisecond-instant?
+  [x]
   ;; Typed Instant inputs are coerced to Date before staging. Generic data
   ;; keeps Instant itself, including values outside the epoch-millisecond range.
   (and (instant? x) (not (instance? Instant x))))
@@ -264,29 +270,32 @@
     0
 
     :else
-    (let [ak (collision-kind a)
-          bk (collision-kind b)
-          kind-order (long (if (identical? ak bk) 0 (compare (str ak) (str bk))))
-          n (long
-              (if-not (zero? kind-order)
-                kind-order
-                (cond
-                  (map? a)
-                  ;; Content-equal array keys can occur more than once in a
-                  ;; map. Order complete entries to break those key ties.
-                  (compare-collision-seqs (sort compare-collision-values a)
-                                          (sort compare-collision-values b))
+    (let [ak         (collision-kind a)
+          bk         (collision-kind b)
+          kind-order (long (if (identical? ak bk)
+                             0
+                             (compare (str ak) (str bk))))
+          n
+          (long
+            (if-not (zero? kind-order)
+              kind-order
+              (cond
+                (map? a)
+                ;; Content-equal array keys can occur more than once in a
+                ;; map. Order complete entries to break those key ties.
+                (compare-collision-seqs (sort compare-collision-values a)
+                                        (sort compare-collision-values b))
 
-                  (set? a)
-                  (compare-collision-seqs (sort compare-collision-values a)
-                                          (sort compare-collision-values b))
+                (set? a)
+                (compare-collision-seqs (sort compare-collision-values a)
+                                        (sort compare-collision-values b))
 
-                  :else
-                  (let [n (long (try (compare a b) (catch ClassCastException _ 0)))
-                        n (long (if (and (zero? n) (number? a))
-                                  (compare (str (numeric-kind a))
-                                           (str (numeric-kind b))) n))]
-                    (if (zero? n) (Long/compare (hash a) (hash b)) n)))))]
+                :else
+                (let [n (long (try (compare a b) (catch ClassCastException _ 0)))
+                      n (long (if (and (zero? n) (number? a))
+                                (compare (str (numeric-kind a))
+                                         (str (numeric-kind b))) n))]
+                  (if (zero? n) (Long/compare (hash a) (hash b)) n)))))]
       ;; Structural equality can now hold for collections whose array leaves
       ;; differ by identity. Only ambiguous opaque leaves must be rejected.
       (if (or (not (zero? n)) (map? a) (set? a))
@@ -358,10 +367,13 @@
     (.stripTrailingZeros ^java.math.BigDecimal value)
 
     (vector? value)
-    (reduce-kv (fn [values i component]
-                 (let [key (storage-value-key component)]
-                   (if (identical? key component) values (assoc values i key))))
-               value value)
+    (reduce-kv
+      (fn [values i component]
+        (let [key (storage-value-key component)]
+          (if (identical? key component)
+            values
+            (assoc values i key))))
+      value value)
 
     (sequential? value)
     (mapv storage-value-key value)
@@ -374,11 +386,12 @@
   Other leaves retain the existing structural/opaque comparison contract."
   [a b]
   (cond
-    (identical? a b) 0
-    (and (millisecond-instant? a) (millisecond-instant? b)) (compare-storage-instants a b)
+    (identical? a b)               0
+    (and (millisecond-instant? a)
+         (millisecond-instant? b)) (compare-storage-instants a b)
     (and (sequential? a) (sequential? b))
     (compare-collision-seqs compare-storage-components a b)
-    :else (compare-collision-values a b)))
+    :else                          (compare-collision-values a b)))
 
 (defn compare-index-values
   "Compare pending values without allocating normalized keys. Date-backed
@@ -386,29 +399,34 @@
    nanosecond precision, and decimals compare independently of scale."
   [a b]
   (cond
-    (identical? a b) 0
-    (and (millisecond-instant? a) (millisecond-instant? b)) (compare-storage-instants a b)
+    (identical? a b)               0
+    (and (millisecond-instant? a)
+         (millisecond-instant? b)) (compare-storage-instants a b)
     (and (sequential? a) (sequential? b))
     (compare-collision-seqs compare-storage-components a b)
     (and (not (identical? (class a) (class b)))
          (number? a) (number? b))
     (let [ak (numeric-kind a) bk (numeric-kind b)]
-      (if (identical? ak bk) (compare a b) (compare (str ak) (str bk))))
-    :else (compare-with-type a b true)))
+      (if (identical? ak bk)
+        (compare a b)
+        (compare (str ak) (str bk))))
+    :else                          (compare-with-type a b true)))
 
 (def nil-cmp (nil-check-cmp-fn compare))
 (def nil-cmp-type (nil-check-cmp-fn compare-index-values))
 
 (defmacro long-compare [x y] `(Long/compare ^long ~x ^long ~y))
 
-(defcomp cmp-datoms-eavt [^Datom d1, ^Datom d2]
+(defcomp cmp-datoms-eavt
+  [^Datom d1, ^Datom d2]
   (combine-cmp
     (long-compare (.-e d1) (.-e d2))
     (nil-cmp (.-a d1) (.-a d2))
     (nil-cmp-type (.-v d1) (.-v d2))
     (long-compare (datom-tx d1) (datom-tx d2))))
 
-(defcomp cmp-datoms-avet [^Datom d1, ^Datom d2]
+(defcomp cmp-datoms-avet
+  [^Datom d1, ^Datom d2]
   (combine-cmp
     (nil-cmp (.-a d1) (.-a d2))
     (nil-cmp-type (.-v d1) (.-v d2))

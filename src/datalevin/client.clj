@@ -965,7 +965,7 @@
       (raise "Unable to copy in:" e
                {:req req :count (count data)}))))
 
-(declare open-database)
+(declare open-database disconnect-retry-clients!)
 
 (defn- transport-replay-safe?
   [{:keys [type writing? client-op-id client-op-hash client-op-response-kind]}]
@@ -2221,6 +2221,13 @@
     (when-let [^ConcurrentHashMap cache (.get ha-retry-clients client)]
       (when-let [retry-client (.remove cache endpoint)]
         (safe-disconnect-retry-client! retry-client disconnect-fn)))))
+
+(defn- disconnect-retry-clients!
+  [client disconnect-fn]
+  (when-let [cache (.remove ha-retry-clients client)]
+    (doseq [retry-client (.values ^ConcurrentHashMap cache)]
+      (safe-disconnect-retry-client! retry-client disconnect-fn))
+    (.clear ^ConcurrentHashMap cache)))
 
 (defn- prepare-retry-client
   [req retry-context host port disconnect-fn new-client-fn]

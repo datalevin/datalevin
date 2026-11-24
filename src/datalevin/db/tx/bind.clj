@@ -10,16 +10,18 @@
 (ns ^:no-doc datalevin.db.tx.bind
   "Operand binding for compiler-selected scalar, blind and patch fast paths.
   Binding preserves correction and entity-resolution checkpoints; it emits no datoms."
-  (:require [datalevin.datom :refer [datom?]]
-            [datalevin.db.tx.compile :as compile]
-            [datalevin.db.tx.common :as txcommon]
-            [datalevin.db.tx.plan :as plan]
-            [datalevin.db.tx.prepare :as txprep]
-            [datalevin.prepare :as coreprep]
-            [datalevin.validate :as vld])
-  (:import [datalevin.db.tx.plan AttrInfo BlindTemplate ScalarSequence]
-           [org.eclipse.collections.impl.list.mutable FastList]
-           [java.util HashMap HashSet]))
+  (:require
+   [datalevin.datom :refer [datom?]]
+   [datalevin.db.tx.compile :as compile]
+   [datalevin.db.tx.common :as txcommon]
+   [datalevin.db.tx.plan :as plan]
+   [datalevin.db.tx.prepare :as txprep]
+   [datalevin.prepare :as coreprep]
+   [datalevin.validate :as vld])
+  (:import
+   [datalevin.db.tx.plan AttrInfo BlindTemplate ScalarSequence]
+   [org.eclipse.collections.impl.list.mutable FastList]
+   [java.util HashMap HashSet]))
 
 (defn scalar-update-entity-id
   "Resolve an existing entity id for a scalar update, or nil to fall back.
@@ -51,11 +53,12 @@
   "Resolve distinct references in order, discarding results after this request."
   [db references]
   (let [entities (HashMap.)]
-    (when (reduce (fn [_ reference]
-                    (if (resolve-scalar-update-reference! db entities reference)
-                      true
-                      (reduced false)))
-                  true references)
+    (when (reduce
+            (fn [_ reference]
+              (if (resolve-scalar-update-reference! db entities reference)
+                true
+                (reduced false)))
+            true references)
       entities)))
 
 (defn resolve-scalar-update-candidates!
@@ -67,11 +70,12 @@
       (.set candidates 0 eid)
       true)
     (when-let [entities (resolve-scalar-update-references
-                         db (map #(.get candidates %) (range 0 (.size candidates) 4)))]
+                          db (map #(.get candidates %)
+                                  (range 0 (.size candidates) 4)))]
       (let [seen (HashSet.)]
         (loop [i 0]
           (if (< i (.size candidates))
-            (let [eid (get entities (.get candidates i))
+            (let [eid  (get entities (.get candidates i))
                   attr (.get candidates (inc i))]
               (when (.add seen [eid attr])
                 (.set candidates i eid)
@@ -108,27 +112,39 @@
   [db prepared]
   (txcommon/with-lookup-ref-cache db
     (let [^ScalarSequence operands (:entries prepared)
-          refs (:reference-attrs prepared)
-          resolve-id (fn [value]
-                       (cond
-                         (instance? Long value) value
-                         (keyword? value) (txcommon/lookup-ref-eid db :db/ident value)
-                         :else (txcommon/lookup-ref-eid db (nth value 0) (nth value 1))))
+          refs                     (:reference-attrs prepared)
+          resolve-id
+          (fn [value]
+            (cond
+              (instance? Long value) value
+              (keyword? value)
+              (txcommon/lookup-ref-eid db :db/ident value)
+              :else
+              (txcommon/lookup-ref-eid db (nth value 0) (nth value 1))))
           entries
-          (reduce (fn [out [e attr opcode match value tx annotations raw-value]]
-                    (let [eid (resolve-id e) reference? (contains? refs attr)
-                          expected (if (and reference? (some? match)) (resolve-id match) match)
-                          value' (if (and reference? (some? value)) (resolve-id value) value)]
-                      (if (and eid (or (nil? match) (some? expected)) (or (nil? value) (some? value')))
-                        (conj! out [eid attr opcode expected value' tx annotations (if reference? value' raw-value)])
-                        (reduced nil))))
-                  (transient []) (.-entries operands))]
+          (reduce
+            (fn [out [e attr opcode match value tx annotations raw-value]]
+              (let [eid      (resolve-id e) reference? (contains? refs attr)
+                    expected (if (and reference? (some? match))
+                               (resolve-id match)
+                               match)
+                    value'   (if (and reference? (some? value))
+                               (resolve-id value)
+                               value)]
+                (if (and eid
+                         (or (nil? match) (some? expected))
+                         (or (nil? value) (some? value')))
+                  (conj! out [eid attr opcode expected value' tx annotations
+                              (if reference? value' raw-value)])
+                  (reduced nil))))
+            (transient []) (.-entries operands))]
       (when entries
         (let [entries (persistent! entries)]
           (assoc prepared :entries
                  (if (:deferred-entity-resolution? prepared)
                    (plan/scalar-sequence entries)
-                   (ScalarSequence. entries (.-slots operands) (.-slot-count operands)))))))))
+                   (ScalarSequence.
+                     entries (.-slots operands) (.-slot-count operands)))))))))
 
 (defn prepare-scalar-operands
   "Use the compiler's source/correction operands at the caller checkpoint.
@@ -136,7 +152,8 @@
   Runtime errors and lazy demand keep their established order."
   [db ctx forms defer-entity-resolution?]
   (when-not (:auto-entity-time? (:opts ctx))
-    (let [infos (HashMap.) resolve-entities? (volatile! false)
+    (let [infos             (HashMap.)
+          resolve-entities? (volatile! false)
           candidates
           (compile/collect-scalar-candidates
             forms map?
@@ -144,18 +161,25 @@
             #(<= (long %) (long (:max-eid db)))
             (fn [candidates seen e attr value _]
               (when-let [^AttrInfo info (compile/scalar-attribute-info
-                                         (:schema ctx) (:db/attrTuples (:rschema ctx))
-                                         attr value false infos)]
-                (when-let [eid (if (or (keyword? e) (and (sequential? e) (= 2 (count e))))
-                                e (scalar-update-entity-id db e))]
+                                          (:schema ctx)
+                                          (:db/attrTuples (:rschema ctx))
+                                          attr value false infos)]
+                (when-let [eid (if (or (keyword? e)
+                                       (and (sequential? e) (= 2 (count e))))
+                                 e
+                                 (scalar-update-entity-id db e))]
                   (when-not (integer? eid) (vreset! resolve-entities? true))
                   (compile/append-scalar-candidate!
-                    candidates seen eid attr value (or (.-value-type info) :data))))))]
+                    candidates seen eid attr value
+                    (or (.-value-type info) :data))))))]
       (when (and candidates
-                 (or defer-entity-resolution? (not @resolve-entities?)
+                 (or defer-entity-resolution?
+                     (not @resolve-entities?)
                      (resolve-scalar-update-candidates! db candidates)))
         (compile/correct-scalar-candidates!
-          candidates #(coreprep/correct-scalar-value (:validate-data? (:opts ctx)) %1 %2))
+          candidates
+          #(coreprep/correct-scalar-value
+             (:validate-data? (:opts ctx)) %1 %2))
         (plan/scalar-candidate-entries candidates)))))
 
 (defn blind-entity-kinds
@@ -165,15 +189,18 @@
   [initial-es entity-kinds]
   (if (some? entity-kinds)
     entity-kinds
-    (reduce (fn [kinds entity]
-              (if (map? entity)
-                (let [e (:db/id entity)]
-                  (cond
-                    (nil? e) (if (contains? entity :db/id) (reduced false) kinds)
-                    (txprep/tempid? e) 1
-                    :else (reduced false)))
-                (reduced false)))
-            0 initial-es)))
+    (reduce
+      (fn [kinds entity]
+        (if (map? entity)
+          (let [e (:db/id entity)]
+            (cond
+              (nil? e)           (if (contains? entity :db/id)
+                                   (reduced false)
+                                   kinds)
+              (txprep/tempid? e) 1
+              :else              (reduced false)))
+          (reduced false)))
+      0 initial-es)))
 
 (defn bind-blind-operands
   "Bind a compiler template at the caller's correction checkpoint. All operand
@@ -184,16 +211,22 @@
       template check-unique-avs?
       (fn [source]
         (let [e (:db/id source)]
-          (if (nil? e) (not (contains? source :db/id)) (txprep/tempid? e))))
+          (if (nil? e)
+            (not (contains? source :db/id))
+            (txprep/tempid? e))))
       (fn [^AttrInfo info attr source _ value]
-        (if (or (map? value) (datom? value) (and (coll? value) (not (bytes? value))))
+        (if (or (map? value)
+                (datom? value)
+                (and (coll? value) (not (bytes? value))))
           compile/operand-decline
           (if (compile/blind-value-ready? info value)
             value
             (do (vld/validate-val value source)
                 (if (.-scalar-correction? info)
-                  (coreprep/correct-scalar-value (:validate-data? (:opts ctx)) (.-value-type info) value)
-                  (coreprep/correct-value-with-props (:opts ctx) (.-props info) attr value)))))))))
+                  (coreprep/correct-scalar-value
+                    (:validate-data? (:opts ctx)) (.-value-type info) value)
+                  (coreprep/correct-value-with-props
+                    (:opts ctx) (.-props info) attr value)))))))))
 
 (defn prepare-patch-operands
   "Bind an admitted patch at its established caller checkpoint. The compiler
@@ -206,10 +239,10 @@
                (= 4 (count entity))
                (not (:auto-entity-time? store-opts)))
       (let [[op e attr patch-ops] entity
-            info (compile/patch-attribute-info ctx attr patch-ops)]
+            info                  (compile/patch-attribute-info
+                                    ctx attr patch-ops)]
         (when (and (identical? op :db.fn/patchIdoc)
                    (integer? e)
                    (<= 1 e Long/MAX_VALUE)
                    info)
           (plan/patch-plan ctx entity (long e) attr patch-ops))))))
-

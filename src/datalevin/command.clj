@@ -262,8 +262,8 @@
   (true? (:replica-write? (properties type))))
 
 (defn read-only?
-  "Whether a command can be replayed after transport failure without deduplication.
-  Unknown commands are not assumed to be safe."
+  "Whether a command can be replayed after transport failure without
+  deduplication. Unknown commands are not assumed to be safe."
   [type]
   (true? (:read-only? (properties type))))
 

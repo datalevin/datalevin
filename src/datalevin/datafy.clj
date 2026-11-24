@@ -9,22 +9,24 @@
 ;;
 (ns ^:no-doc datalevin.datafy
   "Implement Clojure Datafiable protocol for entities"
-  (:require [clojure.core.protocols :as cp]
-            [clojure.set :as set]
-            [datalevin.pull-api :as dp]
-            [datalevin.db :as db]
-            [datalevin.entity :as e]))
+  (:require
+   [clojure.core.protocols :as cp]
+   [clojure.set :as set]
+   [datalevin.pull-api :as dp]
+   [datalevin.db :as db]
+   [datalevin.entity :as e]))
 
 (declare datafy-entity-seq)
 
-(defn- attr-types [db-val]
+(defn- attr-types
+  [db-val]
   (let [rschema          (db/-rschema db-val)
         ref-attrs        (set (rschema :db.type/ref))
         many-attrs       (set (rschema :db.cardinality/many))
         component-attrs  (set (rschema :db/isComponent))
         ref-many-rattrs  (into #{}
-                                (map db/reverse-ref)
-                                (set/difference ref-attrs component-attrs))
+                               (map db/reverse-ref)
+                               (set/difference ref-attrs component-attrs))
         component-rattrs (into #{} (map db/reverse-ref) component-attrs)]
     {:ref-attrs        ref-attrs
      :many-attrs       many-attrs
@@ -33,10 +35,10 @@
 
 (declare normalize-pulled-entity)
 
-(defn- many-values [v]
-  (if (and (coll? v) (not (map? v))) v [v]))
+(defn- many-values [v] (if (and (coll? v) (not (map? v))) v [v]))
 
-(defn- normalize-ref-value [types v]
+(defn- normalize-ref-value
+  [types v]
   (if (map? v) (normalize-pulled-entity types v) v))
 
 (defn- normalize-pulled-value
@@ -56,7 +58,8 @@
 
     :else v))
 
-(defn- normalize-pulled-entity [types pulled-entity]
+(defn- normalize-pulled-entity
+  [types pulled-entity]
   (persistent!
     (reduce-kv
       (fn [m k v]
@@ -64,7 +67,8 @@
       (transient {})
       pulled-entity)))
 
-(defn- navize-pulled-entity [db-val pulled-entity]
+(defn- navize-pulled-entity
+  [db-val pulled-entity]
   (let [{:keys [ref-attrs many-attrs ref-many-rattrs component-rattrs]
          :as   types} (attr-types db-val)
         pulled-entity (normalize-pulled-entity types pulled-entity)]
@@ -80,7 +84,8 @@
                    (e/entity db-val (:db/id v))
                    :else v))})))
 
-(defn- navize-pulled-entity-seq [db-val entities]
+(defn- navize-pulled-entity-seq
+  [db-val entities]
   (with-meta entities
     {`cp/nav (fn [coll k v]
                (let [v (or v
@@ -89,7 +94,8 @@
                  (when v
                    (e/entity db-val (:db/id v)))))}))
 
-(defn- datafy-entity-seq [db-val entities]
+(defn- datafy-entity-seq
+  [db-val entities]
   (with-meta entities
     {`cp/datafy (fn [entities] (navize-pulled-entity-seq db-val entities))}))
 

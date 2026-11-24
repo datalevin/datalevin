@@ -9,25 +9,29 @@
 ;;
 (ns ^:no-doc datalevin.db.tx.add
   "Prepare independent ordinary additions from normalized compiler operands."
-  (:require [datalevin.datom :refer [datom]]
-            [datalevin.db.tx.common :as common]
-            [datalevin.db.tx.compile :as compile]
-            [datalevin.db.tx.plan :as plan]
-            [datalevin.interface :as i]
-            [datalevin.index :as idx]
-            [datalevin.prepare :as prepare]
-            [datalevin.storage :as storage])
-  (:import [datalevin.datom Datom]
-           [datalevin.db.tx.plan AttrInfo MixedInsert MixedOperands MixedUpdate TxPlan]
-           [java.util ArrayList HashMap HashSet SortedSet]
-           [org.eclipse.collections.impl.map.mutable.primitive LongObjectHashMap]))
+  (:require
+   [datalevin.datom :refer [datom]]
+   [datalevin.db.tx.common :as common]
+   [datalevin.db.tx.compile :as compile]
+   [datalevin.db.tx.plan :as plan]
+   [datalevin.interface :as i]
+   [datalevin.index :as idx]
+   [datalevin.prepare :as prepare]
+   [datalevin.storage :as storage])
+  (:import
+   [datalevin.datom Datom]
+   [datalevin.db.tx.plan AttrInfo MixedInsert MixedOperands MixedUpdate TxPlan]
+   [java.util ArrayList HashMap HashSet SortedSet]
+   [org.eclipse.collections.impl.map.mutable.primitive LongObjectHashMap]))
 
-(defn- resolved-ref [tempids value]
+(defn- resolved-ref
+  [tempids value]
   (if (and (integer? value) (not (neg? (long value))))
     value
     (get tempids value)))
 
-(defn- resolved-value? [props tempids v]
+(defn- resolved-value?
+  [props tempids v]
   (and (some? v)
        (case (:db/valueType props)
          :db.type/ref (some? (resolved-ref tempids v))
@@ -58,13 +62,14 @@
       (let [tuples (reduce-kv
                      (fn [tuples a _]
                        (let [^AttrInfo info (.get infos a)]
-                         (reduce-kv (fn [tuples tuple _] (assoc tuples tuple true))
-                                    tuples (.-tuples info))))
+                         (reduce-kv
+                           (fn [tuples tuple _] (assoc tuples tuple true))
+                           tuples (.-tuples info))))
                      {} values)]
         (reduce-kv
           (fn [_ a _]
             (let [^AttrInfo info (.get infos a)
-                  props (.-props info)]
+                  props          (.-props info)]
               (.add additions
                     (with-meta
                       (datom eid a
@@ -146,22 +151,24 @@
 
 (defn- finish-mixed-report
   [report db store before tx plan]
-  (let [before (long before) tx (long tx)
+  (let [before               (long before) tx (long tx)
         ^ArrayList additions (:additions plan)]
     (when (unique-additions-available? db additions (:infos plan))
       (let [read-old (when (:prepare-reader? plan)
-                     (storage/ea-first-v-reader
-                       store idx/avg-buffer->prepared-value))
+                       (storage/ea-first-v-reader
+                         store idx/avg-buffer->prepared-value))
             pending? (and read-old (pending-values? db))
             datoms
             (loop [index 0 out (transient [])]
               (if (< index (.size additions))
                 (let [^Datom addition (.get additions index)
-                      e (.-e addition) a (.-a addition)
-                      old (when (<= e before)
-                            (if (and read-old (not pending?))
-                              (read-old e a)
-                              (common/preparation-first-v db e a read-old)))]
+                      e               (.-e addition)
+                      a               (.-a addition)
+                      old
+                      (when (<= e before)
+                        (if (and read-old (not pending?))
+                          (read-old e a)
+                          (common/preparation-first-v db e a read-old)))]
                   (recur (unchecked-inc index)
                          (common/emit-transition conj! out old addition)))
                 (persistent! out)))]
@@ -181,10 +188,12 @@
                   (identical? (:schema ctx) (i/schema store))
                   (identical? (:opts ctx) (i/opts store)))
          (let [^MixedOperands operands (:entries plan)
-               infos (.-infos operands)
-               before (max (long (:max-eid db))
-                           (long (or owned-max-eid (i/init-max-eid store))))
-               tx (inc (long (:max-tx db)))]
+               infos                   (.-infos operands)
+               before                  (max (long (:max-eid db))
+                                            (long (or owned-max-eid
+                                                      (i/init-max-eid store))))
+               tx                      (inc (long (:max-tx db)))]
            (when (<= (.-required-eid operands) before)
-             (when-let [bound (bind-mixed-additions operands ctx before tx infos)]
+             (when-let [bound (bind-mixed-additions
+                                operands ctx before tx infos)]
                (finish-mixed-report report db store before tx bound)))))))))

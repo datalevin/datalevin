@@ -29,17 +29,13 @@
    [java.io PushbackReader FileOutputStream FileInputStream DataOutputStream
     DataInputStream IOException]))
 
-(def ^:private mixed-dump-format-key
-  :datalevin/dump-format)
+(def ^:private mixed-dump-format-key :datalevin/dump-format)
 
-(def ^:private mixed-dump-format
-  :datalevin/mixed-v1)
+(def ^:private mixed-dump-format :datalevin/mixed-v1)
 
-(def ^:private section-key
-  :datalevin.dump/section)
+(def ^:private section-key :datalevin.dump/section)
 
-(def ^:private section-end-key
-  :datalevin.dump/section-end)
+(def ^:private section-end-key :datalevin.dump/section-end)
 
 (defn- mixed-dump-header?
   [form]
@@ -120,13 +116,17 @@
 
 (defn- datalog-derived-dbis
   [schema opts]
-  (let [search-domains    (into (set (keys (:search-domains opts)))
-                                (domains-from-schema schema fulltext-attr-domains))
-        vector-domains    (into (set (keys (:vector-domains opts)))
-                                (domains-from-schema schema vector-attr-domains))
-        embedding-domains (into (set (keys (:embedding-domains opts)))
-                                (domains-from-schema schema embedding-attr-domains))
-        idoc-domains      (domains-from-schema schema idoc-attr-domain)]
+  (let [search-domains
+        (into (set (keys (:search-domains opts)))
+              (domains-from-schema schema fulltext-attr-domains))
+        vector-domains
+        (into (set (keys (:vector-domains opts)))
+              (domains-from-schema schema vector-attr-domains))
+        embedding-domains
+        (into (set (keys (:embedding-domains opts)))
+              (domains-from-schema schema embedding-attr-domains))
+        idoc-domains
+        (domains-from-schema schema idoc-attr-domain)]
     (set
       (concat
         (mapcat fulltext-dbis search-domains)
@@ -180,18 +180,23 @@
              (assoc (vec d) 2 (idoc-dump-value value))
              d))))
 
-(defn- custom-datalog-kv [conn]
+(defn- custom-datalog-kv
+  [conn]
   (when (instance? Store (:store @conn))
     (let [kv (conn/datalog-kv conn)]
       (when (i/dbi-opts kv c/custom-values) kv))))
 
-(defn- dump-custom-datalog [kv output]
-  ((requiring-resolve 'datalevin.custom-kv-dump/dump!) kv :datalog output false))
+(defn- dump-custom-datalog
+  [kv output]
+  ((requiring-resolve 'datalevin.custom-kv-dump/dump!)
+   kv :datalog output false))
 
-(defn- restore-custom-datalog [dir bundle schema opts]
+(defn- restore-custom-datalog
+  [dir bundle schema opts]
   (when (seq schema)
-    (raise "Custom Datalog dumps retain their stored schema; apply schema updates after restore"
-             {:error :custom-type/restore-conflict}))
+    (raise
+      "Custom Datalog dumps retain their stored schema; apply schema updates after restore"
+      {:error :custom-type/restore-conflict}))
   (let [kv (l/open-kv dir (merge (select-keys opts [:wal?]) (:kv-opts opts)))]
     (try
       ((requiring-resolve 'datalevin.custom-kv-dump/restore!) kv bundle nil)
@@ -324,7 +329,8 @@
 
 (defn- load-datalog-from-first
   [dir read-form first-form schema opts]
-  (load-datalog-from-first* dir read-form first-form schema opts (constantly false)))
+  (load-datalog-from-first*
+    dir read-form first-form schema opts (constantly false)))
 
 (defn- load-datalog-section
   [dir read-form schema opts]
@@ -403,11 +409,11 @@
          (if (:datalevin/custom-kv-dump data)
            (restore-custom-datalog dir data schema opts)
            (let [[old-opts old-schema datoms] data
-                 old-opts (normalize-legacy-ha-nil-sentinels old-opts)
-                 new-opts (merge old-opts opts)
-                 new-schema (restore-schema old-schema schema)
-                 db (db/init-db (for [d datoms] (load-datom new-schema d))
-                                dir new-schema new-opts)]
+                 old-opts                     (normalize-legacy-ha-nil-sentinels old-opts)
+                 new-opts                     (merge old-opts opts)
+                 new-schema                   (restore-schema old-schema schema)
+                 db                           (db/init-db (for [d datoms] (load-datom new-schema d))
+                                                          dir new-schema new-opts)]
              (db/close-db db))))
        (catch Exception e
          (raise "Error loading nippy file into Datalog DB: " e {})))
@@ -415,21 +421,26 @@
   ([dir in schema opts]
    (try
      (with-open [^PushbackReader r in]
-       (let [read-form #(edn/read {:eof ::EOF :readers *data-readers*} r)
+       (let [read-form  #(edn/read {:eof ::EOF :readers *data-readers*} r)
              first-form (read-form)]
          (if (:datalevin.dump/custom first-form)
            (restore-custom-datalog
-            dir ((requiring-resolve 'datalevin.custom-kv-dump/read-bundle) first-form read-form)
-            schema opts)
-           (let [read-maps #(if (:db/ident first-form)
-                             [nil first-form] [first-form (read-form)])
+             dir
+             ((requiring-resolve 'datalevin.custom-kv-dump/read-bundle)
+              first-form read-form)
+             schema opts)
+           (let [read-maps
+                 #(if (:db/ident first-form)
+                    [nil first-form] [first-form (read-form)])
                  [old-opts old-schema] (read-maps)
-                 new-opts (merge old-opts opts)
-                 new-schema (restore-schema old-schema schema)
-                 datoms (->> (repeatedly read-form)
-                             (take-while #(not= ::EOF %))
-                             (map #(load-datom new-schema %)))
-                 db (db/init-db datoms dir new-schema new-opts)]
+                 new-opts              (merge old-opts opts)
+                 new-schema            (restore-schema old-schema schema)
+                 datoms
+                 (->> (repeatedly read-form)
+                      (take-while #(not= ::EOF %))
+                      (map #(load-datom new-schema %)))
+                 db
+                 (db/init-db datoms dir new-schema new-opts)]
              (db/close-db db)))))
      (catch IOException e
        (raise "IO error while loading Datalog data: " e {}))

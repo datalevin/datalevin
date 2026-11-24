@@ -38,12 +38,14 @@
   ^bytes [backing value]
   (loop [size c/+max-key-size+]
     (let [^ByteBuffer buffer (bf/get-array-buffer size)
-          encoded (try
-                    (b/put-buffer buffer value backing)
-                    (Arrays/copyOf (.array buffer) (.position buffer))
-                    (catch BufferOverflowException _ nil)
-                    (finally (bf/return-array-buffer buffer)))]
-      (or encoded (recur (* 2 size))))))
+          encoded
+          (try
+            (b/put-buffer buffer value backing)
+            (Arrays/copyOf (.array buffer) (.position buffer))
+            (catch BufferOverflowException _ nil)
+            (finally (bf/return-array-buffer buffer)))]
+      (or encoded
+          (recur (* 2 size))))))
 
 (defn reference-prefix
   "Frame native order bytes before the ID, within a total reference size limit.
@@ -86,15 +88,15 @@
 (defn decode-reference
   "Validate an internal reference and return its ID and native order prefix."
   [^bytes ref]
-  (let [n (alength ref)
-        end (- n Long/BYTES)
+  (let [n    (alength ref)
+        end  (- n Long/BYTES)
         fail #(raise "Malformed custom value reference"
                      {:error :custom-type/reference})]
     (when (or (< n reference-overhead) (> n c/+max-key-size+)
               (not= c/type-custom (aget ref 0)))
       (fail))
     (let [buffer (ByteBuffer/allocate end)
-          id (.getLong (ByteBuffer/wrap ref) end)]
+          id     (.getLong (ByteBuffer/wrap ref) end)]
       (when (neg? id) (fail))
       (loop [offset 1]
         (when (>= offset end) (fail))
@@ -105,11 +107,12 @@
               (let [next-byte (aget ref (inc offset))]
                 (case (int next-byte)
                   -1 (do (.put buffer (byte 0)) (recur (+ offset 2)))
-                  (0 1) (do
-                          (when (not= (+ offset 2) end) (fail))
-                          {:id id :truncated? (= next-byte 1)
-                           :order-bytes (Arrays/copyOf (.array buffer)
-                                                     (.position buffer))})
+                  (0 1)
+                  (do
+                    (when (not= (+ offset 2) end) (fail))
+                    {:id          id :truncated? (= next-byte 1)
+                     :order-bytes (Arrays/copyOf (.array buffer)
+                                                 (.position buffer))})
                   (fail))))
             (do (.put buffer v) (recur (inc offset)))))))))
 
@@ -119,7 +122,8 @@
   (let [n (alength ref)]
     (when (or (< n reference-overhead) (> n c/+max-key-size+)
               (not= (aget ref 0) c/type-custom))
-      (raise "Malformed custom value reference" {:error :custom-type/reference}))
+      (raise "Malformed custom value reference"
+             {:error :custom-type/reference}))
     (let [id (.getLong (ByteBuffer/wrap ref) (- n Long/BYTES))]
       (when-not (< min-id id max-id)
         (raise "Reserved or invalid stored custom value ID"
@@ -131,23 +135,23 @@
   or :upper, independent of scan direction. The returned bound can be closed:
   neither sentinel is a stored ID."
   ^bytes [prefix side inclusive?]
-  (reference prefix
-             (case side
-               :lower (if inclusive? min-id max-id)
-               :upper (if inclusive? max-id min-id))))
+  (reference prefix (case side
+                      :lower (if inclusive? min-id max-id)
+                      :upper (if inclusive? max-id min-id))))
 
 (defn order-prefix
   "Apply the registered order function and prepare an indexed key or bound."
   (^bytes [type value] (order-prefix type value c/+max-key-size+))
   (^bytes [type value max-size]
-   (let [key ((:order-fn type) value)
+   (let [key     ((:order-fn type) value)
          backing (get-in type [:definition :index :type])
          encoded (try (encode-order backing key)
-                      (catch Exception e
-                        (throw (ex-info "Cannot encode custom order key"
-                                        {:error :custom-type/order-key
-                                         :type-name (:type-name type)
-                                         :backing-type backing :value key} e))))]
+                      (catch Exception _
+                        (raise "Cannot encode custom order key"
+                               {:error        :custom-type/order-key
+                                :type-name    (:type-name type)
+                                :backing-type backing
+                                :value        key})))]
      (reference-prefix encoded max-size))))
 
 (defn open-store!

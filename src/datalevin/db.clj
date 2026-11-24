@@ -203,7 +203,9 @@
 (defn- remote-schema-changed?
   [store revision]
   (and (some? revision)
-       (not= revision (.get ^ConcurrentHashMap remote-cache-schema-revision (dir store)))))
+       (not= revision
+             (.get ^ConcurrentHashMap remote-cache-schema-revision
+                   (dir store)))))
 
 (defn- mark-remote-schema-revision!
   [store revision]
@@ -233,7 +235,8 @@
    (s/maybe-ensure-current! store)
    (let [target (long (or target 0))
          old    ^LRUCache (.get ^ConcurrentHashMap caches (dir store))
-         cache  (LRUCache. (:cache-limit (opts store)) target cache-dependencies)]
+         cache  (LRUCache.
+                  (:cache-limit (opts store)) target cache-dependencies)]
      ;; Schema changes can replace the cache inside an explicit transaction.
      ;; Keep it disabled until that transaction exits, so staged reads never
      ;; enter the shared cache (including when the transaction aborts).
@@ -377,10 +380,10 @@
             (not (and (satisfies? l/IWriting store) (l/writing? store)))
             (remote-cache/immutable-data? key)
             (remote-read-cacheable? store true))
-     (let [key [:remote-read (remote-cache/serialized-key key)]
+     (let [key    [:remote-read (remote-cache/serialized-key key)]
            cached (cache-get store key)
-           _ (when (and validate cached) (validate))
-           token (cache-token store)
+           _      (when (and validate cached) (validate))
+           token  (cache-token store)
            cached (if (and validate cached) (cache-get store key) cached)]
        (if-some [cached cached]
          (if (remote-read-cacheable? store)
@@ -470,38 +473,45 @@
   bucket rather than comparing those components with decoded native values."
   [store key]
   (if (instance? Store store)
-    (let [pattern (cache-key-pattern key)
+    (let [pattern  (cache-key-pattern key)
           position (case (first pattern)
                      (:search :search-tuples :first :count) 3
-                     :av-datoms 2
-                     (:datoms :populated?) (case (get pattern 1) :ave 3 :eav 4 nil)
+                     :av-datoms                             2
+                     (:datoms :populated?)                  (case (get pattern 1)
+                                                              :ave 3
+                                                              :eav 4
+                                                              nil)
                      nil)
-          value (when position (get pattern position))]
+          value    (when position (get pattern position))]
       (if (or (number? value) (sequential? value))
         (let [attr (get pattern (dec (long position)))
-              vt (when attr (idx/value-type ((schema store) attr)))
-              normalized (case vt
-                           (:db.type/long :db.type/ref)
-                           (if (and (number? value) (not (instance? Long value)))
-                             (long value) value)
+              vt   (when attr (idx/value-type ((schema store) attr)))
+              normalized
+              (case vt
+                (:db.type/long :db.type/ref)
+                (if (and (number? value) (not (instance? Long value)))
+                  (long value)
+                  value)
 
-                           :db.type/double
-                           (if (and (number? value) (not (instance? Double value)))
-                             (double value) value)
+                :db.type/double
+                (if (and (number? value) (not (instance? Double value)))
+                  (double value)
+                  value)
 
-                           :db.type/float
-                           (if (and (number? value) (not (instance? Float value)))
-                             (float value) value)
+                :db.type/float
+                (if (and (number? value) (not (instance? Float value)))
+                  (float value)
+                  value)
 
-                           (if (and (vector? vt)
-                                    (some #{:db.type/long :db.type/ref
-                                            :db.type/double :db.type/float} vt)
-                                    (not (qu/lookup-ref? value)))
-                             nil value))]
+                (if (and (vector? vt)
+                         (some #{:db.type/long :db.type/ref
+                                 :db.type/double :db.type/float} vt)
+                         (not (qu/lookup-ref? value)))
+                  nil value))]
           (if (identical? value normalized)
             key
             (with-meta key (assoc (meta key) ::index-pattern
-                                 (assoc pattern position normalized)))))
+                                  (assoc pattern position normalized)))))
         key))
     key))
 
@@ -515,25 +525,26 @@
                       (some representation-sensitive? (next pattern)))
                (when (every? portable-index-input? pattern)
                  (let [mutable? (some mutable-index-input? pattern)
-                       owned (if mutable?
-                               (result-cache/restore (result-cache/snapshot pattern))
-                               pattern)
+                       owned    (if mutable?
+                                  (result-cache/restore
+                                    (result-cache/snapshot pattern))
+                                  pattern)
                        ;; Keep immutable components, including signed zero,
                        ;; which serialization alone does not distinguish.
                        identity (if mutable?
                                   (mapv #(if (mutable-index-input? %)
                                            ::mutable-input %) owned)
                                   owned)
-                       key (conj identity ::storage-key
-                                 (remote-cache/serialized-key owned))]
+                       key      (conj identity ::storage-key
+                                      (remote-cache/serialized-key owned))]
                    ;; Metadata is excluded from key equality and hashing.
                    (if mutable? (with-meta key {::index-pattern owned}) key)))
                pattern)]
     (storage-cache-dependencies
       store
       (if-let [registry (when (instance? Store store)
-                         (get-in @(kv-info (.-lmdb ^Store store))
-                                 [:runtime-opts :udf-registry]))]
+                          (get-in @(kv-info (.-lmdb ^Store store))
+                                  [:runtime-opts :udf-registry]))]
         (if (cd/custom-schema? (schema store))
           (conj pattern ::codec [registry (udf/generation registry)])
           pattern)
@@ -541,16 +552,19 @@
 
 (defmacro wrap-cache
   [store pattern body]
-  `(let [store# ~store
-         remote?# (remote-store? store#)
+  `(let [store#      ~store
+         remote?#    (remote-store? store#)
          ;; Direct index reads can bypass db?, including on retained DB views.
-         _# (when (and remote?# (cache-active? store#))
-              (refresh-remote-cache! store#))
-         cache# ^LRUCache (.get ^ConcurrentHashMap caches (dir store#))
-         cache?# (and cache# (pos? (.capacity cache#)) (not (.isDisabled cache#))
-                      (or (not remote?#) (remote-read-cacheable? store# true)))
+         _#          (when (and remote?# (cache-active? store#))
+                       (refresh-remote-cache! store#))
+         cache#      ^LRUCache (.get ^ConcurrentHashMap caches (dir store#))
+         cache?#     (and cache#
+                          (pos? (.capacity cache#))
+                          (not (.isDisabled cache#))
+                          (or (not remote?#)
+                              (remote-read-cacheable? store# true)))
          generation# (if cache?# (.generation cache#) 0)
-         key# (when cache?# (index-cache-key store# ~pattern))]
+         key#        (when cache?# (index-cache-key store# ~pattern))]
      ;; A zero entry limit bypasses key construction and the LRU monitor as
      ;; well as retention. Keep the native read and transaction-overlay paths.
      (if-some [cached# (when key# (.get ^LRUCache cache# key#))]
@@ -588,24 +602,25 @@
                      (or (.hasDependencyGroup cache ::attribute-value)
                          (.hasDependencyGroup cache ::value-filter)) cache))
   ([tx-data all-values? attribute-values? ^LRUCache cache]
-   (loop [datoms (seq tx-data)
-          eids (transient #{})
-          attrs (transient #{})
-          values (when all-values? (LRUCache/dependencySet))
+   (loop [datoms         (seq tx-data)
+          eids           (transient #{})
+          attrs          (transient #{})
+          values         (when all-values? (LRUCache/dependencySet))
           values-by-attr nil]
      (if-let [^Datom datom (first datoms)]
        (let [e (.-e datom)
              a (.-a datom)
              v (.-v datom)
-             bucket (when attribute-values?
-                      (or (get values-by-attr a)
-                          ;; Consult the dependency index once per new touched
-                          ;; attribute. Needed buckets still deduplicate eagerly.
-                          (when (and (not (contains? attrs a))
-                                     (or (nil? cache)
-                                         (.hasDependencyGroup cache ::attribute-value a)
-                                         (.hasDependencyGroup cache ::value-filter a)))
-                            (LRUCache/dependencySet))))]
+             bucket
+             (when attribute-values?
+               (or (get values-by-attr a)
+                   ;; Consult the dependency index once per new touched
+                   ;; attribute. Needed buckets still deduplicate eagerly.
+                   (when (and (not (contains? attrs a))
+                              (or (nil? cache)
+                                  (.hasDependencyGroup cache ::attribute-value a)
+                                  (.hasDependencyGroup cache ::value-filter a)))
+                     (LRUCache/dependencySet))))]
          (when values (.add ^java.util.Set values v))
          (recur (next datoms) (conj! eids e) (conj! attrs a)
                 values
@@ -614,8 +629,8 @@
                     (.add ^java.util.Set bucket v)
                     (assoc! (or values-by-attr (transient {})) a bucket))
                   values-by-attr)))
-       {:eids (persistent! eids)
-        :attrs (persistent! attrs)
+       {:eids   (persistent! eids)
+        :attrs  (persistent! attrs)
         :values (or values #{})
         :values-by-attr
         (if values-by-attr
@@ -640,18 +655,11 @@
                (boolean (some #(d/value-equal? v %) vs))
                (contains? vs v))))))
 
-(defn- unresolved-entid?
-  [x]
-  (or (qu/lookup-ref? x)
-      (keyword? x)))
+(defn- unresolved-entid? [x] (or (qu/lookup-ref? x) (keyword? x)))
 
-(defn runtime-opts
-  [x]
-  (or (:runtime-opts (meta x)) {}))
+(defn runtime-opts [x] (or (:runtime-opts (meta x)) {}))
 
-(defn runtime-opt
-  [x k]
-  (get (runtime-opts x) k))
+(defn runtime-opt [x k] (get (runtime-opts x) k))
 
 (defn with-runtime-opts
   [x opts]
@@ -667,9 +675,7 @@
       (with-runtime-opts x opts)
       x)))
 
-(defn udf-registry
-  [x]
-  (runtime-opt x :udf-registry))
+(defn udf-registry [x] (runtime-opt x :udf-registry))
 
 (defn udf-cache-token
   [x]
@@ -794,16 +800,20 @@
 
 (defn- cache-invalidation-dependencies
   [{:keys [eids attrs values-by-attr]} local?]
-  (let [deps (reduce (fn [deps e] (conj! deps [::entity e]))
-                     (transient (if local? [::all] [::all ::native-range])) eids)
-        deps (reduce (fn [deps a] (conj! deps [::attribute a])) deps attrs)]
+  (let [deps (reduce
+               (fn [deps e] (conj! deps [::entity e]))
+               (transient (if local? [::all] [::all ::native-range])) eids)
+        deps (reduce
+               (fn [deps a] (conj! deps [::attribute a]))
+               deps attrs)]
     (persistent!
       (reduce-kv
         (fn [deps a vs]
-          (reduce (fn [deps v]
-                    (if (exact-cache-value? v)
-                      (conj! deps [::attribute-value a v])
-                      deps)) deps vs))
+          (reduce
+            (fn [deps v]
+              (if (exact-cache-value? v)
+                (conj! deps [::attribute-value a v])
+                deps)) deps vs))
         deps values-by-attr))))
 
 (defn- tx-affects-cache-key?
@@ -926,11 +936,12 @@
 (defn- remove-affected-cache-entries!
   [store ^LRUCache cache touches tx-data]
   (let [ranges (delay (range-cache/context
-                       (when (instance? Store store) (schema store)) tx-data))]
-    (doseq [k (.candidateKeys cache (cache-invalidation-dependencies
-                                     touches (instance? Store store)))
-            :let [pattern (cache-key-pattern k)]
-            :when (if (and (instance? Store store) (range-cache/range-key? pattern))
+                        (when (instance? Store store) (schema store)) tx-data))]
+    (doseq [k     (.candidateKeys cache (cache-invalidation-dependencies
+                                          touches (instance? Store store)))
+            :let  [pattern (cache-key-pattern k)]
+            :when (if (and (instance? Store store)
+                           (range-cache/range-key? pattern))
                     (range-cache/affected? @ranges pattern)
                     (tx-affects-cache-key? touches pattern))]
       (.remove cache k))))
@@ -955,14 +966,15 @@
                ;; Bound invalidation work for bulk writes. Counted requests and
                ;; grouped metadata decide this without scanning their datoms.
                (let [limit (max 4096 (* 8 (long (.capacity cache))))
-                     n (or datom-count
-                           (when (instance? Collection tx-data)
-                             (.size ^Collection tx-data))
-                           (bounded-count limit tx-data))]
+                     n     (or datom-count
+                               (when (instance? Collection tx-data)
+                                 (.size ^Collection tx-data))
+                               (bounded-count limit tx-data))]
                  (if (or (nil? tx-data) (>= (long n) limit))
                    (.clear cache)
                    (let [touches (tx-touch-summary tx-data cache)]
-                     (remove-affected-cache-entries! store cache touches tx-data))))))
+                     (remove-affected-cache-entries!
+                       store cache touches tx-data))))))
            (.setTarget cache (long (or target 0)))))
        (mark-remote-cache-max-tx! store remote-max-tx))
      (refresh-cache store target remote-max-tx))))
@@ -984,10 +996,10 @@
   admit entries, so only pending resolver work needs request datom vectors."
   [^Store store]
   (let [^LRUCache cache (.get ^ConcurrentHashMap caches (dir store))
-        retain? (if cache
-                  (locking cache
-                    (not (and (.isDisabled cache) (.isEmpty cache))))
-                  true)]
+        retain?         (if cache
+                          (locking cache
+                            (not (and (.isDisabled cache) (.isEmpty cache))))
+                          true)]
     (s/write-group (.-lmdb store) retain?)))
 
 (defn ^:no-doc invalidate-write-group!
@@ -995,23 +1007,24 @@
   [store ^WriteGroup group]
   (let [^longs metadata (.-metadata group)]
     (when-not (neg? (aget metadata 0))
-      (invalidate-cache store
-                        (when (.-retain-cache-datoms? group)
-                          (eduction cat (.-datom-batches group)))
-                        (aget metadata 1) nil (aget metadata 2)))))
+      (invalidate-cache
+        store (when (.-retain-cache-datoms? group)
+                (eduction cat (.-datom-batches group)))
+        (aget metadata 1) nil (aget metadata 2)))))
 
 (defn ^:no-doc execute-write-group
   "Execute logical writes on a private writing connection with caching disabled.
   Flush final metadata and invalidate combined dependencies before native commit."
   [conn execute]
-  (let [^Store store (:store @conn)
-        _ (assert (cache-disabled? store))
+  (let [^Store store      (:store @conn)
+        _                 (assert (cache-disabled? store))
         ^WriteGroup group (make-write-group store)]
     (binding [s/*write-group* group]
       (let [result (execute conn)]
         (s/flush-write-group! group)
         (invalidate-write-group! (:store @conn) group)
-        {:result result :changed? (pos? (aget ^longs (.-metadata group) 2))}))))
+        {:result   result
+         :changed? (pos? (aget ^longs (.-metadata group) 2))}))))
 
 (defn- tx-cache-empty?
   [db]
@@ -1116,22 +1129,28 @@
                          (:eavt db))]
       (merge-tx-cache-datoms db :eav base cached))))
 
-(defn- content-search? [store attr value]
+(defn- content-search?
+  [store attr value]
   (when-let [props ((schema store) attr)]
     (scans/content-scan? (idx/value-type props) value)))
 
-(defn- content-search-tuples [store entity attr value]
+(defn- content-search-tuples
+  [store entity attr value]
   (if (some? entity)
     (when (some #(QueryKey/equiv value (aget ^objects % 0))
                 (s/ea-tuples store entity attr))
       (rel/single-tuples (object-array [entity attr value])))
     (s/av-tuples store attr value)))
 
-(defn- stored-datoms [db store index c1 c2 c3]
-  (wrap-cache store [:datoms index c1 c2 c3]
-    (let [value (case index :eav c3 :ave c2)
-          low (components->pattern db index c1 c2 c3 e0 v0)
-          datoms (slice store index low (components->pattern db index c1 c2 c3 emax vmax))]
+(defn- stored-datoms
+  [db store index c1 c2 c3]
+  (wrap-cache
+    store [:datoms index c1 c2 c3]
+    (let [value  (case index :eav c3 :ave c2)
+          low    (components->pattern db index c1 c2 c3 e0 v0)
+          datoms (slice
+                   store index low
+                   (components->pattern db index c1 c2 c3 emax vmax))]
       (if (and (some? value) (full-index-value-match? db low))
         (filterv #(d/value-equal? (:v low) (:v %)) datoms)
         datoms))))
@@ -1165,15 +1184,18 @@
     ((:check! policy))
     (when-let [props (get (:schema policy) attr)]
       (let [kv (.-lmdb ^datalevin.storage.Store store)]
-        ((if (:db/noindex props) scans/eav-attribute-tuples-scan-controlled scans/ave-tuples-scan-controlled)
-          kv out (:db/aid props) get-v? policy))))
+        ((if (:db/noindex props)
+           scans/eav-attribute-tuples-scan-controlled
+           scans/ave-tuples-scan-controlled)
+         kv out (:db/aid props) get-v? policy))))
 
   (-lookup-tuples-controlled
     [_ out attr entities get-v? policy]
     ((:check! policy))
     (when-let [props (get (:schema policy) attr)]
       (scans/eav-tuples-scan-controlled
-        (.-lmdb ^datalevin.storage.Store store) out (:db/aid props) entities get-v? policy)))
+        (.-lmdb ^datalevin.storage.Store store) out (:db/aid props)
+        entities get-v? policy)))
 
   (-value-tuples-controlled
     [_ out attr values policy]
@@ -1183,9 +1205,13 @@
         (if (:db/noindex props)
           (dotimes [n (.size ^java.util.List values)]
             ((:check! policy))
-            (scans/eav-attribute-tuples-scan-controlled kv out (:db/aid props) true
-              (assoc policy :key (.get ^java.util.List values n) :value-first? true)))
-          (scans/ave-value-tuples-scan-controlled kv out (:db/aid props) values policy)))))
+            (scans/eav-attribute-tuples-scan-controlled
+              kv out (:db/aid props) true
+              (assoc policy
+                     :key (.get ^java.util.List values n)
+                     :value-first? true)))
+          (scans/ave-value-tuples-scan-controlled
+            kv out (:db/aid props) values policy)))))
 
   ITuples
   (-init-tuples
@@ -1284,23 +1310,25 @@
             [e a (some? v)]
             [(fetch store (datom e a v)) ; e a v
              (slice store :eav (datom e a c/v0) (datom e a c/vmax)) ; e a _
-             (slice-filter store :eav
-                           (fn [^Datom d] (when ((s/vpred v) (.-v d)) d))
-                           (datom e nil nil)
-                           (datom e nil nil))  ; e _ v
+             (slice-filter
+               store :eav
+               (fn [^Datom d] (when ((s/vpred v) (.-v d)) d))
+               (datom e nil nil) (datom e nil nil))  ; e _ v
              (e-datoms store e) ; e _ _
              (av-datoms store a v) ; _ a v
              (if (remote-store? store)
                ;; Client-side overlays merge remote datoms with pending writes.
                ;; The tuple storage primitive is available only to local stores.
                (slice store :ave (datom e0 a c/v0) (datom emax a c/vmax))
-               (mapv #(datom (aget ^objects % 0) a (aget ^objects % 1))
-                     (ave-tuples-list
-                       store a [[[:closed c/v0] [:closed c/vmax]]] nil true))) ; _ a _
-             (slice-filter store :eav
-                           (fn [^Datom d] (when ((s/vpred v) (.-v d)) d))
-                           (datom e0 nil nil)
-                           (datom emax nil nil)) ; _ _ v
+               (mapv
+                 #(datom (aget ^objects % 0) a (aget ^objects % 1))
+                 (ave-tuples-list
+                   store a [[[:closed c/v0] [:closed c/vmax]]] nil true))) ; _ a _
+             (slice-filter
+               store :eav
+               (fn [^Datom d] (when ((s/vpred v) (.-v d)) d))
+               (datom e0 nil nil)
+               (datom emax nil nil)) ; _ _ v
              (slice store :eav (datom e0 nil nil) (datom emax nil nil))]))))) ; _ _ _
 
   (-search-tuples
@@ -1358,27 +1386,29 @@
   (-count
     [db pattern cap]
     (if (tx-cache-active? db)
-      (if cap (bounded-count cap (-search db pattern)) (count (-search db pattern)))
+      (if cap
+        (bounded-count cap (-search db pattern))
+        (count (-search db pattern)))
       (let [[e a v] pattern]
-      (when (nil? e) (vld/validate-indexed-attr (schema store) a))
-      (wrap-cache
-        store [:count e a v cap]
-        (if (content-search? store a v)
-          (count (content-search-tuples store e a v))
-          (case-tree
-            [e a (some? v)]
-            [(if (cd/custom-type? (:db/valueType ((schema store) a)))
-               (count (fetch store (datom e a v)))
-               (size store :eav (datom e a v) (datom e a v))) ; e a v
-             (size store :eav (datom e a c/v0) (datom e a c/vmax)) ; e a _
-             (size-filter store :eav
-                          (fn [^Datom d] ((s/vpred v) (.-v d)))
-                          (datom e nil nil) (datom e nil nil))  ; e _ v
-             (e-size store e) ; e _ _
-             (av-size store a v) ; _ a v
-             (a-size store a) ; _ a _
-             (v-size store v) ; _ _ v, for ref only
-             (datom-count store :eav)])))))) ; _ _ _
+        (when (nil? e) (vld/validate-indexed-attr (schema store) a))
+        (wrap-cache
+          store [:count e a v cap]
+          (if (content-search? store a v)
+            (count (content-search-tuples store e a v))
+            (case-tree
+              [e a (some? v)]
+              [(if (cd/custom-type? (:db/valueType ((schema store) a)))
+                 (count (fetch store (datom e a v)))
+                 (size store :eav (datom e a v) (datom e a v))) ; e a v
+               (size store :eav (datom e a c/v0) (datom e a c/vmax)) ; e a _
+               (size-filter store :eav
+                            (fn [^Datom d] ((s/vpred v) (.-v d)))
+                            (datom e nil nil) (datom e nil nil))  ; e _ v
+               (e-size store e) ; e _ _
+               (av-size store a v) ; _ a v
+               (a-size store a) ; _ a _
+               (v-size store v) ; _ _ v, for ref only
+               (datom-count store :eav)])))))) ; _ _ _
 
   IIndexAccess
   (-populated?
@@ -1386,10 +1416,10 @@
     (if (tx-cache-active? db)
       (boolean (seq (-datoms db index c1 c2 c3)))
       (wrap-cache
-      store [:populated? index c1 c2 c3]
-      (populated? store index
-                  (components->pattern db index c1 c2 c3 e0 v0)
-                  (components->pattern db index c1 c2 c3 emax vmax)))))
+        store [:populated? index c1 c2 c3]
+        (populated? store index
+                    (components->pattern db index c1 c2 c3 e0 v0)
+                    (components->pattern db index c1 c2 c3 emax vmax)))))
 
   (-datoms
     [db index]
@@ -1413,14 +1443,14 @@
     (if (tx-cache-active? db)
       (take n (-datoms db index c1 c2 c3))
       (wrap-cache
-      store [:datoms index c1 c2 c3 n]
-      (let [v (case index :eav c3 :ave c2)
-            low (components->pattern db index c1 c2 c3 e0 v0)]
-        (if (and (some? v) (full-index-value-match? db low))
-          (take n (-datoms db index c1 c2 c3))
-          (slice store index low
-                 (components->pattern db index c1 c2 c3 emax vmax)
-                 n))))))
+        store [:datoms index c1 c2 c3 n]
+        (let [v   (case index :eav c3 :ave c2)
+              low (components->pattern db index c1 c2 c3 e0 v0)]
+          (if (and (some? v) (full-index-value-match? db low))
+            (take n (-datoms db index c1 c2 c3))
+            (slice store index low
+                   (components->pattern db index c1 c2 c3 emax vmax)
+                   n))))))
 
   (-e-datoms
     [db e]
@@ -1447,44 +1477,51 @@
   (-seek-datoms
     [db index c1 c2 c3]
     (if (tx-cache-active? db)
-      (with-tx-cache-range db index (components->pattern db index c1 c2 c3 e0 v0) (components->end-datom db index c1 c2 c3 emax vmax)
-          (slice store index (components->pattern db index c1 c2 c3 e0 v0) (components->end-datom db index c1 c2 c3 emax vmax)))
+      (with-tx-cache-range
+        db index (components->pattern db index c1 c2 c3 e0 v0)
+        (components->end-datom db index c1 c2 c3 emax vmax)
+        (slice store index (components->pattern db index c1 c2 c3 e0 v0)
+               (components->end-datom db index c1 c2 c3 emax vmax)))
       (wrap-cache
-      store [:seek index c1 c2 c3]
-      (slice store index
-             (components->pattern db index c1 c2 c3 e0 v0)
-             (components->end-datom db index c1 c2 c3 emax vmax)))))
+        store [:seek index c1 c2 c3]
+        (slice store index
+               (components->pattern db index c1 c2 c3 e0 v0)
+               (components->end-datom db index c1 c2 c3 emax vmax)))))
   (-seek-datoms
     [db index c1 c2 c3 n]
     (if (tx-cache-active? db)
       (take n (-seek-datoms db index c1 c2 c3))
       (wrap-cache
-      store [:seek index c1 c2 c3 n]
-      (slice store index
-             (components->pattern db index c1 c2 c3 e0 v0)
-             (components->end-datom db index c1 c2 c3 emax vmax)
-             n))))
+        store [:seek index c1 c2 c3 n]
+        (slice store index
+               (components->pattern db index c1 c2 c3 e0 v0)
+               (components->end-datom db index c1 c2 c3 emax vmax)
+               n))))
 
   (-rseek-datoms
     [db index c1 c2 c3]
     (if (tx-cache-active? db)
-      (reverse (with-tx-cache-range db index (components->end-datom db index c1 c2 c3 e0 v0) (components->pattern db index c1 c2 c3 emax vmax)
-          (slice store index (components->end-datom db index c1 c2 c3 e0 v0) (components->pattern db index c1 c2 c3 emax vmax))))
+      (reverse
+        (with-tx-cache-range
+          db index (components->end-datom db index c1 c2 c3 e0 v0)
+          (components->pattern db index c1 c2 c3 emax vmax)
+          (slice store index (components->end-datom db index c1 c2 c3 e0 v0)
+                 (components->pattern db index c1 c2 c3 emax vmax))))
       (wrap-cache
-      store [:rseek index c1 c2 c3]
-      (rslice store index
-              (components->pattern db index c1 c2 c3 emax vmax)
-              (components->end-datom db index c1 c2 c3 e0 v0)))))
+        store [:rseek index c1 c2 c3]
+        (rslice store index
+                (components->pattern db index c1 c2 c3 emax vmax)
+                (components->end-datom db index c1 c2 c3 e0 v0)))))
   (-rseek-datoms
     [db index c1 c2 c3 n]
     (if (tx-cache-active? db)
       (take n (-rseek-datoms db index c1 c2 c3))
       (wrap-cache
-      store [:rseek index c1 c2 c3 n]
-      (rslice store index
-              (components->pattern db index c1 c2 c3 emax vmax)
-              (components->end-datom db index c1 c2 c3 e0 v0)
-              n))))
+        store [:rseek index c1 c2 c3 n]
+        (rslice store index
+                (components->pattern db index c1 c2 c3 emax vmax)
+                (components->end-datom db index c1 c2 c3 e0 v0)
+                n))))
 
   (-cardinality
     [_ attr]
@@ -1497,14 +1534,15 @@
     (vld/validate-indexed-attr (schema store) attr)
     (if (tx-cache-active? db)
       (with-tx-cache-range db :ave
-        (resolve-datom db nil attr start e0 v0) (resolve-datom db nil attr end emax vmax)
+        (resolve-datom db nil attr start e0 v0)
+        (resolve-datom db nil attr end emax vmax)
         (slice store :ave (resolve-datom db nil attr start e0 v0)
                (resolve-datom db nil attr end emax vmax)))
       (wrap-cache
-      store [:index-range attr start end]
-      (do (vld/validate-attr attr (list '-index-range 'db attr start end))
-          (slice store :ave (resolve-datom db nil attr start e0 v0)
-                 (resolve-datom db nil attr end emax vmax))))))
+        store [:index-range attr start end]
+        (do (vld/validate-attr attr (list '-index-range 'db attr start end))
+            (slice store :ave (resolve-datom db nil attr start e0 v0)
+                   (resolve-datom db nil attr end emax vmax))))))
 
   (-index-range-size
     [_ attr start end]
@@ -1544,7 +1582,8 @@
   [store]
   (let [cache (.get ^ConcurrentHashMap caches (dir store))]
     (when (should-check-remote-cache? store cache)
-      (let [{:keys [last-modified max-tx schema-revision]} (i/db-info store)
+      (let [{:keys [last-modified max-tx schema-revision]}
+            (i/db-info store)
             target        (long (or last-modified 0))
             cached-max-tx (cached-remote-cache-max-tx store)]
         (if (or (nil? cache)
@@ -1621,10 +1660,11 @@
     (i/open-remote-store dir schema opts)
     (s/open dir schema opts)))
 
-(defn- custom-tx-datom-comparator [store index schema-fn resolver-kv]
-  (let [kv (when (instance? Store store) (.-lmdb ^Store store))
-        value-cmp (cd/value-comparator kv schema-fn
-                                       (or resolver-kv (constantly kv)))]
+(defn- custom-tx-datom-comparator
+  [store index schema-fn resolver-kv]
+  (let [kv        (when (instance? Store store) (.-lmdb ^Store store))
+        value-cmp (cd/value-comparator
+                    kv schema-fn (or resolver-kv (constantly kv)))]
     (if (= index :eav)
       (reify Comparator
         (compare [_ x y]
@@ -1645,29 +1685,30 @@
 
 
 (deftype ^:private TxDatomComparator
-  [store index schema-fn resolver-kv ordinary ^:volatile-mutable state]
+    [store index schema-fn resolver-kv ordinary ^:volatile-mutable state]
   Comparator
   (compare [_ x y]
     ;; Store schemas can change independently across transaction wrappers.
     ;; Keep the target binding, but allocate custom ordering only on first use.
     (let [current (if schema-fn (schema-fn) (schema store))
-          cached state
-          comparator (if (identical? current (nth cached 0 nil))
-                       (nth cached 1)
-                       (let [custom? (cd/custom-schema? current)
-                             ;; Preserve equal-prefix ordinals across schema
-                             ;; changes without reordering the live overlay.
-                             custom (or (nth cached 2 nil)
-                                        (when custom?
-                                          (custom-tx-datom-comparator
-                                            store index
-                                            (or schema-fn #(schema store))
-                                            resolver-kv)))
-                             comparator (if custom? custom ordinary)]
-                         ;; Publish the schema, comparator and custom state as
-                         ;; one snapshot, including for shared same-store views.
-                         (set! state [current comparator custom])
-                         comparator))]
+          cached  state
+          comparator
+          (if (identical? current (nth cached 0 nil))
+            (nth cached 1)
+            (let [custom?    (cd/custom-schema? current)
+                  ;; Preserve equal-prefix ordinals across schema
+                  ;; changes without reordering the live overlay.
+                  custom     (or (nth cached 2 nil)
+                                 (when custom?
+                                   (custom-tx-datom-comparator
+                                     store index
+                                     (or schema-fn #(schema store))
+                                     resolver-kv)))
+                  comparator (if custom? custom ordinary)]
+              ;; Publish the schema, comparator and custom state as
+              ;; one snapshot, including for shared same-store views.
+              (set! state [current comparator custom])
+              comparator))]
       (.compare ^Comparator comparator x y))))
 
 (defn- tx-datom-comparator
@@ -1683,8 +1724,10 @@
   unexposed native Store for cache identity; resolver-kv supplies the active
   member's scoped handle for custom functions."
   [store schema-fn resolver-kv]
-  [(TreeSortedSet. ^Comparator (tx-datom-comparator store :eav schema-fn resolver-kv))
-   (TreeSortedSet. ^Comparator (tx-datom-comparator store :ave schema-fn resolver-kv))])
+  [(TreeSortedSet.
+     ^Comparator (tx-datom-comparator store :eav schema-fn resolver-kv))
+   (TreeSortedSet.
+     ^Comparator (tx-datom-comparator store :ave schema-fn resolver-kv))])
 
 (defn new-db
   "Construct a current DB view. Rebuilds of the same database can supply
@@ -1699,29 +1742,34 @@
    (let [info (or info
                   (when (remote-store? store)
                     (i/db-info store)))
-         db   (map->DB
-                {:store         store
-                 :max-eid       (if info (:max-eid info) (init-max-eid store))
-                 :max-tx        (if info (:max-tx info) (max-tx store))
-                 :eavt          (TreeSortedSet. ^Comparator (tx-datom-comparator store :eav))
-                 :avet          (TreeSortedSet. ^Comparator (tx-datom-comparator store :ave))
-                 :pull-patterns (if previous
-                                  (.-pull-patterns previous)
-                                  (LRUCache. 64))
-                 :pull-readers  (if previous
-                                  (.-pull-readers previous)
-                                  (LRUCache. 64))})]
+         db
+         (map->DB
+           {:store   store
+            :max-eid (if info (:max-eid info) (init-max-eid store))
+            :max-tx  (if info (:max-tx info) (max-tx store))
+            :eavt
+            (TreeSortedSet. ^Comparator (tx-datom-comparator store :eav))
+            :avet
+            (TreeSortedSet. ^Comparator (tx-datom-comparator store :ave))
+            :pull-patterns
+            (if previous
+              (.-pull-patterns previous)
+              (LRUCache. 64))
+            :pull-readers
+            (if previous
+              (.-pull-readers previous)
+              (LRUCache. 64))})]
      (swap! dbs assoc (db-name store) db)
-     (ensure-cache store
-                   (if info (:last-modified info) (last-modified store))
-                   (when info (:max-tx info))
-                   (when info (:schema-revision info)))
+     (ensure-cache
+       store (if info (:last-modified info) (last-modified store))
+       (when info (:max-tx info))
+       (when info (:schema-revision info)))
      (start-sampling store)
      db)))
 
 (defn transfer
   [^DB old store]
-  (let [same-store? (identical? store (.-store old))
+  (let [same-store?         (identical? store (.-store old))
         ^Comparator eav-cmp (if same-store?
                               (.comparator ^TreeSortedSet (.-eavt old))
                               (tx-datom-comparator store :eav))
@@ -1950,7 +1998,8 @@
 
 (defn- resolve-datom
   [db e a v default-e default-v]
-  (when a (vld/validate-attr a (list 'resolve-datom 'db e a v default-e default-v)))
+  (when a
+    (vld/validate-attr a (list 'resolve-datom 'db e a v default-e default-v)))
   (let [v? (some? v)]
     (datom
       (or (entid-some db e) default-e)  ;; e
@@ -1977,68 +2026,41 @@
 
 ;; ----------------------------------------------------------------------------
 
-(defn multival?
-  ^Boolean [db attr]
-  (txcommon/multival? db attr))
+(defn multival? ^Boolean [db attr] (txcommon/multival? db attr))
 
 (defn multi-value?
   ^Boolean [db attr value]
   (txcommon/multi-value? db attr value))
 
-(defn ref?
-  ^Boolean [db attr]
-  (txcommon/ref? db attr))
+(defn ref? ^Boolean [db attr] (txcommon/ref? db attr))
 
-(defn component?
-  ^Boolean [db attr]
-  (txcommon/component? db attr))
+(defn component? ^Boolean [db attr] (txcommon/component? db attr))
 
-(defn tuple-attr?
-  ^Boolean [db attr]
-  (txcommon/tuple-attr? db attr))
+(defn tuple-attr? ^Boolean [db attr] (txcommon/tuple-attr? db attr))
 
-(defn tuple-type?
-  ^Boolean [db attr]
-  (txcommon/tuple-type? db attr))
+(defn tuple-type? ^Boolean [db attr] (txcommon/tuple-type? db attr))
 
-(defn tuple-types?
-  ^Boolean [db attr]
-  (txcommon/tuple-types? db attr))
+(defn tuple-types? ^Boolean [db attr] (txcommon/tuple-types? db attr))
 
-(defn tuple-source?
-  ^Boolean [db attr]
-  (txcommon/tuple-source? db attr))
+(defn tuple-source? ^Boolean [db attr] (txcommon/tuple-source? db attr))
 
-(defn entid
-  [db eid]
-  (txcommon/entid db eid))
+(defn entid [db eid] (txcommon/entid db eid))
 
-(defn entid-strict
-  [db eid]
-  (txcommon/entid-strict db eid))
+(defn entid-strict [db eid] (txcommon/entid-strict db eid))
 
-(defn entid-some
-  [db eid]
-  (txcommon/entid-some db eid))
+(defn entid-some [db eid] (txcommon/entid-some db eid))
 
-(defn reverse-ref?
-  ^Boolean [attr]
-  (txcommon/reverse-ref? attr))
+(defn reverse-ref? ^Boolean [attr] (txcommon/reverse-ref? attr))
 
-(defn reverse-ref
-  [attr]
-  (txcommon/reverse-ref attr))
+(defn reverse-ref [attr] (txcommon/reverse-ref attr))
 
 ;;;;;;;;;; Transacting
 
 (declare commit-prepared-tx-data!)
 
-(defn- tempid?
-  ^Boolean [x]
-  (txprep/tempid? x))
+(defn- tempid? ^Boolean [x] (txprep/tempid? x))
 
-(def ^:private tx-ensures-key
-  ::txexec/ensures)
+(def ^:private tx-ensures-key ::txexec/ensures)
 
 (defn- report-ensures
   [report]
@@ -2117,12 +2139,12 @@
 
 (defn- committed-client-op-response
   [report last-modified-ms]
-  (let [tx-meta (:tx-meta report)
-        client-op-id (:client-op/id tx-meta)
-        request-type (:client-op/request-type tx-meta)
-        request-hash (:client-op/hash tx-meta)
+  (let [tx-meta       (:tx-meta report)
+        client-op-id  (:client-op/id tx-meta)
+        request-type  (:client-op/request-type tx-meta)
+        request-hash  (:client-op/hash tx-meta)
         response-kind (:client-op/response-kind tx-meta)
-        db-after (:db-after report)]
+        db-after      (:db-after report)]
     (when (and client-op-id request-type request-hash response-kind)
       (let [response
             ;; Persist replay payloads without Datom objects so reopening a DB
@@ -2130,12 +2152,12 @@
             (cond-> (if (= response-kind cop/tx-data-ack-response-kind)
                       {:result :transacted}
                       {:tx-data (mapv (fn [datom]
-                                       [(d/datom-e datom)
-                                        (d/datom-a datom)
-                                        (d/datom-v datom)
-                                        (d/datom-tx datom)
-                                        (d/datom-added datom)])
-                                     (:tx-data report))
+                                        [(d/datom-e datom)
+                                         (d/datom-a datom)
+                                         (d/datom-v datom)
+                                         (d/datom-tx datom)
+                                         (d/datom-added datom)])
+                                      (:tx-data report))
                        :tempids (assoc (:tempids report)
                                        :max-eid
                                        (:max-eid db-after))})
@@ -2145,11 +2167,12 @@
 
               (#{cop/tx-data+db-info-response-kind
                  cop/tx-data-ack-response-kind} response-kind)
-              (assoc :db-info {:max-eid         (:max-eid db-after)
-                               :max-tx          (:max-tx db-after)
-                               :last-modified   last-modified-ms
-                               :schema-revision (metadata/schema-revision
-                                                  (.-lmdb ^Store (:store db-after)))}))]
+              (assoc :db-info
+                     {:max-eid         (:max-eid db-after)
+                      :max-tx          (:max-tx db-after)
+                      :last-modified   last-modified-ms
+                      :schema-revision (metadata/schema-revision
+                                         (.-lmdb ^Store (:store db-after)))}))]
         (cop/committed-record-tx
           client-op-id
           (cop/committed-record request-type
@@ -2170,9 +2193,9 @@
      (if (and ensures
               (instance? Store store)
               (not (l/writing? (.-lmdb ^Store store))))
-       (let [kv              (.-lmdb ^Store store)
-             prepared-store  (volatile! nil)
-             prepared-db     (volatile! nil)]
+       (let [kv             (.-lmdb ^Store store)
+             prepared-store (volatile! nil)
+             prepared-db    (volatile! nil)]
          (l/with-transaction-kv [kv1 kv]
            (let [store1 ^Store (s/transfer ^Store store kv1)
                  db1    ^DB    (transfer db store1)
@@ -2185,7 +2208,7 @@
              (transfer ^DB @prepared-db new-store)
              db)))
        (if (instance? Store store)
-         (let [tx-meta (:tx-meta report)
+         (let [tx-meta   (:tx-meta report)
                staged-ms (when (and txcommon/*batch-prepare* (not ensures)
                                     (not (:client-op/id tx-meta)))
                            (s/stage-group-datoms! store tx-data independent?))
@@ -2202,8 +2225,8 @@
                            (s/prepare-secondary-index-plan store tx-data)
                            ;; Preparation may create attributes and advance the
                            ;; schema version. Storage chooses the final floor.
-                           commit-ms (max (long (s/observed-state-sync-ms store))
-                                          (System/currentTimeMillis))
+                           commit-ms  (max (long (s/observed-state-sync-ms store))
+                                           (System/currentTimeMillis))
                            client-op? (and (:client-op/id tx-meta)
                                            (:client-op/request-type tx-meta)
                                            (:client-op/hash tx-meta)
@@ -2224,7 +2247,7 @@
                                       [(committed-client-op-response
                                          report modified-ms)])))]
                        (s/load-datoms-with-plan! store tx-data embedding-plan
-                                                commit-opts))))]
+                                                 commit-opts))))]
            (when ensures
              (txcommon/flush-batch-prepare!)
              (run-report-ensures! (transfer (:db-after report) store)
@@ -2236,7 +2259,8 @@
                (when (pos? n)
                  (let [^longs metadata (.-metadata group)]
                    (aset metadata 2 (+ (aget metadata 2) (long n))))
-                 (when (or (.-retain-cache-datoms? group) txcommon/*batch-prepare*)
+                 (when (or (.-retain-cache-datoms? group)
+                           txcommon/*batch-prepare*)
                    ;; Reports own persistent vectors. Snapshot external mutable
                    ;; collections before retaining their pending history.
                    (.add ^FastList (.-datom-batches group)
@@ -2308,10 +2332,10 @@
    with one identity each can resolve insert versus upsert under the same
    writer. Repeated owners and ambiguous identities retain general resolution."
   [^DB db prepared tx-meta]
-  (let [^FastList entities (:entries prepared)
-        bound? (::bound-operands? prepared)
+  (let [^FastList entities     (:entries prepared)
+        bound?                 (::bound-operands? prepared)
         ^FastList identity-avs (when (:independent-identity-upserts? prepared)
-                                (:unique-avs prepared))]
+                                 (:unique-avs prepared))]
     (when (and (not (:auto-entity-time? prepared))
                (not (:has-many? prepared))
                (:has-unique? prepared)
@@ -2319,8 +2343,8 @@
                (or bound? identity-avs)
                (blind-local-tx-valid? db prepared))
       (when-let [report (txexec/execute-blind-upserts
-                          (->TxReport db db [] {} tx-meta) entities identity-avs
-                          (:schema (:ctx prepared)))]
+                          (->TxReport db db [] {} tx-meta) entities
+                          identity-avs (:schema (:ctx prepared)))]
         (when *tx-compiler-observer*
           (*tx-compiler-observer* :execute-blind-upsert prepared))
         report))))
@@ -2354,9 +2378,12 @@
   "Attach writer-bound operands/layouts to the adapter-owned representation."
   [db {:keys [entries] :as prepared} store-schema]
   (when-let [entries (txbind/resolve-scalar-update-entries db entries)]
-    (assoc prepared :entries entries
-           :entity-reads (when (and (> (count entries) 1) (not (:single-attribute? prepared)))
-                           (txcompile/scalar-update-entity-reads store-schema entries)))))
+    (assoc prepared
+           :entries entries
+           :entity-reads
+           (when (and (> (count entries) 1)
+                      (not (:single-attribute? prepared)))
+             (txcompile/scalar-update-entity-reads store-schema entries)))))
 
 (def ^:dynamic *specialize-scalar-stamping?*
   "Internal comparison switch for resolved scalar stamping."
@@ -2365,9 +2392,9 @@
 (defn- binding-context
   "Capture metadata after the caller's shape/ID preflight."
   [db]
-  (let [store (:store db)
-        store-schema (schema store)
-        store-opts (opts store)
+  (let [store         (:store db)
+        store-schema  (schema store)
+        store-opts    (opts store)
         store-rschema (rschema store)]
     (prepare/->PrepareCtx store-schema store-rschema store-opts)))
 
@@ -2378,21 +2405,23 @@
   Ownership and old-value reads remain current-writer work."
   [db forms {:keys [strategy defer-entity-resolution?
                     allow-small-unique? check-unique-avs? entity-kinds]
-             :or {check-unique-avs? true}}]
+             :or   {check-unique-avs? true}}]
   (case strategy
     :scalar
     (let [prepare-plan
           (fn []
             (let [ctx (binding-context db)]
               (when-let [entries (txbind/prepare-scalar-operands
-                                  db ctx forms defer-entity-resolution?)]
+                                   db ctx forms defer-entity-resolution?)]
                 (let [deferred? (and defer-entity-resolution?
                                      (some #(not (integer? (first %))) entries))]
-                  (cond-> (assoc (txplan/->TxPlan
-                                   ctx :scalar entries
-                                   (when-not deferred?
-                                     (txcompile/scalar-update-entity-reads (:schema ctx) entries)))
-                                 ::bound-operands? true)
+                  (cond->
+                      (assoc (txplan/->TxPlan
+                               ctx :scalar entries
+                               (when-not deferred?
+                                 (txcompile/scalar-update-entity-reads
+                                   (:schema ctx) entries)))
+                             ::bound-operands? true)
                     deferred? (assoc :deferred-entity-resolution? true))))))]
       (if defer-entity-resolution?
         (prepare-plan)
@@ -2402,11 +2431,15 @@
     (when (txbind/blind-entity-kinds forms entity-kinds)
       (let [ctx (binding-context db)]
         (when-let [template (txcompile/compile-blind-template
-                             ctx forms {:caller-bound? true :allow-small-unique? allow-small-unique?})]
-          (when-let [prepared (txbind/bind-blind-operands template check-unique-avs?)]
+                              ctx forms
+                              {:caller-bound?       true
+                               :allow-small-unique? allow-small-unique?})]
+          (when-let [prepared (txbind/bind-blind-operands
+                                template check-unique-avs?)]
             (assoc prepared ::bound-operands? true)))))
     :patch
-    (when-let [prepared (txbind/prepare-patch-operands (binding-context db) forms)]
+    (when-let [prepared (txbind/prepare-patch-operands
+                          (binding-context db) forms)]
       (assoc prepared ::bound-operands? true))
     nil))
 
@@ -2418,11 +2451,13 @@
   (case (:strategy prepared)
     :scalar
     (when-let [prepared (when (scalar-update-tx-valid? db prepared)
-                         (if (:deferred-entity-resolution? prepared)
-                           (bind-scalar-entities db prepared (:schema (:ctx prepared)))
-                           prepared))]
+                          (if (:deferred-entity-resolution? prepared)
+                            (bind-scalar-entities
+                              db prepared (:schema (:ctx prepared)))
+                            prepared))]
       (txexec/execute-scalar-report
-        (->TxReport db db [] {} tx-meta) (:entries prepared) (:entity-reads prepared)
+        (->TxReport db db [] {} tx-meta)
+        (:entries prepared) (:entity-reads prepared)
         (inc (long (:max-tx db))) *specialize-scalar-stamping?*))
 
     :blind
@@ -2459,17 +2494,19 @@
         ;; Options may change between the cheap admission check and capture.
         ;; Recheck validation against the snapshot compilation will use.
         (when-let [outcome (when-not (:validate-data? (:opts ctx))
-                            (txcompile/compile-tx
-                              ctx tx-data
-                              (if (identical? shape :scalar-operations)
-                                {:literal-shape :scalar-operations}
-                                {:literal-shape :scalar})))]
+                             (txcompile/compile-tx
+                               ctx tx-data
+                               (if (identical? shape :scalar-operations)
+                                 {:literal-shape :scalar-operations}
+                                 {:literal-shape :scalar})))]
           ;; IDs above the published floor belong to writer-bound resolution.
           ;; A pure correction rejection must preserve their failure partition.
           ;; Admission grants no execution proof; the writer rechecks IDs.
           (when (or (instance? TxPlan outcome)
                     (every? (fn [form]
-                              (<= (long (if (map? form) (:db/id form) (nth form 1)))
+                              (<= (long (if (map? form)
+                                          (:db/id form)
+                                          (nth form 1)))
                                   (long (:max-eid db))))
                             tx-data))
             (let [outcome (if (instance? TxPlan outcome)
@@ -2480,22 +2517,29 @@
               outcome)))))))
 
 (defn- successful-compiled-request
-  [db forms shape {:keys [allow-small-unique? check-unique-avs? ordered?]
-                   :or {allow-small-unique? true check-unique-avs? true ordered? true}}]
-  (let [outcome (txcompile/compile-tx (prepare/make-prepare-ctx db) forms
-                  {:request-shape shape :allow-small-unique? allow-small-unique?
-                   :check-unique-avs? check-unique-avs? :ordered? ordered?})]
+  [db forms shape
+   {:keys [allow-small-unique? check-unique-avs? ordered?]
+    :or   {allow-small-unique? true check-unique-avs? true ordered? true}}]
+  (let [outcome (txcompile/compile-tx
+                  (prepare/make-prepare-ctx db)
+                  forms
+                  {:request-shape       shape
+                   :allow-small-unique? allow-small-unique?
+                   :check-unique-avs?   check-unique-avs?
+                   :ordered?            ordered?})]
     ;; Generic adapters admit successful plans only. The isolated scalar
     ;; admission hook owns deferred rejections.
-    (when (and (instance? TxPlan outcome)
-               ;; Datom/general callers retain their allocation/report boundary
-               ;; when a literal ID is above the published floor. This grants
-               ;; no ownership proof; accepted plans still bind on the writer.
-               (or (not (:explicit-tx? outcome))
-                   (every? (fn [[e]]
-                             (or (not (instance? Long e))
-                                 (<= (long e) (long (:max-eid db)))))
-                           (:entries outcome))))
+    (when (and
+            (instance? TxPlan outcome)
+            ;; Datom/general callers retain their allocation/report boundary
+            ;; when a literal ID is above the published floor. This grants
+            ;; no ownership proof; accepted plans still bind on the writer.
+            (or (not (:explicit-tx? outcome))
+                (every?
+                  (fn [[e]]
+                    (or (not (instance? Long e))
+                        (<= (long e) (long (:max-eid db)))))
+                  (:entries outcome))))
       (when *tx-compiler-observer* (*tx-compiler-observer* :prepared outcome))
       outcome)))
 
@@ -2508,7 +2552,8 @@
   ([db forms options]
    (when (instance? Store (:store db))
      (let [forms (txcompile/snapshot-request forms)]
-       (when-let [shape (or (:request-shape options) (txcompile/literal-request-shape forms))]
+       (when-let [shape (or (:request-shape options)
+                            (txcompile/literal-request-shape forms))]
          (when-not (identical? :dynamic shape)
            (successful-compiled-request db forms shape options)))))))
 
@@ -2517,57 +2562,68 @@
   pre-writer preparation phase; provisional rejections retain caller correction."
   ([db forms] (prepare-local-compiled-request db forms nil))
   ([db forms request-shape]
-  (when (and (instance? Store (:store db))
-             (let [lmdb (.-lmdb ^Store (:store db))]
-               (and (not (l/writing? lmdb))
-                    (not (Thread/holdsLock (l/write-txn lmdb))))))
-    (let [forms (txcompile/snapshot-request forms)]
-      (when-let [shape (or request-shape (txcompile/literal-request-shape forms))]
-        (when (and (not (#{:ordered :dynamic} shape))
-                   (or (nil? (l/explicit-transaction-timeout))
-                       (#{:scalar :scalar-operations :scalar-aliases :explicit-additions} shape)))
-          (successful-compiled-request db forms shape {:ordered? false})))))))
+   (when (and (instance? Store (:store db))
+              (let [lmdb (.-lmdb ^Store (:store db))]
+                (and (not (l/writing? lmdb))
+                     (not (Thread/holdsLock (l/write-txn lmdb))))))
+     (let [forms (txcompile/snapshot-request forms)]
+       (when-let [shape (or request-shape
+                            (txcompile/literal-request-shape forms))]
+         (when (and (not (#{:ordered :dynamic} shape))
+                    (or (nil? (l/explicit-transaction-timeout))
+                        (#{:scalar :scalar-operations :scalar-aliases
+                           :explicit-additions} shape)))
+           (successful-compiled-request db forms shape {:ordered? false})))))))
 
 (defn ^:no-doc prepare-classified-blind-request
   "Prepare an admitted blind request without a failed literal probe followed by
   another operand walk. Canonical input still produces a literal plan; runtime
   values bind the collected template. Other families retain normal selection."
   [db forms {:keys [allow-small-unique? check-unique-avs? ordered? request-shape]
-             :or {allow-small-unique? true check-unique-avs? true ordered? true}}]
-  (let [shape (or request-shape (txcompile/stable-request-shape forms))
-        options {:allow-small-unique? allow-small-unique?
-                 :request-shape shape
-                 :check-unique-avs? check-unique-avs? :ordered? ordered?}
+             :or   {allow-small-unique? true check-unique-avs? true
+                    ordered?            true}}]
+  (let [shape      (or request-shape (txcompile/stable-request-shape forms))
+        options    {:allow-small-unique? allow-small-unique?
+                    :request-shape       shape
+                    :check-unique-avs?   check-unique-avs? :ordered? ordered?}
         attempted? (and (instance? Store (:store db))
                         (identical? :blind shape))
-        candidate (when attempted?
-                    (txcompile/compile-blind-preparation
-                      (prepare/make-prepare-ctx db) forms (assoc options :request-shape :blind)))]
+        candidate  (when attempted?
+                     (txcompile/compile-blind-preparation
+                       (prepare/make-prepare-ctx db)
+                       forms (assoc options :request-shape :blind)))]
     (cond
       (instance? TxPlan candidate)
-      (do (when *tx-compiler-observer* (*tx-compiler-observer* :prepared candidate))
+      (do (when *tx-compiler-observer*
+            (*tx-compiler-observer* :prepared candidate))
           candidate)
       (instance? BlindTemplate candidate)
-      (when-let [prepared (txbind/bind-blind-operands candidate check-unique-avs?)]
+      (when-let [prepared (txbind/bind-blind-operands
+                            candidate check-unique-avs?)]
         (assoc prepared ::bound-operands? true))
-      candidate (throw (IllegalStateException. "Unexpected blind preparation result"))
+      candidate
+      (throw (IllegalStateException. "Unexpected blind preparation result"))
       ;; Family selection already ran under this same context. Do not repeat
       ;; it before the ordinary caller-binding compatibility path.
-      attempted? (prepare-admitted-request db forms (assoc options :strategy :blind))
-      :else (or (prepare-compiled-request db forms options)
-                (prepare-admitted-request db forms (assoc options :strategy :blind))))))
+      attempted?
+      (prepare-admitted-request db forms (assoc options :strategy :blind))
+      :else
+      (or (prepare-compiled-request db forms options)
+          (prepare-admitted-request
+            db forms (assoc options :strategy :blind))))))
 
 (def ^:private fresh-request-keys
   #{:db-before :db-after :tx-data :tempids :tx-meta ::txexec/max-eid-before})
 
-(defn- fresh-request-report? [report]
+(defn- fresh-request-report?
+  [report]
   (and (empty? (:tx-data report)) (empty? (:tempids report))
        (every? fresh-request-keys (keys report))))
 
-(defn ^:no-doc compiled-request-route [report]
-  (::compiled-route report))
+(defn ^:no-doc compiled-request-route [report] (::compiled-route report))
 
-(defn ^:no-doc clear-compiled-request-route [report]
+(defn ^:no-doc clear-compiled-request-route
+  [report]
   (dissoc report ::compiled-route ::independent-scalar?))
 
 (defn ^:no-doc request-storage-independent?
@@ -2588,7 +2644,8 @@
              (identical? :mixed (:strategy plan))
              (.-storage? ^MixedOperands (:entries plan)))
     (s/seed-group-storage-attributes!
-      (:store db) (:schema (:ctx plan)) (.-infos ^MixedOperands (:entries plan)))))
+      (:store db) (:schema (:ctx plan))
+      (.-infos ^MixedOperands (:entries plan)))))
 
 (defn- compiled-report
   "Preserve executor extensions and caller context, clearing attempt-local state."
@@ -2596,9 +2653,11 @@
   (when report
     (cond-> (-> (merge initial report)
                 (dissoc ::txexec/max-eid-before ::independent-scalar?)
-                (assoc :db-before (:db-before initial) :tx-meta (:tx-meta initial)
+                (assoc :db-before (:db-before initial)
+                       :tx-meta (:tx-meta initial)
                        ::compiled-route route))
-      independent? (assoc ::independent-scalar? [(:schema ctx) (:tx-data report)]))))
+      independent? (assoc ::independent-scalar?
+                          [(:schema ctx) (:tx-data report)]))))
 
 (defn- request-execution-report
   "Give ordered work its own resolver overlays. Collected preparation owns its
@@ -2615,144 +2674,191 @@
 
 (defn- execute-request-plan
   "Share execution after the entry adapter has checked plan provenance."
-  [initial plan {:keys [owned-max-eid identity-upsert? tx-time] :or {identity-upsert? true}}]
+  [initial plan {:keys [owned-max-eid identity-upsert? tx-time]
+                 :or   {identity-upsert? true}}]
   (if (identical? :dynamic (:strategy plan))
-    (let [report (txdynamic/execute-dynamic-region (request-execution-report initial) plan tx-time)]
-      (when *tx-compiler-observer* (*tx-compiler-observer* :execute-dynamic plan))
+    (let [report (txdynamic/execute-dynamic-region
+                   (request-execution-report initial) plan tx-time)]
+      (when *tx-compiler-observer*
+        (*tx-compiler-observer* :execute-dynamic plan))
       (assoc report ::compiled-route :compiled-dynamic))
-    (let [db (:db-after initial)
-          before (max (long (:max-eid db))
-                      (long (or owned-max-eid (::txexec/max-eid-before initial)
-                                (i/init-max-eid (:store db)))))
-          db (assoc db :max-eid before)
+    (let [db      (:db-after initial)
+          before  (max (long (:max-eid db))
+                       (long (or owned-max-eid
+                                 (::txexec/max-eid-before initial)
+                                 (i/init-max-eid (:store db)))))
+          db      (assoc db :max-eid before)
           initial (assoc initial :db-after db)
-          tx-id (inc (long (:max-tx db)))]
+          tx-id   (inc (long (:max-tx db)))]
       (case (:strategy plan)
         (:scalar :scalar-operations :scalar-aliases)
-        (let [offset (if (identical? :scalar-operations (:strategy plan)) 1 0)
-              bound (if (or (identical? :scalar-aliases (:strategy plan))
-                            (:deferred-entity-resolution? plan))
-                      (bind-scalar-entities db plan (:schema (:ctx plan)))
-                      (when (txexec/scalar-entities-within-bound? (:entries plan) before offset)
-                        plan))]
+        (let [offset (if (identical? :scalar-operations (:strategy plan))
+                       1
+                       0)
+              bound  (if (or (identical? :scalar-aliases (:strategy plan))
+                             (:deferred-entity-resolution? plan))
+                       (bind-scalar-entities db plan (:schema (:ctx plan)))
+                       (when (txexec/scalar-entities-within-bound?
+                               (:entries plan) before offset)
+                         plan))]
           (when bound
             (when-let [report (txexec/execute-scalar-report
-                               initial (:entries bound) (:entity-reads bound) tx-id
-                               (and *specialize-scalar-stamping?* (not (:explicit-tx? plan))) offset)]
-              (when *tx-compiler-observer* (*tx-compiler-observer* :execute-scalar plan))
-              (compiled-report initial report :compiled-scalar
-                               (and txcommon/*batch-prepare* (> (count (:tx-data report)) 2)) (:ctx plan)))))
+                                initial (:entries bound) (:entity-reads bound)
+                                tx-id
+                                (and *specialize-scalar-stamping?*
+                                     (not (:explicit-tx? plan))) offset)]
+              (when *tx-compiler-observer*
+                (*tx-compiler-observer* :execute-scalar plan))
+              (compiled-report
+                initial report :compiled-scalar
+                (and txcommon/*batch-prepare*
+                     (> (count (:tx-data report)) 2)) (:ctx plan)))))
 
         :scalar-sequence
         (let [operands (:entries plan)]
           (when (txexec/scalar-entities-within-bound?
-                  (.-entries ^datalevin.db.tx.plan.ScalarSequence operands) before)
+                  (.-entries ^datalevin.db.tx.plan.ScalarSequence operands)
+                  before)
             (let [report (txexec/execute-scalar-sequence initial operands tx-id)]
-              (when *tx-compiler-observer* (*tx-compiler-observer* :execute-scalar-sequence plan))
-              (compiled-report initial report :compiled-ordered false (:ctx plan)))))
+              (when *tx-compiler-observer*
+                (*tx-compiler-observer* :execute-scalar-sequence plan))
+              (compiled-report
+                initial report :compiled-ordered false (:ctx plan)))))
 
         :scalar-program
-        (when-let [bound (if (:resolve-ids? plan) (txbind/resolve-scalar-program db plan) plan)]
+        (when-let [bound (if (:resolve-ids? plan)
+                           (txbind/resolve-scalar-program db plan)
+                           plan)]
           (let [operands (:entries bound)]
             (when (txexec/scalar-entities-within-bound?
-                    (.-entries ^datalevin.db.tx.plan.ScalarSequence operands) before)
-              (let [report (txexec/execute-scalar-program initial operands tx-id)]
-                (when *tx-compiler-observer* (*tx-compiler-observer* :execute-scalar-program bound))
-                (compiled-report initial report :compiled-ordered false (:ctx plan))))))
+                    (.-entries ^datalevin.db.tx.plan.ScalarSequence operands)
+                    before)
+              (let [report (txexec/execute-scalar-program
+                             initial operands tx-id)]
+                (when *tx-compiler-observer*
+                  (*tx-compiler-observer* :execute-scalar-program bound))
+                (compiled-report
+                  initial report :compiled-ordered false (:ctx plan))))))
 
         :blind
         (when-let [[report upsert?]
                    (if (and identity-upsert? (:identity-upsert-av plan))
                      (stamp-blind-local-identity-tx db plan (:tx-meta initial))
                      (if (blind-local-tx-unique-values-absent? db plan)
-                       [(stamp-prepared-request db plan (:tx-meta initial)) false]
+                       [(stamp-prepared-request
+                          db plan (:tx-meta initial)) false]
                        (when identity-upsert?
-                         (when-let [report (stamp-blind-local-upsert-tx db plan (:tx-meta initial))]
+                         (when-let [report (stamp-blind-local-upsert-tx
+                                             db plan (:tx-meta initial))]
                            [report true]))))]
-          (compiled-report initial report (if upsert? :identity-upsert :blind-insert)
-                           (or upsert? (false? (:has-many? plan))) (:ctx plan)))
+          (compiled-report
+            initial report (if upsert? :identity-upsert :blind-insert)
+            (or upsert? (false? (:has-many? plan))) (:ctx plan)))
 
         :ordered
-        (let [report (txdynamic/execute-ordered-region (request-execution-report initial) plan tx-time)]
-          (when *tx-compiler-observer* (*tx-compiler-observer* :execute-ordered plan))
+        (let [report (txdynamic/execute-ordered-region
+                       (request-execution-report initial) plan tx-time)]
+          (when *tx-compiler-observer*
+            (*tx-compiler-observer* :execute-ordered plan))
           (compiled-report initial report :compiled-ordered false (:ctx plan)))
 
         :ordered-program
-        (let [report (txdynamic/execute-bound-program (request-execution-report initial) plan tx-time)]
-          (when *tx-compiler-observer* (*tx-compiler-observer* :execute-ordered-program plan))
+        (let [report (txdynamic/execute-bound-program
+                       (request-execution-report initial) plan tx-time)]
+          (when *tx-compiler-observer*
+            (*tx-compiler-observer* :execute-ordered-program plan))
           (compiled-report initial report :compiled-ordered false (:ctx plan)))
 
         :patch
         (when-let [report (txexec/execute-patch-region initial plan)]
-          (when *tx-compiler-observer* (*tx-compiler-observer* :execute-patch plan))
+          (when *tx-compiler-observer*
+            (*tx-compiler-observer* :execute-patch plan))
           (compiled-report initial report :patch-idoc false (:ctx plan)))
 
         :mixed
         (when-let [report (txadd/execute-additions initial plan before)]
-          (when *tx-compiler-observer* (*tx-compiler-observer* :execute-mixed plan))
+          (when *tx-compiler-observer*
+            (*tx-compiler-observer* :execute-mixed plan))
           (compiled-report initial report :mixed-add true (:ctx plan)))
         nil))))
 
 (defn- execute-bound-request
   "Execute only operand layouts supported by the caller-binding adapter."
   [initial plan options]
-  (assert (true? (::bound-operands? plan)) "Expected caller-bound transaction operands")
+  (assert (true? (::bound-operands? plan))
+          "Expected caller-bound transaction operands")
   (case (:strategy plan)
-    (:scalar :blind :patch) (execute-request-plan initial plan options)
+    (:scalar :blind :patch)
+    (execute-request-plan initial plan options)
     (throw (IllegalArgumentException.
-             (str "Unsupported caller-bound transaction strategy: " (:strategy plan))))))
+             (str "Unsupported caller-bound transaction strategy: "
+                  (:strategy plan))))))
 
 (defn- execute-compiled-request
   [initial plan options]
-  (assert (not (::bound-operands? plan)) "Caller-bound plan cannot enter the compiler route")
+  (assert (not (::bound-operands? plan))
+          "Caller-bound plan cannot enter the compiler route")
   (execute-request-plan initial plan options))
 
 (defn- prepare-local-report*
   [initial forms tx-time outcome {:keys [stage? route?] :as options}]
-  (let [db (:db-after initial) captured (:ctx outcome)
+  (let [db                 (:db-after initial)
+        captured           (:ctx outcome)
         preserve-overlays? (txcommon/resolver-index-active? db)
-        valid? (and outcome
-                    (identical? (:schema captured) (schema (:store db)))
-                    (identical? (:opts captured) (opts (:store db))))
-        eligible? (and (instance? Store (:store db)) (fresh-request-report? initial)
-                       ;; Queryable simulation inside a live batch still uses
-                       ;; the established pending-view/flush integration.
-                       (not (and stage? txcommon/*batch-prepare*)))
-        ctx (if (and eligible? valid?) captured
-                (prepare/make-prepare-ctx (if eligible? db (:db-before initial))))
-        selected (when eligible?
-                   (if valid? outcome
-                       (let [forms (txplan/request-forms forms)]
-                         (when (and outcome *tx-compiler-observer*)
-                           (*tx-compiler-observer* :recompile forms))
-                         (let [selected (txcompile/compile-tx
-                                          ctx forms
-                                          (cond-> {:allow-small-unique? true :dynamic? true}
-                                            (:request-shape options)
-                                            (assoc :request-shape (:request-shape options))))]
-                           (when (and selected (nil? outcome) *tx-compiler-observer*)
-                             (*tx-compiler-observer* :prepared selected))
-                           selected))))
-        prepared (when (instance? TxPlan selected)
-                   (let [options (assoc options :tx-time tx-time)]
-                     (if (::bound-operands? selected)
-                       (execute-bound-request initial selected options)
-                       (execute-compiled-request initial selected options))))
-        report (if prepared
-                 (if (and stage? (not= :dynamic (:strategy selected)))
-                   (txexec/stage-compiled-report! prepared preserve-overlays?) prepared)
-                 (do
-                   (when (and outcome (satisfies? txcommon/ScalarPendingIndex txcommon/*batch-prepare*))
-                     (txcommon/materialize-scalar-pending! txcommon/*batch-prepare* db))
-                   (let [forms (txplan/request-forms forms)
-                         program (txcompile/compile-program ctx forms)
-                         report (txdynamic/execute-dynamic-region
-                                  (request-execution-report initial) program tx-time)]
-                     (when *tx-compiler-observer* (*tx-compiler-observer* :execute-dynamic program))
-                     (cond-> report route? (assoc ::compiled-route :compiled-dynamic)))))]
+        valid?
+        (and outcome
+             (identical? (:schema captured) (schema (:store db)))
+             (identical? (:opts captured) (opts (:store db))))
+        eligible?
+        (and (instance? Store (:store db)) (fresh-request-report? initial)
+             ;; Queryable simulation inside a live batch still uses
+             ;; the established pending-view/flush integration.
+             (not (and stage? txcommon/*batch-prepare*)))
+        ctx
+        (if (and eligible? valid?) captured
+            (prepare/make-prepare-ctx (if eligible? db (:db-before initial))))
+        selected
+        (when eligible?
+          (if valid? outcome
+              (let [forms (txplan/request-forms forms)]
+                (when (and outcome *tx-compiler-observer*)
+                  (*tx-compiler-observer* :recompile forms))
+                (let [selected (txcompile/compile-tx
+                                 ctx forms
+                                 (cond-> {:allow-small-unique? true
+                                          :dynamic? true}
+                                   (:request-shape options)
+                                   (assoc :request-shape
+                                          (:request-shape options))))]
+                  (when (and selected (nil? outcome) *tx-compiler-observer*)
+                    (*tx-compiler-observer* :prepared selected))
+                  selected))))
+        prepared
+        (when (instance? TxPlan selected)
+          (let [options (assoc options :tx-time tx-time)]
+            (if (::bound-operands? selected)
+              (execute-bound-request initial selected options)
+              (execute-compiled-request initial selected options))))
+        report
+        (if prepared
+          (if (and stage? (not= :dynamic (:strategy selected)))
+            (txexec/stage-compiled-report! prepared preserve-overlays?) prepared)
+          (do
+            (when (and outcome
+                       (satisfies? txcommon/ScalarPendingIndex
+                                   txcommon/*batch-prepare*))
+              (txcommon/materialize-scalar-pending! txcommon/*batch-prepare* db))
+            (let [forms   (txplan/request-forms forms)
+                  program (txcompile/compile-program ctx forms)
+                  report  (txdynamic/execute-dynamic-region
+                            (request-execution-report initial) program tx-time)]
+              (when *tx-compiler-observer*
+                (*tx-compiler-observer* :execute-dynamic program))
+              (cond-> report
+                route? (assoc ::compiled-route :compiled-dynamic)))))]
     (cond-> report
       (not route?) (dissoc ::compiled-route)
-      stage? (dissoc ::independent-scalar?))))
+      stage?       (dissoc ::independent-scalar?))))
 
 (defn- prepare-local-report
   [initial forms tx-time outcome options]
@@ -2762,7 +2868,8 @@
              (pending-tx-cache? view))
       (let [owned (txcommon/copy-resolver-indexes view)]
         (binding [txcommon/*resolver-index* (:eavt owned)]
-          (prepare-local-report* (assoc initial :db-after owned) forms tx-time outcome options)))
+          (prepare-local-report*
+            (assoc initial :db-after owned) forms tx-time outcome options)))
       (prepare-local-report* initial forms tx-time outcome options))))
 
 (defn ^:no-doc prepare-local-tx-data
@@ -2788,20 +2895,25 @@
   [initial-report simulated? execute]
   (let [^DB db (:db-before initial-report) store (.-store db)]
     (try
-      (let [res (execute)
+      (let [res     (execute)
             db-info (when (map? res) (:db-info res))
-            res (if db-info (dissoc res :db-info) res)
-            [tx-data tempids max-eid new-attributes] (remote-tx-result res)
-            info (resolved-remote-db-info store db (or db-info {}) max-eid simulated?)]
+            res     (if db-info (dissoc res :db-info) res)
+            [tx-data tempids max-eid new-attributes]
+            (remote-tx-result res)
+            info    (resolved-remote-db-info
+                      store db (or db-info {}) max-eid simulated?)]
         (when-not simulated?
           (invalidate-cache store tx-data (:last-modified info) (:max-tx info)))
-        (cond-> (assoc initial-report
-                       :db-after (-> (carry-runtime-opts (new-db store info db) db)
-                                     (assoc :max-eid (:max-eid info))
-                                     (#(if simulated? (update % :max-tx u/long-inc) %)))
-                       :tx-data tx-data :tempids tempids)
+        (cond->
+            (assoc initial-report
+                   :db-after
+                   (-> (carry-runtime-opts (new-db store info db) db)
+                       (assoc :max-eid (:max-eid info))
+                       (#(if simulated? (update % :max-tx u/long-inc) %)))
+                   :tx-data tx-data
+                   :tempids tempids)
           (seq new-attributes) (assoc :new-attributes new-attributes)
-          simulated? mark-simulated-tx-cache!))
+          simulated?           mark-simulated-tx-cache!))
       (catch Throwable e
         (when-not simulated? (invalidate-remote-cache! store))
         (throw e)))))
@@ -2818,26 +2930,33 @@
          store   (.-store db)
          tx-time (System/currentTimeMillis)]
      (if (remote-store? store)
-       (remote-tx-report initial-report simulated?
-                         #(i/tx-data store (remote-tx-input initial-es) simulated?))
-       (let [initial-report (cond-> initial-report
-                              (some? owned-max-eid)
-                              (assoc ::txexec/max-eid-before owned-max-eid))
-             report (if simulated?
-                      (do
-                        (txcommon/flush-batch-prepare!)
-                        (let [after (:db-after initial-report)
-                              source (cond (pending-tx-cache? after) after
-                                           (pending-tx-cache? db) db)
-                              owned (transfer after store)
-                              owned (if source (txcommon/copy-resolver-indexes source owned) owned)]
-                          (binding [txcommon/*batch-prepare* nil
-                                    txcommon/*resolver-index* (:eavt owned)]
-                            (prepare-local-report (assoc initial-report :db-after owned)
-                                                  initial-es tx-time nil
-                                                  {:stage? true :request-shape request-shape}))))
-                      (prepare-local-report initial-report initial-es tx-time nil
-                                            {:stage? true :request-shape request-shape}))]
+       (remote-tx-report
+         initial-report simulated?
+         #(i/tx-data store (remote-tx-input initial-es) simulated?))
+       (let [initial-report
+             (cond-> initial-report
+               (some? owned-max-eid)
+               (assoc ::txexec/max-eid-before owned-max-eid))
+             report
+             (if simulated?
+               (do
+                 (txcommon/flush-batch-prepare!)
+                 (let [after  (:db-after initial-report)
+                       source (cond (pending-tx-cache? after) after
+                                    (pending-tx-cache? db)    db)
+                       owned  (transfer after store)
+                       owned  (if source
+                                (txcommon/copy-resolver-indexes source owned)
+                                owned)]
+                   (binding [txcommon/*batch-prepare*  nil
+                             txcommon/*resolver-index* (:eavt owned)]
+                     (prepare-local-report
+                       (assoc initial-report :db-after owned)
+                       initial-es tx-time nil
+                       {:stage? true :request-shape request-shape}))))
+               (prepare-local-report
+                 initial-report initial-es tx-time nil
+                 {:stage? true :request-shape request-shape}))]
          (if simulated?
            (mark-simulated-tx-cache! report)
            (assoc report :db-after

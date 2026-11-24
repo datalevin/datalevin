@@ -1,15 +1,27 @@
+;;
+;; Copyright (c) Huahai Yang. All rights reserved.
+;; The use and distribution terms for this software are covered by the
+;; Eclipse Public License 2.0 (https://opensource.org/license/epl-2-0/)
+;; which can be found in the file LICENSE at the root of this distribution.
+;; By using this software in any fashion, you are agreeing to be bound by
+;; the terms of this license.
+;; You must not remove this notice, or any other, from this software.
+;;
 (ns ^:no-doc datalevin.db.range-cache
   "Conservative overlap checks for cached native index ranges."
-  (:require [datalevin.bits :as b]
-            [datalevin.constants :as c]
-            [datalevin.custom-datalog :as cd]
-            [datalevin.datom :as d]
-            [datalevin.index :as idx])
-  (:import [java.util Arrays IdentityHashMap]
-           [datalevin.bits Indexable]
-           [datalevin.datom Datom]))
+  (:require
+   [datalevin.bits :as b]
+   [datalevin.constants :as c]
+   [datalevin.custom-datalog :as cd]
+   [datalevin.datom :as d]
+   [datalevin.index :as idx])
+  (:import
+   [java.util Arrays IdentityHashMap]
+   [datalevin.bits Indexable]
+   [datalevin.datom Datom]))
 
-(defn range-key? [k]
+(defn range-key?
+  [k]
   (and (vector? k)
        (contains? #{:range-datoms :index-range :index-range-size} (first k))))
 
@@ -21,7 +33,8 @@
   [schema datoms]
   (when schema (Context. schema datoms (IdentityHashMap.))))
 
-(defn- custom-attr? [schema a]
+(defn- custom-attr?
+  [schema a]
   (cd/custom-type? (:db/valueType (get schema a))))
 
 (defn- encoded-datom
@@ -31,23 +44,27 @@
   [^Context context ^Datom datom]
   (let [^IdentityHashMap encoded (.-encoded context)]
     (or (.get encoded datom)
-        (let [^Indexable low (idx/datom->indexable (.-schema context) datom false)
-              lo (b/indexable-bytes low)
-              hi (if (b/giant? low)
-                   (b/indexable-bytes
-                     (Indexable. (.-e low) (.-a low) (.-v low) (.-f low)
-                                 (.-b low) c/gmax))
-                   lo)
-              bounds [lo hi]]
+        (let [^Indexable low (idx/datom->indexable
+                               (.-schema context) datom false)
+              lo             (b/indexable-bytes low)
+              hi             (if (b/giant? low)
+                               (b/indexable-bytes
+                                 (Indexable.
+                                   (.-e low) (.-a low) (.-v low) (.-f low)
+                                   (.-b low) c/gmax))
+                               lo)
+              bounds         [lo hi]]
           (.put encoded datom bounds)
           bounds))))
 
-(defn- bound-aid [schema ^Datom bound high?]
+(defn- bound-aid
+  [schema ^Datom bound high?]
   (if-some [a (.-a bound)]
     (long (or (:db/aid (get schema a)) c/a0))
     (if high? c/amax c/a0)))
 
-(defn- unresolved-ref-bound? [schema attr value]
+(defn- unresolved-ref-bound?
+  [schema attr value]
   (and (= :db.type/ref (:db/valueType (get schema attr)))
        (some? value)
        (not (integer? value))))
@@ -55,23 +72,25 @@
 (defn- overlaps?
   [^Context context ^Datom low ^Datom high]
   (let [schema (.-schema context)
-        le (long (or (.-e low) c/e0))
-        he (long (or (.-e high) c/emax))
-        la (long (bound-aid schema low false))
-        ha (long (bound-aid schema high true))
+        le     (long (or (.-e low) c/e0))
+        he     (long (or (.-e high) c/emax))
+        la     (long (bound-aid schema low false))
+        ha     (long (bound-aid schema high true))
         ;; Reuse bounds for all changed datoms in this range. Most invalidation
         ;; checks finish using entity/attribute IDs and never encode values.
-        lo (delay (b/indexable-bytes (idx/datom->indexable schema low false)))
-        hi (delay (b/indexable-bytes (idx/datom->indexable schema high true)))
+        lo     (delay (b/indexable-bytes
+                        (idx/datom->indexable schema low false)))
+        hi     (delay (b/indexable-bytes
+                        (idx/datom->indexable schema high true)))
         ;; Avoid per-datom seq allocation and captured-bound boxing while
         ;; scanning changed datoms for each cached range.
         datoms (clojure.lang.RT/iter (.-datoms context))]
     (loop []
       (if (.hasNext datoms)
         (let [^Datom datom (.next datoms)
-              e (.-e datom)
-              a (.-a datom)
-              aid (:db/aid (get schema a))]
+              e            (.-e datom)
+              a            (.-a datom)
+              aid          (:db/aid (get schema a))]
           (if (and (<= le e he)
                    (or (nil? aid)
                        (and (<= la (long aid) ha)
@@ -81,11 +100,14 @@
                                 (custom-attr? schema a)
                                 (custom-attr? schema (.-a low))
                                 (custom-attr? schema (.-a high))
-                                (let [[^bytes dl ^bytes dh] (encoded-datom context datom)]
+                                (let [[^bytes dl ^bytes dh]
+                                      (encoded-datom context datom)]
                                   (and (or (< la (long aid))
-                                           (not (neg? (Arrays/compareUnsigned dh ^bytes @lo))))
+                                           (not (neg? (Arrays/compareUnsigned
+                                                        dh ^bytes @lo))))
                                        (or (< (long aid) ha)
-                                           (not (pos? (Arrays/compareUnsigned dl ^bytes @hi))))))))))
+                                           (not (pos? (Arrays/compareUnsigned
+                                                        dl ^bytes @hi))))))))))
             true
             (recur)))
         false))))

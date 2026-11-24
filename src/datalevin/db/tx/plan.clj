@@ -1,10 +1,19 @@
-;; Copyright (c) Huahai Yang. All rights reserved.
-;; Distributed under the Eclipse Public License 2.0.
+;;
+;; Copyright (c) Nikita Prokopov, Huahai Yang. All rights reserved.
+;; The use and distribution terms for this software are covered by the
+;; Eclipse Public License 2.0 (https://opensource.org/license/epl-2-0)
+;; which can be found in the file LICENSE at the root of this distribution.
+;; By using this software in any fashion, you are agreeing to be bound by
+;; the terms of this license.
+;; You must not remove this notice, or any other, from this software.
+;;
 (ns ^:no-doc datalevin.db.tx.plan
   "Owned transaction operands and schema-independent literal helpers."
-  (:require [datalevin.datom :as datom])
-  (:import [java.util HashMap]
-           [org.eclipse.collections.impl.list.mutable FastList]))
+  (:require
+   [datalevin.datom :as datom])
+  (:import
+   [java.util HashMap]
+   [org.eclipse.collections.impl.list.mutable FastList]))
 
 (defrecord TxPlan [ctx strategy entries entity-reads])
 
@@ -24,7 +33,8 @@
 
 (declare operation-form)
 
-(deftype BoundOperation [opcode entity attr value extra info ^long arity annotations]
+(deftype BoundOperation [opcode entity attr value extra info ^long arity
+                         annotations]
   ;; Indexed operands feed the existing ordered workers without source-vector
   ;; construction. Seq/printing are diagnostic or demanded rewrite adapters.
   clojure.lang.Indexed
@@ -49,13 +59,15 @@
   [operation]
   (if (instance? BoundOperation operation)
     (let [^BoundOperation operation operation]
-      (with-meta (mapv #(nth operation %) (range (.-arity operation))) (.-annotations operation)))
+      (with-meta (mapv #(nth operation %) (range (.-arity operation)))
+        (.-annotations operation)))
     operation))
 
 (defmethod print-method BoundOperation [operation writer]
   (print-method (operation-form operation) writer))
 
-(deftype BoundMap [data ^boolean regular? resolution ^boolean syntax-checked? ^boolean implicit?])
+(deftype BoundMap [data ^boolean regular? resolution ^boolean syntax-checked?
+                   ^boolean implicit?])
 
 (deftype PreparedTxInput [forms])
 
@@ -77,8 +89,9 @@
   (let [positions (HashMap.) slots (int-array (count entries))]
     (dotimes [i (count entries)]
       (let [entry (nth entries i) key [(nth entry 0) (nth entry 1)]
-            slot (or (.get positions key)
-                     (let [slot (.size positions)] (.put positions key slot) slot))]
+            slot  (or (.get positions key)
+                      (let [slot (.size positions)]
+                        (.put positions key slot) slot))]
         (aset-int slots i (int slot))))
     (ScalarSequence. entries slots (.size positions))))
 
@@ -92,21 +105,22 @@
   [ctx ^FastList entries infos ^boolean identity? ^boolean fuse?])
 
 (deftype AttrInfo
-  ;; One immutable logical binding; schema props remain the authoritative payload.
-  ;; Eligibility is compiler-owned. Physical storage tables copy encoding fields.
-  [props value-type storage-type tuples
-   ^boolean ordinary? ^boolean insert? ^boolean update? ^boolean typed?
-   blind-kinds ^boolean fuse-blind? ^boolean textual? ^boolean scalar-correction?
-   ordered?])
+    ;; One immutable logical binding; schema props remain the authoritative payload.
+    ;; Eligibility is compiler-owned. Physical storage tables copy encoding fields.
+    [props value-type storage-type tuples
+     ^boolean ordinary? ^boolean insert? ^boolean update? ^boolean typed?
+     blind-kinds ^boolean fuse-blind? ^boolean textual?
+     ^boolean scalar-correction? ordered?])
 
 (defn with-ordered-proof
   "Complete an immutable binding during ordered selection. Nil is unchecked;
   Boolean results belong only to this compiler attempt and captured context."
   [^AttrInfo info eligible?]
-  (AttrInfo. (.-props info) (.-value-type info) (.-storage-type info) (.-tuples info)
-             (.-ordinary? info) (.-insert? info) (.-update? info) (.-typed? info)
-             (.-blind-kinds info) (.-fuse-blind? info) (.-textual? info)
-             (.-scalar-correction? info) (boolean eligible?)))
+  (AttrInfo.
+    (.-props info) (.-value-type info) (.-storage-type info) (.-tuples info)
+    (.-ordinary? info) (.-insert? info) (.-update? info) (.-typed? info)
+    (.-blind-kinds info) (.-fuse-blind? info) (.-textual? info)
+    (.-scalar-correction? info) (boolean eligible?)))
 
 (deftype MixedInsert [tempid ^objects attrs])
 

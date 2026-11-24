@@ -128,48 +128,58 @@
   [dir opts loaded-info]
   (let [key-mode (compression-mode opts :key-compress :hu)
         val-mode (compression-mode opts :val-compress :zstd)
-        stored (:compression loaded-info)
+        stored   (:compression loaded-info)
+
         _ (when (and (seq loaded-info) (nil? stored)
                      (some #(not= :none %)
                            [key-mode val-mode
                             (compression-mode loaded-info :key-compress :hu)
                             (compression-mode loaded-info :val-compress :zstd)]))
             (raise "Changing compression requires rebuilding into a new environment"
-                     {:error :compression/rebuild-required}))
-        manifest (or stored {:generation (str (UUID/randomUUID))
-                             :key {:method key-mode}
-                             :value {:method val-mode}})]
+                   {:error :compression/rebuild-required}))
+
+        manifest (or stored
+                     {:generation (str (UUID/randomUUID))
+                      :key        {:method key-mode}
+                      :value      {:method val-mode}})]
     (when stored
       (when-not (and (string? (:generation stored))
                      (not-empty (:generation stored))
-                     (every? (fn [[stream supported]]
-                               (let [{:keys [method sha256]} (get stored stream)]
-                                 (and (contains? #{:none supported} method)
-                                      (or (= :none method)
-                                          (and (string? sha256)
-                                               (re-matches #"[0-9a-f]{64}" sha256))))))
-                             [[:key :hu] [:value :zstd]]))
+                     (every?
+                       (fn [[stream supported]]
+                         (let [{:keys [method sha256]} (get stored stream)]
+                           (and (contains? #{:none supported} method)
+                                (or (= :none method)
+                                    (and (string? sha256)
+                                         (re-matches #"[0-9a-f]{64}" sha256))))))
+                       [[:key :hu] [:value :zstd]]))
         (raise "Invalid or unsupported compression manifest"
-                 {:error :compression/invalid-manifest}))
+               {:error :compression/invalid-manifest}))
       (doseq [[option stream mode] [[:key-compress :key key-mode]
-                                   [:val-compress :value val-mode]]
-              :when (and (contains? opts option)
-                         (not= mode (get-in stored [stream :method])))]
+                                    [:val-compress :value val-mode]]
+              :when
+              (and (contains? opts option)
+                   (not= mode (get-in stored [stream :method])))]
         (raise "Compression option conflicts with the stored generation; rebuild required"
-                 {:error :compression/mode-conflict :option option
-                  :requested mode :stored (get-in stored [stream :method])})))
+               {:error     :compression/mode-conflict
+                :option    option
+                :requested mode
+                :stored    (get-in stored [stream :method])})))
     (when (= :zstd (get-in manifest [:value :method]))
       (doseq [[dbi {:keys [flags]}] (:dbis loaded-info)
-              :let [flags (set flags)]
-              :when (and (:dupsort flags) (not (:dupfixed flags)))]
+              :let                  [flags (set flags)]
+              :when                 (and (:dupsort flags)
+                                         (not (:dupfixed flags)))]
         (raise "Value compression is not supported on ordered duplicate values"
-                 {:error :compression/ordered-duplicates :dbi dbi})))
+               {:error :compression/ordered-duplicates :dbi dbi})))
     (let [[key-desc key-codec] (load-dictionary dir :key (:key manifest))
           [val-desc val-codec] (load-dictionary dir :value (:value manifest))]
-      {:manifest (assoc manifest :key key-desc :value val-desc)
-       :key-codec key-codec :value-codec val-codec
-       :key-compress (when-not (= :none (:method key-desc)) (:method key-desc))
-       :val-compress (when-not (= :none (:method val-desc)) (:method val-desc))})))
+      {:manifest     (assoc manifest :key key-desc :value val-desc)
+       :key-codec    key-codec :value-codec val-codec
+       :key-compress (when-not (= :none (:method key-desc))
+                       (:method key-desc))
+       :val-compress (when-not (= :none (:method val-desc))
+                       (:method val-desc))})))
 
 ;; db samplers
 
@@ -185,8 +195,7 @@
               hu/end-symbol)]
     (aset freqs idx (inc (aget freqs idx)))))
 
-(defn- pick [ratio size]
-  (long (Math/ceil (* (double ratio) ^long size))))
+(defn- pick [ratio size] (long (Math/ceil (* (double ratio) ^long size))))
 
 (defn- sample-plain-keys
   [db dbi-name size ratio freqs]

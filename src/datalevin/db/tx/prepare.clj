@@ -136,7 +136,7 @@
                      (vld/validate-val v at)
                      (when-some [v' (upsert-value a v)]
                        (when-some [e (or (txcommon/cached-av-first-e db a v')
-                                        (txcommon/av-first-e db a v'))]
+                                         (txcommon/av-first-e db a v'))]
                          [e v'])))
            split   (fn [a vs]
                      (reduce
@@ -156,7 +156,8 @@
                (vld/validate-val v entity)
                [(assoc entity' a v) upserts])
 
-             (txcommon/multi-value? (contains? (:db.cardinality/many (:rschema ctx)) a) v)
+             (txcommon/multi-value?
+               (contains? (:db.cardinality/many (:rschema ctx)) a) v)
              (let [[insert upsert] (split a v)]
                [(cond-> entity'
                   (seq insert) (assoc a insert))
@@ -237,8 +238,8 @@
    (when-some [{:keys [ident udf]} (lookup-installed-callable db target)]
      (when udf
        (let [descriptor (udf/descriptor udf)]
-         (vld/validate-installed-udf-ident ident descriptor
-                                           [:db/udf target])
+         (vld/validate-installed-udf-ident
+           ident descriptor [:db/udf target])
          (if allowed
            (udf/ensure-kind descriptor allowed)
            descriptor))))))
