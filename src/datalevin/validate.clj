@@ -258,77 +258,65 @@
     :ha-follower-target-batch-bytes})
 
 (def ^:private keyword-enum-opts
-  {:wal-durability-profile #{:strict :relaxed :extra}
-   :wal-sync-mode          #{:fsync :fdatasync :extra :none}
+  {:wal-durability-profile    #{:strict :relaxed :extra}
+   :wal-sync-mode             #{:fsync :fdatasync :extra :none}
    :wal-segment-prealloc-mode #{:native :none}
-   :wal-rollout-mode       #{:active :rollback}})
-
-(defn- positive-int?
-  [x]
-  (and (integer? x) (pos? ^long x)))
-
-(defn- non-negative-int?
-  [x]
-  (and (integer? x) (not (neg? ^long x))))
-
-(defn- non-blank-string?
-  [x]
-  (and (string? x) (not (s/blank? x))))
+   :wal-rollout-mode          #{:active :rollback}})
 
 (def ^:private peer-id-pattern
   #"^(.+):([0-9]+)$")
 
 (defn- validate-peer-id
   [peer-id where]
-  (when-not (non-blank-string? peer-id)
+  (when-not (u/non-blank-string? peer-id)
     (raise "HA peer-id must be a non-blank host:port string"
-             {:error :ha/validation
-              :where where
-              :peer-id peer-id}))
+           {:error   :ha/validation
+            :where   where
+            :peer-id peer-id}))
   (let [[_ host port-str] (re-matches peer-id-pattern peer-id)]
     (when (or (s/blank? host) (nil? port-str))
       (raise "HA peer-id must have host:port format"
-               {:error :ha/validation
-                :where where
-                :peer-id peer-id}))
+             {:error   :ha/validation
+              :where   where
+              :peer-id peer-id}))
     (let [port (try
                  (Long/parseLong ^String port-str)
                  (catch NumberFormatException _
                    (raise "HA peer-id port must be a valid integer"
-                            {:error :ha/validation
-                             :where where
-                             :peer-id peer-id
-                             :port port-str})))]
+                          {:error   :ha/validation
+                           :where   where
+                           :peer-id peer-id
+                           :port    port-str})))]
       (when-not (<= 1 port 65535)
         (raise "HA peer-id port must be in [1, 65535]"
-                 {:error :ha/validation
-                  :where where
-                  :peer-id peer-id
-                  :port port}))))
+               {:error   :ha/validation
+                :where   where
+                :peer-id peer-id
+                :port    port}))))
   true)
 
 (defn- validate-ha-member
   [m idx]
   (when-not (map? m)
     (raise "HA member must be a map"
-             {:error :ha/validation
-              :where :ha-members
-              :index idx
-              :value m}))
+           {:error :ha/validation
+            :where :ha-members
+            :index idx
+            :value m}))
   (let [node-id  (:node-id m)
         endpoint (:endpoint m)]
-    (when-not (positive-int? node-id)
+    (when-not (u/positive-int? node-id)
       (raise "HA member :node-id must be a positive integer"
-               {:error :ha/validation
-                :where :ha-members
-                :index idx
-                :member m}))
-    (when-not (non-blank-string? endpoint)
+             {:error  :ha/validation
+              :where  :ha-members
+              :index  idx
+              :member m}))
+    (when-not (u/non-blank-string? endpoint)
       (raise "HA member :endpoint must be a non-blank string"
-               {:error :ha/validation
-                :where :ha-members
-                :index idx
-                :member m})))
+             {:error  :ha/validation
+              :where  :ha-members
+              :index  idx
+              :member m})))
   true)
 
 (defn- validate-ha-members-shape
@@ -364,30 +352,30 @@
   [option hook-label hook]
   (when-not (map? hook)
     (raise (str "Option " option " expects a map")
-             {:error :ha/validation
-              :option option
-              :value hook}))
+           {:error  :ha/validation
+            :option option
+            :value  hook}))
   (let [cmd (:cmd hook)]
-    (when-not (and (vector? cmd) (seq cmd) (every? non-blank-string? cmd))
+    (when-not (and (vector? cmd) (seq cmd) (every? u/non-blank-string? cmd))
       (raise (str "HA " hook-label
-                    " hook :cmd must be a non-empty vector of non-blank strings")
-               {:error :ha/validation
-                :option option
-                :hook hook})))
-  (doseq [[k pred msg] [[:timeout-ms positive-int?
+                  " hook :cmd must be a non-empty vector of non-blank strings")
+             {:error  :ha/validation
+              :option option
+              :hook   hook})))
+  (doseq [[k pred msg] [[:timeout-ms u/positive-int?
                          (str "HA " hook-label
                               " hook :timeout-ms must be a positive integer")]
-                        [:retries non-negative-int?
+                        [:retries u/non-negative-int?
                          (str "HA " hook-label
                               " hook :retries must be a non-negative integer")]
-                        [:retry-delay-ms non-negative-int?
+                        [:retry-delay-ms u/non-negative-int?
                          (str "HA " hook-label
                               " hook :retry-delay-ms must be a non-negative integer")]]]
     (when-not (pred (get hook k))
       (raise msg
-               {:error :ha/validation
-                :option option
-                :hook hook})))
+             {:error  :ha/validation
+              :option option
+              :hook   hook})))
   true)
 
 (defn- validate-ha-fencing-hook-shape
@@ -414,53 +402,53 @@
   [credentials]
   (when-not (map? credentials)
     (raise "Option :ha-client-credentials expects a map"
-             {:error :ha/validation
-              :option :ha-client-credentials
-              :value credentials}))
+           {:error  :ha/validation
+            :option :ha-client-credentials
+            :value  credentials}))
   (let [username (:username credentials)
         password (:password credentials)]
-    (when-not (and (non-blank-string? username)
+    (when-not (and (u/non-blank-string? username)
                    (not (s/includes? username ":")))
       (raise
-       "Option :ha-client-credentials :username must be a non-blank string without ':'"
-       {:error :ha/validation
-        :option :ha-client-credentials
-        :credentials credentials}))
-    (when-not (non-blank-string? password)
+        "Option :ha-client-credentials :username must be a non-blank string without ':'"
+        {:error       :ha/validation
+         :option      :ha-client-credentials
+         :credentials credentials}))
+    (when-not (u/non-blank-string? password)
       (raise "Option :ha-client-credentials :password must be a non-blank string"
-               {:error :ha/validation
-                :option :ha-client-credentials
-                :credentials credentials})))
+             {:error       :ha/validation
+              :option      :ha-client-credentials
+              :credentials credentials})))
   true)
 
 (defn- validate-ha-voter
   [v idx]
   (when-not (map? v)
     (raise "HA control-plane voter must be a map"
-             {:error :ha/validation
-              :where :ha-control-plane
-              :index idx
-              :value v}))
+           {:error :ha/validation
+            :where :ha-control-plane
+            :index idx
+            :value v}))
   (validate-peer-id (:peer-id v) :ha-control-plane-voter)
   (when-not (or (true? (:promotable? v)) (false? (:promotable? v)))
     (raise "HA control-plane voter :promotable? must be boolean"
+           {:error :ha/validation
+            :where :ha-control-plane
+            :index idx
+            :voter v}))
+  (if (:promotable? v)
+    (when-not (u/positive-int? (:ha-node-id v))
+      (raise "Promotable HA voter must include positive :ha-node-id"
              {:error :ha/validation
               :where :ha-control-plane
               :index idx
               :voter v}))
-  (if (:promotable? v)
-    (when-not (positive-int? (:ha-node-id v))
-      (raise "Promotable HA voter must include positive :ha-node-id"
-               {:error :ha/validation
-                :where :ha-control-plane
-                :index idx
-                :voter v}))
     (when (contains? v :ha-node-id)
       (raise "Non-promotable HA voter must not include :ha-node-id"
-               {:error :ha/validation
-                :where :ha-control-plane
-                :index idx
-                :voter v})))
+             {:error :ha/validation
+              :where :ha-control-plane
+              :index idx
+              :voter v})))
   true)
 
 (defn- validate-ha-control-plane-shape
@@ -469,76 +457,76 @@
   ([cp require-local-runtime?]
    (when-not (map? cp)
      (raise "Option :ha-control-plane expects a map"
-              {:error :ha/validation
-               :option :ha-control-plane
-               :value cp}))
+            {:error  :ha/validation
+             :option :ha-control-plane
+             :value  cp}))
    (when-not (= :sofa-jraft (:backend cp))
      (raise "Option :ha-control-plane :backend must be :sofa-jraft in V2"
-              {:error :ha/validation
-               :option :ha-control-plane
-               :backend (:backend cp)}))
-   (when-not (non-blank-string? (:group-id cp))
+            {:error   :ha/validation
+             :option  :ha-control-plane
+             :backend (:backend cp)}))
+   (when-not (u/non-blank-string? (:group-id cp))
      (raise "Option :ha-control-plane :group-id must be a non-blank string"
-              {:error :ha/validation
-               :option :ha-control-plane
-               :group-id (:group-id cp)}))
+            {:error    :ha/validation
+             :option   :ha-control-plane
+             :group-id (:group-id cp)}))
    (when (or require-local-runtime?
              (contains? cp :local-peer-id))
      (validate-peer-id (:local-peer-id cp) :ha-control-plane-local-peer))
    (when (or require-local-runtime?
              (contains? cp :raft-dir))
-     (when-not (non-blank-string? (:raft-dir cp))
+     (when-not (u/non-blank-string? (:raft-dir cp))
        (raise "Option :ha-control-plane :raft-dir must be a non-blank durable path"
-                {:error :ha/validation
-                 :option :ha-control-plane
-                 :field :raft-dir
-                 :value (:raft-dir cp)})))
+              {:error  :ha/validation
+               :option :ha-control-plane
+               :field  :raft-dir
+               :value  (:raft-dir cp)})))
    (doseq [[k v] [[:rpc-timeout-ms (:rpc-timeout-ms cp)]
                   [:election-timeout-ms (:election-timeout-ms cp)]
                   [:operation-timeout-ms (:operation-timeout-ms cp)]]]
-     (when-not (positive-int? v)
+     (when-not (u/positive-int? v)
        (raise "HA control-plane timeout must be a positive integer"
-                {:error :ha/validation
-                 :option :ha-control-plane
-                 :field k
-                 :value v})))
+              {:error  :ha/validation
+               :option :ha-control-plane
+               :field  k
+               :value  v})))
    (let [voters (:voters cp)]
      (when-not (vector? voters)
        (raise "Option :ha-control-plane :voters must be a vector"
-               {:error :ha/validation
-                :option :ha-control-plane
-                :voters voters}))
+              {:error  :ha/validation
+               :option :ha-control-plane
+               :voters voters}))
      (when (< (count voters) 3)
        (raise "Consensus HA requires at least 3 control-plane voters"
-                {:error :ha/validation
-                 :option :ha-control-plane
-                 :voter-count (count voters)}))
+              {:error       :ha/validation
+               :option      :ha-control-plane
+               :voter-count (count voters)}))
      (doseq [[idx v] (map-indexed vector voters)]
        (validate-ha-voter v idx))
-     (let [peer-ids (mapv :peer-id voters)
-           local-peer-id (:local-peer-id cp)
+     (let [peer-ids            (mapv :peer-id voters)
+           local-peer-id       (:local-peer-id cp)
            local-peer-present? (contains? cp :local-peer-id)
-           local-count (count (filter #(= local-peer-id %) peer-ids))
-           promotable-voters (filter :promotable? voters)
+           local-count         (count (filter #(= local-peer-id %) peer-ids))
+           promotable-voters   (filter :promotable? voters)
            promotable-node-ids (mapv :ha-node-id promotable-voters)]
        (when-not (= (count peer-ids) (count (set peer-ids)))
          (raise "HA control-plane voter :peer-id values must be unique"
-                  {:error :ha/validation
-                   :option :ha-control-plane
-                   :peer-ids peer-ids}))
+                {:error    :ha/validation
+                 :option   :ha-control-plane
+                 :peer-ids peer-ids}))
        (when (or require-local-runtime? local-peer-present?)
          (when-not (= local-count 1)
            (raise "HA local control-plane peer must appear exactly once in :voters"
-                    {:error :ha/validation
-                     :option :ha-control-plane
-                     :local-peer-id local-peer-id
-                     :matches local-count})))
+                  {:error         :ha/validation
+                   :option        :ha-control-plane
+                   :local-peer-id local-peer-id
+                   :matches       local-count})))
        (when-not (= (count promotable-node-ids)
                     (count (set promotable-node-ids)))
          (raise "Promotable HA voters must map one-to-one by :ha-node-id"
-                  {:error :ha/validation
-                   :option :ha-control-plane
-                   :promotable-node-ids promotable-node-ids}))))
+                {:error               :ha/validation
+                 :option              :ha-control-plane
+                 :promotable-node-ids promotable-node-ids}))))
    cp))
 
 (defn- canonical-ha-membership-payload
@@ -594,33 +582,33 @@
         mode (:ha-mode opts)]
     (when (and (some? mode) (not= mode :consensus-lease))
       (raise "Option :ha-mode expects nil or :consensus-lease"
-               {:error :ha/validation
-                :option :ha-mode
-                :value mode}))
+             {:error  :ha/validation
+              :option :ha-mode
+              :value  mode}))
     (when (= mode :consensus-lease)
       (when (and (contains? opts :wal?)
                  (not (true? (:wal? opts))))
         (raise "Consensus-lease HA requires :wal? true"
-                 {:error :ha/validation
-                  :option :wal?
-                  :value (:wal? opts)}))
+               {:error  :ha/validation
+                :option :wal?
+                :value  (:wal? opts)}))
       (when (= :relaxed (:wal-durability-profile opts))
         (raise "Consensus-lease HA requires :wal-durability-profile :strict or :extra"
-                 {:error :ha/validation
-                  :option :wal-durability-profile
-                  :value (:wal-durability-profile opts)}))
-      (let [node-id (:ha-node-id opts)
-            members (validate-ha-members-shape (:ha-members opts))
-            member-ids (mapv :node-id members)
-            member-id-set (set member-ids)
-            renew-ms (:ha-lease-renew-ms opts)
-            timeout-ms (:ha-lease-timeout-ms opts)
+               {:error  :ha/validation
+                :option :wal-durability-profile
+                :value  (:wal-durability-profile opts)}))
+      (let [node-id                (:ha-node-id opts)
+            members                (validate-ha-members-shape (:ha-members opts))
+            member-ids             (mapv :node-id members)
+            member-id-set          (set member-ids)
+            renew-ms               (:ha-lease-renew-ms opts)
+            timeout-ms             (:ha-lease-timeout-ms opts)
             stale-leader-window-ms
             (when (and (integer? renew-ms) (integer? timeout-ms))
               (- (long timeout-ms) (long renew-ms)))
-            base-delay-ms (:ha-promotion-base-delay-ms opts)
-            rank-delay-ms (:ha-promotion-rank-delay-ms opts)
-            max-lag-lsn (:ha-max-promotion-lag-lsn opts)
+            base-delay-ms          (:ha-promotion-base-delay-ms opts)
+            rank-delay-ms          (:ha-promotion-rank-delay-ms opts)
+            max-lag-lsn            (:ha-max-promotion-lag-lsn opts)
             demotion-drain-ms
             (long (or (:ha-demotion-drain-ms opts)
                       c/*ha-demotion-drain-ms*))
@@ -633,127 +621,127 @@
             follower-target-batch-bytes
             (long (or (:ha-follower-target-batch-bytes opts)
                       c/*ha-follower-target-batch-bytes*))
-            cp (validate-ha-control-plane-shape (:ha-control-plane opts) false)
-            voters (:voters cp)
-            local-peer-id (:local-peer-id cp)
-            local-voter (when local-peer-id
-                          (first (filter #(= local-peer-id (:peer-id %))
-                                         voters)))
+            cp                     (validate-ha-control-plane-shape (:ha-control-plane opts) false)
+            voters                 (:voters cp)
+            local-peer-id          (:local-peer-id cp)
+            local-voter            (when local-peer-id
+                                     (first (filter #(= local-peer-id (:peer-id %))
+                                                    voters)))
             promotable-node-id-set (->> voters
                                         (filter :promotable?)
                                         (map :ha-node-id)
                                         set)
-            db-identity (:db-identity opts)]
-        (when-not (non-blank-string? db-identity)
+            db-identity            (:db-identity opts)]
+        (when-not (u/non-blank-string? db-identity)
           (raise "Option :db-identity must be a non-blank string in consensus mode"
-                   {:error :ha/validation
-                    :option :db-identity
-                    :value db-identity}))
-        (when-not (and (positive-int? renew-ms)
-                       (positive-int? timeout-ms)
-                       (positive-int? base-delay-ms)
-                       (positive-int? rank-delay-ms))
+                 {:error  :ha/validation
+                  :option :db-identity
+                  :value  db-identity}))
+        (when-not (and (u/positive-int? renew-ms)
+                       (u/positive-int? timeout-ms)
+                       (u/positive-int? base-delay-ms)
+                       (u/positive-int? rank-delay-ms))
           (raise "Consensus HA timing options must be positive integers"
-                   {:error :ha/validation
-                    :renew-ms renew-ms
-                    :timeout-ms timeout-ms
-                    :base-delay-ms base-delay-ms
-                    :rank-delay-ms rank-delay-ms}))
-        (when-not (non-negative-int? max-lag-lsn)
+                 {:error         :ha/validation
+                  :renew-ms      renew-ms
+                  :timeout-ms    timeout-ms
+                  :base-delay-ms base-delay-ms
+                  :rank-delay-ms rank-delay-ms}))
+        (when-not (u/non-negative-int? max-lag-lsn)
           (raise "Option :ha-max-promotion-lag-lsn must be a non-negative integer"
-                   {:error :ha/validation
-                    :option :ha-max-promotion-lag-lsn
-                    :value max-lag-lsn}))
-        (when-not (non-negative-int? demotion-drain-ms)
+                 {:error  :ha/validation
+                  :option :ha-max-promotion-lag-lsn
+                  :value  max-lag-lsn}))
+        (when-not (u/non-negative-int? demotion-drain-ms)
           (raise "Option :ha-demotion-drain-ms must be a non-negative integer"
-                   {:error :ha/validation
-                    :option :ha-demotion-drain-ms
-                    :value demotion-drain-ms}))
-        (when-not (positive-int? clock-skew-budget-ms)
+                 {:error  :ha/validation
+                  :option :ha-demotion-drain-ms
+                  :value  demotion-drain-ms}))
+        (when-not (u/positive-int? clock-skew-budget-ms)
           (raise "Option :ha-clock-skew-budget-ms must be a positive integer"
-                   {:error :ha/validation
-                    :option :ha-clock-skew-budget-ms
-                    :value clock-skew-budget-ms}))
-        (when-not (positive-int? follower-max-batch-records)
+                 {:error  :ha/validation
+                  :option :ha-clock-skew-budget-ms
+                  :value  clock-skew-budget-ms}))
+        (when-not (u/positive-int? follower-max-batch-records)
           (raise "Option :ha-follower-max-batch-records must be a positive integer"
-                   {:error :ha/validation
-                    :option :ha-follower-max-batch-records
-                    :value follower-max-batch-records}))
-        (when-not (positive-int? follower-target-batch-bytes)
+                 {:error  :ha/validation
+                  :option :ha-follower-max-batch-records
+                  :value  follower-max-batch-records}))
+        (when-not (u/positive-int? follower-target-batch-bytes)
           (raise "Option :ha-follower-target-batch-bytes must be a positive integer"
-                   {:error :ha/validation
-                    :option :ha-follower-target-batch-bytes
-                    :value follower-target-batch-bytes}))
+                 {:error  :ha/validation
+                  :option :ha-follower-target-batch-bytes
+                  :value  follower-target-batch-bytes}))
         (when (< (long timeout-ms) (unchecked-multiply 2 (long renew-ms)))
           (raise "Option :ha-lease-timeout-ms must be >= 2 * :ha-lease-renew-ms"
-                   {:error :ha/validation
-                    :ha-lease-timeout-ms timeout-ms
-                    :ha-lease-renew-ms renew-ms}))
+                 {:error               :ha/validation
+                  :ha-lease-timeout-ms timeout-ms
+                  :ha-lease-renew-ms   renew-ms}))
         (when (or (nil? stale-leader-window-ms)
                   (< (long stale-leader-window-ms) 0)
                   (> (unchecked-multiply 2 (long clock-skew-budget-ms))
                      (long stale-leader-window-ms)))
           (raise
-           (str "Option :ha-clock-skew-budget-ms is too large for the lease window; "
-                "require 2 * :ha-clock-skew-budget-ms <= "
-                "(:ha-lease-timeout-ms - :ha-lease-renew-ms)")
-           {:error :ha/validation
-            :ha-clock-skew-budget-ms clock-skew-budget-ms
-            :ha-lease-timeout-ms timeout-ms
-            :ha-lease-renew-ms renew-ms
-            :stale-leader-window-ms stale-leader-window-ms}))
+            (str "Option :ha-clock-skew-budget-ms is too large for the lease window; "
+                 "require 2 * :ha-clock-skew-budget-ms <= "
+                 "(:ha-lease-timeout-ms - :ha-lease-renew-ms)")
+            {:error                   :ha/validation
+             :ha-clock-skew-budget-ms clock-skew-budget-ms
+             :ha-lease-timeout-ms     timeout-ms
+             :ha-lease-renew-ms       renew-ms
+             :stale-leader-window-ms  stale-leader-window-ms}))
         (when (some? (:ha-fencing-hook opts))
           (validate-ha-fencing-hook-shape (:ha-fencing-hook opts)))
         (when (some? (:ha-client-credentials opts))
           (validate-ha-client-credentials-shape
-           (:ha-client-credentials opts)))
+            (:ha-client-credentials opts)))
         (when (some? (:ha-clock-skew-hook opts))
           (validate-ha-clock-skew-hook-shape (:ha-clock-skew-hook opts)))
         (let [missing (seq (sort (remove promotable-node-id-set member-id-set)))
               extras  (seq (sort (remove member-id-set promotable-node-id-set)))]
           (when (or missing extras)
             (raise "Promotable control-plane voters must map exactly to :ha-members node IDs"
-                     {:error :ha/validation
-                      :missing-promotable-voters missing
-                      :extra-promotable-voters extras
-                      :ha-members member-ids
-                      :promotable-voters (sort promotable-node-id-set)})))
+                   {:error                     :ha/validation
+                    :missing-promotable-voters missing
+                    :extra-promotable-voters   extras
+                    :ha-members                member-ids
+                    :promotable-voters         (sort promotable-node-id-set)})))
         (when (some? node-id)
-          (when-not (positive-int? node-id)
+          (when-not (u/positive-int? node-id)
             (raise "Option :ha-node-id must be a positive integer in consensus mode"
-                     {:error :ha/validation
-                      :option :ha-node-id
-                      :value node-id}))
+                   {:error  :ha/validation
+                    :option :ha-node-id
+                    :value  node-id}))
           (when-not (contains? member-id-set node-id)
             (raise "Option :ha-node-id must exist in :ha-members"
-                     {:error :ha/validation
-                      :option :ha-node-id
-                      :ha-node-id node-id
-                      :ha-members member-ids}))
+                   {:error      :ha/validation
+                    :option     :ha-node-id
+                    :ha-node-id node-id
+                    :ha-members member-ids}))
           (when local-voter
             (when-not (:promotable? local-voter)
               (raise "Local control-plane voter must be promotable in consensus mode"
-                       {:error :ha/validation
-                        :local-peer-id local-peer-id
-                        :voter local-voter}))
+                     {:error         :ha/validation
+                      :local-peer-id local-peer-id
+                      :voter         local-voter}))
             (when-not (= node-id (:ha-node-id local-voter))
               (raise "Local control-plane voter :ha-node-id must match :ha-node-id"
-                       {:error :ha/validation
-                        :ha-node-id node-id
-                        :local-voter local-voter}))))
+                     {:error       :ha/validation
+                      :ha-node-id  node-id
+                      :local-voter local-voter}))))
         (when-let [expected (:ha-membership-hash opts)]
-          (when-not (non-blank-string? expected)
+          (when-not (u/non-blank-string? expected)
             (raise "Option :ha-membership-hash must be a non-blank string when provided"
-                     {:error :ha/validation
-                      :option :ha-membership-hash
-                      :value expected}))
+                   {:error  :ha/validation
+                    :option :ha-membership-hash
+                    :value  expected}))
           (let [derived (derive-ha-membership-hash opts)]
             (when-not (= expected derived)
               (raise "Local HA membership hash does not match authoritative hash"
-                       {:error :ha/validation
-                        :option :ha-membership-hash
-                        :expected expected
-                        :derived derived})))))))
+                     {:error    :ha/validation
+                      :option   :ha-membership-hash
+                      :expected expected
+                      :derived  derived})))))))
   opts)
 
 (defn validate-ha-options
@@ -763,39 +751,39 @@
   (let [opts (validate-ha-store-opts opts)
         mode (:ha-mode opts)]
     (when (= mode :consensus-lease)
-      (let [node-id (:ha-node-id opts)
-            members (:ha-members opts)
-            member-ids (mapv :node-id members)
+      (let [node-id       (:ha-node-id opts)
+            members       (:ha-members opts)
+            member-ids    (mapv :node-id members)
             member-id-set (set member-ids)
-            cp (validate-ha-control-plane-shape (:ha-control-plane opts))
-            voters (:voters cp)
+            cp            (validate-ha-control-plane-shape (:ha-control-plane opts))
+            voters        (:voters cp)
             local-peer-id (:local-peer-id cp)
-            local-voter (first (filter #(= local-peer-id (:peer-id %))
-                                       voters))]
+            local-voter   (first (filter #(= local-peer-id (:peer-id %))
+                                         voters))]
         (validate-ha-fencing-hook-shape
           (validate-ha-fencing-hook-required
             (:ha-fencing-hook opts)))
-        (when-not (positive-int? node-id)
+        (when-not (u/positive-int? node-id)
           (raise "Option :ha-node-id must be a positive integer in consensus mode"
-                   {:error :ha/validation
-                    :option :ha-node-id
-                    :value node-id}))
+                 {:error  :ha/validation
+                  :option :ha-node-id
+                  :value  node-id}))
         (when-not (contains? member-id-set node-id)
           (raise "Option :ha-node-id must exist in :ha-members"
-                   {:error :ha/validation
-                    :option :ha-node-id
-                    :ha-node-id node-id
-                    :ha-members member-ids}))
+                 {:error      :ha/validation
+                  :option     :ha-node-id
+                  :ha-node-id node-id
+                  :ha-members member-ids}))
         (when-not (:promotable? local-voter)
           (raise "Local control-plane voter must be promotable in consensus mode"
-                   {:error :ha/validation
-                    :local-peer-id local-peer-id
-                    :voter local-voter}))
+                 {:error         :ha/validation
+                  :local-peer-id local-peer-id
+                  :voter         local-voter}))
         (when-not (= node-id (:ha-node-id local-voter))
           (raise "Local control-plane voter :ha-node-id must match :ha-node-id"
-                   {:error :ha/validation
-                    :ha-node-id node-id
-                    :local-voter local-voter})))))
+                 {:error       :ha/validation
+                  :ha-node-id  node-id
+                  :local-voter local-voter})))))
   opts)
 
 (defn validate-option-mutation
@@ -809,13 +797,13 @@
 
       (contains? non-persistable-ha-option-keys k)
       (raise (str "Option " k " is node-local HA runtime config and cannot "
-                    "be persisted via assoc-opt")
-               {:option k :value v})
+                  "be persisted via assoc-opt")
+             {:option k :value v})
 
       (= k :ha-mode)
       (when-not (or (nil? v) (= :consensus-lease v))
         (raise "Option :ha-mode expects nil or :consensus-lease"
-                 {:option k :value v}))
+               {:option k :value v}))
 
       (= k :ha-members)
       (when (some? v)
@@ -826,25 +814,25 @@
         (when-let [local-fields (seq (sort (filter #(contains? v %)
                                                    non-persistable-ha-control-plane-option-keys)))]
           (raise "Option :ha-control-plane cannot persist node-local fields via assoc-opt"
-                   {:option k
-                    :value v
-                    :local-fields local-fields}))
+                 {:option       k
+                  :value        v
+                  :local-fields local-fields}))
         (validate-ha-control-plane-shape v false))
 
       (= k :ha-membership-hash)
-      (when-not (or (nil? v) (non-blank-string? v))
+      (when-not (or (nil? v) (u/non-blank-string? v))
         (raise "Option :ha-membership-hash expects nil or a non-blank string"
-                 {:option k :value v}))
+               {:option k :value v}))
 
       (= k :db-identity)
-      (when-not (non-blank-string? v)
+      (when-not (u/non-blank-string? v)
         (raise "Option :db-identity expects a non-blank string"
-                 {:option k :value v}))
+               {:option k :value v}))
 
       (boolean-opts k)
       (when-not (or (true? v) (false? v))
         (raise "Option " k " expects a boolean, got " v
-                 {:option k :value v}))
+               {:option k :value v}))
 
       (= k :write-batch-delay-us)
       (when-not (and (integer? v) (<= 0 (long v) 1000000))
@@ -854,23 +842,23 @@
       (non-negative-int-opts k)
       (when-not (and (integer? v) (not (neg? ^long v)))
         (raise "Option " k " expects a non-negative integer, got " v
-                 {:option k :value v}))
+               {:option k :value v}))
 
       (positive-int-opts k)
       (when-not (and (integer? v) (pos? ^long v))
         (raise "Option " k " expects a positive integer, got " v
-                 {:option k :value v}))
+               {:option k :value v}))
 
       (= k :db-name)
       (when-not (string? v)
         (raise "Option :db-name expects a string, got " v
-                 {:option k :value v}))
+               {:option k :value v}))
 
       :else
       (when-let [allowed (keyword-enum-opts k)]
         (when-not (allowed v)
           (raise "Option " k " expects one of " allowed ", got " v
-                   {:option k :value v :allowed allowed}))))))
+                 {:option k :value v :allowed allowed}))))))
 
 ;; ---- Key size validation ----
 
@@ -1088,46 +1076,46 @@
   [where domain config]
   (when-not (map? config)
     (raise "Embedding domain config must be a map"
-             {:error :store/validation
-              :where where
-              :domain domain
-              :value config}))
+           {:error  :store/validation
+            :where  where
+            :domain domain
+            :value  config}))
   (when-let [provider (:provider config)]
     (when-not (keyword? provider)
       (raise "Embedding provider id must be a keyword"
-               {:error :store/validation
-                :where where
-                :domain domain
-                :provider provider})))
+             {:error    :store/validation
+              :where    where
+              :domain   domain
+              :provider provider})))
   (when-let [dimensions (:dimensions config)]
-    (when-not (positive-int? dimensions)
+    (when-not (u/positive-int? dimensions)
       (raise "Embedding dimensions must be a positive integer"
-               {:error :store/validation
-                :where where
-                :domain domain
-                :dimensions dimensions})))
+             {:error      :store/validation
+              :where      where
+              :domain     domain
+              :dimensions dimensions})))
   (when-let [metric-type (:metric-type config)]
     (when-not (embedding-metric-types metric-type)
       (raise "Embedding metric type is not supported"
-               {:error :store/validation
-                :where where
-                :domain domain
-                :metric-type metric-type})))
+             {:error       :store/validation
+              :where       where
+              :domain      domain
+              :metric-type metric-type})))
   (when-let [indexing-mode (:indexing-mode config)]
     (when-not (si/supported-indexing-modes indexing-mode)
       (raise "Embedding indexing mode is not supported"
-               {:error :store/validation
-                :where where
-                :domain domain
-                :indexing-mode indexing-mode
-                :expected si/supported-indexing-modes})))
+             {:error         :store/validation
+              :where         where
+              :domain        domain
+              :indexing-mode indexing-mode
+              :expected      si/supported-indexing-modes})))
   (when-let [metadata (:embedding-metadata config)]
     (when-not (map? metadata)
       (raise "Embedding metadata must be a map"
-               {:error :store/validation
-                :where where
-                :domain domain
-                :metadata metadata}))))
+             {:error    :store/validation
+              :where    where
+              :domain   domain
+              :metadata metadata}))))
 
 (defn validate-embedding-options
   [opts]

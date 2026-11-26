@@ -10,7 +10,6 @@
 (ns ^:no-doc datalevin.ha.lease
   "Pure consensus-lease helpers shared by HA control-plane adapters."
   (:require
-   [clojure.string :as s]
    [datalevin.constants :as c]
    [datalevin.ha.util :as hu]
    [datalevin.util :as u :refer [raise]])
@@ -21,17 +20,14 @@
 (def ^:private lease-suffix "/lease")
 (def ^:private membership-hash-suffix "/ha/v2/membership-hash")
 
-(defn- non-blank-string?
-  [x]
-  (and (string? x) (not (s/blank? x))))
 
 (defn- require-non-blank-string
   [x where]
-  (when-not (non-blank-string? x)
+  (when-not (u/non-blank-string? x)
     (raise "HA value must be a non-blank string"
-             {:error :ha/validation
-              :where where
-              :value x}))
+           {:error :ha/validation
+            :where where
+            :value x}))
   x)
 
 (defn lease-key
@@ -139,8 +135,8 @@
   (.toNanos TimeUnit/MILLISECONDS
             (ha-write-admission-lease-margin-ms m)))
 
-(defn ha-clock-skew-budget-ms ^long
-  [m]
+(defn ha-clock-skew-budget-ms
+  ^long [m]
   (long (max 0
              (long (or (:ha-clock-skew-budget-ms m)
                        c/*ha-clock-skew-budget-ms*
@@ -157,8 +153,8 @@
               (hu/saturated-long-add lease-until-ms
                                      skew-budget-ms))))))
 
-(defn ha-renew-timeout-ms ^long
-  [m now-ms now-nanos]
+(defn ha-renew-timeout-ms
+  ^long [m now-ms now-nanos]
   (let [lease-timeout-ms   (long (or (:ha-lease-timeout-ms m)
                                      c/*ha-lease-timeout-ms*))
         request-timeout-ms (long (hu/ha-request-timeout-ms m lease-timeout-ms))

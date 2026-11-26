@@ -46,12 +46,13 @@
   [attr props]
   (let [fmt (or (:db/idocFormat props) default-format)]
     (when-not (allowed-formats fmt)
-      (raise "Bad attribute specification for " attr
-             ": {:db/idocFormat " fmt "} should be one of " allowed-formats
-             {:error     :schema/validation
-              :attribute attr
-              :key       :db/idocFormat
-              :value     fmt}))
+      (raise
+        "Bad attribute specification for " attr
+        ": {:db/idocFormat " fmt "} should be one of " allowed-formats
+        {:error     :schema/validation
+         :attribute attr
+         :key       :db/idocFormat
+         :value     fmt}))
     fmt))
 
 (defn- normalize-header
@@ -74,9 +75,10 @@
   (if (identical? format :markdown)
     (cond
       (and (keyword? seg) (#{:? :*} seg)) seg
-      (keyword? seg)                      (normalize-header (subs (str seg) 1))
-      (string? seg)                       (normalize-header seg)
-      :else                               seg)
+
+      (keyword? seg) (normalize-header (subs (str seg) 1))
+      (string? seg)  (normalize-header seg)
+      :else          seg)
     seg))
 
 (defn- ensure-map
@@ -244,13 +246,16 @@
                         (reduce-kv
                           (fn [m k v]
                             (when-not (or (keyword? k) (string? k))
-                              (raise "Idoc keys must be keywords or strings"
-                                     {:key k}))
+                              (raise
+                                "Idoc keys must be keywords or strings"
+                                {:key k}))
                             (when (identical? v :json/null)
-                              (raise "Literal :json/null is reserved" {:key k}))
+                              (raise
+                                "Literal :json/null is reserved" {:key k}))
                             (when (and (sequential? v) (not (vector? v)))
-                              (raise "Lists are not valid idoc values; use vectors"
-                                     {:key k}))
+                              (raise
+                                "Lists are not valid idoc values; use vectors"
+                                {:key k}))
                             (let [v' (walk v next-depth)]
                               (if (identical? v v')
                                 m
@@ -589,13 +594,15 @@
                    (string? selector)  [selector]
                    (vector? selector)  selector
                    :else
-                   (raise "Idoc path selector must be a keyword, string, or vector"
-                          {:key k :selector selector}))]
+                   (raise
+                     "Idoc path selector must be a keyword, string, or vector"
+                     {:key k :selector selector}))]
     (doseq [seg segments]
       (when-not (or (keyword? seg) (string? seg)
                     (and (integer? seg) (not (neg? ^long seg))))
-        (raise "Idoc path selector segments must be keywords, strings, or non-negative integers"
-               {:key k :selector selector :segment seg})))
+        (raise
+          "Idoc path selector segments must be keywords, strings, or non-negative integers"
+          {:key k :selector selector :segment seg})))
     segments))
 
 (defn- normalize-selector
@@ -624,12 +631,12 @@
   (loop [prefix (seq prefix)
          path   (seq path)]
     (cond
-      (nil? prefix) true
-      (nil? path)   false
+      (nil? prefix)                   true
+      (nil? path)                     false
       (= (first prefix) (first path)) (recur (next prefix) (next path))
       (and (integer? (first path)) (not (integer? (first prefix))))
       (recur prefix (next path))
-      :else false)))
+      :else                           false)))
 
 (declare decode-path)
 
@@ -677,11 +684,14 @@
                 (let [start idx1
                       next  (long (or (str/index-of path "/" start) len))
                       seg   (subs path (int start) (int next))]
-                  (recur next (conj out (if-let [position
-                                                (when (re-matches #"#(?:0|[1-9][0-9]*)" seg)
-                                                  (parse-long (subs seg 1)))]
-                                         position
-                                         (decode-string-seg seg)))))))))))))
+                  (recur next
+                         (conj out
+                               (if-let [position
+                                        (when (re-matches #"#(?:0|[1-9][0-9]*)"
+                                                          seg)
+                                          (parse-long (subs seg 1)))]
+                                 position
+                                 (decode-string-seg seg)))))))))))))
 
 ;; value typing for index encoding
 
@@ -719,12 +729,14 @@
            (walk [acc node ^String path]
              (cond
                (nil? node)    acc
-               (map? node)    (reduce-kv (fn [a k v]
-                                           (walk a v (append-path-seg path k)))
-                                         acc node)
-               (vector? node) (reduce-kv (fn [a k v]
-                                          (walk a v (append-path-seg path k)))
-                                        acc node)
+               (map? node)    (reduce-kv
+                                (fn [a k v]
+                                  (walk a v (append-path-seg path k)))
+                                acc node)
+               (vector? node) (reduce-kv
+                                (fn [a k v]
+                                  (walk a v (append-path-seg path k)))
+                                acc node)
                :else          (add-leaf acc path node)))]
      (persistent! (walk (transient {}) doc (encode-path path0))))))
 
@@ -735,13 +747,14 @@
 
     (map? node)
     (reduce-kv (fn [a k v]
-                 (collect-path-values! a v (append-path-seg path k)
-                                       path-filter))
+                 (collect-path-values!
+                   a v (append-path-seg path k) path-filter))
                acc node)
 
     (vector? node)
     (reduce-kv (fn [a k v]
-                 (collect-path-values! a v (append-path-seg path k) path-filter))
+                 (collect-path-values!
+                   a v (append-path-seg path k) path-filter))
                acc node)
 
     :else
@@ -775,12 +788,14 @@
            (collect! [^HashMap acc node ^String path]
              (cond
                (nil? node)    acc
-               (map? node)    (reduce-kv (fn [a k v]
-                                           (collect! a v (append-path-seg path k)))
-                                         acc node)
-               (vector? node) (reduce-kv (fn [a k v]
-                                          (collect! a v (append-path-seg path k)))
-                                        acc node)
+               (map? node)    (reduce-kv
+                                (fn [a k v]
+                                  (collect! a v (append-path-seg path k)))
+                                acc node)
+               (vector? node) (reduce-kv
+                                (fn [a k v]
+                                  (collect! a v (append-path-seg path k)))
+                                acc node)
                :else          (add-leaf acc path node)))
            (walk [old new ^String path ^HashMap acc-old ^HashMap acc-new]
              (cond
@@ -892,38 +907,40 @@
   [lmdb {:keys [domain format] :as opts}]
   (let [[doc-ref-dbi doc-index-dbi path-dict-dbi]
         (open-dbis lmdb domain)
-        format                         (or format default-format)
-        path-filter                    (compile-path-filter format opts)
-        max-path                       (init-paths lmdb path-dict-dbi)
+        format      (or format default-format)
+        path-filter (compile-path-filter format opts)
+        max-path    (init-paths lmdb path-dict-dbi)
+
         [max-doc doc-refs all-doc-ids] (init-doc-refs lmdb doc-ref-dbi)
-        path-cache                     (ConcurrentHashMap.)
-        path-seg-cache                 (ConcurrentHashMap.)
-        pattern-cache                  (LRUCache. (int c/idoc-pattern-cache-size))
-        path-trie                      (new-path-trie)
-        paths-loaded                   (AtomicBoolean. false)
-        paths-lock                     (Object.)
-        range-cache                    (LRUCache. (int c/idoc-range-cache-size))
-        index-version                  (AtomicLong. 0)]
+
+        path-cache     (ConcurrentHashMap.)
+        path-seg-cache (ConcurrentHashMap.)
+        pattern-cache  (LRUCache. (int c/idoc-pattern-cache-size))
+        path-trie      (new-path-trie)
+        paths-loaded   (AtomicBoolean. false)
+        paths-lock     (Object.)
+        range-cache    (LRUCache. (int c/idoc-range-cache-size))
+        index-version  (AtomicLong. 0)]
     (->IdocIndex lmdb
-                domain
-                format
-                path-filter
-                doc-ref-dbi
-                doc-index-dbi
-                path-dict-dbi
-                doc-refs
-                all-doc-ids
-                (ReentrantReadWriteLock.)
-                (AtomicInteger. max-doc)
-                (AtomicInteger. max-path)
-                path-cache
-                path-seg-cache
-                pattern-cache
-                path-trie
-                paths-loaded
-                paths-lock
-                range-cache
-                index-version)))
+                 domain
+                 format
+                 path-filter
+                 doc-ref-dbi
+                 doc-index-dbi
+                 path-dict-dbi
+                 doc-refs
+                 all-doc-ids
+                 (ReentrantReadWriteLock.)
+                 (AtomicInteger. max-doc)
+                 (AtomicInteger. max-path)
+                 path-cache
+                 path-seg-cache
+                 pattern-cache
+                 path-trie
+                 paths-loaded
+                 paths-lock
+                 range-cache
+                 index-version)))
 
 (defn transfer
   [^IdocIndex old lmdb]
@@ -997,18 +1014,19 @@
 
 (defn ids-iterate-doc-refs
   [^IdocIndex index ids f]
-  (let [batch-ids  (FastList.)
-        flush!     (fn []
-                     (when-not (.isEmpty batch-ids)
-                       (let [^FastList batch-refs
-                             (doc-refs-by-ids index batch-ids)]
-                         (loop [i 0
-                                n (.size batch-refs)]
-                           (when (< i n)
-                             (f (.get batch-refs i)
-                                (.get batch-refs (unchecked-inc-int i)))
-                             (recur (unchecked-add-int i 2) n)))
-                         (.clear batch-ids))))]
+  (let [batch-ids (FastList.)
+        flush!
+        (fn []
+          (when-not (.isEmpty batch-ids)
+            (let [^FastList batch-refs
+                  (doc-refs-by-ids index batch-ids)]
+              (loop [i 0
+                     n (.size batch-refs)]
+                (when (< i n)
+                  (f (.get batch-refs i)
+                     (.get batch-refs (unchecked-inc-int i)))
+                  (recur (unchecked-add-int i 2) n)))
+              (.clear batch-ids))))]
     (ids-iterate
       ids
       (fn [doc-id]
@@ -1051,9 +1069,9 @@
     (when-not (.get loaded)
       (locking (.-paths-lock index)
         (when-not (.get loaded)
-          (let [lmdb       (.-lmdb index)
-                path-dbi   (.-path-dict-dbi index)
-                ^ConcurrentHashMap seg-cache  (.-path-seg-cache index)]
+          (let [lmdb                         (.-lmdb index)
+                path-dbi                     (.-path-dict-dbi index)
+                ^ConcurrentHashMap seg-cache (.-path-seg-cache index)]
             (visit lmdb path-dbi
                    (fn [kv]
                      (let [p    (b/read-buffer (l/k kv) :string)
@@ -1287,12 +1305,12 @@
   ([^IdocIndex index ^FastList txs ^FastList state-actions
     ^HashMap pending-paths ^HashMap pending-doc-ids docs check-exist?]
    (when (seq docs)
-     (let [lmdb        (.-lmdb index)
-           index-dbi   (.-doc-index-dbi index)
-           doc-ref-dbi (.-doc-ref-dbi index)
+     (let [lmdb            (.-lmdb index)
+           index-dbi       (.-doc-index-dbi index)
+           doc-ref-dbi     (.-doc-ref-dbi index)
            doc-ref-entries (when check-exist?
                              (remote-doc-ref-entries lmdb doc-ref-dbi docs))
-           idx->ids    (HashMap.)]
+           idx->ids        (HashMap.)]
        (doseq [[doc-ref doc] docs]
          (when-not (and check-exist?
                         (or (pending-doc-entry pending-doc-ids doc-ref)
@@ -1304,8 +1322,8 @@
              (when pending-doc-ids
                (.put pending-doc-ids doc-ref doc-id))
              (add-state-action! state-actions [index :add-doc doc-id doc-ref])
-             (doseq [[path values] (doc->path-values-mutable doc []
-                                                             (.-path-filter index))
+             (doseq [[path values] (doc->path-values-mutable
+                                     doc [] (.-path-filter index))
                      :let          [pid (ensure-path-id index path txs
                                                         state-actions
                                                         pending-paths)]]
@@ -1425,7 +1443,7 @@
              doc-ids           [doc-id]
              ^Set empty-set    (Collections/emptySet)
              [old-map new-map] (diff-path-values old-doc new-doc []
-                                                  (.-path-filter index))]
+                                                 (.-path-filter index))]
          (when-not (= old-ref new-ref)
            (.add txs (l/kv-tx :del doc-ref-dbi stored-old-ref :data))
            (.add txs (l/kv-tx :put doc-ref-dbi new-ref doc-id :data :int))
@@ -1452,7 +1470,8 @@
              (doseq [v new-vals]
                (when-not (.contains old-vals v)
                  (let [idx (indexable-key pid v)]
-                   (.add txs (l/kv-tx :put index-dbi idx doc-id :avg :int)))))))
+                   (.add txs
+                         (l/kv-tx :put index-dbi idx doc-id :avg :int)))))))
          (when (< tx-count (.size txs))
            (add-state-action! state-actions [index :invalidate]))
          :doc-updated))
@@ -1540,10 +1559,10 @@
              doc-ids        [doc-id]
              ^Set empty-set (Collections/emptySet)
              paths          (or paths [])
-             old-map        (patch-path-values-mutable old-doc paths
-                                                        (.-path-filter index))
-             new-map        (patch-path-values-mutable new-doc paths
-                                                        (.-path-filter index))]
+             old-map        (patch-path-values-mutable
+                              old-doc paths (.-path-filter index))
+             new-map        (patch-path-values-mutable
+                              new-doc paths (.-path-filter index))]
          (when-not (= old-ref new-ref)
            (.add txs (l/kv-tx :del doc-ref-dbi stored-old-ref :data))
            (.add txs (l/kv-tx :put doc-ref-dbi new-ref doc-id :data :int))
@@ -1723,17 +1742,20 @@
                               (cond
                                 (or (map? node) (vector? node))
                                 (boolean
-                                  (some (fn [[ck cv]]
-                                          (match-depth
-                                            cv
-                                            (conj path (normalize-seg format ck))))
-                                        (child-entries node)))
+                                  (some
+                                    (fn [[ck cv]]
+                                      (match-depth
+                                        cv
+                                        (conj path (normalize-seg format ck))))
+                                    (child-entries node)))
 
                                 :else false)))]
                   (match-depth doc (or ctx-path [])))
 
                 (integer? k')
-                (and (vector? doc) (<= 0 ^long k') (< ^long k' (long (count doc)))
+                (and (vector? doc)
+                     (<= 0 ^long k')
+                     (< ^long k' (long (count doc)))
                      (doc-matches* format (nth doc k') v
                                    (conj (or ctx-path []) k')))
 
@@ -2003,12 +2025,13 @@
             lo-ids          (when (some? lo) (ids-for-eq index path lo))
             hi-ids          (when (some? hi) (ids-for-eq index path hi))]
         (cond
-          (and lo-ids hi-ids) (do
-                                (.or ^RoaringBitmap lo-ids ^RoaringBitmap hi-ids)
-                                lo-ids)
-          lo-ids              lo-ids
-          hi-ids              hi-ids
-          :else               (RoaringBitmap.))))))
+          (and lo-ids hi-ids)
+          (do
+            (.or ^RoaringBitmap lo-ids ^RoaringBitmap hi-ids)
+            lo-ids)
+          lo-ids lo-ids
+          hi-ids hi-ids
+          :else  (RoaringBitmap.))))))
 
 (defn- all-doc-ids
   [^IdocIndex index]

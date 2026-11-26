@@ -224,25 +224,26 @@
   Two Java List sizes have a product that fits in a long."
   ^long [left right check!]
   (let [^List a (:tuples left) ^List b (:tuples right)
-        common (qu/intersect-keys (:attrs left) (:attrs right))]
+        common  (qu/intersect-keys (:attrs left) (:attrs right))]
     (cond
       (or (nil? a) (nil? b)) 0
-      (empty? common) (* (long (.size a)) (long (.size b)))
+      (empty? common)        (* (long (.size a)) (long (.size b)))
       :else
       (let [[small large small-attrs large-attrs]
-            (if (< (.size a) (.size b)) [a b (:attrs left) (:attrs right)]
-                [b a (:attrs right) (:attrs left)])
-            build (first (tuple-key-fns small-attrs common))
-            lookup (second (tuple-key-fns large-attrs common))
+            (if (< (.size a) (.size b))
+              [a b (:attrs left) (:attrs right)]
+              [b a (:attrs right) (:attrs left)])
+            build      (first (tuple-key-fns small-attrs common))
+            lookup     (second (tuple-key-fns large-attrs common))
             ^Map index (hash-tuples build small)]
         (loop [i 0 rows 0]
           (check!)
           (if (= i (.size ^List large))
             rows
-            (let [bucket (.get index (lookup (.get ^List large i)))
-                  matches (long (cond (nil? bucket) 0
+            (let [bucket  (.get index (lookup (.get ^List large i)))
+                  matches (long (cond (nil? bucket)     0
                                       (u/array? bucket) 1
-                                      :else (.size ^List bucket)))]
+                                      :else             (.size ^List bucket)))]
               (recur (inc i) (+ rows matches)))))))))
 
 (defn- allocation-bytes
@@ -265,18 +266,20 @@
   multiplicity rather than the Cartesian upper bound for an equijoin."
   [left right {:keys [check! reserve! retain! release!]}]
   (check!)
-  (let [left (checked-relation left check!) right (checked-relation right check!)
-        n (long (if-let [^List xs (:tuples left)] (.size xs) 0))
-        m (long (if-let [^List xs (:tuples right)] (.size xs) 0))
-        width (+ (count (:attrs left)) (count (:attrs right)))
-        workspace (reserve! 0
-                            (allocation-bytes (+ 4096 (* 128 width))
-                                              (min n m) (+ 512 (* 32 width))))
-        retained (volatile! nil) success? (volatile! false)]
+  (let [left      (checked-relation left check!)
+        right     (checked-relation right check!)
+        n         (long (if-let [^List xs (:tuples left)] (.size xs) 0))
+        m         (long (if-let [^List xs (:tuples right)] (.size xs) 0))
+        width     (+ (count (:attrs left)) (count (:attrs right)))
+        workspace (reserve!
+                    0 (allocation-bytes (+ 4096 (* 128 width))
+                                        (min n m) (+ 512 (* 32 width))))
+        retained  (volatile! nil) success? (volatile! false)]
     (try
       (let [rows (hash-join-row-count left right check!)]
-        (vreset! retained (reserve! rows (allocation-bytes (+ 2048 (* 128 width))
-                                                         rows (+ 96 (* 16 width)))))
+        (vreset! retained (reserve!
+                            rows (allocation-bytes (+ 2048 (* 128 width))
+                                                   rows (+ 96 (* 16 width)))))
         (let [result (hash-join left right)]
           (check!)
           (retain! @retained)
@@ -288,22 +291,23 @@
 
 (defn hash-join-into
   [rel1 rel2 sink]
-  (let [tuples1      ^List (:tuples rel1)
-        tuples2      ^List (:tuples rel2)
-        attrs1       (:attrs rel1)
-        attrs2       (:attrs rel2)
-        common-attrs (qu/intersect-keys attrs1 attrs2)
-        keep-attrs1  (attr-keys attrs1)
-        keep-attrs2  (diff-keys keep-attrs1 (attr-keys attrs2))
-        keep-idxs1   (int-array (sort (vals attrs1)))
-        keep-idxs2   (int-array (->Eduction (map attrs2) keep-attrs2))
+  (let [tuples1                  ^List (:tuples rel1)
+        tuples2                  ^List (:tuples rel2)
+        attrs1                   (:attrs rel1)
+        attrs2                   (:attrs rel2)
+        common-attrs             (qu/intersect-keys attrs1 attrs2)
+        keep-attrs1              (attr-keys attrs1)
+        keep-attrs2              (diff-keys keep-attrs1 (attr-keys attrs2))
+        keep-idxs1               (int-array (sort (vals attrs1)))
+        keep-idxs2               (int-array
+                                   (->Eduction (map attrs2) keep-attrs2))
         [key-fn1 lookup-key-fn1] (tuple-key-fns attrs1 common-attrs)
         [key-fn2 lookup-key-fn2] (tuple-key-fns attrs2 common-attrs)]
     (when (and tuples1 tuples2)
       (if (< (.size tuples1) (.size tuples2))
         (let [^LongObjectHashMap lhash (when (== 1 (count common-attrs))
                                          (hash-long-tuples key-fn1 tuples1))
-              ^Map hash            (when-not lhash
+              ^Map hash                (when-not lhash
                                          (hash-tuples key-fn1 tuples1))]
           (dotimes [i (.size tuples2)]
             (let [^objects tuple2 (.get tuples2 i)
@@ -321,7 +325,7 @@
                                            tuple2 keep-idxs2)))))))))
         (let [^LongObjectHashMap lhash (when (== 1 (count common-attrs))
                                          (hash-long-tuples key-fn2 tuples2))
-              ^Map hash            (when-not lhash
+              ^Map hash                (when-not lhash
                                          (hash-tuples key-fn2 tuples2))]
           (dotimes [i (.size tuples1)]
             (let [^objects tuple1 (.get tuples1 i)
@@ -502,11 +506,11 @@
   "OR the hash-side value sets into per-anchor groups. Returns
    `[groups total-output]`, where `total-output` is a one-element long array."
   [scan-tuples adjacency scan-key-fn anchor-idx roaring? domain-size]
-  (let [^List scan-tuples scan-tuples
-        ^Map adjacency adjacency
-        anchor-idx (long anchor-idx)
-        domain-size (long domain-size)
-        ^Map groups (QueryKey$KeyMap.)
+  (let [^List scan-tuples   scan-tuples
+        ^Map adjacency      adjacency
+        anchor-idx          (long anchor-idx)
+        domain-size         (long domain-size)
+        ^Map groups         (QueryKey$KeyMap.)
         ^longs total-output (long-array 1)]
     ;; Composition becomes an OR of complete value sets instead of one
     ;; hash-set insertion for every proof pair.
@@ -514,8 +518,8 @@
       (let [^objects tuple (.get scan-tuples i)
             values         (.get adjacency (scan-key-fn tuple))]
         (when values
-          (let [anchor        (aget tuple anchor-idx)
-                known         (.get groups anchor)]
+          (let [anchor (aget tuple anchor-idx)
+                known  (.get groups anchor)]
             (if known
               (when (< (composition-bitmap-cardinality roaring? known)
                        domain-size)
@@ -831,15 +835,17 @@
   workspace. Hook ownership follows hash-join-bounded."
   [left right {:keys [check! reserve! retain! release!]}]
   (check!)
-  (let [n (.size ^List (:tuples left)) m (.size ^List (:tuples right))
-        width (+ (count (:attrs left)) (count (:attrs right)))
-        workspace (reserve! 0
-                            (allocation-bytes (+ 4096 (* 128 width))
-                                              m (+ 512 (* 32 width))))
-        retained (volatile! nil) success? (volatile! false)]
+  (let [n         (.size ^List (:tuples left))
+        m         (.size ^List (:tuples right))
+        width     (+ (count (:attrs left)) (count (:attrs right)))
+        workspace (reserve! 0 (allocation-bytes (+ 4096 (* 128 width))
+                                                m (+ 512 (* 32 width))))
+        retained  (volatile! nil) success? (volatile! false)]
     (try
-      (vreset! retained (reserve! n (allocation-bytes (+ 2048 (* 128 width)) n 16)))
-      (let [result (subtract-rel (checked-relation left check!) (checked-relation right check!))]
+      (vreset! retained
+               (reserve! n (allocation-bytes (+ 2048 (* 128 width)) n 16)))
+      (let [result (subtract-rel (checked-relation left check!)
+                                 (checked-relation right check!))]
         (check!)
         (retain! @retained)
         (vreset! success? true)

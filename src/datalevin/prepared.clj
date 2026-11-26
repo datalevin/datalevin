@@ -1,5 +1,12 @@
+;;
 ;; Copyright (c) Huahai Yang. All rights reserved.
-;; Distributed under the Eclipse Public License 2.0.
+;; The use and distribution terms for this software are covered by the
+;; Eclipse Public License 2.0 (https://opensource.org/license/epl-2-0)
+;; which can be found in the file LICENSE at the root of this distribution.
+;; By using this software in any fashion, you are agreeing to be bound by
+;; the terms of this license.
+;; You must not remove this notice, or any other, from this software.
+;;
 (ns ^:no-doc datalevin.prepared
   "Reusable operations. A preparation owns metadata, never a transaction
   or a borrowed buffer."
@@ -22,8 +29,7 @@
   (invoke [_ input tx-meta] (run input tx-meta))
   (applyTo [this args] (clojure.lang.AFn/applyToHelper this args)))
 
-(defn prepared-write [run scope-run]
-  (PreparedWrite. run scope-run))
+(defn prepared-write [run scope-run] (PreparedWrite. run scope-run))
 
 (defn execute
   "Execute a prepared operation with its key, entity identifier or query inputs.
@@ -54,7 +60,8 @@
   ^LinkedHashMap []
   (LinkedHashMap. 16 0.75 true))
 
-(defn remember! [^LinkedHashMap cache id value]
+(defn remember!
+  [^LinkedHashMap cache id value]
   (.put cache id value)
   (when (> (.size cache) max-handles)
     (let [iterator (.iterator (.keySet cache))]

@@ -100,17 +100,19 @@
   [env-dir]
   (let [marker-path (ha-snapshot-install-marker-path env-dir)]
     (when (u/file-exists marker-path)
-      (let [marker (try
-                     (edn/read-string (slurp marker-path))
-                     (catch Exception e
-                       (raise "HA snapshot install marker is unreadable"
-                                e
-                                {:error :ha/follower-snapshot-install-marker-invalid
-                                 :env-dir env-dir
-                                 :marker-path marker-path})))
+      (let [marker
+            (try
+              (edn/read-string (slurp marker-path))
+              (catch Exception e
+                (raise
+                  "HA snapshot install marker is unreadable"
+                  e
+                  {:error       :ha/follower-snapshot-install-marker-invalid
+                   :env-dir     env-dir
+                   :marker-path marker-path})))
             backup-dir (:backup-dir marker)
-            stage (:stage marker)
-            stage-dir (:stage-dir marker)]
+            stage      (:stage marker)
+            stage-dir  (:stage-dir marker)]
         (when-not (and (map? marker)
                        (string? backup-dir)
                        (not (s/blank? backup-dir))
@@ -118,11 +120,12 @@
                            (and (string? stage-dir)
                                 (not (s/blank? stage-dir))))
                        (keyword? stage))
-          (raise "HA snapshot install marker is invalid"
-                   {:error :ha/follower-snapshot-install-marker-invalid
-                    :env-dir env-dir
-                    :marker-path marker-path
-                    :marker marker}))
+          (raise
+            "HA snapshot install marker is invalid"
+            {:error       :ha/follower-snapshot-install-marker-invalid
+             :env-dir     env-dir
+             :marker-path marker-path
+             :marker      marker}))
         (assoc marker :marker-path marker-path)))))
 
 (defn write-ha-snapshot-install-marker!
@@ -171,11 +174,12 @@
           (try
             (move-path! displaced-dir env-dir)
             (catch Exception rollback-e
-              (log/error rollback-e
-                         "HA snapshot install restore failed to roll back displaced store"
-                         {:env-dir env-dir
-                          :backup-dir backup-dir
-                          :displaced-dir displaced-dir}))))
+              (log/error
+                rollback-e
+                "HA snapshot install restore failed to roll back displaced store"
+                {:env-dir       env-dir
+                 :backup-dir    backup-dir
+                 :displaced-dir displaced-dir}))))
         (throw e)))))
 
 (defn- recover-ha-snapshot-install-from-backup!
@@ -184,9 +188,9 @@
     (u/file-exists backup-dir)
     (do
       (log/warn log-message
-                {:env-dir env-dir
+                {:env-dir    env-dir
                  :backup-dir backup-dir
-                 :stage stage})
+                 :stage      stage})
       (delete-ha-snapshot-install-stage-dir! marker)
       (restore-ha-snapshot-install-backup! env-dir backup-dir)
       (delete-ha-snapshot-install-marker! env-dir)
@@ -194,20 +198,22 @@
 
     (u/file-exists env-dir)
     (do
-      (log/warn "Completing HA snapshot install recovery after backup was already restored"
-                {:env-dir env-dir
-                 :backup-dir backup-dir
-                 :stage stage})
+      (log/warn
+        "Completing HA snapshot install recovery after backup was already restored"
+        {:env-dir    env-dir
+         :backup-dir backup-dir
+         :stage      stage})
       (delete-ha-snapshot-install-stage-dir! marker)
       (delete-ha-snapshot-install-marker! env-dir)
       marker)
 
     :else
-    (raise "HA snapshot install backup is missing during recovery"
-             {:error :ha/follower-snapshot-install-recovery-failed
-              :env-dir env-dir
-              :backup-dir backup-dir
-              :stage stage})))
+    (raise
+      "HA snapshot install backup is missing during recovery"
+      {:error      :ha/follower-snapshot-install-recovery-failed
+       :env-dir    env-dir
+       :backup-dir backup-dir
+       :stage      stage})))
 
 (defn recover-ha-local-snapshot-install!
   [env-dir]
@@ -218,10 +224,11 @@
       (cond
         (u/file-exists backup-dir)
         (do
-          (log/warn "Recovering HA snapshot install from staged backup"
-                    {:env-dir env-dir
-                     :backup-dir backup-dir
-                     :stage stage})
+          (log/warn
+            "Recovering HA snapshot install from staged backup"
+            {:env-dir    env-dir
+             :backup-dir backup-dir
+             :stage      stage})
           (delete-ha-snapshot-install-stage-dir! marker)
           (restore-ha-snapshot-install-backup! env-dir backup-dir)
           (delete-ha-snapshot-install-marker! env-dir)
@@ -234,20 +241,22 @@
           marker)
 
         :else
-        (raise "HA snapshot install marker has no recoverable store"
-                 {:error :ha/follower-snapshot-install-recovery-failed
-                  :env-dir env-dir
-                  :backup-dir backup-dir
-                  :stage stage}))
+        (raise
+          "HA snapshot install marker has no recoverable store"
+          {:error      :ha/follower-snapshot-install-recovery-failed
+           :env-dir    env-dir
+           :backup-dir backup-dir
+           :stage      stage}))
 
       :backup-moving
       (cond
         (u/file-exists backup-dir)
         (do
-          (log/warn "Recovering HA snapshot install while backup move was in progress"
-                    {:env-dir env-dir
-                     :backup-dir backup-dir
-                     :stage stage})
+          (log/warn
+            "Recovering HA snapshot install while backup move was in progress"
+            {:env-dir    env-dir
+             :backup-dir backup-dir
+             :stage      stage})
           (delete-ha-snapshot-install-stage-dir! marker)
           (restore-ha-snapshot-install-backup! env-dir backup-dir)
           (delete-ha-snapshot-install-marker! env-dir)
@@ -260,28 +269,30 @@
           marker)
 
         :else
-        (raise "HA snapshot install marker has no recoverable store"
-                 {:error :ha/follower-snapshot-install-recovery-failed
-                  :env-dir env-dir
-                  :backup-dir backup-dir
-                  :stage stage}))
+        (raise
+          "HA snapshot install marker has no recoverable store"
+          {:error      :ha/follower-snapshot-install-recovery-failed
+           :env-dir    env-dir
+           :backup-dir backup-dir
+           :stage      stage}))
 
       :backup-moved
       (recover-ha-snapshot-install-from-backup!
-       env-dir
-       marker
-       "Recovering HA snapshot install after interrupted store swap")
+        env-dir
+        marker
+        "Recovering HA snapshot install after interrupted store swap")
 
       :snapshot-staged
       (recover-ha-snapshot-install-from-backup!
-       env-dir
-       marker
-       "Recovering HA snapshot install after interrupted staged snapshot")
+        env-dir
+        marker
+        "Recovering HA snapshot install after interrupted staged snapshot")
 
-      (raise "HA snapshot install marker has an unsupported stage"
-               {:error :ha/follower-snapshot-install-marker-invalid
-                :env-dir env-dir
-                :marker marker}))))
+      (raise
+        "HA snapshot install marker has an unsupported stage"
+        {:error   :ha/follower-snapshot-install-marker-invalid
+         :env-dir env-dir
+         :marker  marker}))))
 
 (defn recover-ha-local-store-dir-if-needed!
   [env-dir]
@@ -301,7 +312,7 @@
   ;; HA store swaps must also retire write-side wrappers that share the same
   ;; LMDB env; leaving them live can poison subsequent reader creation after a
   ;; snapshot install or local reopen.
-  (let [stores [(:wstore m) (:store m)]
+  (let [stores         [(:wstore m) (:store m)]
         datalog-owner? (or (:wdt-db m) (:dt-db m)
                            (some #(instance? IStore %) stores))]
     (doseq [database [(:wdt-db m) (:dt-db m)]]
@@ -319,20 +330,20 @@
   [m]
   (let [store (:store m)]
     (if (instance? IStore store)
-      (let [lmdb          (kv/raw-lmdb
-                           (if (instance? Store store)
-                             (.-lmdb ^Store store)
-                             store))
-            info          {:max-eid       (i/init-max-eid store)
-                           :max-tx        (long
-                                           (or (i/get-value lmdb c/meta :max-tx
-                                                            :attr :long)
-                                               (i/max-tx store)))
-                           :last-modified (long
-                                           (or (i/get-value lmdb c/meta
-                                                            :last-modified
-                                                            :attr :long)
-                                               (i/last-modified store)))}]
+      (let [lmdb (kv/raw-lmdb
+                            (if (instance? Store store)
+                              (.-lmdb ^Store store)
+                              store))
+            info {:max-eid       (i/init-max-eid store)
+                  :max-tx        (long
+                                   (or (i/get-value lmdb c/meta :max-tx
+                                                    :attr :long)
+                                       (i/max-tx store)))
+                  :last-modified (long
+                                   (or (i/get-value lmdb c/meta
+                                                    :last-modified
+                                                    :attr :long)
+                                       (i/last-modified store)))}]
         (assoc m :dt-db (db/new-db store info)))
       m)))
 

@@ -23,14 +23,15 @@
 
 (declare discover-plans)
 
-(deftype AVECursor
-    [db attr reverse? start-value ^long batch-size max-candidates state closed?]
+(deftype AVECursor [db attr reverse? start-value ^long batch-size
+                    max-candidates state closed?]
 
   access/IAccessCursor
   (-next-batch [_]
     (if @closed?
       (access/->AccessBatch (FastList.) nil true)
       (let [{:keys [frontier emitted]} @state
+
             cursor       frontier
             continuation (:continuation cursor)
             cursor-v     (:key continuation)
@@ -53,13 +54,14 @@
                 (db/-seek-datoms db :ave attr seek-value
                                  nil requested)))
             size         (.size found)
-            start        (long
-                           (loop [i 0]
-                             (if (and (some? cursor-v) (< i size) (< i cursor-n)
-                                      (= cursor-v
-                                         (.-v ^Datom (.get found i))))
-                               (recur (unchecked-inc-int i))
-                               i)))
+            start
+            (long
+              (loop [i 0]
+                (if (and (some? cursor-v) (< i size) (< i cursor-n)
+                         (= cursor-v
+                            (.-v ^Datom (.get found i))))
+                  (recur (unchecked-inc-int i))
+                  i)))
             end          (long (min size (+ start page-size)))
             boundary     (when (< start end)
                            (.-v ^Datom (.get found (dec end))))
@@ -113,6 +115,7 @@
 
   (-open-access [_ path _demand _bounds work source]
     (let [{:keys [db attr direction start-value batch-size]} (:options path)
+
           db             (or source db)
           requested-size (long (or (:sample-size work)
                                    (:batch-size work)
@@ -163,18 +166,20 @@
   ;; Pull may be deferred until after selection only when ordering reads
   ;; ordinary projected values. Its pattern must also be available without
   ;; evaluating the residual where clauses.
-  (and (every? #(or (instance? Variable %)
-                   (and (dp/pull? %)
-                        (let [pattern (:pattern %)]
-                          (or (instance? Constant pattern)
-                              (contains? @input-values (:symbol pattern))))))
-               find-elements)
-       (every? (fn [order-var]
-                 (instance? Variable
-                            (first (filter #(= order-var
-                                                (first (dp/-find-vars %)))
-                                           find-elements))))
-               (take-nth 2 order))))
+  (and (every?
+         #(or (instance? Variable %)
+              (and (dp/pull? %)
+                   (let [pattern (:pattern %)]
+                     (or (instance? Constant pattern)
+                         (contains? @input-values (:symbol pattern))))))
+         find-elements)
+       (every?
+         (fn [order-var]
+           (instance? Variable
+                      (first (filter #(= order-var
+                                         (first (dp/-find-vars %)))
+                                     find-elements))))
+         (take-nth 2 order))))
 
 (defn- first-order-key
   [order]
@@ -340,14 +345,18 @@
   [source parsed-q demand i clause {:keys [attr entity-var value-var]}]
   (let [range-rows (long (db/-index-range-size source attr nil nil))
         batch-size (min default-batch-size (long (:required-count demand)))
-        rows (min range-rows batch-size)]
+        rows       (min range-rows batch-size)]
     (when (pos? range-rows)
       (access/->AccessPlan
         (access/map->AccessExpr
-          {:method :ave :covers #{clause}
+          {:method            :ave
+           :covers            #{clause}
            :covered-originals #{(nth (:qorig-where parsed-q) i)}
-           :requires #{} :produces #{entity-var value-var}
-           :join-vars #{entity-var} :cols [entity-var value-var] :source '$})
+           :requires          #{}
+           :produces          #{entity-var value-var}
+           :join-vars         #{entity-var}
+           :cols              [entity-var value-var]
+           :source            '$})
         (assoc (ordered-path source attr :asc nil value-var)
                :strategy :unordered-scan
                :ordering nil

@@ -25,8 +25,9 @@
      (if kvs
        (if (next kvs)
          (recur ret (first kvs) (second kvs) (nnext kvs))
-         (throw (IllegalArgumentException.
-                  "assoc expects even number of arguments after map/vector, found odd number")))
+         (throw
+           (IllegalArgumentException.
+             "assoc expects even number of arguments after map/vector, found odd number")))
        ret))))
 
 (defn update

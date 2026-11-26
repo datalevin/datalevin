@@ -29,8 +29,7 @@
    [taoensso.timbre :as log])
   (:import
    [datalevin.interface IStore]
-   [java.util.concurrent TimeUnit]
-))
+   [java.util.concurrent TimeUnit]))
 
 (defn consensus-ha-opts
   [store]
@@ -79,7 +78,8 @@
 (def ^:redef fresh-ha-local-watermark-snapshot
   #'repl/fresh-ha-local-watermark-snapshot)
 (def ^:redef read-ha-snapshot-payload-lsn #'repl/read-ha-snapshot-payload-lsn)
-(def ^:redef read-ha-local-last-applied-lsn #'repl/read-ha-local-last-applied-lsn)
+(def ^:redef read-ha-local-last-applied-lsn
+  #'repl/read-ha-local-last-applied-lsn)
 (def persist-ha-runtime-local-applied-lsn!
   #'repl/persist-ha-runtime-local-applied-lsn!)
 (def ^:private ha-local-last-applied-lsn #'repl/ha-local-last-applied-lsn)
@@ -152,16 +152,18 @@
 
 (defn- ha-fencing-budget-ms
   [m]
-  (let [{:keys [timeout-ms retries retry-delay-ms]} (:ha-fencing-hook m)
-        attempts (inc (long (max 0 (long (or retries 0)))))
-        timeout-ms (long (max 0 (long (or timeout-ms 3000))))
+  (let [{:keys [timeout-ms retries retry-delay-ms]}
+        (:ha-fencing-hook m)
+        attempts       (inc (long (max 0 (long (or retries 0)))))
+        timeout-ms     (long (max 0 (long (or timeout-ms 3000))))
         retry-delay-ms (long (max 0 (long (or retry-delay-ms 1000))))]
+
     (long (+ (* attempts timeout-ms)
              (* (max 0 (dec attempts)) retry-delay-ms)))))
 
 (defn- ha-fencing-retry-after-ms
   [m now-ms]
-  (let [budget-ms (long (ha-fencing-budget-ms m))
+  (let [budget-ms     (long (ha-fencing-budget-ms m))
         started-at-ms (:ha-leader-fencing-started-at-ms m)]
     (when (pos? budget-ms)
       (if (integer? started-at-ms)
@@ -176,14 +178,6 @@
   (cond-> m
     (some? retry-after-ms)
     (assoc :ha-retry-after-ms (long retry-after-ms))))
-
-(defn ^:redef ha-now-ms
-  []
-  (System/currentTimeMillis))
-
-(defn ^:redef ha-now-nanos
-  []
-  (System/nanoTime))
 
 (defn ^:redef maybe-wait-unreachable-leader-before-pre-cas!
   ([m lease]
@@ -225,63 +219,65 @@
   [cmd env timeout-ms]
   (try
     (let [process-builder (ProcessBuilder. ^java.util.List (mapv str cmd))
-          env-map (.environment process-builder)
+          env-map         (.environment process-builder)
+
           _ (doseq [[k v] env]
               (.put env-map (str k) (str v)))
           _ (.redirectErrorStream process-builder true)
-          process (.start process-builder)
+
+          process   (.start process-builder)
           finished? (.waitFor process
                               (long timeout-ms)
                               TimeUnit/MILLISECONDS)]
       (if finished?
-        (let [exit (.exitValue process)
+        (let [exit   (.exitValue process)
               output (try
                        (slurp (.getInputStream process) :encoding "UTF-8")
                        (catch Exception _
                          ""))]
-          {:ok? (zero? exit)
-           :exit exit
+          {:ok?    (zero? exit)
+           :exit   exit
            :output output})
         (do
           (.destroy process)
           (when-not (.waitFor process 200 TimeUnit/MILLISECONDS)
             (.destroyForcibly process))
-          {:ok? false
-           :reason :timeout
+          {:ok?        false
+           :reason     :timeout
            :timeout-ms timeout-ms})))
     (catch Exception e
-      {:ok? false
-       :reason :exception
+      {:ok?     false
+       :reason  :exception
        :message (ex-message e)})))
 
 (defn ^:redef run-ha-fencing-hook
   [db-name m observed-lease]
   (if (bootstrap-empty-lease? observed-lease)
-    {:ok? true
+    {:ok?      true
      :skipped? true
-     :reason :bootstrap-empty-lease}
+     :reason   :bootstrap-empty-lease}
     (let [{:keys [cmd timeout-ms retries retry-delay-ms]} (:ha-fencing-hook m)]
       (if-not (and (vector? cmd) (seq cmd))
-        {:ok? false
+        {:ok?    false
          :reason :fencing-hook-unconfigured}
-        (let [observed-term (lease/observed-term observed-lease)
-              candidate-term (lease/next-term observed-lease)
-              candidate-id (:ha-node-id m)
-              fence-op-id (str db-name ":" observed-term ":" candidate-id)
+        (let [observed-term      (lease/observed-term observed-lease)
+              candidate-term     (lease/next-term observed-lease)
+              candidate-id       (:ha-node-id m)
+              fence-op-id        (str db-name ":" observed-term ":" candidate-id)
               fence-shared-op-id (str db-name ":" observed-term)
-              env {"DTLV_DB_NAME" db-name
-                   "DTLV_OLD_LEADER_NODE_ID"
-                   (str (or (:leader-node-id observed-lease) ""))
-                   "DTLV_OLD_LEADER_ENDPOINT"
-                   (str (or (:leader-endpoint observed-lease) ""))
-                   "DTLV_NEW_LEADER_NODE_ID" (str candidate-id)
-                   "DTLV_TERM_CANDIDATE" (str candidate-term)
-                   "DTLV_TERM_OBSERVED" (str observed-term)
-                   "DTLV_FENCE_OP_ID" fence-op-id
-                   "DTLV_FENCE_SHARED_OP_ID" fence-shared-op-id}
-              max-attempts (inc (long (or retries 0)))
-              timeout-ms (long (or timeout-ms 3000))
-              retry-delay-ms (long (or retry-delay-ms 1000))]
+              env                {"DTLV_DB_NAME"            db-name
+                                  "DTLV_OLD_LEADER_NODE_ID"
+                                  (str (or (:leader-node-id observed-lease) ""))
+                                  "DTLV_OLD_LEADER_ENDPOINT"
+                                  (str (or (:leader-endpoint observed-lease) ""))
+                                  "DTLV_NEW_LEADER_NODE_ID" (str candidate-id)
+                                  "DTLV_TERM_CANDIDATE"     (str candidate-term)
+                                  "DTLV_TERM_OBSERVED"      (str observed-term)
+                                  "DTLV_FENCE_OP_ID"        fence-op-id
+                                  "DTLV_FENCE_SHARED_OP_ID" fence-shared-op-id}
+              max-attempts       (inc (long (or retries 0)))
+              timeout-ms         (long (or timeout-ms 3000))
+              retry-delay-ms     (long (or retry-delay-ms 1000))]
           (loop [attempt 1]
             (let [result (run-command-with-timeout cmd env timeout-ms)]
               (if (:ok? result)
@@ -300,40 +296,39 @@
 
 (defn- release-ha-leader-lease!
   [db-name m]
-  (let [authority (:ha-authority m)
-        db-identity (:ha-db-identity m)
+  (let [authority      (:ha-authority m)
+        db-identity    (:ha-db-identity m)
         leader-node-id (:ha-node-id m)
-        term (:ha-authority-term m)]
+        term           (:ha-authority-term m)]
     (cond
       (not (satisfies? ctrl/ILeaseAuthority authority))
-      {:ok? false
+      {:ok?    false
        :reason :authority-unavailable}
 
       (not (integer? leader-node-id))
-      {:ok? false
-       :reason :invalid-leader-node-id
+      {:ok?            false
+       :reason         :invalid-leader-node-id
        :leader-node-id leader-node-id}
 
       (not (integer? term))
-      {:ok? false
+      {:ok?    false
        :reason :invalid-term
-       :term term}
+       :term   term}
 
       :else
       (try
-        (ctrl/release-lease authority
-                            {:db-identity db-identity
-                             :leader-node-id (long leader-node-id)
-                             :term (long term)})
+        (ctrl/release-lease authority {:db-identity    db-identity
+                                       :leader-node-id (long leader-node-id)
+                                       :term           (long term)})
         (catch Exception e
-          {:ok? false
-           :reason :exception
-           :message (ex-message e)
-           :data (ex-data e)
-           :db-name db-name
-           :db-identity db-identity
+          {:ok?            false
+           :reason         :exception
+           :message        (ex-message e)
+           :data           (ex-data e)
+           :db-name        db-name
+           :db-identity    db-identity
            :leader-node-id leader-node-id
-           :term term})))))
+           :term           term})))))
 
 (defn- maybe-complete-ha-leader-fencing
   [m db-name]
@@ -344,33 +339,33 @@
       (let [fence-result (try
                            (run-ha-fencing-hook db-name m observed-lease)
                            (catch Exception e
-                             {:ok? false
-                              :reason :exception
+                             {:ok?     false
+                              :reason  :exception
                               :message (ex-message e)
-                              :data (ex-data e)}))]
+                              :data    (ex-data e)}))]
         (if (:ok? fence-result)
           (-> m
               clear-ha-leader-fencing-state
               (assoc :ha-leader-fencing-last-error nil))
           (do
             (log/warn "HA leader fencing incomplete"
-                      {:db-name db-name
-                       :ha-node-id (:ha-node-id m)
+                      {:db-name           db-name
+                       :ha-node-id        (:ha-node-id m)
                        :ha-authority-term (:ha-authority-term m)
-                       :fence-result fence-result})
+                       :fence-result      fence-result})
             (let [lease-release (release-ha-leader-lease! db-name m)]
               (when-not (and (:ok? lease-release)
                              (true? (:released? lease-release)))
-                (log/warn "HA leader fencing failure could not release authoritative lease"
-                          {:db-name db-name
-                           :ha-node-id (:ha-node-id m)
-                           :ha-authority-term (:ha-authority-term m)
-                           :lease-release lease-release}))
-              (demote-ha-leader db-name m
-                                :fencing-incomplete
-                                {:fence-result fence-result
-                                 :lease-release lease-release}
-                                (ha-now-ms)))))))))
+                (log/warn
+                  "HA leader fencing failure could not release authoritative lease"
+                  {:db-name           db-name
+                   :ha-node-id        (:ha-node-id m)
+                   :ha-authority-term (:ha-authority-term m)
+                   :lease-release     lease-release}))
+              (demote-ha-leader
+                db-name m :fencing-incomplete {:fence-result  fence-result
+                                               :lease-release lease-release}
+                (hu/ha-now-ms)))))))))
 
 (defn ^:redef run-ha-clock-skew-hook
   [db-name m]
@@ -392,41 +387,41 @@
     m
     (let [m0 (repl/refresh-ha-local-watermarks m)]
       (cond-> (if (= :follower (:ha-role m0))
-                (repl/sync-ha-follower-state db-name m0 (ha-now-ms))
+                (repl/sync-ha-follower-state db-name m0 (hu/ha-now-ms))
                 m0)
         :always
         (dissoc repl/ha-local-watermark-snapshot-key)))))
 
 (defn- authority-deps
   []
-  {:demote-ha-leader-fn demote-ha-leader
-   :ha-now-ms-fn ha-now-ms
+  {:demote-ha-leader-fn        demote-ha-leader
+   :ha-now-ms-fn               hu/ha-now-ms
    :observe-authority-state-fn observe-authority-state})
 
 (defn- clock-deps
   []
-  {:demote-ha-leader-fn demote-ha-leader
-   :ha-now-ms-fn ha-now-ms
+  {:demote-ha-leader-fn       demote-ha-leader
+   :ha-now-ms-fn              hu/ha-now-ms
    :run-ha-clock-skew-hook-fn run-ha-clock-skew-hook})
 
 (defn- promotion-deps
   []
-  {:ordered-ha-members-fn ordered-ha-members
-   :ha-now-ms-fn ha-now-ms
-   :ha-demotion-draining?-fn ha-demotion-draining?
+  {:ordered-ha-members-fn                ordered-ha-members
+   :ha-now-ms-fn                         hu/ha-now-ms
+   :ha-demotion-draining?-fn             ha-demotion-draining?
    :maybe-wait-unreachable-leader-before-pre-cas-fn
    maybe-wait-unreachable-leader-before-pre-cas!
-   :maybe-complete-ha-leader-fencing-fn maybe-complete-ha-leader-fencing
-   :fetch-leader-watermark-lsn-fn fetch-leader-watermark-lsn
+   :maybe-complete-ha-leader-fencing-fn  maybe-complete-ha-leader-fencing
+   :fetch-leader-watermark-lsn-fn        fetch-leader-watermark-lsn
    :fresh-ha-promotion-local-last-applied-lsn-fn
    repl/fresh-ha-promotion-local-last-applied-lsn
-   :ha-member-watermarks-fn repl/ha-member-watermarks
+   :ha-member-watermarks-fn              repl/ha-member-watermarks
    :highest-reachable-ha-member-watermark-fn
    repl/highest-reachable-ha-member-watermark
    :normalize-leader-watermark-result-fn normalize-leader-watermark-result
-   :ha-promotion-lag-guard-fn repl/ha-promotion-lag-guard
-   :ha-local-last-applied-lsn-fn ha-local-last-applied-lsn
-   :observe-authority-state-fn observe-authority-state})
+   :ha-promotion-lag-guard-fn            repl/ha-promotion-lag-guard
+   :ha-local-last-applied-lsn-fn         ha-local-last-applied-lsn
+   :observe-authority-state-fn           observe-authority-state})
 
 (defn- refresh-ha-clock-skew-state
   [db-name m]
@@ -447,14 +442,11 @@
   (if (control-result-authority-observation? result)
     (let [observation
           (control-result-authority-observation
-           m
-           local-start-ms
-           local-start-nanos
-           result)
+            m local-start-ms local-start-nanos result)
           {:keys [lease authority-membership-hash
                   db-identity-mismatch? membership-mismatch?]}
           observation
-          now-ms (ha-now-ms)
+          now-ms     (hu/ha-now-ms)
           observed-m (-> m
                          (apply-authority-observation observation now-ms)
                          apply-authority-read-success)]
@@ -463,7 +455,7 @@
         (demote-ha-leader db-name observed-m
                           :db-identity-mismatch
                           {:local-db-identity (:ha-db-identity m)
-                           :authority-lease lease}
+                           :authority-lease   lease}
                           now-ms)
 
         membership-mismatch?
@@ -485,7 +477,8 @@
                           now-ms)))
     (if (:ok? result)
       (let [{:keys [lease version authority-now-ms]} result
-            observed-at-ms (or (:observed-at-ms result) (ha-now-ms))]
+            observed-at-ms
+            (or (:observed-at-ms result) (hu/ha-now-ms))]
         (-> m
             apply-authority-read-success
             (assoc :ha-authority-lease lease
@@ -494,10 +487,10 @@
                    :ha-leader-term (:term lease)
                    :ha-lease-local-deadline-ms
                    (authority-lease-local-deadline-ms
-                    lease authority-now-ms local-start-ms)
+                     lease authority-now-ms local-start-ms)
                    :ha-lease-local-deadline-nanos
                    (authority-lease-local-deadline-nanos
-                    lease authority-now-ms local-start-nanos)
+                     lease authority-now-ms local-start-nanos)
                    :ha-authority-owner-node-id (:leader-node-id lease)
                    :ha-authority-term (:term lease)
                    :ha-lease-until-ms (:lease-until-ms lease)
@@ -506,7 +499,7 @@
       (demote-ha-leader db-name m
                         :renew-failed
                         {:reason (:reason result)}
-                        (ha-now-ms)))))
+                        (hu/ha-now-ms)))))
 
 (defn- renew-ha-leader-state
   [db-name m]
@@ -517,32 +510,31 @@
               m)]
       (if (not= :leader (:ha-role m))
         m
-        (let [local-start-ms (ha-now-ms)
-              local-start-nanos (ha-now-nanos)
-              renew-timeout-ms (ha-renew-timeout-ms
-                                m
-                                local-start-ms
-                                local-start-nanos)
-              term (:ha-leader-term m)]
+        (let [local-start-ms    (hu/ha-now-ms)
+              local-start-nanos (hu/ha-now-nanos)
+              renew-timeout-ms  (ha-renew-timeout-ms
+                                  m local-start-ms local-start-nanos)
+              term              (:ha-leader-term m)]
           (if-not (and (integer? term) (pos? ^long term))
             (demote-ha-leader db-name m :missing-leader-term nil local-start-ms)
             (let [{:keys [result local-start-ms local-start-nanos]}
                   (publisher/renew!
                     m (long (or (:ha-leader-last-applied-lsn m) 0))
                     renew-timeout-ms
-                    {:reuse-ms (long (or (:ha-lease-renew-ms m) c/*ha-lease-renew-ms*))
+                    {:reuse-ms         (long (or (:ha-lease-renew-ms m)
+                                                 c/*ha-lease-renew-ms*))
                      :current-state-fn #(or (repl/*ha-current-state-fn*) m)})]
               (finish-ha-leader-renew
-               db-name
-               m
-               result
-               local-start-ms
-               local-start-nanos))))))))
+                db-name
+                m
+                result
+                local-start-ms
+                local-start-nanos))))))))
 
 (defn- maybe-demote-on-refresh-timeout
   [db-name m now-ms]
   (let [timeout-ms (:ha-lease-timeout-ms m)
-        last-ms (:ha-last-authority-refresh-ms m)]
+        last-ms    (:ha-last-authority-refresh-ms m)]
     (if (and (= :leader (:ha-role m))
              (integer? timeout-ms)
              (pos? ^long timeout-ms)
@@ -557,19 +549,18 @@
   (if-not (:ha-authority m)
     m
     (let [started-demoting? (= :demoting (:ha-role m))
-          m0 (repl/refresh-ha-local-watermarks m)
-          m1 (if (= :leader (:ha-role m0))
-               (try
-                 (renew-ha-leader-state db-name m0)
-                 (catch Exception e
-                   (demote-ha-leader db-name m0
-                                     :renew-exception
-                                     {:message (ex-message e)}
-                                     (ha-now-ms))))
-               (refresh-ha-authority-state db-name m0))
-          m2 (refresh-ha-clock-skew-state db-name m1)
-          m3 (advance-ha-follower-or-candidate db-name m2)
-          end-now-ms (ha-now-ms)]
+          m0                (repl/refresh-ha-local-watermarks m)
+          m1                (if (= :leader (:ha-role m0))
+                              (try
+                                (renew-ha-leader-state db-name m0)
+                                (catch Exception e
+                                  (demote-ha-leader
+                                    db-name m0 :renew-exception
+                                    {:message (ex-message e)} (hu/ha-now-ms))))
+                              (refresh-ha-authority-state db-name m0))
+          m2                (refresh-ha-clock-skew-state db-name m1)
+          m3                (advance-ha-follower-or-candidate db-name m2)
+          end-now-ms        (hu/ha-now-ms)]
       (-> (maybe-demote-on-refresh-timeout db-name m3 end-now-ms)
           (maybe-finish-ha-demotion end-now-ms started-demoting?)
           (dissoc repl/ha-local-watermark-snapshot-key)))))
@@ -695,36 +686,33 @@
     ha-promotion-state-clear-keys
     ha-runtime-loop-clear-keys)))
 
-(defn clear-ha-runtime-state
-  [m]
-  (apply dissoc m ha-runtime-clear-keys))
+(defn clear-ha-runtime-state [m] (apply dissoc m ha-runtime-clear-keys))
 
-(defn ha-write-message?
-  [{:keys [type]}]
-  (cmd/ha-write? type))
+(defn ha-write-message? [{:keys [type]}] (cmd/ha-write? type))
 
 (defn ha-write-admission-error
   [dbs {:keys [type args]}]
   (when (ha-write-message? {:type type})
     (let [db-name (nth args 0 nil)
-          m (and db-name (get dbs db-name))]
+          m       (and db-name (get dbs db-name))]
       (when (and m (:ha-authority m))
-        (let [now-ms (ha-now-ms)
-              role (:ha-role m)
-              local-node-id (:ha-node-id m)
-              owner-node-id (:ha-authority-owner-node-id m)
-              owner-endpoint (or (get-in m [:ha-authority-lease :leader-endpoint])
-                                 (some->> (:ha-members m)
-                                          (filter #(= owner-node-id
-                                                      (:node-id %)))
-                                          first
-                                          :endpoint))
+        (let [now-ms                     (hu/ha-now-ms)
+              role                       (:ha-role m)
+              local-node-id              (:ha-node-id m)
+              owner-node-id              (:ha-authority-owner-node-id m)
+              owner-endpoint
+              (or (get-in m [:ha-authority-lease :leader-endpoint])
+                  (some->> (:ha-members m)
+                           (filter #(= owner-node-id
+                                       (:node-id %)))
+                           first
+                           :endpoint))
               ordered-endpoints
               (into []
                     (comp
-                     (map :endpoint)
-                     (remove nil?)
-                     (remove s/blank?))
+                      (map :endpoint)
+                      (remove nil?)
+                      (remove s/blank?))
                     (ordered-ha-members m))
               retry-endpoints
               (->> (cond-> []
@@ -736,50 +724,50 @@
                    distinct
                    vec)
               common-meta
-              {:db-name db-name
-               :ha-retry-endpoints retry-endpoints
+              {:db-name                          db-name
+               :ha-retry-endpoints               retry-endpoints
                :ha-authoritative-leader-endpoint owner-endpoint
-               :ha-authoritative-leader-node-id owner-node-id}
+               :ha-authoritative-leader-node-id  owner-node-id}
               authority-read-failure
               (when-not (ha-authority-read-fresh? m now-ms)
                 (ha-authority-read-failure-details m now-ms))
-              db-id-mismatch? (true? (:ha-db-identity-mismatch? m))
-              membership-mismatch? (true? (:ha-membership-mismatch? m))
-              lease-until-ms (:ha-lease-until-ms m)
-              lease-local-deadline-ms (:ha-lease-local-deadline-ms m)
+              db-id-mismatch?            (true? (:ha-db-identity-mismatch? m))
+              membership-mismatch?       (true? (:ha-membership-mismatch? m))
+              lease-until-ms             (:ha-lease-until-ms m)
+              lease-local-deadline-ms    (:ha-lease-local-deadline-ms m)
               lease-local-deadline-nanos (:ha-lease-local-deadline-nanos m)
               lease-admission-margin-ms
               (ha-write-admission-lease-margin-ms m)
               lease-admission-margin-nanos
               (ha-write-admission-lease-margin-nanos m)
-              leader-term (:ha-leader-term m)
-              authority-term (:ha-authority-term m)
-              now-nanos (ha-now-nanos)
-              leader-fencing-pending? (true? (:ha-leader-fencing-pending? m))
-              leader-fencing-error (:ha-leader-fencing-last-error m)
+              leader-term                (:ha-leader-term m)
+              authority-term             (:ha-authority-term m)
+              now-nanos                  (hu/ha-now-nanos)
+              leader-fencing-pending?    (true? (:ha-leader-fencing-pending? m))
+              leader-fencing-error       (:ha-leader-fencing-last-error m)
               clock-skew-block-reason
               (ha-clock-skew-promotion-block-reason m now-ms)]
           (cond
             (= role :demoting)
             (assoc-ha-retry-after-ms
               (merge common-meta
-                     {:error :ha/write-rejected
-                      :reason :demoting
-                      :ha-role role
+                     {:error      :ha/write-rejected
+                      :reason     :demoting
+                      :ha-role    role
                       :retryable? true})
               (ha-demotion-retry-after-ms m now-ms))
 
             (not= role :leader)
             (merge common-meta
-                   {:error :ha/write-rejected
-                    :reason :not-leader
-                    :ha-role role
+                   {:error      :ha/write-rejected
+                    :reason     :not-leader
+                    :ha-role    role
                     :retryable? true})
 
             (true? (:ha-clock-skew-paused? m))
             (merge common-meta
-                   {:error :ha/write-rejected
-                    :reason :clock-skew-paused
+                   {:error      :ha/write-rejected
+                    :reason     :clock-skew-paused
                     :ha-clock-skew-last-result
                     (:ha-clock-skew-last-result m)
                     :ha-clock-skew-last-check-ms
@@ -790,8 +778,8 @@
 
             clock-skew-block-reason
             (merge common-meta
-                   {:error :ha/write-rejected
-                    :reason clock-skew-block-reason
+                   {:error      :ha/write-rejected
+                    :reason     clock-skew-block-reason
                     :ha-clock-skew-error
                     (ha-clock-skew-promotion-failure-details m now-ms)
                     :retryable? true})
@@ -799,42 +787,42 @@
             authority-read-failure
             (merge common-meta
                    authority-read-failure
-                   {:error :ha/write-rejected
-                    :reason (:reason authority-read-failure)
+                   {:error                   :ha/write-rejected
+                    :reason                  (:reason authority-read-failure)
                     :ha-authority-read-error authority-read-failure
-                    :retryable? true})
+                    :retryable?              true})
 
             leader-fencing-pending?
             (assoc-ha-retry-after-ms
               (merge common-meta
-                     {:error :ha/write-rejected
-                      :reason :fencing-pending
+                     {:error            :ha/write-rejected
+                      :reason           :fencing-pending
                       :ha-fencing-error leader-fencing-error
-                      :retryable? true})
+                      :retryable?       true})
               (ha-fencing-retry-after-ms m now-ms))
 
             db-id-mismatch?
             (merge common-meta
-                   {:error :ha/write-rejected
-                    :reason :db-identity-mismatch
+                   {:error      :ha/write-rejected
+                    :reason     :db-identity-mismatch
                     :retryable? false})
 
             membership-mismatch?
             (merge common-meta
-                   {:error :ha/write-rejected
-                    :reason :membership-hash-mismatch
+                   {:error              :ha/write-rejected
+                    :reason             :membership-hash-mismatch
                     :ha-membership-hash (:ha-membership-hash m)
                     :ha-authority-membership-hash
                     (:ha-authority-membership-hash m)
-                    :retryable? false})
+                    :retryable?         false})
 
             (not= local-node-id owner-node-id)
             (merge common-meta
-                   {:error :ha/write-rejected
-                    :reason :owner-mismatch
-                    :ha-node-id local-node-id
+                   {:error                      :ha/write-rejected
+                    :reason                     :owner-mismatch
+                    :ha-node-id                 local-node-id
                     :ha-authority-owner-node-id owner-node-id
-                    :retryable? true})
+                    :retryable?                 true})
 
             ;; Admission keys off the translated authoritative lease expiry,
             ;; not renew cadence. A delayed renew loop does not extend this
@@ -850,39 +838,39 @@
                             (long lease-admission-margin-ms))
                          (long lease-local-deadline-ms))))
             (merge common-meta
-                   {:error :ha/write-rejected
-                    :reason :lease-expired
-                    :lease-until-ms lease-until-ms
-                    :lease-local-deadline-ms lease-local-deadline-ms
+                   {:error                      :ha/write-rejected
+                    :reason                     :lease-expired
+                    :lease-until-ms             lease-until-ms
+                    :lease-local-deadline-ms    lease-local-deadline-ms
                     :lease-local-deadline-nanos lease-local-deadline-nanos
-                    :lease-admission-margin-ms lease-admission-margin-ms
-                    :ha-authority-now-ms (:ha-authority-now-ms m)
-                    :now-ms now-ms
-                    :now-nanos now-nanos
-                    :retryable? true})
+                    :lease-admission-margin-ms  lease-admission-margin-ms
+                    :ha-authority-now-ms        (:ha-authority-now-ms m)
+                    :now-ms                     now-ms
+                    :now-nanos                  now-nanos
+                    :retryable?                 true})
 
             (or (not (integer? leader-term))
                 (not (integer? authority-term))
                 (> (long leader-term) (long authority-term)))
             (merge common-meta
-                   {:error :ha/write-rejected
-                    :reason :term-mismatch
-                    :ha-leader-term leader-term
+                   {:error             :ha/write-rejected
+                    :reason            :term-mismatch
+                    :ha-leader-term    leader-term
                     :ha-authority-term authority-term
-                    :retryable? true})
+                    :retryable?        true})
 
             (and (not (integer? lease-local-deadline-nanos))
                  (not (integer? lease-local-deadline-ms)))
             (merge common-meta
-                   {:error :ha/write-rejected
-                    :reason :lease-deadline-unknown
-                    :lease-until-ms lease-until-ms
-                    :lease-local-deadline-ms lease-local-deadline-ms
+                   {:error                      :ha/write-rejected
+                    :reason                     :lease-deadline-unknown
+                    :lease-until-ms             lease-until-ms
+                    :lease-local-deadline-ms    lease-local-deadline-ms
                     :lease-local-deadline-nanos lease-local-deadline-nanos
-                    :ha-authority-now-ms (:ha-authority-now-ms m)
-                    :now-ms now-ms
-                    :now-nanos now-nanos
-                    :retryable? true})
+                    :ha-authority-now-ms        (:ha-authority-now-ms m)
+                    :now-ms                     now-ms
+                    :now-nanos                  now-nanos
+                    :retryable?                 true})
 
             :else nil))))))
 
@@ -909,24 +897,25 @@
 
 (defn start-ha-authority
   [db-name ha-opts]
-  (let [validation-opts (cond-> ha-opts
-                          (nil? (get-in ha-opts [:ha-control-plane :rpc-timeout-ms]))
-                          (assoc-in [:ha-control-plane :rpc-timeout-ms] 2000)
+  (let [validation-opts
+        (cond-> ha-opts
+          (nil? (get-in ha-opts [:ha-control-plane :rpc-timeout-ms]))
+          (assoc-in [:ha-control-plane :rpc-timeout-ms] 2000)
 
-                          (nil? (get-in ha-opts [:ha-control-plane :election-timeout-ms]))
-                          (assoc-in [:ha-control-plane :election-timeout-ms]
-                                    3000)
+          (nil? (get-in ha-opts [:ha-control-plane :election-timeout-ms]))
+          (assoc-in [:ha-control-plane :election-timeout-ms]
+                    3000)
 
-                          (nil? (get-in ha-opts [:ha-control-plane :operation-timeout-ms]))
-                          (assoc-in [:ha-control-plane :operation-timeout-ms]
-                                    5000))
-        _ (vld/validate-ha-options validation-opts)
-        db-identity (:db-identity ha-opts)
-        node-id (:ha-node-id ha-opts)
-        members (:ha-members ha-opts)
-        ordered-members (some->> members (sort-by :node-id) vec)
-        renew-ms (:ha-lease-renew-ms ha-opts)
-        timeout-ms (:ha-lease-timeout-ms ha-opts)
+          (nil? (get-in ha-opts [:ha-control-plane :operation-timeout-ms]))
+          (assoc-in [:ha-control-plane :operation-timeout-ms]
+                    5000))
+        _                  (vld/validate-ha-options validation-opts)
+        db-identity        (:db-identity ha-opts)
+        node-id            (:ha-node-id ha-opts)
+        members            (:ha-members ha-opts)
+        ordered-members    (some->> members (sort-by :node-id) vec)
+        renew-ms           (:ha-lease-renew-ms ha-opts)
+        timeout-ms         (:ha-lease-timeout-ms ha-opts)
         promotion-base-delay-ms
         (long (or (:ha-promotion-base-delay-ms ha-opts)
                   c/*ha-promotion-base-delay-ms*))
@@ -956,89 +945,94 @@
         (max 0
              (long (or (:ha-follower-persist-interval-ms ha-opts)
                        c/*ha-follower-persist-interval-ms*)))
-        cp (assoc (:ha-control-plane ha-opts)
-                  :clock-skew-budget-ms clock-skew-budget-ms)
-        fencing-hook (:ha-fencing-hook ha-opts)
-        clock-skew-hook (:ha-clock-skew-hook ha-opts)
-        local-endpoint (local-ha-endpoint ha-opts)
+        cp                 (assoc (:ha-control-plane ha-opts)
+                                  :clock-skew-budget-ms clock-skew-budget-ms)
+        fencing-hook       (:ha-fencing-hook ha-opts)
+        clock-skew-hook    (:ha-clock-skew-hook ha-opts)
+        local-endpoint     (local-ha-endpoint ha-opts)
         client-cache-state (cache/new-ha-client-cache-state db-name)
-        probe-executor (repl/new-ha-probe-executor db-name)
-        authority (ctrl/new-authority cp)]
+        probe-executor     (repl/new-ha-probe-executor db-name)
+        authority          (ctrl/new-authority cp)]
     (try
       (ctrl/start-authority! authority)
       (when (or (nil? db-identity) (s/blank? db-identity))
         (raise "HA db identity is missing for consensus mode"
-                 {:error :ha/missing-db-identity
-                  :db-name db-name}))
+               {:error   :ha/missing-db-identity
+                :db-name db-name}))
       (when (or (nil? local-endpoint) (s/blank? local-endpoint))
         (raise "HA local endpoint is missing for consensus mode"
-                 {:error :ha/missing-local-endpoint
-                  :db-name db-name
-                  :ha-node-id node-id}))
-      (let [local-start-ms (ha-now-ms)
-            local-start-nanos (ha-now-nanos)
-            derived-hash (vld/derive-ha-membership-hash ha-opts)
-            init-result (ctrl/init-membership-hash! authority derived-hash)
-            init-ok? (:ok? init-result)
+               {:error      :ha/missing-local-endpoint
+                :db-name    db-name
+                :ha-node-id node-id}))
+      (let [local-start-ms       (hu/ha-now-ms)
+            local-start-nanos    (hu/ha-now-nanos)
+            derived-hash         (vld/derive-ha-membership-hash ha-opts)
+            init-result
+            (ctrl/init-membership-hash! authority derived-hash)
+            init-ok?             (:ok? init-result)
             membership-mismatch? (not init-ok?)
             startup-read
             (startup-read-ha-authority-state db-name authority db-identity)
-            observed-at-ms (ha-now-ms)
-            {:keys [lease version authority-now-ms error]} startup-read
+            observed-at-ms       (hu/ha-now-ms)
+            {:keys [lease version authority-now-ms error]}
+            startup-read
+
             _ (when (and lease (not= db-identity (:db-identity lease)))
                 (raise "HA lease db identity mismatch at startup"
-                         {:error :ha/db-identity-mismatch
-                          :db-name db-name
-                          :local-db-identity db-identity
-                          :authority-lease lease}))
+                       {:error             :ha/db-identity-mismatch
+                        :db-name           db-name
+                        :local-db-identity db-identity
+                        :authority-lease   lease}))
+
             lease-local-deadline-ms
             (authority-lease-local-deadline-ms
-             lease authority-now-ms local-start-ms)
+              lease authority-now-ms local-start-ms)
             lease-local-deadline-nanos
             (authority-lease-local-deadline-nanos
-             lease authority-now-ms local-start-nanos)
-            local-authority-owner? (and init-ok?
-                                        lease
-                                        (= node-id (:leader-node-id lease))
-                                        (not (ha-lease-expired-for-promotion?
-                                              {:ha-clock-skew-budget-ms
-                                               clock-skew-budget-ms}
-                                              lease
-                                              observed-at-ms))
-                                        (= db-identity (:db-identity lease)))
+              lease authority-now-ms local-start-nanos)
+            local-authority-owner?
+            (and init-ok?
+                 lease
+                 (= node-id (:leader-node-id lease))
+                 (not (ha-lease-expired-for-promotion?
+                        {:ha-clock-skew-budget-ms
+                         clock-skew-budget-ms}
+                        lease
+                        observed-at-ms))
+                 (= db-identity (:db-identity lease)))
             rejoin-promotion-blocked?
             (and lease
                  (integer? (:leader-node-id lease))
                  (not= node-id (:leader-node-id lease))
                  (not (ha-lease-expired-for-promotion?
-                       {:ha-clock-skew-budget-ms clock-skew-budget-ms}
-                       lease
-                       observed-at-ms))
+                        {:ha-clock-skew-budget-ms clock-skew-budget-ms}
+                        lease
+                        observed-at-ms))
                  (= db-identity (:db-identity lease)))
             rejoin-promotion-blocked-until-ms
             (when rejoin-promotion-blocked?
               (long (max (+ (long observed-at-ms) (long renew-ms))
                          (+ (long (or (:lease-until-ms lease)
                                       observed-at-ms))
-                           (long renew-ms)))))]
+                            (long renew-ms)))))]
         (when (and (not init-ok?)
                    (not= :membership-hash-mismatch (:reason init-result)))
           (raise "HA membership hash initialization failed"
-                   {:error :ha/membership-hash-init-failed
-                    :db-name db-name
-                    :derived-hash derived-hash
-                    :authority init-result}))
+                 {:error        :ha/membership-hash-init-failed
+                  :db-name      db-name
+                  :derived-hash derived-hash
+                  :authority    init-result}))
         (when membership-mismatch?
           (log/warn "HA membership hash mismatch with authoritative control plane; node will run fail-closed until membership is updated"
-                    {:db-name db-name
-                     :ha-node-id node-id
+                    {:db-name      db-name
+                     :ha-node-id   node-id
                      :derived-hash derived-hash
-                     :authority init-result}))
+                     :authority    init-result}))
         (when local-authority-owner?
           (log/info "HA startup resumed local authority ownership as leader"
-                    {:db-name db-name
-                     :ha-node-id node-id
-                     :term (:term lease)
+                    {:db-name        db-name
+                     :ha-node-id     node-id
+                     :term           (:term lease)
                      :lease-until-ms (:lease-until-ms lease)}))
         (cond-> {:ha-authority authority
                  :ha-renewal-publisher (publisher/create)

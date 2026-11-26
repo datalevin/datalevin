@@ -110,8 +110,8 @@
 
 (defn list-snapshot-entries
   [lmdb]
-  (let [root-dir (snapshot-root-dir lmdb)
-        current-path (snapshot-slot-path root-dir snapshot-current-slot)
+  (let [root-dir      (snapshot-root-dir lmdb)
+        current-path  (snapshot-slot-path root-dir snapshot-current-slot)
         previous-path (snapshot-slot-path root-dir snapshot-previous-slot)]
     (->> [(snapshot-entry :current current-path)
           (snapshot-entry :previous previous-path)]
@@ -158,7 +158,7 @@
 
 (defn snapshot-contention-thresholds
   [lmdb]
-  (let [opts (or (l/read-env-opts lmdb) {})
+  (let [opts       (or (l/read-env-opts lmdb) {})
         thresholds (merge snapshot-default-contention-thresholds
                           (or (:snapshot-contention-thresholds opts) {}))]
     {:commit-wait-p99-ms

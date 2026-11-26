@@ -48,37 +48,21 @@
    (and (tagged-value? x)
         (= (::tag x) tag))))
 
-(defn tagged-value-value
-  [x]
-  (::value x))
+(defn tagged-value-value [x] (::value x))
 
-(defn handle-ref?
-  [x]
-  (tagged-value? x :handle))
+(defn handle-ref? [x] (tagged-value? x :handle))
 
-(defn handle-ref
-  [h]
-  (tagged-value :handle h))
+(defn handle-ref [h] (tagged-value :handle h))
 
-(defn handle-ref-value
-  [x]
-  (tagged-value-value x))
+(defn handle-ref-value [x] (tagged-value-value x))
 
-(defn pull-form?
-  [x]
-  (tagged-value? x :pull))
+(defn pull-form? [x] (tagged-value? x :pull))
 
-(defn pull-form
-  [x]
-  (tagged-value :pull x))
+(defn pull-form [x] (tagged-value :pull x))
 
-(defn pull-form-value
-  [x]
-  (tagged-value-value x))
+(defn pull-form-value [x] (tagged-value-value x))
 
-(defn reserved-tag?
-  [s]
-  (contains? tag-keys s))
+(defn reserved-tag? [s] (contains? tag-keys s))
 
 (defn- decode-string
   [x]
@@ -150,9 +134,7 @@
                       {:code :invalid-json}
                       e)))))
 
-(defn- js-safe-int?
-  [^long n]
-  (<= min-js-safe-int n max-js-safe-int))
+(defn- js-safe-int? [^long n] (<= min-js-safe-int n max-js-safe-int))
 
 (declare json-ready)
 

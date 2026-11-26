@@ -450,6 +450,12 @@
         (s/replace #"(\p{javaLowerCase})(\p{javaUpperCase})" "$1 $2")
         (s/split #"[^\w0-9]+"))))
 
+(defn non-blank-string? [x] (and (string? x) (not (s/blank? x))))
+
+(defn positive-int? [x] (and (integer? x) (pos? ^long x)))
+
+(defn non-negative-int? [x] (and (integer? x) (not (neg? ^long x))))
+
 (defn- canonical-lisp-case?
   [^String s]
   (let [n (.length s)]

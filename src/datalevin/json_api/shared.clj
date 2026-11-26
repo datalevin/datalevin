@@ -78,13 +78,12 @@
   ([h]
    (invalid-handle h nil nil))
   ([h expected actual]
-   (throw
-     (ex-info
-       (str "Invalid or expired handle: " h)
-       (cond-> {:code   :invalid-handle
-                :handle h}
-         expected (assoc :expected expected)
-         actual (assoc :actual actual))))))
+   (raise
+     (str "Invalid or expired handle: " h)
+     (cond-> {:code   :invalid-handle
+              :handle h}
+       expected (assoc :expected expected)
+       actual   (assoc :actual actual)))))
 
 (defn ^:no-doc register!
   ([prefix type obj]
@@ -213,12 +212,13 @@
 
 (defn- api-info
   []
-  {"json-api-version" json-api-version
+  {"json-api-version"  json-api-version
    "datalevin-version" c/version
    "features"          features
-   "limits"            {"max-result-items"   (:max-result-items *json-api-limits*)
-                        "max-response-bytes" (:max-response-bytes
-                                               *json-api-limits*)}})
+   "limits"
+   {"max-result-items"   (:max-result-items *json-api-limits*)
+    "max-response-bytes" (:max-response-bytes
+                          *json-api-limits*)}})
 
 (defn- invoke-conn-fn
   [f args]
@@ -254,29 +254,29 @@
   [x field]
   (if (string? x)
     x
-    (throw (ex-info (str field " must be a string.")
-                    {:code  :invalid-request
-                     :field field}))))
+    (raise (str field " must be a string.")
+           {:code  :invalid-request
+            :field field})))
 
 (defn- require-vector
   [x field]
   (if (vector? x)
     x
-    (throw (ex-info (str field " must be a JSON array.")
-                    {:code  :invalid-request
-                     :field field}))))
+    (raise (str field " must be a JSON array.")
+           {:code  :invalid-request
+            :field field})))
 
 (defn- require-nonnegative-long
   [x field]
   (when-not (integer? x)
-    (throw (ex-info (str field " must be an integer.")
-                    {:code  :invalid-request
-                     :field field})))
+    (raise (str field " must be an integer.")
+           {:code  :invalid-request
+            :field field}))
   (let [n (long x)]
     (when (neg? n)
-      (throw (ex-info (str field " must be non-negative.")
-                      {:code  :invalid-request
-                       :field field})))
+      (raise (str field " must be non-negative.")
+             {:code  :invalid-request
+              :field field}))
     n))
 
 (defn- require-uuid
@@ -289,15 +289,15 @@
     (try
       (UUID/fromString x)
       (catch IllegalArgumentException e
-        (throw (ex-info (str field " must be a valid UUID.")
-                        {:code  :invalid-request
-                         :field field}
-                        e))))
+        (raise (str field " must be a valid UUID.")
+               {:code  :invalid-request
+                :field field}
+               e)))
 
     :else
-    (throw (ex-info (str field " must be a UUID string.")
-                    {:code  :invalid-request
-                     :field field}))))
+    (raise (str field " must be a UUID string.")
+           {:code  :invalid-request
+            :field field})))
 
 (defn- page-limit
   [args]
@@ -325,22 +325,22 @@
   (let [k (normalize-index x)]
     (if (keyword? k)
       k
-      (throw (ex-info (str field " must be a keyword.")
-                      {:code  :invalid-request
-                       :field field})))))
+      (raise (str field " must be a keyword.")
+             {:code  :invalid-request
+              :field field}))))
 
 (defn- normalize-attr-set
   [x field]
   (cond
-    (nil? x) nil
-    (set? x) (into #{} (map #(require-keyword % field)) x)
+    (nil? x)        nil
+    (set? x)        (into #{} (map #(require-keyword % field)) x)
     (sequential? x) (into #{} (map #(require-keyword % field)) x)
     (instance? java.util.Collection x)
     (into #{} (map #(require-keyword % field)) x)
     :else
-    (throw (ex-info (str field " must be a collection of attributes.")
-                    {:code  :invalid-request
-                     :field field}))))
+    (raise (str field " must be a collection of attributes.")
+           {:code  :invalid-request
+            :field field})))
 
 (defn- normalize-rename-map
   [x field]
@@ -355,30 +355,30 @@
     (instance? java.util.Map x)
     (normalize-rename-map (into {} x) field)
     :else
-    (throw (ex-info (str field " must be an object.")
-                    {:code  :invalid-request
-                     :field field}))))
+    (raise (str field " must be an object.")
+           {:code  :invalid-request
+            :field field})))
 
 (defn- normalize-db-store-type
   [x field]
   (case x
-    ("datalog" :datalog) c/db-store-datalog
+    ("datalog" :datalog)              c/db-store-datalog
     ("kv" "key-value" :kv :key-value) c/db-store-kv
-    ("engine" :engine) "engine"
-    (throw (ex-info (str field " must be one of datalog, kv, or engine.")
-                    {:code  :invalid-request
-                     :field field
-                     :value x}))))
+    ("engine" :engine)                "engine"
+    (raise (str field " must be one of datalog, kv, or engine.")
+           {:code  :invalid-request
+            :field field
+            :value x})))
 
 (defn- normalize-db-type
   [x field]
   (case x
-    ("datalog" :datalog) c/dl-type
+    ("datalog" :datalog)              c/dl-type
     ("kv" "key-value" :kv :key-value) c/kv-type
-    (throw (ex-info (str field " must be one of datalog or kv.")
-                    {:code  :invalid-request
-                     :field field
-                     :value x}))))
+    (raise (str field " must be one of datalog or kv.")
+           {:code  :invalid-request
+            :field field
+            :value x})))
 
 (defn- paged-results
   [coll args]
@@ -433,19 +433,19 @@
   [context h op]
   (when (and (:in-transaction? context)
              (= (:conn-handle context) h))
-    (throw (ex-info
-             (str op " is not allowed on the active transaction handle.")
-             {:code :invalid-op-context
-              :op   op}))))
+    (raise
+      (str op " is not allowed on the active transaction handle.")
+      {:code :invalid-op-context
+       :op   op})))
 
 (defn- reject-active-kv-transaction-handle!
   [context h op]
   (when (and (:in-kv-transaction? context)
              (= (:kv-handle context) h))
-    (throw (ex-info
-             (str op " is not allowed on the active transaction handle.")
-             {:code :invalid-op-context
-              :op   op}))))
+    (raise
+      (str op " is not allowed on the active transaction handle.")
+      {:code :invalid-op-context
+       :op   op})))
 
 (defn- reject-active-handle!
   [context h op]
@@ -456,11 +456,10 @@
   [field x]
   (try
     (edn/read-string (require-string x field))
-    (catch Exception e
-      (throw (ex-info (str field " must be a valid EDN string.")
-                      {:code  :invalid-request
-                       :field field}
-                      e)))))
+    (catch Exception _
+      (raise (str field " must be a valid EDN string.")
+             {:code  :invalid-request
+              :field field}))))
 
 (declare normalize-pull-selector)
 
@@ -1711,9 +1710,9 @@
 
 (defn- unsupported-op
   [op]
-  (throw (ex-info (str "Unsupported JSON API op: " op)
-                  {:code :unsupported-op
-                   :op   op})))
+  (raise (str "Unsupported JSON API op: " op)
+         {:code :unsupported-op
+          :op   op}))
 
 (defn- raw-result-for-request
   [request context]

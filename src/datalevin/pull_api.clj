@@ -46,7 +46,9 @@
 
 (defrecord Context [db visitor])
 
-(deftype ^:no-doc FlatPattern [^objects names ^longs aids schema id? ^objects keys layout])
+(deftype ^:no-doc FlatPattern [^objects names ^longs aids schema id?
+                               ^objects keys layout])
+
 (deftype ^:no-doc CachedPattern [schema pattern flat deps])
 
 (defn- flat-pattern
@@ -72,7 +74,8 @@
                     schema id? (object-array (map b/serialize names))
                     (wire/layout (into (if id? [:db/id] []) names))))))
 
-(defn visit [^Context context pattern e a v]
+(defn visit
+  [^Context context pattern e a v]
   (when-some [visitor (.-visitor context)]
     (visitor pattern e a v)))
 
@@ -224,7 +227,7 @@
 (defrecord ReverseAttrsFrame [seen recursion-limits acc pattern
                               ^PullAttr attr attrs id]
   IFrame
-  (-merge [this result]
+  (-merge [_ result]
     (ReverseAttrsFrame.
       seen
       recursion-limits
@@ -234,7 +237,7 @@
       (first-seq attrs)
       (next-seq attrs)
       id))
-  (-run [this context]
+  (-run [_ context]
     (loop [acc   acc
            attr  attr
            attrs attrs]
@@ -261,17 +264,19 @@
 
         :else
         [(ReverseAttrsFrame. seen recursion-limits acc pattern attr attrs id)
-         (MultivalRefAttrFrame. seen recursion-limits (transient []) pattern attr
-                                datoms)]))))
+         (MultivalRefAttrFrame.
+           seen recursion-limits (transient []) pattern attr datoms)]))))
 
-(defn- auto-expanding? [^PullAttr attr]
+(defn- auto-expanding?
+  [^PullAttr attr]
   (or
     (.-recursive? attr)
     (and
       (.-component? attr)
       (.-wildcard? ^PullPattern (.-pattern attr)))))
 
-(defn ref-frame [context seen recursion-limits pattern ^PullAttr attr id]
+(defn ref-frame
+  [context seen recursion-limits pattern ^PullAttr attr id]
   (cond+
     (not (auto-expanding? attr))
     (attrs-frame context seen recursion-limits (.-pattern attr) id)
@@ -329,36 +334,39 @@
   [^Context context ^PullPattern pattern ^FlatPattern flat eid]
   (timeout/assert-time-left)
   (let [^objects names (.-names flat)
-        ^longs aids (.-aids flat)
+        ^longs aids    (.-aids flat)
         schema         (.-schema flat)
         n              (alength names)
-        datoms (when (pos? n)
-                 (db/-range-datoms
-                   (.-db context) :eav
-                   (dd/datom eid (.-name ^PullAttr (.-first-attr pattern)) nil c/tx0)
-                   (dd/datom eid (.-name ^PullAttr (.-last-attr pattern)) nil c/txmax)))
-        result (loop [index  0
-                      datoms (seq datoms)
-                      acc    (if (.-id? flat)
-                               (transient {:db/id eid})
-                               (transient {}))]
-                 (if (and (< index n) datoms)
-                   (let [name (aget names index)
-                         ^Datom datom (first datoms)]
-                     (if (= name (.-a datom))
-                       (recur (inc index) (next datoms)
-                              (assoc! acc name (.-v datom)))
-                       ;; Matching attributes need no schema lookup. Compare
-                       ;; IDs only when skipping an absent or unrequested field.
-                       (if (< (aget aids index)
-                              (long (:db/aid (get schema (.-a datom)))))
-                         (recur (inc index) datoms acc)
-                         (recur index (next datoms) acc))))
-                   (not-empty (persistent! acc))))]
+        datoms
+        (when (pos? n)
+          (db/-range-datoms
+            (.-db context) :eav
+            (dd/datom eid (.-name ^PullAttr (.-first-attr pattern)) nil c/tx0)
+            (dd/datom eid (.-name ^PullAttr (.-last-attr pattern)) nil c/txmax)))
+        result
+        (loop [index  0
+               datoms (seq datoms)
+               acc    (if (.-id? flat)
+                        (transient {:db/id eid})
+                        (transient {}))]
+          (if (and (< index n) datoms)
+            (let [name         (aget names index)
+                  ^Datom datom (first datoms)]
+              (if (= name (.-a datom))
+                (recur (inc index) (next datoms)
+                       (assoc! acc name (.-v datom)))
+                ;; Matching attributes need no schema lookup. Compare
+                ;; IDs only when skipping an absent or unrequested field.
+                (if (< (aget aids index)
+                       (long (:db/aid (get schema (.-a datom)))))
+                  (recur (inc index) datoms acc)
+                  (recur index (next datoms) acc))))
+            (not-empty (persistent! acc))))]
     (timeout/assert-time-left)
     result))
 
-(defn pull-impl [parsed-opts id]
+(defn pull-impl
+  [parsed-opts id]
   (let [{^Context context     :context
          ^PullPattern pattern :pattern
          flat                 :flat} parsed-opts]
@@ -479,32 +487,38 @@
      (fn [^DB db id encoded?]
        (when response-writer (wire/begin-response! response-writer))
        (let [store (.-store db)
-             _ (when (instance? Store store) (storage/maybe-ensure-current! store))
-             schema (db/-schema db)
+
+             _ (when (instance? Store store)
+                 (storage/maybe-ensure-current! store))
+
+             schema                         (db/-schema db)
              ^PreparedPatternState previous (.get state)
              ^PreparedPatternState current
              (if (and previous (identical? db (.-db previous))
                       (identical? schema (.-schema previous)))
                previous
-               (let [parsed (if (and previous (identical? schema (.-schema previous)))
-                              (assoc (.-parsed previous) :context (Context. db visitor))
-                              (parse-opts db pattern opts))
+               (let [parsed
+                     (if (and previous (identical? schema (.-schema previous)))
+                       (assoc (.-parsed previous) :context (Context. db visitor))
+                       (parse-opts db pattern opts))
                      ^FlatPattern flat (:flat parsed)
-                     direct? (and flat (nil? visitor) (nil? timeout)
-                                  (< (alength ^objects (.-names flat))
-                                     (long c/+wire-datom-batch-size+))
-                                  (not-any? #(cd/custom-type?
-                                               (idx/value-type (get schema %)))
-                                            (.-names flat)))
-                     current (PreparedPatternState. schema db parsed direct?)]
+                     direct?
+                     (and flat (nil? visitor) (nil? timeout)
+                          (< (alength ^objects (.-names flat))
+                             (long c/+wire-datom-batch-size+))
+                          (not-any? #(cd/custom-type?
+                                       (idx/value-type (get schema %)))
+                                    (.-names flat)))
+                     current
+                     (PreparedPatternState. schema db parsed direct?)]
                  (.set state current)
                  current))
-             parsed (.-parsed current)]
+             parsed                         (.-parsed current)]
          (if (and encoded? (.-direct? current) (instance? Store store)
                   (nil? timeout/*deadline*) (not (db/pending-tx-cache? db)))
            (when-some [eid (db/entid db id)]
              (let [^FlatPattern flat (:flat parsed)
-                   writer (when (.-layout flat) response-writer)]
+                   writer            (when (.-layout flat) response-writer)]
                (when writer (wire/select-layout! writer (.-layout flat)))
                (enc/read-result
                  #(storage/write-entity! store % eid (.-keys flat)
@@ -525,18 +539,19 @@
   ([^DB db pattern opts]
    {:pre [(db/db? db)]}
    (let [store (.-store db)]
-     (if (and (db/remote-prepared-store? store) (not (db/pending-tx-cache? db)))
+     (if (and (db/remote-prepared-store? store)
+              (not (db/pending-tx-cache? db)))
        (let [remote (i/prepare-remote-read store :pull [pattern nil opts])]
          (prepared/prepared-read
            (fn [id]
              (remote-pull-result db :pull pattern id opts #(remote id)))))
        (let [^LRUCache cache (.-pull-readers db)
-             k              [pattern opts]
-             reader         (or (.get cache k)
-                                (let [r (pull-reader pattern opts)]
-                                  (parse-opts db pattern opts)
-                                  (.put cache k r)
-                                  r))]
+             k               [pattern opts]
+             reader          (or (.get cache k)
+                                 (let [r (pull-reader pattern opts)]
+                                   (parse-opts db pattern opts)
+                                   (.put cache k r)
+                                   r))]
          (prepared/prepared-read #(reader db % false)
                                  #(reader %1 %2 false)))))))
 
@@ -546,8 +561,12 @@
    {:pre [(db/db? db)]}
    (binding [timeout/*deadline* (timeout/effective-deadline timeout)]
      (let [store (.-store db)
-           _ (when (instance? Store store) (storage/maybe-ensure-current! store))
-           {^FlatPattern flat :flat :as parsed-opts} (parse-opts db pattern opts)]
+
+           _ (when (instance? Store store)
+               (storage/maybe-ensure-current! store))
+
+           {^FlatPattern flat :flat :as parsed-opts}
+           (parse-opts db pattern opts)]
        (if (and flat (nil? (:visitor opts)) (instance? Store store)
                 (not (db/pending-tx-cache? db)))
          (storage/select-entities store (mapv #(db/entid db %) ids)
@@ -558,7 +577,8 @@
   ([db pattern id opts]
    (let [store (.-store ^DB db)]
      (if (and (db/remote-store? store) (not (db/pending-tx-cache? db)))
-       (remote-pull-result db :pull-many pattern id opts #(i/pull-many store pattern id opts))
+       (remote-pull-result
+         db :pull-many pattern id opts #(i/pull-many store pattern id opts))
        (pull-many* db pattern id opts))))
   ([db pattern id]
    (pull-many db pattern id {})))

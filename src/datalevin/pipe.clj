@@ -19,8 +19,7 @@
    [java.util.concurrent LinkedBlockingQueue Semaphore TimeUnit]
    [org.eclipse.collections.impl.list.mutable FastList]))
 
-(def ^:private ^ThreadLocal batch-buffer-tl
-  (ThreadLocal.))
+(def ^:private ^ThreadLocal batch-buffer-tl (ThreadLocal.))
 
 (defn batch-buffer
   "Returns a pre-allocated, thread-local FastList for batching.

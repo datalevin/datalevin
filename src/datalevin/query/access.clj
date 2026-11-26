@@ -83,7 +83,8 @@
      logical subset."))
 
 (defprotocol IBatchedAccessMethod
-  (-execute-batched-access [method path demand bounds work source input-cols output-cols tuples]
+  (-execute-batched-access
+    [method path demand bounds work source input-cols output-cols tuples]
     "Execute a complete logical access over all outer tuples. The method owns
      bounded deduplication/fan-out and retained output; it must not reopen once
      per outer row. Used by query-source paths that declare this protocol."))

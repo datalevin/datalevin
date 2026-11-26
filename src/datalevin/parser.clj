@@ -17,7 +17,8 @@
 
 ;; utils
 
-(declare collect-vars-acc parse-clause parse-clauses parse-binding parse-aggregate)
+(declare collect-vars-acc parse-clause parse-clauses parse-binding
+         parse-aggregate)
 
 (defprotocol ITraversable
   (-collect      [_ pred acc])
@@ -63,11 +64,13 @@
 
        ~@rest)))
 
-(defn of-size? [form size]
+(defn of-size?
+  [form size]
   (and (sequential? form)
        (= (count form) size)))
 
-(defn parse-seq [parse-el form]
+(defn parse-seq
+  [parse-el form]
   (when (sequential? form)
     (unreduced
       (reduce #(if-let [parsed (parse-el %2)]
@@ -85,11 +88,13 @@
                                   acc form)
      :else                acc)))
 
-(defn distinct? [coll]
+(defn distinct?
+  [coll]
   (or (empty? coll)
       (apply clojure.core/distinct? coll)))
 
-(defn postwalk [form f]
+(defn postwalk
+  [form f]
   (cond
     ;; additional handling for maps and records that keeps structure type
     (-traversable? form) (f (-postwalk form f))
@@ -101,11 +106,9 @@
     (coll? form)         (f (into (empty form) (map #(postwalk % f) form)))
     :else                (f form)))
 
-(defn with-source [obj source]
-  (with-meta obj {:source source}))
+(defn with-source [obj source] (with-meta obj {:source source}))
 
-(defn source [obj]
-  (or (:source (meta obj)) obj))
+(defn source [obj] (or (:source (meta obj)) obj))
 
 ;; placeholder    = the symbol '_'
 ;; variable       = symbol starting with "?"
@@ -122,33 +125,25 @@
 (deftrecord Constant    [value])
 (deftrecord PlainSymbol [symbol])
 
+(defn parse-placeholder [form] (when (u/sym-name-eqs form "_") (Placeholder.)))
 
-(defn parse-placeholder [form]
-  (when (u/sym-name-eqs form "_")
-    (Placeholder.)))
+(defn parse-variable [form] (when (qu/free-var? form) (Variable. form)))
 
-(defn parse-variable [form]
-  (when (qu/free-var? form)
-    (Variable. form)))
-
-(defn parse-var-required [form]
+(defn parse-var-required
+  [form]
   (or (parse-variable form)
-      (raise "Cannot parse var, expected symbol starting with ?, got: " form
-             {:error :parser/rule-var, :form form})))
+      (raise
+        "Cannot parse var, expected symbol starting with ?, got: " form
+        {:error :parser/rule-var, :form form})))
 
-(defn parse-src-var [form]
-  (when (qu/source? form)
-    (SrcVar. form)))
+(defn parse-src-var [form] (when (qu/source? form) (SrcVar. form)))
 
-(defn parse-rules-var [form]
-  (when (u/sym-name-eqs form "%")
-    (RulesVar.)))
+(defn parse-rules-var [form] (when (u/sym-name-eqs form "%") (RulesVar.)))
 
-(defn parse-constant [form]
-  (when-not (qu/free-var? form)
-    (Constant. form)))
+(defn parse-constant [form] (when-not (qu/free-var? form) (Constant. form)))
 
-(defn parse-plain-symbol [form]
+(defn parse-plain-symbol
+  [form]
   (when (and (symbol? form)
              (not (parse-variable form))
              (not (parse-src-var form))
@@ -156,25 +151,25 @@
              (not (parse-placeholder form)))
     (PlainSymbol. form)))
 
-(defn parse-plain-variable [form]
+(defn parse-plain-variable
+  [form]
   (when (parse-plain-symbol form)
     (Variable. form)))
 
-
-
 ;; fn-arg = (variable | constant | src-var)
 
-(defn parse-fn-arg [form]
+(defn parse-fn-arg
+  [form]
   (or (parse-variable form)
       (parse-src-var form)
       (parse-constant form)))
-
 
 ;; rule-vars = [ variable+ | ([ variable+ ] variable*) ]
 
 (deftrecord RuleVars [required free])
 
-(defn parse-rule-vars [form]
+(defn parse-rule-vars
+  [form]
   (if (sequential? form)
     (let [[required rest] (if (sequential? (first form))
                             [(first form) (next form)]
@@ -182,24 +177,27 @@
           required*       (parse-seq parse-var-required required)
           free*           (parse-seq parse-var-required rest)]
       (when (and (empty? required*) (empty? free*))
-        (raise "Cannot parse rule-vars, expected [ variable+ | ([ variable+ ] variable*) ]"
-               {:error :parser/rule-vars, :form form}))
+        (raise
+          "Cannot parse rule-vars, expected [ variable+ | ([ variable+ ] variable*) ]"
+          {:error :parser/rule-vars, :form form}))
       (when-not (distinct? (u/concatv required* free*))
         (raise "Rule variables should be distinct"
                {:error :parser/rule-vars, :form form}))
       (RuleVars. required* free*))
-    (raise "Cannot parse rule-vars, expected [ variable+ | ([ variable+ ] variable*) ]"
-           {:error :parser/rule-vars, :form form})))
+    (raise
+      "Cannot parse rule-vars, expected [ variable+ | ([ variable+ ] variable*) ]"
+      {:error :parser/rule-vars, :form form})))
 
-(defn flatten-rule-vars [rule-vars]
+(defn flatten-rule-vars
+  [rule-vars]
   (u/concatv
     (when (:required rule-vars)
       [(mapv :symbol (:required rule-vars))])
     (mapv :symbol (:free rule-vars))))
 
-(defn rule-vars-arity [rule-vars]
+(defn rule-vars-arity
+  [rule-vars]
   [(count (:required rule-vars)) (count (:free rule-vars))])
-
 
 ;; binding        = (bind-scalar | bind-tuple | bind-coll | bind-rel)
 ;; bind-scalar    = variable
@@ -212,15 +210,18 @@
 (deftrecord BindTuple  [bindings])
 (deftrecord BindColl   [binding])
 
-(defn parse-bind-ignore [form]
+(defn parse-bind-ignore
+  [form]
   (when (u/sym-name-eqs form "_")
     (with-source (BindIgnore.) form)))
 
-(defn parse-bind-scalar [form]
+(defn parse-bind-scalar
+  [form]
   (when-let [var (parse-variable form)]
     (with-source (BindScalar. var) form)))
 
-(defn parse-bind-coll [form]
+(defn parse-bind-coll
+  [form]
   (when (and (of-size? form 2)
              (= (second form) '...))
     (if-let [sub-bind (parse-binding (first form))]
@@ -228,24 +229,28 @@
       (raise "Cannot parse collection binding"
              {:error :parser/binding, :form form}))))
 
-(defn parse-tuple-el [form]
+(defn parse-tuple-el
+  [form]
   (or (parse-bind-ignore form)
       (parse-binding form)))
 
-(defn parse-bind-tuple [form]
+(defn parse-bind-tuple
+  [form]
   (when-let [sub-bindings (parse-seq parse-tuple-el form)]
     (if-not (empty? sub-bindings)
       (with-source (BindTuple. sub-bindings) form)
       (raise "Tuple binding cannot be empty"
              {:error :parser/binding, :form form}))))
 
-(defn parse-bind-rel [form]
+(defn parse-bind-rel
+  [form]
   (when (and (of-size? form 1)
              (sequential? (first form)))
     ;; relation is just a sequence of tuples
     (with-source (BindColl. (parse-bind-tuple (first form))) form)))
 
-(defn parse-binding [form]
+(defn parse-binding
+  [form]
   (or (parse-bind-coll form)
       (parse-bind-rel form)
       (parse-bind-tuple form)
@@ -310,23 +315,20 @@
 (deftrecord FindTuple [elements]
   IFindElements (find-elements [_] elements))
 
-(defn find-vars [find]
-  (mapcat -find-vars (find-elements find)))
+(defn find-vars [find] (mapcat -find-vars (find-elements find)))
 
-(defn aggregate? [element]
-  (instance? Aggregate element))
+(defn aggregate? [element] (instance? Aggregate element))
 
-(defn pull? [element]
-  (instance? Pull element))
+(defn pull? [element] (instance? Pull element))
 
-(defn find-expr? [element]
-  (instance? FindExpr element))
+(defn find-expr? [element] (instance? FindExpr element))
 
 (def ^:private find-expr-ops
   "Supported operators in find expressions"
   '#{+ - * / mod rem quot})
 
-(defn parse-find-expr [form]
+(defn parse-find-expr
+  [form]
   (when (and (sequential? form)
              (>= (count form) 2))
     (let [[op & args] form]
@@ -339,16 +341,18 @@
           (when (every? some? parsed-args)
             (FindExpr. (PlainSymbol. op) parsed-args)))))))
 
-(defn parse-aggregate [form]
+(defn parse-aggregate
+  [form]
   (when (and (sequential? form)
              (>= (count form) 2))
     (let [[fn & args] form
-          fn*   (parse-plain-symbol fn)
-          args* (parse-seq parse-fn-arg args)]
+          fn*         (parse-plain-symbol fn)
+          args*       (parse-seq parse-fn-arg args)]
       (when (and fn* args*)
         (Aggregate. fn* args*)))))
 
-(defn parse-aggregate-custom [form]
+(defn parse-aggregate-custom
+  [form]
   (when (and (sequential? form)
              (u/sym-name-eqs (first form) "aggregate"))
     (if (>= (count form) 3)
@@ -357,12 +361,15 @@
             args*         (parse-seq parse-fn-arg args)]
         (if (and fn* args*)
           (Aggregate. fn* args*)
-          (raise "Cannot parse custom aggregate call, expect ['aggregate' variable fn-arg+]"
-                 {:error :parser/find, :fragment form})))
-      (raise "Cannot parse custom aggregate call, expect ['aggregate' variable fn-arg+]"
-             {:error :parser/find, :fragment form}))))
+          (raise
+            "Cannot parse custom aggregate call, expect ['aggregate' variable fn-arg+]"
+            {:error :parser/find, :fragment form})))
+      (raise
+        "Cannot parse custom aggregate call, expect ['aggregate' variable fn-arg+]"
+        {:error :parser/find, :fragment form}))))
 
-(defn parse-pull-expr [form]
+(defn parse-pull-expr
+  [form]
   (when (and (sequential? form)
              (u/sym-name-eqs (first form) "pull"))
     (if (<= 3 (count form) 4)
@@ -376,24 +383,29 @@
                               (parse-constant pattern))]
         (if (and src* var* pattern*)
           (Pull. src* var* pattern*)
-          (raise "Cannot parse pull expression, expect ['pull' src-var? variable (constant | variable | plain-symbol)]"
-                 {:error :parser/find, :fragment form})))
-      (raise "Cannot parse pull expression, expect ['pull' src-var? variable (constant | variable | plain-symbol)]"
-             {:error :parser/find, :fragment form}))))
+          (raise
+            "Cannot parse pull expression, expect ['pull' src-var? variable (constant | variable | plain-symbol)]"
+            {:error :parser/find, :fragment form})))
+      (raise
+        "Cannot parse pull expression, expect ['pull' src-var? variable (constant | variable | plain-symbol)]"
+        {:error :parser/find, :fragment form}))))
 
-(defn parse-find-elem [form]
+(defn parse-find-elem
+  [form]
   (or (parse-variable form)
       (parse-pull-expr form)
       (parse-aggregate-custom form)
       (parse-find-expr form)
       (parse-aggregate form)))
 
-(defn parse-find-rel [form]
+(defn parse-find-rel
+  [form]
   (some->
     (parse-seq parse-find-elem form)
     (FindRel.)))
 
-(defn parse-find-coll [form]
+(defn parse-find-coll
+  [form]
   (when (and (sequential? form)
              (= (count form) 1))
     (let [inner (first form)]
@@ -403,7 +415,8 @@
         (some-> (parse-find-elem (first inner))
                 (FindColl.))))))
 
-(defn parse-find-scalar [form]
+(defn parse-find-scalar
+  [form]
   (when (and (sequential? form)
              (= (count form) 2)
              (= (second form) '.))
@@ -418,7 +431,8 @@
     (some-> (parse-seq parse-find-elem (butlast form))
             (FindTuple.))))
 
-(defn parse-find-tuple [form]
+(defn parse-find-tuple
+  [form]
   (when (and (sequential? form)
              (= (count form) 1))
     (let [inner (first form)]
@@ -426,15 +440,16 @@
         (parse-seq parse-find-elem inner)
         (FindTuple.)))))
 
-(defn parse-find [form]
+(defn parse-find
+  [form]
   (or (parse-find-rel form)
       (parse-find-coll form)
       (parse-find-scalar form)
       (parse-find-tuple-scalar form)
       (parse-find-tuple form)
-      (raise "Cannot parse :find, expected: (find-rel | find-coll | find-tuple | find-scalar)"
-             {:error :parser/find, :fragment form})))
-
+      (raise
+        "Cannot parse :find, expected: (find-rel | find-coll | find-tuple | find-scalar)"
+        {:error :parser/find, :fragment form})))
 
 ;; return-map  = (return-keys | return-syms | return-strs)
 ;; return-keys = ':keys' symbol+
@@ -443,7 +458,8 @@
 
 (deftrecord ReturnMap [type symbols])
 
-(defn parse-return-map [type form]
+(defn parse-return-map
+  [type form]
   (when (and (seq form)
              (every? symbol? form))
     (case type
@@ -454,12 +470,12 @@
 
 ;; with = [ variable+ ]
 
-(defn parse-with [form]
+(defn parse-with
+  [form]
   (or
     (parse-seq parse-variable form)
     (raise "Cannot parse :with clause, expected [ variable+ ]"
            {:error :parser/with, :form form})))
-
 
 ;; having = [ [(pred-fn aggregate-or-find-expr+)]+ ]
 ;; Predicates over aggregates, evaluated after grouping
@@ -480,8 +496,8 @@
              (= (count form) 1)
              (sequential? (first form)))
     (let [[fn-sym & args] (first form)
-          fn*   (parse-plain-symbol fn-sym)
-          args* (parse-seq parse-having-arg args)]
+          fn*             (parse-plain-symbol fn-sym)
+          args*           (parse-seq parse-having-arg args)]
       (when (and fn* args*)
         (HavingPred. fn* args*)))))
 
@@ -491,22 +507,23 @@
   (when form
     (parse-seq parse-having-pred form)))
 
-
 ;; in = [ (src-var | rules-var | plain-symbol | binding)+ ]
 
-(defn- parse-in-binding [form]
+(defn- parse-in-binding
+  [form]
   (if-let [var (or (parse-src-var form)
                    (parse-rules-var form)
                    (parse-plain-variable form))]
     (with-source (BindScalar. var) form)
     (parse-binding form)))
 
-(defn parse-in [form]
+(defn parse-in
+  [form]
   (or
     (parse-seq parse-in-binding form)
-    (raise "Cannot parse :in clause, expected (src-var | % | plain-symbol | bind-scalar | bind-tuple | bind-coll | bind-rel)"
-           {:error :parser/in, :form form})))
-
+    (raise
+      "Cannot parse :in clause, expected (src-var | % | plain-symbol | bind-scalar | bind-tuple | bind-coll | bind-rel)"
+      {:error :parser/in, :form form})))
 
 ;; clause          = (data-pattern | pred-expr | fn-expr | rule-expr | not-clause | not-join-clause | or-clause | or-join-clause)
 ;; data-pattern    = [ src-var? (variable | constant | '_')+ ]
@@ -529,19 +546,21 @@
 (deftrecord Or        [source rule-vars clauses])
 (deftrecord And       [clauses])
 
-
-(defn parse-pattern-el [form]
+(defn parse-pattern-el
+  [form]
   (or (parse-placeholder form)
       (parse-variable form)
       (parse-constant form)))
 
-(defn take-source [form]
+(defn take-source
+  [form]
   (when (sequential? form)
     (if-let [source* (parse-src-var (first form))]
       [source* (next form)]
       [(DefaultSrc.) form])))
 
-(defn parse-pattern [form]
+(defn parse-pattern
+  [form]
   (when-let [[source* next-form] (take-source form)]
     (when-let [pattern* (parse-seq parse-pattern-el next-form)]
       (if (seq pattern*)
@@ -549,23 +568,26 @@
         (raise "Pattern could not be empty"
                {:error :parser/where, :form form})))))
 
-(defn parse-call [form]
+(defn parse-call
+  [form]
   (when (sequential? form)
     (let [[fn & args] form
-          args  (if (nil? args) [] args)
-          fn*   (or (parse-plain-symbol fn)
-                    (parse-variable fn))
-          args* (parse-seq parse-fn-arg args)]
+          args        (if (nil? args) [] args)
+          fn*         (or (parse-plain-symbol fn)
+                          (parse-variable fn))
+          args*       (parse-seq parse-fn-arg args)]
       (when (and fn* args*)
         [fn* args*]))))
 
-(defn parse-pred [form]
+(defn parse-pred
+  [form]
   (when (of-size? form 1)
     (when-let [[fn* args*] (parse-call (first form))]
       (-> (Predicate. fn* args*)
           (with-source form)))))
 
-(defn parse-fn [form]
+(defn parse-fn
+  [form]
   (when (of-size? form 2)
     (let [[call binding] form]
       (when-let [[fn* args*] (parse-call call)]
@@ -573,53 +595,52 @@
           (-> (Function. fn* args* binding*)
               (with-source form)))))))
 
-(defn parse-rule-expr [form]
+(defn parse-rule-expr
+  [form]
   (when-let [[source* next-form] (take-source form)]
     (let [[name & args] next-form
-          name* (parse-plain-symbol name)
-          args* (parse-seq parse-pattern-el args)]
+          name*         (parse-plain-symbol name)
+          args*         (parse-seq parse-pattern-el args)]
       (when name*
         (cond
           (empty? args)
-            (raise "rule-expr requires at least one argument"
-                   {:error :parser/where, :form form})
+          (raise "rule-expr requires at least one argument"
+                 {:error :parser/where, :form form})
           (nil? args*)
-            (raise "Cannot parse rule-expr arguments, expected [ (variable | constant | '_')+ ]"
-                   {:error :parser/where, :form form})
+          (raise
+            "Cannot parse rule-expr arguments, expected [ (variable | constant | '_')+ ]"
+            {:error :parser/where, :form form})
           :else
-            (RuleExpr. source* name* args*)
+          (RuleExpr. source* name* args*)
           )))))
 
-(defn- collect-vars-acc [acc form]
+(defn- collect-vars-acc
+  [acc form]
   (cond
-    (instance? Variable form)
-      (conj acc form)
-    (instance? Not form)
-      (into acc (:vars form))
-    (instance? Or form)
-      (collect-vars-acc acc (:rule-vars form))
-    (-traversable? form)
-      (-collect-vars form acc)
-    (sequential? form)
-      (reduce collect-vars-acc acc form)
-    :else acc))
+    (instance? Variable form) (conj acc form)
+    (instance? Not form)      (into acc (:vars form))
+    (instance? Or form)       (collect-vars-acc acc (:rule-vars form))
+    (-traversable? form)      (-collect-vars form acc)
+    (sequential? form)        (reduce collect-vars-acc acc form)
+    :else                     acc))
 
-(defn- collect-vars [form]
-  (collect-vars-acc [] form))
+(defn- collect-vars [form] (collect-vars-acc [] form))
 
-(defn collect-vars-distinct [form]
-  (vec (distinct (collect-vars form))))
+(defn collect-vars-distinct [form] (vec (distinct (collect-vars form))))
 
-(defn- validate-join-vars [required free form]
+(defn- validate-join-vars
+  [required free form]
   (when (and (empty? required) (empty? free))
     (raise "Join variables should not be empty"
-      {:error :parser/where, :form form})))
+           {:error :parser/where, :form form})))
 
-(defn- validate-not [clause form]
+(defn- validate-not
+  [clause form]
   (validate-join-vars nil (:vars clause) form)
   clause)
 
-(defn parse-not [form]
+(defn parse-not
+  [form]
   (when-let [[source* next-form] (take-source form)]
     (let [[sym & clauses] next-form]
       (when (u/sym-name-eqs sym "not")
@@ -627,10 +648,12 @@
           (-> (Not. source* (collect-vars-distinct clauses*) clauses*)
               (with-source form)
               (validate-not form))
-          (raise "Cannot parse 'not' clause, expected [ src-var? 'not' clause+ ]"
-                 {:error :parser/where, :form form}))))))
+          (raise
+            "Cannot parse 'not' clause, expected [ src-var? 'not' clause+ ]"
+            {:error :parser/where, :form form}))))))
 
-(defn parse-not-join [form]
+(defn parse-not-join
+  [form]
   (when-let [[source* next-form] (take-source form)]
     (let [[sym vars & clauses] next-form]
       (when (u/sym-name-eqs sym "not-join")
@@ -640,36 +663,45 @@
             (-> (Not. source* vars* clauses*)
                 (with-source form)
                 (validate-not form))
-            (raise "Cannot parse 'not-join' clause, expected [ src-var? 'not-join' [variable+] clause+ ]"
-                   {:error :parser/where, :form form})))))))
+            (raise
+              "Cannot parse 'not-join' clause, expected [ src-var? 'not-join' [variable+] clause+ ]"
+              {:error :parser/where, :form form})))))))
 
-(defn validate-or [clause form]
+(defn validate-or
+  [clause form]
   (let [{{required :required
           free     :free} :rule-vars} clause]
     (validate-join-vars required free form)
     clause))
 
-(defn parse-and [form]
+(defn parse-and
+  [form]
   (when (and (sequential? form)
              (u/sym-name-eqs (first form) "and"))
     (let [clauses* (parse-clauses (next form))]
       (if (not-empty clauses*)
         (And. clauses*)
-        (raise "Cannot parse 'and' clause, expected [ 'and' clause+ ]"
-               {:error :parser/where, :form form})))))
+        (raise
+          "Cannot parse 'and' clause, expected [ 'and' clause+ ]"
+          {:error :parser/where, :form form})))))
 
-(defn parse-or [form]
+(defn parse-or
+  [form]
   (when-let [[source* next-form] (take-source form)]
     (let [[sym & clauses] next-form]
       (when (u/sym-name-eqs sym "or")
         (if-let [clauses* (parse-seq (some-fn parse-and parse-clause) clauses)]
-          (-> (Or. source* (RuleVars. nil (collect-vars-distinct clauses*)) clauses*)
-              (with-source form)
-              (validate-or form))
-          (raise "Cannot parse 'or' clause, expected [ src-var? 'or' clause+ ]"
-                 {:error :parser/where, :form form}))))))
+          (->
+            (Or. source* (RuleVars. nil (collect-vars-distinct clauses*))
+                 clauses*)
+            (with-source form)
+            (validate-or form))
+          (raise
+            "Cannot parse 'or' clause, expected [ src-var? 'or' clause+ ]"
+            {:error :parser/where, :form form}))))))
 
-(defn parse-or-join [form]
+(defn parse-or-join
+  [form]
   (when-let [[source* next-form] (take-source form)]
     (let [[sym vars & clauses] next-form]
       (when (u/sym-name-eqs sym "or-join")
@@ -679,10 +711,12 @@
             (-> (Or. source* vars* clauses*)
                 (with-source form)
                 (validate-or form))
-            (raise "Cannot parse 'or-join' clause, expected [ src-var? 'or-join' [variable+] clause+ ]"
-                   {:error :parser/where, :form form})))))))
+            (raise
+              "Cannot parse 'or-join' clause, expected [ src-var? 'or-join' [variable+] clause+ ]"
+              {:error :parser/where, :form form})))))))
 
-(defn parse-clause [form]
+(defn parse-clause
+  [form]
   (or
     (parse-not       form)
     (parse-not-join  form)
@@ -692,13 +726,14 @@
     (parse-fn        form)
     (parse-rule-expr form)
     (parse-pattern   form)
-    (raise "Cannot parse clause, expected (data-pattern | pred-expr | fn-expr | rule-expr | not-clause | not-join-clause | or-clause | or-join-clause)"
-           {:error :parser/where, :form form} )))
+    (raise
+      "Cannot parse clause, expected (data-pattern | pred-expr | fn-expr | rule-expr | not-clause | not-join-clause | or-clause | or-join-clause)"
+      {:error :parser/where, :form form} )))
 
-(defn parse-clauses [clauses]
-  (parse-seq parse-clause clauses))
+(defn parse-clauses [clauses] (parse-seq parse-clause clauses))
 
-(defn parse-where [form]
+(defn parse-where
+  [form]
   (or (parse-clauses form)
       (raise "Cannot parse :where clause, expected [clause+]"
              {:error :parser/where, :form form})))
@@ -710,44 +745,51 @@
 (deftrecord RuleBranch [vars clauses])
 (deftrecord Rule [name branches])
 
-(defn parse-rule [form]
+(defn parse-rule
+  [form]
   (if (sequential? form)
     (let [[head & clauses] form]
       (if (sequential? head)
         (let [[name & vars] head
+
               name*    (or (parse-plain-symbol name)
-                           (raise "Cannot parse rule name, expected plain-symbol"
-                                  {:error :parser/rule, :form form}))
+                           (raise
+                             "Cannot parse rule name, expected plain-symbol"
+                             {:error :parser/rule, :form form}))
               vars*    (parse-rule-vars vars)
               clauses* (or (not-empty (parse-clauses clauses))
                            (raise "Rule branch should have clauses"
                                   {:error :parser/rule, :form form}))]
-            {:name    name*
-             :vars    vars*
-             :clauses clauses*})
-        (raise "Cannot parse rule head, expected [rule-name rule-vars], got: " head
-               {:error :parser/rule, :form form})))
+          {:name    name*
+           :vars    vars*
+           :clauses clauses*})
+        (raise
+          "Cannot parse rule head, expected [rule-name rule-vars], got: " head
+          {:error :parser/rule, :form form})))
     (raise "Cannot parse rule, expected [rule-head clause+]"
            {:error :parser/rule, :form form})))
 
-(defn validate-arity [name branches]
+(defn validate-arity
+  [name branches]
   (let [vars0  (:vars (first branches))
         arity0 (rule-vars-arity vars0)]
     (doseq [b    (next branches)
             :let [vars (:vars b)]]
       (when (not= arity0 (rule-vars-arity vars))
-        (raise "Arity mismatch for rule '" (:symbol name) "': "
-               (flatten-rule-vars vars0) " vs. " (flatten-rule-vars vars)
-         {:error :parser/rule, :rule name})))))
+        (raise
+          "Arity mismatch for rule '" (:symbol name) "': "
+          (flatten-rule-vars vars0) " vs. " (flatten-rule-vars vars)
+          {:error :parser/rule, :rule name})))))
 
-(defn parse-rules [form]
+(defn parse-rules
+  [form]
   (vec
     ;; group rule branches by name
     (for [[name branches] (group-by :name (parse-seq parse-rule form))
-          :let [branches (mapv #(RuleBranch. (:vars %) (:clauses %)) branches)]]
-      (do
-        (validate-arity name branches)
-        (Rule. name branches)))))
+          :let            [branches (mapv #(RuleBranch. (:vars %) (:clauses %))
+                                          branches)]]
+      (do (validate-arity name branches)
+          (Rule. name branches)))))
 
 
 ;; query
@@ -757,7 +799,8 @@
   [qfind qorig-find qwith qreturn-map qin qwhere qorig-where qhaving
    qtimeout qorder qlimit qoffset])
 
-(defn query->map [query]
+(defn query->map
+  [query]
   (loop [parsed {}, key nil, qs query]
     (if-let [q (first qs)]
       (if (keyword? q)
@@ -765,7 +808,8 @@
         (recur (update-in parsed [key] conjv q) key (next qs)))
       parsed)))
 
-(defn explicit-input [parsed]
+(defn explicit-input
+  [parsed]
   (let [source (:source parsed)]
     (if (instance? Pattern parsed)
       source
@@ -773,13 +817,15 @@
         (when (not (instance? DefaultSrc source))
           source)))))
 
-(defn default-in [qwhere]
+(defn default-in
+  [qwhere]
   (if (seq (collect explicit-input qwhere))
     '[$]
     (let [srcs (collect #(instance? SrcVar %) qwhere)]
       (if (some #(= '$ (:symbol %)) srcs) '[$] []))))
 
-(defn validate-query [q form form-map]
+(defn validate-query
+  [q form form-map]
   (let [find-vars  (set (collect-vars (:qfind q)))
         with-vars  (set (:qwith q))
         in-vars    (set (collect-vars (:qin q)))
@@ -791,8 +837,9 @@
       (raise "Query for unknown vars: " (mapv :symbol unknown)
              {:error :parser/query, :vars unknown, :form form}))
     (when (seq shared)
-      (raise ":find and :with should not use same variables: " (mapv :symbol shared)
-             {:error :parser/query, :vars shared, :form form})))
+      (raise
+        ":find and :with should not use same variables: " (mapv :symbol shared)
+        {:error :parser/query, :vars shared, :form form})))
 
   (when-some [order-spec (:qorder q)]
     (let [find-elems  (find-elements (:qfind q))
@@ -813,20 +860,23 @@
 
   (when-some [return-map (:qreturn-map q)]
     (when (instance? FindScalar (:qfind q))
-      (raise (:type return-map) " does not work with single-scalar :find"
-             {:error :parser/query, :form form}))
+      (raise
+        (:type return-map) " does not work with single-scalar :find"
+        {:error :parser/query, :form form}))
     (when (instance? FindColl (:qfind q))
-      (raise (:type return-map) " does not work with collection :find"
-             {:error :parser/query, :form form})))
+      (raise
+        (:type return-map) " does not work with collection :find"
+        {:error :parser/query, :form form})))
 
   (when-some [return-symbols (:symbols (:qreturn-map q))]
     (let [find-elements (find-elements (:qfind q))]
       (when-not (= (count return-symbols) (count find-elements))
-        (raise "Count of " (:type (:qreturn-map q)) " must match count of :find"
-               {:error      :parser/query
-                :return-map (cons (:type (:qreturn-map q)) return-symbols)
-                :find       find-elements
-                :form       form}))))
+        (raise
+          "Count of " (:type (:qreturn-map q)) " must match count of :find"
+          {:error      :parser/query
+           :return-map (cons (:type (:qreturn-map q)) return-symbols)
+           :find       find-elements
+           :form       form}))))
 
   (when (< 1 (->> [(:keys form-map) (:syms form-map) (:strs form-map)]
                   (filter some?)
@@ -866,13 +916,14 @@
   ;; substituted at execution so one prepared query can serve many windows.
   (let [in-syms (set (map :symbol (collect-vars (:qin q))))]
     (doseq [[k label] [[:qlimit "limit"] [:qoffset "offset"]]
-            :let [v (get q k)]
-            :when (symbol? v)]
+            :let      [v (get q k)]
+            :when     (symbol? v)]
       (when-not (contains? in-syms v)
         (raise "Dynamic " label " variable must be bound in :in"
                {:error :parser/query :variable v :form form})))))
 
-(defn parse-timeout [t]
+(defn parse-timeout
+  [t]
   (cond
     (nil? t)        nil
     (pos-int? t)    t
@@ -880,7 +931,8 @@
     :else           (raise "Unsupported timeout format"
                            {:error :parser/query :form t})))
 
-(defn parse-limit [t]
+(defn parse-limit
+  [t]
   (cond
     (nil? t)        nil
     (pos-int? t)    t
@@ -891,7 +943,8 @@
     :else           (raise "Unsupported limit format"
                            {:error :parser/query :form t})))
 
-(defn parse-offset [t]
+(defn parse-offset
+  [t]
   (cond
     (nil? t)        nil
     (pos-int? t)    t
@@ -902,10 +955,10 @@
     :else           (raise "Unsupported offset format"
                            {:error :parser/query :form t})))
 
-(defn- var-or-idx? [x]
-  (or (symbol? x) (nat-int? x)))
+(defn- var-or-idx? [x] (or (symbol? x) (nat-int? x)))
 
-(defn- parse-order-vec [ob]
+(defn- parse-order-vec
+  [ob]
   (loop [res [] in? false vs ob]
     (if (seq vs)
       (let [cv (first vs)]
@@ -924,7 +977,8 @@
         (conj res :asc)
         res))))
 
-(defn parse-order [[ob]]
+(defn parse-order
+  [[ob]]
   (cond
     (symbol? ob)  [ob :asc]
     (nat-int? ob) [ob :asc]
@@ -933,13 +987,15 @@
     :else         (raise "Unsupported order-by format"
                          {:error :parser/query :form ob})))
 
-(defn- qwhere-qualified-fns [qwhere]
+(defn- qwhere-qualified-fns
+  [qwhere]
   (into #{}
         (comp (map #(-> % :fn :symbol))
            (filter qualified-symbol?))
         qwhere))
 
-(defn parse-query [q]
+(defn parse-query
+  [q]
   (let [qm     (cond
                  (map? q)        q
                  (sequential? q) (query->map q)
@@ -949,22 +1005,22 @@
         where  (vec (distinct (:where qm [])))
         qwhere (parse-where where)
         res    (map->Query
-                 {:qfind       (parse-find find)
-                  :qorig-find  find
-                  :qwith       (when-let [with (:with qm)]
-                                 (parse-with with))
-                  :qreturn-map (or (parse-return-map :keys (:keys qm))
-                                   (parse-return-map :syms (:syms qm))
-                                   (parse-return-map :strs (:strs qm)))
-                  :qin         (parse-in
-                                 (or (:in qm) (default-in qwhere)))
-                  :qwhere      qwhere
-                  :qorig-where where
-                  :qhaving     (parse-having (:having qm))
-                  :qtimeout    (parse-timeout (:timeout qm))
-                  :qorder      (parse-order (:order-by qm))
-                  :qoffset     (parse-offset (:offset qm))
-                  :qlimit      (parse-limit (:limit qm))
+                 {:qfind                (parse-find find)
+                  :qorig-find           find
+                  :qwith                (when-let [with (:with qm)]
+                                          (parse-with with))
+                  :qreturn-map          (or (parse-return-map :keys (:keys qm))
+                                            (parse-return-map :syms (:syms qm))
+                                            (parse-return-map :strs (:strs qm)))
+                  :qin                  (parse-in
+                                          (or (:in qm) (default-in qwhere)))
+                  :qwhere               qwhere
+                  :qorig-where          where
+                  :qhaving              (parse-having (:having qm))
+                  :qtimeout             (parse-timeout (:timeout qm))
+                  :qorder               (parse-order (:order-by qm))
+                  :qoffset              (parse-offset (:offset qm))
+                  :qlimit               (parse-limit (:limit qm))
                   ;; These are for result cache invalidation when
                   ;; function implementations change.
                   :qwhere-qualified-fns (qwhere-qualified-fns qwhere)})]

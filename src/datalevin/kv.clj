@@ -19,62 +19,57 @@
    [datalevin.read-encode :as enc]
    [datalevin.scan :as scan]
    [datalevin.kv.snapshot :refer [list-snapshot-entries]]
-   [datalevin.kv.retention :as retention :refer [gc-txlog-segments-local!
-                                   txlog-log-dbi-drop!
-                                   txlog-log-dbi-registration!
-                                   txlog-retention-state-local
-                                   txlog-retention-state-map]]
+   [datalevin.kv.retention :as retention
+    :refer [gc-txlog-segments-local! txlog-log-dbi-drop!
+            txlog-log-dbi-registration! txlog-retention-state-local
+            txlog-retention-state-map]]
    [datalevin.kv.scheduler :as scheduler]
-   [datalevin.kv.txlog :as kvtx :refer [close-failed-open!
-                                        close-txlog-state!
-                                        close-with-txlog!
-                                        read-commit-marker-state
-                                        refresh-runtime-marker-revision!
-                                        transact-with-txlog!
-                                        txlog-reset-pending!
-                                        txlog-runtime-state
-                                        verify-commit-marker-state
-                                        create-snapshot-now!
-                                        force-lmdb-sync-now!
-                                        recover-from-snapshot-open!
-                                        txlog-clear-replica-floor-state!
-                                        txlog-clear-snapshot-floor-state!
-                                        txlog-config-enabled? txlog-force-sync!
-                                        txlog-pin-backup-floor-state!
-                                        txlog-rollout-mode
-                                        txlog-rollout-watermarks
-                                        txlog-records
-                                        txlog-unpin-backup-floor-state!
-                                        txlog-update-replica-floor-state!
-                                        txlog-update-snapshot-floor-state!
-                                        txlog-watermarks-map
-                                        txlog-write-path-enabled?
-                                        with-runtime-txlog-state-guard
-                                        with-write-txn-lock-before-runtime-txlog-state]]
+   [datalevin.kv.txlog :as kvtx
+    :refer [close-failed-open! close-txlog-state! close-with-txlog!
+            read-commit-marker-state refresh-runtime-marker-revision!
+            transact-with-txlog! txlog-reset-pending! txlog-runtime-state
+            verify-commit-marker-state create-snapshot-now!
+            force-lmdb-sync-now! recover-from-snapshot-open!
+            txlog-clear-replica-floor-state!
+            txlog-clear-snapshot-floor-state!
+            txlog-config-enabled? txlog-force-sync!
+            txlog-pin-backup-floor-state! txlog-rollout-mode
+            txlog-rollout-watermarks txlog-records
+            txlog-unpin-backup-floor-state!
+            txlog-update-replica-floor-state!
+            txlog-update-snapshot-floor-state!
+            txlog-watermarks-map txlog-write-path-enabled?
+            with-runtime-txlog-state-guard
+            with-write-txn-lock-before-runtime-txlog-state]]
    [datalevin.lmdb :as l]
    [datalevin.txlog :as txlog]
    [datalevin.txlog.transfer :as transfer]
    [datalevin.tx-group.compat :as group]
    [datalevin.tx-group.failure :as failure]
    [datalevin.util :refer [deftype+ raise]])
-  (:import [java.util.concurrent.atomic AtomicReference AtomicBoolean]
-           [java.util.concurrent ConcurrentHashMap]
-           [java.util.function Function]))
+  (:import
+   [java.util.concurrent.atomic AtomicReference AtomicBoolean]
+   [java.util.concurrent ConcurrentHashMap]
+   [java.util.function Function]))
 
 (declare ->KVLMDB)
 
 (declare raw-lmdb)
 
-(defn- independent-control [db]
-  (when-let [info (i/kv-info db)] (:independent-control @info)))
+(defn- independent-control
+  [db]
+  (when-let [info (i/kv-info db)]
+    (:independent-control @info)))
 
 (def ^:dynamic ^:no-doc *server-write-slot-held?*
   "Standalone server administration already owns its transaction semaphore."
   false)
 
-(defn- write-control [db]
+(defn- write-control
+  [db]
   (let [control (independent-control db)]
-    (when-not (and (:server? control) *server-write-slot-held?*) control)))
+    (when-not (and (:server? control) *server-write-slot-held?*)
+      control)))
 
 (defn write-batch-delay-nanos
   "Optional idle collection window, shared by embedded KV and Datalog writes."
@@ -138,11 +133,14 @@
    (mirror-replayed-txlog-record! db record preapply-rows nil))
   ([db record preapply-rows opts]
    (i/check-ready db)
-   (kvtx/mirror-replayed-txlog-record! (raw-lmdb db) record preapply-rows opts)))
+   (kvtx/mirror-replayed-txlog-record!
+     (raw-lmdb db) record preapply-rows opts)))
+
 (defn mirror-replayed-txlog-records!
   [db records preapply-fn]
   (i/check-ready db)
   (kvtx/mirror-replayed-txlog-records! (raw-lmdb db) records preapply-fn))
+
 (def batchable-replay-record? kvtx/batchable-replay-record?)
 
 (defn replay-txlog-rows!
@@ -150,8 +148,6 @@
   [db rows lsn]
   (i/check-ready db)
   (kvtx/replay-txlog-rows! (raw-lmdb db) rows lsn))
-
-
 
 (defn open-tx-log
   ([db from-lsn]
@@ -349,10 +345,10 @@
     (if-let [control (independent-control db)]
       ((:watermarks control))
       (if-let [state (txlog/state db)]
-      (txlog-watermarks-map db state)
-      (if (txlog-config-enabled? db)
-        (txlog-rollout-watermarks db (txlog-rollout-mode db))
-        {:wal? false}))))
+        (txlog-watermarks-map db state)
+        (if (txlog-config-enabled? db)
+          (txlog-rollout-watermarks db (txlog-rollout-mode db))
+          {:wal? false}))))
 
   (open-tx-log
     [this from-lsn]
@@ -378,23 +374,23 @@
     (if-let [control (independent-control db)]
       ((:force! control))
       (with-runtime-txlog-state-guard
-      db
-      (fn []
-        (cond
-          (not (txlog-config-enabled? db))
-          (txlog/enabled-state db)
+        db
+        (fn []
+          (cond
+            (not (txlog-config-enabled? db))
+            (txlog/enabled-state db)
 
-          (not (txlog-write-path-enabled? db))
-          (let [rollout-mode (txlog-rollout-mode db)]
-            {:synced?    false
-             :skipped?   true
-             :reason     :rollback
-             :watermarks (txlog-rollout-watermarks db rollout-mode)})
+            (not (txlog-write-path-enabled? db))
+            (let [rollout-mode (txlog-rollout-mode db)]
+              {:synced?    false
+               :skipped?   true
+               :reason     :rollback
+               :watermarks (txlog-rollout-watermarks db rollout-mode)})
 
-          :else
-          (let [state (txlog/enabled-state db)]
-            (assoc (txlog-force-sync! state)
-                   :watermarks (txlog-watermarks-map db state))))))))
+            :else
+            (let [state (txlog/enabled-state db)]
+              (assoc (txlog-force-sync! state)
+                     :watermarks (txlog-watermarks-map db state))))))))
 
   (force-lmdb-sync!
     [_]
@@ -404,8 +400,7 @@
         {:synced?    true
          :watermarks (if-let [state (txlog/state db)]
                        (txlog-watermarks-map db state)
-                       (txlog-rollout-watermarks db
-                                                 (txlog-rollout-mode db)))})
+                       (txlog-rollout-watermarks db (txlog-rollout-mode db)))})
       (txlog/enabled-state db)))
 
   (create-snapshot!
@@ -416,22 +411,22 @@
     (if-let [control (independent-control db)]
       ((:snapshot! control))
       (with-write-txn-lock-before-runtime-txlog-state
-      db
-      (fn []
-        (if (txlog-write-path-enabled? db)
-          (create-snapshot-now! db)
-          (if (txlog-config-enabled? db)
-            (let [rollout-mode (txlog-rollout-mode db)]
-              {:ok?        false
-               :skipped?   true
-               :reason     :rollback
-               :watermarks (txlog-rollout-watermarks db rollout-mode)})
-            (txlog/enabled-state db)))))))
+        db
+        (fn []
+          (if (txlog-write-path-enabled? db)
+            (create-snapshot-now! db)
+            (if (txlog-config-enabled? db)
+              (let [rollout-mode (txlog-rollout-mode db)]
+                {:ok?        false
+                 :skipped?   true
+                 :reason     :rollback
+                 :watermarks (txlog-rollout-watermarks db rollout-mode)})
+              (txlog/enabled-state db)))))))
 
   (list-snapshots [_]
-    (if-let [control (independent-control db)]
-      ((:snapshots control))
-      (list-snapshot-entries db)))
+                  (if-let [control (independent-control db)]
+                    ((:snapshots control))
+                    (list-snapshot-entries db)))
 
   (snapshot-scheduler-state
     [_]
@@ -516,9 +511,9 @@
       (txlog-reset-pending! (i/kv-info db)))
     (i/abort-transact-kv db))
   (check-ready [_]
-    (when (and handle (.get ^AtomicBoolean (:closed? handle)))
-      (raise "LMDB handle is closed." {:type :lmdb/closed}))
-    (i/check-ready db))
+               (when (and handle (.get ^AtomicBoolean (:closed? handle)))
+                 (raise "LMDB handle is closed." {:type :lmdb/closed}))
+               (i/check-ready db))
   (clear-dbi
     [this dbi-name]
     (custom-kv/guard-internal! db dbi-name)
@@ -546,11 +541,11 @@
     (if handle
       ((:close! handle))
       (try
-      (i/close-kv db)
-      (finally
-        ;; A fenced native call can outlive a close deadline. Its WAL channels
-        ;; and runtime must stay registered until native teardown succeeds.
-        (when (i/closed-kv? db) (close-txlog-state! db))))))
+        (i/close-kv db)
+        (finally
+          ;; A fenced native call can outlive a close deadline. Its WAL channels
+          ;; and runtime must stay registered until native teardown succeeds.
+          (when (i/closed-kv? db) (close-txlog-state! db))))))
   (close-transact-kv
     [_]
     (with-write-txn-lock-before-runtime-txlog-state
@@ -608,14 +603,14 @@
     (if-let [open! (:open-dbi! (independent-control db))]
       (do (.check-ready this) (open! dbi-name opts))
       (let [before   (try
-                     (i/dbi-opts db dbi-name)
-                     (catch Exception _ nil))
-          prepared (if l/*raw-kv?* opts
-                       (custom-kv/prepare-dbi! this db dbi-name opts))
-          res      (i/open-dbi db dbi-name prepared)
-          after    (i/dbi-opts db dbi-name)]
-      (txlog-log-dbi-registration! this db dbi-name before after)
-      res)))
+                       (i/dbi-opts db dbi-name)
+                       (catch Exception _ nil))
+            prepared (if l/*raw-kv?* opts
+                         (custom-kv/prepare-dbi! this db dbi-name opts))
+            res      (i/open-dbi db dbi-name prepared)
+            after    (i/dbi-opts db dbi-name)]
+        (txlog-log-dbi-registration! this db dbi-name before after)
+        res)))
   (open-list-dbi [this list-name] (.open-list-dbi this list-name nil))
   (open-list-dbi
     [this list-name opts]
@@ -667,28 +662,30 @@
             (custom-kv/transact! this db dbi-name txs k-type v-type raw-lmdb)
             (l/writing? db)
             (if (and (:embedded? control) (not (l/row-capture db)))
-              (transact-with-txlog! db (txlog/state db) dbi-name txs k-type v-type)
+              (transact-with-txlog!
+                db (txlog/state db) dbi-name txs k-type v-type)
               (i/transact-kv db dbi-name txs k-type v-type))
             (and (:embedded? control) (Thread/holdsLock (l/write-txn db)))
-            (transact-with-txlog! db (txlog/state db) dbi-name txs k-type v-type)
+            (transact-with-txlog!
+              db (txlog/state db) dbi-name txs k-type v-type)
             :else ((:transact! control) dbi-name txs k-type v-type)))
       (if-let [g (write-group db :kv)]
-      (group/submit! g
-                     (fn [execute]
-                       (l/with-transaction-kv [tx this]
-                         (execute tx)))
-                     #(i/transact-kv % dbi-name txs k-type v-type)
-                     (write-batch-delay-nanos db))
-      (if (custom-kv/custom-txs? db dbi-name txs)
-        (custom-kv/transact! this db dbi-name txs k-type v-type raw-lmdb)
-        (with-write-txn-lock-before-runtime-txlog-state
-          db
-          (fn []
-            (if (txlog-write-path-enabled? db)
-              (if-let [state (txlog-runtime-state db)]
-                (transact-with-txlog! db state dbi-name txs k-type v-type)
-                (i/transact-kv db dbi-name txs k-type v-type))
-              (i/transact-kv db dbi-name txs k-type v-type))))))))
+        (group/submit! g
+                       (fn [execute]
+                         (l/with-transaction-kv [tx this]
+                           (execute tx)))
+                       #(i/transact-kv % dbi-name txs k-type v-type)
+                       (write-batch-delay-nanos db))
+        (if (custom-kv/custom-txs? db dbi-name txs)
+          (custom-kv/transact! this db dbi-name txs k-type v-type raw-lmdb)
+          (with-write-txn-lock-before-runtime-txlog-state
+            db
+            (fn []
+              (if (txlog-write-path-enabled? db)
+                (if-let [state (txlog-runtime-state db)]
+                  (transact-with-txlog! db state dbi-name txs k-type v-type)
+                  (i/transact-kv db dbi-name txs k-type v-type))
+                (i/transact-kv db dbi-name txs k-type v-type))))))))
   (val-compressor [_] (i/val-compressor db))
 
   (def-read-kv-forwarders this db
@@ -795,23 +792,24 @@
   "Compile fixed point-read arguments for local and server execution. A DBI
   handle is retained only while its environment and DBI metadata are current."
   [dbi-name k-type v-type ignore-key?]
-  (let [state (AtomicReference.)
+  (let [state  (AtomicReference.)
         decode (b/buffer-reader v-type)
         encode (enc/buffer-writer v-type)]
     (fn [db k encoded?]
-      (let [raw (raw-lmdb db)
-            _ (i/check-ready raw)
-            info @(i/kv-info raw)
-            dbis (:dbis info)
+      (let [raw                        (raw-lmdb db)
+            _                          (i/check-ready raw)
+            info                       @(i/kv-info raw)
+            dbis                       (:dbis info)
             ^ValueReaderState previous (.get state)
             ^ValueReaderState current
             (if (and previous (identical? raw (.-raw previous))
                      (identical? dbis (.-dbis previous)))
               previous
               (let [dbi (i/get-dbi raw dbi-name false)
-                    current (ValueReaderState.
-                              raw (:dbis @(i/kv-info raw)) dbi
-                              (contains? (:custom-dbis @(i/kv-info raw)) dbi-name))]
+                    current
+                    (ValueReaderState.
+                      raw (:dbis @(i/kv-info raw)) dbi
+                      (contains? (:custom-dbis @(i/kv-info raw)) dbi-name))]
                 (.set state current)
                 current))]
         (if (and (.-custom? current) (not l/*raw-kv?*))
@@ -821,7 +819,7 @@
               #(scan/read-prepared-value raw (.-dbi current) k k-type
                                          decode encode ignore-key? %))
             (scan/read-prepared-value raw (.-dbi current) k k-type
-                                     decode encode ignore-key? nil)))))))
+                                      decode encode ignore-key? nil)))))))
 
 (defn ^:no-doc update-request
   "Build an ordinary update resolver with optional atomic bookkeeping rows.
@@ -829,18 +827,19 @@
   [db dbi-name k f k-type v-type args extra-rows]
   (when-not (custom-kv/custom-dbi? (raw-lmdb db) dbi-name)
     (let [submitter (Thread/currentThread)
-          bindings (get-thread-bindings)]
+          bindings  (get-thread-bindings)]
       (fn [tx]
         (when (i/list-dbi? tx dbi-name)
           (raise "update-kv requires a single-value DBI" {:dbi-name dbi-name}))
-        (let [old (i/get-value tx dbi-name k k-type v-type)
+        (let [old   (i/get-value tx dbi-name k k-type v-type)
               value (failure/with-user-body
                       (l/transaction-failed (raw-lmdb tx))
                       (if (identical? submitter (Thread/currentThread))
                         (apply f old args)
                         (with-bindings bindings (apply f old args))))]
           (if (seq extra-rows)
-            [nil (into [(l/kv-tx :put dbi-name k value k-type v-type)] extra-rows)
+            [nil (into [(l/kv-tx :put dbi-name k value k-type v-type)]
+                       extra-rows)
              :data :data]
             [dbi-name [[:put k value]] k-type v-type]))))))
 
@@ -855,23 +854,25 @@
   ([db dbi-name k f k-type v-type & args]
    (if (satisfies? i/IRemoteKV db)
      (i/remote-update-kv db dbi-name k f k-type v-type args)
-     (if-let [update! (when-not (or (l/writing? db)
-                                  (custom-kv/custom-dbi? (raw-lmdb db) dbi-name))
-                       (:update! (write-control db)))]
+     (if-let [update!
+              (when-not (or (l/writing? db)
+                            (custom-kv/custom-dbi? (raw-lmdb db) dbi-name))
+                (:update! (write-control db)))]
        (let [op (update-request db dbi-name k f k-type v-type args nil)]
          (i/check-ready db)
          (update! op))
        (grouped-write!
-       db
-       (fn [tx]
-         (when (i/list-dbi? tx dbi-name)
-           (raise "update-kv requires a single-value DBI" {:dbi-name dbi-name}))
-         (let [old (i/get-value tx dbi-name k k-type v-type)
-               value (failure/with-user-body
-                       (l/transaction-failed (raw-lmdb tx))
-                       (apply f old args))]
-           (i/transact-kv tx dbi-name [[:put k value]] k-type v-type)
-           :transacted)))))))
+         db
+         (fn [tx]
+           (when (i/list-dbi? tx dbi-name)
+             (raise "update-kv requires a single-value DBI"
+                    {:dbi-name dbi-name}))
+           (let [old   (i/get-value tx dbi-name k k-type v-type)
+                 value (failure/with-user-body
+                         (l/transaction-failed (raw-lmdb tx))
+                         (apply f old args))]
+             (i/transact-kv tx dbi-name [[:put k value]] k-type v-type)
+             :transacted)))))))
 
 (defn prepare-update-kv
   "Prepare an atomic update with a fixed function, types and extra arguments.
@@ -896,7 +897,8 @@
    (prepare-get-value db dbi-name k-type v-type true))
   ([db dbi-name k-type v-type ignore-key?]
    (if (satisfies? i/IRemotePrepared db)
-     (i/prepare-remote-read db :get-value [dbi-name nil k-type v-type ignore-key?])
+     (i/prepare-remote-read
+       db :get-value [dbi-name nil k-type v-type ignore-key?])
      (let [reader (value-reader dbi-name k-type v-type ignore-key?)]
        (i/check-ready (raw-lmdb db))
        (i/get-dbi (raw-lmdb db) dbi-name false)

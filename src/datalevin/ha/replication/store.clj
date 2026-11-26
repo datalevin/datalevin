@@ -370,21 +370,21 @@
 
 (defn fresh-ha-local-watermark-snapshot
   [m kv-store]
-  (let [state-lsn (long (or (:ha-local-last-applied-lsn m) 0))
-        role (:ha-role m)
+  (let [state-lsn     (long (or (:ha-local-last-applied-lsn m) 0))
+        role          (:ha-role m)
         watermark-lsn (read-ha-local-watermark-lsn* kv-store)
-        snapshot-lsn (read-ha-local-snapshot-current-lsn kv-store)
-        payload-lsn (read-ha-local-payload-lsn kv-store)
+        snapshot-lsn  (read-ha-local-snapshot-current-lsn kv-store)
+        payload-lsn   (read-ha-local-payload-lsn kv-store)
         persisted-lsn (long (read-ha-local-persisted-lsn kv-store))
-        ceiling-lsn (cap-follower-lsn-to-authority
-                     m
-                     (ha-local-materialized-data-lsn role
-                                                     watermark-lsn
-                                                     snapshot-lsn
-                                                     payload-lsn))
+        ceiling-lsn   (cap-follower-lsn-to-authority
+                        m
+                        (ha-local-materialized-data-lsn role
+                                                        watermark-lsn
+                                                        snapshot-lsn
+                                                        payload-lsn))
         follower-floor-lsn
         (ha-clamped-follower-floor-lsn
-         persisted-lsn snapshot-lsn ceiling-lsn)
+          persisted-lsn snapshot-lsn ceiling-lsn)
         tracked-follower-next-lsn
         (when (integer? (:ha-follower-next-lsn m))
           (long (:ha-follower-next-lsn m)))
@@ -404,19 +404,19 @@
                 (if (pos? (long ceiling-lsn))
                   (long-min2 ceiling-lsn replayed-follower-lsn)
                   state-lsn)))]
-    {:role role
-     :kv-store kv-store
-     :state-lsn state-lsn
-     :watermark-lsn watermark-lsn
-     :snapshot-lsn snapshot-lsn
-     :payload-lsn payload-lsn
-     :persisted-lsn persisted-lsn
-     :ceiling-lsn ceiling-lsn
-     :follower-floor-lsn follower-floor-lsn
-     :tracked-follower-next-lsn tracked-follower-next-lsn
+    {:role                         role
+     :kv-store                     kv-store
+     :state-lsn                    state-lsn
+     :watermark-lsn                watermark-lsn
+     :snapshot-lsn                 snapshot-lsn
+     :payload-lsn                  payload-lsn
+     :persisted-lsn                persisted-lsn
+     :ceiling-lsn                  ceiling-lsn
+     :follower-floor-lsn           follower-floor-lsn
+     :tracked-follower-next-lsn    tracked-follower-next-lsn
      :tracked-follower-applied-lsn tracked-follower-applied-lsn
-     :replayed-follower-lsn replayed-follower-lsn
-     :local-last-applied-lsn local-last-applied-lsn}))
+     :replayed-follower-lsn        replayed-follower-lsn
+     :local-last-applied-lsn       local-last-applied-lsn}))
 
 (defn- cached-ha-local-watermark-snapshot
   [m kv-store]
@@ -518,10 +518,10 @@
                  ;; txlog watermarks as proof that payload data is materialized.
                  (if (= :leader (:ha-role m))
                    (ha-local-materialized-data-lsn
-                    (:ha-role m)
-                    (read-ha-local-watermark-lsn* kv-store)
-                    (read-ha-local-snapshot-current-lsn kv-store)
-                    payload-lsn)
+                     (:ha-role m)
+                     (read-ha-local-watermark-lsn* kv-store)
+                     (read-ha-local-snapshot-current-lsn kv-store)
+                     payload-lsn)
                    payload-lsn)]
              materialized-lsn)
            (if (and (bootstrap-empty-lease? observed-lease)
@@ -530,27 +530,29 @@
              state-lsn))
          (catch Throwable e
            (when-not (closed-kv-race? e (local-kv-store m))
-             (log/warn e "Unable to read fresh local txlog watermarks for HA promotion lag guard"
-                       {:db-name (some-> (:store m) i/opts :db-name)}))
+             (log/warn
+               e "Unable to read fresh local txlog watermarks for HA promotion lag guard"
+               {:db-name (some-> (:store m) i/opts :db-name)}))
            state-lsn)))))
 
 (defn ha-promotion-lag-guard
   ([m observed-lease]
-   (ha-promotion-lag-guard m observed-lease
-                           (fresh-ha-promotion-local-last-applied-lsn
-                            m observed-lease)))
+   (ha-promotion-lag-guard
+     m observed-lease
+     (fresh-ha-promotion-local-last-applied-lsn
+       m observed-lease)))
   ([m observed-lease local-last-applied-lsn]
    (let [leader-last-applied-lsn
          (long (or (:leader-last-applied-lsn observed-lease) 0))
          local-last-applied-lsn (long (or local-last-applied-lsn 0))
-         lag-lsn (nonnegative-long-diff leader-last-applied-lsn
-                                        local-last-applied-lsn)
-         max-lag-lsn (long (or (:ha-max-promotion-lag-lsn m) 0))]
-     {:ok? (<= lag-lsn max-lag-lsn)
+         lag-lsn                (nonnegative-long-diff leader-last-applied-lsn
+                                                       local-last-applied-lsn)
+         max-lag-lsn            (long (or (:ha-max-promotion-lag-lsn m) 0))]
+     {:ok?                     (<= lag-lsn max-lag-lsn)
       :leader-last-applied-lsn leader-last-applied-lsn
-      :local-last-applied-lsn local-last-applied-lsn
-      :lag-lsn lag-lsn
-      :max-lag-lsn max-lag-lsn})))
+      :local-last-applied-lsn  local-last-applied-lsn
+      :lag-lsn                 lag-lsn
+      :max-lag-lsn             max-lag-lsn})))
 
 (def ^:private close-ha-local-store! snap/close-ha-local-store!)
 (def ^:private refresh-ha-local-dt-db snap/refresh-ha-local-dt-db)

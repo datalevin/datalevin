@@ -16,6 +16,10 @@
   (:import
    [java.util.concurrent ExecutorService TimeUnit]))
 
+(defn ha-now-ms [] (System/currentTimeMillis))
+
+(defn ha-now-nanos [] (System/nanoTime))
+
 (defn long-max2 ^long
   [a b]
   (let [a (long a)

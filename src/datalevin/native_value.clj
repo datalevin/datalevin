@@ -1,10 +1,21 @@
+;;
+;; Copyright (c) Huahai Yang. All rights reserved.
+;; The use and distribution terms for this software are covered by the
+;; Eclipse Public License 2.0 (https://opensource.org/license/epl-2-0)
+;; which can be found in the file LICENSE at the root of this distribution.
+;; By using this software in any fashion, you are agreeing to be bound by
+;; the terms of this license.
+;; You must not remove this notice, or any other, from this software.
+;;
 (ns ^:no-doc datalevin.native-value
   "Native value snapshots for process-local spills and explicit wire readers."
   (:require
-   [datalevin.util :refer [raise]] [taoensso.nippy :as nippy])
-  (:import [datalevin NativeValue]
-           [java.io DataInput DataOutput]
-           [java.util HashMap]))
+   [datalevin.util :refer [raise]]
+   [taoensso.nippy :as nippy])
+  (:import
+   [datalevin NativeValue]
+   [java.io DataInput DataOutput]
+   [java.util HashMap]))
 
 (def ^:dynamic *spill-bindings* nil)
 (def ^:dynamic *wire-native-value* false)
@@ -35,7 +46,8 @@
        (string? (first x))
        (bytes? (second x))))
 
-(nippy/extend-freeze NativeValue :datalevin/native-spill
+(nippy/extend-freeze
+  NativeValue :datalevin/native-spill
   [^NativeValue value ^DataOutput out]
   (let [id      (.codecId value)
         payload (.payload value)]
@@ -46,27 +58,29 @@
         (nippy/freeze-to-out! out [(.typeName value) payload]))
       (do
         (when-not (and *spill-bindings* (not-empty id))
-          (raise "Cannot serialize a native value outside its spill store"
-                          {:type-name (.typeName value)}))
+          (raise
+            "Cannot serialize a native value outside its spill store"
+            {:type-name (.typeName value)}))
         (let [bindings ^HashMap *spill-bindings*]
           (when-not (.containsKey bindings id)
             (.put bindings id (.withPayload value (byte-array 0))))
           (.writeUTF out id)
           (nippy/freeze-to-out! out payload))))))
 
-(nippy/extend-thaw :datalevin/native-spill
+(nippy/extend-thaw
+  :datalevin/native-spill
   [^DataInput in]
-  (let [id    (.readUTF in)
-        data  (nippy/thaw-from-in! in)]
+  (let [id   (.readUTF in)
+        data (nippy/thaw-from-in! in)]
     (if (empty? id)
       (do
         (when-not (and *wire-native-value* (wire-native-value? data))
           (raise "Malformed native wire value or wrong decoding context"
-                          {:codec-id id}))
+                 {:codec-id id}))
         (try
           (when-not *wire-reader*
             (raise "Missing receiver native type binding"
-                            {:type-name (first data)}))
+                   {:type-name (first data)}))
           (*wire-reader* (first data) (second data))
           (catch Exception e
             (throw (ex-info (str "Native value decoding failed: " (ex-message e))
@@ -78,7 +92,7 @@
         (if (bytes? data)
           (.withPayload binding data)
           (raise "Malformed native value payload in spill binding mode"
-                          {:codec-id id
-                           :payload-type (type data)}))
+                 {:codec-id     id
+                  :payload-type (type data)}))
         (raise "Malformed native value or missing spill binding"
-                        {:codec-id id :payload data})))))
+               {:codec-id id :payload data})))))

@@ -51,7 +51,8 @@
                             #'qo/*plan-cache* *plan-cache*})
      (try ~@body (finally (pop-thread-bindings)))))
 
-(defmacro ^:private source-inputs? [inputs]
+(defmacro ^:private source-inputs?
+  [inputs]
   ;; Keep the primitive boolean branch in each caller; a predicate function
   ;; adds an object-returning Clojure call to native entrypoints.
   `(QuerySourceDispatch/hasSource ~inputs DB))
@@ -59,12 +60,13 @@
 (defonce ^:private source-executor
   (delay (requiring-resolve 'datalevin.query.source.driver/run)))
 
-(defn- run-source [query inputs options]
+(defn- run-source
+  [query inputs options]
   ;; Source execution is JVM-only. Reject before lazy resolution, since a
   ;; native image need not contain the optional executor's compiled classes.
   (when (u/graal?)
     (raise "Query-source execution is unsupported in native images"
-           {:error :query-source/unsupported :phase :execution-mode
+           {:error    :query-source/unsupported :phase :execution-mode
             :query-id (str (random-uuid))}))
   (@source-executor query inputs options))
 
@@ -135,7 +137,8 @@
          (assoc (vec inputs) remote-idx :remote-db-placeholder)]))))
 
 (defn- remote-query-result
-  ([store query inputs execute] (remote-query-result store query inputs nil execute))
+  ([store query inputs execute]
+   (remote-query-result store query inputs nil execute))
   ([store query inputs validate execute]
    (db/check-remote-read! store)
    ;; Secondary indexes, server functions and UDF registries can change without
@@ -144,8 +147,8 @@
    (if (and *cache?* qcache/*cache?*
             (db/cache-active? store)
             (not-any? #(and (symbol? %)
-                           (or (namespace %) (= 'udf %)
-                               (contains? qresolve/tuple-producing-fns %)))
+                            (or (namespace %) (= 'udf %)
+                                (contains? qresolve/tuple-producing-fns %)))
                       (tree-seq coll? seq [query inputs])))
      (db/cached-remote-read store [:q query inputs] validate execute)
      (execute))))
@@ -158,43 +161,53 @@
       (remote-query-result store query inputs' #(i/q store query inputs'))
       (apply perform query inputs))))
 
-(defn- prepared-query [query]
+(defn- prepared-query
+  [query]
   (let [parsed-q (qcache/parsed-q query *query-cache*)
-        source (first (:qin parsed-q))]
+        source   (first (:qin parsed-q))]
     (when-not (and (instance? BindScalar source)
-                  (instance? SrcVar (:variable source)))
-      (raise "A prepared query requires a database source as its first :in binding"
-             {:error :prepared/query-inputs}))
+                   (instance? SrcVar (:variable source)))
+      (raise
+        "A prepared query requires a database source as its first :in binding"
+        {:error :prepared/query-inputs}))
     parsed-q))
 
-(defn- check-query-input-count! [inputs ^long expected]
+(defn- check-query-input-count!
+  [inputs ^long expected]
   (when-not (and (vector? inputs) (== expected (long (count inputs))))
     (raise "Prepared query inputs must be a vector with " expected " values"
            {:error :prepared/query-inputs :expected expected})))
 
-(defn- check-query-inputs! [inputs ^long expected]
+(defn- check-query-inputs!
+  [inputs ^long expected]
   (check-query-input-count! inputs expected)
   (when (source-inputs? inputs)
-    (raise "Prepared query sources are unsupported" {:error :query-source/unsupported})))
+    (raise "Prepared query sources are unsupported"
+           {:error :query-source/unsupported})))
 
-(defn- result-reader [parsed-q]
-  (let [execute (qcache/prepare-result-reader parsed-q run-native-query)
+(defn- result-reader
+  [parsed-q]
+  (let [execute       (qcache/prepare-result-reader parsed-q run-native-query)
         encoded-point (point/prepared-executor
-                        parsed-q (point/point-lookup-projection-shape parsed-q) true)
+                        parsed-q (point/point-lookup-projection-shape parsed-q)
+                        true)
         encoded-range (ordered-range/prepared-encoded-executor parsed-q)
-        expected (count (:qin parsed-q))]
+        expected      (count (:qin parsed-q))]
     (fn [db inputs encoded?]
       (check-query-inputs! inputs expected)
-      (let [inputs (if (identical? db (nth inputs 0)) inputs (assoc inputs 0 db))
-            result (if encoded?
-                     (if encoded-range
-                       (let [resolved (qexec/resolve-window parsed-q inputs)
-                             range-result (encoded-range resolved inputs)]
-                         (if (identical? range-result point/unsupported)
-                           (encoded-point inputs)
-                           range-result))
-                       (encoded-point inputs))
-                     point/unsupported)]
+      (let [inputs (if (identical? db (nth inputs 0))
+                     inputs
+                     (assoc inputs 0 db))
+            result
+            (if encoded?
+              (if encoded-range
+                (let [resolved     (qexec/resolve-window parsed-q inputs)
+                      range-result (encoded-range resolved inputs)]
+                  (if (identical? range-result point/unsupported)
+                    (encoded-point inputs)
+                    range-result))
+                (encoded-point inputs))
+              point/unsupported)]
         (if (identical? result point/unsupported)
           (do
             (qexec/mark-parsing-finished!)

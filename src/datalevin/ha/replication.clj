@@ -39,14 +39,6 @@
     ExecutorService Executors ForkJoinPool Future ThreadFactory TimeUnit]
    [java.util.concurrent.atomic AtomicLong]))
 
-(defn ^:redef ha-now-ms
-  []
-  (System/currentTimeMillis))
-
-(defn ^:redef ha-now-nanos
-  []
-  (System/nanoTime))
-
 (defn- ha-replay-debug-enabled?
   []
   (u/env-enabled? "HA_REPLAY_DEBUG"))
@@ -72,6 +64,7 @@
 (def ^:dynamic *ha-current-state-fn*
   (fn []
     nil))
+
 (declare with-store-runtime-bindings)
 
 (def ^:private read-ha-local-snapshot-current-lsn
@@ -430,7 +423,7 @@
    (let [items (if (vector? coll)
                  coll
                  (vec coll))
-         n (count items)]
+         n     (count items)]
      (cond
        (zero? n)
        []
@@ -442,26 +435,26 @@
        (let [^ExecutorService executor (ha-probe-executor-for m)
              ^ExecutorCompletionService completion
              (ExecutorCompletionService. executor)
-             ^objects results (object-array n)
-             ^objects values (object-array n)
-             ^objects errors (object-array n)
-             ^objects futures (object-array n)
-             completed (boolean-array n)
-             timeout-ms (long (ha-probe-round-timeout-ms m))
+             ^objects results          (object-array n)
+             ^objects values           (object-array n)
+             ^objects errors           (object-array n)
+             ^objects futures          (object-array n)
+             completed                 (boolean-array n)
+             timeout-ms                (long (ha-probe-round-timeout-ms m))
              deadline-nanos
              (saturated-long-add
-              (long (ha-now-nanos))
-              (.toNanos TimeUnit/MILLISECONDS timeout-ms))]
+               (long (hu/ha-now-nanos))
+               (.toNanos TimeUnit/MILLISECONDS timeout-ms))]
          (dotimes [idx n]
            (aset futures idx
                  (.submit completion
                           ^Callable
                           (HaParallelProbeTask.
-                           (int idx)
-                           (nth items idx)
-                           f
-                           values
-                           errors))))
+                            (int idx)
+                            (nth items idx)
+                            f
+                            values
+                            errors))))
          (letfn [(finish [^long first-failure]
                    (if (neg? first-failure)
                      (loop [idx 0
@@ -471,10 +464,10 @@
                                 (conj! acc (aget results idx)))
                          (persistent! acc)))
                      (let [index (int first-failure)
-                           item (nth items index)
+                           item  (nth items index)
                            error (aget errors index)
                            failure-count
-                           (loop [idx 0
+                           (loop [idx   0
                                   count (long 0)]
                              (if (< idx n)
                                (recur (unchecked-inc-int idx)
@@ -484,12 +477,12 @@
                                         count))
                                count))]
                        (throw
-                        (ex-info "HA parallel probe task failed"
-                                 {:error :ha/parallel-probe-failed
-                                  :index index
-                                  :item item
-                                  :failure-count failure-count}
-                                 error)))))
+                         (ex-info "HA parallel probe task failed"
+                                  {:error         :ha/parallel-probe-failed
+                                   :index         index
+                                   :item          item
+                                   :failure-count failure-count}
+                                  error)))))
                  (record-completion [^long remaining
                                      ^long first-failure
                                      ^Future completed-future]
@@ -506,15 +499,15 @@
                             (long idx)
                             first-failure)]))))
                  (drain-ready [^long remaining ^long first-failure]
-                   (loop [remaining remaining
+                   (loop [remaining     remaining
                           first-failure first-failure]
                      (if-let [completed-future (.poll completion)]
                        (let [[next-remaining next-first-failure]
                              (record-completion
-                              remaining
-                              first-failure
-                              completed-future)
-                             remaining (long next-remaining)
+                               remaining
+                               first-failure
+                               completed-future)
+                             remaining     (long next-remaining)
                              first-failure (long next-first-failure)]
                          (recur remaining first-failure))
                        [remaining first-failure])))
@@ -537,16 +530,16 @@
                      (when-not (aget completed idx)
                        (when-let [^Future future (aget futures idx)]
                          (.cancel future true)))))]
-           (loop [remaining (long n)
+           (loop [remaining     (long n)
                   first-failure (long -1)]
-             (let [remaining (long remaining)
+             (let [remaining     (long remaining)
                    first-failure (long first-failure)]
                (if (zero? remaining)
                  (finish first-failure)
                  (let [remaining-nanos
                        (unchecked-subtract
-                        (long deadline-nanos)
-                        (long (ha-now-nanos)))
+                         (long deadline-nanos)
+                         (long (hu/ha-now-nanos)))
                        completed-future
                        (when (pos? remaining-nanos)
                          (.poll completion
@@ -557,15 +550,15 @@
                    (if completed-future
                      (let [[next-remaining next-first-failure]
                            (record-completion
-                            remaining
-                            first-failure
-                            completed-future)
-                           remaining (long next-remaining)
+                             remaining
+                             first-failure
+                             completed-future)
+                           remaining     (long next-remaining)
                            first-failure (long next-first-failure)]
                        (recur remaining first-failure))
                      (let [[next-remaining next-first-failure]
                            (drain-ready remaining first-failure)
-                           remaining (long next-remaining)
+                           remaining     (long next-remaining)
                            first-failure (long next-first-failure)]
                        (if (zero? remaining)
                          (finish first-failure)
@@ -575,11 +568,12 @@
                              (do
                                (assign-timeout-results!)
                                (finish first-failure))
-                             (raise "HA parallel probe timed out"
-                                             {:error :ha/parallel-probe-timeout
-                                              :timeout-ms timeout-ms
-                                              :pending-count remaining
-                                              :items (timeout-items)}))))))))))))))))
+                             (raise
+                               "HA parallel probe timed out"
+                               {:error         :ha/parallel-probe-timeout
+                                :timeout-ms    timeout-ms
+                                :pending-count remaining
+                                :items         (timeout-items)}))))))))))))))))
 
 (defn- normalize-leader-watermark-result
   [lease result]
@@ -705,8 +699,8 @@
 
 (declare estimate-ha-follower-value-bytes*)
 
-(defn- estimate-ha-follower-truncated-map-bytes ^long
-  [value]
+(defn- estimate-ha-follower-truncated-map-bytes
+  ^long [value]
   (let [entry-count (if (counted? value)
                       (long (count value))
                       1)]
@@ -715,8 +709,8 @@
                 (long ha-follower-adaptive-batch-value-overhead-bytes)
                 entry-count)))))
 
-(defn- estimate-ha-follower-truncated-coll-bytes ^long
-  [value]
+(defn- estimate-ha-follower-truncated-coll-bytes
+  ^long [value]
   (let [item-count (if (counted? value)
                      (long (count value))
                      1)]
@@ -724,17 +718,18 @@
              (* (long ha-follower-adaptive-batch-value-overhead-bytes)
                 item-count)))))
 
-(defn- extrapolate-ha-follower-sampled-bytes ^long
-  [^long base-bytes ^long sample-bytes ^long sampled-count ^long total-count]
-  (let [limit (long ha-follower-adaptive-batch-value-sample-limit)
+(defn- extrapolate-ha-follower-sampled-bytes
+  ^long [^long base-bytes ^long sample-bytes ^long sampled-count
+         ^long total-count]
+  (let [limit          (long ha-follower-adaptive-batch-value-sample-limit)
         avg-item-bytes (if (pos? sampled-count)
                          (long-max2
-                          1
-                          (long (Math/ceil
-                                 (/ (double (- sample-bytes base-bytes))
-                                    (double sampled-count)))))
+                           1
+                           (long (Math/ceil
+                                   (/ (double (- sample-bytes base-bytes))
+                                      (double sampled-count)))))
                          (long ha-follower-adaptive-batch-value-overhead-bytes))
-        known-total? (not= total-count -1)]
+        known-total?   (not= total-count -1)]
     (cond
       (and known-total? (> total-count sampled-count))
       (let [remaining-count (unchecked-subtract total-count sampled-count)]
@@ -748,66 +743,66 @@
       :else
       sample-bytes)))
 
-(defn- estimate-ha-follower-map-bytes ^long
-  [value ^long remaining-depth]
+(defn- estimate-ha-follower-map-bytes
+  ^long [value ^long remaining-depth]
   (if (<= remaining-depth 0)
     (estimate-ha-follower-truncated-map-bytes value)
-    (let [limit (long ha-follower-adaptive-batch-value-sample-limit)
-          next-depth (unchecked-dec remaining-depth)
+    (let [limit       (long ha-follower-adaptive-batch-value-sample-limit)
+          next-depth  (unchecked-dec remaining-depth)
           total-count (long (if (counted? value)
                               (count value)
                               -1))]
-      (loop [entries (seq value)
+      (loop [entries       (seq value)
              sampled-count (long 0)
-             sample-bytes (long 32)]
+             sample-bytes  (long 32)]
         (if (and (< sampled-count limit)
                  (seq entries))
-          (let [entry (first entries)
+          (let [entry     (first entries)
                 key-bytes (estimate-ha-follower-value-bytes*
-                           (key entry)
-                           next-depth)
+                            (key entry)
+                            next-depth)
                 val-bytes (estimate-ha-follower-value-bytes*
-                           (val entry)
-                           next-depth)]
+                            (val entry)
+                            next-depth)]
             (recur (rest entries)
                    (unchecked-inc sampled-count)
                    (+ sample-bytes
                       (long key-bytes)
                       (long val-bytes))))
           (extrapolate-ha-follower-sampled-bytes
-           32
-           sample-bytes
-           sampled-count
-           total-count))))))
+            32
+            sample-bytes
+            sampled-count
+            total-count))))))
 
-(defn- estimate-ha-follower-coll-bytes ^long
-  [value ^long remaining-depth]
+(defn- estimate-ha-follower-coll-bytes
+  ^long [value ^long remaining-depth]
   (if (<= remaining-depth 0)
     (estimate-ha-follower-truncated-coll-bytes value)
-    (let [limit (long ha-follower-adaptive-batch-value-sample-limit)
-          next-depth (unchecked-dec remaining-depth)
+    (let [limit       (long ha-follower-adaptive-batch-value-sample-limit)
+          next-depth  (unchecked-dec remaining-depth)
           total-count (long (if (counted? value)
                               (count value)
                               -1))]
-      (loop [items (seq value)
+      (loop [items         (seq value)
              sampled-count (long 0)
-             sample-bytes (long 16)]
+             sample-bytes  (long 16)]
         (if (and (< sampled-count limit)
                  (seq items))
           (let [item-bytes (long (estimate-ha-follower-value-bytes*
-                                  (first items)
-                                  next-depth))]
+                                   (first items)
+                                   next-depth))]
             (recur (rest items)
                    (unchecked-inc sampled-count)
                    (+ sample-bytes item-bytes)))
           (extrapolate-ha-follower-sampled-bytes
-           16
-           sample-bytes
-           sampled-count
-           total-count))))))
+            16
+            sample-bytes
+            sampled-count
+            total-count))))))
 
-(defn- estimate-ha-follower-value-bytes* ^long
-  [value ^long remaining-depth]
+(defn- estimate-ha-follower-value-bytes*
+  ^long [value ^long remaining-depth]
   (cond
     (nil? value)
     1
@@ -911,21 +906,22 @@
 
 (defn- ha-follower-request-batch-records
   [m]
-  (let [max-records (long-max2 1 (ha-follower-max-batch-records m))
-        target-bytes (long-max2 1 (ha-follower-target-batch-bytes m))
-        last-batch-size (long (or (:ha-follower-last-batch-size m) 0))
+  (let [max-records      (long-max2 1 (ha-follower-max-batch-records m))
+        target-bytes     (long-max2 1 (ha-follower-target-batch-bytes m))
+        last-batch-size  (long (or (:ha-follower-last-batch-size m) 0))
         last-batch-bytes (long (or (:ha-follower-last-batch-estimated-bytes m)
                                    0))
-        avg-record-bytes (if (and (pos? last-batch-size)
-                                  (pos? last-batch-bytes))
-                           (long-max2 1
-                                      (long (Math/ceil
-                                             (/ (double last-batch-bytes)
-                                                (double last-batch-size)))))
-                           (long ha-follower-adaptive-batch-assumed-record-bytes))
-        target-records (long-max2 1
-                                  (quot (long target-bytes)
-                                        avg-record-bytes))]
+        avg-record-bytes
+        (if (and (pos? last-batch-size)
+                 (pos? last-batch-bytes))
+          (long-max2 1
+                     (long (Math/ceil
+                             (/ (double last-batch-bytes)
+                                (double last-batch-size)))))
+          (long ha-follower-adaptive-batch-assumed-record-bytes))
+        target-records   (long-max2 1
+                                    (quot (long target-bytes)
+                                          avg-record-bytes))]
     (long-min2 max-records target-records)))
 
 (def ^:private ha-follower-max-sync-backoff-ms 30000)
@@ -978,8 +974,9 @@
   [fallback-next-lsn gap-data]
   (let [fallback-next-lsn (long fallback-next-lsn)
         retained-start-lsn
-        (when-let [actuals (seq (filter #(> (long %) fallback-next-lsn)
-                                        (collect-ha-gap-actual-lsns gap-data)))]
+        (when-let [actuals (seq (filter
+                                  #(> (long %) fallback-next-lsn)
+                                  (collect-ha-gap-actual-lsns gap-data)))]
           (apply min actuals))]
     (long-max2 fallback-next-lsn
                (long (or retained-start-lsn 0)))))
@@ -1126,14 +1123,15 @@
   [lease source-endpoint watermark]
   (let [check (ha-source-authority-check lease source-endpoint watermark)]
     (when-not (:ok? check)
-      (raise "Follower txlog replay source is not aligned with current authority"
-               {:error :ha/txlog-source-authority-mismatch
-                :source-endpoint source-endpoint
-                :leader-endpoint (:leader-endpoint lease)
-                :leader-node-id (:leader-node-id lease)
-                :lease-term (:term lease)
-                :source-check (dissoc check :ok?)
-                :watermark watermark}))))
+      (raise
+        "Follower txlog replay source is not aligned with current authority"
+        {:error           :ha/txlog-source-authority-mismatch
+         :source-endpoint source-endpoint
+         :leader-endpoint (:leader-endpoint lease)
+         :leader-node-id  (:leader-node-id lease)
+         :lease-term      (:term lease)
+         :source-check    (dissoc check :ok?)
+         :watermark       watermark}))))
 
 (declare ha-leader-safe-lsn)
 
@@ -1141,70 +1139,67 @@
   [db-name m lease leader-endpoint leader-safe-lsn required-lsn
    {:keys [endpoint node-id]}]
   (try
-    (let [watermark (safe-fetch-ha-endpoint-watermark-lsn
-                     db-name m endpoint)
+    (let [watermark       (safe-fetch-ha-endpoint-watermark-lsn
+                            db-name m endpoint)
           authority-check (ha-source-authority-check
-                           lease endpoint watermark)
-          raw-last-lsn (ha-source-watermark-lsn
-                        leader-endpoint
-                        endpoint
-                        watermark)
-          last-lsn (when (some? raw-last-lsn)
-                     (long-min2 raw-last-lsn
-                                leader-safe-lsn))
-          eligible? (and (:ok? authority-check)
-                         (some? last-lsn)
-                         (not (neg? (Long/compare
-                                     (long last-lsn)
-                                     (long required-lsn)))))]
-      {:endpoint endpoint
-       :node-id node-id
-       :watermark watermark
-       :authority-ok? (:ok? authority-check)
-       :authority-check authority-check
-       :last-applied-lsn last-lsn
+                            lease endpoint watermark)
+          raw-last-lsn    (ha-source-watermark-lsn
+                            leader-endpoint
+                            endpoint
+                            watermark)
+          last-lsn        (when (some? raw-last-lsn)
+                            (long-min2 raw-last-lsn
+                                       leader-safe-lsn))
+          eligible?       (and (:ok? authority-check)
+                               (some? last-lsn)
+                               (not (neg? (Long/compare
+                                            (long last-lsn)
+                                            (long required-lsn)))))]
+      {:endpoint             endpoint
+       :node-id              node-id
+       :watermark            watermark
+       :authority-ok?        (:ok? authority-check)
+       :authority-check      authority-check
+       :last-applied-lsn     last-lsn
        :raw-last-applied-lsn raw-last-lsn
-       :leader-safe-lsn leader-safe-lsn
-       :eligible? eligible?})
+       :leader-safe-lsn      leader-safe-lsn
+       :eligible?            eligible?})
     (catch Throwable e
-      {:endpoint endpoint
-       :node-id node-id
-       :watermark nil
-       :authority-ok? false
-       :authority-check {:ok? false
-                         :reason :probe-exception
-                         :message (ex-message e)
-                         :data (ex-data e)}
-       :last-applied-lsn nil
+      {:endpoint             endpoint
+       :node-id              node-id
+       :watermark            nil
+       :authority-ok?        false
+       :authority-check      {:ok?     false
+                              :reason  :probe-exception
+                              :message (ex-message e)
+                              :data    (ex-data e)}
+       :last-applied-lsn     nil
        :raw-last-applied-lsn nil
-       :leader-safe-lsn leader-safe-lsn
-       :eligible? false})))
+       :leader-safe-lsn      leader-safe-lsn
+       :eligible?            false})))
 
 (defn- ha-gap-fallback-follower-timeout
   [leader-safe-lsn {:keys [endpoint node-id]}]
-  {:endpoint endpoint
-   :node-id node-id
-   :watermark nil
-   :authority-ok? false
-   :authority-check {:ok? false
-                     :reason :probe-timeout}
-   :last-applied-lsn nil
+  {:endpoint             endpoint
+   :node-id              node-id
+   :watermark            nil
+   :authority-ok?        false
+   :authority-check      {:ok?    false
+                          :reason :probe-timeout}
+   :last-applied-lsn     nil
    :raw-last-applied-lsn nil
-   :leader-safe-lsn leader-safe-lsn
-   :eligible? false})
+   :leader-safe-lsn      leader-safe-lsn
+   :eligible?            false})
 
 (defn- ha-gap-fallback-source-selection
   ([db-name m lease next-lsn]
    (ha-gap-fallback-source-selection
-    db-name
-    m
-    lease
-    next-lsn
-    (fetch-leader-watermark-lsn db-name m lease)))
+     db-name m lease next-lsn
+     (fetch-leader-watermark-lsn db-name m lease)))
   ([db-name m lease next-lsn leader-watermark]
-   (let [required-lsn (long (max 0 (dec (long next-lsn))))
+   (let [required-lsn    (long (max 0 (dec (long next-lsn))))
          leader-safe-lsn (ha-leader-safe-lsn lease leader-watermark)
-         local-endpoint (:ha-local-endpoint m)
+         local-endpoint  (:ha-local-endpoint m)
          leader-endpoint (ha-leader-endpoint m lease)
          follower-members
          (->> (ordered-ha-members m)
@@ -1216,14 +1211,14 @@
               vec)
          followers
          (ha-parallel-mapv
-          m
-          (fn [member]
-            (ha-gap-fallback-follower-probe
-             db-name m lease leader-endpoint leader-safe-lsn required-lsn
-             member))
-          follower-members
-          (fn [member]
-            (ha-gap-fallback-follower-timeout leader-safe-lsn member)))
+           m
+           (fn [member]
+             (ha-gap-fallback-follower-probe
+               db-name m lease leader-endpoint leader-safe-lsn required-lsn
+               member))
+           follower-members
+           (fn [member]
+             (ha-gap-fallback-follower-timeout leader-safe-lsn member)))
          eligible-followers
          (sort-by (juxt (comp - :last-applied-lsn) :node-id)
                   (filter :eligible? followers))
@@ -1246,7 +1241,7 @@
                       (when (some? watermark)
                         [endpoint watermark])))
               (into {}))]
-     {:source-endpoints source-endpoints
+     {:source-endpoints  source-endpoints
       :source-watermarks source-watermarks})))
 
 (defn- ha-gap-fallback-source-endpoints
@@ -1273,56 +1268,49 @@
 (defn- ha-source-advertised-last-applied-lsn
   ([db-name m lease source-endpoint]
    (ha-source-advertised-last-applied-lsn
-    db-name
-    m
-    lease
-    source-endpoint
-    (fetch-leader-watermark-lsn db-name m lease)
-    nil))
+     db-name m lease source-endpoint
+     (fetch-leader-watermark-lsn db-name m lease)
+     nil))
   ([db-name m lease source-endpoint leader-watermark]
    (ha-source-advertised-last-applied-lsn
-    db-name
-    m
-    lease
-    source-endpoint
-    leader-watermark
-    nil))
+     db-name m lease source-endpoint leader-watermark
+     nil))
   ([db-name m lease source-endpoint leader-watermark source-watermark]
    (let [leader-endpoint (ha-leader-endpoint m lease)
-         authority-lsn (long (or (:leader-last-applied-lsn lease) 0))
+         authority-lsn   (long (or (:leader-last-applied-lsn lease) 0))
          leader-safe-lsn (ha-leader-safe-lsn lease leader-watermark)
-         watermark (or source-watermark
-                       (if (= source-endpoint leader-endpoint)
-                         leader-watermark
-                         (safe-fetch-ha-endpoint-watermark-lsn
-                          db-name m source-endpoint)))]
+         watermark       (or source-watermark
+                             (if (= source-endpoint leader-endpoint)
+                               leader-watermark
+                               (safe-fetch-ha-endpoint-watermark-lsn
+                                 db-name m source-endpoint)))]
      (if (= source-endpoint leader-endpoint)
        (let [remote-lsn (ha-source-watermark-lsn
-                         leader-endpoint
-                         source-endpoint
-                         watermark)]
-         {:known? (or (some? remote-lsn)
-                      (pos? authority-lsn))
+                          leader-endpoint
+                          source-endpoint
+                          watermark)]
+         {:known?                     (or (some? remote-lsn)
+                                          (pos? authority-lsn))
           ;; Use the source's fresh watermark when we have it. The cached lease
           ;; observation can be ahead of what the leader currently serves during
           ;; follower catch-up, and treating that stale authority LSN as
           ;; authoritative turns speculative cursor overshoot into a false gap.
-          :last-applied-lsn (when (or (some? remote-lsn)
-                                      (pos? authority-lsn))
-                              (long (or remote-lsn authority-lsn)))
+          :last-applied-lsn           (when (or (some? remote-lsn)
+                                                (pos? authority-lsn))
+                                        (long (or remote-lsn authority-lsn)))
           :authority-last-applied-lsn authority-lsn
-          :watermark watermark})
+          :watermark                  watermark})
        (let [raw-last-lsn (ha-source-watermark-lsn
-                           leader-endpoint
-                           source-endpoint
-                           watermark)
-             last-lsn (when (some? raw-last-lsn)
-                        (long-min2 raw-last-lsn leader-safe-lsn))]
-         {:known? (some? last-lsn)
-          :last-applied-lsn last-lsn
+                            leader-endpoint
+                            source-endpoint
+                            watermark)
+             last-lsn     (when (some? raw-last-lsn)
+                            (long-min2 raw-last-lsn leader-safe-lsn))]
+         {:known?               (some? last-lsn)
+          :last-applied-lsn     last-lsn
           :raw-last-applied-lsn raw-last-lsn
-          :leader-safe-lsn leader-safe-lsn
-          :watermark watermark})))))
+          :leader-safe-lsn      leader-safe-lsn
+          :watermark            watermark})))))
 
 (defn- bootstrap-floor-covers-source-behind?
   [m source-endpoint next-lsn source-last-applied-lsn]
@@ -1346,58 +1334,54 @@
 
 (defn- ^:redef fetch-ha-follower-records-with-gap-fallback
   [db-name m lease next-lsn upto-lsn]
-  (let [sources (ha-follower-source-endpoints m lease)
-        leader-endpoint (ha-leader-endpoint m lease)
+  (let [sources              (ha-follower-source-endpoints m lease)
+        leader-endpoint      (ha-leader-endpoint m lease)
         cached-source-order? (reuse-ha-follower-source-order? m)
-        leader-watermark* (delay (fetch-leader-watermark-lsn
-                                  db-name m lease))]
-    (loop [remaining sources
-           source-order sources
-           reordered? cached-source-order?
+        leader-watermark*    (delay (fetch-leader-watermark-lsn
+                                      db-name m lease))]
+    (loop [remaining         sources
+           source-order      sources
+           reordered?        cached-source-order?
            source-watermarks {}
-           gap-errors []]
+           gap-errors        []]
       (if-let [source-endpoint (first remaining)]
         (let [attempt
               (try
                 (let [leader-source? (= source-endpoint leader-endpoint)
-                      source-watermark (when-not leader-source?
-                                         (or (get source-watermarks
-                                                  source-endpoint)
-                                             (safe-fetch-ha-endpoint-watermark-lsn
-                                              db-name m source-endpoint)))
+                      source-watermark
+                      (when-not leader-source?
+                        (or (get source-watermarks
+                                 source-endpoint)
+                            (safe-fetch-ha-endpoint-watermark-lsn
+                              db-name m source-endpoint)))
+
                       _ (when source-watermark
                           (assert-ha-source-authority!
-                           lease source-endpoint source-watermark))
-                      records (vec (or (fetch-ha-leader-txlog-batch
-                                        db-name
-                                        m
-                                        source-endpoint
-                                        next-lsn
-                                        upto-lsn)
-                                       []))]
+                            lease source-endpoint source-watermark))
+
+                      records
+                      (vec (or (fetch-ha-leader-txlog-batch
+                                 db-name m source-endpoint next-lsn upto-lsn)
+                               []))]
                   (if (seq records)
                     (let [last-record-term
                           (do
                             (assert-contiguous-lsn! next-lsn records)
                             (assert-ha-follower-record-terms!
-                             lease source-endpoint records
-                             (:ha-follower-last-applied-term m)))]
-                      {:ok? true
-                       :value {:source-endpoint source-endpoint
-                               :records records
-                               :last-record-term last-record-term
-                               :source-order source-order
-                               :source-order-dynamic? reordered?
+                              lease source-endpoint records
+                              (:ha-follower-last-applied-term m)))]
+                      {:ok?   true
+                       :value {:source-endpoint                source-endpoint
+                               :records                        records
+                               :last-record-term               last-record-term
+                               :source-order                   source-order
+                               :source-order-dynamic?          reordered?
                                :source-last-applied-lsn-known? false
-                               :source-last-applied-lsn nil}})
+                               :source-last-applied-lsn        nil}})
                     (let [{:keys [known? last-applied-lsn]}
                           (ha-source-advertised-last-applied-lsn
-                           db-name
-                           m
-                           lease
-                           source-endpoint
-                           @leader-watermark*
-                           source-watermark)
+                            db-name m lease source-endpoint @leader-watermark*
+                            source-watermark)
                           source-last-applied-lsn
                           (long (or last-applied-lsn 0))
                           local-last-applied-lsn
@@ -1413,10 +1397,10 @@
                                 (long (max 0
                                            (dec (long next-lsn))))))
                         (if (or (bootstrap-floor-covers-source-behind?
-                                 m
-                                 source-endpoint
-                                 next-lsn
-                                 source-last-applied-lsn)
+                                  m
+                                  source-endpoint
+                                  next-lsn
+                                  source-last-applied-lsn)
                                 (and speculative-cursor?
                                      (>= source-last-applied-lsn
                                          local-last-applied-lsn)))
@@ -1428,23 +1412,25 @@
                           ;; clamps to the materialized local floor instead of
                           ;; re-entering snapshot bootstrap.
                           {:ok? true
-                           :value {:source-endpoint source-endpoint
-                                   :records records
-                                   :source-order source-order
-                                   :source-order-dynamic? reordered?
-                                   :source-last-applied-lsn-known? true
-                                   :source-last-applied-lsn
-                                   source-last-applied-lsn}}
+                           :value
+                           {:source-endpoint                source-endpoint
+                            :records                        records
+                            :source-order                   source-order
+                            :source-order-dynamic?          reordered?
+                            :source-last-applied-lsn-known? true
+                            :source-last-applied-lsn
+                            source-last-applied-lsn}}
                           {:ok? false
                            :gap-error
                            {:source-endpoint source-endpoint
                             :message
                             "Follower txlog replay source is behind local cursor"
-                            :data {:error :ha/txlog-source-behind
-                                   :expected-lsn (long next-lsn)
-                                   :actual-lsn nil
-                                   :source-last-applied-lsn
-                                   source-last-applied-lsn}}})
+                            :data
+                            {:error        :ha/txlog-source-behind
+                             :expected-lsn (long next-lsn)
+                             :actual-lsn   nil
+                             :source-last-applied-lsn
+                             source-last-applied-lsn}}})
 
                         (and known?
                              (>= source-last-applied-lsn
@@ -1454,40 +1440,44 @@
                          {:source-endpoint source-endpoint
                           :message
                           "Follower txlog replay detected empty source gap"
-                          :data {:error :ha/txlog-gap
-                                 :expected-lsn (long next-lsn)
-                                 :actual-lsn nil
-                                 :source-last-applied-lsn
-                                 source-last-applied-lsn}}}
+                          :data
+                          {:error        :ha/txlog-gap
+                           :expected-lsn (long next-lsn)
+                           :actual-lsn   nil
+                           :source-last-applied-lsn
+                           source-last-applied-lsn}}}
 
                         reordered?
-                        {:ok? false
+                        {:ok?   false
                          :skip? true}
 
                         :else
                         {:ok? true
-                         :value {:source-endpoint source-endpoint
-                                 :records records
-                                 :source-order source-order
-                                 :source-order-dynamic? reordered?
-                                 :source-last-applied-lsn-known? known?
-                                 :source-last-applied-lsn
-                                 (when known?
-                                   (long (or last-applied-lsn 0)))}}))))
+                         :value
+                         {:source-endpoint                source-endpoint
+                          :records                        records
+                          :source-order                   source-order
+                          :source-order-dynamic?          reordered?
+                          :source-last-applied-lsn-known? known?
+                          :source-last-applied-lsn
+                          (when known?
+                            (long (or last-applied-lsn 0)))}}))))
                 (catch Exception e
                   (if (ha-follower-gap-error? e)
                     {:ok? false
-                     :gap-error {:source-endpoint source-endpoint
-                                 :message (ex-message e)
-                                 :data (ex-data e)}}
+                     :gap-error
+                     {:source-endpoint source-endpoint
+                      :message         (ex-message e)
+                      :data            (ex-data e)}}
                     (if reordered?
                       {:ok? false
-                       :gap-error {:source-endpoint source-endpoint
-                                   :message (ex-message e)
-                                   :data (assoc (or (ex-data e) {})
-                                                :error
-                                                (or (:error (ex-data e))
-                                                    :ha/txlog-source-unavailable))}}
+                       :gap-error
+                       {:source-endpoint source-endpoint
+                        :message         (ex-message e)
+                        :data
+                        (assoc (or (ex-data e) {})
+                               :error (or (:error (ex-data e))
+                                          :ha/txlog-source-unavailable))}}
                       (throw e)))))]
           (cond
             (:ok? attempt)
@@ -1501,20 +1491,16 @@
                    gap-errors)
 
             :else
-            (let [{fallback-sources :source-endpoints
+            (let [{fallback-sources             :source-endpoints
                    prefetched-source-watermarks :source-watermarks}
                   (when-not reordered?
                     (ha-gap-fallback-source-selection
-                     db-name
-                     m
-                     lease
-                     next-lsn
-                     @leader-watermark*))
-                  remaining' (if reordered?
-                               (rest remaining)
-                               (->> fallback-sources
-                                    (remove #{source-endpoint})
-                                    vec))
+                      db-name m lease next-lsn @leader-watermark*))
+                  remaining'    (if reordered?
+                                  (rest remaining)
+                                  (->> fallback-sources
+                                       (remove #{source-endpoint})
+                                       vec))
                   source-order' (if reordered?
                                   source-order
                                   (vec (cons source-endpoint remaining')))]
@@ -1526,13 +1512,14 @@
                        (merge source-watermarks
                               prefetched-source-watermarks))
                      (conj gap-errors (:gap-error attempt))))))
-        (raise "Follower txlog replay gap unresolved across deterministic sources"
-                 {:error :ha/txlog-gap-unresolved
-                  :expected-lsn next-lsn
-                  :upto-lsn upto-lsn
-                  :source-order source-order
-                  :source-order-dynamic? reordered?
-                  :gap-errors gap-errors})))))
+        (raise
+          "Follower txlog replay gap unresolved across deterministic sources"
+          {:error                 :ha/txlog-gap-unresolved
+           :expected-lsn          next-lsn
+           :upto-lsn              upto-lsn
+           :source-order          source-order
+           :source-order-dynamic? reordered?
+           :gap-errors            gap-errors})))))
 
 (defn ^:redef fetch-ha-leader-txlog-batch
   [db-name m leader-endpoint from-lsn upto-lsn]
@@ -1556,19 +1543,20 @@
       (let [first-lsn (long (:lsn (first records)))]
         (when (not= first-lsn expected-from)
           (raise "Follower txlog replay detected LSN gap"
-                   {:error :ha/txlog-gap
-                    :expected-lsn expected-from
-                    :actual-lsn first-lsn})))
+                 {:error        :ha/txlog-gap
+                  :expected-lsn expected-from
+                  :actual-lsn   first-lsn})))
       (loop [prev expected-from
-             rs (rest records)]
+             rs   (rest records)]
         (when-let [record (first rs)]
           (let [actual (long (:lsn record))
-                want (unchecked-inc (long prev))]
+                want   (unchecked-inc (long prev))]
             (when (not= actual want)
-              (raise "Follower txlog replay detected non-contiguous LSN"
-                       {:error :ha/txlog-non-contiguous
-                        :expected-lsn want
-                        :actual-lsn actual}))
+              (raise
+                "Follower txlog replay detected non-contiguous LSN"
+                {:error        :ha/txlog-non-contiguous
+                 :expected-lsn want
+                 :actual-lsn   actual}))
             (recur actual (rest rs))))))))
 
 (defn- assert-ha-follower-record-terms!
@@ -1576,19 +1564,20 @@
    (assert-ha-follower-record-terms! lease source-endpoint records nil))
   ([lease source-endpoint records last-applied-term]
    (when-some [lease-term* (:term lease)]
-     (let [lease-term (long lease-term*)
+     (let [lease-term        (long lease-term*)
            last-applied-term (some-> last-applied-term long)]
        (reduce
          (fn [prev-term record]
            (if-some [record-term* (:ha-term record)]
              (let [record-term (long record-term*)]
                (when-not (pos? record-term)
-                 (raise "Follower txlog replay record has invalid HA term"
-                          {:error           :ha/txlog-record-invalid-term
-                           :source-endpoint source-endpoint
-                           :lease-term      lease-term
-                           :record-lsn      (:lsn record)
-                           :record-term     record-term}))
+                 (raise
+                   "Follower txlog replay record has invalid HA term"
+                   {:error           :ha/txlog-record-invalid-term
+                    :source-endpoint source-endpoint
+                    :lease-term      lease-term
+                    :record-lsn      (:lsn record)
+                    :record-term     record-term}))
                ;; Catch-up can legitimately span multiple committed leadership
                ;; terms after failover, so older record terms remain valid
                ;; until the follower has actually replayed past them. Once the
@@ -1596,21 +1585,23 @@
                ;; later batches must not fall back below that term even if the
                ;; sync source changes.
                (when (> record-term lease-term)
-                 (raise "Follower txlog replay record term is ahead of current lease"
-                          {:error           :ha/txlog-record-invalid-term
-                           :source-endpoint source-endpoint
-                           :lease-term      lease-term
-                           :record-lsn      (:lsn record)
-                           :record-term     record-term}))
+                 (raise
+                   "Follower txlog replay record term is ahead of current lease"
+                   {:error           :ha/txlog-record-invalid-term
+                    :source-endpoint source-endpoint
+                    :lease-term      lease-term
+                    :record-lsn      (:lsn record)
+                    :record-term     record-term}))
                (when (and prev-term
                           (< record-term (long prev-term)))
-                 (raise "Follower txlog replay record terms regressed"
-                          {:error                :ha/txlog-record-invalid-term
-                           :source-endpoint      source-endpoint
-                           :lease-term           lease-term
-                           :previous-record-term prev-term
-                           :record-lsn           (:lsn record)
-                           :record-term          record-term}))
+                 (raise
+                   "Follower txlog replay record terms regressed"
+                   {:error                :ha/txlog-record-invalid-term
+                    :source-endpoint      source-endpoint
+                    :lease-term           lease-term
+                    :previous-record-term prev-term
+                    :record-lsn           (:lsn record)
+                    :record-term          record-term}))
                record-term)
              prev-term))
          last-applied-term
@@ -1621,21 +1612,23 @@
   (when-some [record-term* (:ha-term record)]
     (let [record-term (long record-term*)]
       (when-not (pos? record-term)
-        (raise "Follower txlog replay record has invalid HA term"
-                 {:error :ha/txlog-record-invalid-term
-                  :record-lsn (:lsn record)
-                  :record-term record-term}))
+        (raise
+          "Follower txlog replay record has invalid HA term"
+          {:error       :ha/txlog-record-invalid-term
+           :record-lsn  (:lsn record)
+           :record-term record-term}))
       (when-some [authority-term* (:ha-authority-term m)]
         (let [authority-term (long authority-term*)]
           ;; Single-record apply shares the same rule as batch validation:
           ;; historical committed records may trail the current authority term,
           ;; but replay must never advance into a future term.
           (when (> record-term authority-term)
-            (raise "Follower txlog replay record term is ahead of current authority"
-                     {:error :ha/txlog-record-invalid-term
-                      :record-lsn (:lsn record)
-                      :record-term record-term
-                      :authority-term authority-term})))))))
+            (raise
+              "Follower txlog replay record term is ahead of current authority"
+              {:error          :ha/txlog-record-invalid-term
+               :record-lsn     (:lsn record)
+               :record-term    record-term
+               :authority-term authority-term})))))))
 
 (defn- eav-replay-value-aid
   [x]
@@ -1765,7 +1758,7 @@
                       :else              nil)]
     (when-not kv-store
       (raise "Follower txlog replay requires a local KV store"
-               {:error :ha/follower-missing-store}))
+             {:error :ha/follower-missing-store}))
     (assert-ha-follower-record-term! m record)
     (cond
       replay-rows
@@ -1778,8 +1771,7 @@
                     :del (dissoc overrides attr)
                     overrides)
                   overrides))
-              {}
-              replay-rows)
+              {} replay-rows)
             replayed-max-gt
             (reduce
               (fn [^long acc [op dbi k]]
@@ -1788,8 +1780,7 @@
                          (integer? k))
                   (long-max2 acc (unchecked-inc (long k)))
                   acc))
-              0
-              replay-rows)
+              0 replay-rows)
             next-state
             (do
               ;; Cleanup depends on the follower's current EAV contents. Derive
@@ -1798,11 +1789,11 @@
               ;; observe the same old cardinality-one value and leave a stale
               ;; duplicate behind.
               (kv/mirror-replayed-txlog-record!
-               kv-store
-               record
-               #(ha-cardinality-one-eav-cleanup-rows
-                 store kv-store replay-rows)
-               {:replay-skipped? true})
+                kv-store
+                record
+                #(ha-cardinality-one-eav-cleanup-rows
+                   store kv-store replay-rows)
+                {:replay-skipped? true})
               (when (and (instance? IStore store)
                          (pos? (long replayed-max-gt)))
                 (st/sync-max-gt-floor! store replayed-max-gt))
@@ -1816,18 +1807,19 @@
                         (reopen-ha-local-store-from-info m reopen-info)
                         (catch Throwable e
                           (raise
-                           "HA follower schema replay failed to reopen local store"
-                           {:error       :ha/follower-schema-reopen-failed
-                            :record-lsn  (:lsn record)
-                            :reopen-info reopen-info
-                            :message     (ex-message e)
-                            :data        (ex-data e)
-                            :state       (-> m
-                                             (assoc ha-local-store-reopen-info-key
-                                                    reopen-info
-                                                    :dt-db nil)
-                                             (dissoc :engine :index))}))))))
-                 m))
+                            "HA follower schema replay failed to reopen local store"
+                            {:error       :ha/follower-schema-reopen-failed
+                             :record-lsn  (:lsn record)
+                             :reopen-info reopen-info
+                             :message     (ex-message e)
+                             :data        (ex-data e)
+                             :state
+                             (-> m
+                                 (assoc ha-local-store-reopen-info-key
+                                        reopen-info
+                                        :dt-db nil)
+                                 (dissoc :engine :index))}))))))
+                m))
             debug?            (ha-replay-debug-enabled?)
             readback-kv-store (when debug?
                                 (raw-local-kv-store next-state))
@@ -1869,16 +1861,16 @@
                                 (dissoc next-state
                                         :ha-follower-last-apply-readback))]
         (ha-replay-debug!
-         :apply-ha-follower-record
-         {:record-lsn (long (:lsn record))
-          :ha-node-id (:ha-node-id next-state)
-          :ha-local-endpoint (:ha-local-endpoint next-state)
-          :ha-term (some-> (:ha-term record) long)
-          :row-count (count replay-rows)
-          :rows replay-rows
-          :readback readback
-          :source-endpoint (:ha-follower-source-endpoint next-state)
-          :leader-endpoint (:ha-follower-leader-endpoint next-state)})
+          :apply-ha-follower-record
+          {:record-lsn        (long (:lsn record))
+           :ha-node-id        (:ha-node-id next-state)
+           :ha-local-endpoint (:ha-local-endpoint next-state)
+           :ha-term           (some-> (:ha-term record) long)
+           :row-count         (count replay-rows)
+           :rows              replay-rows
+           :readback          readback
+           :source-endpoint   (:ha-follower-source-endpoint next-state)
+           :leader-endpoint   (:ha-follower-leader-endpoint next-state)})
         (when (instance? IStore (:store next-state))
           (when-let [target-max-tx
                      (some->> replay-rows
@@ -1891,53 +1883,56 @@
                               last)]
             (st/sync-max-tx-floor! (:store next-state) (long target-max-tx))
             (ha-replay-debug!
-             :apply-ha-follower-record-max-tx
-             {:record-lsn (long (:lsn record))
-              :ha-node-id (:ha-node-id next-state)
-              :ha-local-endpoint (:ha-local-endpoint next-state)
-              :target-max-tx (long target-max-tx)
-              :store-max-tx (long (i/max-tx (:store next-state)))})))
+              :apply-ha-follower-record-max-tx
+              {:record-lsn        (long (:lsn record))
+               :ha-node-id        (:ha-node-id next-state)
+               :ha-local-endpoint (:ha-local-endpoint next-state)
+               :target-max-tx     (long target-max-tx)
+               :store-max-tx      (long (i/max-tx (:store next-state)))})))
         next-state)
 
       :else
       (raise "Follower txlog replay record is missing rows"
-               {:error  :ha/follower-invalid-record
-                :record record}))))
+             {:error  :ha/follower-invalid-record
+              :record record}))))
 
 (defn ^:redef apply-ha-follower-txlog-records!
   "Replay consecutive data records together, refreshing schema between groups."
   [m records]
   (reduce
-   (fn [m records]
-     (if (or (= 1 (count records))
-             (not (kv/batchable-replay-record? (first records)))
-             (ha-replay-debug-enabled?))
-       (reduce apply-ha-follower-txlog-record! m records)
-       (let [store (:store m)
-             kv-store (raw-local-kv-store m)]
-         (when-not kv-store
-           (raise "Follower txlog replay requires a local KV store"
-                  {:error :ha/follower-missing-store}))
-         (doseq [record records] (assert-ha-follower-record-term! m record))
-         (kv/mirror-replayed-txlog-records!
-          kv-store records
-          (fn [writing record]
-            (ha-cardinality-one-eav-cleanup-rows store writing (:rows record))))
-         (when (instance? IStore store)
-           (let [[max-gt max-tx]
-                 (reduce (fn [[^long gt ^long tx] [op dbi k v]]
-                           (cond
-                             (and (= op :put) (= dbi c/giants) (integer? k))
-                             [(long-max2 gt (inc (long k))) tx]
-                             (and (= op :put) (= dbi c/meta)
-                                  (= k :max-tx) (integer? v))
-                             [gt (long-max2 tx (long v))]
-                             :else [gt tx]))
-                         [0 0] (mapcat #(or (:rows %) (:ops %)) records))]
-             (when (pos? (long max-gt)) (st/sync-max-gt-floor! store max-gt))
-             (when (pos? (long max-tx)) (st/sync-max-tx-floor! store max-tx))))
-         (dissoc m :ha-follower-last-apply-readback))))
-   m (partition-by kv/batchable-replay-record? records)))
+    (fn [m records]
+      (if (or (= 1 (count records))
+              (not (kv/batchable-replay-record? (first records)))
+              (ha-replay-debug-enabled?))
+        (reduce apply-ha-follower-txlog-record! m records)
+        (let [store    (:store m)
+              kv-store (raw-local-kv-store m)]
+          (when-not kv-store
+            (raise "Follower txlog replay requires a local KV store"
+                   {:error :ha/follower-missing-store}))
+          (doseq [record records] (assert-ha-follower-record-term! m record))
+          (kv/mirror-replayed-txlog-records!
+            kv-store records
+            (fn [writing record]
+              (ha-cardinality-one-eav-cleanup-rows store writing (:rows record))))
+          (when (instance? IStore store)
+            (let [[max-gt max-tx]
+                  (reduce
+                    (fn [[^long gt ^long tx] [op dbi k v]]
+                      (cond
+                        (and (= op :put) (= dbi c/giants) (integer? k))
+                        [(long-max2 gt (inc (long k))) tx]
+                        (and (= op :put) (= dbi c/meta)
+                             (= k :max-tx) (integer? v))
+                        [gt (long-max2 tx (long v))]
+                        :else [gt tx]))
+                    [0 0] (mapcat #(or (:rows %) (:ops %)) records))]
+              (when (pos? (long max-gt))
+                (st/sync-max-gt-floor! store max-gt))
+              (when (pos? (long max-tx))
+                (st/sync-max-tx-floor! store max-tx))))
+          (dissoc m :ha-follower-last-apply-readback))))
+    m (partition-by kv/batchable-replay-record? records)))
 
 (def ^:dynamic *ha-follower-apply-record-fn* nil)
 
@@ -1990,22 +1985,23 @@
 (defn- ha-replica-floor-reset-required?
   [e]
   (boolean
-   (some
-    (fn [cause]
-      (let [data (ex-data cause)
-            err-data (:err-data data)
-            type* (or (:type err-data) (:type data))
-            old-lsn (or (:old-lsn data) (:old-lsn err-data))
-            new-lsn (or (:new-lsn data) (:new-lsn err-data))
-            message (ex-message cause)]
-        (and (= :txlog/invalid-floor-provider-state type*)
-             (or (and (integer? old-lsn)
-                      (integer? new-lsn)
-                      (< (long new-lsn) (long old-lsn)))
-                 (and (string? message)
-                      (s/includes? message
-                                   "Replica floor LSN cannot move backward"))))))
-    (take-while some? (iterate ex-cause e)))))
+    (some
+      (fn [cause]
+        (let [data     (ex-data cause)
+              err-data (:err-data data)
+              type*    (or (:type err-data) (:type data))
+              old-lsn  (or (:old-lsn data) (:old-lsn err-data))
+              new-lsn  (or (:new-lsn data) (:new-lsn err-data))
+              message  (ex-message cause)]
+          (and (= :txlog/invalid-floor-provider-state type*)
+               (or (and (integer? old-lsn)
+                        (integer? new-lsn)
+                        (< (long new-lsn) (long old-lsn)))
+                   (and (string? message)
+                        (s/includes?
+                          message
+                          "Replica floor LSN cannot move backward"))))))
+      (take-while some? (iterate ex-cause e)))))
 
 (defn- ha-replica-floor-transport-failure?
   [e]
@@ -2095,9 +2091,9 @@
 
 (defn- maybe-report-ha-replica-floor
   [db-name m leader-endpoint leader-term applied-lsn]
-  (let [now-nanos (long (ha-now-nanos))]
+  (let [now-nanos (long (hu/ha-now-nanos))]
     (if-not (replica-floor-report-due?
-             m leader-endpoint leader-term (long applied-lsn) now-nanos)
+              m leader-endpoint leader-term (long applied-lsn) now-nanos)
       m
       (try
         (let [result
@@ -2106,49 +2102,52 @@
                 (catch Exception e
                   (if (ha-replica-floor-reset-required? e)
                     (do
-                      (log/info "HA follower cleared stale leader replica floor after local reset"
-                                {:db-name db-name
-                                 :ha-node-id (:ha-node-id m)
-                                 :leader-endpoint leader-endpoint
-                                 :applied-lsn applied-lsn})
+                      (log/info
+                        "HA follower cleared stale leader replica floor after local reset"
+                        {:db-name         db-name
+                         :ha-node-id      (:ha-node-id m)
+                         :leader-endpoint leader-endpoint
+                         :applied-lsn     applied-lsn})
                       (clear-ha-replica-floor! db-name m leader-endpoint)
                       (report-ha-replica-floor!
-                       db-name m leader-endpoint applied-lsn))
+                        db-name m leader-endpoint applied-lsn))
                     (throw e))))]
           ;; Busy writers and store swaps can skip the update without throwing.
           ;; Only an acknowledged report can postpone the next attempt.
           (if (:ok? result)
             (assoc m :ha-follower-replica-floor-report
-                   {:leader-endpoint leader-endpoint
-                    :leader-term leader-term
-                    :applied-lsn applied-lsn
+                   {:leader-endpoint   leader-endpoint
+                    :leader-term       leader-term
+                    :applied-lsn       applied-lsn
                     :reported-at-nanos now-nanos
-                    :ttl-ms (:ttl-ms result)})
+                    :ttl-ms            (:ttl-ms result)})
             m))
         (catch Exception e
           (if (ha-replica-floor-transport-failure? e)
-            (log/debug "HA follower skipped replica-floor update because the leader endpoint is unavailable"
-                       {:db-name db-name
-                        :ha-node-id (:ha-node-id m)
-                        :leader-endpoint leader-endpoint
-                        :applied-lsn applied-lsn
-                        :message (ex-message e)})
-            (log/warn e "HA follower failed to update leader replica floor"
-                      {:db-name db-name
-                       :ha-node-id (:ha-node-id m)
-                       :leader-endpoint leader-endpoint
-                       :applied-lsn applied-lsn}))
+            (log/debug
+              "HA follower skipped replica-floor update because the leader endpoint is unavailable"
+              {:db-name         db-name
+               :ha-node-id      (:ha-node-id m)
+               :leader-endpoint leader-endpoint
+               :applied-lsn     applied-lsn
+               :message         (ex-message e)})
+            (log/warn
+              e "HA follower failed to update leader replica floor"
+              {:db-name         db-name
+               :ha-node-id      (:ha-node-id m)
+               :leader-endpoint leader-endpoint
+               :applied-lsn     applied-lsn}))
           m)))))
 
 (defn- sync-ha-follower-batch
   [db-name m lease next-lsn now-ms]
-  (let [m (reopen-ha-local-store-if-needed m)
-        leader-endpoint (ha-leader-endpoint m lease)
+  (let [m                       (reopen-ha-local-store-if-needed m)
+        leader-endpoint         (ha-leader-endpoint m lease)
         requested-batch-records (long (ha-follower-request-batch-records m))]
     (when (or (nil? leader-endpoint) (s/blank? leader-endpoint))
       (raise "HA follower is missing leader endpoint for txlog sync"
-               {:error :ha/follower-missing-leader-endpoint
-                :lease lease}))
+             {:error :ha/follower-missing-leader-endpoint
+              :lease lease}))
     (let [upto-lsn (long (+ (long next-lsn)
                             (dec requested-batch-records)))
           {:keys [records last-record-term source-endpoint source-order
@@ -2156,34 +2155,39 @@
                   source-last-applied-lsn-known?
                   source-last-applied-lsn]}
           (fetch-ha-follower-records-with-gap-fallback
-           db-name m lease next-lsn upto-lsn)
+            db-name m lease next-lsn upto-lsn)
+
           _ (ha-replay-debug!
-             :sync-ha-follower-batch-fetch
-             {:ha-node-id (:ha-node-id m)
-              :ha-local-endpoint (:ha-local-endpoint m)
-              :leader-endpoint leader-endpoint
-              :next-lsn (long next-lsn)
-              :upto-lsn upto-lsn
-              :record-count (count records)
-              :record-lsns (mapv (comp long :lsn) records)
-              :source-endpoint source-endpoint
-              :source-order source-order
-              :source-order-dynamic? source-order-dynamic?
-              :source-last-applied-lsn-known?
-              source-last-applied-lsn-known?
-              :source-last-applied-lsn
-              (some-> source-last-applied-lsn long)})
+              :sync-ha-follower-batch-fetch
+              {:ha-node-id            (:ha-node-id m)
+               :ha-local-endpoint     (:ha-local-endpoint m)
+               :leader-endpoint       leader-endpoint
+               :next-lsn              (long next-lsn)
+               :upto-lsn              upto-lsn
+               :record-count          (count records)
+               :record-lsns           (mapv (comp long :lsn) records)
+               :source-endpoint       source-endpoint
+               :source-order          source-order
+               :source-order-dynamic? source-order-dynamic?
+               :source-last-applied-lsn-known?
+               source-last-applied-lsn-known?
+               :source-last-applied-lsn
+               (some-> source-last-applied-lsn long)})
+
           next-m (if *ha-follower-apply-record-fn*
                    (reduce *ha-follower-apply-record-fn* m records)
                    (apply-ha-follower-txlog-records! m records))
+
           _ (when (and (seq records)
                        (instance? IStore (:store next-m)))
               ;; Follower replay writes raw KV rows and bypasses the normal
               ;; datalog transaction path, so clear any cached query misses
               ;; before publishing a refreshed dt-db view.
               (db/refresh-cache (:store next-m)))
-          last-record-lsn (when-let [record (peek records)]
-                            (long (:lsn record)))
+
+          last-record-lsn
+          (when-let [record (peek records)]
+            (long (:lsn record)))
           ;; Empty batches do not advance the follower's materialized local
           ;; state. Keep the next fetch anchored to the applied floor so a
           ;; speculative cursor cannot skip missing rows forever.
@@ -2194,8 +2198,8 @@
                          (string? (:ha-follower-bootstrap-source-endpoint
                                    next-m))
                          (integer?
-                          (:ha-follower-bootstrap-snapshot-last-applied-lsn
-                           next-m)))
+                           (:ha-follower-bootstrap-snapshot-last-applied-lsn
+                            next-m)))
                   (:ha-follower-bootstrap-snapshot-last-applied-lsn next-m)
                   0))
           current-local-floor-lsn
@@ -2205,93 +2209,96 @@
                                  (:ha-local-last-applied-lsn m)
                                  0))
                        (long-max2
-                        bootstrap-floor-lsn
-                        (long (read-ha-local-last-applied-lsn next-m))))))
-          applied-lsn (long (or last-record-lsn
-                                current-local-floor-lsn))
+                         bootstrap-floor-lsn
+                         (long (read-ha-local-last-applied-lsn next-m))))))
+          applied-lsn           (long (or last-record-lsn
+                                          current-local-floor-lsn))
           next-fetch-lsn
           (unchecked-inc applied-lsn)
           batch-estimated-bytes (estimate-ha-follower-batch-bytes records)
-          next-m (if (seq records)
-                   (maybe-persist-ha-follower-local-applied-lsn
-                    next-m applied-lsn now-ms)
-                   next-m)
-          next-m (maybe-report-ha-replica-floor
-                  db-name next-m leader-endpoint (:term lease) applied-lsn)]
-      {:records records
-       :applied-lsn applied-lsn
+          next-m
+          (if (seq records)
+            (maybe-persist-ha-follower-local-applied-lsn
+              next-m applied-lsn now-ms)
+            next-m)
+          next-m
+          (maybe-report-ha-replica-floor
+            db-name next-m leader-endpoint (:term lease) applied-lsn)]
+      {:records         records
+       :applied-lsn     applied-lsn
        :leader-endpoint leader-endpoint
        :source-endpoint source-endpoint
-       :source-order source-order
-       :state (-> (assoc next-m
-                         :ha-local-last-applied-lsn applied-lsn
-                         :ha-follower-last-applied-term
-                         (or last-record-term
-                             (:ha-follower-last-applied-term m))
-                         :ha-follower-requested-batch-records
-                         requested-batch-records
-                         :ha-follower-last-batch-records
-                         (when (seq records)
-                           (mapv summarize-ha-follower-batch-record
-                                 records))
-                         :ha-follower-last-batch-estimated-bytes
-                         (or batch-estimated-bytes
-                             (:ha-follower-last-batch-estimated-bytes m))
-                         :ha-follower-next-lsn next-fetch-lsn
-                         :ha-follower-last-batch-size (count records)
-                         :ha-follower-last-sync-ms now-ms
-                         :ha-follower-leader-endpoint leader-endpoint
-                         :ha-follower-source-endpoint source-endpoint
-                         :ha-follower-source-order source-order
-                         :ha-follower-source-last-applied-lsn-known?
-                         source-last-applied-lsn-known?
-                         :ha-follower-source-last-applied-lsn
-                         (some-> source-last-applied-lsn long)
-                         :ha-follower-source-order-dynamic?
-                         source-order-dynamic?
-                         :ha-follower-source-order-authority-version
-                         (:ha-authority-version next-m)
-                         :ha-follower-sync-backoff-ms nil
-                         :ha-follower-next-sync-not-before-ms nil
-                         :ha-follower-degraded? nil
-                         :ha-follower-degraded-reason nil
-                         :ha-follower-degraded-details nil
-                         :ha-follower-degraded-since-ms nil
-                         :ha-follower-last-error nil
-                         :ha-follower-last-error-details nil
-                         :ha-follower-last-error-ms nil)
-                  refresh-ha-local-dt-db)})))
+       :source-order    source-order
+       :state
+       (-> (assoc next-m
+                  :ha-local-last-applied-lsn applied-lsn
+                  :ha-follower-last-applied-term
+                  (or last-record-term
+                      (:ha-follower-last-applied-term m))
+                  :ha-follower-requested-batch-records
+                  requested-batch-records
+                  :ha-follower-last-batch-records
+                  (when (seq records)
+                    (mapv summarize-ha-follower-batch-record
+                          records))
+                  :ha-follower-last-batch-estimated-bytes
+                  (or batch-estimated-bytes
+                      (:ha-follower-last-batch-estimated-bytes m))
+                  :ha-follower-next-lsn next-fetch-lsn
+                  :ha-follower-last-batch-size (count records)
+                  :ha-follower-last-sync-ms now-ms
+                  :ha-follower-leader-endpoint leader-endpoint
+                  :ha-follower-source-endpoint source-endpoint
+                  :ha-follower-source-order source-order
+                  :ha-follower-source-last-applied-lsn-known?
+                  source-last-applied-lsn-known?
+                  :ha-follower-source-last-applied-lsn
+                  (some-> source-last-applied-lsn long)
+                  :ha-follower-source-order-dynamic?
+                  source-order-dynamic?
+                  :ha-follower-source-order-authority-version
+                  (:ha-authority-version next-m)
+                  :ha-follower-sync-backoff-ms nil
+                  :ha-follower-next-sync-not-before-ms nil
+                  :ha-follower-degraded? nil
+                  :ha-follower-degraded-reason nil
+                  :ha-follower-degraded-details nil
+                  :ha-follower-degraded-since-ms nil
+                  :ha-follower-last-error nil
+                  :ha-follower-last-error-details nil
+                  :ha-follower-last-error-ms nil)
+           refresh-ha-local-dt-db)})))
 
 (defn- ^:redef bootstrap-ha-follower-from-snapshot
   [db-name m lease source-order next-lsn now-ms]
   (with-store-runtime-bindings
     #(boot/bootstrap-ha-follower-from-snapshot*
-      {:normalize-ha-bootstrap-retry-state
-       normalize-ha-bootstrap-retry-state
-       :ha-local-store-reopen-info
-       ha-local-store-reopen-info
-       :fetch-ha-endpoint-snapshot-copy!
-       fetch-ha-endpoint-snapshot-copy!
-       :validate-ha-snapshot-copy!
-       validate-ha-snapshot-copy!
-       :install-ha-local-snapshot!
-       install-ha-local-snapshot!
-       :explicit-raw-local-kv-store
-       explicit-raw-local-kv-store
-       :raw-local-kv-store
-       raw-local-kv-store
-       :read-ha-local-snapshot-current-lsn
-       read-ha-local-snapshot-current-lsn
-       :reconcile-ha-installed-snapshot-state
-       reconcile-ha-installed-snapshot-state
-       :persist-ha-local-applied-lsn!
-       persist-ha-local-applied-lsn!
-       :note-ha-bootstrap-installed-state
-       note-ha-bootstrap-installed-state
-       :apply-ha-follower-record!
-       apply-ha-follower-txlog-record!
-       :sync-ha-follower-batch
-       sync-ha-follower-batch}
+       {:normalize-ha-bootstrap-retry-state
+        normalize-ha-bootstrap-retry-state
+        :ha-local-store-reopen-info
+        ha-local-store-reopen-info
+        :fetch-ha-endpoint-snapshot-copy!
+        fetch-ha-endpoint-snapshot-copy!
+        :validate-ha-snapshot-copy!
+        validate-ha-snapshot-copy!
+        :install-ha-local-snapshot!
+        install-ha-local-snapshot!
+        :explicit-raw-local-kv-store
+        explicit-raw-local-kv-store
+        :raw-local-kv-store
+        raw-local-kv-store
+        :read-ha-local-snapshot-current-lsn
+        read-ha-local-snapshot-current-lsn
+        :reconcile-ha-installed-snapshot-state
+        reconcile-ha-installed-snapshot-state
+        :persist-ha-local-applied-lsn!
+        persist-ha-local-applied-lsn!
+        :note-ha-bootstrap-installed-state
+        note-ha-bootstrap-installed-state
+        :apply-ha-follower-record!
+        apply-ha-follower-txlog-record!
+        :sync-ha-follower-batch
+        sync-ha-follower-batch}
       db-name m lease source-order next-lsn now-ms)))
 
 (defn- next-ha-follower-sync-lsn
@@ -2330,8 +2337,8 @@
   [db-name m now-ms]
   (if (not= :follower (:ha-role m))
     m
-    (let [lease (:ha-authority-lease m)
-          local-node-id (:ha-node-id m)
+    (let [lease          (:ha-authority-lease m)
+          local-node-id  (:ha-node-id m)
           leader-node-id (:leader-node-id lease)]
       (cond
         (or (nil? lease) (nil? leader-node-id))
@@ -2360,7 +2367,7 @@
                     local-next-lsn
                     (long (max 1
                                (unchecked-inc
-                                (long (ha-local-last-applied-lsn m)))))
+                                 (long (ha-local-last-applied-lsn m)))))
                     tracked-next-lsn
                     (when (integer? (:ha-follower-next-lsn m))
                       (long (:ha-follower-next-lsn m)))
@@ -2369,67 +2376,69 @@
                     ;; materialized store after snapshot installs and reopens.
                     next-lsn
                     (next-ha-follower-sync-lsn
-                     local-next-lsn tracked-next-lsn)]
+                      local-next-lsn tracked-next-lsn)]
                 (:state (sync-ha-follower-batch
-                         db-name m lease next-lsn now-ms)))
+                          db-name m lease next-lsn now-ms)))
               (catch Exception e
                 (let [error-state (or (:state (ex-data e)) m)
                       fallback-next-lsn
                       (long (max 1
                                  (unchecked-inc
-                                  (long
-                                   (ha-local-last-applied-lsn
-                                    error-state)))))]
+                                   (long
+                                     (ha-local-last-applied-lsn
+                                       error-state)))))]
                   (cond
                     (ha-follower-stale-state-error? e)
                     error-state
 
                     (ha-follower-gap-error? e)
-                    (let [source-order (vec (or (:source-order (ex-data e))
-                                                (ha-gap-fallback-source-endpoints
-                                                 db-name error-state lease
-                                                 fallback-next-lsn)))
+                    (let [source-order
+                          (vec (or (:source-order (ex-data e))
+                                   (ha-gap-fallback-source-endpoints
+                                     db-name error-state lease
+                                     fallback-next-lsn)))
                           source-order-dynamic?
                           (if (contains? (ex-data e) :source-order-dynamic?)
                             (true? (:source-order-dynamic? (ex-data e)))
                             true)
                           bootstrap-next-lsn
                           (ha-gap-bootstrap-next-lsn
-                           fallback-next-lsn
-                           (ex-data e))
-                          bootstrap (bootstrap-ha-follower-from-snapshot
-                                     db-name error-state lease source-order
-                                     bootstrap-next-lsn
-                                     now-ms)]
+                            fallback-next-lsn
+                            (ex-data e))
+                          bootstrap
+                          (bootstrap-ha-follower-from-snapshot
+                            db-name error-state lease source-order
+                            bootstrap-next-lsn
+                            now-ms)]
                       (if (:ok? bootstrap)
                         (:state bootstrap)
                         (let [bootstrap-state (:state bootstrap)
-                              details {:message
-                                       "Follower txlog gap unresolved and snapshot bootstrap failed"
-                                       :data
-                                       {:error :ha/follower-snapshot-bootstrap-failed
-                                       :gap-error {:message (ex-message e)
-                                                   :data (ex-data e)}
-                                        :snapshot-errors (:errors bootstrap)}
-                                       :leader-endpoint leader-endpoint
-                                       :source-order source-order}]
+                              details
+                              {:message
+                               "Follower txlog gap unresolved and snapshot bootstrap failed"
+                               :data
+                               {:error
+                                :ha/follower-snapshot-bootstrap-failed
+                                :gap-error       {:message (ex-message e)
+                                                  :data    (ex-data e)}
+                                :snapshot-errors (:errors bootstrap)}
+                               :leader-endpoint leader-endpoint
+                               :source-order    source-order}]
                           (assoc-ha-follower-gap-bootstrap-failure
-                           bootstrap-state
-                           now-ms
-                           source-order
-                           source-order-dynamic?
-                           (:ha-authority-version error-state)
-                           details))))
+                            bootstrap-state now-ms source-order
+                            source-order-dynamic?
+                            (:ha-authority-version error-state)
+                            details))))
 
                     :else
-                    (let [details {:message (ex-message e)
-                                   :data (ex-data e)
-                                   :leader-endpoint leader-endpoint
-                                   :source-order
-                                   (ha-follower-source-endpoints error-state
-                                                                 lease)}
+                    (let [details    {:message         (ex-message e)
+                                      :data            (ex-data e)
+                                      :leader-endpoint leader-endpoint
+                                      :source-order
+                                      (ha-follower-source-endpoints error-state
+                                                                    lease)}
                           backoff-ms (next-ha-follower-sync-backoff-ms
-                                      error-state)]
+                                       error-state)]
                       (assoc error-state
                              :ha-follower-last-error :sync-failed
                              :ha-follower-last-error-details details

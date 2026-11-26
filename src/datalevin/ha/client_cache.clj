@@ -22,10 +22,6 @@
    [java.util.concurrent.atomic AtomicBoolean AtomicLong]
    [java.util.function BiConsumer BiFunction]))
 
-(defn ^:redef ha-now-ms
-  []
-  (System/currentTimeMillis))
-
 (def ^:private long-max2 hu/long-max2)
 
 (def ^:private nonnegative-long-diff hu/nonnegative-long-diff)
@@ -207,8 +203,8 @@
        (if (pending-ha-client-cache-entry? entry)
          true
          (and (live-ha-client? (ha-client-cache-entry-client entry))
-              (<= (nonnegative-long-diff now-ms
-                                         (ha-client-cache-entry-last-used-ms entry))
+              (<= (nonnegative-long-diff
+                    now-ms (ha-client-cache-entry-last-used-ms entry))
                   (long *ha-client-cache-ttl-ms*))))))
 
 (defn- close-ha-client-cache-entry!
@@ -234,8 +230,8 @@
   [entry now-ms]
   (and entry
        (not (pending-ha-client-cache-entry? entry))
-       (> (nonnegative-long-diff now-ms
-                                 (ha-client-cache-entry-last-used-ms entry))
+       (> (nonnegative-long-diff
+            now-ms (ha-client-cache-entry-last-used-ms entry))
           (long *ha-client-cache-ttl-ms*))))
 
 (defn- prune-expired-ha-client-cache-entries!
@@ -301,10 +297,12 @@
   ([now-ms]
    (ha-client-cache-prune-due? nil now-ms))
   ([m-or-state now-ms]
-   (let [cache-state (ha-client-cache-state m-or-state)
+   (let [cache-state              (ha-client-cache-state m-or-state)
          ^ConcurrentHashMap cache (:cache cache-state)
-         max-size (max 0 (long *ha-client-cache-max-size*))
-         prune-interval-ms (max 0 (long *ha-client-cache-prune-interval-ms*))]
+         max-size
+         (max 0 (long *ha-client-cache-max-size*))
+         prune-interval-ms
+         (max 0 (long *ha-client-cache-prune-interval-ms*))]
      (or (> (.size cache) max-size)
          (>= (nonnegative-long-diff now-ms
                                     (.get ^AtomicLong
@@ -327,7 +325,7 @@
             (try
               (when (= generation
                        (.get ^AtomicLong (:prune-generation cache-state)))
-                (let [now-ms (ha-now-ms)]
+                (let [now-ms (hu/ha-now-ms)]
                   (binding [*ha-client-cache-state* cache-state]
                     (prune-ha-client-cache! now-ms protected-entry))
                   (when (= generation
@@ -343,7 +341,7 @@
                               (.get ^AtomicLong
                                     (:prune-generation cache-state)))
                            (ha-client-cache-prune-due? cache-state
-                                                       (ha-now-ms)))
+                                                       (hu/ha-now-ms)))
                   (schedule-ha-client-cache-prune! cache-state nil))))))
          (catch Throwable e
            (.set ^AtomicBoolean (:prune-scheduled? cache-state) false)
@@ -358,9 +356,7 @@
    (when (ha-client-cache-prune-due? m-or-state now-ms)
      (schedule-ha-client-cache-prune! m-or-state protected-entry))))
 
-(defn- ha-kv-open-opts
-  []
-  {:wal? true})
+(defn- ha-kv-open-opts [] {:wal? true})
 
 (defn ^:redef open-ha-client
   [uri db-name client-opts]
@@ -387,46 +383,47 @@
   ([uri db-name client-opts]
    (cached-ha-client nil uri db-name client-opts))
   ([m-or-state uri db-name client-opts]
-   (let [cache-state (ha-client-cache-state m-or-state)
-         cache-key (ha-client-cache-key uri client-opts)
+   (let [cache-state              (ha-client-cache-state m-or-state)
+         cache-key                (ha-client-cache-key uri client-opts)
          ^ConcurrentHashMap cache (:cache cache-state)]
-     (maybe-prune-ha-client-cache! cache-state (ha-now-ms) nil)
-     (let [pending-entry (ha-client-cache-entry cache-key
-                                                (CompletableFuture.)
-                                                (ha-now-ms))
+     (maybe-prune-ha-client-cache! cache-state (hu/ha-now-ms) nil)
+     (let [pending-entry (ha-client-cache-entry
+                           cache-key (CompletableFuture.) (hu/ha-now-ms))
            stale-entry-v (volatile! nil)
-           cache-entry (.compute cache cache-key
-                                 (reify BiFunction
-                                   (apply [_ _ existing]
-                                     (let [now-ms (ha-now-ms)]
-                                       (if (reusable-ha-client-cache-entry?
-                                            existing now-ms)
-                                         (touch-ha-client-cache-entry!
-                                          cache-state cache-key existing now-ms)
-                                         (do
-                                           (when existing
-                                             (vreset! stale-entry-v existing))
-                                           (touch-ha-client-cache-entry!
-                                            cache-state cache-key
-                                            pending-entry now-ms)))))))
-           installer? (identical? cache-entry pending-entry)]
+           cache-entry
+           (.compute cache cache-key
+                     (reify BiFunction
+                       (apply [_ _ existing]
+                         (let [now-ms (hu/ha-now-ms)]
+                           (if (reusable-ha-client-cache-entry?
+                                 existing now-ms)
+                             (touch-ha-client-cache-entry!
+                               cache-state cache-key existing now-ms)
+                             (do
+                               (when existing
+                                 (vreset! stale-entry-v existing))
+                               (touch-ha-client-cache-entry!
+                                 cache-state cache-key
+                                 pending-entry now-ms)))))))
+           installer?    (identical? cache-entry pending-entry)]
        (when-let [stale-entry @stale-entry-v]
          (when-not (identical? stale-entry cache-entry)
            (close-ha-client-cache-entry! stale-entry)))
-       (let [client (if installer?
-                      (let [^CompletableFuture future (:future pending-entry)]
-                        (try
-                      (let [client (open-ha-client uri db-name client-opts)]
-                            (.complete future client)
-                            client)
-                          (catch Throwable e
-                            (.remove cache cache-key pending-entry)
-                            (.remove ^LRUCache (:lru cache-state)
-                                     cache-key)
-                            (.completeExceptionally future e)
-                            (throw e))))
-                      (await-ha-client-cache-entry-client! cache-entry))]
-         (maybe-prune-ha-client-cache! cache-state (ha-now-ms) cache-entry)
+       (let [client
+             (if installer?
+               (let [^CompletableFuture future (:future pending-entry)]
+                 (try
+                   (let [client (open-ha-client uri db-name client-opts)]
+                     (.complete future client)
+                     client)
+                   (catch Throwable e
+                     (.remove cache cache-key pending-entry)
+                     (.remove ^LRUCache (:lru cache-state)
+                              cache-key)
+                     (.completeExceptionally future e)
+                     (throw e))))
+               (await-ha-client-cache-entry-client! cache-entry))]
+         (maybe-prune-ha-client-cache! cache-state (hu/ha-now-ms) cache-entry)
          client)))))
 
 (defn- invalidate-cached-ha-client!

@@ -1,10 +1,19 @@
+;;
 ;; Copyright (c) Huahai Yang. All rights reserved.
-;; Distributed under the Eclipse Public License 2.0.
+;; The use and distribution terms for this software are covered by the
+;; Eclipse Public License 2.0 (https://opensource.org/license/epl-2-0)
+;; which can be found in the file LICENSE at the root of this distribution.
+;; By using this software in any fashion, you are agreeing to be bound by
+;; the terms of this license.
+;; You must not remove this notice, or any other, from this software.
+;;
 (ns ^:no-doc datalevin.ha.publisher
   "Share lease renewal and committed-LSN publication within one HA runtime."
-  (:require [datalevin.ha.control :as ctrl]
-            [datalevin.util :refer [raise]])
-  (:import [java.util.concurrent TimeUnit]))
+  (:require
+   [datalevin.ha.control :as ctrl]
+   [datalevin.util :refer [raise]])
+  (:import
+   [java.util.concurrent TimeUnit]))
 
 (defn create
   "Create runtime-local publication coordination. No worker thread is needed."
@@ -37,9 +46,13 @@
 
 (defn- reusable?
   [m outcome lsn reuse-ms]
-  (and outcome (pos? (long reuse-ms)) (covers? m outcome lsn)
-       (let [{:keys [version authority-now-ms lease]} (:result outcome)
-             age (- (System/nanoTime) (long (:local-start-nanos outcome)))
+  (and outcome
+       (pos? (long reuse-ms))
+       (covers? m outcome lsn)
+       (let [{:keys [version authority-now-ms lease]}
+             (:result outcome)
+             age
+             (- (System/nanoTime) (long (:local-start-nanos outcome)))
              lease-ms (when (integer? authority-now-ms)
                         (- (long (:lease-until-ms lease))
                            (long authority-now-ms)))]
@@ -51,23 +64,25 @@
 
 (defn- submit
   [m lsn timeout-ms]
-  (let [start-ms (System/currentTimeMillis)
+  (let [start-ms    (System/currentTimeMillis)
         start-nanos (System/nanoTime)
-        result (ctrl/renew-lease
-                 (:ha-authority m)
-                 {:db-identity (:ha-db-identity m)
-                  :leader-node-id (:ha-node-id m)
-                  :leader-endpoint (:ha-local-endpoint m)
-                  :term (:ha-leader-term m)
-                  :lease-renew-ms (:ha-lease-renew-ms m)
-                  :lease-timeout-ms (:ha-lease-timeout-ms m)
-                  :leader-last-applied-lsn lsn
-                  :now-ms start-ms :timeout-ms timeout-ms})]
+        result
+        (ctrl/renew-lease
+          (:ha-authority m)
+          {:db-identity             (:ha-db-identity m)
+           :leader-node-id          (:ha-node-id m)
+           :leader-endpoint         (:ha-local-endpoint m)
+           :term                    (:ha-leader-term m)
+           :lease-renew-ms          (:ha-lease-renew-ms m)
+           :lease-timeout-ms        (:ha-lease-timeout-ms m)
+           :leader-last-applied-lsn lsn
+           :now-ms                  start-ms :timeout-ms timeout-ms})]
     ;; All waiters must derive the same lease deadline and observation age.
     ;; Using a later waiter's start time would extend the local lease proof.
-    {:local-start-ms start-ms
+    {:local-start-ms    start-ms
      :local-start-nanos start-nanos
-     :result (assoc result :observed-at-ms (System/currentTimeMillis))}))
+     :result
+     (assoc result :observed-at-ms (System/currentTimeMillis))}))
 
 (defn renew!
   "Publish at least lsn, sharing an in-flight command for the same owner/term.
@@ -79,28 +94,30 @@
   ([m lsn timeout-ms] (renew! m lsn timeout-ms nil))
   ([m lsn timeout-ms {:keys [reuse-ms current-state-fn] :or {reuse-ms 0}}]
    (if-let [publisher (:ha-renewal-publisher m)]
-     (let [ctx (context m)
+     (let [ctx          (context m)
            caller-start (System/nanoTime)
-           deadline (+ caller-start
-                       (.toNanos TimeUnit/MILLISECONDS (long timeout-ms)))]
+           deadline     (+ caller-start
+                           (.toNanos TimeUnit/MILLISECONDS (long timeout-ms)))]
        (loop []
          (remaining-ms deadline)
          (let [{:keys [completed pending owner?]}
                (locking publisher
                  (let [current (if current-state-fn (current-state-fn) m)
+
                        _ (when (or (not= ctx (context current))
                                    (not= :leader (:ha-role current)))
                            (raise "HA publication context changed"
                                   {:error :ha/publication-context-changed}))
+
                        latest-lsn
                        (max (long lsn)
                             (long (or (:ha-leader-last-applied-lsn current) 0))
                             (long (or (get-in current [:ha-authority-lease
                                                        :leader-last-applied-lsn]) 0)))
-                       state (if (= ctx (:context @publisher))
-                               @publisher {:context ctx})
+                       state  (if (= ctx (:context @publisher))
+                                @publisher {:context ctx})
                        wanted (max latest-lsn (long (or (:wanted-lsn state) 0)))
-                       state (assoc state :wanted-lsn wanted)]
+                       state  (assoc state :wanted-lsn wanted)]
                    (cond
                      (:pending state)
                      (do (reset! publisher state) {:pending (:pending state)})
@@ -113,7 +130,7 @@
                      {:completed (:completed state)}
 
                      :else
-                     (let [pending {:lsn wanted :result (promise)
+                     (let [pending {:lsn           wanted :result (promise)
                                     :started-nanos (System/nanoTime)}]
                        (reset! publisher (assoc state :pending pending))
                        {:pending pending :owner? true}))))]
@@ -121,17 +138,21 @@
              (if-let [error (:error completed)] (throw error) completed)
              (let [outcome
                    (if owner?
-                     (let [outcome (assoc
-                                     (try (submit m (:lsn pending) (remaining-ms deadline))
-                                          (catch Throwable t {:error t}))
-                                     :published-lsn (:lsn pending)
-                                     :publication-start-nanos (:started-nanos pending))]
+                     (let [outcome
+                           (assoc
+                             (try
+                               (submit m (:lsn pending) (remaining-ms deadline))
+                               (catch Throwable t {:error t}))
+                             :published-lsn (:lsn pending)
+                             :publication-start-nanos (:started-nanos pending))]
                        (locking publisher
                          (when (identical? pending (:pending @publisher))
-                           (swap! publisher assoc :pending nil :completed outcome))
+                           (swap! publisher assoc :pending nil
+                                  :completed outcome))
                          (deliver (:result pending) outcome))
                        outcome)
-                     (deref (:result pending) (remaining-ms deadline) ::timeout))]
+                     (deref (:result pending) (remaining-ms deadline)
+                            ::timeout))]
                (when (= ::timeout outcome)
                  (raise "HA publication timed out"
                         {:error :ha/control-timeout :where :lease-publication}))

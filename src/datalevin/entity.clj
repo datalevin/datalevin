@@ -26,7 +26,8 @@
 (declare entity ->Entity equiv-entity lookup-entity touch entity->txs
          lookup-stage-then-entity)
 
-(defn- entid [db eid]
+(defn- entid
+  [db eid]
   (when (or (number? eid)
             (sequential? eid)
             (keyword? eid))
@@ -37,7 +38,8 @@
   (when-let [e (entid db eid)]
     (->Entity db e (volatile! false) (volatile! {}) {} {})))
 
-(defn- entity-attr [db a datoms]
+(defn- entity-attr
+  [db a datoms]
   (if (db/multival? db a)
     (if (db/ref? db a)
       (reduce #(conj %1 (entity db (:v %2))) #{} datoms)
@@ -46,7 +48,8 @@
       (entity db (:v (first datoms)))
       (:v (first datoms)))))
 
-(defn- -lookup-backwards [db eid attr not-found]
+(defn- -lookup-backwards
+  [db eid attr not-found]
   (if-let [datoms (not-empty (db/-search db [nil attr eid]))]
     (if (db/component? db attr)
       (entity db (:e (first datoms)))
@@ -94,7 +97,7 @@
   (add [_ attr v]
     (assert (keyword? attr) "attribute must be keyword")
     (Entity. db eid touched cache (assoc tbd attr [{:op :add} v]) meta-map))
-  (retract [this attr]
+  (retract [_ attr]
     (assert (keyword? attr) "attribute must be keyword")
     (Entity. db eid touched cache (assoc tbd attr [{:op :retract}]) meta-map))
   (retract [_ attr v]
@@ -108,7 +111,8 @@
   (hashCode [_] (hash eid))
   (equals [this o] (equiv-entity this o)))
 
-(defmethod print-method Entity [^Entity e, ^java.io.Writer w]
+(defmethod print-method Entity
+  [^Entity e, ^java.io.Writer w]
   (let [staged (not-empty (.-tbd e))
         ent    (assoc @(.cache e) :db/id (.eid e))]
     (.write w (pr-str
@@ -128,10 +132,7 @@
 (def ^:private mem-rschema->attr-types
   (u/memoize-1 rschema->attr-types))
 
-(defn- db->attr-types [db]
-  (mem-rschema->attr-types (db/-rschema db)))
-
-
+(defn- db->attr-types [db] (mem-rschema->attr-types (db/-rschema db)))
 
 (defn lookup-stage-then-entity
   ([e k] (lookup-stage-then-entity e k nil))
@@ -142,7 +143,8 @@
        v
        default-value))))
 
-(defn- entity->txs [^Entity e]
+(defn- entity->txs
+  [^Entity e]
   (let [eid (.-eid e)
         db  (.-db e)
         {:keys [ref-many-rattrs ref-many-attrs]}
@@ -174,7 +176,8 @@
 
 (defn entity? [x] (instance? Entity x))
 
-(defn- equiv-entity [^Entity this that]
+(defn- equiv-entity
+  [^Entity this that]
   (and
     (instance? Entity that)
     (identical? (.-db this) (.-db ^Entity that)) ; `=` and `hash` on db is expensive
@@ -186,34 +189,41 @@
    (if (= attr :db/id)
      (.-eid this)
      (if (db/reverse-ref? attr)
-       (-lookup-backwards (.-db this) (.-eid this) (db/reverse-ref attr) not-found)
+       (-lookup-backwards
+         (.-db this) (.-eid this) (db/reverse-ref attr) not-found)
        (if-some [v (@(.-cache this) attr)]
          v
          (if @(.-touched this)
            not-found
-           (if-some [datoms (not-empty (db/-search (.-db this) [(.-eid this) attr]))]
+           (if-some [datoms (not-empty (db/-search
+                                         (.-db this) [(.-eid this) attr]))]
              (let [value (entity-attr (.-db this) attr datoms)]
                (vreset! (.-cache this) (assoc @(.-cache this) attr value))
                value)
              not-found)))))))
 
-(defn touch-components [db a->v]
-  (reduce-kv (fn [acc a v]
-               (assoc acc a
-                          (if (db/component? db a)
-                            (if (db/multival? db a)
-                              (set (map touch v))
-                              (touch v))
-                            v)))
-             {} a->v))
+(defn touch-components
+  [db a->v]
+  (reduce-kv
+    (fn [acc a v]
+      (assoc acc a
+             (if (db/component? db a)
+               (if (db/multival? db a)
+                 (set (map touch v))
+                 (touch v))
+               v)))
+    {} a->v))
 
-(defn- datoms->cache [db datoms]
-  (reduce (fn [acc part]
-            (let [a (:a (first part))]
-              (assoc acc a (entity-attr db a part))))
-          {} (partition-by :a datoms)))
+(defn- datoms->cache
+  [db datoms]
+  (reduce
+    (fn [acc part]
+      (let [a (:a (first part))]
+        (assoc acc a (entity-attr db a part))))
+    {} (partition-by :a datoms)))
 
-(defn touch [^Entity e]
+(defn touch
+  [^Entity e]
   {:pre [(entity? e)]}
   (when-not @(.-touched e)
     (when-let [datoms (not-empty (db/-search (.-db e) [(.-eid e)]))]
@@ -229,7 +239,8 @@
   {:pre [(entity? entity)]}
   (.-db entity))
 
-(defn- load-cache [^Entity e cache]
+(defn- load-cache
+  [^Entity e cache]
   (vreset! (.-cache e) cache)
   (vreset! (.-touched e) true)
   e)

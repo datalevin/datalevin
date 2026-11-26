@@ -10,8 +10,7 @@
 (ns ^:no-doc datalevin.llm
   "Local LLM generation providers"
   (:require
-   [clojure.string :as s]
-   [datalevin.util :refer [raise]])
+   [datalevin.util :as u :refer [raise]])
   (:import
    [datalevin.llm LlamaGenerator]
    [java.lang AutoCloseable]))
@@ -34,10 +33,6 @@
 
 (def ^:private built-in-provider-ids
   #{:llama.cpp})
-
-(defn- non-blank-string?
-  [x]
-  (and (string? x) (not (s/blank? x))))
 
 (defn- ensure-text
   [text field]
@@ -99,9 +94,9 @@
         spec     (assoc spec :provider provider)]
     (when-not (built-in-provider-ids provider)
       (raise "Unknown llm provider"
-             {:provider provider
+             {:provider        provider
               :known-providers built-in-provider-ids}))
-    (when-not (non-blank-string? model)
+    (when-not (u/non-blank-string? model)
       (raise "LLM provider requires :model or :model-path"
              {:provider-spec spec}))
     spec))

@@ -277,7 +277,8 @@
       (let [len  (bit-and 0xFF (aget lens sym))
             code (bit-and 0xFFFFFFFF (aget codes sym))]
         (when (or (not (<= 1 len 32)) (>= code (bit-shift-left 1 len)))
-          (raise "Invalid Hu-Tucker code" {:symbol sym :length len :code code}))
+          (raise "Invalid Hu-Tucker code"
+                 {:symbol sym :length len :code code}))
         (loop [bit (dec len) node root]
           (let [left? (zero? (bit-and 1 (unsigned-bit-shift-right code bit)))
                 child (if left? (left-child node) (right-child node))]
@@ -286,11 +287,14 @@
                 (when child
                   (raise "Overlapping Hu-Tucker codes" {:symbol sym}))
                 (let [leaf (DecodeNode. sym nil nil)]
-                  (if left? (set-left-child node leaf) (set-right-child node leaf))))
+                  (if left?
+                    (set-left-child node leaf)
+                    (set-right-child node leaf))))
               (let [child (or child
                               (let [n (DecodeNode. nil nil nil)]
-                                (if left? (set-left-child node n)
-                                    (set-right-child node n))))]
+                                (if left?
+                                  (set-left-child node n)
+                                  (set-right-child node n))))]
                 (when (leaf? child)
                   (raise "Overlapping Hu-Tucker codes" {:symbol sym}))
                 (recur (dec bit) child)))))))
@@ -307,7 +311,8 @@
         (do
           (aset-long outputs idx packed)
           (aset-int steps idx
-                    (int (bit-or byte-count (bit-shift-left (.get offsets cur) 5)))))
+                    (int (bit-or byte-count
+                                 (bit-shift-left (.get offsets cur) 5)))))
         (let [next-node (if (bit-test (long nibble) (dec remaining))
                           (right-child cur) (left-child cur))]
           (if (leaf? next-node)
@@ -318,22 +323,25 @@
                 (do
                   (aset-long outputs idx
                              (if odd?
-                               (bit-or (bit-shift-left packed 8) (quot (dec sym) 257))
+                               (bit-or (bit-shift-left packed 8)
+                                       (quot (dec sym) 257))
                                packed))
                   (aset-int steps idx
                             (int (bit-or (if odd? (inc byte-count) byte-count)
-                                         0x10 (bit-shift-left (- 5 remaining) 5)))))
-                (let [p (- sym 2)
+                                         0x10
+                                         (bit-shift-left (- 5 remaining) 5)))))
+                (let [p    (- sym 2)
                       word (bit-or (bit-shift-left (quot p 257) 8) (rem p 257))]
                   (recur (dec remaining) root
-                         (bit-or (bit-shift-left packed 16) word) (+ byte-count 2)))))
+                         (bit-or (bit-shift-left packed 16) word)
+                         (+ byte-count 2)))))
             (recur (dec remaining) next-node packed byte-count)))))))
 
 (defn create-decode-tables
   [^bytes lens ^ints codes]
   (when-not (= symbol-count (alength lens) (alength codes))
     (raise "Invalid Hu-Tucker dictionary size"
-             {:lengths (alength lens) :codes (alength codes)}))
+           {:lengths (alength lens) :codes (alength codes)}))
   (let [tree     (build-decode-tree lens codes)
         offsets  (ObjectLongHashMap.)
         nodes    (ArrayList.)
@@ -357,8 +365,8 @@
           steps   (int-array size)]
       (dotimes [i (.size nodes)]
         (dotimes [nibble 16]
-          (fill-decode-entry! tree offsets (.get nodes i) outputs steps
-                              (* 16 i) nibble)))
+          (fill-decode-entry!
+            tree offsets (.get nodes i) outputs steps (* 16 i) nibble)))
       (DecodeTables. outputs steps))))
 
 (defprotocol IEncodeBuf
@@ -417,12 +425,14 @@
 (defn- decode-ordered!
   [^DecodeTables tables ^ByteBuffer src ^ByteBuffer dst]
   (let [^longs outputs (.-outputs tables)
-        ^ints steps   (.-steps tables)]
+        ^ints steps    (.-steps tables)]
     (loop [state (long 0) b (long 0) low? false]
       (when (and (not low?) (not (.hasRemaining src)))
         (raise "Missing Hu-Tucker key terminator" {}))
       (let [b     (if low? b (bit-and 0xFF (.get src)))
-            idx   (+ state (if low? (bit-and b 0xF) (unsigned-bit-shift-right b 4)))
+            idx   (+ state (if low?
+                             (bit-and b 0xF)
+                             (unsigned-bit-shift-right b 4)))
             step  (aget steps idx)
             count (bit-and step 0xF)]
         (put-decoded! dst (aget outputs idx) count)
@@ -488,20 +498,24 @@
       (.readFully in magic)
       (when-not (Arrays/equals magic ^bytes magic-bytes)
         (raise "Invalid magic header" {:magic magic})))
-    (let [version (.readUnsignedByte in)
-          flags   (.readUnsignedByte in)
+    (let [version  (.readUnsignedByte in)
+          flags    (.readUnsignedByte in)
           reserved (.readUnsignedShort in)
-          llen    (.readInt in)
-          lcodes  (.readInt in)]
+          llen     (.readInt in)
+          lcodes   (.readInt in)]
       (when-not (= version format-version)
-        (raise "Unsupported Hu-Tucker dictionary version" {:version version}))
+        (raise "Unsupported Hu-Tucker dictionary version"
+               {:version version}))
       (when (or (not (zero? flags)) (not (zero? reserved)))
-        (raise "Unsupported Hu-Tucker dictionary flags" {:flags flags :reserved reserved}))
+        (raise "Unsupported Hu-Tucker dictionary flags"
+               {:flags flags :reserved reserved}))
       (when-not (= symbol-count llen lcodes)
         (raise "Invalid Hu-Tucker dictionary size"
-                 {:version version :lengths llen :codes lcodes}))
-      (let [lens (byte-array llen) codes (int-array lcodes)
-            ibuf (byte-array 4) bb (doto (ByteBuffer/wrap ibuf) (.order order))]
+               {:version version :lengths llen :codes lcodes}))
+      (let [lens  (byte-array llen)
+            codes (int-array lcodes)
+            ibuf  (byte-array 4)
+            bb    (doto (ByteBuffer/wrap ibuf) (.order order))]
         (.readFully in lens)
         (dotimes [i lcodes]
           (.readFully in ibuf)

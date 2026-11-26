@@ -53,28 +53,30 @@
       (let [dir (.getParentFile jar)]
         (u/create-dirs (.getPath dir))
         ;; Other server processes may share the same temporary directory.
-        (with-open [lock-file (RandomAccessFile. (io/file dir "download.lock") "rw")
-                    _lock (.lock (.getChannel lock-file))]
+        (with-open [lock-file (RandomAccessFile.
+                                (io/file dir "download.lock") "rw")
+                    _lock     (.lock (.getChannel lock-file))]
           (when-not (.isFile jar)
             (let [temp (File/createTempFile "download-" ".part" dir)]
               (try
-                (with-open [in (io/input-stream source)
+                (with-open [in  (io/input-stream source)
                             out (io/output-stream temp)]
                   (io/copy in out))
                 (move-path (.toPath temp) (.toPath jar))
-                (finally (Files/deleteIfExists (.toPath temp))))))))))
+                (finally
+                  (Files/deleteIfExists (.toPath temp))))))))))
   (.getAbsolutePath jar))
 
 (defn ensure-jar
   [major minor patch]
   (let [version (str major "." minor "." patch)
-        jar (io/file (u/tmp-dir "datalevin-migrate") "jars" version
-                     (str "datalevin-" version "-standalone.jar"))]
+        jar     (io/file (u/tmp-dir "datalevin-migrate") "jars" version
+                         (str "datalevin-" version "-standalone.jar"))]
     (try
       (cache-jar! jar (URL. ^String (jar-url version)))
       (catch Exception e
-        (throw (ex-info (str "Failed to download Datalevin uberjar: " (.getMessage e))
-                        {:version version} e))))))
+        (raise (str "Failed to download Datalevin uberjar: " (.getMessage e))
+               {:version version})))))
 
 (defn run-cmd
   [cmd]
@@ -111,26 +113,30 @@
   [jar dir ^File tmp-root resource target kv-types]
   (let [_ (copy-export-script tmp-root "datalevin/migration_kv_codec.clj"
                               "datalevin/migration_kv_codec.clj")
+
         ^File script (copy-export-script tmp-root resource target)
-        cmd     (-> ["java"]
-                    (into java-opts)
-                    (conj "-cp" (str jar File/pathSeparator (.getAbsolutePath tmp-root))
-                          "clojure.main" (.getAbsolutePath script)
-                          dir (pr-str kv-types)))
-        process (.start (ProcessBuilder. ^java.util.List cmd))]
+        cmd          (-> ["java"]
+                         (into java-opts)
+                         (conj "-cp" (str jar File/pathSeparator
+                                          (.getAbsolutePath tmp-root))
+                               "clojure.main" (.getAbsolutePath script)
+                               dir (pr-str kv-types)))
+        process      (.start (ProcessBuilder. ^java.util.List cmd))]
     {:cmd     cmd
      :process process
      :error   (future (slurp (io/reader (.getErrorStream process))))}))
 
 (defn- start-datalog-export
   [jar dir tmp-root kv-types]
-  (start-export jar dir tmp-root
-                "datalevin/migration_export.clj" "export-datalog.clj" kv-types))
+  (start-export
+    jar dir tmp-root
+    "datalevin/migration_export.clj" "export-datalog.clj" kv-types))
 
 (defn- start-kv-export
   [jar dir tmp-root kv-types]
-  (start-export jar dir tmp-root
-                "datalevin/migration_kv_export.clj" "export-kv.clj" kv-types))
+  (start-export
+    jar dir tmp-root
+    "datalevin/migration_kv_export.clj" "export-kv.clj" kv-types))
 
 (defn- await-export
   [{:keys [cmd process error]}]
@@ -151,9 +157,8 @@
   [e export]
   (let [err (abort-export export)]
     (if (seq err)
-      (let [wrapped
-            (ex-info (str "Migration exporter failed:\n" err)
-                     (merge (ex-data e) {:export-error err}))]
+      (let [wrapped (ex-info (str "Migration exporter failed:\n" err)
+                             (merge (ex-data e) {:export-error err}))]
         (.addSuppressed ^Throwable wrapped e)
         (throw wrapped))
       (throw e))))
@@ -238,8 +243,8 @@
                                  (vreset!
                                    db
                                    (@fill-db
-                                     @db
-                                     (map #(apply dd/datom %) batch)))
+                                    @db
+                                    (map #(apply dd/datom %) batch)))
                                  (recur)))))]
             (when-not (= {:frame       :datalog-end
                           :datom-count source-count}
@@ -256,16 +261,16 @@
               (let [db-to-close @db]
                 (vreset! db nil)
                 (@close-db db-to-close)
-                (let [kv     (l/open-kv dir)
-                      result (try
-                               (merge
-                                 {:source-count source-count
-                                  :loaded-count loaded-count
-                                  :dump-count   (:datom-count end-info)}
-                                 (load-kv-sections kv in kv-dbis
-                                                   kv-source-count))
-                               (finally
-                                 (if/close-kv kv)))]
+                (let [kv (l/open-kv dir)
+                      result
+                      (try
+                        (merge
+                          {:source-count source-count
+                           :loaded-count loaded-count
+                           :dump-count   (:datom-count end-info)}
+                          (load-kv-sections kv in kv-dbis kv-source-count))
+                        (finally
+                          (if/close-kv kv)))]
                   (cleanup-non-wal-artifacts! dir opts)
                   result))))
           (finally
@@ -417,18 +422,20 @@
   ([dir major minor patch kv-types]
    (when-not (or (nil? kv-types)
                  (and (map? kv-types)
-                      (every? (fn [[dbi types]]
-                                (and (string? dbi) (map? types)
-                                     (every? #{:key-type :val-type} (keys types))
-                                     (every? #{:raw :data :auto} (vals types))))
-                              kv-types)))
-     (raise "Invalid :migration-kv-types; expected DBI names mapped to :key-type/:val-type overrides (:raw, :data, or :auto)"
-            {:migration-kv-types kv-types}))
-   (let [dir       (str (.normalize (.toAbsolutePath ^Path (path dir))))
-         jar       (ensure-jar major minor patch)
-         datalog?  (check-datalog jar dir)
+                      (every?
+                        (fn [[dbi types]]
+                          (and (string? dbi) (map? types)
+                               (every? #{:key-type :val-type} (keys types))
+                               (every? #{:raw :data :auto} (vals types))))
+                        kv-types)))
+     (raise
+       "Invalid :migration-kv-types; expected DBI names mapped to :key-type/:val-type overrides (:raw, :data, or :auto)"
+       {:migration-kv-types kv-types}))
+   (let [dir            (str (.normalize (.toAbsolutePath ^Path (path dir))))
+         jar            (ensure-jar major minor patch)
+         datalog?       (check-datalog jar dir)
          ^File tmp-root (io/file (u/tmp-dir
-                                  (str "datalevin-migrate-" (UUID/randomUUID))))]
+                                   (str "datalevin-migrate-" (UUID/randomUUID))))]
      (try
        (u/create-dirs (.getPath tmp-root))
        (if datalog?

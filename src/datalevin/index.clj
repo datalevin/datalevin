@@ -49,12 +49,15 @@
          vm (if high? c/vmax c/v0)
          gm (if high? c/gmax c/g0)]
      (if-let [a (.-a d)]
-       (let [p (schema a)
+       (let [p   (schema a)
              aid (:db/aid p)]
          (if (some? aid)
            (if-some [v (.-v d)]
-             (b/indexable e aid v (storage-type lmdb p)
-                          (if (and (not high?) (cd/custom-type? (value-type p))) 0 gm))
+             (b/indexable
+               e aid v (storage-type lmdb p)
+               (if (and (not high?) (cd/custom-type? (value-type p)))
+                 0
+                 gm))
              (b/indexable e aid vm (storage-type lmdb p) gm))
            (b/indexable e c/a0 c/v0 nil gm)))
        (let [am (if high? c/amax c/a0)]
@@ -202,13 +205,15 @@
   The latter form takes a storage datom with a keyword attribute, no metadata."
   ([datom] (encode-giant-datom datom nil))
   ([^Datom datom encoded-value]
-   (let [encoded (if encoded-value (EncodedGiantDatom. datom encoded-value) datom)
-         raw (if (and encoded-value nippy/*shared-dict*)
-               ;; Let the value's own marker activate its shared dictionary.
-               ;; A preceding attribute marker would reset the same thaw cache.
-               (binding [nippy/*shared-dict* nil]
-                 (b/serialize encoded))
-               (b/serialize encoded))]
+   (let [encoded (if encoded-value
+                   (EncodedGiantDatom. datom encoded-value)
+                   datom)
+         raw     (if (and encoded-value nippy/*shared-dict*)
+                   ;; Let the value's own marker activate its shared dictionary.
+                   ;; A preceding attribute marker would reset the same thaw cache.
+                   (binding [nippy/*shared-dict* nil]
+                     (b/serialize encoded))
+                   (b/serialize encoded))]
      {:value (or (maybe-compress-giant-datom-bytes raw) raw) :vtype :raw})))
 
 (defn decode-giant-datom
@@ -219,9 +224,9 @@
     (let [raw-len (.getInt (ByteBuffer/wrap bs) 5)]
       ;; decompress straight from the envelope, no copy of the payload
       (b/deserialize
-        (giant-zstd-decompress bs giant-zstd-header-size
-                               (- (alength bs) giant-zstd-header-size)
-                               raw-len)))
+        (giant-zstd-decompress
+          bs giant-zstd-header-size
+          (- (alength bs) giant-zstd-header-size) raw-len)))
     (b/deserialize bs)))
 
 (defn- giant-zstd-buffer? [^ByteBuffer buffer]
@@ -246,12 +251,12 @@
   Uncompressed buffers are borrowed and cannot outlive the read transaction."
   ^ByteBuffer [^ByteBuffer buffer]
   (if (giant-zstd-buffer? buffer)
-    (let [size (giant-datom-raw-size buffer)
+    (let [size  (giant-datom-raw-size buffer)
           bytes (b/get-bytes (.duplicate buffer))]
       (ByteBuffer/wrap
-        (giant-zstd-decompress bytes giant-zstd-header-size
-                               (- (alength ^bytes bytes) giant-zstd-header-size)
-                               size)))
+        (giant-zstd-decompress
+          bytes giant-zstd-header-size
+          (- (alength ^bytes bytes) giant-zstd-header-size) size)))
     (.duplicate buffer)))
 
 (defn index->k
@@ -313,8 +318,10 @@
   hold the writer weakly and never appear in datom metadata or serialization."
   [lmdb ^Datom datom]
   (let [reference (current-giant-reference lmdb datom)]
-    (when (d/storage-reference datom) (d/set-storage-reference! datom nil))
-    (when reference (.-id ^ResolvedGiant reference))))
+    (when (d/storage-reference datom)
+      (d/set-storage-reference! datom nil))
+    (when reference
+      (.-id ^ResolvedGiant reference))))
 
 (defn take-giant-key!
   "Consume an owned AVG key under the writer that resolved it. The attribute
@@ -343,8 +350,9 @@
        (let [^Datom datom (decode-giant-datom bs)]
          (if writer
            (d/set-storage-reference!
-             datom (ResolvedGiant. (.-v datom) (.-e datom) (.-a datom)
-                                   gt (WeakReference. writer) avg))
+             datom (ResolvedGiant.
+                     (.-v datom) (.-e datom) (.-a datom)
+                     gt (WeakReference. writer) avg))
            datom))))))
 
 (defn retrieved->v
@@ -352,7 +360,9 @@
   (let [g (.-g r)]
     (if (= g c/normal)
       (let [v (.-v r)]
-        (if (instance? CustomReference v) (cd/read-value lmdb (.-a r) v) v))
+        (if (instance? CustomReference v)
+          (cd/read-value lmdb (.-a r) v)
+          v))
       (d/datom-v (gt->datom lmdb g)))))
 
 (defn avg-buffer->v
@@ -360,7 +370,9 @@
   (let [g (b/avg->giant-id bf)]
     (if (= g c/normal)
       (let [v (b/avg->inline-value bf)]
-        (if (instance? CustomReference v) (cd/read-value lmdb (b/avg->aid bf) v) v))
+        (if (instance? CustomReference v)
+          (cd/read-value lmdb (b/avg->aid bf) v)
+          v))
       (d/datom-v (gt->datom lmdb g)))))
 
 (defn avg-buffer->prepared-value
@@ -368,7 +380,9 @@
   (let [g (b/avg->giant-id bf)]
     (if (= g c/normal)
       (let [v (b/avg->inline-value bf)]
-        (if (instance? CustomReference v) (cd/read-value lmdb (b/avg->aid bf) v) v))
+        (if (instance? CustomReference v)
+          (cd/read-value lmdb (b/avg->aid bf) v)
+          v))
       ;; Giant lookup and decoding can reuse or invalidate the cursor buffer.
       ;; Detach the complete logical AVG key before either operation occurs.
       (let [avg (when (owned-writer lmdb)

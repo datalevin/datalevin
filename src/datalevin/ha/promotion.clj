@@ -53,12 +53,12 @@
   ([m lease]
    (maybe-wait-unreachable-leader-before-pre-cas! nil m lease))
   ([deps m lease]
-   (let [renew-ms (long (or (:ha-lease-renew-ms m) c/*ha-lease-renew-ms*))
+   (let [renew-ms       (long (or (:ha-lease-renew-ms m) c/*ha-lease-renew-ms*))
          lease-until-ms (long (or (:lease-until-ms lease) 0))
-         wait-until-ms (+ lease-until-ms renew-ms)
-         now-ms (long (ha-now-ms deps))
-         wait-ms (long (max 0 (- wait-until-ms now-ms)))]
-     {:wait-ms wait-ms
+         wait-until-ms  (+ lease-until-ms renew-ms)
+         now-ms         (long (ha-now-ms deps))
+         wait-ms        (long (max 0 (- wait-until-ms now-ms)))]
+     {:wait-ms       wait-ms
       :wait-until-ms wait-until-ms})))
 
 (defn- clear-ha-candidate-state
@@ -132,25 +132,26 @@
   ([deps db-name m observed-lease now-ms]
    (pre-cas-lag-input deps db-name m observed-lease now-ms nil))
   ([deps db-name m observed-lease now-ms prefetched-leader-watermark]
-   (let [authority-lsn (long (or (:leader-last-applied-lsn observed-lease) 0))
+   (let [authority-lsn  (long (or (:leader-last-applied-lsn observed-lease) 0))
          lease-expired? (lease/ha-lease-expired-for-promotion?
-                         m observed-lease now-ms)
+                          m observed-lease now-ms)
          local-last-applied-lsn
          (fresh-ha-promotion-local-last-applied-lsn deps m observed-lease)
          member-watermarks
          (when (and lease-expired?
                     (nil? prefetched-leader-watermark))
-           (ha-member-watermarks deps db-name m [(:leader-endpoint observed-lease)]))
+           (ha-member-watermarks
+             deps db-name m [(:leader-endpoint observed-lease)]))
          leader-watermark
          (cond
            member-watermarks
            (normalize-leader-watermark-result
-            deps
-            observed-lease
-            (get member-watermarks
-                 (:leader-endpoint observed-lease)
-                 {:reachable? false
-                  :reason :missing-endpoint}))
+             deps
+             observed-lease
+             (get member-watermarks
+                  (:leader-endpoint observed-lease)
+                  {:reachable? false
+                   :reason     :missing-endpoint}))
 
            prefetched-leader-watermark
            prefetched-leader-watermark
@@ -168,14 +169,14 @@
                    (and lease-expired?
                         (< leader-lsn authority-lsn)))
            (highest-reachable-ha-member-watermark
-            deps
-            db-name
-            m
-            (or member-watermarks
-                (cond-> {}
-                  (string? (:leader-endpoint observed-lease))
-                  (assoc (:leader-endpoint observed-lease)
-                         leader-watermark)))))
+             deps
+             db-name
+             m
+             (or member-watermarks
+                 (cond-> {}
+                   (string? (:leader-endpoint observed-lease))
+                   (assoc (:leader-endpoint observed-lease)
+                          leader-watermark)))))
          reachable-member-lsn
          (when reachable-member-watermark
            (long (or (:last-applied-lsn reachable-member-watermark) 0)))
@@ -193,16 +194,16 @@
            ;; restarted former leader can briefly report a stale local
            ;; watermark while the lease still records a newer committed batch.
            (hu/long-max2 authority-lsn max-local-member-lsn))]
-     {:effective-lease (assoc observed-lease
-                              :leader-last-applied-lsn effective-lsn)
-      :local-last-applied-lsn local-last-applied-lsn
-      :lease-expired? lease-expired?
-      :leader-endpoint-reachable? reachable?
-      :authority-last-applied-lsn authority-lsn
+     {:effective-lease
+      (assoc observed-lease :leader-last-applied-lsn effective-lsn)
+      :local-last-applied-lsn            local-last-applied-lsn
+      :lease-expired?                    lease-expired?
+      :leader-endpoint-reachable?        reachable?
+      :authority-last-applied-lsn        authority-lsn
       :leader-watermark-last-applied-lsn (when reachable? leader-lsn)
-      :leader-watermark leader-watermark
+      :leader-watermark                  leader-watermark
       :reachable-member-last-applied-lsn reachable-member-lsn
-      :reachable-member-watermark reachable-member-watermark})))
+      :reachable-member-watermark        reachable-member-watermark})))
 
 (defn- ha-rejoin-promotion-failure-details
   [deps m]
@@ -227,23 +228,24 @@
   [deps m now-ms]
   (if-not (:ha-rejoin-promotion-blocked? m)
     m
-    (let [blocked-until-ms (long (or (:ha-rejoin-promotion-blocked-until-ms m) 0))
-          owner-node-id (:ha-authority-owner-node-id m)
-          local-node-id (:ha-node-id m)
-          leader-lsn (long (or (get-in m [:ha-authority-lease
-                                          :leader-last-applied-lsn])
-                               0))
-          local-lsn (ha-local-last-applied-lsn deps m)
+    (let [blocked-until-ms (long (or (:ha-rejoin-promotion-blocked-until-ms m)
+                                     0))
+          owner-node-id    (:ha-authority-owner-node-id m)
+          local-node-id    (:ha-node-id m)
+          leader-lsn       (long (or (get-in m [:ha-authority-lease
+                                                :leader-last-applied-lsn])
+                                     0))
+          local-lsn        (ha-local-last-applied-lsn deps m)
           authority-fresh? (auth/ha-authority-read-fresh? m now-ms)
-          lag-lsn (hu/nonnegative-long-diff leader-lsn local-lsn)
-          lag-ok? (<= lag-lsn
-                      (long (or (:ha-max-promotion-lag-lsn m) 0)))
-          synced? (and authority-fresh?
-                       (integer? owner-node-id)
-                       (not= owner-node-id local-node-id)
-                       (not (:ha-follower-degraded? m))
-                       (nil? (:ha-follower-last-error m))
-                       lag-ok?)]
+          lag-lsn          (hu/nonnegative-long-diff leader-lsn local-lsn)
+          lag-ok?          (<= lag-lsn
+                               (long (or (:ha-max-promotion-lag-lsn m) 0)))
+          synced?          (and authority-fresh?
+                                (integer? owner-node-id)
+                                (not= owner-node-id local-node-id)
+                                (not (:ha-follower-degraded? m))
+                                (nil? (:ha-follower-last-error m))
+                                lag-ok?)]
       (cond
         synced?
         (clear-ha-rejoin-promotion-block deps m)
@@ -343,25 +345,25 @@
 
 (defn- try-promote-with-cas
   [deps db-name m authority db-identity observed-lease version now-ms lag-check]
-  (let [local-start-ms now-ms
+  (let [local-start-ms    now-ms
         local-start-nanos (System/nanoTime)
         acquire
         (ctrl/try-acquire-lease
-         authority
-         {:db-identity db-identity
-          :leader-node-id (:ha-node-id m)
-          :leader-endpoint (:ha-local-endpoint m)
-          :lease-renew-ms (:ha-lease-renew-ms m)
-          :lease-timeout-ms (:ha-lease-timeout-ms m)
-          :leader-last-applied-lsn (:local-last-applied-lsn lag-check)
-          :now-ms local-start-ms
-          :observed-version version
-          :observed-lease observed-lease})]
+          authority
+          {:db-identity             db-identity
+           :leader-node-id          (:ha-node-id m)
+           :leader-endpoint         (:ha-local-endpoint m)
+           :lease-renew-ms          (:ha-lease-renew-ms m)
+           :lease-timeout-ms        (:ha-lease-timeout-ms m)
+           :leader-last-applied-lsn (:local-last-applied-lsn lag-check)
+           :now-ms                  local-start-ms
+           :observed-version        version
+           :observed-lease          observed-lease})]
     (if (:ok? acquire)
-      (let [{acquired-lease :lease
+      (let [{acquired-lease   :lease
              acquired-version :version
-             :keys [term authority-now-ms]} acquire
-            observed-at-ms (ha-now-ms deps)
+             :keys            [term authority-now-ms]} acquire
+            observed-at-ms                             (ha-now-ms deps)
             promoted-m
             (-> m
                 clear-ha-candidate-state
@@ -372,11 +374,12 @@
                        :ha-authority-now-ms authority-now-ms
                        :ha-lease-local-deadline-ms
                        (auth/authority-lease-local-deadline-ms
-                        acquired-lease authority-now-ms local-start-ms)
+                         acquired-lease authority-now-ms local-start-ms)
                        :ha-lease-local-deadline-nanos
                        (auth/authority-lease-local-deadline-nanos
-                        acquired-lease authority-now-ms local-start-nanos)
-                       :ha-authority-owner-node-id (:leader-node-id acquired-lease)
+                         acquired-lease authority-now-ms local-start-nanos)
+                       :ha-authority-owner-node-id
+                       (:leader-node-id acquired-lease)
                        :ha-authority-term (:term acquired-lease)
                        :ha-lease-until-ms (:lease-until-ms acquired-lease)
                        :ha-last-authority-refresh-ms observed-at-ms
@@ -396,42 +399,34 @@
   (if-not (lease/ha-lease-expired-for-promotion? m observed-lease now-ms)
     (fail-ha-candidate m :lease-not-expired
                        {:lease observed-lease})
-    (let [lag-check
-          (ha-promotion-lag-guard deps
-                                  m
-                                  (:effective-lease lag-input)
-                                  (:local-last-applied-lsn lag-input))]
+    (let [lag-check (ha-promotion-lag-guard
+                      deps m (:effective-lease lag-input)
+                      (:local-last-applied-lsn lag-input))]
       (if-not (:ok? lag-check)
         (fail-ha-candidate m :lag-guard-failed
-                           {:phase :pre-cas
-                            :lag lag-check
+                           {:phase            :pre-cas
+                            :lag              lag-check
                             :leader-lag-input lag-input})
         (try-promote-with-cas
-         deps
-         db-name
-         m
-         authority
-         db-identity
-         observed-lease
-         version
-         now-ms
-         lag-check)))))
+          deps db-name m authority db-identity observed-lease version
+          now-ms lag-check)))))
 
 (defn- maybe-promote-after-authority-observation
   [deps db-name m authority db-identity obs now-ms]
-  (let [m1 (-> (auth/apply-authority-observation m obs now-ms)
-               (dissoc :ha-candidate-pre-cas-wait-until-ms
-                       :ha-candidate-pre-cas-observed-version
-                       :ha-promotion-wait-before-cas-ms))
-        observed-lease (:lease obs)
-        version (:version obs)
+  (let [m1
+        (-> (auth/apply-authority-observation m obs now-ms)
+            (dissoc :ha-candidate-pre-cas-wait-until-ms
+                    :ha-candidate-pre-cas-observed-version
+                    :ha-promotion-wait-before-cas-ms))
+        observed-lease        (:lease obs)
+        version               (:version obs)
         db-identity-mismatch? (:db-identity-mismatch? obs)
-        membership-mismatch? (:membership-mismatch? obs)]
+        membership-mismatch?  (:membership-mismatch? obs)]
     (cond
       db-identity-mismatch?
       (fail-ha-candidate m1 :db-identity-mismatch
                          {:local-db-identity db-identity
-                          :authority-lease observed-lease})
+                          :authority-lease   observed-lease})
 
       membership-mismatch?
       (fail-ha-candidate m1 :membership-hash-mismatch
@@ -447,34 +442,20 @@
       (let [bootstrap-empty? (lease/bootstrap-empty-lease? observed-lease)
             leader-watermark (when-not bootstrap-empty?
                                (fetch-leader-watermark-lsn
-                                deps
-                                db-name
-                                m1
-                                observed-lease))
-            reachable? (or bootstrap-empty?
-                           (true? (:reachable? leader-watermark)))]
+                                 deps db-name m1 observed-lease))
+            reachable?       (or bootstrap-empty?
+                                 (true? (:reachable? leader-watermark)))]
         (if reachable?
-          (let [lag-input (pre-cas-lag-input deps
-                                             db-name
-                                             m1
-                                             observed-lease
-                                             now-ms
-                                             leader-watermark)]
+          (let [lag-input (pre-cas-lag-input
+                            deps db-name m1 observed-lease now-ms
+                            leader-watermark)]
             (finalize-ha-candidate-promotion
-             deps
-             db-name
-             m1
-             authority
-             db-identity
-             observed-lease
-             version
-             now-ms
-             lag-input))
-          (let [wait-info ((or (:maybe-wait-unreachable-leader-before-pre-cas-fn deps)
-                               maybe-wait-unreachable-leader-before-pre-cas!)
-                           deps
-                           m1
-                           observed-lease)
+              deps db-name m1 authority db-identity observed-lease
+              version now-ms lag-input))
+          (let [wait-info
+                ((or (:maybe-wait-unreachable-leader-before-pre-cas-fn deps)
+                     maybe-wait-unreachable-leader-before-pre-cas!)
+                 deps m1 observed-lease)
                 wait-ms (long (or (:wait-ms wait-info)
                                   (:slept-ms wait-info)
                                   0))]
@@ -484,22 +465,12 @@
                      (:wait-until-ms wait-info)
                      :ha-candidate-pre-cas-observed-version version
                      :ha-promotion-wait-before-cas-ms wait-ms)
-              (let [lag-input (pre-cas-lag-input deps
-                                                 db-name
-                                                 m1
-                                                 observed-lease
-                                                 now-ms
-                                                 leader-watermark)]
+              (let [lag-input (pre-cas-lag-input
+                                deps db-name m1 observed-lease now-ms
+                                leader-watermark)]
                 (finalize-ha-candidate-promotion
-                 deps
-                 db-name
-                 m1
-                 authority
-                 db-identity
-                 observed-lease
-                 version
-                 now-ms
-                 lag-input)))))))))
+                  deps db-name m1 authority db-identity observed-lease
+                  version now-ms lag-input)))))))))
 
 (defn- maybe-resume-ha-candidate-pre-cas-wait
   [deps db-name m now-ms]
@@ -508,24 +479,18 @@
       (if (pos? remaining-ms)
         (assoc m :ha-promotion-wait-before-cas-ms remaining-ms)
         (let [observed-version (:ha-candidate-pre-cas-observed-version m)
-              current-obs (auth/promotion-authority-observation
-                           (:observe-authority-state-fn deps)
-                           m
-                           now-ms)
-              m1 (dissoc m
-                         :ha-candidate-pre-cas-wait-until-ms
-                         :ha-candidate-pre-cas-observed-version
-                         :ha-promotion-wait-before-cas-ms)
-              now-ms-2 (ha-now-ms deps)]
+              current-obs      (auth/promotion-authority-observation
+                                 (:observe-authority-state-fn deps)
+                                 m now-ms)
+              m1               (dissoc m
+                                       :ha-candidate-pre-cas-wait-until-ms
+                                       :ha-candidate-pre-cas-observed-version
+                                       :ha-promotion-wait-before-cas-ms)
+              now-ms-2         (ha-now-ms deps)]
           (if (= observed-version (:version current-obs))
             (maybe-promote-after-authority-observation
-             deps
-             db-name
-             m1
-             (:ha-authority m1)
-             (:ha-db-identity m1)
-             current-obs
-             now-ms-2)
+              deps db-name m1 (:ha-authority m1) (:ha-db-identity m1)
+              current-obs now-ms-2)
             restart-ha-candidate-promotion))))))
 
 (defn attempt-ha-candidate-promotion
@@ -536,39 +501,31 @@
           (true? (:ha-membership-mismatch? m))
           (not= (:ha-membership-hash m)
                 (:ha-authority-membership-hash m)))
-      (fail-ha-candidate m :membership-hash-mismatch
-                         {:ha-membership-hash (:ha-membership-hash m)
-                          :ha-authority-membership-hash
-                          (:ha-authority-membership-hash m)})
+      (fail-ha-candidate
+        m :membership-hash-mismatch
+        {:ha-membership-hash           (:ha-membership-hash m)
+         :ha-authority-membership-hash (:ha-authority-membership-hash m)})
 
       (not (lease/ha-lease-expired-for-promotion? m observed-lease now-ms))
-      (fail-ha-candidate m :lease-not-expired
-                         {:lease observed-lease})
+      (fail-ha-candidate m :lease-not-expired {:lease observed-lease})
 
       (clock/ha-clock-skew-promotion-block-reason m now-ms)
       (let [reason (clock/ha-clock-skew-promotion-block-reason m now-ms)]
-        (fail-ha-candidate m reason
-                           (clock/ha-clock-skew-promotion-failure-details
-                            m
-                            now-ms)))
+        (fail-ha-candidate
+          m reason (clock/ha-clock-skew-promotion-failure-details
+                     m now-ms)))
 
       (false? (:ha-authority-read-ok? m))
-      (fail-ha-candidate m :authority-read-failed
-                         (auth/ha-authority-read-failure-details m))
+      (fail-ha-candidate
+        m :authority-read-failed (auth/ha-authority-read-failure-details m))
 
       :else
       (let [promotion-now-ms (ha-now-ms deps)]
         (maybe-promote-after-authority-observation
-         deps
-         db-name
-         m
-         (:ha-authority m)
-         (:ha-db-identity m)
-         (auth/promotion-authority-observation
-          (:observe-authority-state-fn deps)
-          m
-          promotion-now-ms)
-         promotion-now-ms)))))
+          deps db-name m (:ha-authority m) (:ha-db-identity m)
+          (auth/promotion-authority-observation
+            (:observe-authority-state-fn deps) m promotion-now-ms)
+          promotion-now-ms)))))
 
 (defn maybe-promote-ha-candidate
   [deps db-name m now-ms]
@@ -577,24 +534,22 @@
     (try
       (let [candidate-since-ms (long (or (:ha-candidate-since-ms m) now-ms))
             candidate-delay-ms (long (or (:ha-candidate-delay-ms m) 0))
-            elapsed-ms (max 0 (- (long now-ms) candidate-since-ms))]
+            elapsed-ms         (max 0 (- (long now-ms) candidate-since-ms))]
         (if (< elapsed-ms candidate-delay-ms)
           m
           (let [resume-result (maybe-resume-ha-candidate-pre-cas-wait
-                               deps db-name m now-ms)]
+                                deps db-name m now-ms)]
             (cond
               (map? resume-result)
               resume-result
 
               (= restart-ha-candidate-promotion resume-result)
               (attempt-ha-candidate-promotion
-               deps
-               db-name
-               (dissoc m
-                       :ha-candidate-pre-cas-wait-until-ms
-                       :ha-candidate-pre-cas-observed-version
-                       :ha-promotion-wait-before-cas-ms)
-               now-ms)
+                deps db-name (dissoc m
+                                     :ha-candidate-pre-cas-wait-until-ms
+                                     :ha-candidate-pre-cas-observed-version
+                                     :ha-promotion-wait-before-cas-ms)
+                now-ms)
 
               :else
               (attempt-ha-candidate-promotion deps db-name m now-ms)))))

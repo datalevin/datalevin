@@ -23,41 +23,41 @@
   (let [trimmed (some-> output s/trim)]
     (cond
       (s/blank? trimmed)
-      {:ok? false
-       :reason :invalid-output
+      {:ok?     false
+       :reason  :invalid-output
        :message "Clock skew hook returned blank output"
-       :output output}
+       :output  output}
 
       :else
       (try
-        {:ok? true
+        {:ok?           true
          :clock-skew-ms (Math/abs (long (Long/parseLong trimmed)))}
         (catch NumberFormatException _
-          {:ok? false
-           :reason :invalid-output
+          {:ok?     false
+           :reason  :invalid-output
            :message "Clock skew hook output must be an integer millisecond value"
-           :output output})))))
+           :output  output})))))
 
 (defn- run-command-with-timeout
   [cmd env timeout-ms]
   (try
     (let [process-builder (ProcessBuilder. ^java.util.List (mapv str cmd))
-          env-map (.environment process-builder)
-          _ (doseq [[k v] env]
-              (.put env-map (str k) (str v)))
-          _ (.redirectErrorStream process-builder true)
-          process (.start process-builder)
-          finished? (.waitFor process
+          env-map         (.environment process-builder)
+          _               (doseq [[k v] env]
+                            (.put env-map (str k) (str v)))
+          _               (.redirectErrorStream process-builder true)
+          process         (.start process-builder)
+          finished?       (.waitFor process
                               (long timeout-ms)
                               java.util.concurrent.TimeUnit/MILLISECONDS)]
       (if finished?
-        (let [exit (.exitValue process)
+        (let [exit   (.exitValue process)
               output (try
                        (slurp (.getInputStream process) :encoding "UTF-8")
                        (catch Exception _
                          ""))]
-          {:ok? (zero? exit)
-           :exit exit
+          {:ok?    (zero? exit)
+           :exit   exit
            :output output})
         (do
           (.destroy process)
@@ -65,40 +65,42 @@
                               200
                               java.util.concurrent.TimeUnit/MILLISECONDS)
             (.destroyForcibly process))
-          {:ok? false
-           :reason :timeout
+          {:ok?        false
+           :reason     :timeout
            :timeout-ms timeout-ms})))
     (catch Exception e
-      {:ok? false
-       :reason :exception
+      {:ok?     false
+       :reason  :exception
        :message (ex-message e)})))
 
 (defn run-ha-clock-skew-hook
   [db-name m]
   (let [budget-ms (long (or (:ha-clock-skew-budget-ms m)
                             c/*ha-clock-skew-budget-ms*))
-        {:keys [cmd timeout-ms retries retry-delay-ms]} (:ha-clock-skew-hook m)]
+        {:keys [cmd timeout-ms retries retry-delay-ms]}
+        (:ha-clock-skew-hook m)]
     (if-not (and (vector? cmd) (seq cmd))
-      {:ok? true
-       :skipped? true
-       :paused? false
-       :reason :clock-skew-hook-unconfigured
+      {:ok?       true
+       :skipped?  true
+       :paused?   false
+       :reason    :clock-skew-hook-unconfigured
        :budget-ms budget-ms}
-      (let [env {"DTLV_DB_NAME" db-name
-                 "DTLV_HA_NODE_ID" (str (or (:ha-node-id m) ""))
-                 "DTLV_HA_ENDPOINT"
-                 (str (or (:ha-local-endpoint m) ""))
-                 "DTLV_CLOCK_SKEW_BUDGET_MS" (str budget-ms)}
-            max-attempts (inc (long (or retries 0)))
-            timeout-ms (long (or timeout-ms 3000))
+      (let [env
+            {"DTLV_DB_NAME"              db-name
+             "DTLV_HA_NODE_ID"           (str (or (:ha-node-id m) ""))
+             "DTLV_HA_ENDPOINT"
+             (str (or (:ha-local-endpoint m) ""))
+             "DTLV_CLOCK_SKEW_BUDGET_MS" (str budget-ms)}
+            max-attempts   (inc (long (or retries 0)))
+            timeout-ms     (long (or timeout-ms 3000))
             retry-delay-ms (long (or retry-delay-ms 1000))]
         (loop [attempt 1]
-          (let [result (run-command-with-timeout cmd env timeout-ms)
-                parsed (if (:ok? result)
-                         (merge result
-                                (parse-ha-clock-skew-output
-                                 (:output result)))
-                         result)
+          (let [result  (run-command-with-timeout cmd env timeout-ms)
+                parsed  (if (:ok? result)
+                          (merge result
+                                 (parse-ha-clock-skew-output
+                                   (:output result)))
+                          result)
                 paused? (if (:ok? parsed)
                           (> (long (or (:clock-skew-ms parsed) 0))
                              budget-ms)

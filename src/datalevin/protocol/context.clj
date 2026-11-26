@@ -1,17 +1,26 @@
+;;
 ;; Copyright (c) Huahai Yang. All rights reserved.
-;; Distributed under the Eclipse Public License 2.0.
+;; The use and distribution terms for this software are covered by the
+;; Eclipse Public License 2.0 (https://opensource.org/license/epl-2-0)
+;; which can be found in the file LICENSE at the root of this distribution.
+;; By using this software in any fashion, you are agreeing to be bound by
+;; the terms of this license.
+;; You must not remove this notice, or any other, from this software.
+;;
 (ns ^:no-doc datalevin.protocol.context
   "Reusable wire codec state owned by an exclusively used connection.
   Nippy references remain local to a single message, including failed messages."
-  (:require [datalevin.bits :as b]
-            [datalevin.buffer :as bf]
-            [datalevin.native-value :as nv]
-            [taoensso.nippy :as nippy]
-            [taoensso.nippy.impl :as impl])
-  (:import [clojure.lang Associative ISeq]
-           [datalevin.io ScratchBufferPool WireCompression]
-           [taoensso.nippy.impl CacheState]
-           [java.util Map List LinkedHashMap]))
+  (:require
+   [datalevin.bits :as b]
+   [datalevin.buffer :as bf]
+   [datalevin.native-value :as nv]
+   [taoensso.nippy :as nippy]
+   [taoensso.nippy.impl :as impl])
+  (:import
+   [clojure.lang Associative ISeq]
+   [datalevin.io ScratchBufferPool WireCompression]
+   [taoensso.nippy.impl CacheState]
+   [java.util Map List LinkedHashMap]))
 
 (def ^:dynamic *context* nil)
 
@@ -53,10 +62,13 @@
     (.releaseCompression (ScratchBufferPool/shared) state)
     (.close state)))
 
-(defn- cache-size ^long [^CacheState cache]
-  (max (max (.size ^Map (.-freeze-idxs cache)) (.size ^Map (.-kw-idxs cache)))
-       (max (.size ^List (.-thaw-vals cache))
-            (max (.size ^Map (.-seen-kws cache)) (.size ^List (.-seen-log cache))))))
+(defn- cache-size
+  ^long [^CacheState cache]
+  (max (.size ^Map (.-freeze-idxs cache))
+       (.size ^Map (.-kw-idxs cache))
+       (.size ^List (.-thaw-vals cache))
+       (.size ^Map (.-seen-kws cache))
+       (.size ^List (.-seen-log cache))))
 
 (defn- clear-cache! [^CacheState cache]
   ;; Nippy 3.9 CacheState: clear references as well as the two dictionary flags.
@@ -158,35 +170,44 @@
 
 (defn create
   ([] (create nil))
-  ([handles] (CodecContext. nil false nil nil nil nil nil false handles)))
+  ([handles]
+   (CodecContext. nil false nil nil nil nil nil false handles)))
 
-(defmacro with-compression [[state] & body]
+(defmacro with-compression
+  [[state] & body]
   `(let [context# *context*
-         ~(with-meta state (assoc (meta state) :tag 'datalevin.io.WireCompression))
-         (if context# (acquire-compression! context#) (acquire-compression-state!))]
+         ~(with-meta state
+            (assoc (meta state) :tag 'datalevin.io.WireCompression))
+         (if context#
+           (acquire-compression! context#)
+           (acquire-compression-state!))]
      (try ~@body
           (finally
             (if context# (release-compression! context# ~state)
                 (release-compression-state! ~state))))))
 
-(defmacro with-wire-bindings [mode allowlist & body]
+(defmacro with-wire-bindings
+  [mode allowlist & body]
   `(let [allowlist# ~allowlist
-         bindings# (if-let [context# *context*]
-                     (wire-bindings context# ~mode allowlist#)
-                     {#'nv/*wire-native-value* true
-                      ~(case mode
-                         :freeze `(var nippy/*freeze-serializable-allowlist*)
-                         :thaw `(var nippy/*thaw-serializable-allowlist*))
-                      allowlist#})]
+         bindings#
+         (if-let [context# *context*]
+           (wire-bindings context# ~mode allowlist#)
+           {#'nv/*wire-native-value* true
+            ~(case mode
+               :freeze `(var nippy/*freeze-serializable-allowlist*)
+               :thaw   `(var nippy/*thaw-serializable-allowlist*))
+            allowlist#})]
      (clojure.lang.Var/pushThreadBindings bindings#)
      (try ~@body (finally (clojure.lang.Var/popThreadBindings)))))
 
-(defmacro with-context [context & body]
+(defmacro with-context
+  [context & body]
   `(do
      (clojure.lang.Var/pushThreadBindings (bindings ~context))
      (try ~@body (finally (clojure.lang.Var/popThreadBindings)))))
 
-(defmacro with-cache [fresh-cache & body]
+(defmacro with-cache
+  [fresh-cache & body]
   `(let [context# *context*]
      (if context#
        (let [cache# (acquire-cache! context#)]

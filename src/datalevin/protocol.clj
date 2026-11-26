@@ -28,7 +28,8 @@
    [java.io ByteArrayInputStream ByteArrayOutputStream EOFException]
    [java.nio ByteBuffer BufferOverflowException]
    [java.util UUID]
-   [java.nio.channels ClosedSelectorException SocketChannel Selector SelectionKey]
+   [java.nio.channels ClosedSelectorException SocketChannel Selector
+    SelectionKey]
    [datalevin.io ByteBufferInputStream ByteBufferOutputStream WireCompression]
    [datalevin.spill SpillableVector]
    [datalevin.datom Datom]
@@ -37,8 +38,8 @@
 ;; en/decode
 
 (def transit-read-handlers
-  {"datalevin/Datom" (transit/read-handler d/datom-from-reader)
-   "datalevin/SpillableVector"       (transit/read-handler sp/new-spillable-vector)})
+  {"datalevin/Datom"           (transit/read-handler d/datom-from-reader)
+   "datalevin/SpillableVector" (transit/read-handler sp/new-spillable-vector)})
 
 (def transit-write-handlers
   {Datom           (transit/write-handler
@@ -57,36 +58,43 @@
   "Validate and capture connection policy before opening any sockets."
   [opts]
   (let [compression (get opts :wire-compression :none)
-        threshold (get opts :wire-compression-threshold c/*wire-compression-threshold*)
-        level (get opts :wire-compression-level c/*wire-compression-level*)
-        maximum (get opts :max-message-size WireCompression/DEFAULT_MAX_MESSAGE_SIZE)]
+        threshold
+        (get opts :wire-compression-threshold c/*wire-compression-threshold*)
+        level
+        (get opts :wire-compression-level c/*wire-compression-level*)
+        maximum
+        (get opts :max-message-size WireCompression/DEFAULT_MAX_MESSAGE_SIZE)]
     (when-not (#{:none :zstd} compression)
-      (raise "Expected :wire-compression to be :none or :zstd" {:value compression}))
+      (raise "Expected :wire-compression to be :none or :zstd"
+             {:value compression}))
     (when-not (and (integer? threshold) (<= 0 threshold Integer/MAX_VALUE))
       (raise "Invalid wire compression threshold" {:value threshold}))
     (when-not (and (integer? level)
-                  (<= (Zstd/minCompressionLevel) level (Zstd/maxCompressionLevel)))
+                   (<= (Zstd/minCompressionLevel)
+                       level
+                       (Zstd/maxCompressionLevel)))
       (raise "Invalid wire compression level" {:value level}))
-    (when-not (and (integer? maximum) (<= 1 maximum (- Integer/MAX_VALUE c/message-header-size)))
+    (when-not (and (integer? maximum)
+                   (<= 1 maximum (- Integer/MAX_VALUE c/message-header-size)))
       (raise "Invalid maximum wire message size" {:value maximum}))
-    {:compression (when (= compression :zstd) :zstd)
+    {:compression           (when (= compression :zstd) :zstd)
      :compression-threshold (long threshold)
-     :compression-level (int level)
-     :max-message-size (long maximum)}))
+     :compression-level     (int level)
+     :max-message-size      (long maximum)}))
 
 (defn ^:no-doc local-wire-capabilities
   ([] (local-wire-capabilities (client-wire-opts nil)))
   ([opts]
-   {:compression (if (= (:compression opts) :zstd) [:zstd] [])
+   {:compression           (if (= (:compression opts) :zstd) [:zstd] [])
     :compression-settings? true
-    :storage-read? true
-    :prepared-read? true
-    :prepared-update? true
-    :prepared-write? true
-    :prepared-query? true
-    :prepared-pull? true
+    :storage-read?         true
+    :prepared-read?        true
+    :prepared-update?      true
+    :prepared-write?       true
+    :prepared-query?       true
+    :prepared-pull?        true
     :compression-threshold (:compression-threshold opts)
-    :compression-level (:compression-level opts)}))
+    :compression-level     (:compression-level opts)}))
 
 (defn ^:no-doc default-wire-opts
   ([] (default-wire-opts nil))
@@ -105,9 +113,9 @@
      peer-capabilities
      (if (:compression-settings? peer-capabilities)
        (client-wire-opts
-         {:wire-compression :zstd
+         {:wire-compression           :zstd
           :wire-compression-threshold (:compression-threshold peer-capabilities)
-          :wire-compression-level (:compression-level peer-capabilities)})
+          :wire-compression-level     (:compression-level peer-capabilities)})
        ;; Accept a legacy peer's Zstd advertisement independently of the
        ;; default policy for newly created clients.
        (client-wire-opts {:wire-compression :zstd}))))
@@ -115,22 +123,27 @@
    ;; Validate the peer's advertisement even when local compression is off.
    (let [peer-zstd? (peer-supports-zstd? peer-capabilities)]
      (cond-> (assoc local-opts :compression
-                    (when (and (= (:compression local-opts) :zstd) peer-zstd?) :zstd))
-       (true? (:storage-read? peer-capabilities)) (assoc :storage-read? true)
-       (true? (:prepared-read? peer-capabilities)) (assoc :prepared-read? true)
-       (true? (:prepared-update? peer-capabilities)) (assoc :prepared-update? true)
-       (true? (:prepared-write? peer-capabilities)) (assoc :prepared-write? true)
-       (true? (:prepared-query? peer-capabilities)) (assoc :prepared-query? true)
+                    (when (and (= (:compression local-opts) :zstd)
+                               peer-zstd?)
+                      :zstd))
+       (true? (:storage-read? peer-capabilities))
+       (assoc :storage-read? true)
+       (true? (:prepared-read? peer-capabilities))
+       (assoc :prepared-read? true)
+       (true? (:prepared-update? peer-capabilities))
+       (assoc :prepared-update? true)
+       (true? (:prepared-write? peer-capabilities))
+       (assoc :prepared-write? true)
+       (true? (:prepared-query? peer-capabilities))
+       (assoc :prepared-query? true)
        (and (true? (:prepared-pull? peer-capabilities))
             (true? (:prepared-read? peer-capabilities))
             (true? (:storage-read? peer-capabilities)))
        (assoc :prepared-pull? true)))))
 
-(defn- fmt-int ^long [fmt]
-  (bit-and (long fmt) 0xFF))
+(defn- fmt-int ^long [fmt] (bit-and (long fmt) 0xFF))
 
-(defn- fmt-code ^long [fmt]
-  (bit-and (fmt-int fmt) c/message-format-mask))
+(defn- fmt-code ^long [fmt] (bit-and (fmt-int fmt) c/message-format-mask))
 
 (defn- zstd-compressed?
   [fmt]
@@ -232,13 +245,16 @@
         (throw (.getCause e))
         (throw e)))))
 
-(defn- write-value-bf [^ByteBuffer bf msg fmt]
+(defn- write-value-bf
+  [^ByteBuffer bf msg fmt]
   (case (short fmt)
     1 (write-transit-bf bf msg)
     2 (write-nippy-bf bf msg)
-    (raise "Unknown wire message format" {:format fmt :format-code (fmt-code fmt)})))
+    (raise "Unknown wire message format"
+           {:format fmt :format-code (fmt-code fmt)})))
 
-(defn- compressible? [wire-opts size]
+(defn- compressible?
+  [wire-opts size]
   (and (= (:compression wire-opts) :zstd)
        (<= (long (get wire-opts :compression-threshold
                       c/*wire-compression-threshold*)) (long size))))
@@ -247,7 +263,8 @@
   ^ByteBuffer [^WireCompression codec ^ByteBuffer bf start size wire-opts]
   (when (compressible? wire-opts size)
     (.compress codec bf (int start) (int size)
-               (int (get wire-opts :compression-level c/*wire-compression-level*)))))
+               (int (get wire-opts :compression-level
+                         c/*wire-compression-level*)))))
 
 (defn- write-overflow-message-bf
   "A compressed frame can fit even when its raw encoding overflows. Grow a
@@ -256,26 +273,32 @@
   (context/with-compression [codec]
     (let [^ByteBuffer raw
           (loop [size (max 8192 (* 2 (long (.remaining bf))))]
-            (when (> size Integer/MAX_VALUE) (throw (BufferOverflowException.)))
-            (let [raw (.encodingBuffer ^WireCompression codec (int size))
+            (when (> size Integer/MAX_VALUE)
+              (throw (BufferOverflowException.)))
+            (let [raw      (.encodingBuffer ^WireCompression codec (int size))
                   encoded? (try (write-value-bf raw msg fmt) true
                                 (catch BufferOverflowException _ false))]
               (if encoded? (doto raw (.flip))
                   (recur (* 2 (long (.capacity raw)))))))
-          packed (compress-payload codec raw 0 (.remaining raw) wire-opts)
+          packed
+          (compress-payload codec raw 0 (.remaining raw) wire-opts)
           ^ByteBuffer body (or packed raw)]
-      (.put bf (unchecked-byte (if packed (bit-or (fmt-int fmt) c/message-flag-zstd) fmt)))
+      (.put bf (unchecked-byte (if packed
+                                 (bit-or (fmt-int fmt) c/message-flag-zstd)
+                                 fmt)))
       (.putInt bf (int (+ c/message-header-size (.remaining body))))
       (.put bf body))))
 
 (defn- compress-message-bf!
   [^ByteBuffer bf ^long start fmt wire-opts]
   (let [payload-start (+ start c/message-header-size)
-        size (- (.position bf) payload-start)]
+        size          (- (.position bf) payload-start)]
     (when (compressible? wire-opts size)
       (context/with-compression [codec]
-        (when-let [packed (compress-payload codec bf payload-start size wire-opts)]
-          (.put bf (int start) (unchecked-byte (bit-or (fmt-int fmt) c/message-flag-zstd)))
+        (when-let [packed (compress-payload
+                            codec bf payload-start size wire-opts)]
+          (.put bf (int start)
+                (unchecked-byte (bit-or (fmt-int fmt) c/message-flag-zstd)))
           (.position bf payload-start)
           (.put bf ^ByteBuffer packed))))))
 
@@ -320,24 +343,30 @@
                    v)
     (.toByteArray baos)))
 
-(defn- read-payload [fmt ^ByteBuffer payload]
+(defn- read-payload
+  [fmt ^ByteBuffer payload]
   (case (short (fmt-code fmt))
     1 (read-transit-bf payload)
     2 (read-nippy-bf payload)
-    (raise "Unknown wire message format" {:format fmt :format-code (fmt-code fmt)})))
+    (raise "Unknown wire message format"
+           {:format fmt :format-code (fmt-code fmt)})))
 
-(defn- check-message-size! [^long size wire-opts]
+(defn- check-message-size!
+  [^long size wire-opts]
   (when (> size (message-size-limit wire-opts))
     (raise "Wire message exceeds receive size limit"
-           {:error :protocol/message-too-large :size size
+           {:error            :protocol/message-too-large :size size
             :max-message-size (message-size-limit wire-opts)})))
 
-(defn- check-frame-size! [^long length wire-opts]
+(defn- check-frame-size!
+  [^long length wire-opts]
   (when (< length c/message-header-size)
-    (raise "Message corruption: length is less than header size" {:length length}))
+    (raise "Message corruption: length is less than header size"
+           {:length length}))
   (check-message-size! (- length c/message-header-size) wire-opts))
 
-(defn- check-compression! [fmt wire-opts]
+(defn- check-compression!
+  [fmt wire-opts]
   (when (and (zstd-compressed? fmt) (not= (:compression wire-opts) :zstd))
     (raise "Received compressed wire message without negotiated support"
            {:compression-flag :zstd :wire-opts wire-opts})))
@@ -345,7 +374,9 @@
 (defn read-value
   ([fmt bs] (read-value fmt bs nil))
   ([fmt bs wire-opts]
-   (let [^ByteBuffer payload (if (instance? ByteBuffer bs) bs (ByteBuffer/wrap bs))]
+   (let [^ByteBuffer payload (if (instance? ByteBuffer bs)
+                               bs
+                               (ByteBuffer/wrap bs))]
      (check-message-size! (.remaining payload) wire-opts)
      (if (zstd-compressed? fmt)
        (do
@@ -353,8 +384,9 @@
          ;; Keep the lease through thaw: a custom reader may recursively decode
          ;; another message, whose scratch buffer must not overwrite this one.
          (context/with-compression [codec]
-           (read-payload fmt (.decompress ^WireCompression codec payload
-                                         (int (message-size-limit wire-opts))))))
+           (read-payload
+             fmt (.decompress ^WireCompression codec payload
+                              (int (message-size-limit wire-opts))))))
        (read-payload fmt payload)))))
 
 (deftype ^:no-doc RequestDecoder [native? bindings])
@@ -364,13 +396,12 @@
   It retains no request payloads and must not be used concurrently."
   []
   (let [native? (volatile! false)
-        reader (fn [_ _]
-                 (vreset! native? true)
-                 (UUID/randomUUID))]
-    (RequestDecoder. native?
-                     (context/cached-bindings
-                       {#'nv/*wire-reader* reader
-                        #'nv/*wire-native-value* true}))))
+        reader  (fn [_ _]
+                  (vreset! native? true)
+                  (UUID/randomUUID))]
+    (RequestDecoder. native? (context/cached-bindings
+                               {#'nv/*wire-reader*       reader
+                                #'nv/*wire-native-value* true}))))
 
 (defn read-request
   "Read request routing fields without running native deserializers. Requests
@@ -379,12 +410,14 @@
    (read-request fmt bs wire-opts (request-decoder)))
   ([fmt bs wire-opts ^RequestDecoder decoder]
    (let [native? (.-native? decoder)
-         pos     (when (instance? ByteBuffer bs) (.position ^ByteBuffer bs))]
+         pos     (when (instance? ByteBuffer bs)
+                   (.position ^ByteBuffer bs))]
      (vreset! native? false)
-     (let [message (do
-                     (clojure.lang.Var/pushThreadBindings (.-bindings decoder))
-                     (try (read-value fmt bs wire-opts)
-                          (finally (clojure.lang.Var/popThreadBindings))))]
+     (let [message
+           (do
+             (clojure.lang.Var/pushThreadBindings (.-bindings decoder))
+             (try (read-value fmt bs wire-opts)
+                  (finally (clojure.lang.Var/popThreadBindings))))]
        (when-not (map? message)
          (raise "Expected a request map" {}))
        ;; Only metadata supplied by this decoder can defer native decoding.
@@ -394,10 +427,12 @@
          (if @native?
            ;; The connection will compact/reuse its buffer before dispatch.
            ;; Only deferred native requests need an owned copy of the frame.
-           (let [payload (if (instance? ByteBuffer bs)
-                           (b/get-bytes (doto ^ByteBuffer bs (.position (int pos))))
-                           bs)]
-             (vary-meta message assoc ::native-request [fmt payload wire-opts]))
+           (let [payload
+                 (if (instance? ByteBuffer bs)
+                   (b/get-bytes (doto ^ByteBuffer bs (.position (int pos))))
+                   bs)]
+             (vary-meta message assoc ::native-request
+                        [fmt payload wire-opts]))
            message))))))
 
 (defn native-request?
@@ -420,7 +455,7 @@
   [^SocketChannel ch ^ByteBuffer bf]
   (try
     (.write ch bf)
-    (catch Exception e
+    (catch Exception _
       ;; (st/print-stack-trace e)
       -1)))
 
@@ -443,14 +478,15 @@
   the channel on timeout or interruption: a partial frame cannot be reused."
   ([ch bf] (send-all ch bf nil))
   ([^SocketChannel ch ^ByteBuffer bf timeout-ms]
-   (let [timed? (some? timeout-ms)
+   (let [timed?     (some? timeout-ms)
          timeout-ms (if timed? (max 1 (long timeout-ms)) 0)
-         deadline-ns (if timed?
-                       (let [local (+ (System/nanoTime) (* 1000000 timeout-ms))]
-                         (if (cr/current) (min local (cr/deadline)) local))
-                       0)
-         blocking? (.isBlocking ch)
-         selector (volatile! nil)]
+         deadline-ns
+         (if timed?
+           (let [local (+ (System/nanoTime) (* 1000000 timeout-ms))]
+             (if (cr/current) (min local (cr/deadline)) local))
+           0)
+         blocking?  (.isBlocking ch)
+         selector   (volatile! nil)]
      (try
        (when (and timed? blocking?) (.configureBlocking ch false))
        (loop []
@@ -458,11 +494,14 @@
            (cr/check! :send)
            (when (.isInterrupted (Thread/currentThread))
              (.close ch)
-             (throw (InterruptedException. "Interrupted while sending a socket message")))
+             (throw (InterruptedException.
+                      "Interrupted while sending a socket message")))
            (when (and timed? (>= (System/nanoTime) deadline-ns))
              (.close ch)
              (raise "Socket channel send timed out."
-                    {:error :socket/timeout :phase :send :timeout-ms timeout-ms}))
+                    {:error      :socket/timeout
+                     :phase      :send
+                     :timeout-ms timeout-ms}))
            (let [n (long (send-ch ch bf))]
              (when-not (zero? n) (cr/sending!))
              (cond
@@ -474,14 +513,16 @@
                (recur)
 
                (or timed? (not blocking?))
-               (let [^Selector sel (or @selector
-                                       (let [s (open-selector ch SelectionKey/OP_WRITE)]
-                                         (vreset! selector s)
-                                         s))]
+               (let [^Selector sel
+                     (or @selector
+                         (let [s (open-selector ch SelectionKey/OP_WRITE)]
+                           (vreset! selector s)
+                           s))]
                  ;; Always use a positive wait; select(0) waits indefinitely.
                  (if timed?
-                   (.select sel (max 1 (quot (- deadline-ns (System/nanoTime))
-                                            1000000)))
+                   (.select sel (max 1
+                                     (quot (- deadline-ns (System/nanoTime))
+                                           1000000)))
                    (.select sel))
                  (.clear (.selectedKeys sel))
                  (recur))
@@ -531,13 +572,15 @@
                      (write-message-owned ch buffer msg wire-opts timeout-ms)
                      true
                      (catch BufferOverflowException e
-                       (when (= Integer/MAX_VALUE (.capacity buffer)) (throw e))
+                       (when (= Integer/MAX_VALUE (.capacity buffer))
+                         (throw e))
                        false))
            (.clear buffer)
            (vreset! buffer-v
-                    (bf/resize-buffer! buffer
-                                       (bf/grown-capacity (.capacity buffer)
-                                                          (inc (.capacity buffer)))))
+                    (bf/resize-buffer!
+                      buffer
+                      (bf/grown-capacity
+                        (.capacity buffer) (inc (.capacity buffer)))))
            (recur))))
      (finally
        (let [^ByteBuffer buffer @buffer-v]
@@ -565,8 +608,8 @@
   or nil for an incomplete frame, and publish any buffer growth to buffer-v."
   [buffer-v wire-opts]
   (let [^ByteBuffer read-bf (grow-read-buffer @buffer-v wire-opts)
-        _ (vreset! buffer-v read-bf)
-        pos (.position read-bf)]
+        _                   (vreset! buffer-v read-bf)
+        pos                 (.position read-bf)]
     (when (>= pos c/message-header-size)
       (.flip read-bf)
       (let [available (.limit read-bf)
@@ -603,28 +646,31 @@
   [^SocketChannel ch ^ByteBuffer bf]
   (try
     (.read ch bf)
-    (catch Exception e
+    (catch Exception _
       ;; (st/print-stack-trace e)
       -1)))
 
 (defn- await-read-ready!
   [^SocketChannel ch selector-v ^long deadline-ns ^long timeout-ms]
-  (let [^Selector sel (or @selector-v
-                          (locking selector-v
-                            (or @selector-v
-                                (let [s (open-selector ch SelectionKey/OP_READ)]
-                                  (vreset! selector-v s)
-                                  s))))]
+  (let [^Selector sel
+        (or @selector-v
+            (locking selector-v
+              (or @selector-v
+                  (let [s (open-selector ch SelectionKey/OP_READ)]
+                    (vreset! selector-v s)
+                    s))))]
     (loop []
       (cr/check! :receive)
       (when (.isInterrupted (Thread/currentThread))
-        (throw (InterruptedException. "Interrupted while receiving a socket message")))
+        (throw (InterruptedException.
+                 "Interrupted while receiving a socket message")))
       (let [remaining-ns (- deadline-ns (System/nanoTime))]
         (when-not (pos? remaining-ns)
           (raise "Socket channel receive timed out."
-                   {:error :socket/timeout
-                    :timeout-ms timeout-ms}))
-        (if (pos? (.select sel (max 1 (quot (+ remaining-ns 999999) 1000000))))
+                 {:error      :socket/timeout
+                  :timeout-ms timeout-ms}))
+        (if (pos? (.select sel (max 1
+                                    (quot (+ remaining-ns 999999) 1000000))))
           (.clear (.selectedKeys sel))
           (recur))))))
 
@@ -649,8 +695,9 @@
       (loop []
         (cr/check! :receive)
         (when (and timed? (>= (System/nanoTime) deadline-ns))
-          (raise "Socket channel receive timed out."
-                 {:error :socket/timeout :phase :receive :timeout-ms timeout-ms}))
+          (raise
+            "Socket channel receive timed out."
+            {:error :socket/timeout :phase :receive :timeout-ms timeout-ms}))
         (if-let [msg (receive-one-message! buffer-v wire-opts)]
           msg
           (let [^int readn (read-ch ch @buffer-v)]
@@ -684,7 +731,7 @@
   ([ch bf wire-opts timeout-ms] (receive-ch ch bf wire-opts timeout-ms nil))
   ([ch bf wire-opts timeout-ms read-selector]
    (let [buffer-v (volatile! bf)
-         message (receive-ch! ch buffer-v wire-opts timeout-ms read-selector)]
+         message  (receive-ch! ch buffer-v wire-opts timeout-ms read-selector)]
      [message @buffer-v])))
 
 (defn extract-message

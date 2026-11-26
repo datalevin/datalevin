@@ -16,7 +16,8 @@
    [datalevin.util :as u :refer [raise]]
    [taoensso.timbre :as log])
   (:import
-   [com.alipay.sofa.jraft Closure Iterator Node NodeManager RaftGroupService Status]
+   [com.alipay.sofa.jraft Closure Iterator Node NodeManager RaftGroupService
+    Status]
    [com.alipay.sofa.jraft.closure ReadIndexClosure]
    [com.alipay.sofa.jraft.conf Configuration]
    [com.alipay.sofa.jraft.core StateMachineAdapter]
@@ -87,37 +88,23 @@
    :membership-hash nil
    :voters []})
 
-(defn ^:redef control-now-ms
-  []
-  (System/currentTimeMillis))
-
-(defn- non-blank-string?
-  [x]
-  (and (string? x) (not (s/blank? x))))
-
-(defn- positive-int?
-  [x]
-  (and (integer? x) (pos? ^long x)))
-
-(defn- non-negative-int?
-  [x]
-  (and (integer? x) (not (neg? ^long x))))
+(defn ^:redef control-now-ms [] (System/currentTimeMillis))
 
 (defn- require-non-blank-string!
   [x where]
-  (when-not (non-blank-string? x)
+  (when-not (u/non-blank-string? x)
     (raise "HA control value must be a non-blank string"
-             {:error :ha/control-invalid-request
-              :where where
-              :value x})))
+           {:error :ha/control-invalid-request
+            :where where
+            :value x})))
 
 (defn- require-positive-int!
   [x where]
-  (when-not (positive-int? x)
+  (when-not (u/positive-int? x)
     (raise "HA control value must be a positive integer"
-             {:error :ha/control-invalid-request
-              :where where
-              :value x})))
+           {:error :ha/control-invalid-request
+            :where where
+            :value x})))
 
 (defn- require-integer!
   [x where]
@@ -137,19 +124,19 @@
   (require-positive-int! lease-timeout-ms :lease-timeout-ms)
   (require-integer! now-ms :now-ms)
   (when (some? observed-version)
-    (when-not (non-negative-int? observed-version)
+    (when-not (u/non-negative-int? observed-version)
       (raise "HA observed-version must be a non-negative integer"
-               {:error :ha/control-invalid-request
-                :where :observed-version
-                :value observed-version})))
+             {:error :ha/control-invalid-request
+              :where :observed-version
+              :value observed-version})))
   (when (and observed-lease
              (some? (:db-identity observed-lease))
              (not= db-identity (:db-identity observed-lease)))
     (raise "HA observed lease db-identity mismatch"
-             {:error :ha/control-invalid-request
-              :where :observed-lease
-              :db-identity db-identity
-              :observed-db-identity (:db-identity observed-lease)})))
+           {:error                :ha/control-invalid-request
+            :where                :observed-lease
+            :db-identity          db-identity
+            :observed-db-identity (:db-identity observed-lease)})))
 
 (defn- validate-renew-request!
   [{:keys [db-identity leader-node-id leader-endpoint term lease-renew-ms
@@ -177,22 +164,23 @@
 (defn- authority-clock-skew-result
   [now-ms authority-now-ms clock-skew-budget-ms]
   (when (some? clock-skew-budget-ms)
-    (let [authority-now-ms (do
-                             (require-integer! authority-now-ms
-                                               :authority-now-ms)
-                             (long authority-now-ms))
+    (let [authority-now-ms
+          (do
+            (require-integer! authority-now-ms
+                              :authority-now-ms)
+            (long authority-now-ms))
           clock-skew-budget-ms
           (long (validate-clock-skew-budget!
-                 clock-skew-budget-ms
-                 :clock-skew-budget-ms))
+                  clock-skew-budget-ms
+                  :clock-skew-budget-ms))
           clock-skew-ms
           (Math/abs (long (- (long now-ms) authority-now-ms)))]
       (when (> clock-skew-ms clock-skew-budget-ms)
-        {:ok? false
-         :reason :clock-skew-exceeded
-         :now-ms (long now-ms)
-         :authority-now-ms authority-now-ms
-         :clock-skew-ms clock-skew-ms
+        {:ok?                  false
+         :reason               :clock-skew-exceeded
+         :now-ms               (long now-ms)
+         :authority-now-ms     authority-now-ms
+         :clock-skew-ms        clock-skew-ms
          :clock-skew-budget-ms clock-skew-budget-ms}))))
 
 (defn- stamp-lease-command
@@ -259,71 +247,70 @@
   [state {:keys [db-identity leader-node-id leader-endpoint
                  lease-renew-ms lease-timeout-ms
                  leader-last-applied-lsn now-ms
-                 observed-version observed-lease] :as req}
+                 observed-version observed-lease]
+          :as   req}
    authority-now-ms
    clock-skew-budget-ms]
   (validate-acquire-request! req)
   (let [authority-now-ms (require-authority-now-ms authority-now-ms)
-        skew-result (authority-clock-skew-result
-                     now-ms
-                     authority-now-ms
-                     clock-skew-budget-ms)
+        skew-result      (authority-clock-skew-result
+                           now-ms authority-now-ms clock-skew-budget-ms)
         effective-now-ms authority-now-ms
-        {lease :lease
-         version :version
-         entry-term :term
+        {lease                         :lease
+         version                       :version
+         entry-term                    :term
          entry-leader-last-applied-lsn :leader-last-applied-lsn}
         (lease-entry state db-identity)
         observed-version (long (or observed-version 0))
-        current-version (long version)]
+        current-version  (long version)]
     (cond
       skew-result
-      {:state state
+      {:state  state
        :result (assoc skew-result
                       :authority-now-ms authority-now-ms
                       :lease lease
                       :version current-version)}
 
       (not= observed-version current-version)
-      {:state state
-       :result {:ok? false
-                :reason :cas-mismatch
+      {:state  state
+       :result {:ok?              false
+                :reason           :cas-mismatch
                 :authority-now-ms authority-now-ms
-                :lease lease
-                :version current-version}}
+                :lease            lease
+                :version          current-version}}
 
       (and (some? observed-lease) (not= observed-lease lease))
-      {:state state
-       :result {:ok? false
-                :reason :observed-lease-mismatch
+      {:state  state
+       :result {:ok?              false
+                :reason           :observed-lease-mismatch
                 :authority-now-ms authority-now-ms
-                :lease lease
-                :version current-version}}
+                :lease            lease
+                :version          current-version}}
 
       (and lease (not= db-identity (:db-identity lease)))
-      {:state state
-       :result {:ok? false
-                :reason :db-identity-mismatch
+      {:state  state
+       :result {:ok?              false
+                :reason           :db-identity-mismatch
                 :authority-now-ms authority-now-ms
-                :lease lease
-                :version current-version}}
+                :lease            lease
+                :version          current-version}}
 
       (and lease (not (lease/lease-expired? lease effective-now-ms)))
-      {:state state
-       :result {:ok? false
-                :reason :lease-not-expired
+      {:state  state
+       :result {:ok?              false
+                :reason           :lease-not-expired
                 :authority-now-ms authority-now-ms
-                :lease lease
-                :version current-version}}
+                :lease            lease
+                :version          current-version}}
 
       (< (long (or leader-last-applied-lsn 0))
          (long entry-leader-last-applied-lsn))
-      {:state state
-       :result {:ok? false
-                :reason :leader-last-applied-lsn-regressed
+      {:state  state
+       :result {:ok?              false
+                :reason           :leader-last-applied-lsn-regressed
                 :authority-now-ms authority-now-ms
-                :lease lease
-                :version current-version
+                :lease            lease
+                :version          current-version
                 :leader-last-applied-lsn
                 (long (or leader-last-applied-lsn 0))
                 :authority-leader-last-applied-lsn
@@ -332,28 +319,28 @@
       :else
       (let [observed    (or observed-lease lease)
             new-term    (u/long-inc
-                         (long (max (long (lease/observed-term observed))
-                                    (long entry-term))))
+                          (long (max (long (lease/observed-term observed))
+                                     (long entry-term))))
             new-lsn     (long (or leader-last-applied-lsn 0))
             new-lease   (lease/new-lease-record
-                         {:db-identity db-identity
-                          :leader-node-id leader-node-id
-                          :leader-endpoint leader-endpoint
-                          :term new-term
-                          :lease-renew-ms lease-renew-ms
-                          :lease-timeout-ms lease-timeout-ms
-                          :now-ms effective-now-ms
-                          :leader-last-applied-lsn new-lsn})
+                          {:db-identity             db-identity
+                           :leader-node-id          leader-node-id
+                           :leader-endpoint         leader-endpoint
+                           :term                    new-term
+                           :lease-renew-ms          lease-renew-ms
+                           :lease-timeout-ms        lease-timeout-ms
+                           :now-ms                  effective-now-ms
+                           :leader-last-applied-lsn new-lsn})
             new-version (inc current-version)]
-        {:state (assoc-in state [:leases db-identity]
-                          (lease-entry-record new-lease
-                                              new-version
-                                              new-term
-                                              new-lsn))
-         :result {:ok? true
-                  :lease new-lease
-                  :version new-version
-                  :term new-term
+        {:state  (assoc-in state [:leases db-identity]
+                           (lease-entry-record new-lease
+                                               new-version
+                                               new-term
+                                               new-lsn))
+         :result {:ok?              true
+                  :lease            new-lease
+                  :version          new-version
+                  :term             new-term
                   :authority-now-ms authority-now-ms}}))))
 
 (defn- monotonic-leader-last-applied-lsn
@@ -365,90 +352,90 @@
 (defn- apply-renew-transition
   [state {:keys [db-identity leader-node-id leader-endpoint
                  term lease-renew-ms lease-timeout-ms
-                 leader-last-applied-lsn now-ms] :as req}
+                 leader-last-applied-lsn now-ms]
+          :as   req}
    authority-now-ms
    clock-skew-budget-ms]
   (validate-renew-request! req)
   (let [authority-now-ms (require-authority-now-ms authority-now-ms)
-        skew-result (authority-clock-skew-result
-                     now-ms
-                     authority-now-ms
-                     clock-skew-budget-ms)
+        skew-result      (authority-clock-skew-result
+                           now-ms authority-now-ms clock-skew-budget-ms)
         effective-now-ms authority-now-ms
-        {:keys [lease version] :as entry} (lease-entry state db-identity)
-        current-version (long version)]
+        {:keys [lease version] :as entry}
+        (lease-entry state db-identity)
+        current-version  (long version)]
     (cond
       skew-result
-      {:state state
+      {:state  state
        :result (assoc skew-result
                       :authority-now-ms authority-now-ms
                       :lease lease
                       :version current-version)}
 
       (nil? lease)
-      {:state state
-       :result {:ok? false
-                :reason :missing-lease
+      {:state  state
+       :result {:ok?              false
+                :reason           :missing-lease
                 :authority-now-ms authority-now-ms
-                :version current-version}}
+                :version          current-version}}
 
       (not= db-identity (:db-identity lease))
-      {:state state
-       :result {:ok? false
-                :reason :db-identity-mismatch
+      {:state  state
+       :result {:ok?              false
+                :reason           :db-identity-mismatch
                 :authority-now-ms authority-now-ms
-                :lease lease
-                :version current-version}}
+                :lease            lease
+                :version          current-version}}
 
       (lease/lease-expired? lease effective-now-ms)
-      {:state state
-       :result {:ok? false
-                :reason :lease-expired
+      {:state  state
+       :result {:ok?              false
+                :reason           :lease-expired
                 :authority-now-ms authority-now-ms
-                :lease lease
-                :version current-version}}
+                :lease            lease
+                :version          current-version}}
 
       (not= leader-node-id (:leader-node-id lease))
-      {:state state
-       :result {:ok? false
-                :reason :owner-mismatch
+      {:state  state
+       :result {:ok?              false
+                :reason           :owner-mismatch
                 :authority-now-ms authority-now-ms
-                :lease lease
-                :version current-version}}
+                :lease            lease
+                :version          current-version}}
 
       (not= term (:term lease))
-      {:state state
-       :result {:ok? false
-                :reason :term-mismatch
+      {:state  state
+       :result {:ok?              false
+                :reason           :term-mismatch
                 :authority-now-ms authority-now-ms
-                :lease lease
-                :version current-version}}
+                :lease            lease
+                :version          current-version}}
 
       :else
       (let [leader-last-applied-lsn
             (monotonic-leader-last-applied-lsn
-             entry
-             leader-last-applied-lsn)
+              entry
+              leader-last-applied-lsn)
             new-lease   (lease/new-lease-record
-                         {:db-identity db-identity
-                          :leader-node-id leader-node-id
-                          :leader-endpoint leader-endpoint
-                          :term term
-                          :lease-renew-ms lease-renew-ms
-                          :lease-timeout-ms lease-timeout-ms
-                          :now-ms effective-now-ms
-                          :leader-last-applied-lsn leader-last-applied-lsn})
+                          {:db-identity             db-identity
+                           :leader-node-id          leader-node-id
+                           :leader-endpoint         leader-endpoint
+                           :term                    term
+                           :lease-renew-ms          lease-renew-ms
+                           :lease-timeout-ms        lease-timeout-ms
+                           :now-ms                  effective-now-ms
+                           :leader-last-applied-lsn leader-last-applied-lsn})
             new-version (inc current-version)]
-        {:state (assoc-in state [:leases db-identity]
-                          (lease-entry-record new-lease
-                                              new-version
-                                              (max (long (:term entry))
-                                                   (long term))
-                                              leader-last-applied-lsn))
-         :result {:ok? true
-                  :lease new-lease
-                  :version new-version
-                  :term term
+        {:state  (assoc-in state [:leases db-identity]
+                           (lease-entry-record new-lease
+                                               new-version
+                                               (max (long (:term entry))
+                                                    (long term))
+                                               leader-last-applied-lsn))
+         :result {:ok?              true
+                  :lease            new-lease
+                  :version          new-version
+                  :term             term
                   :authority-now-ms authority-now-ms}}))))
 
 (defn- apply-release-transition
@@ -533,44 +520,44 @@
         clear-leases? (not (false? clear-leases?))]
     (cond
       (= existing membership-hash)
-      {:state state
-       :result {:ok? true
-                :updated? false
-                :idempotent? true
-                :membership-hash existing
+      {:state  state
+       :result {:ok?                      true
+                :updated?                 false
+                :idempotent?              true
+                :membership-hash          existing
                 :previous-membership-hash existing
-                :cleared-leases 0}}
+                :cleared-leases           0}}
 
       (nil? existing)
-      {:state state
-       :result {:ok? false
-                :reason :membership-hash-uninitialized
+      {:state  state
+       :result {:ok?             false
+                :reason          :membership-hash-uninitialized
                 :membership-hash nil
-                :expected expected-membership-hash}}
+                :expected        expected-membership-hash}}
 
-      (not (non-blank-string? expected-membership-hash))
-      {:state state
-       :result {:ok? false
-                :reason :missing-expected-membership-hash
+      (not (u/non-blank-string? expected-membership-hash))
+      {:state  state
+       :result {:ok?             false
+                :reason          :missing-expected-membership-hash
                 :membership-hash existing
-                :expected expected-membership-hash}}
+                :expected        expected-membership-hash}}
 
       (not= existing expected-membership-hash)
-      {:state state
-       :result {:ok? false
-                :reason :membership-hash-mismatch
+      {:state  state
+       :result {:ok?             false
+                :reason          :membership-hash-mismatch
                 :membership-hash existing
-                :expected expected-membership-hash}}
+                :expected        expected-membership-hash}}
 
       :else
       (let [lease-count (count (:leases state))]
-        {:state (cond-> (assoc state :membership-hash membership-hash)
-                  clear-leases? (assoc :leases {}))
-         :result {:ok? true
-                  :updated? true
-                  :membership-hash membership-hash
+        {:state  (cond-> (assoc state :membership-hash membership-hash)
+                   clear-leases? (assoc :leases {}))
+         :result {:ok?                      true
+                  :updated?                 true
+                  :membership-hash          membership-hash
                   :previous-membership-hash existing
-                  :cleared-leases (if clear-leases? lease-count 0)}}))))
+                  :cleared-leases           (if clear-leases? lease-count 0)}}))))
 
 (defn- apply-read-state-transition
   [state db-identity]
@@ -597,30 +584,24 @@
   ;; the replicated command so every peer applies the same authoritative lease
   ;; state. This is why the lease start time cannot be moved to local FSM apply.
   (case op
-    :try-acquire-lease   (attach-state-snapshot-to-result
-                          (apply-try-acquire-transition
-                           state
-                           (:req cmd)
-                           authority-now-ms
-                           clock-skew-budget-ms))
-    :renew-lease         (attach-state-snapshot-to-result
-                          (apply-renew-transition
-                           state
-                           (:req cmd)
-                           authority-now-ms
-                           clock-skew-budget-ms))
-    :release-lease       (attach-state-snapshot-to-result
-                          (apply-release-transition
-                           state
-                           (:req cmd)))
-    :init-membership-hash (apply-init-membership-hash-transition
-                           state (:membership-hash cmd))
-    :update-membership-hash (apply-update-membership-hash-transition
-                             state (:req cmd))
-    :read-state          (apply-read-state-transition state (:db-identity cmd))
+    :try-acquire-lease
+    (attach-state-snapshot-to-result
+      (apply-try-acquire-transition
+        state (:req cmd) authority-now-ms clock-skew-budget-ms))
+    :renew-lease
+    (attach-state-snapshot-to-result
+      (apply-renew-transition
+        state (:req cmd) authority-now-ms clock-skew-budget-ms))
+    :release-lease
+    (attach-state-snapshot-to-result (apply-release-transition state (:req cmd)))
+    :init-membership-hash
+    (apply-init-membership-hash-transition state (:membership-hash cmd))
+    :update-membership-hash
+    (apply-update-membership-hash-transition state (:req cmd))
+    :read-state (apply-read-state-transition state (:db-identity cmd))
     (raise "Unsupported HA control command"
-             {:error :ha/control-invalid-command
-              :command cmd})))
+           {:error   :ha/control-invalid-command
+            :command cmd})))
 
 (defonce ^:private protobuf-loaded?
   (delay (do (ProtobufMsgFactory/load) true)))
@@ -681,10 +662,11 @@
                  (s/starts-with? message "Fail to send a RPC request:")))
         (and (string? message)
              (or (s/includes? message "leader stepped down")
-                 (s/includes? message
-                              "leader has not committed any log entry at its term")
-                 (s/includes? message
-                              "current node's apply index between leader's commit index over maxReadIndexLag"))))))
+                 (s/includes?
+                   message "leader has not committed any log entry at its term")
+                 (s/includes?
+                   message
+                   "current node's apply index between leader's commit index over maxReadIndexLag"))))))
 
 (defn- read-index-attempt-timeout-ms
   [remaining]
@@ -699,15 +681,15 @@
                   (long (or rpc-timeout-ms max-command-attempt-timeout-ms))
                   (long max-command-attempt-timeout-ms)))))
 
-(defn- command-retry-delay-ms ^long
-  [attempt remaining rpc-timeout-ms]
-  (let [attempt      (max 0 (int attempt))
-        cap-ms       (long (max 1
-                                (min (long remaining)
-                                     (long (or rpc-timeout-ms
-                                               max-command-attempt-timeout-ms)))))
-        delay-ms     (loop [delay-ms (long initial-command-retry-delay-ms)
-                            attempt  attempt]
+(defn- command-retry-delay-ms
+  ^long [attempt remaining rpc-timeout-ms]
+  (let [attempt  (max 0 (int attempt))
+        cap-ms   (long (max 1
+                            (min (long remaining)
+                                 (long (or rpc-timeout-ms
+                                           max-command-attempt-timeout-ms)))))
+        delay-ms (loop [delay-ms (long initial-command-retry-delay-ms)
+                        attempt  attempt]
                    (if (or (zero? attempt)
                            (>= delay-ms cap-ms))
                      delay-ms
@@ -722,7 +704,8 @@
 
 (defn- ^:redef sleep-command-retry!
   [attempt remaining rpc-timeout-ms]
-  (Thread/sleep (long (command-retry-delay-ms attempt remaining rpc-timeout-ms))))
+  (Thread/sleep
+    (long (command-retry-delay-ms attempt remaining rpc-timeout-ms))))
 
 (defn- command-operation-timeout-ms
   [operation-timeout-ms timeout-ms]
@@ -734,13 +717,13 @@
 
 (defn- require-raft-dir!
   [raft-dir group-id local-peer-id]
-  (when-not (non-blank-string? raft-dir)
+  (when-not (u/non-blank-string? raft-dir)
     (raise
-     "HA control-plane :raft-dir is required for :sofa-jraft; use a durable directory outside tmp"
-     {:error :ha/control-missing-raft-dir
-      :group-id group-id
-      :local-peer-id local-peer-id
-      :raft-dir raft-dir}))
+      "HA control-plane :raft-dir is required for :sofa-jraft; use a durable directory outside tmp"
+      {:error         :ha/control-missing-raft-dir
+       :group-id      group-id
+       :local-peer-id local-peer-id
+       :raft-dir      raft-dir}))
   raft-dir)
 
 (defn- path-join
@@ -757,32 +740,33 @@
   [voters where]
   (when-not (vector? voters)
     (raise "HA control-plane voters must be a vector"
-             {:error :ha/control-invalid-voters
-              :where where
-              :voters voters}))
+           {:error  :ha/control-invalid-voters
+            :where  where
+            :voters voters}))
   (when (empty? voters)
     (raise "HA control-plane voters cannot be empty"
-             {:error :ha/control-invalid-voters
-              :where where
-              :voters voters}))
+           {:error  :ha/control-invalid-voters
+            :where  where
+            :voters voters}))
   (let [peer-ids
-        (mapv (fn [idx v]
-                (when-not (map? v)
-                  (raise "HA control-plane voter must be a map"
-                           {:error :ha/control-invalid-voters
-                            :where [where idx]
-                            :voter v}))
-                (let [peer-id (:peer-id v)]
-                  (require-non-blank-string! peer-id [where idx :peer-id])
-                  (parse-peer-id! peer-id [where idx :peer-id])
-                  peer-id))
-              (range (count voters))
-              voters)]
+        (mapv
+          (fn [idx v]
+            (when-not (map? v)
+              (raise "HA control-plane voter must be a map"
+                     {:error :ha/control-invalid-voters
+                      :where [where idx]
+                      :voter v}))
+            (let [peer-id (:peer-id v)]
+              (require-non-blank-string! peer-id [where idx :peer-id])
+              (parse-peer-id! peer-id [where idx :peer-id])
+              peer-id))
+          (range (count voters))
+          voters)]
     (when (not= (count peer-ids) (count (distinct peer-ids)))
       (raise "HA control-plane voter peer IDs must be unique"
-               {:error :ha/control-invalid-voters
-                :where where
-                :peer-ids peer-ids}))
+             {:error    :ha/control-invalid-voters
+              :where    where
+              :peer-ids peer-ids}))
     peer-ids))
 
 (defn- parse-peer-id!
@@ -799,45 +783,46 @@
   [state]
   (when-not (map? state)
     (raise "HA control snapshot payload must be a map"
-             {:error :ha/control-invalid-snapshot-state
-              :state state}))
+           {:error :ha/control-invalid-snapshot-state
+            :state state}))
   (let [leases          (:leases state)
         membership-hash (:membership-hash state)
         voters          (or (:voters state) [])]
     (when-not (map? leases)
       (raise "HA control snapshot :leases must be a map"
-               {:error :ha/control-invalid-snapshot-state
-                :leases leases}))
+             {:error  :ha/control-invalid-snapshot-state
+              :leases leases}))
     (when-not (or (nil? membership-hash)
-                  (non-blank-string? membership-hash))
-      (raise "HA control snapshot :membership-hash must be nil or non-blank string"
-               {:error :ha/control-invalid-snapshot-state
-                :membership-hash membership-hash}))
+                  (u/non-blank-string? membership-hash))
+      (raise
+        "HA control snapshot :membership-hash must be nil or non-blank string"
+        {:error           :ha/control-invalid-snapshot-state
+         :membership-hash membership-hash}))
     (when-not (vector? voters)
       (raise "HA control snapshot :voters must be a vector"
-               {:error :ha/control-invalid-snapshot-state
-                :voters voters}))
-    (let [leases (into {}
-                       (map (fn [[db-identity entry]]
-                              [db-identity
-                               (lease-entry {:leases {db-identity entry}}
-                                            db-identity)]))
-                       leases)
+             {:error  :ha/control-invalid-snapshot-state
+              :voters voters}))
+    (let [leases   (into {}
+                         (map (fn [[db-identity entry]]
+                                [db-identity
+                                 (lease-entry {:leases {db-identity entry}}
+                                              db-identity)]))
+                         leases)
           peer-ids (mapv (fn [idx peer-id]
                            (require-non-blank-string!
-                            peer-id [:snapshot :voters idx :peer-id])
+                             peer-id [:snapshot :voters idx :peer-id])
                            (parse-peer-id!
-                            peer-id [:snapshot :voters idx :peer-id])
+                             peer-id [:snapshot :voters idx :peer-id])
                            peer-id)
                          (range (count voters))
                          voters)]
       (when (not= (count peer-ids) (count (distinct peer-ids)))
         (raise "HA control snapshot voter peer IDs must be unique"
-                 {:error :ha/control-invalid-snapshot-state
-                  :voters voters}))
-      {:leases leases
+               {:error  :ha/control-invalid-snapshot-state
+                :voters voters}))
+      {:leases          leases
        :membership-hash membership-hash
-       :voters (vec (sort peer-ids))})))
+       :voters          (vec (sort peer-ids))})))
 
 (defn ^:redef atomic-move-replace-existing-paths!
   [from-path to-path]
@@ -855,11 +840,12 @@
     (try
       (atomic-move-replace-existing-paths! from-path to-path)
       (catch AtomicMoveNotSupportedException e
-        (raise "HA control snapshot save requires atomic file replacement"
-                 e
-                 {:error :ha/control-snapshot-atomic-move-unsupported
-                  :from from
-                  :to to})))))
+        (raise
+          "HA control snapshot save requires atomic file replacement"
+          e
+          {:error :ha/control-snapshot-atomic-move-unsupported
+           :from  from
+           :to    to})))))
 
 (defn- snapshot-state-file
   [snapshot-root]
@@ -1156,10 +1142,11 @@
         (if (forward-connect-failure? e)
           (let [plain-socket (plain-socket-connect-diagnostics
                                leader invoke-timeout)]
-            (log/warn e "HA control forward failed with cached rpc client; retrying with fresh client"
-                      {:attempt      attempt
-                       :leader       leader-str
-                       :plain-socket plain-socket})
+            (log/warn
+              e "HA control forward failed with cached rpc client; retrying with fresh client"
+              {:attempt      attempt
+               :leader       leader-str
+               :plain-socket plain-socket})
             (try
               (invoke-forward-with-fresh-rpc-client
                 rpc-timeout-ms leader request invoke-timeout)
@@ -1193,43 +1180,44 @@
    (await-linearizable-read! authority nil))
   ([{:keys [operation-timeout-ms] :as authority} timeout-ms]
    (let [timeout-ms (long (command-operation-timeout-ms
-                           operation-timeout-ms
-                           timeout-ms))
+                            operation-timeout-ms
+                            timeout-ms))
          deadline   (long (unchecked-add (long (control-now-ms))
                                          timeout-ms))]
      (loop [attempt 0]
-       (let [remaining (long (unchecked-subtract deadline
-                                                 (long (control-now-ms))))
+       (let [remaining  (long (unchecked-subtract deadline
+                                                  (long (control-now-ms))))
              ^Node node (running-node! authority)]
          (if (<= remaining 0)
            (raise "HA control readIndex timed out"
-                    {:error :ha/control-timeout
-                     :where :read-index
-                     :attempt attempt
-                     :leader? (.isLeader node)
-                     :authority (authority-diagnostics authority)})
+                  {:error     :ha/control-timeout
+                   :where     :read-index
+                   :attempt   attempt
+                   :leader?   (.isLeader node)
+                   :authority (authority-diagnostics authority)})
            (let [status-p   (promise)
                  timeout-ms (read-index-attempt-timeout-ms remaining)
-                 invoked?   (try
-                              (.readIndex node (byte-array 0)
-                                          (proxy [ReadIndexClosure] []
-                                            (run
-                                              ([^Status status]
-                                               (deliver status-p
-                                                        {:status status
-                                                         :snapshot
-                                                         (authority-fsm-snapshot
-                                                          authority)}))
-                                              ([^Status status _index _request-ctx]
-                                               (deliver status-p
-                                                        {:status status
-                                                         :snapshot
-                                                         (authority-fsm-snapshot
-                                                          authority)})))))
-                              true
-                              (catch Exception e
-                                (log/warn e "HA control readIndex invocation failed")
-                                false))]
+                 invoked?
+                 (try
+                   (.readIndex node (byte-array 0)
+                               (proxy [ReadIndexClosure] []
+                                 (run
+                                   ([^Status status]
+                                    (deliver status-p
+                                             {:status status
+                                              :snapshot
+                                              (authority-fsm-snapshot
+                                                authority)}))
+                                   ([^Status status _index _request-ctx]
+                                    (deliver status-p
+                                             {:status status
+                                              :snapshot
+                                              (authority-fsm-snapshot
+                                                authority)})))))
+                   true
+                   (catch Exception e
+                     (log/warn e "HA control readIndex invocation failed")
+                     false))]
              (if-not invoked?
                (do (Thread/sleep 20)
                    (recur (inc attempt)))
@@ -1249,9 +1237,9 @@
 
                    :else
                    (raise "HA control readIndex failed"
-                            {:error :ha/control-read-failed
-                             :status (status-data ^Status status)
-                             :authority (authority-diagnostics authority)})))))))))))
+                          {:error     :ha/control-read-failed
+                           :status    (status-data ^Status status)
+                           :authority (authority-diagnostics authority)})))))))))))
 
 (defn ^:redef await-read-state-barrier!
   ([authority]
@@ -1286,112 +1274,125 @@
   [authority]
   (reify RpcProcessor
     (^void handleRequest [_ ^RpcContext rpc-context req]
-      (let [response
-            (try
-              (let [^RpcRequests$ErrorResponse req-msg req]
-                (if (not= forward-request-code (.getErrorCode req-msg))
-                  (control-message forward-response-code
-                                   {:ok? false
-                                    :error :unsupported-forward-code
-                                    :code (.getErrorCode req-msg)})
-                  (let [payload (control-payload req-msg)]
-                    (if (not= forward-request-tag (:tag payload))
-                      (control-message forward-response-code
-                                       {:ok? false
-                                        :error :invalid-forward-tag})
-                      (let [^Node node (running-node! authority)]
-                        (if-not (.isLeader node)
-                          (control-message forward-response-code
-                                           {:ok? false
-                                            :error :not-leader
-                                            :leader-peer-id
-                                            (peer-id-string (leader-peer-id node))})
-                          (let [op (or (:op payload)
-                                       (when (contains? payload :command)
-                                         :apply-command))]
-                            (case op
-                              :apply-command
-                              (let [cmd (authoritative-command
+     (let [response
+           (try
+             (let [^RpcRequests$ErrorResponse req-msg req]
+               (if (not= forward-request-code (.getErrorCode req-msg))
+                 (control-message
+                   forward-response-code
+                   {:ok?   false
+                    :error :unsupported-forward-code
+                    :code  (.getErrorCode req-msg)})
+                 (let [payload (control-payload req-msg)]
+                   (if (not= forward-request-tag (:tag payload))
+                     (control-message
+                       forward-response-code
+                       {:ok?   false
+                        :error :invalid-forward-tag})
+                     (let [^Node node (running-node! authority)]
+                       (if-not (.isLeader node)
+                         (control-message
+                           forward-response-code
+                           {:ok?   false
+                            :error :not-leader
+                            :leader-peer-id
+                            (peer-id-string (leader-peer-id node))})
+                         (let [op (or (:op payload)
+                                      (when (contains? payload :command)
+                                        :apply-command))]
+                           (case op
+                             :apply-command
+                             (let [cmd (authoritative-command
                                          authority
                                          (:command payload))
-                                    res (apply-local-command-once!
+                                   res (apply-local-command-once!
                                          node cmd
                                          (:operation-timeout-ms authority))]
-                                (cond
-                                  (:ok? res)
-                                  (control-message forward-response-code
-                                                   {:ok? true
-                                                    :result (:result res)})
+                               (cond
+                                 (:ok? res)
+                                 (control-message
+                                   forward-response-code
+                                   {:ok?    true
+                                    :result (:result res)})
 
-                                  (= :not-leader (:error res))
-                                  (control-message forward-response-code
-                                                   {:ok? false
-                                                    :error :not-leader
-                                                    :leader-peer-id
-                                                    (peer-id-string
-                                                      (leader-peer-id node))
-                                                    :status (some-> (:status res)
-                                                                    status-data)})
+                                 (= :not-leader (:error res))
+                                 (control-message
+                                   forward-response-code
+                                   {:ok?    false
+                                    :error  :not-leader
+                                    :leader-peer-id
+                                    (peer-id-string
+                                      (leader-peer-id node))
+                                    :status (some-> (:status res)
+                                                    status-data)})
 
-                                  (= :timeout (:error res))
-                                  (control-message forward-response-code
-                                                   {:ok? false
-                                                    :error :apply-timeout})
+                                 (= :timeout (:error res))
+                                 (control-message
+                                   forward-response-code
+                                   {:ok?   false
+                                    :error :apply-timeout})
 
-                                  :else
-                                  (control-message forward-response-code
-                                                   {:ok? false
-                                                    :error :apply-failed
-                                                    :status (some-> (:status res)
-                                                                    status-data)})))
+                                 :else
+                                 (control-message
+                                   forward-response-code
+                                   {:ok?    false
+                                    :error  :apply-failed
+                                    :status (some-> (:status res)
+                                                    status-data)})))
 
-                              :change-peers
-                              (let [peer-ids (validated-peer-ids!
+                             :change-peers
+                             (let [peer-ids (validated-peer-ids!
                                               (:voters payload)
                                               :ha-control-plane-voters)
-                                    res      (change-peers-once!
-                                              node
-                                              peer-ids
-                                              (:operation-timeout-ms authority))]
-                                (cond
-                                  (:ok? res)
-                                  (control-message forward-response-code
-                                                   {:ok? true
-                                                    :voters (node-peer-ids node)})
+                                   res
+                                   (change-peers-once!
+                                     node peer-ids
+                                     (:operation-timeout-ms authority))]
+                               (cond
+                                 (:ok? res)
+                                 (control-message
+                                   forward-response-code
+                                   {:ok?    true
+                                    :voters (node-peer-ids node)})
 
-                                  (= :not-leader (:error res))
-                                  (control-message forward-response-code
-                                                   {:ok? false
-                                                    :error :not-leader
-                                                    :leader-peer-id
-                                                    (peer-id-string
-                                                      (leader-peer-id node))
-                                                    :status (some-> (:status res)
-                                                                    status-data)})
+                                 (= :not-leader (:error res))
+                                 (control-message
+                                   forward-response-code
+                                   {:ok?    false
+                                    :error  :not-leader
+                                    :leader-peer-id
+                                    (peer-id-string
+                                      (leader-peer-id node))
+                                    :status (some-> (:status res)
+                                                    status-data)})
 
-                                  (= :timeout (:error res))
-                                  (control-message forward-response-code
-                                                   {:ok? false
-                                                    :error :change-peers-timeout})
+                                 (= :timeout (:error res))
+                                 (control-message
+                                   forward-response-code
+                                   {:ok?   false
+                                    :error :change-peers-timeout})
 
-                                  :else
-                                  (control-message forward-response-code
-                                                   {:ok? false
-                                                    :error :change-peers-failed
-                                                    :status (some-> (:status res)
-                                                                    status-data)})))
+                                 :else
+                                 (control-message
+                                   forward-response-code
+                                   {:ok?    false
+                                    :error  :change-peers-failed
+                                    :status (some-> (:status res)
+                                                    status-data)})))
 
-                              (control-message forward-response-code
-                                               {:ok? false
-                                                :error :unsupported-forward-op
-                                                :op op})))))))))
-              (catch Exception e
-                (log/warn e "HA control forward processor failed")
-                (control-message forward-response-code
-                                 {:ok? false
-                                  :error :forward-processor-failed
-                                  :message (.getMessage e)})))]
-        (.sendResponse rpc-context response)))
+                             (control-message
+                               forward-response-code
+                               {:ok?   false
+                                :error :unsupported-forward-op
+                                :op    op})))))))))
+             (catch Exception e
+               (log/warn e "HA control forward processor failed")
+               (control-message
+                 forward-response-code
+                 {:ok?     false
+                  :error   :forward-processor-failed
+                  :message (.getMessage e)})))]
+       (.sendResponse rpc-context response)))
 
     (interest [_]
       forward-interest)))
@@ -1402,25 +1403,25 @@
   (let [start-ms (long (control-now-ms))
         deadline (+ start-ms
                     (long (command-operation-timeout-ms
-                           operation-timeout-ms
-                           timeout-ms)))]
+                            operation-timeout-ms
+                            timeout-ms)))]
     (loop [attempt 0
            now-ms  start-ms]
       (let [remaining (- deadline now-ms)]
         (when (<= remaining 0)
           (raise "HA control command timed out"
-                   {:error :ha/control-timeout
-                    :attempt attempt
-                    :command (:op cmd)}))
+                 {:error   :ha/control-timeout
+                  :attempt attempt
+                  :command (:op cmd)}))
         (let [{:keys [^Node node ^RpcClient rpc-client]}
               (running-runtime! authority)]
           (if (.isLeader node)
-            (let [cmd (authoritative-command authority cmd)
+            (let [cmd           (authoritative-command authority cmd)
                   local-timeout (command-attempt-timeout-ms
-                                 remaining
-                                 rpc-timeout-ms)
-                  local-res (apply-local-command-once!
-                             node cmd local-timeout)]
+                                  remaining
+                                  rpc-timeout-ms)
+                  local-res     (apply-local-command-once!
+                                  node cmd local-timeout)]
               (cond
                 (:ok? local-res)
                 (:result local-res)
@@ -1432,14 +1433,14 @@
 
                 :else
                 (raise "HA control local apply failed"
-                         {:error :ha/control-apply-failed
-                          :attempt attempt
-                          :command (:op cmd)
-                          :status (some-> (:status local-res)
-                                          status-data)})))
+                       {:error   :ha/control-apply-failed
+                        :attempt attempt
+                        :command (:op cmd)
+                        :status  (some-> (:status local-res)
+                                         status-data)})))
             (if-let [^PeerId leader (leader-peer-id node)]
               (let [request (control-message forward-request-code
-                                             {:tag forward-request-tag
+                                             {:tag     forward-request-tag
                                               :command cmd})
                     invoke-timeout
                     (let [rpc-timeout (long (or rpc-timeout-ms
@@ -1448,13 +1449,10 @@
                                         remaining
                                         rpc-timeout)]
                       (if (> cap 1) cap 1))
-                    response (invoke-forward-request
-                              rpc-client
-                              rpc-timeout-ms
-                              leader
-                              request
-                              invoke-timeout
-                              attempt)]
+                    response
+                    (invoke-forward-request
+                      rpc-client rpc-timeout-ms leader request
+                      invoke-timeout attempt)]
                 (cond
                   (= ::invoke-failed response)
                   (do (sleep-command-retry! attempt remaining rpc-timeout-ms)
@@ -1468,33 +1466,36 @@
 
                   :else
                   (let [^RpcRequests$ErrorResponse response-msg response
-                        payload (try
-                                  (control-payload response-msg)
-                                  (catch Exception e
-                                    (log/warn e "HA control payload decode failed")
-                                    {:ok? false
-                                     :error :payload-decode-failed}))]
+                        payload
+                        (try
+                          (control-payload response-msg)
+                          (catch Exception e
+                            (log/warn e "HA control payload decode failed")
+                            {:ok?   false
+                             :error :payload-decode-failed}))]
                     (cond
                       (not= forward-response-code
                             (.getErrorCode response-msg))
-                      (do (sleep-command-retry! attempt remaining rpc-timeout-ms)
-                          (recur (inc attempt)
-                                 (long (control-now-ms))))
+                      (do
+                        (sleep-command-retry! attempt remaining rpc-timeout-ms)
+                        (recur (inc attempt)
+                               (long (control-now-ms))))
 
                       (:ok? payload)
                       (:result payload)
 
                       (contains? #{:not-leader :apply-timeout :node-unavailable}
                                  (:error payload))
-                      (do (sleep-command-retry! attempt remaining rpc-timeout-ms)
-                          (recur (inc attempt)
-                                 (long (control-now-ms))))
+                      (do
+                        (sleep-command-retry! attempt remaining rpc-timeout-ms)
+                        (recur (inc attempt)
+                               (long (control-now-ms))))
 
                       :else
                       (raise "HA control forward response failed"
-                               {:error :ha/control-forward-failed
-                                :attempt attempt
-                                :payload payload})))))
+                             {:error   :ha/control-forward-failed
+                              :attempt attempt
+                              :payload payload})))))
               (do (sleep-command-retry! attempt remaining rpc-timeout-ms)
                   (recur (inc attempt)
                          (long (control-now-ms)))))))))))
@@ -1508,15 +1509,16 @@
       (loop [state @state-atom]
         (if (.hasNext iter)
           (let [^ByteBuffer data (.getData iter)
-                done           (.done iter)
-                step           (try
-                                 (let [cmd (b/deserialize-bf (.duplicate data))
-                                       {:keys [state result]}
-                                       (apply-state-command state cmd)]
-                                   {:state state
-                                    :result result})
-                                 (catch Exception e
-                                   {:error e}))]
+                done             (.done iter)
+                step
+                (try
+                  (let [cmd (b/deserialize-bf (.duplicate data))
+                        {:keys [state result]}
+                        (apply-state-command state cmd)]
+                    {:state  state
+                     :result result})
+                  (catch Exception e
+                    {:error e}))]
             (if-let [e (:error step)]
               (let [status (fsm-apply-error-status e)]
                 (log/error e "HA control JRaft FSM apply failed")
@@ -1545,9 +1547,9 @@
           (when done
             (.run ^Closure done
                   (Status.
-                   (raft-error-code "EIO")
-                   (str "HA FSM snapshot save failed: "
-                        (.getMessage e))))))))
+                    (raft-error-code "EIO")
+                    (str "HA FSM snapshot save failed: "
+                         (.getMessage e))))))))
 
     (onSnapshotLoad [^SnapshotReader reader]
       (try
@@ -1612,11 +1614,11 @@
             (let [^PeerId local-peer (parse-peer-id! local-peer-id
                                                      :local-peer-id)
                   peer-ids           (validated-peer-ids!
-                                      voters
-                                      :ha-control-plane-voters)
+                                       voters
+                                       :ha-control-plane-voters)
                   conf               (peer-ids->configuration
-                                      peer-ids
-                                      :ha-control-plane-voters)
+                                       peer-ids
+                                       :ha-control-plane-voters)
                   root-dir           (require-raft-dir! raft-dir
                                                         group-id
                                                         local-peer-id)
@@ -1627,60 +1629,61 @@
                                                 meta-dir snapshot-dir]]
                                        (u/create-dirs d))
                   _                  (reset! fsm-state
-                                      (assoc (blank-state)
-                                             :voters (vec (sort peer-ids))))
+                                             (assoc (blank-state)
+                                                    :voters (vec (sort peer-ids))))
                   _                  (reset! leadership-transfer-state nil)
                   fsm                (new-jraft-fsm fsm-state)
                   ^NodeOptions opts  (doto (NodeOptions.)
                                        (.setFsm fsm)
                                        (.setServiceFactory
-                                        LMDBJRaftServiceFactory/INSTANCE)
+                                         LMDBJRaftServiceFactory/INSTANCE)
                                        (.setInitialConf conf)
                                        (.setElectionTimeoutMs
-                                        (int election-timeout-ms))
+                                         (int election-timeout-ms))
                                        (.setRpcConnectTimeoutMs
-                                        (int rpc-timeout-ms))
+                                         (int rpc-timeout-ms))
                                        (.setRpcDefaultTimeout
-                                        (int rpc-timeout-ms))
+                                         (int rpc-timeout-ms))
                                        (.setLogUri log-dir)
                                        (.setRaftMetaUri meta-dir)
                                        (.setSnapshotUri snapshot-dir)
                                        (.setSnapshotIntervalSecs
-                                        (int default-snapshot-interval-secs)))
+                                         (int default-snapshot-interval-secs)))
                   service            (RaftGroupService.
-                                      group-id local-peer opts)
+                                       group-id local-peer opts)
                   _                  (vreset! group-service-box service)
                   node               (.start service)
                   client             (.createRpcClient
-                                      (RpcFactoryHelper/rpcFactory))
+                                       (RpcFactoryHelper/rpcFactory))
                   _                  (vreset! rpc-client-box client)]
               (when-not node
                 (raise "Failed to start HA control JRaft node"
-                         {:error :ha/control-start-failed
-                          :group-id group-id
-                          :peer-id local-peer-id}))
+                       {:error    :ha/control-start-failed
+                        :group-id group-id
+                        :peer-id  local-peer-id}))
               (when-not (.init ^RpcClient client opts)
                 (raise "Failed to initialize HA control rpc client"
-                         {:error :ha/control-rpc-init-failed
-                          :group-id group-id
-                          :peer-id local-peer-id}))
-                  (.registerProcessor
-                   (.getRpcServer service)
-                   (forward-request-processor this))
-                  (vreset! group-service-v service)
-                  (vreset! node-v node)
-                  (vreset! rpc-client-v client)
-                  (vreset! running-v true)
-                  (log/info "Started HA control JRaft authority"
-                            {:group-id group-id
-                             :peer-id local-peer-id
-                             :voter-count (count voters)}))
+                       {:error    :ha/control-rpc-init-failed
+                        :group-id group-id
+                        :peer-id  local-peer-id}))
+              (.registerProcessor
+                (.getRpcServer service)
+                (forward-request-processor this))
+              (vreset! group-service-v service)
+              (vreset! node-v node)
+              (vreset! rpc-client-v client)
+              (vreset! running-v true)
+              (log/info "Started HA control JRaft authority"
+                        {:group-id    group-id
+                         :peer-id     local-peer-id
+                         :voter-count (count voters)}))
             (catch Exception e
               (when-let [^RpcClient client @rpc-client-box]
                 (try
                   (.shutdown client)
                   (catch Exception shutdown-e
-                    (log/warn shutdown-e "Failed to stop HA control rpc client"))))
+                    (log/warn shutdown-e
+                              "Failed to stop HA control rpc client"))))
               (when-let [^RaftGroupService service @group-service-box]
                 (shutdown-raft-service! service))
               (vreset! group-service-v nil)
@@ -1710,28 +1713,28 @@
     (ensure-running! running-v)
     (require-non-blank-string! db-identity :db-identity)
     (lease/validate-lease-key! group-id db-identity)
-    (let [snapshot (linearizable-read-snapshot! this)
+    (let [snapshot                (linearizable-read-snapshot! this)
           {:keys [lease version]} (lease-entry snapshot db-identity)]
-      {:lease lease
+      {:lease   lease
        :version version}))
 
   (try-acquire-lease [this req]
     (ensure-running! running-v)
     (lease/validate-lease-key! group-id (:db-identity req))
-    (submit-command! this {:op :try-acquire-lease
+    (submit-command! this {:op  :try-acquire-lease
                            :req req}))
 
   (renew-lease [this req]
     (ensure-running! running-v)
     (lease/validate-lease-key! group-id (:db-identity req))
-    (submit-command! this {:op :renew-lease
+    (submit-command! this {:op         :renew-lease
                            :timeout-ms (:timeout-ms req)
-                           :req req}))
+                           :req        req}))
 
   (release-lease [this req]
     (ensure-running! running-v)
     (lease/validate-lease-key! group-id (:db-identity req))
-    (submit-command! this {:op :release-lease
+    (submit-command! this {:op  :release-lease
                            :req req}))
 
   (read-membership-hash [this]
@@ -1742,15 +1745,15 @@
   (init-membership-hash! [this membership-hash]
     (ensure-running! running-v)
     (lease/validate-membership-hash-key! group-id)
-    (submit-command! this {:op :init-membership-hash
+    (submit-command! this {:op              :init-membership-hash
                            :membership-hash membership-hash}))
 
   (update-membership-hash! [this req]
     (ensure-running! running-v)
     (lease/validate-membership-hash-key! group-id)
-    (submit-command! this {:op :update-membership-hash
+    (submit-command! this {:op         :update-membership-hash
                            :timeout-ms (:timeout-ms req)
-                           :req req}))
+                           :req        req}))
 
   (read-voters [this]
     (ensure-running! running-v)
@@ -1764,21 +1767,21 @@
         (let [remaining (- deadline (long (control-now-ms)))]
           (when (<= remaining 0)
             (raise "HA control voter reconfiguration timed out"
-                     {:error :ha/control-timeout
-                      :where :replace-voters
-                      :attempt attempt
-                      :peer-ids peer-ids}))
+                   {:error    :ha/control-timeout
+                    :where    :replace-voters
+                    :attempt  attempt
+                    :peer-ids peer-ids}))
           (let [{:keys [^Node node ^RpcClient rpc-client]}
                 (running-runtime! this)]
             (if (.isLeader node)
               (let [local-timeout (command-attempt-timeout-ms
-                                   remaining
-                                   rpc-timeout-ms)
-                    local-res (change-peers-once!
-                               node peer-ids local-timeout)]
+                                    remaining
+                                    rpc-timeout-ms)
+                    local-res     (change-peers-once!
+                                    node peer-ids local-timeout)]
                 (cond
                   (:ok? local-res)
-                  {:ok? true
+                  {:ok?    true
                    :voters (node-peer-ids node)}
 
                   (#{:not-leader :timeout} (:error local-res))
@@ -1787,26 +1790,26 @@
 
                   :else
                   (raise "HA control voter reconfiguration failed"
-                           {:error :ha/control-change-peers-failed
-                            :attempt attempt
-                            :peer-ids peer-ids
-                            :status (some-> (:status local-res)
+                         {:error    :ha/control-change-peers-failed
+                          :attempt  attempt
+                          :peer-ids peer-ids
+                          :status   (some-> (:status local-res)
                                             status-data)})))
               (if-let [^PeerId leader (leader-peer-id node)]
-                (let [request (control-message
-                               forward-request-code
-                               {:tag forward-request-tag
-                                :op :change-peers
-                                :voters voters})
+                (let [request        (control-message
+                                       forward-request-code
+                                       {:tag    forward-request-tag
+                                        :op     :change-peers
+                                        :voters voters})
                       invoke-timeout (long (max 1 (min remaining
                                                        (long rpc-timeout-ms))))
-                      response (invoke-forward-request
-                                rpc-client
-                                rpc-timeout-ms
-                                leader
-                                request
-                                invoke-timeout
-                                attempt)]
+                      response       (invoke-forward-request
+                                       rpc-client
+                                       rpc-timeout-ms
+                                       leader
+                                       request
+                                       invoke-timeout
+                                       attempt)]
                   (cond
                     (= ::invoke-failed response)
                     (do (Thread/sleep 20)
@@ -1817,13 +1820,15 @@
                         (recur (inc attempt)))
 
                     :else
-                    (let [^RpcRequests$ErrorResponse response-msg response
-                          payload (try
-                                    (control-payload response-msg)
-                                    (catch Exception e
-                                      (log/warn e "HA control payload decode failed")
-                                      {:ok? false
-                                       :error :payload-decode-failed}))]
+                    (let [^RpcRequests$ErrorResponse response-msg
+                          response
+                          payload
+                          (try
+                            (control-payload response-msg)
+                            (catch Exception e
+                              (log/warn e "HA control payload decode failed")
+                              {:ok?   false
+                               :error :payload-decode-failed}))]
                       (cond
                         (not= forward-response-code
                               (.getErrorCode response-msg))
@@ -1831,7 +1836,7 @@
                             (recur (inc attempt)))
 
                         (:ok? payload)
-                        {:ok? true
+                        {:ok?    true
                          :voters (:voters payload)}
 
                         (contains? #{:not-leader :change-peers-timeout
@@ -1842,13 +1847,11 @@
 
                         :else
                         (raise "HA control forward response failed"
-                                 {:error :ha/control-forward-failed
-                                  :attempt attempt
-                                  :payload payload})))))
+                               {:error   :ha/control-forward-failed
+                                :attempt attempt
+                                :payload payload})))))
                 (do (Thread/sleep 20)
-                    (recur (inc attempt))))))))))
-
-  )
+                    (recur (inc attempt)))))))))))
 
 (defn- preferred-leader-peer
   [{:keys [voters fsm-state election-timeout-ms clock-skew-budget-ms]} now-ms]
@@ -1857,9 +1860,9 @@
                            (keep :lease)
                            (filter #(< (long now-ms)
                                        (long (:lease-until-ms %)))))
-        owners (set (map :leader-node-id active-leases))
+        owners        (set (map :leader-node-id active-leases))
         ;; Allow a transfer timeout and another election before lease expiry.
-        margin (+ (* 2 (long election-timeout-ms))
+        margin        (+ (* 2 (long election-timeout-ms))
                   (long (or clock-skew-budget-ms 0)))]
     ;; A shared control group cannot follow conflicting data leaders.
     (when (and (= 1 (count owners))
@@ -1887,34 +1890,42 @@
             (when (.isLeader node)
               (locking leadership-transfer-state
                 (let [now-nanos (System/nanoTime)
-                      previous-nanos (:attempt-nanos @leadership-transfer-state)
-                      cooldown-nanos (.toNanos TimeUnit/MILLISECONDS
-                                               (max 1000 (* 3 (long election-timeout-ms))))]
+                      previous-nanos
+                      (:attempt-nanos @leadership-transfer-state)
+                      cooldown-nanos
+                      (.toNanos TimeUnit/MILLISECONDS
+                                (max 1000 (* 3 (long election-timeout-ms))))]
                   (when (or (nil? previous-nanos)
-                            (>= (- now-nanos (long previous-nanos)) cooldown-nanos))
+                            (>= (- now-nanos (long previous-nanos))
+                                cooldown-nanos))
                     (let [now-ms (long (control-now-ms))
-                          ^PeerId target (preferred-leader-peer authority now-ms)]
+                          ^PeerId target
+                          (preferred-leader-peer authority now-ms)]
                       (when (and target
-                                 (not= target (parse-peer-id! local-peer-id :local-peer-id))
+                                 (not= target (parse-peer-id!
+                                                local-peer-id :local-peer-id))
                                  (some #(= target %) (.listPeers node))
                                  (some #(= target %) (.listAlivePeers node)))
-                        (let [attempt {:attempt-ms now-ms
-                                       :attempt-nanos now-nanos
+                        (let [attempt {:attempt-ms     now-ms
+                                       :attempt-nanos  now-nanos
                                        :target-peer-id (peer-id-string target)}
-                              result (try
-                                       (let [^Status status (.transferLeadershipTo node target)]
-                                         (assoc attempt
-                                                :accepted? (.isOk status)
-                                                :status (status-data status)))
-                                       (catch Exception e
-                                         (assoc attempt :accepted? false
-                                                :error (ex-message e))))]
+                              result
+                              (try
+                                (let [^Status status
+                                      (.transferLeadershipTo node target)]
+                                  (assoc attempt
+                                         :accepted? (.isOk status)
+                                         :status (status-data status)))
+                                (catch Exception e
+                                  (assoc attempt :accepted? false
+                                         :error (ex-message e))))]
                           (reset! leadership-transfer-state result)
                           (when (:accepted? result)
-                            (log/info "Aligning HA control leadership with data leader"
-                                      {:group-id (:group-id authority)
-                                       :peer-id local-peer-id
-                                       :target-peer-id (:target-peer-id result)}))
+                            (log/info
+                              "Aligning HA control leadership with data leader"
+                              {:group-id       (:group-id authority)
+                               :peer-id        local-peer-id
+                               :target-peer-id (:target-peer-id result)}))
                           (dissoc result :attempt-nanos)))))))))
           (catch Exception e
             ;; Alignment must never turn successful maintenance into a failure.
@@ -1929,16 +1940,16 @@
       (let [{:keys [group-id local-peer-id voters
                     rpc-timeout-ms election-timeout-ms
                     operation-timeout-ms clock-skew-budget-ms
-                    fsm-state node-v
-                    running-v leadership-transfer-state]} authority
-            snapshot @fsm-state
-            ^Node node @node-v
-            leader-id (when node
-                        (safe-node-value
-                          #(peer-id-string (leader-peer-id node))))
-            peer-ids (when node
-                       (safe-node-value
-                         #(node-peer-ids node)))
+                    fsm-state node-v running-v leadership-transfer-state]}
+            authority
+            snapshot       @fsm-state
+            ^Node node     @node-v
+            leader-id      (when node
+                             (safe-node-value
+                               #(peer-id-string (leader-peer-id node))))
+            peer-ids       (when node
+                             (safe-node-value
+                               #(node-peer-ids node)))
             alive-peer-ids (when node
                              (safe-node-value
                                #(->> (.listAlivePeers node)
@@ -1946,42 +1957,43 @@
                                      (remove nil?)
                                      sort
                                      vec)))]
-        {:backend :sofa-jraft
-         :group-id group-id
-         :local-peer-id local-peer-id
-         :running? (running? running-v)
-         :configured-voters (mapv :peer-id voters)
-         :rpc-timeout-ms rpc-timeout-ms
-         :election-timeout-ms election-timeout-ms
-         :operation-timeout-ms operation-timeout-ms
-         :clock-skew-budget-ms clock-skew-budget-ms
-         :fsm-voters (:voters snapshot)
-         :fsm-membership-hash (:membership-hash snapshot)
-         :fsm-lease-count (count (:leases snapshot))
-         :node-available? (some? node)
-         :node-leader? (when node (.isLeader node))
-         :node-state (when node
-                       (safe-node-value
-                         #(some-> (.getNodeState node) str)))
-         :last-log-index (when node (safe-node-value #(.getLastLogIndex node)))
-         :last-committed-index (when node
-                                 (safe-node-value
-                                   #(.getLastCommittedIndex node)))
+        {:backend                :sofa-jraft
+         :group-id               group-id
+         :local-peer-id          local-peer-id
+         :running?               (running? running-v)
+         :configured-voters      (mapv :peer-id voters)
+         :rpc-timeout-ms         rpc-timeout-ms
+         :election-timeout-ms    election-timeout-ms
+         :operation-timeout-ms   operation-timeout-ms
+         :clock-skew-budget-ms   clock-skew-budget-ms
+         :fsm-voters             (:voters snapshot)
+         :fsm-membership-hash    (:membership-hash snapshot)
+         :fsm-lease-count        (count (:leases snapshot))
+         :node-available?        (some? node)
+         :node-leader?           (when node (.isLeader node))
+         :node-state             (when node
+                                   (safe-node-value
+                                     #(some-> (.getNodeState node) str)))
+         :last-log-index         (when node
+                                   (safe-node-value #(.getLastLogIndex node)))
+         :last-committed-index   (when node
+                                   (safe-node-value
+                                     #(.getLastCommittedIndex node)))
          :last-applied-log-index (when node
                                    (safe-node-value
                                      #(.getLastAppliedLogIndex node)))
-         :leader-peer-id leader-id
-         :leadership-transfer (some-> leadership-transfer-state deref
-                                      (dissoc :attempt-nanos))
-         :node-peer-ids peer-ids
-         :alive-peer-ids alive-peer-ids})
+         :leader-peer-id         leader-id
+         :leadership-transfer    (some-> leadership-transfer-state deref
+                                         (dissoc :attempt-nanos))
+         :node-peer-ids          peer-ids
+         :alive-peer-ids         alive-peer-ids})
 
       :else
       {:backend :unknown
-       :class (some-> authority class .getName)})
+       :class   (some-> authority class .getName)})
     (catch Exception e
       {:backend :diagnostics-failed
-       :class (some-> authority class .getName)
+       :class   (some-> authority class .getName)
        :message (ex-message e)})))
 
 (defn read-state
@@ -2051,9 +2063,8 @@
                                        default-election-timeout-ms))
         operation-timeout-ms (long (or operation-timeout-ms
                                        default-operation-timeout-ms))
-        raft-dir             (require-raft-dir! raft-dir
-                                                group-id
-                                                local-peer-id)
+        raft-dir             (require-raft-dir!
+                               raft-dir group-id local-peer-id)
         clock-skew-budget-ms
         (some-> clock-skew-budget-ms
                 (validate-clock-skew-budget! :clock-skew-budget-ms)

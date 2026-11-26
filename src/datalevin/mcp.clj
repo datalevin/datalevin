@@ -388,12 +388,12 @@
 (defn- take-result-items
   [x n]
   (cond
-    (vector? x) (vec (take n x))
-    (list? x) (vec (take n x))
-    (set? x) (vec (take n x))
-    (seq? x) (vec (take n x))
+    (vector? x)                        (vec (take n x))
+    (list? x)                          (vec (take n x))
+    (set? x)                           (vec (take n x))
+    (seq? x)                           (vec (take n x))
     (instance? java.util.Collection x) (vec (take n x))
-    :else x))
+    :else                              x))
 
 (defn- preview-result
   [x]
@@ -545,9 +545,9 @@
   (let [full-response (tool-envelope structured (tool-text structured) is-error)]
     (if (fits-byte-limit? (wrap-fn full-response))
       full-response
-      (let [compact-response (tool-envelope structured
-                                            (compact-tool-text structured is-error)
-                                            is-error)]
+      (let [compact-response
+            (tool-envelope
+              structured (compact-tool-text structured is-error) is-error)]
         (when (fits-byte-limit? (wrap-fn compact-response))
           compact-response)))))
 
@@ -583,9 +583,9 @@
                                   false
                                   wrap-fn)))
          (raise "Result exceeds max-response-bytes limit."
-                         {:code  :result-too-large
-                          :kind  :bytes
-                          :limit (:max-response-bytes *mcp-limits*)})))))
+                {:code  :result-too-large
+                 :kind  :bytes
+                 :limit (:max-response-bytes *mcp-limits*)})))))
 
 (def ^:private public-tool-error-detail-keys
   {:field "field"
@@ -621,60 +621,60 @@
   [x field]
   (if (string? x)
     x
-    (throw (ex-info (str field " must be a string.")
-                    {:code  :invalid-params
-                     :field field}))))
+    (raise (str field " must be a string.")
+           {:code  :invalid-params
+            :field field})))
 
 (defn- require-map
   [x field]
   (cond
-    (nil? x) {}
-    (map? x) x
+    (nil? x)                    {}
+    (map? x)                    x
     (instance? java.util.Map x) (into {} x)
     :else
-    (throw (ex-info (str field " must be an object.")
-                    {:code  :invalid-params
-                     :field field}))))
+    (raise (str field " must be an object.")
+           {:code  :invalid-params
+            :field field})))
 
 (defn- require-vector
   [x field]
   (cond
-    (vector? x) x
-    (sequential? x) (vec x)
+    (vector? x)                  x
+    (sequential? x)              (vec x)
     (instance? java.util.List x) (vec x)
     :else
-    (throw (ex-info (str field " must be an array.")
-                    {:code  :invalid-params
-                     :field field}))))
+    (raise (str field " must be an array.")
+           {:code  :invalid-params
+            :field field})))
 
 (defn- require-boolean
   [x field]
   (if (instance? Boolean x)
     x
-    (throw (ex-info (str field " must be a boolean.")
-                    {:code  :invalid-params
-                     :field field}))))
+    (raise (str field " must be a boolean.")
+           {:code  :invalid-params
+            :field field})))
 
 (defn- require-present
   [m field]
   (if (contains? m field)
     (get m field)
-    (throw (ex-info (str field " is required.")
-                    {:code  :invalid-params
-                     :field field}))))
+    (raise (str field " is required.")
+           {:code  :invalid-params
+            :field field})))
 
 (defn- require-request-id
   [request]
   (cond
     (not (contains? request "id"))
     (raise "id is required for requests."
-                    {:code  :invalid-request
-                     :field "id"})
+           {:code  :invalid-request
+            :field "id"})
 
     (not (valid-request-id? (get request "id")))
     (raise "id must be a string or number."
-                    {:code  :invalid-request
-                     :field "id"})
+           {:code  :invalid-request
+            :field "id"})
 
     :else
     (get request "id")))
@@ -776,9 +776,9 @@
 (defn- database-entry
   [state database-id]
   (or (get-in @state [:databases database-id])
-      (throw (ex-info (str "Unknown database: " database-id)
-                      {:code     :unknown-database
-                       :database database-id}))))
+      (raise (str "Unknown database: " database-id)
+             {:code     :unknown-database
+              :database database-id})))
 
 (defn- database-handle
   [state database-id]
@@ -802,9 +802,9 @@
 (defn- kv-entry
   [state kv-id]
   (or (get-in @state [:kvs kv-id])
-      (throw (ex-info (str "Unknown kv store: " kv-id)
-                      {:code :unknown-kv
-                       :kv   kv-id}))))
+      (raise (str "Unknown kv store: " kv-id)
+             {:code :unknown-kv
+              :kv   kv-id})))
 
 (defn- kv-handle
   [state kv-id]
@@ -827,9 +827,9 @@
 (defn- search-index-entry
   [state search-index-id]
   (or (get-in @state [:search-indexes search-index-id])
-      (throw (ex-info (str "Unknown search index: " search-index-id)
-                      {:code         :unknown-search-index
-                       :search-index search-index-id}))))
+      (raise (str "Unknown search index: " search-index-id)
+             {:code         :unknown-search-index
+              :search-index search-index-id})))
 
 (defn- search-index-handle
   [state search-index-id]
@@ -837,7 +837,8 @@
 
 (defn- register-search-index!
   [state search-handle kv-id]
-  (if-let [search-index-id (get-in @state [:search-index-by-handle search-handle])]
+  (if-let [search-index-id (get-in @state
+                                   [:search-index-by-handle search-handle])]
     search-index-id
     (let [search-index-id (gen-id "search-index")
           entry           {"searchIndex" search-index-id
@@ -854,9 +855,9 @@
 (defn- vector-index-entry
   [state vector-index-id]
   (or (get-in @state [:vector-indexes vector-index-id])
-      (throw (ex-info (str "Unknown vector index: " vector-index-id)
-                      {:code         :unknown-vector-index
-                       :vector-index vector-index-id}))))
+      (raise (str "Unknown vector index: " vector-index-id)
+             {:code         :unknown-vector-index
+              :vector-index vector-index-id})))
 
 (defn- vector-index-handle
   [state vector-index-id]
@@ -953,8 +954,8 @@
 
 (defn- close-kv-store
   [state arguments]
-  (let [kv-id     (require-string (get arguments "kv") "kv")
-        kv-handle (kv-handle state kv-id)
+  (let [kv-id            (require-string (get arguments "kv") "kv")
+        kv-handle        (kv-handle state kv-id)
         search-index-ids (dependent-search-index-ids state kv-id)
         vector-index-ids (dependent-vector-index-ids state kv-id)]
     (doseq [search-index-id search-index-ids]
@@ -969,7 +970,7 @@
              (-> current
                  (update :kvs dissoc kv-id)
                  (update :kv-by-handle dissoc kv-handle))))
-    {"kv" kv-id
+    {"kv"     kv-id
      "closed" true}))
 
 (defn- open-search-index
@@ -1183,13 +1184,14 @@
   [state arguments]
   (let [search-index-id (require-string (get arguments "searchIndex")
                                         "searchIndex")
-        result          (get (shared/exec-request (:session-state @state)
-                                                  {"op"   "doc-indexed?"
-                                                   "args" {"search"  (search-index-handle
-                                                                       state
-                                                                       search-index-id)
-                                                           "doc-ref" (decode-datavalue
-                                                                       (get arguments "docRef"))}})
+        result          (get (shared/exec-request
+                               (:session-state @state)
+                               {"op"   "doc-indexed?"
+                                "args" {"search"  (search-index-handle
+                                                    state
+                                                    search-index-id)
+                                        "doc-ref" (decode-datavalue
+                                                    (get arguments "docRef"))}})
                              "result")]
     {"searchIndex" search-index-id
      "result"      result}))
@@ -1198,11 +1200,12 @@
   [state arguments]
   (let [search-index-id (require-string (get arguments "searchIndex")
                                         "searchIndex")
-        result          (get (shared/exec-request (:session-state @state)
-                                                  {"op"   "doc-count"
-                                                   "args" {"search" (search-index-handle
-                                                                      state
-                                                                      search-index-id)}})
+        result          (get (shared/exec-request
+                               (:session-state @state)
+                               {"op"   "doc-count"
+                                "args" {"search" (search-index-handle
+                                                   state
+                                                   search-index-id)}})
                              "result")]
     {"searchIndex" search-index-id
      "result"      result}))
@@ -1232,11 +1235,12 @@
   [state arguments]
   (let [vector-index-id (require-string (get arguments "vectorIndex")
                                         "vectorIndex")
-        result          (get (shared/exec-request (:session-state @state)
-                                                  {"op"   "vector-index-info"
-                                                   "args" {"vec" (vector-index-handle
-                                                                   state
-                                                                   vector-index-id)}})
+        result          (get (shared/exec-request
+                               (:session-state @state)
+                               {"op"   "vector-index-info"
+                                "args" {"vec" (vector-index-handle
+                                                state
+                                                vector-index-id)}})
                              "result")]
     {"vectorIndex" vector-index-id
      "result"      result}))
@@ -1276,13 +1280,15 @@
   [state arguments]
   (let [vector-index-id (require-string (get arguments "vectorIndex")
                                         "vectorIndex")
-        result          (get (shared/exec-request (:session-state @state)
-                                                  {"op"   "vec-indexed?"
-                                                   "args" {"vec"     (vector-index-handle
-                                                                       state
-                                                                       vector-index-id)
-                                                           "vec-ref" (decode-datavalue
-                                                                       (get arguments "vectorRef"))}})
+        result          (get (shared/exec-request
+                               (:session-state @state)
+                               {"op"   "vec-indexed?"
+                                "args" {"vec"     (vector-index-handle
+                                                    state
+                                                    vector-index-id)
+                                        "vec-ref" (decode-datavalue
+                                                    (get arguments
+                                                         "vectorRef"))}})
                              "result")]
     {"vectorIndex" vector-index-id
      "result"      result}))
@@ -1292,8 +1298,8 @@
   (let [vector-index-id (require-string (get arguments "vectorIndex")
                                         "vectorIndex")
         args            (cond-> {"vec"       (vector-index-handle
-                                              state
-                                              vector-index-id)
+                                               state
+                                               vector-index-id)
                                  "query-vec" (require-vector
                                                (get arguments "queryVector")
                                                "queryVector")}
@@ -1404,13 +1410,14 @@
   [state arguments]
   (let [database-id (require-string (get arguments "database") "database")
         conn-handle (database-handle state database-id)
-        result      (get (shared/exec-request (:session-state @state)
-                                              {"op"   "pull"
-                                               "args" {"conn"     conn-handle
-                                                       "selector" (decode-datavalue
-                                                                    (get arguments "selector"))
-                                                       "eid"      (decode-datavalue
-                                                                    (get arguments "eid"))}})
+        result      (get (shared/exec-request
+                           (:session-state @state)
+                           {"op"   "pull"
+                            "args" {"conn"     conn-handle
+                                    "selector" (decode-datavalue
+                                                 (get arguments "selector"))
+                                    "eid"      (decode-datavalue
+                                                 (get arguments "eid"))}})
                          "result")]
     {"database" database-id
      "result"   result}))
@@ -1419,11 +1426,12 @@
   [state arguments]
   (let [database-id (require-string (get arguments "database") "database")
         conn-handle (database-handle state database-id)
-        result      (get (shared/exec-request (:session-state @state)
-                                              {"op"   "entity"
-                                               "args" {"conn" conn-handle
-                                                       "eid"  (decode-datavalue
-                                                                (get arguments "eid"))}})
+        result      (get (shared/exec-request
+                           (:session-state @state)
+                           {"op"   "entity"
+                            "args" {"conn" conn-handle
+                                    "eid"  (decode-datavalue
+                                             (get arguments "eid"))}})
                          "result")]
     {"database" database-id
      "result"   result}))
@@ -1432,15 +1440,16 @@
   [state arguments]
   (let [database-id (require-string (get arguments "database") "database")
         conn-handle (database-handle state database-id)
-        result      (get (shared/exec-request (:session-state @state)
-                                              {"op"   "pull-many"
-                                               "args" {"conn"     conn-handle
-                                                       "selector" (decode-datavalue
-                                                                    (get arguments "selector"))
-                                                       "eids"     (decode-datavalue
-                                                                    (require-vector
-                                                                      (get arguments "eids")
-                                                                      "eids"))}})
+        result      (get (shared/exec-request
+                           (:session-state @state)
+                           {"op"   "pull-many"
+                            "args" {"conn"     conn-handle
+                                    "selector" (decode-datavalue
+                                                 (get arguments "selector"))
+                                    "eids"     (decode-datavalue
+                                                 (require-vector
+                                                   (get arguments "eids")
+                                                   "eids"))}})
                          "result")]
     {"database" database-id
      "result"   result}))
@@ -1609,10 +1618,10 @@
         params (require-map (get request "params") "params")]
     (when-not (= "2.0" (get request "jsonrpc"))
       (raise "jsonrpc must be \"2.0\"."
-                      {:code :invalid-request}))
+             {:code :invalid-request}))
     (when-not (string? method)
       (raise "method must be a string."
-                      {:code :invalid-request}))
+             {:code :invalid-request}))
     (require-request-phase! state method)
     (case method
       "initialize"
@@ -1629,7 +1638,11 @@
       (jsonrpc-result id {})
 
       "tools/list"
-      (jsonrpc-result id {"tools" (->> tool-specs vals (map :spec) (sort-by #(get % "name")) vec)})
+      (jsonrpc-result id {"tools" (->> tool-specs
+                                       vals
+                                       (map :spec)
+                                       (sort-by #(get % "name"))
+                                       vec)})
 
       "tools/call"
       (let [name      (require-string (get params "name") "name")

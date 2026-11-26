@@ -52,17 +52,25 @@
   (when-let [^WriterContext context (writer-context view)]
     (.requestContext context)))
 
-(defn ^:no-doc row-capture [view]
-  (when-let [^WriterContext context (writer-context view)] (.rowCapture context)))
+(defn ^:no-doc row-capture
+  [view]
+  (when-let [^WriterContext context (writer-context view)]
+    (.rowCapture context)))
 
-(defn ^:no-doc storage-staged [view]
-  (when-let [^WriterContext context (writer-context view)] (.storageStaged context)))
+(defn ^:no-doc storage-staged
+  [view]
+  (when-let [^WriterContext context (writer-context view)]
+    (.storageStaged context)))
 
-(defn ^:no-doc prepare-flush [view]
-  (when-let [^WriterContext context (writer-context view)] (.prepareFlush context)))
+(defn ^:no-doc prepare-flush
+  [view]
+  (when-let [^WriterContext context (writer-context view)]
+    (.prepareFlush context)))
 
-(defn ^:no-doc transaction-failed [view]
-  (when-let [^WriterContext context (writer-context view)] (.transactionFailed context)))
+(defn ^:no-doc transaction-failed
+  [view]
+  (when-let [^WriterContext context (writer-context view)]
+    (.transactionFailed context)))
 
 (defn read-env-opts
   "Read the current environment options for internal lookups without copying
@@ -103,7 +111,8 @@
 (defn enlist-transaction-states!
   "Retain the original recovery identities when retrying frozen rows."
   [rtx states]
-  (doseq [^java.util.Map$Entry entry (when states (.entrySet ^java.util.IdentityHashMap states))]
+  (doseq [^java.util.Map$Entry entry
+          (when states (.entrySet ^java.util.IdentityHashMap states))]
     (enlist-transaction-state! rtx (.getKey entry) (.getValue entry))))
 
 (defn restore-transaction-states!
@@ -392,7 +401,9 @@
         (or (seq names) (dbi-opts lmdb c/custom-values))))))
 
 (defn- custom-dump-call [operation & args]
-  (apply (requiring-resolve (symbol "datalevin.custom-kv-dump" (name operation))) args))
+  (apply
+    (requiring-resolve (symbol "datalevin.custom-kv-dump" (name operation)))
+    args))
 
 (defn dump-dbi
   ([lmdb dbi]
@@ -436,7 +447,8 @@
                (nippy-dbi lmdb c/kv-info)))
        (dump-all lmdb)))))
 
-(defn- load-kv [dbi [k v]]
+(defn- load-kv
+  [dbi [k v]]
   (kv-tx :put dbi (b/decode-base64 k) (b/decode-base64 v) :raw :raw))
 
 (defn- dumped-dbi-options
@@ -445,28 +457,30 @@
   cannot turn an ordinary database into a duplicate-sorted database."
   [pairs]
   (into {}
-        (keep (fn [[k v]]
-                (let [raw (b/decode-base64 k)
-                      key (if (= c/type-hete-tuple (aget ^bytes raw 0))
-                            (b/read-buffer (ByteBuffer/wrap raw) [:keyword :string])
-                            ;; Older dumps may use Nippy keys. Ordinary typed
-                            ;; scalar metadata does not contain DBI declarations.
-                            (try (b/read-buffer (ByteBuffer/wrap raw) :data)
-                                 (catch Exception _ nil)))]
-                  (when (and (vector? key) (= 2 (count key))
-                             (= :dbis (first key)))
-                    [(second key)
-                     (b/read-buffer (ByteBuffer/wrap (b/decode-base64 v)) :data)]))))
+        (keep
+          (fn [[k v]]
+            (let [raw (b/decode-base64 k)
+                  key (if (= c/type-hete-tuple (aget ^bytes raw 0))
+                        (b/read-buffer (ByteBuffer/wrap raw) [:keyword :string])
+                        ;; Older dumps may use Nippy keys. Ordinary typed
+                        ;; scalar metadata does not contain DBI declarations.
+                        (try (b/read-buffer (ByteBuffer/wrap raw) :data)
+                             (catch Exception _ nil)))]
+              (when (and (vector? key) (= 2 (count key))
+                         (= :dbis (first key)))
+                [(second key)
+                 (b/read-buffer (ByteBuffer/wrap (b/decode-base64 v)) :data)]))))
         pairs))
 
 (defn load-dbi-section
   [lmdb {:keys [dbi entries opts] :as header} read-form]
   (if (:datalevin.dump/custom header)
-    (custom-dump-call :restore! lmdb (custom-dump-call :read-bundle header read-form) nil)
+    (custom-dump-call
+      :restore! lmdb (custom-dump-call :read-bundle header read-form) nil)
     (do (if opts (open-dbi lmdb dbi opts) (open-dbi lmdb dbi))
         (transact-kv lmdb (->> (repeatedly read-form)
-                              (take entries)
-                              (map #(load-kv dbi %)))))))
+                               (take entries)
+                               (map #(load-kv dbi %)))))))
 
 (defn load-dbi
   ([lmdb dbi in nippy?]
@@ -481,15 +495,16 @@
   ([lmdb dbi in]
    (try
      (with-open [^PushbackReader r in]
-       (let [read-form         #(edn/read {:eof ::EOF} r)
+       (let [read-form                         #(edn/read {:eof ::EOF} r)
              {:keys [entries opts] :as header} (read-form)]
          (if (:datalevin.dump/custom header)
-           (custom-dump-call :restore! lmdb (custom-dump-call :read-bundle header read-form) dbi)
+           (custom-dump-call
+             :restore! lmdb (custom-dump-call :read-bundle header read-form) dbi)
            (do (open-dbi lmdb dbi opts)
                (transact-kv lmdb (->> (repeatedly read-form)
-                                     (take-while #(not= ::EOF %))
-                                     (take entries)
-                                     (map #(load-kv dbi %))))))))
+                                      (take-while #(not= ::EOF %))
+                                      (take entries)
+                                      (map #(load-kv dbi %))))))))
      (catch IOException e
        (raise "IO error while loading raw data: " (ex-message e) {}))
      (catch RuntimeException e
@@ -505,8 +520,9 @@
      (let [data (nippy/thaw-from-in! in)]
        (if (:datalevin/custom-kv-dump data)
          (custom-dump-call :restore! lmdb data nil)
-         (let [saved-opts (dumped-dbi-options
-                           (mapcat second (filter #(= c/kv-info (:dbi (first %))) data)))]
+         (let [saved-opts
+               (dumped-dbi-options
+                 (mapcat second (filter #(= c/kv-info (:dbi (first %))) data)))]
            (doseq [[{:keys [dbi opts]} kvs] data]
              (open-dbi lmdb dbi (or opts (get saved-opts dbi)))
              (transact-kv lmdb (map #(load-kv dbi %) kvs))))))
@@ -529,25 +545,25 @@
   (if (:datalevin.dump/custom (first forms))
     (let [remaining (volatile! (rest forms))
           read-form #(let [form (first @remaining)] (vswap! remaining rest) form)
-          bundle (custom-dump-call :read-bundle (first forms) read-form)]
+          bundle    (custom-dump-call :read-bundle (first forms) read-form)]
       (when (seq @remaining)
         (raise "Trailing forms after custom KV dump" {:error :custom-type/dump}))
       (custom-dump-call :restore! lmdb bundle nil))
     (let [saved-opts (volatile! {})
-          load-dbi (fn [[ms vs]]
-                     (doseq [{:keys [dbi opts]} (butlast ms)]
-                       (open-dbi lmdb dbi (or opts (get @saved-opts dbi))))
-                     (let [{:keys [dbi entries opts]} (last ms)
-                           rows (take entries vs)]
-                       (when (= dbi c/kv-info)
-                         (vswap! saved-opts merge (dumped-dbi-options rows)))
-                       (open-dbi lmdb dbi (or opts (get @saved-opts dbi)))
-                       (->> rows
-                            (map #(load-kv dbi %)))))]
+          load-dbi   (fn [[ms vs]]
+                       (doseq [{:keys [dbi opts]} (butlast ms)]
+                         (open-dbi lmdb dbi (or opts (get @saved-opts dbi))))
+                       (let [{:keys [dbi entries opts]} (last ms)
+                             rows                       (take entries vs)]
+                         (when (= dbi c/kv-info)
+                           (vswap! saved-opts merge (dumped-dbi-options rows)))
+                         (open-dbi lmdb dbi (or opts (get @saved-opts dbi)))
+                         (->> rows
+                              (map #(load-kv dbi %)))))]
       (transact-kv lmdb (->> forms
-                            (partition-by map?)
-                            (partition 2 2 nil)
-                            (mapcat load-dbi))))))
+                             (partition-by map?)
+                             (partition 2 2 nil)
+                             (mapcat load-dbi))))))
 
 (defn clear [lmdb]
   (doseq [dbi (set (list-dbis lmdb)) ] (clear-dbi lmdb dbi)))
@@ -634,16 +650,15 @@
           thread     (Thread/currentThread)
           timed-out? (volatile! false)
           deadline   (unchecked-add
-                      (System/nanoTime)
-                      (unchecked-multiply timeout-ms 1000000))
+                       (System/nanoTime)
+                       (unchecked-multiply timeout-ms 1000000))
           future     (.schedule
-                      ^ScheduledExecutorService (u/get-scheduler)
-                      ^Runnable
-                      (fn []
-                        (vreset! timed-out? true)
-                        (.interrupt thread))
-                      ^long timeout-ms
-                      TimeUnit/MILLISECONDS)]
+                       ^ScheduledExecutorService (u/get-scheduler)
+                       ^Runnable (fn []
+                                   (vreset! timed-out? true)
+                                   (.interrupt thread))
+                       ^long timeout-ms
+                       TimeUnit/MILLISECONDS)]
       {:timeout-ms timeout-ms
        :timed-out? timed-out?
        :deadline   deadline
@@ -735,45 +750,46 @@
               (transact-kv kv [[:put \"a\" :counter (inc now)]])
               (get-value kv \"a\" :counter)))"
   [[db orig-db opts] & body]
-  `(let [orig-db#         ~orig-db
-         tx-timeout-opt#  (explicit-transaction-timeout-option ~opts)
-         tx-timeout-ms#   (explicit-transaction-timeout-ms-from-option
+  `(let [orig-db#        ~orig-db
+         tx-timeout-opt# (explicit-transaction-timeout-option ~opts)
+         tx-timeout-ms#  (explicit-transaction-timeout-ms-from-option
                            tx-timeout-opt#)]
      (locking (write-txn orig-db#)
        (let [writing#   (writing? orig-db#)
              opened?#   (volatile! false)
              condition# (fn [~'e] (and (resized? ~'e) (not writing#)))]
          (u/repeat-try-catch
-             ~c/+in-tx-overflow-times+
-             condition#
-             (try
-               (vreset! opened?# false)
-               (let [watchdog# (volatile! nil)
-                     res#      (try
-                                 (vreset! watchdog#
-                                          (start-explicit-transaction-watchdog!
-                                           tx-timeout-ms#))
-                                 (let [res# (let [~db (if writing#
-                                                        orig-db#
-                                                        (let [db# (open-transact-kv
-                                                                   orig-db#)]
-                                                          (vreset! opened?# true)
-                                                          db#))]
-                                              ~@body)]
-                                   (cancel-explicit-transaction-watchdog!
-                                    @watchdog#)
-                                   (assert-explicit-transaction-live!
-                                    @watchdog#)
-                                   res#)
-                                 (catch Throwable t#
-                                   (throw-explicit-transaction-failure!
-                                    @watchdog# t#))
-                                 (finally
-                                   (cancel-explicit-transaction-watchdog!
-                                    @watchdog#)))]
-                 (when (and (not writing#) @opened?#)
-                   (close-transact-kv orig-db#))
-                 res#)
+           ~c/+in-tx-overflow-times+
+           condition#
+           (try
+             (vreset! opened?# false)
+             (let [watchdog# (volatile! nil)
+                   res#
+                   (try
+                     (vreset! watchdog#
+                              (start-explicit-transaction-watchdog!
+                                tx-timeout-ms#))
+                     (let [res# (let [~db (if writing#
+                                            orig-db#
+                                            (let [db# (open-transact-kv
+                                                        orig-db#)]
+                                              (vreset! opened?# true)
+                                              db#))]
+                                  ~@body)]
+                       (cancel-explicit-transaction-watchdog!
+                         @watchdog#)
+                       (assert-explicit-transaction-live!
+                         @watchdog#)
+                       res#)
+                     (catch Throwable t#
+                       (throw-explicit-transaction-failure!
+                         @watchdog# t#))
+                     (finally
+                       (cancel-explicit-transaction-watchdog!
+                         @watchdog#)))]
+               (when (and (not writing#) @opened?#)
+                 (close-transact-kv orig-db#))
+               res#)
              (catch Throwable t#
                (when (and (not writing#) @opened?#)
                  (abort-open-transaction-kv! orig-db# t#))
