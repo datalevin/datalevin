@@ -126,8 +126,8 @@
   [^objects tuple ^long distance-idx]
   (aget tuple (int distance-idx)))
 
-(deftype VectorCursor
-    [request ^long batch-size max-candidates ^long distance-idx state closed?]
+(deftype VectorCursor [request ^long batch-size max-candidates
+                       ^long distance-idx state closed?]
 
   access/IAccessCursor
   (-next-batch [_]
@@ -150,9 +150,9 @@
                   (seq
                     (drop (long index)
                           (built-ins/vector-request-results request))))
-                batch (FastList. (int page-size))
+                batch       (FastList. (int page-size))
                 remaining
-                (loop [n 0
+                (loop [n         0
                        remaining remaining]
                   (if (and (< (long n) page-size) (seq remaining))
                     (do
@@ -177,10 +177,10 @@
                   (access/->AccessFrontier
                     {:index index}
                     (when boundary-complete? boundary)))]
-            (vreset! state {:remaining remaining
+            (vreset! state {:remaining    remaining
                             :initialized? true
-                            :index index
-                            :scanned (+ (long scanned) batch-count)})
+                            :index        index
+                            :scanned      (+ (long scanned) batch-count)})
             (when exhausted? (vreset! closed? true))
             (assoc
               (access/->AccessBatch batch frontier exhausted?)

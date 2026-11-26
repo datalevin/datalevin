@@ -685,69 +685,69 @@
                              (bound-scan-projected-cost
                                context group remaining-cost))]
         (if (<= budget (+ cost projected-cost))
-          {:context context
-           :cost cost
-           :stages stages
+          {:context   context
+           :cost      cost
+           :stages    stages
            :eligible? false
-           :guardrail {:strategy (bound-scan-strategy group)
-                       :patterns (mapv :pattern group)
-                       :projected-cost projected-cost
+           :guardrail {:strategy         (bound-scan-strategy group)
+                       :patterns         (mapv :pattern group)
+                       :projected-cost   projected-cost
                        :accumulated-cost cost
-                       :budget budget}}
+                       :budget           budget}}
           (let [{:keys [context stage]}
                 (materialize-input-bound-scan-group context group)
-                output-cost (double
+                output-cost  (double
                               (materialized-output-cost
                                 (long (:output-tuples stage))
                                 (count group)))
                 charged-cost (double (max projected-cost output-cost))
-                new-cost (double (+ cost charged-cost))
-                stage (assoc stage
+                new-cost     (double (+ cost charged-cost))
+                stage        (assoc stage
                              :projected-cost projected-cost
                              :output-cost output-cost
                              :charged-cost charged-cost)]
             (if (<= budget new-cost)
-              {:context context
-               :cost new-cost
-               :stages (conj stages stage)
+              {:context   context
+               :cost      new-cost
+               :stages    (conj stages stage)
                :eligible? false
-               :guardrail {:strategy (bound-scan-strategy group)
-                           :patterns (:patterns stage)
+               :guardrail {:strategy    (bound-scan-strategy group)
+                           :patterns    (:patterns stage)
                            :actual-cost new-cost
-                           :budget budget}}
+                           :budget      budget}}
               (recur context new-cost (conj stages stage))))))
       (if-let [{:keys [^long clause-idx source pattern]}
                (cost-materializable-bound-pattern context)]
         (let [remaining-cost (max 0.0 (- budget cost))
-              output-count (bounded-pattern-output-count
+              output-count   (bounded-pattern-output-count
                              context source pattern
                              (affordable-output-cap remaining-cost))
-              probe-count (bound-pattern-probe-count context pattern)
+              probe-count    (bound-pattern-probe-count context pattern)
               projected-cost (projected-pattern-materialization-cost
                                source (second pattern)
                                probe-count output-count)]
           (if (<= budget (+ cost projected-cost))
-            {:context context
-             :cost cost
-             :stages stages
+            {:context   context
+             :cost      cost
+             :stages    stages
              :eligible? false
-             :guardrail {:pattern pattern
-                         :projected-rows output-count
-                         :projected-cost projected-cost
+             :guardrail {:pattern          pattern
+                         :projected-rows   output-count
+                         :projected-cost   projected-cost
                          :accumulated-cost cost
-                         :budget budget}}
-            (let [result   (materialize-pattern-with-cost
+                         :budget           budget}}
+            (let [result       (materialize-pattern-with-cost
                              context source pattern probe-count)
                   charged-cost (max projected-cost (double (:cost result)))
-                  new-cost (+ cost charged-cost)]
+                  new-cost     (+ cost charged-cost)]
               (if (<= budget new-cost)
-                {:context (:context result)
-                 :cost new-cost
-                 :stages (conj stages (:stage result))
+                {:context   (:context result)
+                 :cost      new-cost
+                 :stages    (conj stages (:stage result))
                  :eligible? false
-                 :guardrail {:pattern pattern
+                 :guardrail {:pattern     pattern
                              :actual-cost new-cost
-                             :budget budget}}
+                             :budget      budget}}
                 (recur (remove-materialized-clause
                          (:context result) clause-idx)
                        new-cost

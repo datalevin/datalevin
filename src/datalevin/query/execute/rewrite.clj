@@ -23,8 +23,8 @@
    [datalevin.util :as u])
   (:import
    [java.util List]
-   [datalevin.parser BindColl BindScalar BindTuple Constant FindRel FindScalar Function
-    Pattern Predicate Variable]
+   [datalevin.parser BindColl BindScalar BindTuple Constant FindRel
+    FindScalar Function Pattern Predicate Variable]
    [org.eclipse.collections.impl.list.mutable FastList]))
 
 (defn- native-subquery-output?
@@ -91,7 +91,8 @@
   (and (instance? Predicate parsed)
        (contains? '#{< <= > >=} (get-in parsed [:fn :symbol]))
        (= 2 (count (:args parsed)))
-       (every? #(or (instance? Variable %) (instance? Constant %)) (:args parsed))
+       (every? #(or (instance? Variable %) (instance? Constant %))
+               (:args parsed))
        (some #(= output (:symbol %)) (:args parsed))))
 
 (defn- independent-extremum-subquery
@@ -101,30 +102,33 @@
   (when (and (instance? Function parsed)
              (= 'q (get-in parsed [:fn :symbol]))
              (instance? BindScalar (:binding parsed)))
-    (let [outer (:parsed-q context)
-          forms (:qorig-where outer)
+    (let [outer                             (:parsed-q context)
+          forms                             (:qorig-where outer)
           [[_ query & inputs] relation-var] clause]
       (when (and (qu/binding-var? relation-var)
                  (or (vector? query) (map? query))
                  (<= (+ idx 5) (count forms))
                  (every? #(if (qu/source? %)
                             (contains? (:sources context) %)
-                            (and (not (symbol? %)) (not (list? %)))) inputs))
+                            (and (not (symbol? %)) (not (list? %))))
+                         inputs))
         (let [[_ guard extreme expansion equality :as clauses]
               (subvec (vec forms) idx (+ idx 5))]
           (when (and (= guard [(list 'not-empty relation-var)])
                      (qresolve/looks-like? '[(apply _ (map _ _)) _] extreme)
                      (qresolve/looks-like? '[(identity _) [[*]]] expansion))
             (let [[[_ operator [_ selector collection]] extreme-var] extreme
-                  bindings (first (second expansion))
-                  idxs (set (range idx (+ idx 5)))
+
+                  bindings     (first (second expansion))
+                  idxs         (set (range idx (+ idx 5)))
                   private-vars (set [relation-var extreme-var])
-                  outside (set/union
-                            (qresolve/bound-vars context)
-                            (set (dp/find-vars (:qfind outer)))
-                            (qu/collect-vars
-                              [(:qwith outer) (:qorder outer) (:qhaving outer)
-                               (u/remove-idxs idxs forms)]))]
+                  outside      (set/union
+                                 (qresolve/bound-vars context)
+                                 (set (dp/find-vars (:qfind outer)))
+                                 (qu/collect-vars
+                                   [(:qwith outer) (:qorder outer)
+                                    (:qhaving outer)
+                                    (u/remove-idxs idxs forms)]))]
               (when (and (qu/binding-var? extreme-var)
                          (#{'min 'max} operator)
                          (= relation-var collection)
@@ -132,23 +136,31 @@
                          (vector? bindings) (every? qu/binding-var? bindings)
                          (= expansion [(list 'identity relation-var) [bindings]])
                          (= (+ 2 (count bindings))
-                            (count (set (concat [relation-var extreme-var] bindings))))
+                            (count (set (concat [relation-var extreme-var]
+                                                bindings))))
                          (empty? (set/intersection private-vars outside)))
-                (let [inner (dp/parse-query query)
-                      elements (vec (dp/find-elements (:qfind inner)))
-                      position (case selector first 0 second 1 last (dec (count elements)))
+                (let [inner     (dp/parse-query query)
+                      elements  (vec (dp/find-elements (:qfind inner)))
+                      position  (case selector
+                                  first  0
+                                  second 1
+                                  last   (dec (count elements)))
                       aggregate (get elements position)
                       value-var (get bindings position)]
                   (when (and (instance? FindRel (:qfind inner))
                              (= (count elements) (count bindings))
                              (dp/aggregate? aggregate)
                              (#{'sum 'avg 'count 'count-distinct}
-                              (get-in aggregate [:fn :symbol]))
+                               (get-in aggregate [:fn :symbol]))
                              (or (= equality [(list '= value-var extreme-var)])
                                  (= equality [(list '= extreme-var value-var)]))
                              (indexed-group-output? context elements bindings))
-                    {:idxs idxs :clauses clauses :parsed parsed :bindings bindings
-                     :relation-var relation-var :extremum operator}))))))))))
+                    {:idxs         idxs
+                     :clauses      clauses
+                     :parsed       parsed
+                     :bindings     bindings
+                     :relation-var relation-var
+                     :extremum     operator}))))))))))
 
 (defn- independent-scalar-subquery?
   [context parsed clause]
@@ -184,16 +196,16 @@
     (every?
       (fn [pattern]
         (let [[_ attr term] (:pattern pattern)
-              source (get (:sources context)
-                          (or (get-in pattern [:source :symbol]) '$))]
+              source        (get (:sources context)
+                                 (or (get-in pattern [:source :symbol]) '$))]
           (or (not (vars (:symbol term)))
               (not (and source (db/-searchable? source)))
               ;; Do not narrow a fractional mean to an integer/float index
               ;; boundary. Keeping the binding preserves exact comparison.
               (case (get-in (db/-schema source) [(:value attr) :db/valueType])
-                (:db.type/long :db.type/ref) (int? value)
-                :db.type/double (instance? Double value)
-                :db.type/float (instance? Float value)
+                (:db.type/long :db.type/ref)        (int? value)
+                :db.type/double                     (instance? Double value)
+                :db.type/float                      (instance? Float value)
                 (nil :db.type/data :db.type/bigdec) true
                 false))))
       (filter #(instance? Pattern %) (get-in context [:parsed-q :qwhere])))))
@@ -201,31 +213,36 @@
 (defn- specialize-scalar-comparisons
   [context parsed rels]
   (let [output (get-in parsed [:binding :variable :symbol])
-        rel (first rels)
+        rel    (first rels)
         tuples ^List (:tuples rel)]
     (if (and output (= 1 (.size tuples)))
       (let [value (aget ^objects (.get tuples 0) (int ((:attrs rel) output)))]
         (if (number? value)
-          (let [forms (mapv
-                        (fn [pred form]
-                          (if (and (scalar-comparison? pred output)
-                                   (compatible-scalar-bound? context pred output value))
-                            [(apply list (ffirst form)
-                                    (map #(if (= output %) value %)
-                                         (rest (first form))))]
-                            form))
-                        (get-in context [:parsed-q :qwhere])
-                        (get-in context [:parsed-q :qorig-where]))
-                needed? (or (contains? (qu/collect-vars forms) output)
-                            (some #{output} (dp/find-vars (get-in context [:parsed-q :qfind])))
-                            (some #(= output (:symbol %))
-                                  (get-in context [:parsed-q :qwith])))]
+          (let [forms
+                (mapv
+                  (fn [pred form]
+                    (if (and (scalar-comparison? pred output)
+                             (compatible-scalar-bound?
+                               context pred output value))
+                      [(apply list (ffirst form)
+                              (map #(if (= output %) value %)
+                                   (rest (first form))))]
+                      form))
+                  (get-in context [:parsed-q :qwhere])
+                  (get-in context [:parsed-q :qorig-where]))
+                needed?
+                (or (contains? (qu/collect-vars forms) output)
+                    (some #{output}
+                          (dp/find-vars (get-in context [:parsed-q :qfind])))
+                    (some #(= output (:symbol %))
+                          (get-in context [:parsed-q :qwith])))]
             ;; Preserve projected bindings; a bound used only for planning
             ;; need not be cross-joined back onto every candidate tuple.
             (cond-> (-> context
                         (assoc-in [:parsed-q :qorig-where] forms)
                         (assoc-in [:parsed-q :qwhere] (dp/parse-where forms)))
-              (not needed?) (update :rels #(filterv (fn [r] (not (identical? r rel))) %))))
+              (not needed?)
+              (update :rels #(filterv (fn [r] (not (identical? r rel))) %))))
           context))
       context)))
 
@@ -235,7 +252,7 @@
   Correlated calls and plan-only explanations retain late-clause execution."
   [context]
   (cond
-    (not (:run? context)) context
+    (not (:run? context))              context
     (some r/rel-empty (:rels context)) (assoc context :result-set #{})
     :else
     (loop [context context]
@@ -244,36 +261,45 @@
                  (first
                    (keep-indexed
                      (fn [idx [parsed clause]]
-                       (if (or (independent-grouped-subquery? context parsed clause)
-                               (independent-scalar-subquery? context parsed clause))
+                       (if (or (independent-grouped-subquery?
+                                 context parsed clause)
+                               (independent-scalar-subquery?
+                                 context parsed clause))
                          {:idxs #{idx} :clauses [clause] :parsed parsed}
-                         (independent-extremum-subquery context idx parsed clause)))
+                         (independent-extremum-subquery
+                           context idx parsed clause)))
                      (map vector
                           (get-in context [:parsed-q :qwhere])
                           (get-in context [:parsed-q :qorig-where])))))]
-        (let [clause (first clauses)
+        (let [clause     (first clauses)
               [produced resolved]
               (binding [qu/*implicit-source* (get (:sources context) '$)]
-                (let [produced (qresolve/resolve-clause (assoc context :rels []) clause)]
-                  [produced (reduce qresolve/resolve-clause produced (next clauses))]))
-              rels (if bindings
-                     ;; Drop the aggregate collection and extremum scalar before
-                     ;; joining dimensions. Neither is visible outside the block.
-                     [(if (some r/rel-empty (:rels resolved))
-                        (r/relation! (zipmap bindings (range)) (FastList.))
-                        (r/project-distinct (reduce j/hash-join (:rels resolved)) bindings))]
-                     (:rels resolved))
+                (let [produced (qresolve/resolve-clause
+                                 (assoc context :rels []) clause)]
+                  [produced (reduce
+                              qresolve/resolve-clause
+                              produced (next clauses))]))
+              rels
+              (if bindings
+                ;; Drop the aggregate collection and extremum scalar before
+                ;; joining dimensions. Neither is visible outside the block.
+                [(if (some r/rel-empty (:rels resolved))
+                   (r/relation! (zipmap bindings (range)) (FastList.))
+                   (r/project-distinct
+                     (reduce j/hash-join (:rels resolved)) bindings))]
+                (:rels resolved))
               bound-rels (reduce qresolve/collapse-rels (:rels context) rels)
-              rows (.size ^List (:tuples (first rels)))
-              stage (cond-> {:clause clause :rows rows
-                             :vars (vec (keys (:attrs (first rels))))}
-                      bindings
-                      (assoc :kind :aggregate-extremum :extremum extremum
-                             :clauses clauses
-                             :group-count
-                             (let [rel (first (:rels produced))]
-                               (count (aget ^objects (first (:tuples rel))
-                                            (int ((:attrs rel) relation-var)))))))]
+              rows       (.size ^List (:tuples (first rels)))
+              stage
+              (cond-> {:clause clause :rows rows
+                       :vars (vec (keys (:attrs (first rels))))}
+                bindings
+                (assoc :kind :aggregate-extremum :extremum extremum
+                       :clauses clauses
+                       :group-count
+                       (let [rel (first (:rels produced))]
+                         (count (aget ^objects (first (:tuples rel))
+                                      (int ((:attrs rel) relation-var)))))))]
           (when qplan/*explain*
             (vswap! qplan/*explain* update :pre-materialized-subqueries
                     (fnil conj []) stage))
@@ -284,17 +310,19 @@
                                    #(u/remove-idxs idxs %))
                         (update-in [:parsed-q :qorig-where]
                                    #(u/remove-idxs idxs %)))
-              (not bindings) (specialize-scalar-comparisons parsed rels)
-              (some r/rel-empty bound-rels) (assoc :result-set #{}))))
+              (not bindings)
+              (specialize-scalar-comparisons parsed rels)
+              (some r/rel-empty bound-rels)
+              (assoc :result-set #{}))))
         context))))
 
 (defn- redundant-pattern-group-strategy
   [sources patterns]
   (let [{:keys [source pattern]} (first patterns)
-        attr-term               (nth pattern 1 nil)
-        attr                    (when (instance? Constant attr-term)
+        attr-term                (nth pattern 1 nil)
+        attr                     (when (instance? Constant attr-term)
                                   (:value attr-term))
-        source                  (get sources (or (:symbol source) '$))]
+        source                   (get sources (or (:symbol source) '$))]
     (when source
       (if (and (keyword? attr) (db/-searchable? source))
         (if (identical? :db.cardinality/many
@@ -348,8 +376,8 @@
                           patterns)
         context  (binding [qu/*implicit-source* (get (:sources context) '$)]
                    (reduce (fn [context pattern]
-                             (qresolve/resolve-clause context
-                                                      (dp/source pattern)))
+                             (qresolve/resolve-clause
+                               context (dp/source pattern)))
                            context patterns))]
     (reduce remove-pattern-clause context patterns)))
 

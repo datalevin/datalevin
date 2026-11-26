@@ -79,8 +79,7 @@
         (.add tuples tuple)))
     (r/relation! attrs tuples)))
 
-(deftype DistinctSumSink [group-vars value-var
-                          ^Map sums ^Map identities]
+(deftype DistinctSumSink [group-vars value-var ^Map sums ^Map identities]
   IKeyedReductionSink
   (-accept-keyed! [_ group-key identity-key value]
     ;; Current Datalog aggregation first deduplicates the complete find/with
@@ -96,7 +95,8 @@
                 value))
         true)))
   (-fork-keyed [_]
-    (DistinctSumSink. group-vars value-var (QueryKey$KeyMap.) (QueryKey$KeyMap.)))
+    (DistinctSumSink.
+      group-vars value-var (QueryKey$KeyMap.) (QueryKey$KeyMap.)))
   (-merge-keyed! [this other]
     (doseq [[key value] (.-identities ^DistinctSumSink other)]
       (-accept-keyed! this (nth key 0) (nth key 1) value))
@@ -112,7 +112,8 @@
   set-before-sum semantics. `identity-key` supplied to the sink must contain
   the aggregate input and every :with value."
   [group-vars value-var]
-  (DistinctSumSink. (vec group-vars) value-var (QueryKey$KeyMap.) (QueryKey$KeyMap.)))
+  (DistinctSumSink.
+    (vec group-vars) value-var (QueryKey$KeyMap.) (QueryKey$KeyMap.)))
 
 (defn- tuple-values
   [^objects tuple ^ints idxs]
@@ -412,37 +413,43 @@
   [find-elements context rel symbols keep-group?]
   (when (and *unique-group-aggregation?* (r/unique-on? rel symbols))
     (let [attrs (:attrs rel)
-          plans (mapv
-                  (fn [element]
-                    (cond
-                      (instance? Variable element)
-                      [(attrs (:symbol element)) GroupedAggregate/KEY]
+          plans
+          (mapv
+            (fn [element]
+              (cond
+                (instance? Variable element)
+                [(attrs (:symbol element)) GroupedAggregate/KEY]
 
-                      (and (dp/aggregate? element)
-                           (= 1 (count (:args element)))
-                           (instance? Variable (first (:args element))))
-                      (let [f (resolve-aggregate-fn element context)
-                            op (cond
-                                 (identical? f (built-ins/aggregates 'sum)) GroupedAggregate/SUM
-                                 (identical? f (built-ins/aggregates 'avg)) GroupedAggregate/AVG
-                                 (identical? f (built-ins/aggregates 'count)) GroupedAggregate/COUNT)]
-                        (when op [(attrs (:symbol (first (:args element)))) op]))))
-                  find-elements)]
+                (and (dp/aggregate? element)
+                     (= 1 (count (:args element)))
+                     (instance? Variable (first (:args element))))
+                (let [f  (resolve-aggregate-fn element context)
+                      op (cond
+                           (identical? f (built-ins/aggregates 'sum))
+                           GroupedAggregate/SUM
+                           (identical? f (built-ins/aggregates 'avg))
+                           GroupedAggregate/AVG
+                           (identical? f (built-ins/aggregates 'count))
+                           GroupedAggregate/COUNT)]
+                  (when op
+                    [(attrs (:symbol (first (:args element)))) op]))))
+            find-elements)]
       (when (and (every? #(and % (some? (first %))) plans)
                  (every? #(contains? attrs %) symbols))
-        (let [accumulator (GroupedAggregate. (int-array (map first plans))
-                                              (int-array (map second plans)))
+        (let [accumulator  (GroupedAggregate.
+                             (int-array (map first plans))
+                             (int-array (map second plans)))
               ^List tuples (:tuples rel)]
           (dotimes [i (.size tuples)]
             (when (zero? (bit-and i 4095)) (timeout/assert-time-left))
             (.add accumulator (.get tuples i)))
           ;; Reject groups before allocating their public result vectors.
-          {:rows (if keep-group?
-                   (sequence (comp (filter keep-group?) (map vec))
-                             (.results accumulator))
-                   (map vec (.results accumulator)))
+          {:rows         (if keep-group?
+                           (sequence (comp (filter keep-group?) (map vec))
+                                     (.results accumulator))
+                           (map vec (.results accumulator)))
            :input-tuples (.size tuples)
-           :group-count (.groupCount accumulator)})))))
+           :group-count  (.groupCount accumulator)})))))
 
 (defn- checked-map
   "Keep checks between individual operations, including over chunked inputs."
@@ -455,7 +462,9 @@
 (deftype ^:private ProjectedAggregateColumn [tuples ^long idx]
   clojure.lang.IReduceInit
   (reduce [_ rf init]
-    (reduce (fn [acc tuple] (rf acc (nth tuple idx))) init tuples))
+    (reduce
+      (fn [acc tuple] (rf acc (nth tuple idx)))
+      init tuples))
   clojure.lang.Counted
   (count [_] (count tuples)))
 
@@ -480,21 +489,23 @@
   "Evaluate a FindExpr by computing its inner aggregates and applying the
   operator."
   [expr context tuples var->idx aggregate-plans]
-  (let [op   (get built-ins/query-fns (:symbol (:fn expr)))
-        args (mapv (fn [arg]
-                     (cond
-                       (dp/aggregate? arg)
-                       (let [var-sym (-> arg :args last :symbol)
-                             idx     (get var->idx var-sym)]
-                         (compute-aggregate arg aggregate-plans tuples idx))
+  (let [op (get built-ins/query-fns (:symbol (:fn expr)))
+        args
+        (mapv
+          (fn [arg]
+            (cond
+              (dp/aggregate? arg)
+              (let [var-sym (-> arg :args last :symbol)
+                    idx     (get var->idx var-sym)]
+                (compute-aggregate arg aggregate-plans tuples idx))
 
-                       (dp/find-expr? arg)
-                       (eval-find-expr arg context tuples var->idx
-                                       aggregate-plans)
+              (dp/find-expr? arg)
+              (eval-find-expr arg context tuples var->idx
+                              aggregate-plans)
 
-                       :else
-                       (-context-resolve arg context)))
-                   (:args expr))]
+              :else
+              (-context-resolve arg context)))
+          (:args expr))]
     (apply op args)))
 
 (defn- build-var->idx
@@ -533,15 +544,16 @@
              (dp/find-expr? elem)
              (recur (rest elements)
                     (+ tuple-idx num-vars)
-                    (conj result (eval-find-expr elem context tuples var->idx
-                                                 aggregate-plans)))
+                    (conj result (eval-find-expr
+                                   elem context tuples var->idx
+                                   aggregate-plans)))
 
              (dp/aggregate? elem)
              (recur (rest elements)
                     (inc tuple-idx)
                     (conj result
-                          (compute-aggregate elem aggregate-plans tuples
-                                             tuple-idx)))
+                          (compute-aggregate
+                            elem aggregate-plans tuples tuple-idx)))
 
              :else
              (recur (rest elements)
@@ -600,16 +612,21 @@
    (let [^ints group-idxs (int-array (u/idxs-of groupable-elem? find-elements))
          var->idx         (build-var->idx find-elements)
          aggregate-plans  (compile-aggregates find-elements context)
-         aggregate-plans  (if wrap-aggregate
-                            (into {} (map (fn [[element [f args]]]
-                                            [element [(wrap-aggregate element f) args]]))
-                                  aggregate-plans)
+         aggregate-plans
+         (if wrap-aggregate
+           (into {} (map (fn [[element [f args]]]
+                           [element [(wrap-aggregate element f) args]]))
+                 aggregate-plans)
+           aggregate-plans)
+         aggregate-plans  (if check!
+                            (update-vals aggregate-plans #(conj % check!))
                             aggregate-plans)
-         aggregate-plans  (if check! (update-vals aggregate-plans #(conj % check!))
-                             aggregate-plans)
-         resultset        (if check! (checked-map identity check! resultset) resultset)
+         resultset        (if check!
+                            (checked-map identity check! resultset)
+                            resultset)
          groups           (group-tuples resultset group-idxs)
-         reduce-group     #(-aggregate find-elements context % var->idx aggregate-plans)]
+         reduce-group
+         #(-aggregate find-elements context % var->idx aggregate-plans)]
      (if check! (checked-map reduce-group check! groups)
          (map reduce-group groups)))))
 
@@ -659,10 +676,16 @@
     (if-not pred-fn
       (constantly nil)
       (if prepare-call
-        (let [n (count readers)
-              args (object-array (map #(when (instance? Constant %) (:value %)) (:args pred)))
-              dynamic (into #{} (keep-indexed #(when-not (instance? Constant %2) %1)) (:args pred))
-              invoke (prepare-call (-> pred :fn :symbol) pred-fn args dynamic)]
+        (let [n       (count readers)
+              args    (object-array (map #(when (instance? Constant %)
+                                            (:value %))
+                                         (:args pred)))
+              dynamic (into #{}
+                            (keep-indexed #(when-not (instance? Constant %2)
+                                             %1))
+                            (:args pred))
+              invoke  (prepare-call
+                        (-> pred :fn :symbol) pred-fn args dynamic)]
           (fn [row]
             (when check! (check!))
             (dotimes [i n]
@@ -678,7 +701,7 @@
                 (when-some [arg (read-arg row)] (pred-fn arg))))
           2 (let [[read-left read-right] readers]
               (fn [row]
-                (let [left (read-left row)
+                (let [left  (read-left row)
                       right (read-right row)]
                   (when (and (some? left) (some? right))
                     (pred-fn left right)))))
@@ -691,7 +714,8 @@
   ([having find-elements] (compile-having having find-elements nil))
   ([having find-elements options]
    (when (seq having)
-     (let [predicates (mapv #(compile-having-pred % find-elements options) having)]
+     (let [predicates (mapv #(compile-having-pred % find-elements options)
+                            having)]
        (if (= 1 (count predicates))
          (first predicates)
          (fn [row] (every? #(% row) predicates)))))))

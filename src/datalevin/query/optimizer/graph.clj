@@ -78,14 +78,15 @@
   [sources clause]
   (when (instance? Pattern clause)
     (let [source (get sources (clause-source-symbol (:source clause)))
-          attr (second (:pattern clause))]
+          attr   (second (:pattern clause))]
       (and source (db/-searchable? source)
            (instance? Constant attr)
            (let [props (get (db/-schema source) (:value attr))
                  value (nth (:pattern clause) 2 nil)]
              (or (:db/noindex props)
                  (and (instance? Constant value)
-                      (scans/content-scan? (idx/value-type props) (:value value)))))))))
+                      (scans/content-scan?
+                        (idx/value-type props) (:value value)))))))))
 
 (defn- contains-residual-pattern?
   [sources clause]
@@ -265,31 +266,31 @@
         constrained-entities
         (into #{}
               (comp
-               (filter
-                (fn [p]
-                  (let [pat (:pattern p)]
-                    (and (>= (count pat) 3)
-                         (let [v (nth pat 2)]
-                           (or (instance? Constant v)
-                               (and (instance? Variable v)
-                                    (input-bound-vars (:symbol v)))))))))
-               (map #(get-in % [:pattern 0 :symbol]))
-               (filter qu/binding-var?))
+                (filter
+                  (fn [p]
+                    (let [pat (:pattern p)]
+                      (and (>= (count pat) 3)
+                           (let [v (nth pat 2)]
+                             (or (instance? Constant v)
+                                 (and (instance? Variable v)
+                                      (input-bound-vars (:symbol v)))))))))
+                (map #(get-in % [:pattern 0 :symbol]))
+                (filter qu/binding-var?))
               patterns)
         ref-connected
         (reduce
-         (fn [m p]
-           (let [pat   (:pattern p)
-                 e-var (get-in pat [0 :symbol])
-                 v-var (when (<= 3 (count pat))
-                         (let [v (nth pat 2)]
-                           (when (instance? Variable v) (:symbol v))))]
-             (if (and (qu/binding-var? e-var) (qu/binding-var? v-var))
-               (-> m
-                   (update e-var (fnil conj #{}) v-var)
-                   (update v-var (fnil conj #{}) e-var))
-               m)))
-         {} patterns)
+          (fn [m p]
+            (let [pat   (:pattern p)
+                  e-var (get-in pat [0 :symbol])
+                  v-var (when (<= 3 (count pat))
+                          (let [v (nth pat 2)]
+                            (when (instance? Variable v) (:symbol v))))]
+              (if (and (qu/binding-var? e-var) (qu/binding-var? v-var))
+                (-> m
+                    (update e-var (fnil conj #{}) v-var)
+                    (update v-var (fnil conj #{}) e-var))
+                m)))
+          {} patterns)
         reachable
         (loop [frontier constrained-entities
                visited  #{}]
@@ -297,60 +298,61 @@
             visited
             (let [next-frontier (into #{}
                                       (comp
-                                       (mapcat ref-connected)
-                                       (remove visited))
+                                        (mapcat ref-connected)
+                                        (remove visited))
                                       frontier)]
               (recur next-frontier (into visited frontier)))))
         all-pattern-vars
         (into #{}
               (comp
-               (mapcat (fn [p]
-                         (let [pat   (:pattern p)
-                               e-var (get-in pat [0 :symbol])
-                               v-var (when (>= (count pat) 3)
-                                       (let [v (nth pat 2)]
-                                         (when (instance? Variable v)
-                                           (:symbol v))))]
-                           (cond-> []
-                             (qu/binding-var? e-var) (conj e-var)
-                             (qu/binding-var? v-var) (conj v-var)))))
-               (filter qu/binding-var?))
+                (mapcat
+                  (fn [p]
+                    (let [pat   (:pattern p)
+                          e-var (get-in pat [0 :symbol])
+                          v-var (when (>= (count pat) 3)
+                                  (let [v (nth pat 2)]
+                                    (when (instance? Variable v)
+                                      (:symbol v))))]
+                      (cond-> []
+                        (qu/binding-var? e-var) (conj e-var)
+                        (qu/binding-var? v-var) (conj v-var)))))
+                (filter qu/binding-var?))
               patterns)
         all-entity-vars      (into #{}
                                    (comp
-                                    (map #(get-in % [:pattern 0 :symbol]))
-                                    (filter qu/binding-var?))
+                                     (map #(get-in % [:pattern 0 :symbol]))
+                                     (filter qu/binding-var?))
                                    patterns)
         unreachable-entities (set/difference all-entity-vars reachable)
         unreachable-vars     (set/difference all-pattern-vars reachable)
         directly-rule-derived
         (reduce
-         (fn [derived clause]
-           (if (or (parsed-rule-expr? clause) (rule-clause? rules clause))
-             (let [args                (get-rule-args clause)
-                   rule-vars           (filterv qu/binding-var? args)
-                   has-reachable?      (some reachable rule-vars)
-                   unreachable-in-rule (filter unreachable-entities rule-vars)]
-               (if (and has-reachable? (seq unreachable-in-rule))
-                 (into derived unreachable-in-rule)
-                 derived))
-             derived))
-         #{} clauses)
+          (fn [derived clause]
+            (if (or (parsed-rule-expr? clause) (rule-clause? rules clause))
+              (let [args                (get-rule-args clause)
+                    rule-vars           (filterv qu/binding-var? args)
+                    has-reachable?      (some reachable rule-vars)
+                    unreachable-in-rule (filter unreachable-entities rule-vars)]
+                (if (and has-reachable? (seq unreachable-in-rule))
+                  (into derived unreachable-in-rule)
+                  derived))
+              derived))
+          #{} clauses)
         optimizable-set      (set optimizable-or-joins)
         or-join-derived
         (reduce
-         (fn [derived clause]
-           (if (or-join-clause? clause)
-             (if (optimizable-set clause)
-               derived
-               (let [or-vars           (get-or-join-vars clause)
-                     has-reachable?    (some reachable or-vars)
-                     unreachable-in-or (filter unreachable-vars or-vars)]
-                 (if (and has-reachable? (seq unreachable-in-or))
-                   (into derived unreachable-in-or)
-                   derived)))
-             derived))
-         directly-rule-derived clauses)
+          (fn [derived clause]
+            (if (or-join-clause? clause)
+              (if (optimizable-set clause)
+                derived
+                (let [or-vars           (get-or-join-vars clause)
+                      has-reachable?    (some reachable or-vars)
+                      unreachable-in-or (filter unreachable-vars or-vars)]
+                  (if (and has-reachable? (seq unreachable-in-or))
+                    (into derived unreachable-in-or)
+                    derived)))
+              derived))
+          directly-rule-derived clauses)
         indirectly-derived
         (loop [frontier or-join-derived
                derived  or-join-derived]
@@ -358,9 +360,9 @@
             derived
             (let [newly-derived (into #{}
                                       (comp
-                                       (mapcat ref-connected)
-                                       (filter unreachable-entities)
-                                       (remove derived))
+                                        (mapcat ref-connected)
+                                        (filter unreachable-entities)
+                                        (remove derived))
                                       frontier)]
               (recur newly-derived (into derived newly-derived)))))
         rule-only-indirectly
@@ -370,9 +372,9 @@
             derived
             (let [newly-derived (into #{}
                                       (comp
-                                       (mapcat ref-connected)
-                                       (filter unreachable-entities)
-                                       (remove derived))
+                                        (mapcat ref-connected)
+                                        (filter unreachable-entities)
+                                        (remove derived))
                                       frontier)]
               (recur newly-derived (into derived newly-derived)))))]
     {:rule-derived (when (seq rule-only-indirectly) rule-only-indirectly)
@@ -602,28 +604,29 @@
                                      #{} rels)
         pattern-entity-vars  (into #{}
                                    (comp
-                                    (filter vector?)
-                                    (map first)
-                                    (filter qu/binding-var?))
+                                     (filter vector?)
+                                     (map first)
+                                     (filter qu/binding-var?))
                                    opt-clauses)
         will-be-bound        (into input-bound pattern-entity-vars)
         base-graphs          (into {}
                                    (comp
-                                    (map remove-src)
-                                    (map #(resolve-lookup-refs deps sources %))
-                                    (map #(make-nodes deps %)))
+                                     (map remove-src)
+                                     (map #(resolve-lookup-refs deps sources %))
+                                     (map #(make-nodes deps %)))
                                    (group-by get-src opt-clauses))
         {:keys [graph unlinked]}
         (reduce
-         (fn [{:keys [graph unlinked]} clause]
-           (let [src (get-or-join-source clause)]
-             (if-let [nodes (get graph src)]
-               (let [result (link-or-joins deps nodes will-be-bound [clause] src)]
-                 {:graph    (assoc graph src (:graph result))
-                  :unlinked (into unlinked (:unlinked result))})
-               {:graph graph :unlinked (conj unlinked clause)})))
-         {:graph base-graphs :unlinked []}
-         optimizable-or-joins)]
+          (fn [{:keys [graph unlinked]} clause]
+            (let [src (get-or-join-source clause)]
+              (if-let [nodes (get graph src)]
+                (let [result (link-or-joins
+                               deps nodes will-be-bound [clause] src)]
+                  {:graph    (assoc graph src (:graph result))
+                   :unlinked (into unlinked (:unlinked result))})
+                {:graph graph :unlinked (conj unlinked clause)})))
+          {:graph base-graphs :unlinked []}
+          optimizable-or-joins)]
     (-> context
         (assoc :graph graph)
         (update :late-clauses into unlinked)

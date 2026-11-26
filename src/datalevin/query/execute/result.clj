@@ -182,10 +182,13 @@
      (let [symbols (:symbols return-map)
            idxs    (range 0 (count symbols))
            get-i   (tuple-get (first tuples))
-           rows    (mapv (fn [tuple]
-                           (persistent!
-                             (reduce (fn [m i] (assoc! m (nth symbols i) (get-i tuple i)))
-                                     (transient {}) idxs))) tuples)
+           rows
+           (mapv
+             (fn [tuple]
+               (persistent!
+                 (reduce
+                   (fn [m i] (assoc! m (nth symbols i) (get-i tuple i)))
+                   (transient {}) idxs))) tuples)
            options (assoc (or set-options {}) :initial-capacity (count rows))]
        ;; Return-map shaping must retain the query's key semantics too, including
        ;; decimal scale and signed zero, rather than applying Clojure set equality.
@@ -202,11 +205,12 @@
 
 (defn pull
   [find-elements context resultset]
-  (let [resolved (for [find find-elements]
-                   (when (dp/pull? find)
-                     (let [db      (qagg/-context-resolve (:source find) context)
-                           pattern (qagg/-context-resolve (:pattern find) context)]
-                       (dpa/parse-opts db pattern))))]
+  (let [resolved
+        (for [find find-elements]
+          (when (dp/pull? find)
+            (let [db      (qagg/-context-resolve (:source find) context)
+                  pattern (qagg/-context-resolve (:pattern find) context)]
+              (dpa/parse-opts db pattern))))]
     (for [tuple resultset]
       (mapv
         (fn [parsed-opts el]
@@ -239,7 +243,8 @@
               {:context context :result result})
      (do
        (result-explain context)
-       (when qplan/*explain* (vswap! qplan/*explain* assoc :result result)))))
+       (when qplan/*explain*
+         (vswap! qplan/*explain* assoc :result result)))))
   ([{:keys [graph result-set plan opt-clauses late-clauses run?
             access-plans preferred-access-plan property-memo
             deferred-base-samples attribute-group-planning
@@ -247,15 +252,16 @@
             explain-actual-result-size keyed-group-reduction
             terminal-result-collection unique-group-aggregation
             fused-aggregation-plan fused-aggregation-fallback]
-     :as context}]
+     :as   context}]
    (when qplan/*explain*
      (let [{:keys [^long planning-time ^long parsing-time ^long building-time]}
            @qplan/*explain*
-           memo-summary (some-> property-memo qo/property-memo-summary)
+           memo-summary     (some-> property-memo qo/property-memo-summary)
            selected-summary (if fused-aggregation-plan
                               {:kind :fused-aggregate}
                               (:selected memo-summary))
-           runtime-post-top-k (:post-top-k-enrichment @qplan/*explain*)
+           runtime-post-top-k
+           (:post-top-k-enrichment @qplan/*explain*)
            conventional-cost
            (some #(when (= :conventional (:kind %)) (:cost %))
                  (:alternatives memo-summary))
@@ -274,26 +280,29 @@
                                       [(:out (last steps))
                                        :tuples-count]))))
                    e)) plan))
-           explained-plan (or fused-aggregation-plan access-path-execution conventional-plan)
+           explained-plan   (or fused-aggregation-plan
+                                access-path-execution
+                                conventional-plan)
            executed-summary
            (cond
-             (not run?) {:kind :not-run}
+             (not run?)             {:kind :not-run}
              fused-aggregation-plan {:kind :fused-aggregate}
              access-path-execution
              (cond-> selected-summary
                (:fallback access-path-execution)
                (assoc :fallback (:fallback access-path-execution)))
-             selected-summary selected-summary
-             :else {:kind :conventional})
-           et  (double (/ (- ^long (System/nanoTime)
-                             (+ ^long qplan/*start-time* planning-time
-                                parsing-time building-time))
-                          1000000))
-           bt  (double (/ building-time 1000000))
-           plt (double (/ planning-time 1000000))
-           pat (double (/ parsing-time 1000000))
-           ppt (double (/ (+ parsing-time building-time planning-time)
-                          1000000))]
+             selected-summary       selected-summary
+             :else                  {:kind :conventional})
+           et
+           (double (/ (- ^long (System/nanoTime)
+                         (+ ^long qplan/*start-time* planning-time
+                            parsing-time building-time))
+                      1000000))
+           bt               (double (/ building-time 1000000))
+           plt              (double (/ planning-time 1000000))
+           pat              (double (/ parsing-time 1000000))
+           ppt
+           (double (/ (+ parsing-time building-time planning-time) 1000000))]
        (vswap! qplan/*explain* assoc
                :actual-result-size (or explain-actual-result-size
                                        (count result-set))
@@ -316,7 +325,7 @@
                :post-top-k-enrichment (or runtime-post-top-k
                                           post-top-k-enrichment)
                :aggregate-enrichment (or (:aggregate-enrichment @qplan/*explain*)
-                                          (:summary aggregate-enrichment))
+                                         (:summary aggregate-enrichment))
                :keyed-group-reduction keyed-group-reduction
                :terminal-result-collection terminal-result-collection
                :unique-group-aggregation unique-group-aggregation
@@ -419,7 +428,8 @@
   ([find-vars order] (prepare-order find-vars order nil))
   ([find-vars order {:keys [check! return-map]}]
    (let [get-column (if return-map
-                      (fn [row i] (get row (nth (:symbols return-map) i))) get)
+                      (fn [row i] (get row (nth (:symbols return-map) i)))
+                      get)
          vector-cmp (delay (order-comps get-column find-vars order check!))
          array-cmp  (delay (order-comps typed-aget find-vars order check!))]
      (fn [result limit offset]

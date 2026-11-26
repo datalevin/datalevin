@@ -99,7 +99,8 @@
                       (or unique?
                           (<= (long (db/-count source [nil attr nil]))
                               max-producer-rows))
-                      (conj (assoc pattern :from (canon value) :to (canon entity)
+                      (conj (assoc pattern :from (canon value)
+                                   :to (canon entity)
                                    :direction :ave)))))
                 patterns)
         edges (group-by :from edges)
@@ -107,7 +108,7 @@
     (loop [pending [[start []]] seen #{start} result []]
       (if (or (empty? pending) (<= max-paths (count result)))
         result
-        (let [[v path] (first pending)
+        (let [[v path]   (first pending)
               next-edges (when (< (count path) max-path-length)
                            (->> (get edges v)
                                 (remove #(seen (:to %)))
@@ -119,11 +120,12 @@
                  (into seen (map first next-paths))
                  (into result next-paths)))))))
 
-(defn- first-bound-index [trace var]
+(defn- first-bound-index
+  [trace var]
   (first (keep-indexed
            (fn [i node]
-             (when (some? (qplan/find-index var
-                                           (some-> node :steps last :cols))) i))
+             (when (some? (qplan/find-index
+                            var (some-> node :steps last :cols))) i))
            trace)))
 
 (defn candidates
@@ -131,43 +133,52 @@
   in the baseline plan. This discovery performs no domain materialization."
   [context]
   (let [patterns (patterns context)]
-    (->> (for [[src ps] (group-by :src patterns)
-               :let [classes (equality-classes ps)]
-               trace (get-in context [:plan src])
-               anchor ps
-               :when (not (qu/binding-var? (:value anchor)))
-               :let [anchor-idx (first-bound-index trace (:entity anchor))]
-               :when (and anchor-idx (< 1 (long anchor-idx)))
+    (->> (for [[src ps]   (group-by :src patterns)
+               :let       [classes (equality-classes ps)]
+               trace      (get-in context [:plan src])
+               anchor     ps
+               :when      (not (qu/binding-var? (:value anchor)))
+               :let       [anchor-idx (first-bound-index trace (:entity anchor))]
+               :when      (and anchor-idx (< 1 (long anchor-idx)))
                [key path] (paths-from ps classes (:entity anchor))
-               target ps
-               :when (and (qu/binding-var? (:value target))
-                          (= key (representative classes (:value target)))
-                          (= (:value-type target)
-                             (if (= :ave (:direction (peek path)))
-                               :db.type/long (:value-type (peek path)))))
-               :let [idx (first-bound-index trace (:value target))]
-               :when (and idx (< (inc (long idx)) (long anchor-idx))
-                          (= idx (first-bound-index trace (:entity target))))
-               :let [idx (long idx)
-                     anchor-idx (long anchor-idx)
-                     rows (long (or (:size (nth trace idx)) 0))
-                     before (final-plan-cost (subvec (vec trace) 0 (inc idx)))
-                     downstream (- (double (final-plan-cost
-                                             (subvec (vec trace) 0 anchor-idx)))
-                                   (double before))
-                     expansion (long (reduce max 0 (map #(long (or (:size %) 0))
-                                                        (subvec (vec trace)
-                                                                (inc idx) anchor-idx))))]
-               :when (and (<= min-consumer-rows rows)
-                          (< rows expansion)
-                          (< (* rows (double c/magic-cost-pred) 4.0)
-                             downstream))]
-           {:anchor anchor :target target :path path :input-rows rows
+               target     ps
+               :when      (and (qu/binding-var? (:value target))
+                               (= key (representative classes (:value target)))
+                               (= (:value-type target)
+                                  (if (= :ave (:direction (peek path)))
+                                    :db.type/long (:value-type (peek path)))))
+               :let       [idx (first-bound-index trace (:value target))]
+               :when      (and idx
+                               (< (inc (long idx)) (long anchor-idx))
+                               (= idx
+                                  (first-bound-index trace (:entity target))))
+               :let       [idx (long idx)
+                           anchor-idx (long anchor-idx)
+                           rows (long (or (:size (nth trace idx)) 0))
+                           before
+                           (final-plan-cost (subvec (vec trace) 0 (inc idx)))
+                           downstream
+                           (- (double (final-plan-cost
+                                        (subvec (vec trace) 0 anchor-idx)))
+                              (double before))
+                           expansion
+                           (long (reduce max
+                                         0
+                                         (map
+                                           #(long (or (:size %) 0))
+                                           (subvec (vec trace)
+                                                   (inc idx) anchor-idx))))]
+               :when      (and (<= min-consumer-rows rows)
+                               (< rows expansion)
+                               (< (* rows (double c/magic-cost-pred) 4.0)
+                                  downstream))]
+           {:anchor          anchor :target target :path path :input-rows rows
             :downstream-cost downstream
-            :equality-vars (vec (sort (get classes (:value target)
-                                          #{(:value target)})))})
+            :equality-vars   (vec (sort (get classes (:value target)
+                                             #{(:value target)})))})
          ;; Prefer a short proof over exploring a longer route through facts.
-         (sort-by (juxt #(count (:path %)) #(- (double (:downstream-cost %))))))))
+         (sort-by (juxt #(count (:path %))
+                        #(- (double (:downstream-cost %))))))))
 
 (defn- bounded-values
   [source direction attr inputs budget]
@@ -178,12 +189,13 @@
           (when (and (< rows budget) (index-value? input)
                      (or (= direction :ave)
                          (and (int? input) (not (neg? (long input))))))
-            (let [limit (inc (min max-domain-size (- budget rows)))
+            (let [limit  (inc (min max-domain-size (- budget rows)))
                   datoms (if (= direction :ave)
                            (db/-datoms source :ave attr input nil limit)
                            (db/-datoms source :eav input attr nil limit))
-                  n (count datoms)
-                  values (into values (map (if (= direction :ave) :e :v)) datoms)]
+                  n      (count datoms)
+                  values
+                  (into values (map (if (= direction :ave) :e :v)) datoms)]
               (when (and (< n limit) (<= (count values) max-domain-size)
                          (every? index-value? values))
                 (recur (next inputs) values (+ rows n) (inc probes))))))
@@ -196,8 +208,8 @@
   (let [{:keys [source attr value]} anchor]
     (when-let [seed (bounded-values source :ave attr [value] max-producer-rows)]
       (loop [values (:values seed) steps path rows (long (:rows seed))
-             cost (+ (double (estimate-link-cost (:probes seed) (:rows seed)))
-                     (materialized-output-cost (:rows seed) 1))
+             cost   (+ (double (estimate-link-cost (:probes seed) (:rows seed)))
+                       (materialized-output-cost (:rows seed) 1))
              stages [(assoc (dissoc seed :values) :pattern (:form anchor))]]
         (if-let [{:keys [direction attr form]} (first steps)]
           (when-let [result (bounded-values source direction attr values
@@ -215,16 +227,20 @@
   Counts select an alternative; only complete index reads establish its domain."
   [{:keys [target values producer-cost downstream-cost input-rows]}]
   (let [{:keys [source attr]} target
-        producer-cost (double producer-cost)
-        downstream-cost (double downstream-cost)
-        input-rows (long input-rows)
-        total (long (db/-count source [nil attr nil]))
-        matched (reduce (fn [^long n value]
-                          (+ n (long (db/-count source [nil attr value]))))
-                        0 values)
-        fraction (if (pos? total) (min 1.0 (/ (double matched) total)) 1.0)
-        saving (* downstream-cost (- 1.0 fraction))
-        cost (+ producer-cost (* input-rows (double c/magic-cost-pred)))]
+        producer-cost         (double producer-cost)
+        downstream-cost       (double downstream-cost)
+        input-rows            (long input-rows)
+        total                 (long (db/-count source [nil attr nil]))
+        matched
+        (reduce (fn [^long n value]
+                  (+ n (long (db/-count source [nil attr value]))))
+                0 values)
+        fraction              (if (pos? total)
+                                (min 1.0 (/ (double matched) total))
+                                1.0)
+        saving                (* downstream-cost (- 1.0 fraction))
+        cost                  (+ producer-cost
+                                 (* input-rows (double c/magic-cost-pred)))]
     (< (* 2.0 cost) saving)))
 
 (defn restrict-context

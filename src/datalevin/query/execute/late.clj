@@ -123,15 +123,16 @@
    (sort-late-clauses initial-bound rules clauses {}))
   ([initial-bound rules clauses sources]
    (let [entries (mapv #(assoc (bound-field-deps sources %) :clause %) clauses)
-         entries (if (::rule-clause/required-heads? (meta rules))
-                   (mapv (fn [{:keys [clause] :as entry}]
-                           (cond-> entry
-                             (pos? (rule-clause/required-count
-                                     (get rules (rule-clause/rule-head clause))))
-                             (assoc :requires (rule-clause/required-rule-vars
-                                                {:rules rules} clause))))
-                         entries)
-                   entries)]
+         entries
+         (if (::rule-clause/required-heads? (meta rules))
+           (mapv (fn [{:keys [clause] :as entry}]
+                   (cond-> entry
+                     (pos? (rule-clause/required-count
+                             (get rules (rule-clause/rule-head clause))))
+                     (assoc :requires (rule-clause/required-rule-vars
+                                        {:rules rules} clause))))
+                 entries)
+           entries)]
      (loop [bound initial-bound
             todo  entries
             acc   []]
@@ -166,8 +167,9 @@
 (defn sort-planned-late-clauses
   [{:keys [late-clauses rules] :as context}]
   (if (seq late-clauses)
-    (let [bound (planned-bound-vars context)
-          clauses (sort-late-clauses bound rules late-clauses (:sources context))
+    (let [bound    (planned-bound-vars context)
+          clauses  (sort-late-clauses
+                     bound rules late-clauses (:sources context))
           prefixes (:range-proven-prefixes context)]
       (assoc context :late-clauses
              (if (seq prefixes)
@@ -216,13 +218,13 @@
 
 (defn- branch-indexed-producer
   [branch default-source]
-  (let [clauses   (branch-clauses branch)
-        producers (keep-indexed
-                    (fn [idx clause]
-                      (when-let [producer
-                                 (data-pattern-parts clause default-source)]
-                        (assoc producer :idx idx)))
-                    clauses)]
+  (let [clauses (branch-clauses branch)
+        producers
+        (keep-indexed
+          (fn [idx clause]
+            (when-let [producer (data-pattern-parts clause default-source)]
+              (assoc producer :idx idx)))
+          clauses)]
     (when (= 1 (count producers))
       (let [{:keys [idx] :as producer} (first producers)]
         (when (every? constant-ground-binding?
@@ -303,7 +305,8 @@
   (cond
     (qu/binding-var? term)
     (when-let [{:keys [attrs tuples]}
-               (some #(when (contains? (:attrs %) term) %) (:rels context))]
+               (some #(when (contains? (:attrs %) term) %)
+                     (:rels context))]
       (let [n (.size ^List tuples)]
         (if (<= n late-or-join-exact-count-limit)
           (let [values (into #{}
@@ -317,6 +320,7 @@
           {:probes n})))
 
     (or (nil? term) (= '_ term) (qu/placeholder? term)) nil
+
     :else {:probes 1 :values #{term}}))
 
 (defn- late-indexed-side-fanout
@@ -328,20 +332,20 @@
           {:fanout
            (reduce
              (fn [^long total value]
-               (let [pattern (if (identical? side :entity)
-                               [value attr nil]
-                               [nil attr value])
-                     resolved (qresolve/resolve-pattern-lookup-refs source
-                                                                    pattern)]
+               (let [pattern  (if (identical? side :entity)
+                                [value attr nil]
+                                [nil attr value])
+                     resolved (qresolve/resolve-pattern-lookup-refs
+                                source pattern)]
                  (saturating-add total (long (db/-count source resolved)))))
              0 values)
            :confidence :counted}
           (let [scan-count (long (db/-count source [nil attr nil]))
-                estimated (long
-                            (Math/ceil
-                              (* (double probes)
-                                 (double c/magic-link-ratio))))]
-            {:fanout (min scan-count estimated)
+                estimated  (long
+                             (Math/ceil
+                               (* (double probes)
+                                  (double c/magic-link-ratio))))]
+            {:fanout     (min scan-count estimated)
              :confidence :heuristic}))
         ;; Planning must not surface lookup-ref or storage errors from a clause
         ;; that normal source-order execution may never reach.
@@ -354,15 +358,15 @@
     (if (contains? m key)
       (get m key)
       (let [{:keys [fanout confidence]}
-            (late-indexed-side-fanout source attr side
-                                      {:probes probes :values values})
+            (late-indexed-side-fanout
+              source attr side {:probes probes :values values})
             result (when (some? fanout)
                      {:side       side
                       :probes     probes
                       :fanout     (long fanout)
                       :confidence confidence
-                      :cost       (indexed-producer-cost probes
-                                                         (long fanout))})]
+                      :cost       (indexed-producer-cost
+                                    probes (long fanout))})]
         (vswap! cache assoc key result)
         result))))
 
@@ -377,16 +381,17 @@
   [estimates]
   (let [all-counted? (every? #(identical? :counted (:confidence %))
                              estimates)]
-    (mapv (fn [{:keys [probes cost] :as estimate}]
-            (assoc estimate :rank-cost
-                   (if all-counted?
-                     cost
-                     (let [fanout (long
-                                    (Math/ceil
-                                      (* (double probes)
-                                         (double c/magic-link-ratio))))]
-                       (indexed-producer-cost probes fanout)))))
-          estimates)))
+    (mapv
+      (fn [{:keys [probes cost] :as estimate}]
+        (assoc estimate :rank-cost
+               (if all-counted?
+                 cost
+                 (let [fanout (long
+                                (Math/ceil
+                                  (* (double probes)
+                                     (double c/magic-link-ratio))))]
+                   (indexed-producer-cost probes fanout)))))
+      estimates)))
 
 (defn- late-branch-pattern-estimate
   [context cache idx clause]
@@ -540,8 +545,8 @@
   [context pending current-entity idx clause]
   (when-let [{:keys [source entity attr value] :as producer}
              (data-pattern-parts clause '$)]
-    (let [bound      (qresolve/bound-vars context)
-          source-db  (get (:sources context) source)
+    (let [bound       (qresolve/bound-vars context)
+          source-db   (get (:sources context) source)
           schema      (when source-db (db/-schema source-db))
           attr-schema (get schema attr)]
       (when (and (= entity current-entity)
@@ -555,11 +560,12 @@
                  (not (identical? :db.cardinality/many
                                   (:db/cardinality attr-schema)))
                  (not (query-result-var? context value)))
-        (let [uses       (keep-indexed
-                           (fn [i candidate]
-                             (when (contains? (qu/collect-vars candidate) value)
-                               i))
-                           pending)
+        (let [uses
+              (keep-indexed
+                (fn [i candidate]
+                  (when (contains? (qu/collect-vars candidate) value)
+                    i))
+                pending)
               pred-idxs  (remove #{idx} uses)
               boundaries (mapv
                            (fn [i]
@@ -582,10 +588,10 @@
                      :source-db         source-db
                      :pattern-clause    clause
                      :predicate-clauses (mapv #(nth pending %)
-                                               predicate-idxs)
+                                              predicate-idxs)
                      :selected-idxs     selected-idxs
                      :selected-clauses  (mapv #(nth pending %)
-                                               selected-idxs)
+                                              selected-idxs)
                      :range             [(:endpoint (first lower))
                                          (:endpoint (first upper))]))))))))
 
@@ -624,7 +630,8 @@
           values (context-bound-values context value)]
       (when (and source
                  (db/-searchable? source)
-                 (not (get-in (db/-schema source) [(:attr producer) :db/noindex]))
+                 (not (get-in (db/-schema source)
+                              [(:attr producer) :db/noindex]))
                  (not (contains? bound entity))
                  (contains? bound value)
                  (some? values))
@@ -641,8 +648,7 @@
                 (let [values (context-bound-values context (:value producer))]
                   {:probes (saturating-add probes (long (count values)))
                    :output (saturating-add
-                             output
-                             (indexed-fanout source-db attr values))}))
+                             output (indexed-fanout source-db attr values))}))
               {:probes 0 :output 0}
               producers)]
         (assoc union

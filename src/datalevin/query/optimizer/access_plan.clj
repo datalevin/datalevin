@@ -42,7 +42,8 @@
   (:import
    [java.util List]
    [datalevin.db DB]
-   [datalevin.parser Constant Function Or Variable Pattern Predicate Not RuleExpr]
+   [datalevin.parser Constant Function Or Variable Pattern Predicate Not
+    RuleExpr]
    [org.eclipse.collections.impl.list.mutable FastList]))
 
 (declare access-clause-deps access-clause-ready?)
@@ -130,8 +131,9 @@
 
 (defn- order-correlated-bindings
   [db parsed-q inputs {:keys [expr]}]
-  (let [context (qresolve/resolve-ins (qplan/make-context parsed-q false) inputs)
-        required   (set (:requires expr))
+  (let [context     (qresolve/resolve-ins
+                      (qplan/make-context parsed-q false) inputs)
+        required    (set (:requires expr))
         input-bound (set (qresolve/bound-vars context))
         candidates
         (into []
@@ -139,12 +141,13 @@
                 (fn [i clause]
                   (let [orig-clause (nth (:qorig-where parsed-q) i)]
                     (when-not
-                      (or (contains? (:covers expr) clause)
-                          (contains? (:covered-originals expr) orig-clause))
+                        (or (contains? (:covers expr) clause)
+                            (contains? (:covered-originals expr) orig-clause))
                       (let [pattern
                             (access-join-candidate
                               db (:source expr) #{} i clause)
-                            deps (access-clause-deps (:sources context) orig-clause)
+                            deps
+                            (access-clause-deps (:sources context) orig-clause)
                             vars (set/union
                                    (set (:requires deps))
                                    (set (:requires-any deps))
@@ -344,7 +347,8 @@
   [parsed-q context step joins stages]
   (let [bound   (qresolve/bound-vars context)
         entries (order-access-residuals
-                  (:sources context) bound (access-residual-entries parsed-q step joins))]
+                  (:sources context) bound
+                  (access-residual-entries parsed-q step joins))]
     (reduce
       (fn [[context stages] {:keys [clause-idx clause orig-clause]}]
         (let [before   (sample-context-size (:rels context))
@@ -369,8 +373,9 @@
   [parsed-q context step joins]
   (let [bound   (qresolve/bound-vars context)
         entries (order-access-residuals
-                  (:sources context) bound (access-residual-entries parsed-q step joins))]
-    (loop [bound bound
+                  (:sources context) bound
+                  (access-residual-entries parsed-q step joins))]
+    (loop [bound   bound
            entries entries]
       (if-let [{:keys [clause provides] :as entry} (first entries)]
         (and (access-clause-ready? bound entry)
@@ -402,27 +407,27 @@
          {:keys [attr entity-var value-var value entity-bound? value-bound?
                  constant-value?]}
          ^long cap]
-  (let [attrs       (:attrs relation)
+  (let [attrs        (:attrs relation)
         ^List tuples (:tuples relation)
-        entity-idx  (get attrs entity-var)
-        value-idx   (get attrs value-var)
-        store       (.-store db)
+        entity-idx   (get attrs entity-var)
+        value-idx    (get attrs value-var)
+        store        (.-store db)
         count-tuple
         (cond
           (and entity-bound? value-bound? entity-idx value-idx)
           (fn [^objects tuple]
-            (let [entity (resolved-bound-entity db
-                                                (aget tuple (long entity-idx)))
-                  value  (resolved-bound-value db attr
-                                               (aget tuple (long value-idx)))]
+            (let [entity (resolved-bound-entity
+                           db (aget tuple (long entity-idx)))
+                  value  (resolved-bound-value
+                           db attr (aget tuple (long value-idx)))]
               (if (and entity (some? value))
                 (if (db/-populated? db :eav entity attr value) 1 0)
                 0)))
 
           (and entity-bound? constant-value? entity-idx)
           (fn [^objects tuple]
-            (let [entity (resolved-bound-entity db
-                                                (aget tuple (long entity-idx)))
+            (let [entity (resolved-bound-entity
+                           db (aget tuple (long entity-idx)))
                   value  (resolved-bound-value db attr value)]
               (if (and entity (some? value))
                 (if (db/-populated? db :eav entity attr value) 1 0)
@@ -723,15 +728,13 @@
      :stages        []}))
 
 (defn- adjusted-access-yield
-  ^double
-  [^long sample-rows ^long sample-output]
+  ^double [^long sample-rows ^long sample-output]
   (if (zero? sample-rows)
     0.0
     (adjusted-scan-ratio sample-rows sample-output)))
 
 (defn- unsampled-access-yield
-  ^double
-  [parsed-q step joins ^long range-rows]
+  ^double [parsed-q step joins ^long range-rows]
   (let [^double join-yield
         (reduce
           (fn [^double yield join]
@@ -749,8 +752,7 @@
                  (double residual-count)))))
 
 (defn- access-candidate-budget
-  ^long
-  [^long required-count ^long range-rows ^double yield]
+  ^long [^long required-count ^long range-rows ^double yield]
   (if (or (zero? range-rows) (zero? yield))
     0
     (min range-rows
@@ -758,11 +760,12 @@
                   (estimate-round (/ (double required-count) yield)))))))
 
 (defn- proportional-scan-rows
-  ^long
-  [^long candidate-rows ^long range-rows ^long scan-rows]
+  ^long [^long candidate-rows ^long range-rows ^long scan-rows]
   (cond
-    (or (zero? candidate-rows) (zero? range-rows) (zero? scan-rows)) 0
-    (<= range-rows candidate-rows) scan-rows
+    (or (zero? candidate-rows) (zero? range-rows) (zero? scan-rows))
+    0
+    (<= range-rows candidate-rows)
+    scan-rows
     :else
     (min scan-rows
          (max 1
@@ -828,11 +831,11 @@
 
 (defn- access-remaining-budget
   [sample-rows candidate-budget range-rows point-scan-rows scan-rows reusable?]
-  (let [reused-rows (long (if reusable? sample-rows 0))
-        candidate-remaining (- (long candidate-budget) reused-rows)
-        range-remaining (- (long range-rows) reused-rows)
+  (let [reused-rows          (long (if reusable? sample-rows 0))
+        candidate-remaining  (- (long candidate-budget) reused-rows)
+        range-remaining      (- (long range-rows) reused-rows)
         point-scan-remaining (- (long point-scan-rows) reused-rows)
-        scan-remaining (- (long scan-rows) reused-rows)]
+        scan-remaining       (- (long scan-rows) reused-rows)]
     {:reused-rows          reused-rows
      :remaining-candidates (if (pos? candidate-remaining)
                              candidate-remaining
@@ -877,7 +880,7 @@
 (defn- adjust-access-plan
   [db parsed-q inputs
    {:keys [step path demand work estimate sample-cost-budget join-candidates]
-    :as plan}]
+    :as   plan}]
   (if step
     (let [range-rows      (qaccess/estimate-range-rows estimate)
           scan-rows       (qaccess/estimate-scan-rows estimate)
@@ -947,33 +950,34 @@
                                  range-rows remaining-point-scan
                                  point-output-rows remaining-scan output-rows
                                  stages)
-          estimate        (assoc estimate
-                                 :rows point-output-rows
-                                 :range-rows range-rows
-                                 :scan-rows scan-rows
-                                 :output-rows output-rows
-                                 :point-scan-rows point-scan-rows
-                                 :point-output-rows point-output-rows
-                                 :cost selection-cost
-                                 :point-cost point-cost
-                                 :upper-cost upper-cost
-                                 :confidence (cond
-                                               aborted? :bounded-sample
-                                               sample?  :sampled
-                                               :else
-                                               (or (:confidence estimate) :low))
-                                 :sample-rows sample-rows
-                                 :sample-output sample-output
-                                 :planning-sample-cost sample-cost
-                                 :sampling-abort abort
-                                 :reused-candidates reused-rows
-                                 :remaining-candidates remaining-candidates
-                                 :remaining-range remaining-range
-                                 :remaining-scan-rows remaining-scan
-                                 :remaining-point-scan-rows
-                                 remaining-point-scan
-                                 :yield yield
-                                 :join-stages stages)
+          estimate
+          (assoc estimate
+                 :rows point-output-rows
+                 :range-rows range-rows
+                 :scan-rows scan-rows
+                 :output-rows output-rows
+                 :point-scan-rows point-scan-rows
+                 :point-output-rows point-output-rows
+                 :cost selection-cost
+                 :point-cost point-cost
+                 :upper-cost upper-cost
+                 :confidence (cond
+                               aborted? :bounded-sample
+                               sample?  :sampled
+                               :else
+                               (or (:confidence estimate) :low))
+                 :sample-rows sample-rows
+                 :sample-output sample-output
+                 :planning-sample-cost sample-cost
+                 :sampling-abort abort
+                 :reused-candidates reused-rows
+                 :remaining-candidates remaining-candidates
+                 :remaining-range remaining-range
+                 :remaining-scan-rows remaining-scan
+                 :remaining-point-scan-rows
+                 remaining-point-scan
+                 :yield yield
+                 :join-stages stages)
           work
           (cond->
               (assoc work :max-candidates candidate-budget)

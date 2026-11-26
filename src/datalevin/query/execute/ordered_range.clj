@@ -32,43 +32,54 @@
    [java.util.concurrent.atomic AtomicReference]
    [org.eclipse.collections.impl.list.mutable FastList]))
 
-(defn- input-reader [indexes term]
+(defn- input-reader
+  [indexes term]
   (if (instance? Constant term)
     (constantly (:value term))
     (when-some [idx (get indexes (if (instance? DefaultSrc term)
-                                  '$ (:symbol term)))]
+                                   '$ (:symbol term)))]
       #(nth % idx))))
 
-(defn- range-shape [parsed-q]
-  (let [{:keys [qin qfind qwhere qorder qlimit qwith qhaving qreturn-map]} parsed-q
-        indexes (into {} (map-indexed #(vector (:symbol (:variable %2)) %1)) qin)
-        patterns (filterv #(instance? Pattern %) qwhere)
-        pattern (first (filter #(= (first qorder)
-                                   (get-in % [:pattern 2 :symbol])) patterns))
-        fields (filterv #(not= pattern %) patterns)
-        pred    (first (filter #(instance? Predicate %) qwhere))
+(defn- range-shape
+  [parsed-q]
+  (let [{:keys [qin qfind qwhere qorder qlimit qwith qhaving qreturn-map]}
+        parsed-q
+
+        indexes
+        (into {} (map-indexed #(vector (:symbol (:variable %2)) %1)) qin)
+        patterns            (filterv #(instance? Pattern %) qwhere)
+        pattern             (first (filter #(= (first qorder)
+                                               (get-in % [:pattern 2 :symbol]))
+                                           patterns))
+        fields              (filterv #(not= pattern %) patterns)
+        pred                (first (filter #(instance? Predicate %) qwhere))
         [entity attr value] (:pattern pattern)
-        [lhs rhs] (:args pred)
-        op      (get-in pred [:fn :symbol])
-        direction (second qorder)
-        value-left? (= lhs value)
-        bound   (if value-left? rhs lhs)
-        start   (input-reader indexes bound)
-        forward? (if value-left? (#{'> '>=} op) (#{'< '<=} op))
-        reverse? (if value-left? (#{'< '<=} op) (#{'> '>=} op))
-        elements (dp/find-elements qfind)
-        field-vars (mapv #(get-in % [:pattern 2 :symbol]) fields)
-        columns (zipmap (into [(:symbol entity) (:symbol value)] field-vars)
-                        (range))
-        projection (mapv #(get columns (:symbol (if (dp/pull? %) (:variable %) %)))
-                         elements)
-        pulls (keep-indexed
-                (fn [idx element]
-                  (when (dp/pull? element)
-                    {:index idx
-                     :source (input-reader indexes (:source element))
-                     :pattern (input-reader indexes (:pattern element))}))
-                elements)]
+        [lhs rhs]           (:args pred)
+        op                  (get-in pred [:fn :symbol])
+        direction           (second qorder)
+        value-left?         (= lhs value)
+        bound               (if value-left? rhs lhs)
+        start               (input-reader indexes bound)
+        forward?            (if value-left? (#{'> '>=} op) (#{'< '<=} op))
+        reverse?            (if value-left? (#{'< '<=} op) (#{'> '>=} op))
+        elements            (dp/find-elements qfind)
+        field-vars          (mapv #(get-in % [:pattern 2 :symbol]) fields)
+        columns             (zipmap (into [(:symbol entity) (:symbol value)]
+                                          field-vars)
+                                    (range))
+        projection          (mapv
+                              #(get columns (:symbol (if (dp/pull? %)
+                                                       (:variable %)
+                                                       %)))
+                              elements)
+        pulls
+        (keep-indexed
+          (fn [idx element]
+            (when (dp/pull? element)
+              {:index   idx
+               :source  (input-reader indexes (:source element))
+               :pattern (input-reader indexes (:pattern element))}))
+          elements)]
     (when (and (instance? FindRel qfind)
                (every? #(instance? BindScalar %) qin)
                (instance? SrcVar (:variable (first qin)))
@@ -99,22 +110,28 @@
                (= (:symbol value) (first qorder))
                (or (and (= :asc direction) forward?)
                    (and (= :desc direction) reverse?))
-               (or (symbol? qlimit) (and (integer? qlimit) (pos? (long qlimit))))
+               (or (symbol? qlimit)
+                   (and (integer? qlimit) (pos? (long qlimit))))
                (nil? qwith) (empty? qhaving) (nil? qreturn-map)
                (every? #(or (instance? Variable %) (dp/pull? %)) elements)
                (every? some? projection)
                (every? #(and (:source %) (:pattern %)) pulls)
                ;; Ordering must refer to projected values, never pulled maps.
-               (every? (fn [sym]
-                         (some #(and (instance? Variable %) (= sym (:symbol %)))
-                               elements))
-                       (take-nth 2 qorder)))
-      {:attr (:value attr) :direction direction :start start
-       :strict? (boolean (#{'< '>} op))
-       :fields (mapv #(get-in % [:pattern 1 :value]) fields)
-       :projection projection :pulls (vec pulls)})))
+               (every?
+                 (fn [sym]
+                   (some #(and (instance? Variable %) (= sym (:symbol %)))
+                         elements))
+                 (take-nth 2 qorder)))
+      {:attr       (:value attr)
+       :direction  direction
+       :start      start
+       :strict?    (boolean (#{'< '>} op))
+       :fields     (mapv #(get-in % [:pattern 1 :value]) fields)
+       :projection projection
+       :pulls      (vec pulls)})))
 
-(defn- materialize [pulls inputs rows]
+(defn- materialize
+  [pulls inputs rows]
   (if (seq rows)
     (reduce
       (fn [rows {:keys [index source pattern]}]
@@ -126,16 +143,17 @@
 
 (deftype ^:private FieldLayout [schema attrs-v projection scan reader slots])
 
-(defn- field-layout [schema fields projection]
+(defn- field-layout
+  [schema fields projection]
   (when (every? #(and (some? (get-in schema [% :db/aid]))
-                     (not= :db.cardinality/many
-                           (get-in schema [% :db/cardinality])))
+                      (not= :db.cardinality/many
+                            (get-in schema [% :db/cardinality])))
                 fields)
-    (let [ordered (vec (sort-by #(get-in schema [% :db/aid]) fields))
+    (let [ordered        (vec (sort-by #(get-in schema [% :db/aid]) fields))
           ;; Field scans retain an ordinal beside [eid key] so the existing
           ;; EAV scan may sort by eid without changing the selected key order.
-          indexes (zipmap ordered (range 3 (+ 3 (count ordered))))
-          attrs-v (mapv #(vector % {:skip? false}) ordered)
+          indexes        (zipmap ordered (range 3 (+ 3 (count ordered))))
+          attrs-v        (mapv #(vector % {:skip? false}) ordered)
           eav-projection (mapv (fn [^long index]
                                  (if (< index 2)
                                    index
@@ -144,11 +162,11 @@
           ;; Direct transport encoding writes find-order columns from the key
           ;; and owned field buffers: -1 is the entity, -2 the ordered value,
           ;; and n >= 0 is the buffer index among the aid-sorted fields.
-          slots (mapv (fn [^long index]
-                        (cond (zero? index) -1
-                              (= 1 index)   -2
-                              :else         (- index 3)))
-                      eav-projection)]
+          slots          (mapv (fn [^long index]
+                                 (cond (zero? index) -1
+                                       (= 1 index)   -2
+                                       :else         (- index 3)))
+                               eav-projection)]
       (FieldLayout. schema attrs-v eav-projection
                     (storage/prepare-eav-scan-v-list schema attrs-v)
                     (storage/prepare-encoded-field-reader schema ordered)
@@ -176,12 +194,13 @@
             (recur))))
       (finally (access/close-cursor cursor)))))
 
-(defn- project-key-page [database ^FieldLayout layout ^List selected]
+(defn- project-key-page
+  [database ^FieldLayout layout ^List selected]
   (if (.isEmpty selected)
     #{}
-    (let [^List tuples (db/-eav-scan-v-list database selected 0 (.-attrs-v layout)
-                                         (.-scan layout))
-          n (.size selected)]
+    (let [^List tuples (db/-eav-scan-v-list
+                         database selected 0 (.-attrs-v layout) (.-scan layout))
+          n            (.size selected)]
       ;; Missing fields make these clauses filters. Let general execution
       ;; handle that case; this access path never refills its limited key page.
       (if (= n (count tuples))
@@ -202,18 +221,18 @@
   [parsed-q]
   (when-let [{:keys [attr direction start strict? projection pulls fields]}
              (range-shape parsed-q)]
-    (let [layout-cache (AtomicReference.)
+    (let [layout-cache  (AtomicReference.)
           path-template (ave/ordered-path nil attr direction nil)
-          find-vars (vec (dp/find-vars (:qfind parsed-q)))
-          order (result/prepare-order find-vars (:qorder parsed-q))
+          find-vars     (vec (dp/find-vars (:qfind parsed-q)))
+          order         (result/prepare-order find-vars (:qorder parsed-q))
           primary-index (.indexOf ^List find-vars (first (:qorder parsed-q)))
-          accepts? (if (= :asc direction)
-                     (if strict? pos? #(not (neg? (long %))))
-                     (if strict? neg? #(not (pos? (long %)))))]
+          accepts?      (if (= :asc direction)
+                          (if strict? pos? #(not (neg? (long %))))
+                          (if strict? neg? #(not (pos? (long %)))))]
       (fn [resolved-q inputs]
-        (let [database (first inputs)
-              start-value (start inputs)
-              schema (when (db/db? database) (db/-schema database))
+        (let [database            (first inputs)
+              start-value         (start inputs)
+              schema              (when (db/db? database) (db/-schema database))
               ^FieldLayout cached (.get layout-cache)
               ^FieldLayout layout
               (when schema
@@ -235,43 +254,50 @@
                    (#{:db.type/long :db.type/string :db.type/keyword
                       :db.type/symbol :db.type/float :db.type/double
                       :db.type/instant :db.type/uuid}
-                    (get-in (db/-schema database) [attr :db/valueType]))
+                     (get-in (db/-schema database) [attr :db/valueType]))
                    (some? start-value))
-            (let [demand (access/top-k-demand (:qorder resolved-q)
-                                             (:qoffset resolved-q)
-                                             (:qlimit resolved-q))
+            (let [demand     (access/top-k-demand (:qorder resolved-q)
+                                                  (:qoffset resolved-q)
+                                                  (:qlimit resolved-q))
                   window-end (long (:required-count demand))
-                  path (assoc-in path-template [:options :start-value] start-value)]
+                  path
+                  (assoc-in path-template [:options :start-value] start-value)]
               (if (seq fields)
                 (let [selected (select-key-page database path demand accepts?
                                                 start-value strict?)
-                      rows (project-key-page database layout selected)]
+                      rows     (project-key-page database layout selected)]
                   (if (or (identical? unsupported rows) (empty? pulls))
                     rows
                     (materialize pulls inputs rows)))
                 (let [cursor (access/open-access
                                path demand
-                               (access/access-work (min 1024 window-end)) database)]
+                               (access/access-work (min 1024 window-end))
+                               database)]
                   (try
                     (loop [rows #{}]
                       (timeout/assert-time-left)
                       (let [{:keys [tuples frontier exhausted?]}
                             (access/next-batch cursor)
-                            rows (reduce
-                                   (fn [rows ^objects tuple]
-                                     (if (accepts? (datom/compare-with-type
-                                                     (aget tuple 1) start-value))
-                                       (conj rows (mapv #(aget tuple (int %)) projection))
-                                       rows))
-                                   rows tuples)
-                            selected (when (or exhausted? (<= window-end (count rows)))
-                                       (order rows (:qlimit resolved-q)
-                                              (:qoffset resolved-q)))]
+                            rows
+                            (reduce
+                              (fn [rows ^objects tuple]
+                                (if (accepts? (datom/compare-with-type
+                                                (aget tuple 1) start-value))
+                                  (conj rows (mapv #(aget tuple (int %))
+                                                   projection))
+                                  rows))
+                              rows tuples)
+                            selected
+                            (when (or exhausted?
+                                      (<= window-end (count rows)))
+                              (order rows (:qlimit resolved-q)
+                                     (:qoffset resolved-q)))]
                         (if (or exhausted?
                                 (and selected (<= window-end (count rows))
                                      (access/frontier-satisfies?
                                        path demand frontier
-                                       {:primary-value (nth (peek selected) primary-index)})))
+                                       {:primary-value
+                                        (nth (peek selected) primary-index)})))
                           (if (seq pulls)
                             (materialize pulls inputs (vec selected))
                             selected)
@@ -302,19 +328,22 @@
   (when-let [{:keys [attr direction start strict? projection pulls fields]}
              (range-shape parsed-q)]
     (when (and (seq fields) (empty? pulls))
-      (let [layout-cache (AtomicReference.)
+      (let [layout-cache  (AtomicReference.)
             path-template (ave/ordered-path nil attr direction nil)
-            accepts? (if (= :asc direction)
-                       (if strict? pos? #(not (neg? (long %))))
-                       (if strict? neg? #(not (pos? (long %)))))]
+            accepts?      (if (= :asc direction)
+                            (if strict? pos? #(not (neg? (long %))))
+                            (if strict? neg? #(not (pos? (long %)))))]
         (fn [resolved-q inputs]
-          (let [database (first inputs)
+          (let [database    (first inputs)
                 start-value (start inputs)
+
                 ;; Encoded execution bypasses run-query's source refresh.
                 _ (when (and (db/db? database)
                              (not (db/pending-tx-cache? database)))
                     (storage/maybe-ensure-current! (.-store ^DB database)))
-                schema (when (db/db? database) (db/-schema database))
+
+                schema              (when (db/db? database)
+                                      (db/-schema database))
                 ^FieldLayout cached (.get layout-cache)
                 ^FieldLayout layout
                 (when schema
@@ -336,23 +365,25 @@
                      (#{:db.type/long :db.type/string :db.type/keyword
                         :db.type/symbol :db.type/float :db.type/double
                         :db.type/instant :db.type/uuid}
-                      (get-in schema [attr :db/valueType]))
+                       (get-in schema [attr :db/valueType]))
                      (some? start-value)
                      (some? (.-reader layout)))
               (let [demand (access/top-k-demand (:qorder resolved-q)
-                                               (:qoffset resolved-q)
-                                               (:qlimit resolved-q))
-                    path (assoc-in path-template [:options :start-value] start-value)
-                    selected (select-key-page database path demand accepts?
-                                              start-value strict?)]
+                                                (:qoffset resolved-q)
+                                                (:qlimit resolved-q))
+                    path
+                    (assoc-in path-template [:options :start-value] start-value)
+                    selected
+                    (select-key-page
+                      database path demand accepts? start-value strict?)]
                 (if (.isEmpty ^FastList selected)
                   (enc/read-result
                     (fn [^ByteBuffer out] (enc/start-tuple! out 0)))
-                  (let [store (.-store ^DB database)
+                  (let [store  (.-store ^DB database)
                         reader (.-reader layout)
-                        n (count selected)
-                        keys (object-array n)
-                        eids (object-array n)]
+                        n      (count selected)
+                        keys   (object-array n)
+                        eids   (object-array n)]
                     (dotimes [i n]
                       (let [tuple ^objects (.get ^FastList selected i)]
                         (aset keys i (aget tuple 1))

@@ -27,7 +27,8 @@
    [datalevin.storage Store]
    [java.util List]
    [java.util.concurrent.atomic AtomicReference]
-   [datalevin.parser BindScalar Constant DefaultSrc FindRel FindTuple Pattern SrcVar Variable]
+   [datalevin.parser BindScalar Constant DefaultSrc FindRel FindTuple Pattern
+    SrcVar Variable]
    [org.eclipse.collections.impl.list.mutable FastList]))
 
 (def point-lookup-projection-key
@@ -203,7 +204,8 @@
 (deftype ^:no-doc ProjectionLayout
   [schema attrs-v ^ints result-indexes scan encode])
 
-(defn- projection-layout [shape schema]
+(defn- projection-layout
+  [shape schema]
   (let [scan-projections (vec
                            (sort-by #(get-in schema [(:attr %) :db/aid])
                                     (:projections shape)))
@@ -216,7 +218,7 @@
         result-indexes   (int-array
                            (map #(get scan-indexes (:value %))
                                 (:projections shape)))
-        attrs-v         (mapv (fn [{:keys [attr]}] [attr {:skip? false}])
+        attrs-v          (mapv (fn [{:keys [attr]}] [attr {:skip? false}])
                                scan-projections)]
     (ProjectionLayout.
       schema attrs-v result-indexes
@@ -231,19 +233,21 @@
   (let [tuples
         (if-some [eid (db/entid database [(:identity shape) lookup-value])]
           (let [input (doto (FastList.) (.add (object-array [eid])))]
-            (or (db/-eav-scan-v-list database input 0 (.-attrs-v layout)
-                                   (.-scan layout))
+            (or (db/-eav-scan-v-list
+                  database input 0 (.-attrs-v layout) (.-scan layout))
                 (FastList.)))
           (FastList.))
-        result (point-projection-result shape tuples (.-result-indexes layout))]
+        result
+        (point-projection-result shape tuples (.-result-indexes layout))]
     (timeout/assert-time-left)
     (explain-point-lookup-projection! parsed-q shape result)
     result))
 
 (defn execute-point-lookup-projection
   [parsed-q shape database lookup-value]
-  (execute-projection parsed-q shape database lookup-value
-                       (projection-layout shape (db/-schema database))))
+  (execute-projection
+    parsed-q shape database lookup-value
+    (projection-layout shape (db/-schema database))))
 
 (def unsupported (Object.))
 
@@ -253,42 +257,51 @@
   Encoded readers emit eligible scalar tuples directly from storage."
   ([parsed-q shape] (prepared-executor parsed-q shape false))
   ([parsed-q shape encoded?]
-    (if shape
-      (let [state (AtomicReference.)]
-        (fn [inputs]
-          (let [database (first inputs)]
-            (if (and (= 2 (count inputs)) (db/db? database)
-                     (or (not encoded?)
-                         (and (instance? Store (.-store ^DB database))
-                              (nil? (:qtimeout parsed-q))
-                              (nil? timeout/*deadline*)
-                              (not qplan/*explain*)))
-                     (not (db/pending-tx-cache? database)))
-              (let [_ (when encoded?
-                        (storage/maybe-ensure-current! (.-store ^DB database)))
-                    schema (db/-schema database)
-                    ^ProjectionLayout previous (.get state)
-                    ^ProjectionLayout layout
-                    (if (and previous (identical? schema (.-schema previous)))
-                      previous
-                      (let [identity-schema (get schema (:identity shape))
-                            usable? (and (:db/unique identity-schema)
-                                         (not= :db.type/ref (:db/valueType identity-schema))
-                                         (every? #(some? (get-in schema [(:attr %) :db/aid]))
-                                                 (:projections shape)))
-                            layout (if usable? (projection-layout shape schema)
-                                       (ProjectionLayout. schema nil nil nil nil))]
-                        (.set state layout)
-                        layout))]
-                (cond
-                  (nil? (.-attrs-v layout)) unsupported
-                  (not encoded?)
-                  (execute-projection parsed-q shape database (second inputs) layout)
-                  (.-encode layout)
-                  (when-some [eid (db/entid database [(:identity shape) (second inputs)])]
-                    (let [store (.-store ^DB database)
-                          write (.-encode layout)]
-                      (enc/read-result #(write store % eid))))
-                  :else unsupported))
-              unsupported))))
-      (constantly unsupported))))
+   (if shape
+     (let [state (AtomicReference.)]
+       (fn [inputs]
+         (let [database (first inputs)]
+           (if (and (= 2 (count inputs)) (db/db? database)
+                    (or (not encoded?)
+                        (and (instance? Store (.-store ^DB database))
+                             (nil? (:qtimeout parsed-q))
+                             (nil? timeout/*deadline*)
+                             (not qplan/*explain*)))
+                    (not (db/pending-tx-cache? database)))
+             (let [_ (when encoded?
+                       (storage/maybe-ensure-current! (.-store ^DB database)))
+
+                   schema                     (db/-schema database)
+                   ^ProjectionLayout previous (.get state)
+                   ^ProjectionLayout layout
+                   (if (and previous (identical? schema (.-schema previous)))
+                     previous
+                     (let [identity-schema (get schema (:identity shape))
+                           usable?
+                           (and (:db/unique identity-schema)
+                                (not= :db.type/ref
+                                      (:db/valueType identity-schema))
+                                (every?
+                                  #(some? (get-in schema [(:attr %) :db/aid]))
+                                  (:projections shape)))
+                           layout
+                           (if usable?
+                             (projection-layout shape schema)
+                             (ProjectionLayout. schema nil nil nil nil))]
+                       (.set state layout)
+                       layout))]
+               (cond
+                 (nil? (.-attrs-v layout))
+                 unsupported
+                 (not encoded?)
+                 (execute-projection
+                   parsed-q shape database (second inputs) layout)
+                 (.-encode layout)
+                 (when-some [eid (db/entid
+                                   database [(:identity shape) (second inputs)])]
+                   (let [store (.-store ^DB database)
+                         write (.-encode layout)]
+                     (enc/read-result #(write store % eid))))
+                 :else unsupported))
+             unsupported))))
+     (constantly unsupported))))

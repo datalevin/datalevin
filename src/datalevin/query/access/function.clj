@@ -18,8 +18,8 @@
     Variable]))
 
 (defrecord FunctionAccessSpec
-    [function backend clause-idx clause original-clause source source-value args
-     input-values requires produces cols projection binding])
+    [function backend clause-idx clause original-clause source source-value
+     args input-values requires produces cols projection binding])
 
 (def default-function-backends
   {'fulltext            :fulltext

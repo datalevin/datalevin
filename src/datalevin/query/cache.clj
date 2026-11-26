@@ -94,41 +94,44 @@
                 (cond
                   (instance? RuleExpr node) true
                   (instance? Aggregate node)
-                  (not (contains? built-ins/aggregates (some-> node :fn :symbol)))
+                  (not
+                    (contains? built-ins/aggregates (some-> node :fn :symbol)))
                   (or (instance? Function node) (instance? Predicate node))
                   (let [fname (some-> node :fn :symbol)]
                     (or (not (contains? built-ins/query-fns fname))
                         (#{'apply 'udf 'q} fname)
-                        (seq (dp/collect #(instance? SrcVar %) (:args node)))))))
+                        (seq
+                          (dp/collect #(instance? SrcVar %) (:args node)))))))
               [(:qwhere parsed-q) (:qfind parsed-q)]))
         (constantly {:all? true})
         (let [input-index (into {} (keep-indexed
-                                    (fn [idx binding]
-                                      (when (instance? BindScalar binding)
-                                        [(:variable binding) idx]))
-                                    (:qin parsed-q)))
-              readers (mapv
-                        (fn [{:keys [source pattern]}]
-                          (let [source-idx (get input-index source)
-                                pattern-idx (get input-index pattern)]
-                            (when (and source-idx
-                                       (or (instance? Constant pattern) pattern-idx))
-                              (fn [inputs]
-                                (let [source (nth inputs source-idx)
-                                      pattern (if pattern-idx
-                                                (nth inputs pattern-idx)
-                                                (:value pattern))]
-                                  (if (db/db? source)
-                                    ;; Pull roots and query joins can resolve
-                                    ;; lookup refs or idents. Until their exact
-                                    ;; provenance is known, retain dependencies
-                                    ;; on all possible identifying attributes.
-                                    (merge-deps
-                                      (pull/pattern-deps source pattern)
-                                      {:attrs (conj (db/-attrs-by source :db/unique)
-                                                    :db/ident)})
-                                    {:all? true}))))))
-                        pulls)]
+                                     (fn [idx binding]
+                                       (when (instance? BindScalar binding)
+                                         [(:variable binding) idx]))
+                                     (:qin parsed-q)))
+              readers
+              (mapv
+                (fn [{:keys [source pattern]}]
+                  (let [source-idx  (get input-index source)
+                        pattern-idx (get input-index pattern)]
+                    (when (and source-idx
+                               (or (instance? Constant pattern) pattern-idx))
+                      (fn [inputs]
+                        (let [source  (nth inputs source-idx)
+                              pattern (if pattern-idx
+                                        (nth inputs pattern-idx)
+                                        (:value pattern))]
+                          (if (db/db? source)
+                            ;; Pull roots and query joins can resolve
+                            ;; lookup refs or idents. Until their exact
+                            ;; provenance is known, retain dependencies
+                            ;; on all possible identifying attributes.
+                            (merge-deps
+                              (pull/pattern-deps source pattern)
+                              {:attrs (conj (db/-attrs-by source :db/unique)
+                                            :db/ident)})
+                            {:all? true}))))))
+                pulls)]
           (if (some nil? readers)
             (constantly {:all? true})
             (fn [inputs]
@@ -152,10 +155,11 @@
               (let [v (:value ^Constant term)]
                 (when (keyword? v) v))))
           (pattern-deps [parsed-q]
-            (let [patterns (dp/collect #(instance? Pattern %) (:qwhere parsed-q))]
-              (loop [ps      patterns
-                     attrs   (transient #{})
-                     all?    false]
+            (let [patterns (dp/collect
+                             #(instance? Pattern %) (:qwhere parsed-q))]
+              (loop [ps    patterns
+                     attrs (transient #{})
+                     all?  false]
                 (cond
                   all?
                   {:all? true}
@@ -168,13 +172,15 @@
                         attr-term  (nth (:pattern p) 1 nil)]
                     (cond
                       (instance? Constant attr-term)
-                      (recur (rest ps) (conj! attrs (:value ^Constant attr-term))
+                      (recur (rest ps)
+                             (conj! attrs (:value ^Constant attr-term))
                              false)
 
                       :else
                       (recur nil attrs true)))))))
           (tuple-fn-deps [parsed-q]
-            (let [fns (dp/collect #(instance? Function %) (:qwhere parsed-q))]
+            (let [fns (dp/collect
+                        #(instance? Function %) (:qwhere parsed-q))]
               (reduce
                 (fn [acc ^Function f]
                   (let [fname (some-> (:fn f) :symbol)
@@ -211,7 +217,8 @@
        (db-name store)
        (dir store)
        (store-write-context-token store)
-       (when (instance? Store store) (s/async-idoc-cache-token store))])
+       (when (instance? Store store)
+         (s/async-idoc-cache-token store))])
     input))
 
 (deftype ^:no-doc CacheAnalysis [nested? deps udf? qualified? pull-deps])
@@ -277,7 +284,8 @@
                token     (db/cache-token store)
                parsed-q' (if (and analysis (not (.-qualified? analysis)))
                            parsed-q
-                           (update parsed-q :qwhere-qualified-fns qualified-fn-cache-token))
+                           (update parsed-q :qwhere-qualified-fns
+                                   qualified-fn-cache-token))
                deps      (if analysis (.-deps analysis)
                              (query-cache-deps parsed-q'))
                pull-deps (if analysis (.-pull-deps analysis)
@@ -309,7 +317,9 @@
   ([parsed-q] (prepare-result-reader parsed-q run-query))
   ([parsed-q run]
    (let [analysis (query-analysis parsed-q)
-         execute (qexec/query-runner parsed-q)]
+         execute  (qexec/query-runner parsed-q)]
      (fn
-       ([inputs] (q-result parsed-q inputs analysis execute (cache-enabled?) run))
-       ([inputs cache?] (q-result parsed-q inputs analysis execute cache? run))))))
+       ([inputs]
+        (q-result parsed-q inputs analysis execute (cache-enabled?) run))
+       ([inputs cache?]
+        (q-result parsed-q inputs analysis execute cache? run))))))

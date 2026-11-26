@@ -26,8 +26,9 @@
    [datalevin.query.optimizer.existence :as existence]
    [datalevin.query.optimizer.existence-placement :as placement]
    [datalevin.query.optimizer.plan-cost
-    :refer [estimate-base-cost estimate-base-size estimate-scan-v-cost estimate-scan-v-size
-            fast-clause-count final-plan-cost zero-count-clause-size]]
+    :refer [estimate-base-cost estimate-base-size estimate-scan-v-cost
+            estimate-scan-v-size fast-clause-count final-plan-cost
+            zero-count-clause-size]]
    [datalevin.query.optimizer.range :as qor]
    [datalevin.query.optimizer.reference-filters :as reference-filters]
    [datalevin.query.optimizer.rewrite
@@ -66,14 +67,11 @@
 (def ^:private ^:const ^long max-deferred-attribute-plan-nodes
   10)
 
-(defn- -execute [step db source]
-  (qplan/step-execute step db source))
+(defn- -execute [step db source] (qplan/step-execute step db source))
 
-(defn- -type [step]
-  (qplan/step-type step))
+(defn- -type [step] (qplan/step-type step))
 
-(defn- map->init-step [m]
-  (qplan/map->InitStep m))
+(defn- map->init-step [m] (qplan/map->InitStep m))
 
 (defn- mk-merge-scan-step
   [index attrs-v vars in out cols strata seen-or-joins result sample]
@@ -88,7 +86,8 @@
   (qplan/->IdentityStep in out cols strata seen-or-joins))
 
 (defn- mk-hash-join-step
-  [link link-e in out in-cols cols strata seen-or-joins tgt-steps in-size tgt-size]
+  [link link-e in out in-cols cols strata seen-or-joins tgt-steps in-size
+   tgt-size]
   (qplan/->HashJoinStep link link-e in out in-cols cols strata seen-or-joins
                         tgt-steps in-size tgt-size))
 
@@ -97,7 +96,8 @@
   (qplan/->SemiJoinStep in out in-cols cols strata seen-or-joins join-steps))
 
 (defn- mk-or-join-step
-  [clause bound-var bound-idx free-vars tgt tgt-attr sources rules in out cols strata seen-or-joins]
+  [clause bound-var bound-idx free-vars tgt tgt-attr sources rules in out cols
+   strata seen-or-joins]
   (qplan/->OrJoinStep clause bound-var bound-idx free-vars tgt tgt-attr
                       sources rules in out cols strata seen-or-joins))
 
@@ -171,11 +171,12 @@
           (reduce
             (fn [p r]
               (if r
-                (add-pred p
-                          (reduce (fn [p clause]
-                                    (add-pred p (activate-var-pred v clause)))
-                                  nil (range->inequalities v r))
-                          true)
+                (add-pred
+                  p
+                  (reduce (fn [p clause]
+                            (add-pred p (activate-var-pred v clause)))
+                          nil (range->inequalities v r))
+                  true)
                 p))
             nil range)]
       (add-pred pred range-pred))
@@ -325,8 +326,9 @@
   "Emit the native equal-value link over a distinct value-key spool. The
   caller admits keys, validates the pinned schema and owns read execution."
   [entity attribute value-variable]
-  (mk-link-step :val-eq 0 attribute entity nil [value-variable] [value-variable entity]
-                [#{attribute value-variable} entity] [#{value-variable} #{entity}] #{}))
+  (mk-link-step
+    :val-eq 0 attribute entity nil [value-variable] [value-variable entity]
+    [#{attribute value-variable} entity] [#{value-variable} #{entity}] #{}))
 
 (defn- base-plan
   ([db nodes e]
@@ -558,7 +560,9 @@
                              (qpred/shareable-predicate #(= % val1))))
         ip-options       (cond-> (assoc ip-options :pred ip)
                            (some? val1) (dissoc :range-pred?)
-                           (and (some? val1) (nil? (:pred s1)) (nil? (:range s1)))
+                           (and (some? val1)
+                                (nil? (:pred s1))
+                                (nil? (:range s1)))
                            (assoc :constant-pred? true))
         checks           (filterv (comp :skip? second) (:attrs-v s2))
         attrs-v2         (remove (comp :skip? second) (:attrs-v s2))
@@ -569,7 +573,7 @@
             (let [v (some #(when (symbol? %) %) col)]
               (if (and ip (= v v1))
                 [attrs-v vars cols elided predicate-vars]
-                (let [a            (get-a col)
+                (let [a          (get-a col)
                       attr-options
                       (or (some (fn [[attr options]]
                                   (when (and (= a attr) (:pred options))
@@ -578,13 +582,13 @@
                           (some (fn [[attr options]]
                                   (when (= a attr) options))
                                 attrs-v2))
-                      options      (if attr-options
-                                     (select-keys
-                                       attr-options
-                                       [:pred :range-pred?
-                                        :predicate-only?])
-                                     {:pred nil})
-                      predicate?   (boolean (:predicate-only? options))]
+                      options    (if attr-options
+                                   (select-keys
+                                     attr-options
+                                     [:pred :range-pred?
+                                      :predicate-only?])
+                                   {:pred nil})
+                      predicate? (boolean (:predicate-only? options))]
                   (if-let [f (find-index v lcols)]
                     (if (and (nil? (:pred options))
                              (proven-eav-clause? last-step index a f))
@@ -618,7 +622,7 @@
         ;; Constants and wildcards have no output column, but remain physical
         ;; checks. Keep them separate from a projected value of the same
         ;; attribute: on cardinality-many data those are independent clauses.
-        raw-attrs-v     (into raw-attrs-v checks)
+        raw-attrs-v      (into raw-attrs-v checks)
         ;; MergeScanStep requires at least one physical attribute. Retain one
         ;; otherwise redundant check for degenerate duplicate-clause queries.
         [scan-attrs-v remaining-elided]
@@ -632,9 +636,10 @@
         ;; that allocation-free mode after provenance makes the check itself
         ;; redundant; linked expansion inputs are normally unique by entity.
         attrs-v          (if (seq remaining-elided)
-                           (mapv (fn [[attr options]]
-                                   [attr (assoc options :cache-eids? false)])
-                                 scan-attrs-v)
+                           (mapv
+                             (fn [[attr options]]
+                               [attr (assoc options :cache-eids? false)])
+                             scan-attrs-v)
                            scan-attrs-v)
         fcols            (into lcols (sort-by (comp (aid db) get-a) cols))
         strata           (conj lstrata (set vars))
@@ -683,38 +688,49 @@
   columns or operator. Elided EAV checks still contribute to the existing cost
   model, and predicate-only variables still contribute to its logical width."
   [input-cols new-steps size]
-  (let [[init merge] new-steps
+  (let [[init merge]  new-steps
         [_ first-var] (:vars init)
-        columns (:cols (peek new-steps))
+        columns       (:cols (peek new-steps))
         initial-pred? (or (:pred init) (some identity (:range init))
                           (some? (:val init)))
-        initial? (or initial-pred? (nil? first-var))
-        checks (filter (comp :skip? second) (:attrs-v merge))
-        attrs-v (remove (comp :skip? second) (:attrs-v merge))]
+        initial?      (or initial-pred? (nil? first-var))
+        checks        (filter (comp :skip? second) (:attrs-v merge))
+        attrs-v       (remove (comp :skip? second) (:attrs-v merge))]
     (loop [columns (next columns)
-           vars (long (if (and initial? first-var
-                                (some? (find-index first-var
-                                                  (:cols (peek new-steps))))) 1 0))
-           preds (long (+ (count (filter (fn [[_ {:keys [pred range-pred?]}]]
-                                          (and pred (not range-pred?))) checks))
-                          (if (and initial-pred?
-                                   (or (some? (:val init))
-                                       (not (simple-range-pred? init)))) 1 0)))
-           fidxs (long 0)]
+           vars    (long
+                     (if (and initial? first-var
+                              (some? (find-index
+                                       first-var (:cols (peek new-steps)))))
+                       1
+                       0))
+           preds   (long
+                     (+ (count (filter
+                                 (fn [[_ {:keys [pred range-pred?]}]]
+                                   (and pred (not range-pred?)))
+                                 checks))
+                        (if (and initial-pred?
+                                 (or (some? (:val init))
+                                     (not (simple-range-pred? init))))
+                          1
+                          0)))
+           fidxs   (long 0)]
       (if-let [col (first columns)]
         (let [v (col-var col)]
           (if (and initial-pred? (= v first-var))
             (recur (next columns) vars preds fidxs)
-            (let [a (col-attr col)
+            (let [a       (col-attr col)
                   options (or (some (fn [[attr options]]
-                                      (when (and (= a attr) (:pred options))
+                                      (when (and (= a attr)
+                                                 (:pred options))
                                         options)) attrs-v)
                               (some (fn [[attr options]]
-                                      (when (= a attr) options)) attrs-v))
-                  bound? (some? (find-index v input-cols))]
+                                      (when (= a attr) options))
+                                    attrs-v))
+                  bound?  (some? (find-index v input-cols))]
               (recur (next columns)
                      (if bound? vars (inc vars))
-                     (if (and (:pred options) (not (:range-pred? options)))
+                     (if (and (:pred options)
+                              (not (:range-pred? options)))
                        (inc preds) preds)
                      (if bound? (inc fidxs) fidxs)))))
         (estimate-scan-v-cost (long size) vars preds fidxs)))))
@@ -1053,17 +1069,20 @@
 (defn- indexed-join-cost
   "Price the indexed extension before allocating its link and merge steps."
   [prev-plan link new-base-plan e-size]
-  (let [steps (:steps new-base-plan)
+  (let [steps      (:steps new-base-plan)
         input-cols (:cols (peek (:steps prev-plan)))
-        size (:size prev-plan)
+        size       (:size prev-plan)
         work
         (if (= :ref (:type link))
-          (if (seq steps) (long (merge-scan-cost input-cols steps size)) 0)
+          (if (seq steps)
+            (long (merge-scan-cost input-cols steps size))
+            0)
           (+ (long (estimate-link-cost size e-size))
              (if (< 1 (count steps))
                (let [target (:tgt link)
-                     cols (cond-> input-cols
-                            (nil? (find-index target input-cols)) (conj target))]
+                     cols   (cond-> input-cols
+                              (nil? (find-index target input-cols))
+                              (conj target))]
                  (long (merge-scan-cost cols steps e-size)))
                0)))]
     (+ (long (:cost prev-plan)) work)))
@@ -1163,24 +1182,26 @@
     (if (identical? :or-join link-type)
       (or-join-plan base-plans new-e db sources rules ratios build-cache
                     prev-plan link last-step new-key link-e)
-      (let [new-base (base-plans [new-e])
+      (let [new-base     (base-plans [new-e])
             [e-size result-size]
             (estimate-join-size db sources rules link-e link ratios build-cache
                                 prev-plan index new-base)
             indexed-cost (indexed-join-cost prev-plan link new-base e-size)
-            hash-cost (when (and (#{:_ref :val-eq} link-type) new-base
-                                  (<= ^long c/hash-join-min-input-size
-                                      ^long (:size prev-plan)))
-                        (+ (long (:cost prev-plan))
-                           (long (or (:cost new-base) 0))
-                           (long (estimate-hash-join-cost
-                                   (or (:size prev-plan) 0)
-                                   (or (:size new-base) 0) result-size
-                                   (join-output-width
-                                     (:cols last-step)
-                                     (:cols (peek (:steps new-base))))))))
-            hash? (and hash-cost (< (long hash-cost) (long indexed-cost)))
-            semi? (and semi-join? (< (long (:size prev-plan)) (long result-size)))]
+            hash-cost    (when (and (#{:_ref :val-eq} link-type) new-base
+                                    (<= ^long c/hash-join-min-input-size
+                                        ^long (:size prev-plan)))
+                           (+ (long (:cost prev-plan))
+                              (long (or (:cost new-base) 0))
+                              (long (estimate-hash-join-cost
+                                      (or (:size prev-plan) 0)
+                                      (or (:size new-base) 0) result-size
+                                      (join-output-width
+                                        (:cols last-step)
+                                        (:cols (peek (:steps new-base))))))))
+            hash?        (and hash-cost
+                              (< (long hash-cost) (long indexed-cost)))
+            semi?        (and semi-join?
+                              (< (long (:size prev-plan)) (long result-size)))]
         ;; Equal-cost regular joins keep the indexed path. An eligible semi
         ;; join has that same cost and a smaller size, so it wins the same tie.
         (->JoinChoice (if hash? hash-cost indexed-cost)
@@ -1194,11 +1215,13 @@
   (if (instance? JoinChoice choice)
     (let [{:keys [kind link index base e-size result-size]} choice]
       (case kind
-        :hash (hash-join-plan db prev-plan link-e link new-key base result-size)
-        :semi (index-semi-join-plan db prev-plan link-e link new-key base
-                                    e-size result-size)
-        :indexed (e-plan db prev-plan index link-e link new-key base e-size
-                         result-size)))
+        :hash    (hash-join-plan
+                   db prev-plan link-e link new-key base result-size)
+        :semi    (index-semi-join-plan
+                   db prev-plan link-e link new-key base e-size result-size)
+        :indexed (e-plan
+                   db prev-plan index link-e link new-key base e-size
+                   result-size)))
     choice))
 
 (defn- binary-plan
@@ -1250,10 +1273,10 @@
                                      (int (node-ids required-e)))
                           (prev-key-set required-e)))
                       (get predecessors new-e)))
-                (let [plan-key  (if node-ids
-                                  (.append ^DPKey prev-key (int new-id))
-                                  (conj prev-key new-e))
-                      cur-plan  (plans plan-key)
+                (let [plan-key (if node-ids
+                                 (.append ^DPKey prev-key (int new-id))
+                                 (conj prev-key new-e))
+                      cur-plan (plans plan-key)
                       new-plan
                       ;; Extensions add nonnegative cost. Keep equal-cost
                       ;; prefixes: a zero-cost extension can win on size.
@@ -1261,13 +1284,15 @@
                                 (<= (long (:cost prev-plan))
                                     (long (:cost cur-plan))))
                         (let [new-key (if node-ids
-                                        (conj (:out (peek (:steps prev-plan))) new-e)
+                                        (conj (:out (peek (:steps prev-plan)))
+                                              new-e)
                                         plan-key)]
                           (if-let [group (get groups new-e)]
                             (attribute-group-plan prev-plan new-key group)
-                            (binary-plan db sources rules nodes incoming-link-counts
-                                         required-vars base-plans ratios build-cache
-                                         prev-plan link-e new-e new-key))))]
+                            (binary-plan
+                              db sources rules nodes incoming-link-counts
+                              required-vars base-plans ratios build-cache
+                              prev-plan link-e new-e new-key))))]
                   (if (and new-plan
                            (or (nil? cur-plan)
                                (identical?
@@ -1309,9 +1334,10 @@
 (defn- dp-initial-plans
   [base-plans node-ids]
   (persistent!
-    (reduce-kv (fn [plans [e] plan]
-                 (assoc! plans (DPKey/ordered (int (node-ids e))) plan))
-               (transient {}) base-plans)))
+    (reduce-kv
+      (fn [plans [e] plan]
+        (assoc! plans (DPKey/ordered (int (node-ids e))) plan))
+      (transient {}) base-plans)))
 
 (defn- dp-pairs
   [pairs node-ids]
@@ -1537,8 +1563,8 @@
 
 (defn- component-plan-alternatives
   [db sources rules nodes incoming-counts required-vars component deferred]
-  (let [eager (plan-component db sources rules nodes incoming-counts
-                              required-vars component deferred)
+  (let [eager      (plan-component db sources rules nodes incoming-counts
+                                   required-vars component deferred)
         classified (when (hash-join-plan-trace? eager)
                      (classify-attribute-groups
                        db nodes component (post-hash-merge-attrs eager)))]
@@ -1553,53 +1579,56 @@
         (if (< (double potential) min-saving)
           {:plan eager
            :attribute-group-planning
-           {:groups (unplanned-attribute-group-summary (:groups classified))
+           {:groups   (unplanned-attribute-group-summary (:groups classified))
             :alternatives
             [{:kind :eager
               :cost eager-cost
               :size (final-plan-size eager)}
-             {:kind :deferred
-              :planned? false
-              :optimistic-cost (max 0.0 (- (double eager-cost)
-                                            (double potential)))
+             {:kind              :deferred
+              :planned?          false
+              :optimistic-cost   (max 0.0 (- (double eager-cost)
+                                             (double potential)))
               :potential-savings potential}]
             :selected :eager
-            :reason :insufficient-potential-savings}}
-          (let [grouped (plan-component
-                          db sources rules (:nodes classified) incoming-counts
-                          required-vars component deferred (:groups classified)
-                          (:component classified)
-                          (plan-entity-order eager component))
+            :reason   :insufficient-potential-savings}}
+          (let [grouped
+                (plan-component
+                  db sources rules (:nodes classified) incoming-counts
+                  required-vars component deferred (:groups classified)
+                  (:component classified)
+                  (plan-entity-order eager component))
                 grouped-placements (attribute-group-placements grouped)
-                grouped-valid? (and (not (some nil? grouped))
-                                    (some :after-hash-join?
-                                          (vals grouped-placements)))
-                grouped-cost   (when grouped-valid?
-                                 (final-plan-cost grouped))
-                selected-kind  (if (and grouped-valid?
-                                        (or (not eager-valid?)
-                                            (< (double grouped-cost)
-                                               (- (double eager-cost)
-                                                  min-saving))))
-                                 :deferred
-                                 :eager)
-                selected       (if (= :deferred selected-kind) grouped eager)
-                placements     (when (= :deferred selected-kind)
-                                 grouped-placements)
+                grouped-valid?     (and (not (some nil? grouped))
+                                        (some :after-hash-join?
+                                              (vals grouped-placements)))
+                grouped-cost       (when grouped-valid?
+                                     (final-plan-cost grouped))
+                selected-kind      (if (and grouped-valid?
+                                            (or (not eager-valid?)
+                                                (< (double grouped-cost)
+                                                   (- (double eager-cost)
+                                                      min-saving))))
+                                     :deferred
+                                     :eager)
+                selected           (if (= :deferred selected-kind)
+                                     grouped
+                                     eager)
+                placements         (when (= :deferred selected-kind)
+                                     grouped-placements)
                 group-summary
                 (mapv
                   (fn [[id {:keys [owner role clauses selectivity]}]]
-                    (merge {:id id
-                            :owner owner
-                            :role role
-                            :attrs (mapv :attr clauses)
-                            :vars (mapv :var clauses)
+                    (merge {:id                    id
+                            :owner                 owner
+                            :role                  role
+                            :attrs                 (mapv :attr clauses)
+                            :vars                  (mapv :var clauses)
                             :estimated-selectivity selectivity}
                            (get placements id)))
                   (sort-by (comp str key) (:groups classified)))]
             {:plan selected
              :attribute-group-planning
-             {:groups group-summary
+             {:groups   group-summary
               :alternatives
               (cond-> [{:kind :eager
                         :cost eager-cost
@@ -1760,7 +1789,7 @@
                (= :merge (-type filter-step))
                (= :local-filter (:attribute-group-role filter-step))
                (= 1 (count (:attrs-v projection))
-                    (count (:attrs-v filter-step))))
+                  (count (:attrs-v filter-step))))
       (let [input   (nth before (- (count before) 2))
             [pa po] (first (:attrs-v projection))
             [fa fo] (first (:attrs-v filter-step))
@@ -1796,26 +1825,29 @@
                    (< m n)
                    ;; These operators preserve their input column prefix.
                    ;; Other operators require their own mapping proof.
-                   (every? (fn [step]
-                             (and (#{:merge :link :hash-join} (-type step))
-                                  (< b (count (:cols step)))
-                                  (or (nil? (:in-cols step))
-                                      (< b (count (:in-cols step))))
-                                  (not (:result step)) (not (:sample step))))
-                           (mapcat :steps tail)))
-          (let [early          (assoc filter-step
-                                     :in (:in projection) :out (:out projection)
-                                     :cols (conj (:cols input)
-                                                 (nth (:cols filter-step) b))
-                                     :strata (conj (:strata input)
-                                                   (set (:vars filter-step))))
-                fetch          (assoc projection
-                                     :in (:in filter-step) :out (:out filter-step)
-                                     :cols (assoc (:cols filter-step)
-                                                  a (nth (:cols filter-step) b)
-                                                  b (nth (:cols filter-step) a))
-                                     :strata (conj (:strata early)
-                                                   (set (:vars projection))))
+                   (every?
+                     (fn [step]
+                       (and (#{:merge :link :hash-join} (-type step))
+                            (< b (count (:cols step)))
+                            (or (nil? (:in-cols step))
+                                (< b (count (:in-cols step))))
+                            (not (:result step)) (not (:sample step))))
+                     (mapcat :steps tail)))
+          (let [early
+                (assoc filter-step
+                       :in (:in projection) :out (:out projection)
+                       :cols (conj (:cols input)
+                                   (nth (:cols filter-step) b))
+                       :strata (conj (:strata input)
+                                     (set (:vars filter-step))))
+                fetch
+                (assoc projection
+                       :in (:in filter-step) :out (:out filter-step)
+                       :cols (assoc (:cols filter-step)
+                                    a (nth (:cols filter-step) b)
+                                    b (nth (:cols filter-step) a))
+                       :strata (conj (:strata early)
+                                     (set (:vars projection))))
                 old-projection (estimate-round
                                  (estimate-scan-v-cost projection n))
                 old-filter     (estimate-round
@@ -1829,23 +1861,26 @@
             (when (> (double saving)
                      (* (+ old-projection old-filter)
                         (double c/deferred-eav-min-cost-improvement)))
-              (into (conj (assoc (subvec trace 0 idx) (dec idx)
-                                 (-> previous
-                                     (assoc :steps (assoc (vec before)
-                                                          (dec (count before))
-                                                          early)
-                                            :size m)
-                                     (update :cost #(+ (long %)
-                                                       (- new-filter old-projection)))))
+              (into (conj (assoc
+                            (subvec trace 0 idx) (dec idx)
+                            (-> previous
+                                (assoc :steps (assoc (vec before)
+                                                     (dec (count before))
+                                                     early)
+                                       :size m)
+                                (update :cost
+                                        #(+ (long %)
+                                            (- new-filter old-projection)))))
                           (-> current
                               (assoc :steps [fetch])
                               (update :cost #(- (long %) saving))))
                     (map (fn [plan]
                            (-> plan
                                (update :cost #(- (long %) saving))
-                               (update :steps #(mapv (fn [step]
-                                                       (swap-step-columns step a b))
-                                                     %)))))
+                               (update :steps
+                                       #(mapv (fn [step]
+                                                (swap-step-columns step a b))
+                                              %)))))
                     tail))))))))
 
 (defn- order-local-filters
@@ -1858,7 +1893,8 @@
 (defn- order-local-filter-alternative
   [db {:keys [plan attribute-group-planning] :as alternative}]
   (if (and (= :deferred (:selected attribute-group-planning))
-           (some #(= :local-filter (:role %)) (:groups attribute-group-planning)))
+           (some #(= :local-filter (:role %))
+                 (:groups attribute-group-planning)))
     (let [ordered (order-local-filters db plan)]
       (if (= ordered plan)
         alternative
@@ -1867,12 +1903,17 @@
           (-> alternative
               (assoc :plan ordered)
               (update-in [:attribute-group-planning :groups]
-                         #(mapv (fn [group]
-                                  (merge group (get placements (:id group)))) %))
+                         #(mapv
+                            (fn [group]
+                              (merge group (get placements (:id group))))
+                            %))
               (update-in [:attribute-group-planning :alternatives]
-                         #(mapv (fn [candidate]
-                                  (cond-> candidate (= :deferred (:kind candidate))
-                                    (assoc :cost cost))) %))))))
+                         #(mapv
+                            (fn [candidate]
+                              (cond-> candidate
+                                (= :deferred (:kind candidate))
+                                (assoc :cost cost)))
+                            %))))))
     alternative))
 
 (defn- order-reference-filter-alternative
@@ -1884,12 +1925,18 @@
               (fn [summary]
                 (let [placements (attribute-group-placements ordered)]
                   (-> summary
-                      (update :groups #(mapv (fn [group]
-                                              (merge group (get placements (:id group)))) %))
+                      (update :groups
+                              #(mapv
+                                 (fn [group]
+                                   (merge group (get placements (:id group))))
+                                 %))
                       (update :alternatives
-                              #(mapv (fn [candidate]
-                                       (cond-> candidate (= (:selected summary) (:kind candidate))
-                                         (assoc :cost (final-plan-cost ordered)))) %)))))))))
+                              #(mapv
+                                 (fn [candidate]
+                                   (cond-> candidate
+                                     (= (:selected summary) (:kind candidate))
+                                     (assoc :cost (final-plan-cost ordered))))
+                                 %)))))))))
 
 (defn build-plan*
   [db sources rules nodes required-vars projected-vars]
@@ -1913,11 +1960,12 @@
                     db sources rules nodes incoming-counts required-vars
                     component deferred))
                 components))
-        alternatives    (mapv #(->> %
-                                    (order-local-filter-alternative db)
-                                    (order-reference-filter-alternative db)) alternatives)]
-    {:plans (mapv #(annotate-reusable-sip-domains
-                     db (vec (:plan %))) alternatives)
+        alternatives
+        (mapv #(->> %
+                    (order-local-filter-alternative db)
+                    (order-reference-filter-alternative db)) alternatives)]
+    {:plans    (mapv #(annotate-reusable-sip-domains
+                        db (vec (:plan %))) alternatives)
      :deferred deferred
      :attribute-group-planning
      (not-empty (mapv :attribute-group-planning
@@ -2079,22 +2127,23 @@
       (unreduced
         (reduce-kv
           (fn [c src nodes]
-            (let [^DB db        (sources src)
-                  required-vars (required-plan-vars context src)
+            (let [^DB db         (sources src)
+                  required-vars  (required-plan-vars context src)
                   projected-vars (set (dp/find-vars (:qfind parsed-q)))
-                  k             [(pc/store-key (.-store db)) nodes required-vars
-                                 projected-vars runtime-key]
-                  cache         (plan-cache)
-                  cached        (.get ^LRUCache cache k)]
+                  k              [(pc/store-key (.-store db)) nodes required-vars
+                                  projected-vars runtime-key]
+                  cache          (plan-cache)
+                  cached         (.get ^LRUCache cache k)]
               (if (and cached (current-plan-sources? (:sources cached) sources))
-                (assoc-source-plan c src
-                                   (if (:bind-sources? cached)
-                                     (bind-plan-sources (:plans cached) sources rules)
-                                     (:plans cached))
-                                   (:deferred cached)
-                                   (:attribute-group-planning cached))
+                (assoc-source-plan
+                  c src
+                  (if (:bind-sources? cached)
+                    (bind-plan-sources (:plans cached) sources rules)
+                    (:plans cached))
+                  (:deferred cached)
+                  (:attribute-group-planning cached))
                 (let [source-state (plan-sources sources)
-                      nodes (update-nodes db nodes)]
+                      nodes        (update-nodes db nodes)]
                   ;; A zero count has already been verified against the actual
                   ;; index by zero-count-clause-size. Since every graph node is
                   ;; conjunctive, no base sampling or join enumeration can make
@@ -2105,28 +2154,33 @@
                           (if (< 1 (count nodes))
                             (build-plan* db sources rules nodes required-vars
                                          projected-vars)
-                            {:plans [[(base-plan
-                                        db nodes (ffirst nodes) true true
-                                        (plan-materialized-vars
-                                          nodes required-vars))]]
-                             :deferred #{}
+                            {:plans
+                             [[(base-plan
+                                 db nodes (ffirst nodes) true true
+                                 (plan-materialized-vars
+                                   nodes required-vars))]]
+                             :deferred                 #{}
                              :attribute-group-planning nil})]
                       (if (some #(some nil? %) plans)
                         (reduced (assoc c :result-set #{}))
-                        (do (pc/put! cache k
-                                  {:sources source-state
-                                   :store-keys (into [] (keep :store-key)
-                                                     (vals source-state))
-                                   :bind-sources?
-                                   (boolean (some source-bound-step?
-                                                  (mapcat :steps (mapcat identity plans))))
-                                   :plans (strip-result plans)
-                                   :deferred deferred
-                                   :attribute-group-planning
-                                   attribute-group-planning}
-                                  #(current-plan-sources? source-state sources))
-                            (assoc-source-plan c src plans deferred
-                                               attribute-group-planning)))))))))
+                        (do (pc/put!
+                              cache k
+                              {:sources    source-state
+                               :store-keys (into [] (keep :store-key)
+                                                 (vals source-state))
+                               :bind-sources?
+                               (boolean
+                                 (some source-bound-step?
+                                       (mapcat :steps
+                                               (mapcat identity plans))))
+                               :plans      (strip-result plans)
+                               :deferred   deferred
+                               :attribute-group-planning
+                               attribute-group-planning}
+                              #(current-plan-sources? source-state sources))
+                            (assoc-source-plan
+                              c src plans deferred
+                              attribute-group-planning)))))))))
           context graph)))
     context))
 
@@ -2142,20 +2196,24 @@
   (loop [idx 0]
     (when (< idx (count plans))
       (let [steps (vec (:steps (nth plans idx)))
-            pos (first (keep-indexed
-                         (fn [i step]
-                           (when (every? #(some? (find-index % (:cols step))) vars) i))
-                         steps))]
+            pos   (first
+                    (keep-indexed
+                      (fn [i step]
+                        (when (every? #(some? (find-index % (:cols step)))
+                                      vars)
+                          i))
+                      steps))]
         (if (some? pos)
           (let [pos (long pos)
-                pos (+ pos (count (take-while
-                                   #(#{:tuple-predicate :not-join} (-type %))
-                                   (subvec steps (inc pos)))))]
+                pos (+ pos
+                       (count (take-while
+                                #(#{:tuple-predicate :not-join} (-type %))
+                                (subvec steps (inc pos)))))]
             (assoc (vec plans) idx
                    (update (nth plans idx) :steps
                            (fn [_] (into (conj (subvec steps 0 (inc pos))
                                               (make-step (nth steps pos)))
-                                         (subvec steps (inc pos)))))))
+                                        (subvec steps (inc pos)))))))
           (recur (inc idx)))))))
 
 (defn- plan-tuple-predicates
@@ -2164,11 +2222,13 @@
         (reduce
           (fn [[plans late] clause]
             (let [vars (qu/collect-vars clause)
-                  sites (when (existence/simple-predicate? clause)
-                          (for [[src components] plans
-                                [i component] (map-indexed vector components)
-                                :when (component-binds-vars? component vars)]
-                            [src i]))]
+                  sites
+                  (when (existence/simple-predicate? clause)
+                    (for [[src components] plans
+                          [i component]    (map-indexed vector components)
+                          :when
+                          (component-binds-vars? component vars)]
+                      [src i]))]
               (if (= 1 (count sites))
                 (let [[src i] (first sites)
                       updated (insert-filter-step
@@ -2185,47 +2245,64 @@
 (defn- existence-placement
   [{:keys [parsed-q sources rules rels]} src plans clauses]
   (let [database (sources src)
-        fallback {:site (dec (count plans)) :strategy :late :reason :unsupported-context}
-        simple? (every? #(or (instance? datalevin.parser.Pattern %)
-                             (instance? datalevin.parser.Not %)
-                             (and (instance? datalevin.parser.Predicate %)
-                                  (existence/simple-predicate? (dp/source %))))
-                        (:qwhere parsed-q))]
-    (if-not (and (= '$ src) (empty? rels) (instance? DB database) simple?
-                 (not (writing? database)) (not (db/pending-tx-cache? database)))
+        fallback {:site     (dec (count plans))
+                  :strategy :late
+                  :reason   :unsupported-context}
+        simple?  (every?
+                   #(or (instance? datalevin.parser.Pattern %)
+                        (instance? datalevin.parser.Not %)
+                        (and (instance? datalevin.parser.Predicate %)
+                             (existence/simple-predicate? (dp/source %))))
+                   (:qwhere parsed-q))]
+    (if-not (and (= '$ src)
+                 (empty? rels)
+                 (instance? DB database)
+                 simple?
+                 (not (writing? database))
+                 (not (db/pending-tx-cache? database)))
       fallback
-      (let [store (.-store ^DB database)
-            tx (i/max-tx store)
-            cache (plan-cache)
-            key [::existence-placement (pc/store-key store) tx
-                 (select-keys parsed-q [:qorig-where :qorig-find :qwith]) clauses
-                 (mapv (fn [p]
-                         [(:cost p) (:size p)
-                          (mapv (fn [s] [(-type s) (:cols s) (:attr s) (:index s)
-                                         (mapv first (:attrs-v s))]) (:steps p))]) plans)
-                 (plan-runtime-key parsed-q rules) (placement/settings)]
+      (let [store  (.-store ^DB database)
+            tx     (i/max-tx store)
+            cache  (plan-cache)
+            key
+            [::existence-placement (pc/store-key store) tx
+             (select-keys parsed-q [:qorig-where :qorig-find :qwith]) clauses
+             (mapv
+               (fn [p]
+                 [(:cost p) (:size p)
+                  (mapv (fn [s] [(-type s) (:cols s) (:attr s) (:index s)
+                                (mapv first (:attrs-v s))]) (:steps p))])
+               plans)
+             (plan-runtime-key parsed-q rules) (placement/settings)]
             cached (.get ^LRUCache cache key)]
         (if (and cached (current-plan-sources? (:sources cached) sources))
           (assoc (:decision cached) :cache-hit? true)
-          (let [state (plan-sources sources)
+          (let [state    (plan-sources sources)
                 decision (placement/select database plans clauses)]
-            (pc/put! cache key
-                     {:sources state :store-keys (into [] (keep :store-key) (vals state))
-                      :decision decision}
-                     #(and (= tx (i/max-tx store)) (current-plan-sources? state sources)))
+            (pc/put!
+              cache key
+              {:sources    state
+               :store-keys (into [] (keep :store-key) (vals state))
+               :decision   decision}
+              #(and (= tx (i/max-tx store))
+                    (current-plan-sources? state sources)))
             (assoc decision :cache-hit? false)))))))
 
 (defn- add-not-join-steps
   [{:keys [sources rules] :as context} src plans clauses]
-  (let [plans (vec plans)
+  (let [plans    (vec plans)
         decision (existence-placement context src plans clauses)
         plan-idx (:site decision)
         selected (plans plan-idx)
         previous (peek (:steps selected))
-        steps (mapv (fn [clause]
-                      (mk-not-join-step clause (get-not-join-vars clause) sources rules
-                                        (:out previous) (:out previous) (:cols previous)
-                                        (:strata previous) (:seen-or-joins previous))) clauses)]
+        steps
+        (mapv
+          (fn [clause]
+            (mk-not-join-step
+              clause (get-not-join-vars clause) sources rules
+              (:out previous) (:out previous) (:cols previous)
+              (:strata previous) (:seen-or-joins previous)))
+          clauses)]
     (when qplan/*explain*
       (vswap! qplan/*explain* update :existence-placement (fnil conj [])
               (assoc decision :clauses clauses)))
@@ -2234,9 +2311,10 @@
 (defn- attach-not-joins
   [{:keys [plan optimizable-not-joins] :as context}]
   (if (seq optimizable-not-joins)
-    (let [plan'                (into {} (map (fn [[src comps]]
-                                               [src (mapv vec comps)]))
-                                    plan)
+    (let [plan' (into {}
+                      (map (fn [[src comps]]
+                             [src (mapv vec comps)]))
+                      plan)
           [groups unlinked]
           (reduce
             (fn [[groups u] clause]
@@ -2246,17 +2324,21 @@
                 (if (and (seq vars) (seq components))
                   (let [idxs (keep-indexed
                                (fn [i comp]
-                                 (when (component-binds-vars? comp vars) i))
+                                 (when (component-binds-vars? comp vars)
+                                   i))
                                components)]
                     (if (= 1 (count idxs))
-                      [(update groups [src (first idxs)] (fnil conj []) clause) u]
+                      [(update groups
+                               [src (first idxs)] (fnil conj []) clause) u]
                       [groups (conj u clause)]))
                   [groups (conj u clause)])))
             [{} []] optimizable-not-joins)
-          planned (reduce-kv
-                    (fn [p [src idx] clauses]
-                      (update-in p [src idx] #(add-not-join-steps context src % clauses)))
-                    plan' groups)]
+          planned
+          (reduce-kv
+            (fn [p [src idx] clauses]
+              (update-in p [src idx]
+                         #(add-not-join-steps context src % clauses)))
+            plan' groups)]
       (-> context
           (assoc :plan planned)
           (update :late-clauses into unlinked)
@@ -2269,25 +2351,26 @@
   [cols steps]
   (into (sorted-set)
         (filter #(and (some? %) (< (long %) (count cols))))
-        (mapcat (fn [step]
-                  (case (-type step)
-                    :link [(:index step) (:fidx step)]
-                    :merge (cons (:index step) (map (comp :fidx second)
-                                                   (:attrs-v step)))
-                    :tuple-predicate (map #(find-index % cols)
-                                          (qu/collect-vars (:clause step)))))
-                steps)))
+        (mapcat
+          (fn [step]
+            (case (-type step)
+              :link            [(:index step) (:fidx step)]
+              :merge           (cons (:index step) (map (comp :fidx second)
+                                                        (:attrs-v step)))
+              :tuple-predicate (map #(find-index % cols)
+                                    (qu/collect-vars (:clause step)))))
+          steps)))
 
 (defn- filtered-semi-join
   [required plans]
-  (let [tail (peek plans)
-        steps (:steps tail)
-        native (vec (take-while #(not= :tuple-predicate (-type %)) steps))
+  (let [tail     (peek plans)
+        steps    (:steps tail)
+        native   (vec (take-while #(not= :tuple-predicate (-type %)) steps))
         previous (when (< 1 (count plans)) (nth plans (- (count plans) 2)))
-        input (peek (:steps previous))
-        cols (:cols input)
-        added (set/difference (qu/collect-vars (:cols (peek steps)))
-                              (qu/collect-vars cols))]
+        input    (peek (:steps previous))
+        cols     (:cols input)
+        added    (set/difference (qu/collect-vars (:cols (peek steps)))
+                                 (qu/collect-vars cols))]
     (if (and input
              (= :link (-type (first steps)))
              (= :tuple-predicate (-type (peek steps)))
@@ -2299,7 +2382,7 @@
       (let [step (assoc (mk-semi-join-step
                           (:out input) (:out (peek steps)) cols cols
                           (:strata input) (:seen-or-joins input) steps)
-                         :key-indices (semi-join-key-indices cols steps))]
+                        :key-indices (semi-join-key-indices cols steps))]
         (conj (pop plans) (assoc tail :size (:size previous) :steps [step])))
       plans)))
 
@@ -2309,9 +2392,13 @@
   [{:keys [plan] :as context}]
   (if plan
     (assoc context :plan
-           (into {} (map (fn [[src components]]
-                           (let [required (required-plan-vars context src)]
-                             [src (mapv #(filtered-semi-join required %) components)])))
+           (into {}
+                 (map
+                   (fn [[src components]]
+                     (let [required (required-plan-vars context src)]
+                       [src
+                        (mapv #(filtered-semi-join required %)
+                              components)])))
                  plan))
     context))
 

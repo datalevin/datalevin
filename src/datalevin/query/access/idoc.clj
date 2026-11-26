@@ -75,20 +75,22 @@
                   source arg1 arg2 arg3 needed)]
     (built-ins/prepare-idoc-match-cursor request resume)))
 
-(deftype IdocCursor
-    [^DB source spec ^long batch-size max-candidates resume state closed?]
+(deftype IdocCursor [^DB source spec ^long batch-size max-candidates resume
+                     state closed?]
   access/IAccessCursor
   (-next-batch [_]
     (if @closed?
       (access/->AccessBatch (FastList.) nil true)
       (let [{:keys [match-cursor scanned]} @state
-            scanned      (long scanned)
-            remaining    (when (some? max-candidates)
-                           (max 0 (- (long max-candidates) scanned)))
-            page-size    (long
-                           (if (some? remaining)
-                             (min batch-size (long remaining))
-                             batch-size))]
+            scanned                        (long scanned)
+            remaining
+            (when (some? max-candidates)
+              (max 0 (- (long max-candidates) scanned)))
+            page-size
+            (long
+              (if (some? remaining)
+                (min batch-size (long remaining))
+                batch-size))]
         (if (zero? page-size)
           (access/->AccessBatch (FastList.) nil false)
           (let [match-cursor

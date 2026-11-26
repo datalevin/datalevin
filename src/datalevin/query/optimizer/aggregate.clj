@@ -27,12 +27,15 @@
   prepared queries may run against a different schema on their next call."
   [parsed-q]
   (let [elements (dp/find-elements (:qfind parsed-q))]
-    (when (and (some #(= 'count-distinct (get-in % [:fn :symbol])) elements)
+    (when (and (some #(= 'count-distinct (get-in % [:fn :symbol]))
+                     elements)
                (empty? (:qwith parsed-q))
-               (every? #(or (instance? Variable %) (dp/aggregate? %)) elements))
-      (let [groups (into #{} (keep #(when (instance? Variable %) (:symbol %)))
-                         elements)
-            inputs (set (dp/find-vars (:qfind parsed-q)))
+               (every? #(or (instance? Variable %) (dp/aggregate? %))
+                       elements))
+      (let [groups   (into #{}
+                           (keep #(when (instance? Variable %) (:symbol %)))
+                           elements)
+            inputs   (set (dp/find-vars (:qfind parsed-q)))
             patterns (filterv #(instance? Pattern %) (:qwhere parsed-q))]
         (into []
               (keep-indexed
@@ -65,12 +68,14 @@
   element positions and all other aggregate contracts, including HAVING."
   [elements candidates sources]
   (when-let [selected
-             (seq (filter #(native-value-domain? sources (:variable %) (:patterns %))
-                          candidates))]
-    {:elements (reduce (fn [elements {:keys [index]}]
-                         (update-in elements [index :fn] assoc :symbol 'count))
-                       (vec elements) selected)
+             (seq (filter
+                    #(native-value-domain? sources (:variable %) (:patterns %))
+                    candidates))]
+    {:elements (reduce
+                 (fn [elements {:keys [index]}]
+                   (update-in elements [index :fn] assoc :symbol 'count))
+                 (vec elements) selected)
      :rewrites (mapv #(-> (select-keys % [:index :variable])
-                         (assoc :from 'count-distinct :to 'count
-                                :proof :distinct-find-input))
+                          (assoc :from 'count-distinct :to 'count
+                                 :proof :distinct-find-input))
                      selected)}))

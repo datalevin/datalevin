@@ -115,10 +115,10 @@
             candidate-remaining
             (when (some? max-candidates)
               (max 0 (- (long max-candidates) (long scanned))))
-            page-size  (long
-                         (if (some? candidate-remaining)
-                           (min batch-size (long candidate-remaining))
-                           batch-size))]
+            page-size                                      (long
+                                                             (if (some? candidate-remaining)
+                                                               (min batch-size (long candidate-remaining))
+                                                               batch-size))]
         (if (zero? page-size)
           (access/->AccessBatch (FastList.) nil false)
           (let [remaining
@@ -127,9 +127,9 @@
                   (seq
                     (drop (long index)
                           (built-ins/fulltext-request-results request))))
-                batch (FastList. (int page-size))
+                batch       (FastList. (int page-size))
                 remaining
-                (loop [n 0
+                (loop [n         0
                        remaining remaining]
                   (if (and (< (long n) page-size) (seq remaining))
                     (do
@@ -137,8 +137,8 @@
                       (recur (unchecked-inc n) (next remaining)))
                     remaining))
                 batch-count (long (.size batch))
-                index        (+ (long index) batch-count)
-                exhausted?   (nil? (seq remaining))
+                index       (+ (long index) batch-count)
+                exhausted?  (nil? (seq remaining))
                 boundary
                 (when (and (<= 0 score-idx) (pos? batch-count))
                   (tuple-score (.get batch (dec (int batch-count)))
@@ -153,10 +153,10 @@
                   (access/->AccessFrontier
                     {:index index}
                     (when boundary-complete? boundary)))]
-            (vreset! state {:remaining remaining
+            (vreset! state {:remaining    remaining
                             :initialized? true
-                            :index index
-                            :scanned (+ (long scanned) batch-count)})
+                            :index        index
+                            :scanned      (+ (long scanned) batch-count)})
             (when exhausted? (vreset! closed? true))
             (assoc
               (access/->AccessBatch batch frontier exhausted?)
@@ -188,16 +188,16 @@
                   (cond-> #{:complete :resumable}
                     ordered?
                     (into access/top-k-proof-capabilities))
-                  startup     (double
-                                (max 1.0
-                                     (* (double range-rows)
-                                        (double c/magic-cost-pred))))
-                  per-row     1.0
-                  cost        (if (zero? range-rows)
-                                0.0
-                                (+ startup (* (double range-rows) per-row)))
-                  expr        (function/access-expr
-                                spec :fulltext (:produces spec))
+                  startup    (double
+                               (max 1.0
+                                    (* (double range-rows)
+                                       (double c/magic-cost-pred))))
+                  per-row    1.0
+                  cost       (if (zero? range-rows)
+                               0.0
+                               (+ startup (* (double range-rows) per-row)))
+                  expr       (function/access-expr
+                               spec :fulltext (:produces spec))
                   path
                   (assoc
                     (access/->AccessPath
@@ -225,23 +225,26 @@
     [])
 
   (-open-access [_ path _demand _bounds work source]
-    (let [request   (get-in path [:options :request])
-          source    (or source (get-in path [:options :spec :source-value]))
-          _         (when-not (instance? DB source)
-                      (raise "Fulltext access requires a database source"
-                                 {:source source}))
-          resume    (:resume work)
-          index     (continuation-index resume)
-          emitted   (long (or (:emitted work) index))]
+    (let [request (get-in path [:options :request])
+          source  (or source
+                      (get-in path [:options :spec :source-value]))
+
+          _ (when-not (instance? DB source)
+              (raise "Fulltext access requires a database source"
+                     {:source source}))
+
+          resume  (:resume work)
+          index   (continuation-index resume)
+          emitted (long (or (:emitted work) index))]
       (FulltextCursor.
         request
         (max 1 (long (or (:batch-size work) default-batch-size)))
         (:max-candidates work)
         (long (get-in path [:options :score-idx] -1))
-        (volatile! {:remaining nil
+        (volatile! {:remaining    nil
                     :initialized? false
-                    :index index
-                    :scanned emitted})
+                    :index        index
+                    :scanned      emitted})
         (volatile! false))))
 
   (-frontier-satisfies? [_ _path _demand frontier cutoff]
