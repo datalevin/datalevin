@@ -1,26 +1,42 @@
+;;
+;; Copyright (c) Huahai Yang. All rights reserved.
+;; The use and distribution terms for this software are covered by the
+;; Eclipse Public License 2.0 (https://opensource.org/license/epl-2-0)
+;; which can be found in the file LICENSE at the root of this distribution.
+;; By using this software in any fashion, you are agreeing to be bound by
+;; the terms of this license.
+;; You must not remove this notice, or any other, from this software.
+;;
 (ns datalevin.query.source
-  "Embedded query-source SPI v2, introduced in Datalevin 1.2.8.
+  "Embedded query-source SPI.
 
   Sources are caller-owned. Sessions and owned-batch cursors belong to one
   invocation. See doc/query-source-spi.md for the current contract and the
-  Datalevin 1.2.9 requirements for fusion and boxed-integer interoperability.
-  Optional whole-conjunction relational and parameterized fragment protocols
-  are available in 1.2.11."
-  (:require [datalevin.query.dispatch :as dispatch]
-            [datalevin.query.source.contract :as contract]
-            [datalevin.query.source.control :as control]
-            [datalevin.query.source.permissions :as permissions]
-            [datalevin.query.source.schema :as schema]
-            [datalevin.query.source.value :as value])
-  (:import [java.lang ClassValue]))
+  requirements for fusion and boxed-integer interoperability."
+  (:require
+   [datalevin.query.dispatch :as dispatch]
+   [datalevin.query.source.contract :as contract]
+   [datalevin.query.source.control :as control]
+   [datalevin.query.source.permissions :as permissions]
+   [datalevin.query.source.schema :as schema]
+   [datalevin.query.source.value :as value])
+  (:import
+   [java.lang ClassValue]))
 
 (defprotocol IQuerySource
-  (-source-info [source] "Return immutable metadata without provider I/O.")
-  (-open-session [source request] "Authorize and acquire one read view.")
-  (-plan-source [source session request] "Plan all eligible clauses without reads."))
+  (-source-info [source]
+    "Return immutable metadata without provider I/O.")
+  (-open-session [source request]
+    "Authorize and acquire one read view.")
+  (-plan-source [source session request]
+    "Plan all eligible clauses without reads."))
 
-(defn- source-predicate [protocol]
-  (let [classes (vec (keep (fn [[type methods]] (when (and type methods) type)) (:impls protocol)))
+(defn- source-predicate
+  [protocol]
+  (let [classes     (vec
+                      (keep
+                        (fn [[type methods]] (when (and type methods) type))
+                        (:impls protocol)))
         nil-source? (boolean (get-in protocol [:impls nil]))]
     (cond
       (and (empty? classes) (not nil-source?))
@@ -40,8 +56,9 @@
           (or (instance? datalevin.query.source.IQuerySource input)
               (if (nil? input) nil-source?
                   (let [result (.get ^ClassValue checks (class input))]
-                    (if-some [known @result] known
-                             (vreset! result (satisfies? protocol input)))))))))))
+                    (if-some [known @result]
+                      known
+                      (vreset! result (satisfies? protocol input)))))))))))
 
 ;; extend/extend-type updates the protocol Var. Publish a fresh predicate on
 ;; those rare updates, so native calls need no protocol-map lookup or cache
@@ -49,8 +66,10 @@
 (locking #'IQuerySource
   (add-watch #'IQuerySource ::source-routing
              (fn [_ _ _ protocol]
-               (dispatch/install-source-predicate! (source-predicate protocol) protocol)))
-  (dispatch/install-source-predicate! (source-predicate IQuerySource) IQuerySource))
+               (dispatch/install-source-predicate!
+                 (source-predicate protocol) protocol)))
+  (dispatch/install-source-predicate!
+    (source-predicate IQuerySource) IQuerySource))
 
 (defprotocol IQuerySourceSession
   (-session-info [session] "Return the acquired read-view metadata.")

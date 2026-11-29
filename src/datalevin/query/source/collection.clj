@@ -1,32 +1,45 @@
+;;
+;; Copyright (c) Huahai Yang. All rights reserved.
+;; The use and distribution terms for this software are covered by the
+;; Eclipse Public License 2.0 (https://opensource.org/license/epl-2-0)
+;; which can be found in the file LICENSE at the root of this distribution.
+;; By using this software in any fashion, you are agreeing to be bound by
+;; the terms of this license.
+;; You must not remove this notice, or any other, from this software.
+;;
 (ns ^:no-doc datalevin.query.source.collection
   "Invocation-owned local collection sources and controlled shared matching."
-  (:require [datalevin.db :as db]
-            [datalevin.query.resolve.pattern :as pattern]
-            [datalevin.query.source.control :as control]
-            [datalevin.query.source.inputs :as inputs]
-            [datalevin.query.source.runtime :as rt]
-            [datalevin.query.source.value :as value :refer [fail!]]
-            [datalevin.util :as u])
-  (:import [datalevin.parser Constant Placeholder Variable]
-           [java.util IdentityHashMap List]
-           [org.eclipse.collections.impl.list.mutable FastList]))
+  (:require
+   [datalevin.db :as db]
+   [datalevin.query.resolve.pattern :as pattern]
+   [datalevin.query.source.control :as control]
+   [datalevin.query.source.inputs :as inputs]
+   [datalevin.query.source.runtime :as rt]
+   [datalevin.query.source.value :as value :refer [fail!]]
+   [datalevin.util :as u])
+  (:import
+   [datalevin.parser Constant Placeholder Variable]
+   [java.util IdentityHashMap List]
+   [org.eclipse.collections.impl.list.mutable FastList]))
 
 (defrecord ^:private OwnedCollection [control query-id closed? rows])
 
 (defn owned? [x] (instance? OwnedCollection x))
 
-(defn collection? [x]
-  (or (owned? x) (u/seqable? x) (u/array? x)))
+(defn collection? [x] (or (owned? x) (u/seqable? x) (u/array? x)))
 
-(defn- retain! [runtime token]
-  (rt/own! runtime #(control/release! token)))
+(defn- retain! [runtime token] (rt/own! runtime #(control/release! token)))
 
-(defn- containers! [runtime ^long rows ^long width]
-  (when (> rows Integer/MAX_VALUE) (fail! :query-source/limit :inputs))
-  (retain! runtime
-    (control/reserve! (:control runtime)
+(defn- containers!
+  [runtime ^long rows ^long width]
+  (when (> rows Integer/MAX_VALUE)
+    (fail! :query-source/limit :inputs))
+  (retain!
+    runtime
+    (control/reserve!
+      (:control runtime)
       {:retained-bytes (value/add-charge 1024
-                         (value/multiply-charge rows (+ 192 (* 32 width))))})))
+                                         (value/multiply-charge rows (+ 192 (* 32 width))))})))
 
 (defn check!
   "An owned source is usable only within its capturing invocation."

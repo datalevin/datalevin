@@ -34,17 +34,17 @@
 
 (defn- conventional-alternative
   [context logical-key demand access-plans]
-  (let [plan-size  (estimated-plan-size context)
-        base-cost  (estimated-plan-cost context)
-        late       (estimated-late-cost context plan-size access-plans)
-        size        (:output-size late)
-        late-cost  (:cost late)
-        access-cost (conventional-access-cost access-plans)
-        effective-late-cost (max (double late-cost)
-                                 (double access-cost))
-        properties (qplan/->PhysicalProperties
-                     (:ordering demand) false true :exact
-                     #{:complete :top-k-enforced})
+  (let [plan-size     (estimated-plan-size context)
+        base-cost     (estimated-plan-cost context)
+        late          (estimated-late-cost context plan-size access-plans)
+        size          (:output-size late)
+        late-cost     (:cost late)
+        access-cost   (conventional-access-cost access-plans)
+        effective-late-cost
+        (max (double late-cost) (double access-cost))
+        properties    (qplan/->PhysicalProperties
+                        (:ordering demand) false true :exact
+                        #{:complete :top-k-enforced})
         enforcer-cost (top-k-enforcer-cost size demand)
         cost          (+ (double base-cost)
                          effective-late-cost
@@ -55,12 +55,12 @@
       (qplan/->PlanAlternative
         :conventional logical-key properties plan
         cost size nil)
-      :cost-breakdown {:base        base-cost
-                       :late        late-cost
+      :cost-breakdown {:base              base-cost
+                       :late              late-cost
                        :access-expression access-cost
-                       :effective-late effective-late-cost
-                       :late-stages (:stages late)
-                       :enforcer    enforcer-cost})))
+                       :effective-late    effective-late-cost
+                       :late-stages       (:stages late)
+                       :enforcer          enforcer-cost})))
 
 (defn- root-access-properties
   [fragment-properties demand]
@@ -87,18 +87,19 @@
   [logical-key fallback access-plan fragment]
   (let [{:keys [step demand work estimate
                 correlated? outer-query outer-estimate]} access-plan
-        fragment-plan (:plan fragment)
+
+        fragment-plan       (:plan fragment)
         fragment-properties (:properties fragment)
-        joins       (:joins fragment-plan)
-        operators   (:operators fragment-plan)
-        fragment-cols (fragment-output-cols step joins)
-        access-plan (assoc access-plan
-                           :joins joins
-                           :operators operators
-                           :fragment-cols fragment-cols
-                           :fragment-properties fragment-properties
-                           :fragment-cost (:cost fragment)
-                           :fragment-size (:size fragment))
+        joins               (:joins fragment-plan)
+        operators           (:operators fragment-plan)
+        fragment-cols       (fragment-output-cols step joins)
+        access-plan         (assoc access-plan
+                                   :joins joins
+                                   :operators operators
+                                   :fragment-cols fragment-cols
+                                   :fragment-properties fragment-properties
+                                   :fragment-cost (:cost fragment)
+                                   :fragment-size (:size fragment))
         adaptive-top-k?
         (and (not correlated?)
              (qaccess/adaptive-top-k-properties?
@@ -109,7 +110,7 @@
         (and (not correlated?)
              (qaccess/adaptive-limit-properties?
                (:capabilities fragment-properties) demand))
-        adaptive? (or adaptive-top-k? adaptive-limit?)
+        adaptive?           (or adaptive-top-k? adaptive-limit?)
         per-open-cost
         (double
           (if adaptive?
@@ -121,13 +122,13 @@
                 (:rows estimate)
                 (qaccess/estimate-output-rows estimate))
               0))
-        outer-rows (long (if correlated?
-                           (or (:rows outer-estimate) 1)
-                           1))
-        modeled-joins? (some #(= :indexed-join (:operation %))
-                             (:join-stages estimate))
-        all-joins      (or (:joins access-plan) [])
-        candidate-rows per-open-rows
+        outer-rows          (long (if correlated?
+                                    (or (:rows outer-estimate) 1)
+                                    1))
+        modeled-joins?      (some #(= :indexed-join (:operation %))
+                                  (:join-stages estimate))
+        all-joins           (or (:joins access-plan) [])
+        candidate-rows      per-open-rows
         unmodeled-join-cost
         (if modeled-joins?
           0.0
@@ -150,46 +151,46 @@
               (+ per-open-cost
                  (double unmodeled-join-cost)
                  physical-adjustment)))
-        rows      (long (* outer-rows per-open-rows))
-        properties (root-access-properties fragment-properties demand)
+        rows                (long (* outer-rows per-open-rows))
+        properties          (root-access-properties fragment-properties demand)
         estimated-size
         (estimate-round
           (* (double rows)
              (double (or (:yield estimate) 1.0))))
-        size (max 0 (long estimated-size))
-        enforcer-cost (top-k-enforcer-cost size demand)
-        cost          (+ (double access-cost) (double enforcer-cost))
-        plan (assoc
-               (qplan/->AccessRootPlan
-                 (cond
-                   correlated?     :correlated-complete
-                   adaptive-top-k? :adaptive-top-k
-                   adaptive-limit? :adaptive-limit
-                   :else           :complete)
-                 step nil demand work properties
-                 cost size fallback)
-               :access-plan access-plan
-               :outer-query outer-query
-               :logical-key logical-key
-               :joins joins
-               :operators operators
-               :fragment-cols fragment-cols
-               :fragment-properties fragment-properties)]
+        size                (max 0 (long estimated-size))
+        enforcer-cost       (top-k-enforcer-cost size demand)
+        cost                (+ (double access-cost) (double enforcer-cost))
+        plan                (assoc
+                              (qplan/->AccessRootPlan
+                                (cond
+                                  correlated?     :correlated-complete
+                                  adaptive-top-k? :adaptive-top-k
+                                  adaptive-limit? :adaptive-limit
+                                  :else           :complete)
+                                step nil demand work properties
+                                cost size fallback)
+                              :access-plan access-plan
+                              :outer-query outer-query
+                              :logical-key logical-key
+                              :joins joins
+                              :operators operators
+                              :fragment-cols fragment-cols
+                              :fragment-properties fragment-properties)]
     (assoc
       (qplan/->PlanAlternative
         :access logical-key properties plan cost size nil)
       :cost-breakdown
-      {:point       (:point-cost estimate)
-       :upper-bound (:upper-cost estimate)
-       :required-count (:required-count demand)
-       :outer       (when correlated? outer-estimate)
-       :access      access-cost
-       :fragment    (:cost fragment)
-       :unmodeled-joins unmodeled-join-cost
+      {:point               (:point-cost estimate)
+       :upper-bound         (:upper-cost estimate)
+       :required-count      (:required-count demand)
+       :outer               (when correlated? outer-estimate)
+       :access              access-cost
+       :fragment            (:cost fragment)
+       :unmodeled-joins     unmodeled-join-cost
        :physical-adjustment physical-adjustment
-       :enforcer    enforcer-cost
-       :selected    cost
-       :stages      (:join-stages estimate)})))
+       :enforcer            enforcer-cost
+       :selected            cost
+       :stages              (:join-stages estimate)})))
 
 (defn- quality-satisfies?
   [provided required]
@@ -299,10 +300,10 @@
 
 (defn- access-subset-alternatives
   [{:keys [access-id expr path demand estimate step joins join-candidates]}]
-  (let [joins      (vec (or join-candidates joins))
-        properties (access-fragment-properties path)
-        source-key (set (:covers expr))
-        adaptive?  (qaccess/adaptive-demand? path demand)
+  (let [joins       (vec (or join-candidates joins))
+        properties  (access-fragment-properties path)
+        source-key  (set (:covers expr))
+        adaptive?   (qaccess/adaptive-demand? path demand)
         estimated-source-size
         (long
           (if adaptive?
@@ -334,10 +335,10 @@
       (if (or (empty? queue)
               (>= (long expansions) (long c/plan-search-max)))
         (mapcat val memo)
-        (let [used       (first queue)
-              queue      (subvec queue 1)
-              frontier   (get memo used)
-              bound      (into (set (:cols step))
+        (let [used     (first queue)
+              queue    (subvec queue 1)
+              frontier (get memo used)
+              bound    (into (set (:cols step))
                                (mapcat :vars)
                                (map joins used))
               eligible
@@ -351,7 +352,7 @@
               [memo queue]
               (reduce
                 (fn [[memo queue] [i {:keys [estimate] :as join}]]
-                  (let [used'       (conj used i)
+                  (let [used'    (conj used i)
                         logical-key
                         (into source-key
                               (map (comp :clause joins))
@@ -363,9 +364,9 @@
                                   (long (or (:rows estimate) size))
                                   join-size (max 0 estimated-join-size)
                                   index-op
-                                  {:type :index-join
+                                  {:type                   :index-join
                                    :preserves-outer-order? true}
-                                  hash-op {:type :hash-join}
+                                  hash-op   {:type :hash-join}
                                   alternative
                                   (fn [operator operator-cost]
                                     (qplan/->PlanAlternative

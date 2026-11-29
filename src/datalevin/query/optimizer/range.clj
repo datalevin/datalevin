@@ -27,14 +27,14 @@
   [form]
   (cond
     (instance? SrcVar form) true
-    (qu/quoted-form? form) false
-    (qu/source? form)      true
-    (map? form)            (some (fn [[k v]]
-                                   (or (source-form? k)
-                                       (source-form? v)))
-                                 form)
-    (coll? form)           (some source-form? form)
-    :else                  false))
+    (qu/quoted-form? form)  false
+    (qu/source? form)       true
+    (map? form)             (some (fn [[k v]]
+                                    (or (source-form? k)
+                                        (source-form? v)))
+                                  form)
+    (coll? form)            (some source-form? form)
+    :else                   false))
 
 (defn- pushdownable
   "Predicates that can be pushed down involve only one free variable."
@@ -83,7 +83,9 @@
         (let [fc (first from)
               tc (first to)]
           (if (= (count from) (count to))
-            (recur (conj! intervals (persistent! thread)) (rest from) to
+            (recur (conj! intervals (persistent! thread))
+                   (rest from)
+                   to
                    (transient [fc]))
             (if fc
               (if (< ^long (range-compare fc tc) 0)
@@ -149,10 +151,12 @@
 (defn- add-range
   [m & rs]
   (let [old-range (:range m)]
-    (assoc m :range (cond
-                      (= old-range :empty-range) :empty-range
-                      old-range (or (intersect-ranges old-range rs) :empty-range)
-                      :else (combine-ranges rs)))))
+    (assoc m :range
+           (cond
+             (= old-range :empty-range) :empty-range
+             old-range                  (or (intersect-ranges old-range rs)
+                                            :empty-range)
+             :else                      (combine-ranges rs)))))
 
 (defn- prefix-successor
   "An exclusive upper bound for a string prefix in both UTF-8 index order and
@@ -185,29 +189,35 @@
     true
     (let [native-type (case value-type
                         (:string :db.type/string) :db.type/string
-                        (:long :db.type/long) :db.type/long
-                        (:ref :db.type/ref) :db.type/ref
+                        (:long :db.type/long)     :db.type/long
+                        (:ref :db.type/ref)       :db.type/ref
                         nil)
-          valid? (fn [value]
-                   (or (#{c/v0 c/vmax} value)
-                       (if (= native-type :db.type/string)
-                         (and (string? value)
-                              (.canEncode (.newEncoder StandardCharsets/UTF_8)
-                                          ^String value)
-                              (inline-string-bound? value))
-                         (int? value))))
-          cmp (fn [^bytes a ^bytes b] (Arrays/compareUnsigned a b))]
+          valid?
+          (fn [value]
+            (or (#{c/v0 c/vmax} value)
+                (if (= native-type :db.type/string)
+                  (and (string? value)
+                       (.canEncode (.newEncoder StandardCharsets/UTF_8)
+                                   ^String value)
+                       (inline-string-bound? value))
+                  (int? value))))
+          cmp         (fn [^bytes a ^bytes b] (Arrays/compareUnsigned a b))]
       (boolean
         (when (and native-type
-                   (every? (fn [[[cl lo] [ch hi]]]
-                             (and (#{:open :closed} cl) (#{:open :closed} ch)
-                                  (valid? lo) (valid? hi))) ranges))
-          (let [encoded (mapv (fn [interval]
-                               (mapv (fn [[edge value]]
-                                       [edge (b/indexable-bytes
-                                               (b/indexable nil 0 value
-                                                            native-type c/gmax))])
-                                     interval)) ranges)]
+                   (every?
+                     (fn [[[cl lo] [ch hi]]]
+                       (and (#{:open :closed} cl) (#{:open :closed} ch)
+                            (valid? lo) (valid? hi)))
+                     ranges))
+          (let [encoded (mapv
+                          (fn [interval]
+                            (mapv
+                              (fn [[edge value]]
+                                [edge (b/indexable-bytes
+                                        (b/indexable nil 0 value
+                                                     native-type c/gmax))])
+                              interval))
+                          ranges)]
             (and (every? (fn [[[cl lo] [ch hi]]]
                            (let [order (long (cmp lo hi))]
                              (or (neg? order)
@@ -219,7 +229,7 @@
                                  (and (zero? order)
                                       (not= [ch cl] [:closed :closed])))))
                          (partition 2 1 (sort #(cmp (second (first %1))
-                                                   (second (first %2)))
+                                                    (second (first %2)))
                                               encoded))))))))))
 
 (defn- literal-prefix-range
@@ -238,11 +248,14 @@
   (let [escape (or escape \!)]
     (if (and (char? escape) (< (int escape) 128)
              (.canEncode (.newEncoder StandardCharsets/UTF_8) pattern))
-      (let [end (long (reduce min (.length pattern)
-                              (filter #(<= 0 ^long %)
-                                      [(.indexOf pattern (int \%))
-                                       (.indexOf pattern (int \_))
-                                       (.indexOf pattern (int escape))])))
+      (let [end    (long
+                     (reduce
+                       min
+                       (.length pattern)
+                       (filter #(<= 0 ^long %)
+                               [(.indexOf pattern (int \%))
+                                (.indexOf pattern (int \_))
+                                (.indexOf pattern (int escape))])))
             exact? (= end (.length pattern))
             prefix (.substring pattern 0 end)]
         (cond
@@ -454,46 +467,48 @@
   (let [pred        (first clause)
         and-clauses (split-and-clauses pred)
         preds       (or and-clauses [pred])
-        apply-pred  (fn [m pred]
-                      (let [[f & args] pred]
-                        (if (some list? pred)
-                          (or (when (= f 'or)
-                                (equality-union-range helpers source m pred v))
-                              (update m :pred add-pred
-                                      (nested-pred helpers f args v)))
-                          (case f
-                            (< <= > >=)
-                            (if (inexact-inequality-range-attr?
-                                  helpers source (:attr m))
-                              (update m :pred add-pred
-                                      (activate-var-pred helpers v pred))
-                              (inequality->range m f args v))
-                            =
-                            (if (some #(QueryKey/containsBytes %) args)
-                              ;; Serialized data bounds are not logical equality
-                              ;; bounds. Keep content equality in the scan filter.
-                              (update m :pred add-pred
-                                      (activate-var-pred helpers v pred))
-                              (equality->range m args))
-                            like        (optimize-like helpers m pred args v false)
-                            not-like    (optimize-like helpers m pred args v true)
-                            in          (in-convert-range m args false)
-                            not-in      (in-convert-range m args true)
-                            (update m :pred add-pred
-                                    (activate-var-pred helpers v pred))))))]
+        apply-pred
+        (fn [m pred]
+          (let [[f & args] pred]
+            (if (some list? pred)
+              (or (when (= f 'or)
+                    (equality-union-range helpers source m pred v))
+                  (update m :pred add-pred
+                          (nested-pred helpers f args v)))
+              (case f
+                (< <= > >=)
+                (if (inexact-inequality-range-attr?
+                      helpers source (:attr m))
+                  (update m :pred add-pred
+                          (activate-var-pred helpers v pred))
+                  (inequality->range m f args v))
+                =
+                (if (some #(QueryKey/containsBytes %) args)
+                  ;; Serialized data bounds are not logical equality
+                  ;; bounds. Keep content equality in the scan filter.
+                  (update m :pred add-pred
+                          (activate-var-pred helpers v pred))
+                  (equality->range m args))
+                like     (optimize-like helpers m pred args v false)
+                not-like (optimize-like helpers m pred args v true)
+                in       (in-convert-range m args false)
+                not-in   (in-convert-range m args true)
+                (update m :pred add-pred
+                        (activate-var-pred helpers v pred))))))]
     (w/postwalk
-     (fn [m]
-       (if (= (:var m) v)
-         (reduce apply-pred m preds)
-         m))
-     nodes)))
+      (fn [m]
+        (if (= (:var m) v)
+          (reduce apply-pred m preds)
+          m))
+      nodes)))
 
 (defn- add-pred-clause
   [helpers graph clause v]
   (reduce-kv
-   (fn [graph source nodes]
-     (assoc graph source (add-pred-clause-to-source helpers source nodes clause v)))
-   {} graph))
+    (fn [graph source nodes]
+      (assoc graph source
+             (add-pred-clause-to-source helpers source nodes clause v)))
+    {} graph))
 
 (defn- implied-equalities
   "Project Boolean equality filters onto individual variables. Conjunctions
@@ -564,48 +579,55 @@
   a conjunct can supply a restriction while other conjuncts remain residual."
   ([form var] (string-domain form var false))
   ([form var complete?]
-   (let [bounded #(when (and (some? %) (<= (count %) max-prefix-alternatives)) %)]
+   (let [bounded #(when (and (some? %) (<= (count %) max-prefix-alternatives))
+                    %)]
      (when (list? form)
        (let [[op & args] form]
          (case op
-           = (when (= 2 (count args))
-               (let [[a b] args]
-                 (cond
-                   (and (= a var) (string? b)) #{b}
-                   (and (= b var) (string? a)) #{a})))
-           in (when (and (= 2 (count args)) (= var (first args))
-                         (coll? (second args)) (not (map? (second args)))
-                         (or (not complete?)
-                             (vector? (second args)) (set? (second args)))
-                         (<= (count (second args)) max-prefix-alternatives)
-                         (every? string? (second args)))
-                (set (second args)))
+           =   (when (= 2 (count args))
+                 (let [[a b] args]
+                   (cond
+                     (and (= a var) (string? b)) #{b}
+                     (and (= b var) (string? a)) #{a})))
+           in  (when (and (= 2 (count args)) (= var (first args))
+                          (coll? (second args)) (not (map? (second args)))
+                          (or (not complete?)
+                              (vector? (second args)) (set? (second args)))
+                          (<= (count (second args)) max-prefix-alternatives)
+                          (every? string? (second args)))
+                 (set (second args)))
            and (let [domains (mapv #(string-domain % var complete?) args)]
                  (when (and (seq domains)
                             (or (not complete?) (every? some? domains)))
                    (when-let [known (seq (keep identity domains))]
                      (reduce set/intersection known))))
-           or (let [domains (mapv #(string-domain % var complete?) args)]
-                (when (and (seq domains) (every? some? domains))
-                  (bounded (reduce set/union domains))))
+           or  (let [domains (mapv #(string-domain % var complete?) args)]
+                 (when (and (seq domains) (every? some? domains))
+                   (bounded (reduce set/union domains))))
            nil))))))
 
 (defn- prefix-output-ranges
   [^long length values]
-  (loop [values (seq values) ranges []]
+  (loop [values (seq values)
+         ranges []]
     (if-let [^String value (first values)]
       (let [n (.length value)]
         (cond
           ;; A truncated prefix cannot equal a longer constant.
-          (< length n) (recur (next values) ranges)
+          (< length n)
+          (recur (next values) ranges)
           (not (and (.canEncode (.newEncoder StandardCharsets/UTF_8) value)
-                    (inline-string-bound? value))) nil
+                    (inline-string-bound? value)))
+          nil
           ;; A shorter output means the complete input is that string.
-          (< n length) (recur (next values)
-                             (conj ranges [[:closed value] [:closed value]]))
-          (zero? n) nil ; length zero produces "" for every string
-          :else (when-let [range (literal-prefix-range value)]
-                  (recur (next values) (conj ranges range)))))
+          (< n length)
+          (recur (next values)
+                 (conj ranges [[:closed value] [:closed value]]))
+          (zero? n)
+          nil ; length zero produces "" for every string
+          :else
+          (when-let [range (literal-prefix-range value)]
+            (recur (next values) (conj ranges range)))))
       (if (seq ranges) (combine-ranges ranges) :empty-range))))
 
 (defn- ascii-prefix-domain?
@@ -626,19 +648,20 @@
   [^long length values]
   (if (seq values)
     (combine-ranges
-      (mapv (fn [^String value]
-              (if (< (.length value) length)
-                [[:closed value] [:closed value]]
-                ;; Native string keys have trailing flags. NUL suffixes can
-                ;; sort before the bare prefix, including the upper prefix.
-                ;; Widen the lower bound; a native predicate or retained
-                ;; residual handles both edges. Bounds remain necessary when a
-                ;; lookup reconstructs logical inequality predicates.
-                (let [last-index (dec (.length value))
-                      lower (str (.substring value 0 last-index)
-                                 (char (dec (int (.charAt value last-index)))))]
-                  [[:open lower] [:open (prefix-successor value)]])))
-            values))
+      (mapv
+        (fn [^String value]
+          (if (< (.length value) length)
+            [[:closed value] [:closed value]]
+            ;; Native string keys have trailing flags. NUL suffixes can
+            ;; sort before the bare prefix, including the upper prefix.
+            ;; Widen the lower bound; a native predicate or retained
+            ;; residual handles both edges. Bounds remain necessary when a
+            ;; lookup reconstructs logical inequality predicates.
+            (let [last-index (dec (.length value))
+                  lower      (str (.substring value 0 last-index)
+                                  (char (dec (int (.charAt value last-index)))))]
+              [[:open lower] [:open (prefix-successor value)]])))
+        values))
     :empty-range))
 
 (defn- prefix-domain-predicate
@@ -660,23 +683,26 @@
 (defn- remove-proven-prefix-work
   [{:keys [parsed-q late-clauses] :as context} producer predicates]
   (let [{:keys [output length]} (total-prefix-expression producer)
-        proven (into #{}
-                     (comp (filter #(exact-prefix-predicate? % output length))
-                           (map vector)) predicates)
-        remaining (into [] (remove proven) late-clauses)
+        proven
+        (into #{}
+              (comp (filter #(exact-prefix-predicate? % output length))
+                 (map vector)) predicates)
+        remaining
+        (into [] (remove proven) late-clauses)
         ;; Ignore the predicates just proved, while retaining all other uses,
         ;; including scoped clauses, find/with, inputs and function bindings.
-        used? (or (contains? (qu/collect-vars
-                              [(dissoc parsed-q :qwhere :qorig-where)
-                               (:rels context)]) output)
-                  (some #(contains? (qu/collect-vars %) output)
-                        (remove (conj proven producer)
-                                (:qorig-where parsed-q))))]
+        used?
+        (or (contains? (qu/collect-vars
+                         [(dissoc parsed-q :qwhere :qorig-where)
+                          (:rels context)]) output)
+            (some #(contains? (qu/collect-vars %) output)
+                  (remove (conj proven producer)
+                          (:qorig-where parsed-q))))]
     (if (empty? proven)
       context
       (cond-> (assoc context :late-clauses remaining)
         (not used?) (update :late-clauses #(into [] (remove #{producer}) %))
-        used? (update :range-proven-prefixes (fnil conj #{}) producer)))))
+        used?       (update :range-proven-prefixes (fnil conj #{}) producer)))))
 
 (defn defer-prefix-projections
   "Compute a proven total string projection after adjacent absence filters
@@ -685,8 +711,9 @@
   [clauses proven initial-bound]
   (loop [todo (seq clauses) bound initial-bound result []]
     (if-let [clause (first todo)]
-      (let [{:keys [input output]} (when (contains? proven clause)
-                                    (total-prefix-expression clause))
+      (let [{:keys [input output]}
+            (when (contains? proven clause)
+              (total-prefix-expression clause))
             [filters tail]
             (when (and input (contains? bound input)
                        (not (contains? bound output)))
@@ -703,8 +730,10 @@
 (defn- pushdown-prefix-expressions
   [{:keys [parsed-q] :as context} helpers]
   (let [forms (:qorig-where parsed-q)
-        producers (keep #(when-let [expression (total-prefix-expression %)]
-                           (assoc expression :form %)) forms)]
+        producers
+        (keep #(when-let [expression (total-prefix-expression %)]
+                 (assoc expression :form %))
+              forms)]
     (if (seq producers)
       (let [predicates (into []
                              (keep (fn [[parsed form]]
@@ -713,41 +742,53 @@
                              (map vector (:qwhere parsed-q) forms))]
         (reduce
           (fn [context {:keys [input output length form]}]
-            (if-let [domains (seq (keep #(string-domain % output) predicates))]
-              (let [values (reduce set/intersection domains)
+            (if-let [domains (seq (keep #(string-domain % output)
+                                        predicates))]
+              (let [values   (reduce set/intersection domains)
                     guarded? (some #(exact-prefix-predicate? % output length)
                                    predicates)
-                    guard (when guarded? (prefix-domain-predicate length values))]
-               (if-let [ranges (if (ascii-prefix-domain? length values)
-                                 (guarded-prefix-ranges length values)
-                                 (prefix-output-ranges length values))]
-                (let [restricted? (volatile! false)
-                      context
-                      (update context :graph
-                        (fn [graph]
-                          (into {}
-                                (map (fn [[source nodes]]
-                                       [source
-                                        (w/postwalk
-                                          (fn [m]
-                                            (if (and (map? m) (= input (:var m))
-                                                     (#{:string :db.type/string}
-                                                       (when-let [value-type
-                                                                  (:attr-value-type helpers)]
-                                                         (value-type source (:attr m)))))
-                                              (do
-                                                (vreset! restricted? true)
-                                                (if (= ranges :empty-range)
-                                                  (assoc m :range :empty-range)
-                                                  (cond-> (apply add-range m ranges)
-                                                    guard (update :pred add-pred guard))))
-                                              m))
-                                          nodes)]))
-                                graph)))]
-                  (if @restricted?
-                    (remove-proven-prefix-work context form predicates)
-                    context))
-                context))
+                    guard    (when guarded?
+                               (prefix-domain-predicate length values))]
+                (if-let [ranges (if (ascii-prefix-domain? length values)
+                                  (guarded-prefix-ranges length values)
+                                  (prefix-output-ranges length values))]
+                  (let [restricted? (volatile! false)
+                        context
+                        (update
+                          context :graph
+                          (fn [graph]
+                            (into {}
+                                  (map
+                                    (fn [[source nodes]]
+                                      [source
+                                       (w/postwalk
+                                         (fn [m]
+                                           (if (and
+                                                 (map? m)
+                                                 (= input (:var m))
+                                                 (#{:string :db.type/string}
+                                                   (when-let
+                                                       [value-type
+                                                        (:attr-value-type
+                                                         helpers)]
+                                                     (value-type
+                                                       source (:attr m)))))
+                                             (do
+                                               (vreset! restricted? true)
+                                               (if (= ranges :empty-range)
+                                                 (assoc m :range :empty-range)
+                                                 (cond->
+                                                     (apply add-range m ranges)
+                                                   guard (update
+                                                           :pred
+                                                           add-pred guard))))
+                                             m))
+                                         nodes)]))
+                                  graph)))]
+                    (if @restricted?
+                      (remove-proven-prefix-work context form predicates)
+                      context))
+                  context))
               context))
           context producers))
       context)))
@@ -757,21 +798,21 @@
   Multi-variable predicates remain late to enforce correlations between vars."
   [{:keys [parsed-q graph] :as context} helpers]
   (let [context (pushdown-prefix-expressions context helpers)
-        gseq (tree-seq coll? seq graph)]
+        gseq    (tree-seq coll? seq graph)]
     (u/reduce-indexed
-     (fn [c where i]
-       (if-let [v (pushdownable where gseq)]
-         (let [clause (nth (:qorig-where parsed-q) i)]
-           (-> c
-               (update :late-clauses #(remove #{clause} %))
-               (update :opt-clauses conj clause)
-               ;; Keep :var even for exact LIKE so projection and later joins
-               ;; retain the binding. A singleton range still uses the index.
-               (update :graph #(add-pred-clause helpers % clause v))))
-         (if (and (instance? Predicate where)
-                  (< 1 (count (qu/collect-vars (:args where))))
-                  (not (source-form? (:args where))))
-           (pushdown-implied-equalities
-             c helpers (nth (:qorig-where parsed-q) i) gseq)
-           c)))
-     context (:qwhere parsed-q))))
+      (fn [c where i]
+        (if-let [v (pushdownable where gseq)]
+          (let [clause (nth (:qorig-where parsed-q) i)]
+            (-> c
+                (update :late-clauses #(remove #{clause} %))
+                (update :opt-clauses conj clause)
+                ;; Keep :var even for exact LIKE so projection and later joins
+                ;; retain the binding. A singleton range still uses the index.
+                (update :graph #(add-pred-clause helpers % clause v))))
+          (if (and (instance? Predicate where)
+                   (< 1 (count (qu/collect-vars (:args where))))
+                   (not (source-form? (:args where))))
+            (pushdown-implied-equalities
+              c helpers (nth (:qorig-where parsed-q) i) gseq)
+            c)))
+      context (:qwhere parsed-q))))

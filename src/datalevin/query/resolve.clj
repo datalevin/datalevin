@@ -207,8 +207,8 @@
             (cond
               (and (instance? BindScalar binding)
                    (instance? SrcVar (:variable binding)))
-              (update context :sources assoc (get-in binding [:variable :symbol])
-                      value)
+              (update context :sources assoc
+                      (get-in binding [:variable :symbol]) value)
 
               (and (instance? BindScalar binding)
                    (instance? RulesVar (:variable binding)))
@@ -393,22 +393,25 @@
 
            :else
            (aset static-args i arg))))
-     (let [prepare (:prepare-call context)
-           dynamic-positions (when (or prepare
-                                      (identical? resolved built-ins/like)
-                                      (identical? resolved built-ins/not-like))
-                               (into #{} (keep-indexed #(when (some? %2) %1)) tuples-args))
+     (let [prepare                (:prepare-call context)
+           dynamic-positions
+           (when (or prepare
+                     (identical? resolved built-ins/like)
+                     (identical? resolved built-ins/not-like))
+             (into #{} (keep-indexed #(when (some? %2) %1)) tuples-args))
            ;; Bounded source programs admit scalar calls before execution.
            ;; Their preparer supplies workspace/ownership accounting while
            ;; binding and filtering continue through the ordinary resolver.
-           invoke (if prepare
-                    (prepare f resolved static-args dynamic-positions)
-                    (prepare-call resolved static-args dynamic-positions))
+           invoke
+           (if prepare
+             (prepare f resolved static-args dynamic-positions)
+             (prepare-call resolved static-args dynamic-positions))
            ;; Projection metadata belongs on resolved values, not query symbols
            ;; or nested expressions whose evaluation would discard it.
-           call (if needed
-                  #(invoke (object-array (attach-needed-meta % needed)))
-                  invoke)
+           call
+           (if needed
+             #(invoke (object-array (attach-needed-meta % needed)))
+             invoke)
            tuple-bindings
            (into []
                  (keep-indexed
@@ -422,9 +425,9 @@
                    (fn [i tuple-arg]
                      (when (fn? tuple-arg) [i tuple-arg])))
                  tuples-args)
-           ^ints tuple-positions (int-array (map first tuple-bindings))
-           ^ints tuple-indexes   (int-array (map (comp int second)
-                                                 tuple-bindings))
+           ^ints tuple-positions  (int-array (map first tuple-bindings))
+           ^ints tuple-indexes    (int-array (map (comp int second)
+                                                  tuple-bindings))
            ^ints nested-positions (int-array (map first nested-bindings))
            ^objects nested-fns    (object-array (map second nested-bindings))
            tuple-count            (alength tuple-positions)
@@ -443,9 +446,10 @@
   (let [[[f & args]]         clause
         attrs                (qu/collect-fn-arg-vars args)
         [context production] (rel-prod-by-attrs context attrs)
-        new-rel              (let [tuple-pred (-call-fn context production f args)]
-                               (update production :tuples
-                                       #(r/select-tuples tuple-pred %)))]
+        new-rel
+        (let [tuple-pred (-call-fn context production f args)]
+          (update production :tuples
+                  #(r/select-tuples tuple-pred %)))]
     (update context :rels conj new-rel)))
 
 (defn- bind-coll-tuples
@@ -772,9 +776,9 @@
   ([context clauses]
    (resolve-clauses context clauses nil))
   ([context clauses selector]
-   (loop [context          context
-          pending          (vec clauses)
-          candidate-values nil
+   (loop [context           context
+          pending           (vec clauses)
+          candidate-values  nil
           candidates-ready? false]
      (if (empty? pending)
        context
@@ -788,37 +792,45 @@
                (singleton-domain-candidate-values context clauses)
                candidate-values)
              candidates-ready? (or candidates-ready? plan-candidates?)
-             bound (bound-vars context)
-               ready (into []
-                           (keep-indexed
-                             (if (::rule-clause/required-heads? (meta (:rules context)))
-                               (fn [i clause]
-                                 (when (and (clause-bindings-ready? bound clause)
-                                            (or (not (rule-clause/rule-call? context clause))
-                                                (set/subset? (rule-clause/required-rule-vars context clause) bound)))
-                                   i))
-                               (fn [i clause]
-                                 (when (clause-bindings-ready? bound clause) i))))
-                           pending)
-               selected (when (and selector (seq ready))
-                          (selector context pending ready))
-               idx (if (some #{selected} ready) selected (first ready))]
-           (if (some? idx)
-             (if-let [{next-context :context consumed :idxs}
-                      (or (resolve-bound-value-presence-prefix
-                            context pending idx)
-                          (when (seq candidate-values)
-                            (resolve-singleton-domain-scan
-                              context pending idx candidate-values)))]
-               (recur next-context
-                      (u/remove-idxs (set consumed) pending)
-                      candidate-values candidates-ready?)
-               (recur (resolve-clause context (nth pending idx))
-                      (u/vec-remove pending idx)
-                      candidate-values candidates-ready?))
-             ;; Preserve the resolver's detailed insufficient-binding error
-             ;; when the conjunction has no clause capable of making progress.
-             (reduce resolve-clause context pending)))))))
+             bound             (bound-vars context)
+             ready
+             (into
+               []
+               (keep-indexed
+                 (if (::rule-clause/required-heads? (meta (:rules context)))
+                   (fn [i clause]
+                     (when (and (clause-bindings-ready? bound clause)
+                                (or (not (rule-clause/rule-call?
+                                           context clause))
+                                    (set/subset?
+                                      (rule-clause/required-rule-vars
+                                        context clause)
+                                      bound)))
+                       i))
+                   (fn [i clause]
+                     (when (clause-bindings-ready? bound clause) i))))
+               pending)
+             selected          (when (and selector (seq ready))
+                                 (selector context pending ready))
+             idx               (if (some #{selected} ready)
+                                 selected
+                                 (first ready))]
+         (if (some? idx)
+           (if-let [{next-context :context consumed :idxs}
+                    (or (resolve-bound-value-presence-prefix
+                          context pending idx)
+                        (when (seq candidate-values)
+                          (resolve-singleton-domain-scan
+                            context pending idx candidate-values)))]
+             (recur next-context
+                    (u/remove-idxs (set consumed) pending)
+                    candidate-values candidates-ready?)
+             (recur (resolve-clause context (nth pending idx))
+                    (u/vec-remove pending idx)
+                    candidate-values candidates-ready?))
+           ;; Preserve the resolver's detailed insufficient-binding error
+           ;; when the conjunction has no clause capable of making progress.
+           (reduce resolve-clause context pending)))))))
 
 (defn resolve-branch-clauses
   "Resolve a conjunction using the active late or-join branch selector."
@@ -833,18 +845,19 @@
         _            (check-free-subset (bound-vars context) vars branches)
         join-context (limit-context context vars)]
     (into []
-          (comp (map (fn [branch]
-                       (-> (if (and *or-join-branch-selector*
-                                    (sequential? branch)
-                                    (= 'and (first branch)))
-                             (resolve-branch-clauses join-context (next branch))
-                             (resolve-clause join-context branch))
-                           (limit-context vars))))
-                (map #(let [rels (:rels %)]
-                        (if (seq rels)
-                          (-> (reduce j/hash-join rels)
-                              project-visible-distinct)
-                          []))))
+          (comp (map
+               (fn [branch]
+                 (-> (if (and *or-join-branch-selector*
+                              (sequential? branch)
+                              (= 'and (first branch)))
+                       (resolve-branch-clauses join-context (next branch))
+                       (resolve-clause join-context branch))
+                     (limit-context vars))))
+             (map #(let [rels (:rels %)]
+                     (if (seq rels)
+                       (-> (reduce j/hash-join rels)
+                           project-visible-distinct)
+                       []))))
           branches)))
 
 (defn union-or-join-branch-relations
@@ -892,19 +905,23 @@
 
      '[or *]
      (let [[_ & branches] clause
-           _              (check-free-same (bound-vars context) branches clause)
-           contexts       (map #(resolve-clause context %) branches)]
-       (assoc (first contexts) :rels [(transduce
-                                        (map #(-> (reduce j/hash-join (:rels %))
-                                                  project-visible-distinct))
-                                        r/sum-rel-dedupe
-                                        contexts)]))
+
+           _ (check-free-same (bound-vars context) branches clause)
+
+           contexts (map #(resolve-clause context %) branches)]
+       (assoc (first contexts) :rels
+              [(transduce
+                 (map #(-> (reduce j/hash-join (:rels %))
+                           project-visible-distinct))
+                 r/sum-rel-dedupe
+                 contexts)]))
 
      '[or-join [[*] *] *]
      (let [[_ [req-vars & vars] & branches] clause
-           req-vars                         (into #{} (filter qu/binding-var?)
-                                                     req-vars)
-           bound                            (bound-vars context)]
+
+           req-vars (into #{} (filter qu/binding-var?)
+                          req-vars)
+           bound    (bound-vars context)]
        (check-bound bound req-vars orig-clause)
        (check-free-subset bound vars branches)
        (recur context (list* 'or-join (concatv req-vars vars) branches) clause))
@@ -930,12 +947,14 @@
            context1      (assoc context :rels
                                 [(reduce j/hash-join (:rels context))])
            outer-rel     (single (:rels context1))
-           neg-rel       (or (witness/resolve-single-pattern
-                               context1 outer-rel
-                               (vec (set/intersection bound negation-vars))
-                               clauses)
-                             (reduce j/hash-join
-                                     (:rels (reduce resolve-clause context1 clauses))))]
+           neg-rel
+           (or (witness/resolve-single-pattern
+                 context1 outer-rel
+                 (vec (set/intersection bound negation-vars))
+                 clauses)
+               (reduce
+                 j/hash-join
+                 (:rels (reduce resolve-clause context1 clauses))))]
        (assoc context1 :rels
               [(j/subtract-rel outer-rel neg-rel)]))
 

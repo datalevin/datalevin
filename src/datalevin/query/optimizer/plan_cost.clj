@@ -137,8 +137,9 @@
   estimates retain their own selectivity model."
   [^long size steps]
   (let [{:keys [know-e? pred mcount sample-input-size]} (first steps)
-        {:keys [result sample]} (peek steps)
-        input-size (if result mcount sample-input-size)
+        {:keys [result sample]}                         (peek steps)
+
+        input-size  (if result mcount sample-input-size)
         output-size (cond result (.size ^List result)
                           sample (.size ^List sample))]
     (if (and (= 1 (count steps)) (not know-e?) pred input-size output-size
@@ -270,7 +271,7 @@
           (estimate-link-cost input-size output-size)
           0)
         initial
-        {:cost expansion-cost
+        {:cost        expansion-cost
          :output-size output-size
          :stages
          (cond-> []
@@ -291,10 +292,10 @@
                                              [:post-top-k-enrichment :limit]
                                              output-size)))
                               output-size)
-                stage-cost (estimate-row-evaluation-cost stage-input)]
-            {:cost   (+ (double cost) (double stage-cost))
+                stage-cost  (estimate-row-evaluation-cost stage-input)]
+            {:cost        (+ (double cost) (double stage-cost))
              :output-size output-size
-             :stages (conj stages
+             :stages      (conj stages
                            (cond-> {:operation operation
                                     :input     stage-input
                                     :cost      stage-cost

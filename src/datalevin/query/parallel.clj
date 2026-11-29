@@ -1,12 +1,23 @@
+;;
+;; Copyright (c) Huahai Yang. All rights reserved.
+;; The use and distribution terms for this software are covered by the
+;; Eclipse Public License 2.0 (https://opensource.org/license/epl-2-0)
+;; which can be found in the file LICENSE at the root of this distribution.
+;; By using this software in any fashion, you are agreeing to be bound by
+;; the terms of this license.
+;; You must not remove this notice, or any other, from this software.
+;;
 (ns ^:no-doc datalevin.query.parallel
   "Execute independent read partitions and drain them before releasing a query."
-  (:require [datalevin.binding.cpp.iter :as iter]
-            [datalevin.client.request :as request]
-            [datalevin.interface :as i]
-            [datalevin.timeout :as timeout])
-  (:import [datalevin.cpp Txn]
-           [java.util ArrayList]
-           [java.util.concurrent Callable ForkJoinPool Future]))
+  (:require
+   [datalevin.binding.cpp.iter :as iter]
+   [datalevin.client.request :as request]
+   [datalevin.interface :as i]
+   [datalevin.timeout :as timeout])
+  (:import
+   [datalevin.cpp Txn]
+   [java.util ArrayList]
+   [java.util.concurrent Callable ForkJoinPool Future]))
 
 (def ^:dynamic *failure* nil)
 
@@ -29,24 +40,26 @@
   All submitted work finishes before this returns or throws; cancellation never
   releases a database while a sibling still owns a cursor."
   [lmdb snapshot-id f inputs]
-  (let [failure (atom nil)
-        bindings (assoc (get-thread-bindings) #'*failure* failure)
-        run (fn [input]
-              (with-bindings bindings
+  (let [failure            (atom nil)
+        bindings           (assoc (get-thread-bindings) #'*failure* failure)
+        run
+        (fn [input]
+          (with-bindings bindings
+            (try
+              (check!)
+              (let [rtx (i/get-rtx lmdb)]
                 (try
-                  (check!)
-                  (let [rtx (i/get-rtx lmdb)]
-                    (try
-                      (when (= (long snapshot-id) (datalevin.query.parallel/snapshot-id rtx))
-                        (f input))
-                      (finally (i/return-rtx lmdb rtx))))
-                  (catch Throwable error
-                    (compare-and-set! failure nil error)
-                    nil))))
+                  (when (= (long snapshot-id)
+                           (datalevin.query.parallel/snapshot-id rtx))
+                    (f input))
+                  (finally (i/return-rtx lmdb rtx))))
+              (catch Throwable error
+                (compare-and-set! failure nil error)
+                nil))))
         ^ForkJoinPool pool (ForkJoinPool/commonPool)
-        futures (ArrayList.)
-        interrupted? (volatile! false)
-        result (volatile! [])]
+        futures            (ArrayList.)
+        interrupted?       (volatile! false)
+        result             (volatile! [])]
     (try
       (doseq [input (rest inputs)]
         (.add futures (.submit pool ^Callable (fn [] (run input)))))

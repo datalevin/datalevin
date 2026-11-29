@@ -434,23 +434,26 @@
 
 (defn- lookup-overlay
   [context database pattern entity-values]
-  (let [pattern (resolve-pattern-lookup-refs
-                  database (substitute-constants context pattern))
-        entity (first pattern)
+  (let [pattern  (resolve-pattern-lookup-refs
+                   database (substitute-constants context pattern))
+        entity   (first pattern)
         entities (or entity-values
                      (when-not (or (qu/free-var? entity) (= entity '_))
                        [entity]))
-        datoms (if entities
-                 (for [[entity eid] (resolve-entity-pairs database entities)
-                       datom (db/-e-datoms database eid)]
-                   [entity (:a datom) (:v datom)])
-                 (for [datom (db/-search database
-                                        (mapv #(when-not (or (qu/free-var? %)
-                                                            (= % '_)) %)
-                                              (if (QueryKey/containsBytes (nth pattern 2 nil))
-                                                (assoc pattern 2 '_)
-                                                pattern)))]
-                   [(:e datom) (:a datom) (:v datom)]))]
+        datoms   (if entities
+                   (for [[entity eid] (resolve-entity-pairs database entities)
+                         datom        (db/-e-datoms database eid)]
+                     [entity (:a datom) (:v datom)])
+                   (for [datom
+                         (db/-search
+                           database
+                           (mapv
+                             #(when-not (or (qu/free-var? %)
+                                            (= % '_)) %)
+                             (if (QueryKey/containsBytes (nth pattern 2 nil))
+                               (assoc pattern 2 '_)
+                               pattern)))]
+                     [(:e datom) (:a datom) (:v datom)]))]
     (lookup-pattern-coll datoms pattern)))
 
 (defn- lookup-bound-value
@@ -459,25 +462,26 @@
   removing its column without checking would lose the binding's equality."
   [context database pattern search-pattern entity-values value]
   (let [[_ attr resolved-value] search-pattern
-        original-entity (first pattern)
-        bound-entity (substitute-constant context original-entity)
-        entities (if entity-values
-                   (resolve-entity-pairs database entity-values)
-                   [[bound-entity (first search-pattern)]])
-        exact? (and (not (db/pending-tx-cache? database))
-                    (exact-index-key?
-                      (get-in (db/-schema database) [attr :db/valueType])
-                      resolved-value))
-        rows (FastList.)]
+        original-entity         (first pattern)
+        bound-entity            (substitute-constant context original-entity)
+        entities                (if entity-values
+                                  (resolve-entity-pairs database entity-values)
+                                  [[bound-entity (first search-pattern)]])
+        exact?
+        (and (not (db/pending-tx-cache? database))
+             (exact-index-key?
+               (get-in (db/-schema database) [attr :db/valueType])
+               resolved-value))
+        rows                    (FastList.)]
     (if (and entity-values (keyword? attr)
              (not (db/pending-tx-cache? database)))
       ;; A scalar value is a one-element domain. Retain the bounded-side cost
       ;; choice instead of issuing one EAV probe for every input entity.
       (let [^List tuples ((if (get-in (db/-schema database) [attr :db/noindex])
-                           lookup-pattern-domain-filtered-entity
-                           lookup-pattern-bounded-both)
-                         database [original-entity attr (nth pattern 2)]
-                         entity-values [value])]
+                            lookup-pattern-domain-filtered-entity
+                            lookup-pattern-bounded-both)
+                          database [original-entity attr (nth pattern 2)]
+                          entity-values [value])]
         (dotimes [i (.size tuples)]
           (let [^objects tuple (.get tuples i)]
             (.add rows (object-array [(aget tuple 0) attr (aget tuple 1)])))))
@@ -495,41 +499,45 @@
             (.add rows (object-array
                          [(if (some? original) original (:e datom))
                           (:a datom) value]))))))
-    (r/relation! (into {} (keep-indexed #(when (qu/binding-var? %2) [%2 %1])) pattern)
+    (r/relation! (into {}
+                       (keep-indexed #(when (qu/binding-var? %2) [%2 %1]))
+                       pattern)
                  rows)))
 
 (defn lookup-pattern-db
   [context db pattern]
-  (let [[e a v]           pattern
-        search-pattern    (delay
-                            (->> pattern
-                                 (substitute-constants context)
-                                 (resolve-pattern-lookup-refs db)
-                                 (mapv #(if (or (qu/free-var? %) (= % '_))
-                                          nil
-                                          %))))
-        bound-value       (when (qu/binding-var? v)
-                            (substitute-constant context v))
-        scan-count        (delay (long (db/-count db @search-pattern)))
-        entity-values     (when (and (qu/binding-var? e) (keyword? a))
-                            (bound-values context e))
-        value-values      (when (and (qu/binding-var? e)
-                                     (qu/binding-var? v)
-                                     (not= e v)
-                                     (keyword? a))
-                            (bound-values context v))
-        unindexed?       (get-in (db/-schema db) [a :db/noindex])
+  (let [[e a v]        pattern
+        search-pattern (delay
+                         (->> pattern
+                              (substitute-constants context)
+                              (resolve-pattern-lookup-refs db)
+                              (mapv #(if (or (qu/free-var? %) (= % '_))
+                                       nil
+                                       %))))
+        bound-value    (when (qu/binding-var? v)
+                         (substitute-constant context v))
+        scan-count     (delay (long (db/-count db @search-pattern)))
+        entity-values  (when (and (qu/binding-var? e) (keyword? a))
+                         (bound-values context e))
+        value-values   (when (and (qu/binding-var? e)
+                                  (qu/binding-var? v)
+                                  (not= e v)
+                                  (keyword? a))
+                         (bound-values context v))
+        unindexed?     (get-in (db/-schema db) [a :db/noindex])
+
         ;; An unindexed attribute is readable only from an EAV-bound entity.
         ;; Validate bound attribute variables too, before a generic wildcard
         ;; lookup could turn them into an unrestricted scan.
-        _                (when (and (nil? entity-values)
-                                    (nil? (first @search-pattern)))
-                           (if (qu/binding-var? a)
-                             (when-let [rel (rel-with-attr context a)]
-                               (doseq [tuple (:tuples rel)]
-                                 (vld/validate-indexed-attr
-                                   (db/-schema db) (nth tuple ((:attrs rel) a)))))
-                             (vld/validate-indexed-attr (db/-schema db) a)))
+        _ (when (and (nil? entity-values)
+                     (nil? (first @search-pattern)))
+            (if (qu/binding-var? a)
+              (when-let [rel (rel-with-attr context a)]
+                (doseq [tuple (:tuples rel)]
+                  (vld/validate-indexed-attr
+                    (db/-schema db) (nth tuple ((:attrs rel) a)))))
+              (vld/validate-indexed-attr (db/-schema db) a)))
+
         use-bounded-both? (and entity-values value-values)
         use-entity-multi? (and (not use-bounded-both?)
                                entity-values
@@ -545,7 +553,8 @@
                                  @scan-count))]
     (cond
       (some? bound-value)
-      (lookup-bound-value context db pattern @search-pattern entity-values bound-value)
+      (lookup-bound-value
+        context db pattern @search-pattern entity-values bound-value)
 
       (db/pending-tx-cache? db)
       (lookup-overlay context db pattern entity-values)
@@ -569,8 +578,8 @@
                                {e 0, v 1}
                                {e 0})]
         (r/relation! attrs
-                     (lookup-pattern-multi-entity db resolved-pattern
-                                                  entity-pairs v-is-var?)))
+                     (lookup-pattern-multi-entity
+                       db resolved-pattern entity-pairs v-is-var?)))
 
       use-value-multi?
       (let [e-is-var? (qu/binding-var? e)
@@ -578,8 +587,8 @@
                         {e 0, v 1}
                         {v 0})]
         (r/relation! attrs
-                     (lookup-pattern-multi-value db pattern value-values
-                                                 e-is-var?)))
+                     (lookup-pattern-multi-value
+                       db pattern value-values e-is-var?)))
 
       :else
       (let [search-pattern @search-pattern]
@@ -610,14 +619,14 @@
   (let [[e a v]        pattern
         presence-only? (and (= 3 (count pattern))
                             (or (= v '_) (qu/placeholder? v)))
-        rel             (when (qu/binding-var? e) (rel-with-attr context e))
-        ^List tuples    (when (and presence-only?
-                                   rel
-                                   (keyword? a)
-                                   (contains? (db/-schema db) a))
-                          (:tuples rel))
-        eid-idx         (when tuples (long ((:attrs rel) e)))
-        bound-count     (when tuples (.size tuples))]
+        rel            (when (qu/binding-var? e) (rel-with-attr context e))
+        ^List tuples   (when (and presence-only?
+                                  rel
+                                  (keyword? a)
+                                  (contains? (db/-schema db) a))
+                         (:tuples rel))
+        eid-idx        (when tuples (long ((:attrs rel) e)))
+        bound-count    (when tuples (.size tuples))]
     (when (and bound-count
                (not (db/pending-tx-cache? db))
                (> ^long bound-count 1)
@@ -629,7 +638,8 @@
       (let [tuples   (db/-eav-filter-presence-list db tuples eid-idx a)
             filtered (assoc rel :tuples tuples)]
         (assoc context :rels
-               (mapv #(if (identical? % rel) filtered %) (:rels context)))))))
+               (mapv #(if (identical? % rel) filtered %)
+                     (:rels context)))))))
 
 (defn matches-pattern?
   [pattern tuple]
@@ -665,22 +675,31 @@
   literal-values escapes parser constants that look like pattern syntax.
   key-values and key-equalities select exact required-input partitions of a
   rule relation after ordinary predicate matching."
-  [coll pattern {:keys [check! admit-row! invalid! columns positions literal-values key-values key-equalities]}]
+  [coll pattern {:keys [check! admit-row! invalid! columns positions
+                        literal-values key-values key-equalities]}]
   (let [rows (FastList.)]
     (doseq [tuple coll]
       (check!)
       (when (and (matches-pattern? pattern tuple)
-                 (every? (fn [[^long index constant]]
-                           (check!)
-                           (or (>= index (count tuple))
-                               (QueryKey/equiv constant (nth tuple index)))) literal-values)
-                 (every? (fn [[^long index constant]]
-                           (check!)
-                           (and (< index (count tuple)) (QueryKey/equals constant (nth tuple index)))) key-values)
-                 (every? (fn [[^long a ^long b]]
-                           (check!)
-                           (and (< a (count tuple)) (< b (count tuple))
-                                (QueryKey/equals (nth tuple a) (nth tuple b)))) key-equalities))
+                 (every?
+                   (fn [[^long index constant]]
+                     (check!)
+                     (or (>= index (count tuple))
+                         (QueryKey/equiv constant (nth tuple index))))
+                   literal-values)
+                 (every?
+                   (fn [[^long index constant]]
+                     (check!)
+                     (and (< index (count tuple))
+                          (QueryKey/equals constant (nth tuple index))))
+                   key-values)
+                 (every?
+                   (fn [[^long a ^long b]]
+                     (check!)
+                     (and (< a (count tuple))
+                          (< b (count tuple))
+                          (QueryKey/equals (nth tuple a) (nth tuple b))))
+                   key-equalities))
         (when (some #(>= (long %) (count tuple)) positions) (invalid!))
         (admit-row!)
         (.add rows (object-array (mapv #(nth tuple %) positions)))))

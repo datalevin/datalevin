@@ -177,10 +177,12 @@
   [path demand bounds work db input-cols access-cols cols source]
   (if (and (= :query-source (:method path))
            (satisfies? qaccess/IBatchedAccessMethod (:implementation path)))
-    (qaccess/-execute-batched-access (:implementation path) path demand bounds work
-                                     db input-cols cols source)
+    (qaccess/-execute-batched-access
+      (:implementation path) path demand bounds work
+      db input-cols cols source)
     (if (seq input-cols)
-      (read-correlated-all path demand bounds work db input-cols access-cols cols source)
+      (read-correlated-all
+        path demand bounds work db input-cols access-cols cols source)
       (read-access-all path demand bounds work db))))
 
 (defrecord AccessStep
@@ -193,22 +195,25 @@
   (-execute [_ db source]
     (let [db (or access-source db)]
       (or result
-          (read-step-access path demand bounds work db input-cols access-cols cols source))))
+          (read-step-access
+            path demand bounds work db input-cols access-cols cols source))))
 
   (-execute-pipe [_ db source sink]
     (let [db (or access-source db)]
-      (p/add-batch sink
-                   (or result
-                       (read-step-access path demand bounds work db input-cols access-cols cols source)))))
+      (p/add-batch
+        sink
+        (or result
+            (read-step-access
+              path demand bounds work db input-cols access-cols cols source)))))
 
   (-sample [_ db _source]
     (or sample
         (:tuples
-          (read-access-prefix
-            path demand bounds
-            (assoc work :sample-size (or (:sample-size work)
-                                         (:batch-size work)))
-            (or access-source db)))))
+         (read-access-prefix
+           path demand bounds
+           (assoc work :sample-size (or (:sample-size work)
+                                        (:batch-size work)))
+           (or access-source db)))))
 
   (-explain [_ _]
     (str "Access " cols " by " (:method expr) "/" (:strategy path)
@@ -368,7 +373,8 @@
       ((:unsupported! policy)))
     ((:check! policy))
     (let [[attr options] (first attrs-v) out (FastList.)]
-      (db/-lookup-tuples-controlled db out attr entities (not (:skip? options)) policy)
+      (db/-lookup-tuples-controlled
+        db out attr entities (not (:skip? options)) policy)
       out))
 
   IStep
@@ -636,18 +642,21 @@
   (-type [_] :tuple-predicate)
   (-execute [_ _ tuples]
     (let [[[f & args]] clause
-          pred (qresolve/-call-fn {} (r/relation! (cols->attrs cols) tuples) f args)]
+          pred         (qresolve/-call-fn
+                         {} (r/relation! (cols->attrs cols) tuples) f args)]
       (r/select-tuples pred tuples)))
   (-execute-pipe [_ _ src sink]
     (let [[[f & args]] clause
-          pred (qresolve/-call-fn {} (r/relation! (cols->attrs cols) nil) f args)]
+          pred         (qresolve/-call-fn
+                         {} (r/relation! (cols->attrs cols) nil) f args)]
       (loop []
         (when-let [tuple (p/produce src)]
           (when (pred tuple) (.add ^Collection sink tuple))
           (recur)))))
   (-explain [_ _] (str "Filter by " (first clause) ".")))
 
-(defrecord NotJoinStep [clause vars sources rules in out cols strata seen-or-joins]
+(defrecord NotJoinStep [clause vars sources rules in out cols strata
+                        seen-or-joins]
 
   IStep
   (-type [_] :not-join)
@@ -658,7 +667,7 @@
                      :rules   rules
                      :rels    [(r/relation! (cols->attrs cols) tuples)]}
             result  (binding [qu/*implicit-source* (get sources '$)
-                              witness/*explain* *explain*]
+                              witness/*explain*    *explain*]
                       (qresolve/resolve-clause context clause))
             rels    (:rels result)]
         (if (seq rels)
@@ -1150,12 +1159,14 @@
 
 (defn- execute-join-steps-into
   [db join-steps ^List tuples sink]
-  (let [filters (take-while #(= :tuple-predicate (-type %)) (rseq (vec join-steps)))
-        predicates (mapv (fn [{:keys [clause cols]}]
-                           (let [[[f & args]] clause]
-                             (qresolve/-call-fn
-                               {} (r/relation! (cols->attrs cols) nil) f args)))
-                         (reverse filters))
+  (let [filters
+        (take-while #(= :tuple-predicate (-type %)) (rseq (vec join-steps)))
+        predicates
+        (mapv (fn [{:keys [clause cols]}]
+                (let [[[f & args]] clause]
+                  (qresolve/-call-fn
+                    {} (r/relation! (cols->attrs cols) nil) f args)))
+              (reverse filters))
         pred (when (seq predicates)
                (if (= 1 (count predicates))
                  (first predicates)
@@ -1168,7 +1179,8 @@
                    (boolean (and (pred tuple)
                                  (.add ^Collection sink tuple)))))
                sink)
-        join-steps (subvec (vec join-steps) 0 (- (count join-steps) (count filters)))]
+        join-steps
+        (subvec (vec join-steps) 0 (- (count join-steps) (count filters)))]
     (case (count join-steps)
       1
       (step-execute-pipe (first join-steps) db (p/list-tuple-pipe tuples) sink)
@@ -1196,7 +1208,7 @@
             (.get f))))
 
       (raise "Unsupported indexed semi-join step count"
-               {:step-count (count join-steps)}))))
+             {:step-count (count join-steps)}))))
 
 (defn index-semi-join-execute-into
   [db key-indices join-steps tuples sink]
@@ -1217,11 +1229,12 @@
 
 (defn- run-pipeline-into
   [db steps n sink]
-  (let [n-1   (dec ^long n)
-        pipes (object-array (repeatedly n-1 #(if (and *explain*
-                                                      *intermediate-counts?*)
-                                               (p/counted-tuple-pipe)
-                                               (p/tuple-pipe))))
+  (let [n-1    (dec ^long n)
+        pipes
+        (object-array (repeatedly n-1 #(if (and *explain*
+                                                *intermediate-counts?*)
+                                         (p/counted-tuple-pipe)
+                                         (p/tuple-pipe))))
         work   (fn [step ^long i]
                  (if (zero? i)
                    (step-execute-pipe step db nil (aget pipes 0))
@@ -1273,30 +1286,31 @@
   (let [n (long (count steps))]
     (case n
       0 {:tuples (or source (FastList.)) :counts []}
-      1 (let [tuples (or (step-execute (first steps) db source) (FastList.))]
+      1 (let [tuples (or (step-execute (first steps) db source)
+                         (FastList.))]
           {:tuples tuples
            :counts (when (and *explain* *intermediate-counts?*)
                      [(.size ^List tuples)])})
-      (let [n-1        (dec n)
-            input      (when source (p/list-tuple-pipe source))
-            tuples     (FastList.
-                         (int (if source
-                                (.size source)
-                                c/init-exec-size-threshold)))
-            counting?  (and *explain* *intermediate-counts?*)
-            pipes      (object-array
-                         (repeatedly n-1 #(if counting?
-                                            (p/counted-tuple-pipe)
-                                            (p/tuple-pipe))))
-            work       (fn [step ^long i]
-                         (let [src  (if (zero? i)
-                                      input
-                                      (aget pipes (dec i)))
-                               sink (if (= i n-1)
-                                      tuples
-                                      (aget pipes i))]
-                           (step-execute-pipe step db src sink)))
-            finish     #(when (not= % n-1) (p/finish (aget pipes %)))]
+      (let [n-1       (dec n)
+            input     (when source (p/list-tuple-pipe source))
+            tuples    (FastList.
+                        (int (if source
+                               (.size source)
+                               c/init-exec-size-threshold)))
+            counting? (and *explain* *intermediate-counts?*)
+            pipes     (object-array
+                        (repeatedly n-1 #(if counting?
+                                           (p/counted-tuple-pipe)
+                                           (p/tuple-pipe))))
+            work      (fn [step ^long i]
+                        (let [src  (if (zero? i)
+                                     input
+                                     (aget pipes (dec i)))
+                              sink (if (= i n-1)
+                                     tuples
+                                     (aget pipes i))]
+                          (step-execute-pipe step db src sink)))
+            finish    #(when (not= % n-1) (p/finish (aget pipes %)))]
         (if (writing? db)
           (dotimes [i n]
             (try
@@ -1426,15 +1440,16 @@
 
 (defn- execute-partitioned-steps
   [db steps ^List tuples ^long participants]
-  (let [n          (.size tuples)
-        bindings   (get-thread-bindings)
-        partitions (mapv (fn [^long i]
-                           (let [start (quot (* i n) participants)
-                                 end   (quot (* (inc i) n) participants)]
-                             (copy-tuple-partition tuples start end)))
-                         (range participants))
+  (let [n                  (.size tuples)
+        bindings           (get-thread-bindings)
+        partitions
+        (mapv (fn [^long i]
+                (let [start (quot (* i n) participants)
+                      end   (quot (* (inc i) n) participants)]
+                  (copy-tuple-partition tuples start end)))
+              (range participants))
         ^ForkJoinPool pool (ForkJoinPool/commonPool)
-        futures     (ArrayList. (int (dec participants)))]
+        futures            (ArrayList. (int (dec participants)))]
     (dotimes [offset (dec participants)]
       (let [i (inc offset)]
         (.add futures
@@ -1444,7 +1459,8 @@
                 (reify Callable
                   (call [_]
                     (with-bindings bindings
-                      (execute-step-partition db steps (nth partitions i)))))))))
+                      (execute-step-partition
+                        db steps (nth partitions i)))))))))
     (try
       (let [results (ArrayList. (int participants))]
         (.add results (execute-step-partition db steps (first partitions)))
@@ -1765,7 +1781,8 @@
                             (execute-steps context db steps) terminal-symbols)]
              ;; Transfer a fresh list: a materialized plan step may retain its
              ;; own tuple container, while the terminal sink clears its list.
-             (-add-distinct-batch! sink (FastList. ^Collection (:tuples relation)))
+             (-add-distinct-batch!
+               sink (FastList. ^Collection (:tuples relation)))
              {:operator :unique-projection :key key})
            (case n
              1

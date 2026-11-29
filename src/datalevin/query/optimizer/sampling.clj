@@ -30,11 +30,12 @@
   contributes the inverse of its entity's value count. No rows are decoded."
   ^long [lmdb]
   (let [total (long (i/entries lmdb c/eav))
-        n (min total 256)]
+        n     (min total 256)]
     (if (zero? n)
       0
       (let [entities (volatile! [])]
-        (i/visit-list-sample lmdb c/eav (u/reservoir-sampling total n)
+        (i/visit-list-sample
+          lmdb c/eav (u/reservoir-sampling total n)
           (fn [entry]
             (vswap! entities conj (.getLong ^ByteBuffer (lmdb/k entry) 0)))
           [:all] :id :raw true)
@@ -42,12 +43,13 @@
           (Math/ceil
             (* (/ (double total) n)
                (double
-                 (reduce (fn [^double sum e]
-                           (+ sum (/ 1.0 (max 1 (long (i/list-count lmdb c/eav e :id))))))
-                         0.0 @entities)))))))))
+                 (reduce
+                   (fn [^double sum e]
+                     (+ sum
+                        (/ 1.0 (max 1 (long (i/list-count lmdb c/eav e :id))))))
+                   0.0 @entities)))))))))
 
-(defn -sample [step db source]
-  (qplan/step-sample step db source))
+(defn -sample [step db source] (qplan/step-sample step db source))
 
 (defn sample-relation-projection-count
   [find-vars {:keys [attrs tuples] :as relation}]
