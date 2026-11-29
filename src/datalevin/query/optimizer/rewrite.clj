@@ -308,26 +308,17 @@
   [context sym]
   (some #(contains? (:attrs %) sym) (:rels context)))
 
-(defn- constant-constrained-pattern-var?
-  [parsed-clause sym]
-  (when (instance? Pattern parsed-clause)
-    (let [pattern (:pattern parsed-clause)
-          e       (first pattern)
-          v       (nth pattern 2 nil)]
-      (or (and (= sym (pattern-var-symbol e))
-               (instance? Constant v))
-          (and (= sym (pattern-var-symbol v))
-               (instance? Constant e))))))
-
-(defn- selectively-bound-var?
-  [context sym excluded-idxs]
-  (or (rel-bound-var? context sym)
-      (some true?
-            (keep-indexed
-              (fn [idx clause]
-                (when-not (contains? excluded-idxs idx)
-                  (constant-constrained-pattern-var? clause sym)))
-              (get-in context [:parsed-q :qwhere])))))
+(defn- selectively-bound-vars
+  [{:keys [parsed-q rels]}]
+  (into (into #{} (mapcat (comp keys :attrs)) rels)
+        (keep
+          (fn [clause]
+            (when (instance? Pattern clause)
+              (let [[e _ v] (:pattern clause)]
+                (cond
+                  (instance? Constant v) (pattern-var-symbol e)
+                  (instance? Constant e) (pattern-var-symbol v))))))
+        (:qwhere parsed-q)))
 
 (defn- protected-query-vars
   [parsed-q]
@@ -338,66 +329,77 @@
     (form-var-symbols (:qhaving parsed-q))
     (form-var-symbols (:qorder parsed-q))))
 
+(defn- equality-or-joins
+  [forms]
+  (keep-indexed
+    (fn [idx form]
+      (when-let [{:keys [branches vars] :as join} (or-join-form-parts form)]
+        (when (<= 2 (count branches))
+          (assoc join :idx idx :var-set (set vars)))))
+    forms))
+
 (defn- rewrite-equality-or-join
-  [context pattern-idx orig-pattern e-sym value-sym value-idx or-idx or-form]
-  (when (not= pattern-idx or-idx)
-    (when-let [{:keys [source vars branches]} (or-join-form-parts or-form)]
-      (when (and (<= 2 (count branches))
-                 (some #{value-sym} vars)
-                 (not (some #{e-sym} vars)))
-        (let [rewrites (mapv #(rewrite-equality-branch
-                                orig-pattern value-idx value-sym %)
-                             branches)]
-          (when (every? some? rewrites)
-            (let [targets       (into #{} (map :target) rewrites)
-                  excluded-idxs #{pattern-idx or-idx}
-                  other-clauses (u/remove-idxs
-                                  excluded-idxs
-                                  (get-in context [:parsed-q :qorig-where]))]
-              (when (and (every? (set vars) targets)
-                         (not-any? #(contains? (qu/collect-vars %) value-sym)
-                                   other-clauses)
-                         (every? #(selectively-bound-var?
-                                    context % excluded-idxs)
-                                 targets)
-                         (not (selectively-bound-var?
-                                context e-sym excluded-idxs)))
-                (let [new-vars     (mapv #(if (= value-sym %) e-sym %) vars)
-                      new-branches (mapv :branch rewrites)]
-                  (if source
-                    (apply list source 'or-join new-vars new-branches)
-                    (apply list 'or-join new-vars new-branches)))))))))))
+  [qorig-where anchored pattern-idx orig-pattern e-sym value-sym value-idx
+   {:keys [idx source vars branches var-set]}]
+  (when (and (var-set value-sym) (not (var-set e-sym)))
+    (let [rewrites (mapv #(rewrite-equality-branch
+                            orig-pattern value-idx value-sym %)
+                         branches)]
+      (when (every? some? rewrites)
+        (let [targets (map :target rewrites)]
+          (when (and (every? var-set targets)
+                     (every? anchored targets)
+                     (not-any? #(contains? (qu/collect-vars %) value-sym)
+                               (u/remove-idxs #{pattern-idx idx} qorig-where)))
+            (let [new-vars     (mapv #(if (= value-sym %) e-sym %) vars)
+                  new-branches (mapv :branch rewrites)]
+              (if source
+                (apply list source 'or-join new-vars new-branches)
+                (apply list 'or-join new-vars new-branches)))))))))
 
 (defn- equality-pushdown-candidate
-  [{:keys [parsed-q sources] :as context} ^long pattern-idx]
-  (let [parsed-pattern (nth (:qwhere parsed-q) pattern-idx)
-        orig-pattern   (nth (:qorig-where parsed-q) pattern-idx)]
-    (when (and (instance? Pattern parsed-pattern)
-               (vector? orig-pattern)
-               (= 3 (count (:pattern parsed-pattern))))
-      (let [pattern    (:pattern parsed-pattern)
-            e-sym      (pattern-var-symbol (first pattern))
-            attr       (second pattern)
-            value-sym  (pattern-var-symbol (nth pattern 2))
-            value-idx  (pattern-value-form-idx orig-pattern)
-            source     (get sources
-                            (clause-source-symbol (:source parsed-pattern)))]
-        (when (and e-sym value-sym (not= e-sym value-sym)
-                   (instance? Constant attr)
-                   (keyword? (:value attr))
-                   source
-                   (db/-searchable? source)
-                   (not (contains? (protected-query-vars parsed-q) value-sym)))
-          (some
-            (fn [[or-idx or-form]]
-              (when-let [or-clause
-                         (rewrite-equality-or-join
-                           context pattern-idx orig-pattern e-sym value-sym
-                           value-idx or-idx or-form)]
-                {:pattern-idx pattern-idx
-                 :or-idx      or-idx
-                 :or-clause   or-clause}))
-            (map-indexed vector (:qorig-where parsed-q))))))))
+  [{:keys [parsed-q sources]} protected anchored joins pattern-idx parsed-pattern]
+  (when (instance? Pattern parsed-pattern)
+    (let [where        (:qorig-where parsed-q)
+          orig-pattern (nth where pattern-idx)
+          [e attr v :as pattern] (:pattern parsed-pattern)]
+      (when (and (vector? orig-pattern)
+                 (= 3 (count pattern))
+                 (instance? Constant attr)
+                 (keyword? (:value attr)))
+        (let [e-sym     (pattern-var-symbol e)
+              value-sym (pattern-var-symbol v)]
+          (when (and e-sym value-sym (not= e-sym value-sym)
+                     (not (anchored e-sym))
+                     (not (protected value-sym))
+                     (db/-searchable?
+                       (get sources (clause-source-symbol (:source parsed-pattern)))))
+            (let [value-idx (pattern-value-form-idx orig-pattern)]
+              (some
+                (fn [{:keys [idx] :as join}]
+                  (when-let [or-clause
+                             (rewrite-equality-or-join
+                               where anchored pattern-idx orig-pattern e-sym
+                               value-sym value-idx join)]
+                    {:pattern-idx pattern-idx
+                     :or-idx      idx
+                     :or-clause   or-clause}))
+                joins))))))))
+
+(defn- first-equality-pushdown
+  [{:keys [parsed-q] :as context}]
+  (when-let [joins (seq (equality-or-joins (:qorig-where parsed-q)))]
+    (let [protected (protected-query-vars parsed-q)
+          ;; The candidate pattern binds two variables, and the disjunction
+          ;; is not a data pattern. Neither contributes a constant anchor.
+          anchored  (selectively-bound-vars context)]
+      (reduce-kv
+        (fn [_ idx pattern]
+          (when-let [candidate
+                     (equality-pushdown-candidate
+                       context protected anchored joins idx pattern)]
+            (reduced candidate)))
+        nil (:qwhere parsed-q)))))
 
 (defn push-down-equality-disjunctions
   "Push a filter-only pattern into simple equality or-join branches. This lets
@@ -408,10 +410,7 @@
   (loop [parsed-q parsed-q]
     (let [context (assoc context :parsed-q parsed-q)]
       (if-let [{:keys [^long pattern-idx ^long or-idx or-clause]}
-               (first (keep-indexed
-                        (fn [idx _]
-                          (equality-pushdown-candidate context idx))
-                        (:qwhere parsed-q)))]
+               (first-equality-pushdown context)]
         (let [qorig-where (u/remove-idxs
                             #{pattern-idx}
                             (assoc (:qorig-where parsed-q)

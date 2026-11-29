@@ -1051,7 +1051,7 @@
        (and outcome (or direct? wal?))
        ;; Keep the existing blind commit policies. A stale plan or a declined
        ;; owner/uniqueness proof retries through the authoritative writer hook.
-       (or (when (#{:scalar :scalar-operations :scalar-aliases}
+       (or (when (#{:scalar :scalar-operations :scalar-aliases :scalar-map}
                    (:strategy outcome))
              (when-let [report (direct-local-scalar-update!
                                  conn outcome tx-meta tx-data)]
@@ -1312,7 +1312,7 @@
            ;; failure partition rather than entering the standalone scalar runner.
            (if (and outcome (not owned?)
                     (nil? (l/explicit-transaction-timeout))
-                    (#{:scalar :scalar-operations :scalar-aliases}
+                    (#{:scalar :scalar-operations :scalar-aliases :scalar-map}
                       (:strategy outcome)))
              (transact-compiled-local! conn tx-data tx-meta outcome)
              (if-let [control (datalog/control conn)]
@@ -1351,7 +1351,7 @@
                            (or
                              (when (and outcome
                                         (#{:scalar :scalar-operations
-                                           :scalar-aliases}
+                                           :scalar-aliases :scalar-map}
                                           (:strategy outcome)))
                                ;; This public runner already armed the timed
                                ;; request's watchdog and owns its admission.

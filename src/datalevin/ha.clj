@@ -691,188 +691,190 @@
 (defn ha-write-message? [{:keys [type]}] (cmd/ha-write? type))
 
 (defn ha-write-admission-error
-  [dbs {:keys [type args]}]
-  (when (ha-write-message? {:type type})
-    (let [db-name (nth args 0 nil)
-          m       (and db-name (get dbs db-name))]
-      (when (and m (:ha-authority m))
-        (let [now-ms                     (hu/ha-now-ms)
-              role                       (:ha-role m)
-              local-node-id              (:ha-node-id m)
-              owner-node-id              (:ha-authority-owner-node-id m)
-              owner-endpoint
-              (or (get-in m [:ha-authority-lease :leader-endpoint])
-                  (some->> (:ha-members m)
-                           (filter #(= owner-node-id
-                                       (:node-id %)))
-                           first
-                           :endpoint))
-              ordered-endpoints
-              (into []
-                    (comp
-                      (map :endpoint)
-                      (remove nil?)
-                      (remove s/blank?))
-                    (ordered-ha-members m))
-              retry-endpoints
-              (->> (cond-> []
-                     (and (string? owner-endpoint)
-                          (not (s/blank? owner-endpoint)))
-                     (conj owner-endpoint)
-                     :always
-                     (into ordered-endpoints))
-                   distinct
-                   vec)
-              common-meta
-              {:db-name                          db-name
-               :ha-retry-endpoints               retry-endpoints
-               :ha-authoritative-leader-endpoint owner-endpoint
-               :ha-authoritative-leader-node-id  owner-node-id}
-              authority-read-failure
-              (when-not (ha-authority-read-fresh? m now-ms)
-                (ha-authority-read-failure-details m now-ms))
-              db-id-mismatch?            (true? (:ha-db-identity-mismatch? m))
-              membership-mismatch?       (true? (:ha-membership-mismatch? m))
-              lease-until-ms             (:ha-lease-until-ms m)
-              lease-local-deadline-ms    (:ha-lease-local-deadline-ms m)
-              lease-local-deadline-nanos (:ha-lease-local-deadline-nanos m)
-              lease-admission-margin-ms
-              (ha-write-admission-lease-margin-ms m)
-              lease-admission-margin-nanos
-              (ha-write-admission-lease-margin-nanos m)
-              leader-term                (:ha-leader-term m)
-              authority-term             (:ha-authority-term m)
-              now-nanos                  (hu/ha-now-nanos)
-              leader-fencing-pending?    (true? (:ha-leader-fencing-pending? m))
-              leader-fencing-error       (:ha-leader-fencing-last-error m)
-              clock-skew-block-reason
-              (ha-clock-skew-promotion-block-reason m now-ms)]
-          (cond
-            (= role :demoting)
-            (assoc-ha-retry-after-ms
-              (merge common-meta
-                     {:error      :ha/write-rejected
-                      :reason     :demoting
-                      :ha-role    role
-                      :retryable? true})
-              (ha-demotion-retry-after-ms m now-ms))
+  ([dbs message]
+   (ha-write-admission-error dbs message hu/ha-now-ms))
+  ([dbs {:keys [type args]} now-ms-fn]
+   (when (ha-write-message? {:type type})
+     (let [db-name (nth args 0 nil)
+           m       (and db-name (get dbs db-name))]
+       (when (and m (:ha-authority m))
+         (let [now-ms                     (now-ms-fn)
+               role                       (:ha-role m)
+               local-node-id              (:ha-node-id m)
+               owner-node-id              (:ha-authority-owner-node-id m)
+               owner-endpoint
+               (or (get-in m [:ha-authority-lease :leader-endpoint])
+                   (some->> (:ha-members m)
+                            (filter #(= owner-node-id
+                                        (:node-id %)))
+                            first
+                            :endpoint))
+               ordered-endpoints
+               (into []
+                     (comp
+                       (map :endpoint)
+                       (remove nil?)
+                       (remove s/blank?))
+                     (ordered-ha-members m))
+               retry-endpoints
+               (->> (cond-> []
+                      (and (string? owner-endpoint)
+                           (not (s/blank? owner-endpoint)))
+                      (conj owner-endpoint)
+                      :always
+                      (into ordered-endpoints))
+                    distinct
+                    vec)
+               common-meta
+               {:db-name                          db-name
+                :ha-retry-endpoints               retry-endpoints
+                :ha-authoritative-leader-endpoint owner-endpoint
+                :ha-authoritative-leader-node-id  owner-node-id}
+               authority-read-failure
+               (when-not (ha-authority-read-fresh? m now-ms)
+                 (ha-authority-read-failure-details m now-ms))
+               db-id-mismatch?            (true? (:ha-db-identity-mismatch? m))
+               membership-mismatch?       (true? (:ha-membership-mismatch? m))
+               lease-until-ms             (:ha-lease-until-ms m)
+               lease-local-deadline-ms    (:ha-lease-local-deadline-ms m)
+               lease-local-deadline-nanos (:ha-lease-local-deadline-nanos m)
+               lease-admission-margin-ms
+               (ha-write-admission-lease-margin-ms m)
+               lease-admission-margin-nanos
+               (ha-write-admission-lease-margin-nanos m)
+               leader-term                (:ha-leader-term m)
+               authority-term             (:ha-authority-term m)
+               now-nanos                  (hu/ha-now-nanos)
+               leader-fencing-pending?    (true? (:ha-leader-fencing-pending? m))
+               leader-fencing-error       (:ha-leader-fencing-last-error m)
+               clock-skew-block-reason
+               (ha-clock-skew-promotion-block-reason m now-ms)]
+           (cond
+             (= role :demoting)
+             (assoc-ha-retry-after-ms
+               (merge common-meta
+                      {:error      :ha/write-rejected
+                       :reason     :demoting
+                       :ha-role    role
+                       :retryable? true})
+               (ha-demotion-retry-after-ms m now-ms))
 
-            (not= role :leader)
-            (merge common-meta
-                   {:error      :ha/write-rejected
-                    :reason     :not-leader
-                    :ha-role    role
-                    :retryable? true})
+             (not= role :leader)
+             (merge common-meta
+                    {:error      :ha/write-rejected
+                     :reason     :not-leader
+                     :ha-role    role
+                     :retryable? true})
 
-            (true? (:ha-clock-skew-paused? m))
-            (merge common-meta
-                   {:error      :ha/write-rejected
-                    :reason     :clock-skew-paused
-                    :ha-clock-skew-last-result
-                    (:ha-clock-skew-last-result m)
-                    :ha-clock-skew-last-check-ms
-                    (:ha-clock-skew-last-check-ms m)
-                    :ha-clock-skew-last-observed-ms
-                    (:ha-clock-skew-last-observed-ms m)
-                    :retryable? true})
+             (true? (:ha-clock-skew-paused? m))
+             (merge common-meta
+                    {:error      :ha/write-rejected
+                     :reason     :clock-skew-paused
+                     :ha-clock-skew-last-result
+                     (:ha-clock-skew-last-result m)
+                     :ha-clock-skew-last-check-ms
+                     (:ha-clock-skew-last-check-ms m)
+                     :ha-clock-skew-last-observed-ms
+                     (:ha-clock-skew-last-observed-ms m)
+                     :retryable? true})
 
-            clock-skew-block-reason
-            (merge common-meta
-                   {:error      :ha/write-rejected
-                    :reason     clock-skew-block-reason
-                    :ha-clock-skew-error
-                    (ha-clock-skew-promotion-failure-details m now-ms)
-                    :retryable? true})
+             clock-skew-block-reason
+             (merge common-meta
+                    {:error      :ha/write-rejected
+                     :reason     clock-skew-block-reason
+                     :ha-clock-skew-error
+                     (ha-clock-skew-promotion-failure-details m now-ms)
+                     :retryable? true})
 
-            authority-read-failure
-            (merge common-meta
-                   authority-read-failure
-                   {:error                   :ha/write-rejected
-                    :reason                  (:reason authority-read-failure)
-                    :ha-authority-read-error authority-read-failure
-                    :retryable?              true})
+             authority-read-failure
+             (merge common-meta
+                    authority-read-failure
+                    {:error                   :ha/write-rejected
+                     :reason                  (:reason authority-read-failure)
+                     :ha-authority-read-error authority-read-failure
+                     :retryable?              true})
 
-            leader-fencing-pending?
-            (assoc-ha-retry-after-ms
-              (merge common-meta
-                     {:error            :ha/write-rejected
-                      :reason           :fencing-pending
-                      :ha-fencing-error leader-fencing-error
-                      :retryable?       true})
-              (ha-fencing-retry-after-ms m now-ms))
+             leader-fencing-pending?
+             (assoc-ha-retry-after-ms
+               (merge common-meta
+                      {:error            :ha/write-rejected
+                       :reason           :fencing-pending
+                       :ha-fencing-error leader-fencing-error
+                       :retryable?       true})
+               (ha-fencing-retry-after-ms m now-ms))
 
-            db-id-mismatch?
-            (merge common-meta
-                   {:error      :ha/write-rejected
-                    :reason     :db-identity-mismatch
-                    :retryable? false})
+             db-id-mismatch?
+             (merge common-meta
+                    {:error      :ha/write-rejected
+                     :reason     :db-identity-mismatch
+                     :retryable? false})
 
-            membership-mismatch?
-            (merge common-meta
-                   {:error              :ha/write-rejected
-                    :reason             :membership-hash-mismatch
-                    :ha-membership-hash (:ha-membership-hash m)
-                    :ha-authority-membership-hash
-                    (:ha-authority-membership-hash m)
-                    :retryable?         false})
+             membership-mismatch?
+             (merge common-meta
+                    {:error              :ha/write-rejected
+                     :reason             :membership-hash-mismatch
+                     :ha-membership-hash (:ha-membership-hash m)
+                     :ha-authority-membership-hash
+                     (:ha-authority-membership-hash m)
+                     :retryable?         false})
 
-            (not= local-node-id owner-node-id)
-            (merge common-meta
-                   {:error                      :ha/write-rejected
-                    :reason                     :owner-mismatch
-                    :ha-node-id                 local-node-id
-                    :ha-authority-owner-node-id owner-node-id
-                    :retryable?                 true})
+             (not= local-node-id owner-node-id)
+             (merge common-meta
+                    {:error                      :ha/write-rejected
+                     :reason                     :owner-mismatch
+                     :ha-node-id                 local-node-id
+                     :ha-authority-owner-node-id owner-node-id
+                     :retryable?                 true})
 
-            ;; Admission keys off the translated authoritative lease expiry,
-            ;; not renew cadence. A delayed renew loop does not extend this
-            ;; deadline; stale control observations are handled separately by
-            ;; `ha-authority-read-fresh?` above.
-            (or (and (integer? lease-local-deadline-nanos)
-                     (>= (+ (long now-nanos)
-                            (long lease-admission-margin-nanos))
-                         (long lease-local-deadline-nanos)))
-                (and (not (integer? lease-local-deadline-nanos))
-                     (integer? lease-local-deadline-ms)
-                     (>= (+ (long now-ms)
-                            (long lease-admission-margin-ms))
-                         (long lease-local-deadline-ms))))
-            (merge common-meta
-                   {:error                      :ha/write-rejected
-                    :reason                     :lease-expired
-                    :lease-until-ms             lease-until-ms
-                    :lease-local-deadline-ms    lease-local-deadline-ms
-                    :lease-local-deadline-nanos lease-local-deadline-nanos
-                    :lease-admission-margin-ms  lease-admission-margin-ms
-                    :ha-authority-now-ms        (:ha-authority-now-ms m)
-                    :now-ms                     now-ms
-                    :now-nanos                  now-nanos
-                    :retryable?                 true})
+             ;; Admission keys off the translated authoritative lease expiry,
+             ;; not renew cadence. A delayed renew loop does not extend this
+             ;; deadline; stale control observations are handled separately by
+             ;; `ha-authority-read-fresh?` above.
+             (or (and (integer? lease-local-deadline-nanos)
+                      (>= (+ (long now-nanos)
+                             (long lease-admission-margin-nanos))
+                          (long lease-local-deadline-nanos)))
+                 (and (not (integer? lease-local-deadline-nanos))
+                      (integer? lease-local-deadline-ms)
+                      (>= (+ (long now-ms)
+                             (long lease-admission-margin-ms))
+                          (long lease-local-deadline-ms))))
+             (merge common-meta
+                    {:error                      :ha/write-rejected
+                     :reason                     :lease-expired
+                     :lease-until-ms             lease-until-ms
+                     :lease-local-deadline-ms    lease-local-deadline-ms
+                     :lease-local-deadline-nanos lease-local-deadline-nanos
+                     :lease-admission-margin-ms  lease-admission-margin-ms
+                     :ha-authority-now-ms        (:ha-authority-now-ms m)
+                     :now-ms                     now-ms
+                     :now-nanos                  now-nanos
+                     :retryable?                 true})
 
-            (or (not (integer? leader-term))
-                (not (integer? authority-term))
-                (> (long leader-term) (long authority-term)))
-            (merge common-meta
-                   {:error             :ha/write-rejected
-                    :reason            :term-mismatch
-                    :ha-leader-term    leader-term
-                    :ha-authority-term authority-term
-                    :retryable?        true})
+             (or (not (integer? leader-term))
+                 (not (integer? authority-term))
+                 (> (long leader-term) (long authority-term)))
+             (merge common-meta
+                    {:error             :ha/write-rejected
+                     :reason            :term-mismatch
+                     :ha-leader-term    leader-term
+                     :ha-authority-term authority-term
+                     :retryable?        true})
 
-            (and (not (integer? lease-local-deadline-nanos))
-                 (not (integer? lease-local-deadline-ms)))
-            (merge common-meta
-                   {:error                      :ha/write-rejected
-                    :reason                     :lease-deadline-unknown
-                    :lease-until-ms             lease-until-ms
-                    :lease-local-deadline-ms    lease-local-deadline-ms
-                    :lease-local-deadline-nanos lease-local-deadline-nanos
-                    :ha-authority-now-ms        (:ha-authority-now-ms m)
-                    :now-ms                     now-ms
-                    :now-nanos                  now-nanos
-                    :retryable?                 true})
+             (and (not (integer? lease-local-deadline-nanos))
+                  (not (integer? lease-local-deadline-ms)))
+             (merge common-meta
+                    {:error                      :ha/write-rejected
+                     :reason                     :lease-deadline-unknown
+                     :lease-until-ms             lease-until-ms
+                     :lease-local-deadline-ms    lease-local-deadline-ms
+                     :lease-local-deadline-nanos lease-local-deadline-nanos
+                     :ha-authority-now-ms        (:ha-authority-now-ms m)
+                     :now-ms                     now-ms
+                     :now-nanos                  now-nanos
+                     :retryable?                 true})
 
-            :else nil))))))
+             :else nil)))))))
 
 (defn- startup-read-ha-authority-state
   [db-name authority db-identity]

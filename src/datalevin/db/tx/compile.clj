@@ -2071,7 +2071,7 @@
         operand-decline))
     operand-decline))
 
-(defn- prepared-scalar-value
+(defn prepared-scalar-value
   "Fill a final operand. Only already-proven pure conversions run here;
   failures and host values retain the ordinary writer rejection checkpoint."
   [ctx ^AttrInfo info value]
@@ -2138,59 +2138,39 @@
         seen       (when-not fixed (HashMap.))
         entries    (volatile! (transient []))
         aliases?   (volatile! false)
-        dependent? (volatile! (boolean (:dependent? fixed)))]
+        dependent? (volatile! (boolean (:dependent? fixed)))
+        bind-op!
+        (fn [op row]
+          (let [e  (scalar-entity-operand ctx ((:entity op) row) true)
+                tx (when-let [f (:tx op)] (f row))]
+            (when (and e (or (nil? tx) (prepared-positive-id? tx)))
+              (when-not (instance? Long e) (vreset! aliases? true))
+              (let [fields (:fields op)]
+                (loop [i 0]
+                  (if (< i (count fields))
+                    (let [[attr value ^AttrInfo info] (nth fields i)
+                          value (prepared-scalar-value ctx info (value row))]
+                      (when (and (not (identical? operand-decline value))
+                                 (or (append-scalar-candidate!
+                                       nil seen e attr value nil)
+                                     (when (.-typed? info)
+                                       (vreset! dependent? true))))
+                        (vswap! entries conj!
+                                (if explicit?
+                                  (cond-> [e attr value (some-> tx long)]
+                                    (:annotations op) (conj (:annotations op)))
+                                  [e attr value]))
+                        (recur (unchecked-inc i))))
+                    true))))))]
     (when
         (and
           (not (:auto-entity-time? (:opts ctx)))
-          (loop [row-index 0]
+          (loop [row-index 0 op-index 0]
             (if (< row-index row-count)
-              (let [row (nth rows row-index)]
-                (when
-                    (loop [op-index 0]
-                      (if (< op-index op-count)
-                        (let [op     (nth operations op-index)
-                              fields (:fields op)
-                              e      (scalar-entity-operand
-                                       ctx ((:entity op) row) true)
-                              tx     (when-let [f (:tx op)] (f row))]
-                          (when
-                              (and e
-                                   (or (nil? tx)
-                                       (prepared-positive-id? tx)))
-                            (when-not (instance? Long e)
-                              (vreset! aliases? true))
-                            (when
-                                (loop [field-index 0]
-                                  (if (< field-index (count fields))
-                                    (let [[attr value ^AttrInfo info]
-                                          (nth fields field-index)
-                                          value
-                                          (prepared-scalar-value
-                                            ctx info (value row))]
-                                      (when
-                                          (and
-                                            (not (identical?
-                                                   operand-decline
-                                                   value))
-                                            (or (append-scalar-candidate!
-                                                  nil seen e attr value nil)
-                                                (when (.-typed? info)
-                                                  (vreset! dependent? true))))
-                                        (vswap!
-                                          entries conj!
-                                          (if explicit?
-                                            (cond->
-                                                [e attr value
-                                                 (some-> tx long)]
-                                              (:annotations op)
-                                              (conj (:annotations op)))
-                                            [e attr value]))
-                                        (recur
-                                          (unchecked-inc field-index))))
-                                    true))
-                              (recur (unchecked-inc op-index)))))
-                        true))
-                  (recur (unchecked-inc row-index))))
+              (when (bind-op! (nth operations op-index) (nth rows row-index))
+                (if (= (unchecked-inc op-index) op-count)
+                  (recur (unchecked-inc row-index) 0)
+                  (recur row-index (unchecked-inc op-index))))
               true))
           (not (and @dependent?
                     (or @aliases? (not (:typed-scalar? template))))))
@@ -2251,38 +2231,48 @@
            (:schema ctx)
            (into [] (comp (map first) (remove #{identity-attr})) fields)))})))
 
-(defn bind-canonical-blind-rows
-  "Fill final owned blind operands from a retained field layout. Value and
-  tempid checks are per invocation; unique AVs use the shared finalizer."
-  [ctx rows fields entity explicit? match-row? infos layout fuse?]
-  (when layout
-    (let [entities (FastList.)                 avs   (FastList.)
-          tempids  (when explicit? (HashSet.)) fuse? (volatile! fuse?)]
-      (when (reduce
-              (fn [_ row]
-                (if (or (nil? match-row?) (match-row? row))
-                  (let [e     (when explicit? (entity row))
-                        key   (when explicit? (prepared-tempid-key e))
-                        attrs (FastList. (int (* 2 (count fields))))]
-                    (if (and (or (not explicit?) (and key (.add tempids key)))
-                             (reduce
-                               (fn [_ [attr value ^AttrInfo info]]
-                                 (let [value (value row)]
-                                   (if (and (blind-value-ready? info value)
-                                            (collect-blind-unique-value!
-                                              avs nil 0 fuse? info attr value))
-                                     (do (.add attrs attr)
-                                         (.add attrs value)
-                                         true)
-                                     (reduced false))))
-                               true fields))
-                      (do (.add entities (BlindEntity. e attrs)) true)
+(defn- bound-blind-attrs
+  [ctx row fields avs fuse?]
+  (let [size (count fields)
+        attrs (FastList. (int (* 2 size)))]
+    (loop [i 0]
+      (if (< i size)
+        (let [[attr value info] (nth fields i)
+              value (prepared-scalar-value ctx info (value row))]
+          (when (and (not (identical? operand-decline value))
+                     (collect-blind-unique-value! avs nil 0 fuse? info attr value))
+            (.add attrs attr)
+            (.add attrs value)
+            (recur (unchecked-inc i))))
+        attrs))))
+
+(defn bind-flat-blind-rows
+  "Bind single-operation blind rows, checking each tempid and correcting only
+  proven inert scalars as they are appended to the final entity operands."
+  [template rows layout match-row?]
+  (let [ctx       (:ctx template)
+        op        (first (:operations template))
+        fields    (:fields op)
+        entity    (:entity op)
+        explicit? (contains? (:source op) :db/id)
+        tempids   (when explicit? (HashSet.))
+        entities  (FastList. (count rows))
+        avs       (FastList.)
+        fuse?     (volatile! (:fuse? template))]
+    (when (reduce (fn [_ row]
+                    (if (or (nil? match-row?) (match-row? row))
+                      (let [e (when explicit? (entity row))
+                            attrs (when (or (not explicit?)
+                                            (when-let [key (prepared-tempid-key e)]
+                                              (.add tempids key)))
+                                    (bound-blind-attrs ctx row fields avs fuse?))]
+                        (if attrs
+                          (do (.add entities (BlindEntity. e attrs)) true)
+                          (reduced false)))
                       (reduced false)))
-                  (reduced false)))
-              true rows)
-        (finish-blind-plan
-          ctx infos entities (when-not (.isEmpty avs) avs) false
-          @fuse? layout)))))
+                  true rows)
+      (finish-blind-plan ctx (:infos template) entities
+                         (when-not (.isEmpty avs) avs) false @fuse? layout))))
 
 (defn bind-prepared-blind-rows
   "Fill final blind operands for a compiled flat, typed program. Multiple
@@ -2306,28 +2296,11 @@
                       (let [operation (nth operations op-index)
                             explicit? (contains? (:source operation) :db/id)
                             e         (when explicit? ((:entity operation) row))
-                            key       (when explicit? (prepared-tempid-key e))
-                            fields    (:fields operation)
-                            attrs     (FastList. (int (* 2 (count fields))))]
-                        (when
-                            (and
-                              (or (not explicit?) (and key (.add tempids key)))
-                              (loop [field-index 0]
-                                (if (< field-index (count fields))
-                                  (let [[attr value ^AttrInfo info]
-                                        (nth fields field-index)
-                                        value
-                                        (prepared-scalar-value
-                                          ctx info (value row))]
-                                    (when
-                                        (and
-                                          (not (identical? operand-decline
-                                                           value))
-                                          (collect-blind-unique-value!
-                                            avs nil 0 fuse? info attr value))
-                                      (.add attrs attr) (.add attrs value)
-                                      (recur (unchecked-inc field-index))))
-                                  true)))
+                            key       (when explicit? (prepared-tempid-key e))]
+                        (when-let [attrs (when (or (not explicit?)
+                                                   (and key (.add tempids key)))
+                                           (bound-blind-attrs
+                                             ctx row (:fields operation) avs fuse?))]
                           (.add entities (BlindEntity. e attrs))
                           (recur (unchecked-inc op-index))))
                       true))
@@ -2337,73 +2310,34 @@
         ctx (:infos template) entities (when-not (.isEmpty avs) avs) false
         @fuse? layout))))
 
-(defn bind-canonical-scalar-rows
-  "Fill final independent scalar operands without an intermediate correction
-  buffer. Repeated E/A pairs and noncanonical values retain ordinary binding."
-  [ctx rows operations match-row? infos single-attribute?]
-  (when (and (not (:auto-entity-time? (:opts ctx)))
-             (every? #(and (nil? (:tx %)) (nil? (:annotations %))
-                           (canonical-binding-fields? (:fields %)))
-                     operations))
-    (let [seen (HashMap.) entries (volatile! (transient []))]
-      (when (reduce
-              (fn [_ row]
-                (if (and
-                      (or (nil? match-row?) (match-row? row))
-                      (reduce
-                        (fn [_ operation]
-                          (let [e ((:entity operation) row)]
-                            (if (and
-                                  (instance? Long e) (pos? (long e))
-                                  (reduce
-                                    (fn [_ [attr value ^AttrInfo info]]
-                                      (let [value (value row)]
-                                        (if (and
-                                              (blind-value-ready? info value)
-                                              (append-scalar-candidate!
-                                                nil seen e attr value nil))
-                                          (do
-                                            (vswap! entries conj! [e attr value])
-                                            true)
-                                          (reduced false))))
-                                    true (:fields operation)))
-                              true (reduced false))))
-                        true operations))
-                  true (reduced false)))
-              true rows)
-        (let [entries (persistent! @entries)
-              plan    (plan/->TxPlan
-                        ctx :scalar entries
-                        (when-not single-attribute?
-                          (scalar-update-entity-reads
-                            #(.-props ^AttrInfo (get infos %)) entries)))]
-          (when (seq entries)
-            (cond-> plan
-              single-attribute? (assoc :single-attribute? true))))))))
-
-(defn bind-canonical-scalar-operations
-  "Reuse immutable operation vectors after checking one retained attribute
-  layout. This needs no E/A/V projection or correction buffer."
+(defn bind-scalar-operations
+  "Reuse immutable operation vectors, replacing only pure corrected operands."
   [ctx forms ^AttrInfo info match-row?]
   (when (and info (.-update? info) (.-typed? info)
              (not (:auto-entity-time? (:opts ctx))))
     (let [forms (snapshot-request forms)
           size  (count forms)
           seen  (when (> size 1) (LongHashSet.))]
-      (when (loop [index 0]
-              (if (< index size)
-                (let [row (nth forms index)]
-                  (when (match-row? row)
-                    (let [e (nth row 1)]
-                      (when (and (instance? Long e) (pos? (long e))
-                                 (blind-value-ready? info (nth row 3))
-                                 (or (nil? seen)
-                                     (.add ^LongHashSet seen (long e))))
-                        (recur (unchecked-inc index))))))
-                true))
-        (when (pos? size)
-          (assoc (plan/->TxPlan ctx :scalar-operations forms nil)
-                 :single-attribute? true))))))
+      (when (pos? size)
+        (loop [index 0 bound forms dependent? false]
+          (if (< index size)
+            (let [row (nth forms index)]
+              (when (match-row? row)
+                (let [e (nth row 1)]
+                  (when (and (instance? Long e) (pos? (long e)))
+                    (let [raw (nth row 3)
+                          value (prepared-scalar-value ctx info raw)]
+                      (when-not (identical? operand-decline value)
+                        (recur (unchecked-inc index)
+                               (if (identical? raw value) bound
+                                   (assoc bound index (assoc row 3 value)))
+                               (or dependent?
+                                   (and seen (not (.add ^LongHashSet seen (long e))))))))))))
+            (if dependent?
+              (plan/->TxPlan ctx :scalar-sequence
+                             (plan/scalar-sequence (mapv #(subvec % 1) bound)) nil)
+              (assoc (plan/->TxPlan ctx :scalar-operations bound nil)
+                     :single-attribute? true))))))))
 
 (defn prepared-literal?
   "Prove a definition's scalar map key without invoking a host method."

@@ -11,7 +11,6 @@
   "Elimination and materialization of redundant data patterns."
   (:refer-clojure :exclude [update])
   (:require
-   [clojure.set :as set]
    [datalevin.db :as db]
    [datalevin.inline :refer [update]]
    [datalevin.join :as j]
@@ -60,31 +59,16 @@
                           (outputs (:symbol value))))))))
       (get-in context [:parsed-q :qwhere]))))
 
-(defn- independent-grouped-subquery?
-  [context parsed clause]
-  (when (and (instance? Function parsed)
-             (= 'q (get-in parsed [:fn :symbol]))
-             (instance? BindColl (:binding parsed))
-             (instance? BindTuple (get-in parsed [:binding :binding])))
-    (let [[[_ query & inputs] _] clause
-          outputs (qu/collect-vars (second clause))]
-      (when (and (or (vector? query) (map? query))
-                 ;; Query literals contain their own logic variables. Only
-                 ;; the call's inputs can depend on outer tuple bindings.
-                 (every? #(if (qu/source? %)
-                            (contains? (:sources context) %)
-                            (and (not (symbol? %)) (not (list? %))))
-                         inputs)
-                 (native-subquery-output? context outputs))
-        (let [query    (dp/parse-query query)
-              elements (dp/find-elements (:qfind query))]
-          (and (seq (dp/collect dp/aggregate? elements))
-               ;; HAVING already produces an early driver. Without it, a
-               ;; grouping key must supply an entity or indexed value lookup;
-               ;; an aggregate used only by a late predicate is not enough.
-               (or (seq (:qhaving query))
-                   (indexed-group-output? context elements
-                                          (first (second clause))))))))))
+(defn- grouped-subquery?
+  [context query output]
+  (when (native-subquery-output? context (qu/collect-vars output))
+    (let [query    (dp/parse-query query)
+          elements (dp/find-elements (:qfind query))]
+      (and (seq (dp/collect dp/aggregate? elements))
+           ;; HAVING already produces an early driver. Otherwise a grouping
+           ;; key must supply an entity or indexed value lookup.
+           (or (seq (:qhaving query))
+               (indexed-group-output? context elements (first output)))))))
 
 (defn- scalar-comparison?
   [parsed output]
@@ -95,100 +79,121 @@
                (:args parsed))
        (some #(= output (:symbol %)) (:args parsed))))
 
+(defn- guarded-extremum
+  [relation-var [_ guard extreme expansion equality]]
+  (when (and (= guard [(list 'not-empty relation-var)])
+             (qresolve/looks-like?
+               [(list 'apply '#{min max} (list 'map '#{first second last} relation-var))
+                qu/binding-var?]
+               extreme)
+             (qresolve/looks-like? [(list 'identity relation-var) '[[*]]] expansion))
+    (let [[[_ operator [_ selector]] extreme-var] extreme
+          bindings (first (second expansion))]
+      (when (and (vector? bindings)
+                 (every? qu/binding-var? bindings)
+                 (apply distinct? relation-var extreme-var bindings))
+        {:operator    operator
+         :selector    selector
+         :extreme-var extreme-var
+         :bindings    bindings
+         :equality    equality}))))
+
+(defn- private-extremum-vars?
+  [{:keys [parsed-q] :as context} idxs relation-var extreme-var]
+  (let [{:keys [qfind qwith qorder qhaving qorig-where]} parsed-q
+        private-vars #{relation-var extreme-var}]
+    (and (not-any? private-vars (qresolve/bound-vars context))
+         (not-any? private-vars (dp/find-vars qfind))
+         (not-any? private-vars
+                   (qu/collect-vars [qwith qorder qhaving
+                                     (u/remove-idxs idxs qorig-where)])))))
+
 (defn- independent-extremum-subquery
-  "Recognize a guarded min/max selection over an independent aggregate relation.
-  Evaluate the complete block before indexed enrichment, retaining every tie."
-  [context ^long idx parsed clause]
-  (when (and (instance? Function parsed)
-             (= 'q (get-in parsed [:fn :symbol]))
-             (instance? BindScalar (:binding parsed)))
-    (let [outer                             (:parsed-q context)
-          forms                             (:qorig-where outer)
-          [[_ query & inputs] relation-var] clause]
-      (when (and (qu/binding-var? relation-var)
-                 (or (vector? query) (map? query))
-                 (<= (+ idx 5) (count forms))
-                 (every? #(if (qu/source? %)
-                            (contains? (:sources context) %)
-                            (and (not (symbol? %)) (not (list? %))))
-                         inputs))
-        (let [[_ guard extreme expansion equality :as clauses]
-              (subvec (vec forms) idx (+ idx 5))]
-          (when (and (= guard [(list 'not-empty relation-var)])
-                     (qresolve/looks-like? '[(apply _ (map _ _)) _] extreme)
-                     (qresolve/looks-like? '[(identity _) [[*]]] expansion))
-            (let [[[_ operator [_ selector collection]] extreme-var] extreme
+  "Recognize a guarded min/max over a grouped aggregate relation. The block
+  retains every tie before running the enclosing query's indexed lookups."
+  [context ^long idx parsed query relation-var]
+  (let [forms (get-in context [:parsed-q :qorig-where])
+        end   (+ idx 5)]
+    (when (<= end (count forms))
+      (let [clauses (subvec (vec forms) idx end)]
+        (when-let [{:keys [operator selector extreme-var bindings equality]}
+                   (guarded-extremum relation-var clauses)]
+          (let [idxs (set (range idx end))]
+            (when (private-extremum-vars? context idxs relation-var extreme-var)
+              (let [inner     (dp/parse-query query)
+                    elements  (vec (dp/find-elements (:qfind inner)))
+                    position  (case selector
+                                first  0
+                                second 1
+                                last   (dec (count elements)))
+                    aggregate (get elements position)
+                    value-var (get bindings position)]
+                (when (and (instance? FindRel (:qfind inner))
+                           (= (count elements) (count bindings))
+                           (dp/aggregate? aggregate)
+                           (#{'sum 'avg 'count 'count-distinct}
+                             (get-in aggregate [:fn :symbol]))
+                           (or (= equality [(list '= value-var extreme-var)])
+                               (= equality [(list '= extreme-var value-var)]))
+                           (indexed-group-output? context elements bindings))
+                  {:idxs         idxs
+                   :clauses      clauses
+                   :parsed       parsed
+                   :bindings     bindings
+                   :relation-var relation-var
+                   :extremum     operator})))))))))
 
-                  bindings     (first (second expansion))
-                  idxs         (set (range idx (+ idx 5)))
-                  private-vars (set [relation-var extreme-var])
-                  outside      (set/union
-                                 (qresolve/bound-vars context)
-                                 (set (dp/find-vars (:qfind outer)))
-                                 (qu/collect-vars
-                                   [(:qwith outer) (:qorder outer)
-                                    (:qhaving outer)
-                                    (u/remove-idxs idxs forms)]))]
-              (when (and (qu/binding-var? extreme-var)
-                         (#{'min 'max} operator)
-                         (= relation-var collection)
-                         (#{'first 'second 'last} selector)
-                         (vector? bindings) (every? qu/binding-var? bindings)
-                         (= expansion [(list 'identity relation-var) [bindings]])
-                         (= (+ 2 (count bindings))
-                            (count (set (concat [relation-var extreme-var]
-                                                bindings))))
-                         (empty? (set/intersection private-vars outside)))
-                (let [inner     (dp/parse-query query)
-                      elements  (vec (dp/find-elements (:qfind inner)))
-                      position  (case selector
-                                  first  0
-                                  second 1
-                                  last   (dec (count elements)))
-                      aggregate (get elements position)
-                      value-var (get bindings position)]
-                  (when (and (instance? FindRel (:qfind inner))
-                             (= (count elements) (count bindings))
-                             (dp/aggregate? aggregate)
-                             (#{'sum 'avg 'count 'count-distinct}
-                               (get-in aggregate [:fn :symbol]))
-                             (or (= equality [(list '= value-var extreme-var)])
-                                 (= equality [(list '= extreme-var value-var)]))
-                             (indexed-group-output? context elements bindings))
-                    {:idxs         idxs
-                     :clauses      clauses
-                     :parsed       parsed
-                     :bindings     bindings
-                     :relation-var relation-var
-                     :extremum     operator}))))))))))
+(defn- scalar-subquery?
+  [context parsed query output]
+  (let [clauses (get-in context [:parsed-q :qwhere])]
+    ;; A comparison supplies a native access bound. Keep other producers
+    ;; and scoped uses on the ordinary execution path.
+    (when (and (not (contains? (qresolve/bound-vars context) output))
+               (every? #(or (= parsed %) (instance? Predicate %)
+                            (not (contains? (qu/collect-vars %) output)))
+                       clauses)
+               (some (fn [pred]
+                       (and (scalar-comparison? pred output)
+                            (native-subquery-output?
+                              context (disj (qu/collect-vars (:args pred)) output))))
+                     clauses))
+      (let [find (:qfind (dp/parse-query query))]
+        (and (instance? FindScalar find)
+             (dp/aggregate? (:element find)))))))
 
-(defn- independent-scalar-subquery?
-  [context parsed clause]
-  (when (and (instance? Function parsed)
-             (= 'q (get-in parsed [:fn :symbol]))
-             (instance? BindScalar (:binding parsed)))
-    (let [[[_ query & inputs] output] clause
-          clauses (get-in context [:parsed-q :qwhere])]
-      (when (and (qu/binding-var? output)
-                 (or (vector? query) (map? query))
-                 (not (contains? (qresolve/bound-vars context) output))
-                 (every? #(if (qu/source? %)
-                            (contains? (:sources context) %)
-                            (and (not (symbol? %)) (not (list? %))))
-                         inputs)
-                 ;; A comparison supplies a native access bound. Keep other
-                 ;; producers and scoped uses on the ordinary execution path.
-                 (every? #(or (= parsed %) (instance? Predicate %)
-                              (not (contains? (qu/collect-vars %) output)))
-                         clauses)
-                 (some (fn [pred]
-                         (and (scalar-comparison? pred output)
-                              (native-subquery-output?
-                                context (disj (qu/collect-vars (:args pred)) output))))
-                       clauses))
-        (let [query (dp/parse-query query)]
-          (and (instance? FindScalar (:qfind query))
-               (dp/aggregate? (:element (:qfind query)))))))))
+(defn- independent-subquery
+  [context idx parsed clause]
+  (let [[[_ query & inputs] output] clause
+        binding (:binding parsed)]
+    (when (and (or (vector? query) (map? query))
+               ;; The literal query has its own scope. Only the call's
+               ;; arguments can depend on outer tuple bindings.
+               (every? #(if (qu/source? %)
+                          (contains? (:sources context) %)
+                          (and (not (symbol? %)) (not (list? %))))
+                       inputs))
+      (cond
+        (and (instance? BindColl binding) (instance? BindTuple (:binding binding)))
+        (when (grouped-subquery? context query output)
+          {:idxs #{idx} :clauses [clause] :parsed parsed})
+
+        (instance? BindScalar binding)
+        (when (qu/binding-var? output)
+          (if (scalar-subquery? context parsed query output)
+            {:idxs #{idx} :clauses [clause] :parsed parsed}
+            (independent-extremum-subquery context idx parsed query output)))))))
+
+(defn- first-independent-subquery
+  [{:keys [parsed-q] :as context}]
+  (let [{:keys [qwhere qorig-where]} parsed-q]
+    (reduce-kv
+      (fn [_ idx parsed]
+        (when (and (instance? Function parsed)
+                   (= 'q (get-in parsed [:fn :symbol])))
+          (when-let [candidate
+                     (independent-subquery context idx parsed (nth qorig-where idx))]
+            (reduced candidate))))
+      nil qwhere)))
 
 (defn- compatible-scalar-bound?
   [context pred output value]
@@ -258,19 +263,7 @@
     (loop [context context]
       (if-let [{:keys [idxs clauses parsed bindings relation-var extremum]}
                (when (not= #{} (:result-set context))
-                 (first
-                   (keep-indexed
-                     (fn [idx [parsed clause]]
-                       (if (or (independent-grouped-subquery?
-                                 context parsed clause)
-                               (independent-scalar-subquery?
-                                 context parsed clause))
-                         {:idxs #{idx} :clauses [clause] :parsed parsed}
-                         (independent-extremum-subquery
-                           context idx parsed clause)))
-                     (map vector
-                          (get-in context [:parsed-q :qwhere])
-                          (get-in context [:parsed-q :qorig-where])))))]
+                 (first-independent-subquery context))]
         (let [clause     (first clauses)
               [produced resolved]
               (binding [qu/*implicit-source* (get (:sources context) '$)]

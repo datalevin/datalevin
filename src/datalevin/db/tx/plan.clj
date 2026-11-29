@@ -80,6 +80,9 @@
 
 (deftype ScalarEntityRead [^objects names ^longs aids])
 
+(deftype ScalarMapRows [rows ^longs eids ^long max-eid
+                        ^ScalarEntityRead read-layout])
+
 (deftype ScalarSequence [entries ^ints slots ^long slot-count])
 
 (defn scalar-sequence

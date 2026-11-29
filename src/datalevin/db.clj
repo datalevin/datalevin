@@ -2689,30 +2689,34 @@
                                  (i/init-max-eid (:store db)))))
           db      (assoc db :max-eid before)
           initial (assoc initial :db-after db)
-          tx-id   (inc (long (:max-tx db)))]
-      (case (:strategy plan)
-        (:scalar :scalar-operations :scalar-aliases)
-        (let [offset (if (identical? :scalar-operations (:strategy plan))
-                       1
-                       0)
-              bound  (if (or (identical? :scalar-aliases (:strategy plan))
-                             (:deferred-entity-resolution? plan))
-                       (bind-scalar-entities db plan (:schema (:ctx plan)))
-                       (when (txexec/scalar-entities-within-bound?
-                               (:entries plan) before offset)
-                         plan))]
-          (when bound
-            (when-let [report (txexec/execute-scalar-report
-                                initial (:entries bound) (:entity-reads bound)
-                                tx-id
-                                (and *specialize-scalar-stamping?*
-                                     (not (:explicit-tx? plan))) offset)]
-              (when *tx-compiler-observer*
-                (*tx-compiler-observer* :execute-scalar plan))
-              (compiled-report
-                initial report :compiled-scalar
-                (and txcommon/*batch-prepare*
-                     (> (count (:tx-data report)) 2)) (:ctx plan)))))
+          tx-id   (inc (long (:max-tx db)))
+          strategy (:strategy plan)]
+      (case strategy
+        (:scalar :scalar-operations :scalar-aliases :scalar-map)
+        (when-let [report
+                   (if (identical? :scalar-map strategy)
+                     (txexec/execute-scalar-map-report
+                       initial (:entries plan) tx-id)
+                     (let [offset (if (identical? :scalar-operations strategy)
+                                    1 0)
+                           bound  (if (or (identical? :scalar-aliases strategy)
+                                          (:deferred-entity-resolution? plan))
+                                    (bind-scalar-entities
+                                      db plan (:schema (:ctx plan)))
+                                    (when (txexec/scalar-entities-within-bound?
+                                            (:entries plan) before offset)
+                                      plan))]
+                       (when bound
+                         (txexec/execute-scalar-report
+                           initial (:entries bound) (:entity-reads bound) tx-id
+                           (and *specialize-scalar-stamping?*
+                                (not (:explicit-tx? plan))) offset))))]
+          (when *tx-compiler-observer*
+            (*tx-compiler-observer* :execute-scalar plan))
+          (compiled-report
+            initial report :compiled-scalar
+            (and txcommon/*batch-prepare*
+                 (> (count (:tx-data report)) 2)) (:ctx plan)))
 
         :scalar-sequence
         (let [operands (:entries plan)]

@@ -3,7 +3,7 @@
             [datalevin.db.tx.template :as template]
             [datalevin.prepare :as prepare]
             [datalevin.prepared :as prepared])
-  (:import [datalevin.db.tx.plan BlindEntity TxParam]
+  (:import [datalevin.db.tx.plan BlindEntity ScalarEntityRead ScalarMapRows TxParam]
            [org.eclipse.collections.impl.list.mutable FastList]))
 
 (def context
@@ -35,17 +35,48 @@
         (is (= [[:key "second" :value 2] [:key "third" :value 3]]
                (mapv #(vec (.-attrs ^BlindEntity %)) (:entries two))))))))
 
-(deftest automatic-scalar-templates-bind-map-and-vector-operands-directly
-  (doseq [forms [[[:db/add 1 :value 7] [:db/add 2 :value 8]]
-                 [(array-map :db/id 1 :text "one" :value 7)
-                  (array-map :db/id 2 :text "two" :value 8)]]]
-    (let [registry (prepared/handle-cache)
-          plan (select-plan registry context forms)]
-      (is (= (if (map? (first forms)) :scalar :scalar-operations) (:strategy plan)))
-      (is (= (if (map? (first forms))
-               [[1 :text "one"] [1 :value 7] [2 :text "two"] [2 :value 8]]
-               forms) (:entries plan)))
-      (is (= 1 (.size registry))))))
+(deftest automatic-scalar-maps-retain-owned-rows-and-require-independent-entities
+  (let [registry (prepared/handle-cache)
+        forms [(array-map :text "two" :db/id 2 :value 8)
+               (array-map :text "one" :db/id 1 :value 7)]
+        mutable (FastList. ^java.util.Collection forms)
+        plan (select-plan registry context forms)
+        mutable-plan (select-plan registry context mutable)
+        ^ScalarMapRows operands (:entries plan)]
+    (is (= :scalar-map (:strategy plan) (:strategy mutable-plan)))
+    (is (identical? forms (.-rows operands)))
+    (is (= [2 1] (vec (.-eids operands))))
+    (is (= 2 (.-max-eid operands)))
+    (.set mutable 0 (assoc (first forms) :value 99))
+    (is (= forms (.-rows ^ScalarMapRows (:entries mutable-plan))))
+    (is (= 1 (.size registry)))
+    (is (= :scalar-sequence (:strategy (select-plan registry context
+                                         [(first forms) (assoc (second forms) :db/id 2)]))))
+    (doseq [row [(assoc (second forms) :db/id (int 1))
+                 (assoc (second forms) :value nil)
+                 (array-map :db/id 1 :text "one" :value 7)
+                 (with-meta (second forms) {:source :annotation})]]
+      (is (nil? (select-plan registry context [(first forms) row]))))))
+
+(deftest automatic-scalar-map-read-layout-is-shared-across-entity-ids
+  (doseq [width [7 8 10]]
+    (let [attrs (mapv #(keyword (str "field" %)) (range width))
+          aids (range 3 (+ 3 width))
+          schema (zipmap attrs (map #(hash-map :db/aid % :db/valueType :db.type/long) aids))
+          ctx (assoc context :schema schema)
+          registry (prepared/handle-cache)
+          row (apply array-map :db/id 1 (mapcat #(vector % 0) (reverse attrs)))
+          bind (fn [ids]
+                 (:entries (select-plan registry ctx (mapv #(assoc row :db/id %) ids))))
+          ^ScalarMapRows first-batch (bind [1 2])
+          ^ScalarMapRows next-batch (bind [9 8 7])
+          ^ScalarEntityRead layout (.-read-layout first-batch)]
+      (is (identical? layout (.-read-layout next-batch)))
+      (if (= width 7)
+        (is (nil? layout))
+        (do
+          (is (= attrs (vec (.-names layout))))
+          (is (= aids (vec (.-aids layout)))))))))
 
 (deftest automatic-plans-refresh-schema-and-options-and-decline-duplicate-values
   (let [registry (prepared/handle-cache)
@@ -57,7 +88,28 @@
     (is (identical? changed (:ctx two)))
     (is (nil? (select-plan registry changed [{:key "same"} {:key "same"}])))
     (is (nil? (select-plan registry context [{:db/id -1 :value 1} {:db/id -1 :value 2}])))
-    (is (nil? (select-plan registry context [[:db/add 1 :value 1] [:db/add 1 :value 2]])))))
+    (is (= :scalar-sequence (:strategy (select-plan registry context
+                                         [[:db/add 1 :value 1] [:db/add 1 :value 2]]))))))
+
+(deftest automatic-structural-declines-follow-schema-and-options
+  (let [registry (prepared/handle-cache)
+        forms [{:db/id 1 :value 2}]
+        key (template/automatic-key forms)
+        ref-ctx (assoc-in context [:schema :value :db/valueType] :db.type/ref)
+        timed-ctx (assoc-in context [:opts :auto-entity-time?] true)]
+    (is (nil? (select-plan registry ref-ctx forms)))
+    (let [entry (.get registry key)]
+      (is (some? entry))
+      (is (nil? (select-plan registry ref-ctx [{:db/id 3 :value 4}])))
+      (is (identical? entry (.get registry key))))
+    (is (= :scalar-map (:strategy (select-plan registry context forms))))
+    (is (nil? (select-plan registry timed-ctx forms)))
+    (is (identical? timed-ctx (:ctx (.get registry key))))
+    (is (= :scalar-map (:strategy (select-plan registry context forms))))
+    (let [template (.get registry key)]
+      (is (nil? (select-plan registry context (conj forms {:db/id 3 :value nil}))))
+      (is (identical? template (.get registry key)))
+      (is (= :scalar-map (:strategy (select-plan registry context forms)))))))
 
 (deftest automatic-matching-preserves-demand-and-rejection-boundaries
   (let [registry (prepared/handle-cache) effects (atom [])
@@ -78,14 +130,39 @@
     ;; Valid programs may be retained even when a particular binding declines.
     (is (= 2 (.size registry)))))
 
+(deftest late-correction-leaves-host-values-and-lazy-input-undemanded
+  (let [calls (atom [])
+        host (proxy [Object] []
+               (hashCode [] (swap! calls conj :hash) 0)
+               (toString [] (swap! calls conj :string) "opaque"))
+        lazy-value (lazy-seq (swap! calls conj :lazy) (list 1))
+        ctx (assoc context :opts {:validate-data? false})
+        registry (prepared/handle-cache)]
+    (doseq [blind? [false true]
+            :let [p (template/parameter :v)
+                  definition (if blind? [{:text p}] [[:db/add (template/parameter :e) :text p]])
+                  program (template/prepare-template ctx definition {:batch? true})]
+            opaque [host lazy-value]
+            :let [rows [{:e 1 :v "prefix"} {:e 2 :v 7} {:e 3 :v opaque}]
+                  forms (template/materialize program rows)]]
+      (is (nil? (template/bind-template program rows)))
+      (is (nil? (select-plan registry ctx forms)))
+      (when-not blind?
+        (is (nil? (select-plan registry ctx (mapv #(hash-map :db/id (:e %) :text (:v %)) rows))))))
+    (is (empty? @calls))))
+
 (deftest automatic-cache-has-the-shared-handle-bound
   (let [registry (prepared/handle-cache)
+        unsupported [{:db/id 1 :unknown 2}]
         attrs (mapv #(keyword (str "field" %)) (range (inc prepared/max-handles)))
         context (assoc context :schema (into {} (map-indexed
                                                  (fn [i attr] [attr {:db/aid (+ i 3) :db/valueType :db.type/long}])
                                                  attrs)))]
+    (is (nil? (select-plan registry context unsupported)))
+    (is (.containsKey registry (template/automatic-key unsupported)))
     (doseq [attr attrs] (is (some? (select-plan registry context [{attr 1}]))))
     (is (= prepared/max-handles (.size registry)))
+    (is (not (.containsKey registry (template/automatic-key unsupported))))
     (is (not (.containsKey registry (template/automatic-key [{(first attrs) 2}]))))))
 
 (deftest automatic-blind-layout-preserves-wide-array-map-order

@@ -23,6 +23,15 @@
   "Enclosing recovery attempts that own transports until publication."
   nil)
 
+(defn cleanup-after-failure!
+  "Run cleanup without hiding the original failure."
+  [^Throwable failure cleanup]
+  (try
+    (cleanup)
+    (catch Throwable cleanup-error
+      (when-not (identical? failure cleanup-error)
+        (.addSuppressed failure cleanup-error)))))
+
 (defn untrack-transport!
   "Forget a closed provisional socket or selector in each enclosing recovery."
   [transport]
@@ -43,10 +52,7 @@
         (.add ^Set resources transport)))
     transport
     (catch Throwable t
-      (try (.close transport)
-           (catch Throwable cleanup-error
-             (when-not (identical? t cleanup-error)
-               (.addSuppressed t cleanup-error))))
+      (cleanup-after-failure! t #(.close transport))
       (untrack-transport! transport)
       (throw t))))
 

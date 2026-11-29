@@ -37,6 +37,61 @@
       (is (= :blind (:strategy plan)))
       (is (not (::db/bound-operands? plan))))))
 
+(deftest automatic-scalar-maps-check-each-batch-against-the-current-writer-floor
+  (with-open [cn (d/create-conn nil {:value {:db/valueType :db.type/long}}
+                  {:wal? false :background-sampling? false})]
+    (d/transact! cn [[:db/add 1 :value 0] [:db/add 2 :value 0]])
+    (doseq [[ids value route floor] [[[2 1] 1 :execute-scalar 2]
+                                     [[1 3 2] 2 :execute-dynamic 3]
+                                     [[1 3 2] 3 :execute-scalar 3]]]
+      (let [events (atom [])
+            report (binding [db/*tx-compiler-observer*
+                             #(swap! events conj [%1 (:strategy %2)])]
+                     (d/transact! cn (mapv #(array-map :db/id % :value value) ids)))]
+        (is (some #{[:prepared :scalar-map]} @events))
+        (is (= [route] (filterv #{:execute-dynamic :execute-scalar} (map first @events))))
+        (is (= floor (:max-eid (:db-after report))))
+        (is (= ids (mapv :e (filter datom/datom-added (:tx-data report)))))))))
+
+(deftest automatic-wide-scalar-map-updates-preserve-transition-order
+  (let [attrs  (mapv #(keyword (str "value" %)) (range 10))
+        schema (zipmap attrs (repeat {:db/valueType :db.type/long}))
+        row    (fn [eid value]
+                 (apply array-map :db/id eid
+                        (mapcat #(vector % value) attrs)))]
+    (doseq [wal? [false true]]
+      (with-open [cn (d/create-conn nil schema
+                      {:wal? wal? :background-sampling? false
+                       :snapshot-scheduler? false})]
+        (d/transact! cn [(row 1 0) (row 2 0)])
+        (let [events (atom [])
+              report (binding [db/*tx-compiler-observer*
+                               #(swap! events conj [%1 (:strategy %2)])]
+                       (d/transact! cn [(row 2 7) (row 1 8)]))
+              expected (for [[eid value] [[2 7] [1 8]]
+                             attr attrs
+                             [v added?] [[0 false] [value true]]]
+                         [eid attr v added?])]
+          (is (some #{[:execute-scalar :scalar-map]} @events))
+          (is (= expected (mapv (juxt :e :a :v datom/datom-added)
+                                (:tx-data report)))))))))
+
+(deftest automatic-scalar-binding-keeps-the-prefix-through-correction-and-dependency
+  (doseq [wal? [false true]
+          row [(fn [e v] {:db/id e :value v}) (fn [e v] [:db/add e :value v])]]
+    (with-open [cn (d/create-conn nil {:value {:db/valueType :db.type/long}}
+                    {:wal? wal? :background-sampling? false :snapshot-scheduler? false})]
+      (d/transact! cn [(row 1 0) (row 2 0)])
+      (let [events (atom [])
+            report (binding [db/*tx-compiler-observer*
+                             #(swap! events conj [%1 (:strategy %2)])]
+                     (d/transact! cn [(row 1 10) (row 2 (int 20)) (row 1 (short 30))]))]
+        (is (some #{[:execute-scalar-sequence :scalar-sequence]} @events))
+        (is (= [[1 0 false] [1 10 true] [2 0 false] [2 20 true]
+                [1 10 false] [1 30 true]]
+               (mapv (juxt :e :v datom/datom-added) (:tx-data report))))
+        (is (every? #(instance? Long (:v %)) (:tx-data report)))))))
+
 (deftest compiler-is-the-only-production-request-planner
   (is (nil? (io/resource "datalevin/db/tx/engine.clj")))
   (doseq [wal? [false true]]

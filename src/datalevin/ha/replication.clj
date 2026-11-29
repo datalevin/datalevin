@@ -2089,58 +2089,62 @@
           (or (neg? elapsed-nanos)
               (>= (quot elapsed-nanos 1000000) interval-ms))))))
 
+(defn- maybe-report-ha-replica-floor*
+  [db-name m leader-endpoint leader-term applied-lsn now-nanos report! clear!]
+  (if-not (replica-floor-report-due?
+            m leader-endpoint leader-term applied-lsn now-nanos)
+    m
+    (try
+      (let [result
+            (try
+              (report! db-name m leader-endpoint applied-lsn)
+              (catch Exception e
+                (if (ha-replica-floor-reset-required? e)
+                  (do
+                    (log/info
+                      "HA follower cleared stale leader replica floor after local reset"
+                      {:db-name         db-name
+                       :ha-node-id      (:ha-node-id m)
+                       :leader-endpoint leader-endpoint
+                       :applied-lsn     applied-lsn})
+                    (clear! db-name m leader-endpoint)
+                    (report! db-name m leader-endpoint applied-lsn))
+                  (throw e))))]
+        ;; Busy writers and store swaps can skip the update without throwing.
+        ;; Only an acknowledged report can postpone the next attempt.
+        (if (:ok? result)
+          (assoc m :ha-follower-replica-floor-report
+                 {:leader-endpoint   leader-endpoint
+                  :leader-term       leader-term
+                  :applied-lsn       applied-lsn
+                  :reported-at-nanos now-nanos
+                  :ttl-ms            (:ttl-ms result)})
+          m))
+      (catch Exception e
+        (if (ha-replica-floor-transport-failure? e)
+          (log/debug
+            "HA follower skipped replica-floor update because the leader endpoint is unavailable"
+            {:db-name         db-name
+             :ha-node-id      (:ha-node-id m)
+             :leader-endpoint leader-endpoint
+             :applied-lsn     applied-lsn
+             :message         (ex-message e)})
+          (log/warn
+            e "HA follower failed to update leader replica floor"
+            {:db-name         db-name
+             :ha-node-id      (:ha-node-id m)
+             :leader-endpoint leader-endpoint
+             :applied-lsn     applied-lsn}))
+        m))))
+
 (defn- maybe-report-ha-replica-floor
   [db-name m leader-endpoint leader-term applied-lsn]
-  (let [now-nanos (long (hu/ha-now-nanos))]
-    (if-not (replica-floor-report-due?
-              m leader-endpoint leader-term (long applied-lsn) now-nanos)
-      m
-      (try
-        (let [result
-              (try
-                (report-ha-replica-floor! db-name m leader-endpoint applied-lsn)
-                (catch Exception e
-                  (if (ha-replica-floor-reset-required? e)
-                    (do
-                      (log/info
-                        "HA follower cleared stale leader replica floor after local reset"
-                        {:db-name         db-name
-                         :ha-node-id      (:ha-node-id m)
-                         :leader-endpoint leader-endpoint
-                         :applied-lsn     applied-lsn})
-                      (clear-ha-replica-floor! db-name m leader-endpoint)
-                      (report-ha-replica-floor!
-                        db-name m leader-endpoint applied-lsn))
-                    (throw e))))]
-          ;; Busy writers and store swaps can skip the update without throwing.
-          ;; Only an acknowledged report can postpone the next attempt.
-          (if (:ok? result)
-            (assoc m :ha-follower-replica-floor-report
-                   {:leader-endpoint   leader-endpoint
-                    :leader-term       leader-term
-                    :applied-lsn       applied-lsn
-                    :reported-at-nanos now-nanos
-                    :ttl-ms            (:ttl-ms result)})
-            m))
-        (catch Exception e
-          (if (ha-replica-floor-transport-failure? e)
-            (log/debug
-              "HA follower skipped replica-floor update because the leader endpoint is unavailable"
-              {:db-name         db-name
-               :ha-node-id      (:ha-node-id m)
-               :leader-endpoint leader-endpoint
-               :applied-lsn     applied-lsn
-               :message         (ex-message e)})
-            (log/warn
-              e "HA follower failed to update leader replica floor"
-              {:db-name         db-name
-               :ha-node-id      (:ha-node-id m)
-               :leader-endpoint leader-endpoint
-               :applied-lsn     applied-lsn}))
-          m)))))
+  (maybe-report-ha-replica-floor*
+    db-name m leader-endpoint leader-term applied-lsn (hu/ha-now-nanos)
+    report-ha-replica-floor! clear-ha-replica-floor!))
 
-(defn- sync-ha-follower-batch
-  [db-name m lease next-lsn now-ms]
+(defn- sync-ha-follower-batch*
+  [db-name m lease next-lsn now-ms fetch-records report-floor]
   (let [m                       (reopen-ha-local-store-if-needed m)
         leader-endpoint         (ha-leader-endpoint m lease)
         requested-batch-records (long (ha-follower-request-batch-records m))]
@@ -2154,8 +2158,7 @@
                   source-order-dynamic?
                   source-last-applied-lsn-known?
                   source-last-applied-lsn]}
-          (fetch-ha-follower-records-with-gap-fallback
-            db-name m lease next-lsn upto-lsn)
+          (fetch-records db-name m lease next-lsn upto-lsn)
 
           _ (ha-replay-debug!
               :sync-ha-follower-batch-fetch
@@ -2222,8 +2225,8 @@
               next-m applied-lsn now-ms)
             next-m)
           next-m
-          (maybe-report-ha-replica-floor
-            db-name next-m leader-endpoint (:term lease) applied-lsn)]
+          (report-floor db-name next-m leader-endpoint (:term lease)
+                        applied-lsn)]
       {:records         records
        :applied-lsn     applied-lsn
        :leader-endpoint leader-endpoint
@@ -2268,6 +2271,13 @@
                   :ha-follower-last-error-details nil
                   :ha-follower-last-error-ms nil)
            refresh-ha-local-dt-db)})))
+
+(defn- sync-ha-follower-batch
+  [db-name m lease next-lsn now-ms]
+  (sync-ha-follower-batch*
+    db-name m lease next-lsn now-ms
+    fetch-ha-follower-records-with-gap-fallback
+    maybe-report-ha-replica-floor))
 
 (defn- ^:redef bootstrap-ha-follower-from-snapshot
   [db-name m lease source-order next-lsn now-ms]

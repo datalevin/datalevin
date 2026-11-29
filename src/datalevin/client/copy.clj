@@ -8,12 +8,14 @@
 ;; You must not remove this notice, or any other, from this software.
 ;;
 (ns ^:no-doc datalevin.client.copy
-  "Bounded file reception over the existing copy-out framing."
+  "Assemble copy-out responses and stream database copies to disk."
   (:require
    [clojure.string :as str]
    [datalevin.constants :as c]
    [datalevin.client.request :as cr]
-   [datalevin.util :as u])
+   [datalevin.client.response :as response]
+   [datalevin.native-value :as nv]
+   [datalevin.util :as u :refer [raise]])
   (:import
    [java.io File IOException Closeable]
    [java.nio ByteBuffer]
@@ -262,8 +264,80 @@
                 (vswap! (:state receiver) update :chunks inc))
               (recur))))))
     (catch Throwable failure
-      (try (close! receiver)
-           (catch Throwable cleanup
-             (when-not (identical? failure cleanup)
-               (.addSuppressed failure cleanup))))
+      (cr/cleanup-after-failure! failure #(close! receiver))
       (throw failure))))
+
+(defn receive-result!
+  "Assemble a copy-out result or stream payloads to the bound file receiver."
+  [req copy-out-response receive-message close-connection!]
+  (if (and *receiver* (= :copy (:type req)))
+    (try
+      (receive! *receiver* receive-message copy-out-response)
+      (catch Throwable failure
+        (cr/cleanup-after-failure! failure close-connection!)
+        (throw failure)))
+    (try
+      (let [data (transient [])]
+        (loop []
+          (let [msg (receive-message)]
+            (if (map? msg)
+              (let [{:keys [type]} msg]
+                (if (= type :copy-done)
+                  (merge
+                    {:type   :command-complete
+                     :result (let [items (persistent! data)]
+                               (case (:copy-result-type copy-out-response)
+                                 :map (into {} items)
+                                 :set (set items)
+                                 items))}
+                    (when (map? copy-out-response)
+                      (dissoc copy-out-response :type :copy-result-type))
+                    (dissoc msg :type))
+                  (raise "Server error while copying out data" {:msg msg})))
+              (do (doseq [d msg] (conj! data d))
+                  (recur))))))
+      (catch Exception e
+        (close-connection!)
+        (when (nv/decoding-error? e) (throw e))
+        (raise "Unable to receive copy:" e {:req req})))))
+
+(defn receive-file-response!
+  "Own the destination sink for one copy request and validate completion."
+  [req file version-file opts send!]
+  (cr/check! :copy-open-sink)
+  (let [receiver (receiver
+                   file (cond-> opts
+                          (:standalone? req) (assoc :require-binary? true)))]
+    (try
+      (let [response (binding [*receiver* receiver]
+                       (send! req))]
+        (when (= :error-response (:type response))
+          (response/raise-request-error
+            req (:message response) (:err-data response) nil))
+        (when-not (and (= :command-complete (:type response))
+                       (completed? receiver))
+          (throw (ex-info "Client did not complete file reception"
+                          {:error :copy/incomplete})))
+        (when version-file
+          (cr/check! :copy-version)
+          (let [version (storage-version response)]
+            (with-local-io
+              (if (:standalone? req)
+                (Files/writeString
+                  (path version-file) version
+                  (into-array OpenOption
+                              [StandardOpenOption/CREATE
+                               StandardOpenOption/WRITE
+                               StandardOpenOption/TRUNCATE_EXISTING
+                               LinkOption/NOFOLLOW_LINKS]))
+                (spit (.toFile (path version-file)) version)))))
+        response)
+      (catch Throwable failure
+        (cr/cleanup-after-failure! failure #(close! receiver))
+        (if (:standalone? req)
+          (throw
+            (ex-info (ex-message failure)
+                     (assoc (ex-data failure)
+                            :admin/maintenance-sent? (cr/exchanged?))
+                     failure))
+          (throw failure))))))

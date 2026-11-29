@@ -15,9 +15,10 @@
    [datalevin.prepared :as prepared])
   (:import
    [datalevin.db.tx.plan AttrInfo BlindSource BoundMap BoundOperation MixedInsert
-    ScalarSequence TxParam WriteOp]
+    ScalarMapRows ScalarSequence TxParam WriteOp]
    [java.util ArrayList HashMap HashSet LinkedHashSet]
-   [org.eclipse.collections.impl.list.mutable FastList]))
+   [org.eclipse.collections.impl.list.mutable FastList]
+   [org.eclipse.collections.impl.set.mutable.primitive LongHashSet]))
 
 (defn parameter [key]
   (when-not (keyword? key)
@@ -466,9 +467,7 @@
       (and (seq blind-layouts) (every? some? blind-layouts))
       (assoc ::direct-blind-layout
              (if (apply = (map :identity-attr blind-layouts))
-               (first blind-layouts) {:identity-attr nil}))
-      (and (= :blind strategy) (= 1 (count operations)))
-      (assoc ::canonical-blind-layout (first blind-layouts)))))
+               (first blind-layouts) {:identity-attr nil})))))
 
 (defn input-rows
   "Validate only parameter structure. Values, including lazy/host objects,
@@ -515,51 +514,39 @@
               true (reduced false)))
           true rows))
 
-(defn- bind-scalar
-  [template rows]
-  (or (when (and (nil? (:fixed-layout template)) (not (:explicit? template)))
-        (compile/bind-canonical-scalar-rows
-          (:ctx template) rows (:operations template) nil
-          (:infos template) (:single-attribute? template)))
-      (compile/bind-prepared-scalar-rows template rows)))
-
 (defn- bind-blind
   [template rows]
-  (or (when (= 1 (count (:operations template)))
-        (let [operation (first (:operations template))]
-          (compile/bind-canonical-blind-rows
-            (:ctx template) rows (:fields operation) (:entity operation)
-            (contains? (:source operation) :db/id) nil (:infos template)
-            (::canonical-blind-layout template) (:fuse? template))))
-      (when-let [layout (::direct-blind-layout template)]
-        (compile/bind-prepared-blind-rows template rows layout))
-      (let [ctx     (:ctx template)
-            sources (FastList.)
-            seen    (HashSet.)
-            infos   (HashMap. ^java.util.Map (:infos template))]
-        (when (bindings
-                template rows
-                (fn [op row]
-                  (let [e         ((:entity op) row)
-                        explicit? (contains? (:source op) :db/id)
-                        attrs     (FastList.)]
-                    (and (or (not explicit?)
-                             (when-let [key (compile/prepared-tempid-key e)]
-                               (.add seen key)))
-                         (reduce
-                           (fn [_ [a value ^AttrInfo info]]
-                             (if (compile/append-prepared-blind!
-                                   ctx attrs info a (value row))
-                               true
-                               (reduced false)))
-                           true (:fields op))
-                         (do
-                           (.add sources (BlindSource. (if explicit?
-                                                         {:db/id e}
-                                                         {}) attrs))
-                           true)))))
-          (compile/finish-prepared-blind
-            ctx sources infos (:identity? template) (:fuse? template))))))
+  (if-let [layout (::direct-blind-layout template)]
+    (if (= 1 (count (:operations template)))
+      (compile/bind-flat-blind-rows template rows layout nil)
+      (compile/bind-prepared-blind-rows template rows layout))
+    (let [ctx     (:ctx template)
+          sources (FastList.)
+          seen    (HashSet.)
+          infos   (HashMap. ^java.util.Map (:infos template))]
+      (when (bindings
+              template rows
+              (fn [op row]
+                (let [e         ((:entity op) row)
+                      explicit? (contains? (:source op) :db/id)
+                      attrs     (FastList.)]
+                  (and (or (not explicit?)
+                           (when-let [key (compile/prepared-tempid-key e)]
+                             (.add seen key)))
+                       (reduce
+                         (fn [_ [a value ^AttrInfo info]]
+                           (if (compile/append-prepared-blind!
+                                 ctx attrs info a (value row))
+                             true
+                             (reduced false)))
+                         true (:fields op))
+                       (do
+                         (.add sources (BlindSource. (if explicit?
+                                                       {:db/id e}
+                                                       {}) attrs))
+                         true)))))
+        (compile/finish-prepared-blind
+          ctx sources infos (:identity? template) (:fuse? template))))))
 
 (defn- bind-mixed
   [template rows]
@@ -748,7 +735,7 @@
   retained for the ordinary admission/retry path."
   [template rows]
   (case (:strategy template)
-    :scalar          (bind-scalar template rows)
+    :scalar          (compile/bind-prepared-scalar-rows template rows)
     :blind           (or (bind-blind template rows)
                          (when (:ordered-blind-fallback? template)
                            (bind-ordered-program template rows)))
@@ -809,94 +796,166 @@
                       (= (nth row 2) (nth next-row 2))))))
       [:add (nth row 2)])))
 
+(defn- automatic-map-key-matcher [names]
+  (let [size (count names)
+        step (fn [index attr _]
+               (if (and (keyword? attr) (= attr (nth names index)))
+                 (inc (long index)) (reduced -1)))]
+    (fn [row]
+      (and (plain-map? row) (nil? (meta row)) (= size (count row))
+           (= size (reduce-kv step 0 row))))))
+
 (defn- automatic-row-matcher [key]
   (if (identical? :map (nth key 0))
-    (let [kind (nth key 1) names (nth key 2) size (count names)]
-      (fn [row]
-        (and (plain-map? row) (nil? (meta row)) (= size (count row))
-             (= size (reduce-kv
-                       (fn [index attr _]
-                         (if (and (keyword? attr)
-                                  (= attr (nth names index)))
-                           (inc (long index)) (reduced -1)))
-                       0 row))
-             (= kind (automatic-map-kind row)))))
+    (let [kind (nth key 1) same-keys? (automatic-map-key-matcher (nth key 2))]
+      (fn [row] (and (same-keys? row) (= kind (automatic-map-kind row)))))
     (let [attr (nth key 1)]
       (fn [row]
         (and (identical? clojure.lang.PersistentVector (class row))
              (nil? (meta row)) (= 4 (count row))
              (identical? :db/add (nth row 0)) (= attr (nth row 2)))))))
 
+(defn- prepare-automatic-scalar-map
+  [ctx names]
+  (let [fields (mapv (fn [attr]
+                       (when-not (identical? :db/id attr)
+                         [attr nil (compile/prepared-write-attribute
+                                     ctx nil attr :scalar)]))
+                     names)
+        attrs  (filterv some? fields)]
+    (when (compile/canonical-binding-fields? attrs)
+      (let [size (count names)
+            same-keys? (automatic-map-key-matcher names)
+            match-field
+            (fn [index attr value]
+              (let [index (long index)]
+                (if (and (keyword? attr) (= attr (nth names index))
+                         (or (identical? :db/id attr)
+                             (compile/blind-value-ready?
+                               (nth (nth fields index) 2) value)))
+                  (unchecked-inc index)
+                  (reduced -1))))]
+        {:ctx ctx
+         :strategy :scalar-map
+         ::read-layout (compile/prepare-scalar-entity-read
+                         (:schema ctx) (mapv first attrs))
+         ::bind-row
+         (fn [row]
+           (when (and (plain-map? row) (nil? (meta row)) (= size (count row)))
+             (if (= size (reduce-kv match-field 0 row))
+               row
+               ;; Prove every key before looking up or replacing values.
+               (when (same-keys? row)
+                 (reduce (fn [out [attr _ info]]
+                           (let [raw (get row attr)
+                                 value (compile/prepared-scalar-value ctx info raw)]
+                             (cond
+                               (identical? compile/operand-decline value) (reduced nil)
+                               (identical? raw value) out
+                               :else (assoc out attr value))))
+                         row attrs)))))}))))
+
 (defn- prepare-automatic-template
   [ctx key]
   (when-not (:auto-entity-time? (:opts ctx))
-    (let [map?     (identical? :map (nth key 0))
-          kind     (if map? (nth key 1) :scalar)
-          names    (when map? (nth key 2))
-          fields   (when map? (remove #{:db/id} names))
-          operations
-          (if map?
-            (if (identical? kind :blind)
+    (if (and (identical? :map (nth key 0)) (identical? :scalar (nth key 1)))
+      (prepare-automatic-scalar-map ctx (nth key 2))
+      (let [map?     (identical? :map (nth key 0))
+            kind     (if map? :blind :scalar)
+            operations
+            (if map?
               [(apply array-map
-                      (mapcat (fn [name] [name (parameter name)]) names))]
-              (mapv (fn [attr]
-                      [:db/add (parameter :db/id) attr (parameter attr)])
-                    fields))
-            (let [operation
-                  (prepare-operation
-                    ctx [:db/add (parameter ::entity) (nth key 1)
-                         (parameter ::value)])]
-              [(assoc operation :entity #(nth % 1)
-                      :fields [[(nth key 1)
-                                #(nth % 3)
-                                (nth (first (:fields operation)) 2)]])]))
-          template (prepare-template ctx operations {:batch? true})]
-      (when (and (= kind (:strategy template))
-                 (every?
-                   #(compile/canonical-binding-fields? (:fields %))
-                   (:operations template)))
-        (assoc template ::row-matches? (automatic-row-matcher key)
-               ::raw-operations? (not map?))))))
+                      (mapcat (fn [name] [name (parameter name)]) (nth key 2)))]
+              (let [operation
+                    (prepare-operation
+                      ctx [:db/add (parameter ::entity) (nth key 1)
+                           (parameter ::value)])]
+                [(assoc operation :entity #(nth % 1)
+                        :fields [[(nth key 1)
+                                  #(nth % 3)
+                                  (nth (first (:fields operation)) 2)]])]))
+            template (prepare-template ctx operations {:batch? true})]
+        (when (and (= kind (:strategy template))
+                   (every?
+                     #(compile/canonical-binding-fields? (:fields %))
+                     (:operations template)))
+          (assoc template ::row-matches? (automatic-row-matcher key)))))))
+
+(defn- scalar-map-sequence
+  "Project validated rows into ordered slots only when an entity repeats."
+  [rows ^longs eids]
+  (plan/scalar-sequence
+    (persistent!
+      (reduce-kv (fn [out i row]
+                   (let [e (aget eids i)]
+                     (reduce-kv (fn [out attr value]
+                                  (if (identical? attr :db/id) out
+                                      (conj! out [e attr value])))
+                                out row)))
+                 (transient []) rows))))
+
+(defn- bind-automatic-scalar-map
+  [template forms]
+  (let [rows       (compile/snapshot-request forms)
+        size       (count rows)
+        eids       (long-array size)
+        seen       (when (> size 1) (LongHashSet.))
+        bind-row (::bind-row template)]
+    ;; Matching rows have the same distinct, nonempty attribute set. Their
+    ;; entity IDs alone prove that no entity/attribute pair is repeated.
+    (when (pos? size)
+      (loop [index 0 max-eid 0 bound-rows rows dependent? false]
+        (if (< index size)
+          (let [original (nth rows index)]
+            (when-let [row (bind-row original)]
+              (let [e (:db/id row)]
+                (when (and (instance? Long e) (pos? (long e)))
+                  (aset-long eids index (long e))
+                  (recur (unchecked-inc index) (max max-eid (long e))
+                         (if (identical? original row) bound-rows
+                             (assoc bound-rows index row))
+                         (or dependent?
+                             (and seen (not (.add ^LongHashSet seen (long e))))))))))
+          (if dependent?
+            (plan/->TxPlan (:ctx template) :scalar-sequence
+                           (scalar-map-sequence bound-rows eids) nil)
+            (plan/->TxPlan (:ctx template) :scalar-map
+                           (ScalarMapRows. bound-rows eids max-eid
+                                           (::read-layout template))
+                           nil)))))))
 
 (defn- bind-automatic-template
   [template forms]
   (case (:strategy template)
     :blind
-    (let [operation (first (:operations template))]
-      (compile/bind-canonical-blind-rows
-        (:ctx template) forms (:fields operation) (:entity operation)
-        (contains? (:source operation) :db/id) (::row-matches? template)
-        (:infos template) (::canonical-blind-layout template) (:fuse? template)))
+    (compile/bind-flat-blind-rows template forms (::direct-blind-layout template)
+                                  (::row-matches? template))
     :scalar
-    (if (::raw-operations? template)
-      (compile/bind-canonical-scalar-operations
-        (:ctx template) forms
-        (nth (first (:fields (first (:operations template)))) 2)
-        (::row-matches? template))
-      (compile/bind-canonical-scalar-rows
-        (:ctx template) forms (:operations template) (::row-matches? template)
-        (:infos template) (:single-attribute? template)))
+    (compile/bind-scalar-operations
+      (:ctx template) forms
+      (nth (first (:fields (first (:operations template)))) 2)
+      (::row-matches? template))
+    :scalar-map
+    (bind-automatic-scalar-map template forms)
     nil))
 
 (defn automatic-plan
-  "Select a retained immutable template and bind directly from ordinary input.
-  The connection owns one bounded registry; binding and operands are invocation
-  local. Stale schema/options refresh metadata; a decline retains original input."
+  "Cache templates and unsupported layouts for the captured schema and options.
+  Bind each invocation's rows afresh, returning nil for ordinary fallback."
   [registry ctx forms key]
   (when key
     (let [cached  (locking registry (.get ^java.util.Map registry key))
           hit?    (and cached (compatible? (:ctx cached) ctx))
-          template
+          entry
           (if hit? cached
               (locking registry
                 (let [cached (.get ^java.util.Map registry key)]
                   (if (and cached (compatible? (:ctx cached) ctx)) cached
-                      (when-let [compiled (prepare-automatic-template ctx key)]
-                        ;; Retain the valid program, never the outcome of
-                        ;; binding these particular values or row shapes.
-                        (prepared/remember! registry key compiled))))))
+                      (prepared/remember!
+                        registry key (or (prepare-automatic-template ctx key)
+                                         {:ctx ctx :strategy ::unsupported}))))))
+          template (when-not (identical? ::unsupported (:strategy entry)) entry)
           outcome (when template (bind-automatic-template template forms))]
       (when *automatic-observer*
         (*automatic-observer* (if outcome (if hit? :hit :compiled) :declined) template))
-      (when outcome
-        outcome))))
+      outcome)))

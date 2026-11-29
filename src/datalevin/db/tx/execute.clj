@@ -25,7 +25,7 @@
    [datalevin.validate :as vld])
   (:import
    [datalevin.datom Datom]
-   [datalevin.db.tx.plan BlindEntity ScalarEntityRead ScalarSequence]
+   [datalevin.db.tx.plan BlindEntity ScalarEntityRead ScalarMapRows ScalarSequence]
    [datalevin.utl QueryKey$EquivSet]
    [clojure.lang LazilyPersistentVector]
    [org.eclipse.collections.impl.list.mutable FastList]
@@ -302,6 +302,39 @@
                      db entries layouts tx-id specialize? entry-offset)]
        (assoc report :db-after (assoc db :max-tx tx-id) :tx-data tx-data
               :tempids {:db/current-tx tx-id})))))
+
+(defn execute-scalar-map-report
+  "Stamp homogeneous map rows in input order with one shared read layout."
+  [report ^ScalarMapRows operands tx-id]
+  (let [db (:db-after report)]
+    (when (and (empty? (:tx-data report)) (empty? (:tempids report))
+               (<= (.-max-eid operands) (long (:max-eid db))))
+      (let [rows        (.-rows operands)
+            ^longs eids (.-eids operands)
+            layout      (.-read-layout operands)
+            size        (count rows)
+            tx-data
+            (loop [index 0 out (transient [])]
+              (if (< index size)
+                (let [e (aget eids index)
+                      old-values (when layout
+                                   (read-scalar-update-entity db e layout))]
+                  (recur
+                    (unchecked-inc index)
+                    (reduce-kv
+                      (fn [out attr value]
+                        (if (identical? :db/id attr)
+                          out
+                          (let [old-value (if layout
+                                            (get old-values attr)
+                                            (txcommon/preparation-first-v
+                                              db e attr))]
+                            (txcommon/emit-transition
+                              conj! out e attr old-value value tx-id))))
+                      out (nth rows index))))
+                (persistent! out)))]
+        (assoc report :db-after (assoc db :max-tx tx-id) :tx-data tx-data
+               :tempids {:db/current-tx tx-id})))))
 
 (defn execute-blind-inserts
   "Bind normalized new-entity operands and emit datoms without reading raw forms.
