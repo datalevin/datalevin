@@ -559,10 +559,13 @@
 
 (defn advance-ha-follower-or-candidate
   [deps db-name m]
-  (let [state-now-ms (ha-now-ms deps)]
-    (if (or ((:ha-demotion-draining?-fn deps) m state-now-ms)
-            (not (contains? #{:follower :candidate} (:ha-role m))))
-      m
-      (let [m1 (maybe-clear-ha-rejoin-promotion-block deps m state-now-ms)
-            m2 (maybe-enter-ha-candidate deps m1 state-now-ms)]
-        (maybe-promote-ha-candidate deps db-name m2 (ha-now-ms deps))))))
+  (if (contains? #{:follower :candidate} (:ha-role m))
+    (let [state-now-ms (ha-now-ms deps)]
+      (if ((:ha-demotion-draining?-fn deps) m state-now-ms)
+        m
+        (let [m1 (maybe-clear-ha-rejoin-promotion-block deps m state-now-ms)
+              m2 (maybe-enter-ha-candidate deps m1 state-now-ms)]
+          (if (= :candidate (:ha-role m2))
+            (maybe-promote-ha-candidate deps db-name m2 (ha-now-ms deps))
+            m2))))
+    m))

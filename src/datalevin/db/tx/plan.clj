@@ -66,8 +66,7 @@
 (defmethod print-method BoundOperation [operation writer]
   (print-method (operation-form operation) writer))
 
-(deftype BoundMap [data ^boolean regular? resolution ^boolean syntax-checked?
-                   ^boolean implicit?])
+(deftype BoundMap [data ^boolean regular? resolution ^boolean syntax-checked?])
 
 (deftype PreparedTxInput [forms])
 

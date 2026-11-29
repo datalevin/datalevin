@@ -121,57 +121,60 @@
       (observe-fn m))))
 
 (defn apply-authority-observation
-  [m {:keys [lease version authority-now-ms
-             lease-local-deadline-ms lease-local-deadline-nanos
-             authority-membership-hash
-             db-identity-mismatch? membership-mismatch?
-             observed-at-ms]}
-   now-ms]
-  (let [refresh-ms             (or observed-at-ms now-ms)
-        observed-term          (:term lease)
-        observed-owner-node-id (:leader-node-id lease)
-        old-lease              (:ha-authority-lease m)
-        same-lease-deadline?
-        (and (map? lease)
-             (map? old-lease)
-             (= (:leader-node-id lease) (:leader-node-id old-lease))
-             (= (:term lease) (:term old-lease))
-             (= (:lease-until-ms lease) (:lease-until-ms old-lease)))
-        next-authority-now-ms
-        (if (integer? authority-now-ms)
-          authority-now-ms
-          (:ha-authority-now-ms m))
-        next-lease-local-deadline-ms
-        (cond
-          (integer? lease-local-deadline-ms) lease-local-deadline-ms
-          same-lease-deadline?               (:ha-lease-local-deadline-ms m)
-          :else                              nil)
-        next-lease-local-deadline-nanos
-        (cond
-          (integer? lease-local-deadline-nanos) lease-local-deadline-nanos
-          same-lease-deadline?
-          (:ha-lease-local-deadline-nanos m)
-          :else                                 nil)]
-    (cond-> (assoc m
-                   :ha-authority-lease lease
-                   :ha-authority-version version
-                   :ha-authority-now-ms next-authority-now-ms
-                   :ha-lease-local-deadline-ms next-lease-local-deadline-ms
-                   :ha-lease-local-deadline-nanos next-lease-local-deadline-nanos
-                   :ha-authority-owner-node-id observed-owner-node-id
-                   :ha-authority-term observed-term
-                   :ha-lease-until-ms (:lease-until-ms lease)
-                   :ha-authority-membership-hash authority-membership-hash
-                   :ha-db-identity-mismatch? db-identity-mismatch?
-                   :ha-membership-mismatch? membership-mismatch?
-                   :ha-last-authority-refresh-ms refresh-ms)
-      (and (= :leader (:ha-role m))
-           (= (:ha-node-id m) observed-owner-node-id)
-           (integer? observed-term)
-           (or (not (integer? (:ha-leader-term m)))
-               (<= (long (:ha-leader-term m))
-                   (long observed-term))))
-      (assoc :ha-leader-term (long observed-term)))))
+  "Apply an authority observation, using a fallback time for unstamped reads."
+  ([m observation]
+   (apply-authority-observation m observation nil))
+  ([m {:keys [lease version authority-now-ms
+              lease-local-deadline-ms lease-local-deadline-nanos
+              authority-membership-hash
+              db-identity-mismatch? membership-mismatch?
+              observed-at-ms]}
+    now-ms]
+   (let [refresh-ms             (or observed-at-ms now-ms)
+         observed-term          (:term lease)
+         observed-owner-node-id (:leader-node-id lease)
+         old-lease              (:ha-authority-lease m)
+         same-lease-deadline?
+         (and (map? lease)
+              (map? old-lease)
+              (= (:leader-node-id lease) (:leader-node-id old-lease))
+              (= (:term lease) (:term old-lease))
+              (= (:lease-until-ms lease) (:lease-until-ms old-lease)))
+         next-authority-now-ms
+         (if (integer? authority-now-ms)
+           authority-now-ms
+           (:ha-authority-now-ms m))
+         next-lease-local-deadline-ms
+         (cond
+           (integer? lease-local-deadline-ms) lease-local-deadline-ms
+           same-lease-deadline?               (:ha-lease-local-deadline-ms m)
+           :else                              nil)
+         next-lease-local-deadline-nanos
+         (cond
+           (integer? lease-local-deadline-nanos) lease-local-deadline-nanos
+           same-lease-deadline?
+           (:ha-lease-local-deadline-nanos m)
+           :else                                 nil)]
+     (cond-> (assoc m
+                    :ha-authority-lease lease
+                    :ha-authority-version version
+                    :ha-authority-now-ms next-authority-now-ms
+                    :ha-lease-local-deadline-ms next-lease-local-deadline-ms
+                    :ha-lease-local-deadline-nanos next-lease-local-deadline-nanos
+                    :ha-authority-owner-node-id observed-owner-node-id
+                    :ha-authority-term observed-term
+                    :ha-lease-until-ms (:lease-until-ms lease)
+                    :ha-authority-membership-hash authority-membership-hash
+                    :ha-db-identity-mismatch? db-identity-mismatch?
+                    :ha-membership-mismatch? membership-mismatch?
+                    :ha-last-authority-refresh-ms refresh-ms)
+       (and (= :leader (:ha-role m))
+            (= (:ha-node-id m) observed-owner-node-id)
+            (integer? observed-term)
+            (or (not (integer? (:ha-leader-term m)))
+                (<= (long (:ha-leader-term m))
+                    (long observed-term))))
+       (assoc :ha-leader-term (long observed-term))))))
 
 (defn authority-read-error
   [e]
@@ -267,12 +270,12 @@
      m
      (try
        (let [db-identity (:ha-db-identity m)
-             now-ms      (ha-now-ms-fn)
              observation (observe-authority-state-compat
                            observe-authority-state-fn m timeout-ms)
              {:keys [lease authority-membership-hash
-                     db-identity-mismatch? membership-mismatch?]}
+                     db-identity-mismatch? membership-mismatch? observed-at-ms]}
              observation
+             now-ms      (when-not observed-at-ms (ha-now-ms-fn))
              m1          (-> m
                              (apply-authority-observation observation now-ms)
                              apply-authority-read-success)]
@@ -282,7 +285,7 @@
              db-name m1 :db-identity-mismatch
              {:local-db-identity db-identity
               :authority-lease   lease}
-             now-ms)
+             (or now-ms (ha-now-ms-fn)))
 
            (and membership-mismatch? (= :leader (:ha-role m1)))
            (demote-ha-leader-fn
@@ -290,7 +293,7 @@
              {:local-membership-hash (:ha-membership-hash m1)
               :authority-membership-hash
               authority-membership-hash}
-             now-ms)
+             (or now-ms (ha-now-ms-fn)))
 
            :else
            m1))

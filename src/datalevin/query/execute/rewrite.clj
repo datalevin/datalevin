@@ -111,9 +111,9 @@
 (defn- independent-extremum-subquery
   "Recognize a guarded min/max over a grouped aggregate relation. The block
   retains every tie before running the enclosing query's indexed lookups."
-  [context ^long idx parsed query relation-var]
+  [context idx parsed query relation-var]
   (let [forms (get-in context [:parsed-q :qorig-where])
-        end   (+ idx 5)]
+        end   (+ (long idx) 5)]
     (when (<= end (count forms))
       (let [clauses (subvec (vec forms) idx end)]
         (when-let [{:keys [operator selector extreme-var bindings equality]}

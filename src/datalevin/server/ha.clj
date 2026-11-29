@@ -348,7 +348,7 @@
 
 (defn ha-loop-sleep-ms
   ([m]
-   (ha-loop-sleep-ms m (System/currentTimeMillis)))
+   (ha-loop-sleep-ms m nil))
   ([m now-ms]
    (let [renew-ms  (long (max 100
                               (long (or (:ha-lease-renew-ms m)
@@ -373,8 +373,8 @@
          next-deadline (when (seq deadlines)
                          (long (reduce min (map long deadlines))))
          remaining-ms  (when (some? next-deadline)
-                         (let [delta (- (long next-deadline)
-                                        (long now-ms))]
+                         (let [now-ms (or now-ms (System/currentTimeMillis))
+                               delta  (- (long next-deadline) (long now-ms))]
                            (long (if (neg? delta) 0 delta))))]
      (if (some? remaining-ms)
        (cond
@@ -385,7 +385,7 @@
 
 (defn ha-follower-loop-sleep-ms
   ([m]
-   (ha-follower-loop-sleep-ms m (System/currentTimeMillis)))
+   (ha-follower-loop-sleep-ms m nil))
   ([m now-ms]
    (let [renew-ms (long (max 100
                              (long (or (:ha-lease-renew-ms m)
@@ -416,7 +416,8 @@
      (cond
        (and (= :follower role)
             next-sync-not-before-ms)
-       (let [remaining-ms (- (long next-sync-not-before-ms) (long now-ms))]
+       (let [now-ms       (or now-ms (System/currentTimeMillis))
+             remaining-ms (- (long next-sync-not-before-ms) (long now-ms))]
          (long (if (<= remaining-ms 0) 1 remaining-ms)))
 
        (and (= :follower role)
@@ -1143,8 +1144,7 @@
                                                     (:ha-authority-version %))))
               (fn [current]
                 (-> current
-                    (auth/apply-authority-observation
-                      observation (System/currentTimeMillis))
+                    (auth/apply-authority-observation observation)
                     auth/apply-authority-read-success
                     (assoc :ha-leader-last-applied-lsn
                            (max commit-lsn

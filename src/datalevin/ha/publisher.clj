@@ -28,8 +28,8 @@
    (:ha-lease-renew-ms m) (:ha-lease-timeout-ms m)])
 
 (defn- remaining-ms
-  ^long [^long deadline]
-  (let [remaining (- deadline (System/nanoTime))]
+  ^long [^long deadline ^long now-nanos]
+  (let [remaining (- deadline now-nanos)]
     (when-not (pos? remaining)
       (raise "HA publication timed out"
              {:error :ha/control-timeout :where :lease-publication}))
@@ -45,14 +45,14 @@
          (>= (long (or (:leader-last-applied-lsn lease) 0)) (long lsn)))))
 
 (defn- reusable?
-  [m outcome lsn reuse-ms]
+  [m outcome lsn reuse-ms now-nanos]
   (and outcome
        (pos? (long reuse-ms))
        (covers? m outcome lsn)
        (let [{:keys [version authority-now-ms lease]}
              (:result outcome)
              age
-             (- (System/nanoTime) (long (:local-start-nanos outcome)))
+             (- (long now-nanos) (long (:local-start-nanos outcome)))
              lease-ms (when (integer? authority-now-ms)
                         (- (long (:lease-until-ms lease))
                            (long authority-now-ms)))]
@@ -63,9 +63,8 @@
                                (min (long reuse-ms) (long lease-ms))))))))
 
 (defn- submit
-  [m lsn timeout-ms]
+  [m lsn timeout-ms start-nanos]
   (let [start-ms    (System/currentTimeMillis)
-        start-nanos (System/nanoTime)
         result
         (ctrl/renew-lease
           (:ha-authority m)
@@ -90,16 +89,17 @@
   timing out does not cancel another caller's publication. Periodic callers may
   reuse a successful result younger than reuse-ms, measured from request start.
   current-state-fn, when provided, must return the live runtime without blocking.
+  A caller that already sampled its lease budget may supply caller-start-nanos.
   Return the result with its original local request timestamps."
   ([m lsn timeout-ms] (renew! m lsn timeout-ms nil))
-  ([m lsn timeout-ms {:keys [reuse-ms current-state-fn] :or {reuse-ms 0}}]
+  ([m lsn timeout-ms {:keys [reuse-ms current-state-fn caller-start-nanos]
+                      :or {reuse-ms 0}}]
    (if-let [publisher (:ha-renewal-publisher m)]
      (let [ctx          (context m)
-           caller-start (System/nanoTime)
+           caller-start (long (or caller-start-nanos (System/nanoTime)))
            deadline     (+ caller-start
                            (.toNanos TimeUnit/MILLISECONDS (long timeout-ms)))]
        (loop []
-         (remaining-ms deadline)
          (let [{:keys [completed pending owner?]}
                (locking publisher
                  (let [current (if current-state-fn (current-state-fn) m)
@@ -117,7 +117,9 @@
                        state  (if (= ctx (:context @publisher))
                                 @publisher {:context ctx})
                        wanted (max latest-lsn (long (or (:wanted-lsn state) 0)))
-                       state  (assoc state :wanted-lsn wanted)]
+                       state  (assoc state :wanted-lsn wanted)
+                       now-nanos (System/nanoTime)]
+                   (remaining-ms deadline now-nanos)
                    (cond
                      (:pending state)
                      (do (reset! publisher state) {:pending (:pending state)})
@@ -126,12 +128,13 @@
                            (and done
                                 (>= (long (:publication-start-nanos done)) caller-start)
                                 (>= (long (:published-lsn done)) (long lsn))))
-                         (reusable? current (:completed state) latest-lsn reuse-ms))
+                         (reusable? current (:completed state) latest-lsn reuse-ms
+                                    now-nanos))
                      {:completed (:completed state)}
 
                      :else
                      (let [pending {:lsn           wanted :result (promise)
-                                    :started-nanos (System/nanoTime)}]
+                                    :started-nanos now-nanos}]
                        (reset! publisher (assoc state :pending pending))
                        {:pending pending :owner? true}))))]
            (if completed
@@ -141,7 +144,10 @@
                      (let [outcome
                            (assoc
                              (try
-                               (submit m (:lsn pending) (remaining-ms deadline))
+                               (let [start-nanos (System/nanoTime)]
+                                 (submit m (:lsn pending)
+                                         (remaining-ms deadline start-nanos)
+                                         start-nanos))
                                (catch Throwable t {:error t}))
                              :published-lsn (:lsn pending)
                              :publication-start-nanos (:started-nanos pending))]
@@ -151,7 +157,8 @@
                                   :completed outcome))
                          (deliver (:result pending) outcome))
                        outcome)
-                     (deref (:result pending) (remaining-ms deadline)
+                     (deref (:result pending)
+                            (remaining-ms deadline (System/nanoTime))
                             ::timeout))]
                (when (= ::timeout outcome)
                  (raise "HA publication timed out"
@@ -161,4 +168,4 @@
                  (if-let [error (:error outcome)] (throw error) outcome)
                  (recur)))))))
      ;; Standalone HA state users may not install server runtime coordination.
-     (submit m lsn timeout-ms))))
+     (submit m lsn timeout-ms (System/nanoTime)))))

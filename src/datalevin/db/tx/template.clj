@@ -315,6 +315,25 @@
               out (field operation)))
     {} operations))
 
+(defn- ordered-layout
+  "Capture the instruction shape repeated by every bound row."
+  [ctx operations]
+  {:row-width (count operations)
+   :implicit-offsets
+   (into [] (keep-indexed (fn [i op]
+                            (when (:implicit? (:ordered-map-definition op)) i)))
+         operations)
+   :flat-upsert-identities
+   (when (and (seq (:db.unique/identity (:rschema ctx)))
+              (empty? (:db.type/tuple (:rschema ctx)))
+              (every? :ordered-map-definition operations))
+     (not-empty
+       (set (for [{:keys [fields ordered-infos]} operations
+                  [attr] fields
+                  :let [^AttrInfo info (get ordered-infos attr)]
+                  :when (identical? :db.unique/identity (:db/unique (.-props info)))]
+              attr))))})
+
 (defn- fixed-scalar-layout [operations infos batch?]
   (when (and (not batch?)
              (every?
@@ -434,6 +453,11 @@
         fixed
         (when (#{:scalar :scalar-program} strategy)
           (fixed-scalar-layout operations infos batch?))
+        ordered-blind-fallback?
+        (and (= :blind strategy)
+             (every? :ordered-map-definition operations)
+             (some #(and (instance? AttrInfo %) (:db/unique (.-props ^AttrInfo %)))
+                   (vals infos)))
         blind-layouts
         (when (= :blind strategy)
           (mapv #(compile/canonical-blind-layout ctx (:fields %))
@@ -450,18 +474,15 @@
                       infos))
               (when mixed? (merge-operation-infos operations :mixed-infos))
               (merge-operation-infos operations :ordered-infos)
-              (and (= :blind strategy)
-                   (every? :ordered-map-definition operations)
-                   (some
-                     #(and (instance? AttrInfo %)
-                           (:db/unique (.-props ^AttrInfo %)))
-                     (vals infos)))
+              ordered-blind-fallback?
               (= 1 (count infos))
               (boolean
                 (some #(identical? :db.unique/identity
                                    (:db/unique (.-props ^AttrInfo %)))
                       (vals infos)))
               (every? #(.-fuse-blind? ^AttrInfo %) (vals infos)))
+      (or (= :ordered-program strategy) ordered-blind-fallback?)
+      (assoc :ordered-layout (ordered-layout ctx operations))
       (= :scalar strategy)
       (assoc :typed-scalar? (every? #(.-typed? ^AttrInfo %) (vals infos)))
       (and (seq blind-layouts) (every? some? blind-layouts))
@@ -705,7 +726,7 @@
     (when (bindings
             template rows
             (fn [operation row]
-              (if-let [definition (:ordered-map-definition operation)]
+              (if (:ordered-map-definition operation)
                 (let [entity ((:expression operation) row)]
                   (when (compile/prepared-ordered-map-operands? ctx infos entity)
                     (vswap! entries conj!
@@ -713,7 +734,7 @@
                               entity
                               (some? (compile/ordinary-addition-flags
                                        ctx entity true false))
-                              nil false (:implicit? definition))) true))
+                              nil false)) true))
                 (let [{:keys [opcode info arity annotations entity value extra]
                        :as   definition}
                       (:ordered-definition operation)
@@ -727,7 +748,8 @@
                               opcode e (nth (:source operation) 2 nil)
                               value extra info arity annotations))
                     true)))))
-      (plan/->TxPlan ctx :ordered-program (persistent! @entries) nil))))
+      (assoc (plan/->TxPlan ctx :ordered-program (persistent! @entries) nil)
+             :ordered-layout (:ordered-layout template)))))
 
 (defn bind-template
   "Create an execution-owned plan using compiled metadata and fresh operands.

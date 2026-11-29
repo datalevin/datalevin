@@ -2071,22 +2071,26 @@
         operand-decline))
     operand-decline))
 
+(defn- correct-prepared-scalar
+  [ctx ^AttrInfo info value]
+  (let [conversion (prepared-scalar-conversion ctx info value)]
+    (cond
+      (identical? operand-decline conversion) operand-decline
+      (nil? conversion) value
+      :else
+      (try
+        (if-some [value (prepare/correct-scalar-value
+                          (:validate-data? (:opts ctx)) conversion value)]
+          value operand-decline)
+        (catch Exception _ operand-decline)))))
+
 (defn prepared-scalar-value
   "Fill a final operand. Only already-proven pure conversions run here;
   failures and host values retain the ordinary writer rejection checkpoint."
   [ctx ^AttrInfo info value]
   (if (and info (.-typed? info) (blind-value-ready? info value))
     value
-    (let [conversion (prepared-scalar-conversion ctx info value)]
-      (cond
-        (identical? operand-decline conversion) operand-decline
-        (nil? conversion)                       value
-        :else
-        (try
-          (if-some [value (prepare/correct-scalar-value
-                            (:validate-data? (:opts ctx)) conversion value)]
-            value operand-decline)
-          (catch Exception _ operand-decline))))))
+    (correct-prepared-scalar ctx info value)))
 
 (defn append-prepared-scalar!
   "Bind a program instruction that still requires correction scratch.
@@ -2238,7 +2242,9 @@
     (loop [i 0]
       (if (< i size)
         (let [[attr value info] (nth fields i)
-              value (prepared-scalar-value ctx info (value row))]
+              raw (value row)
+              value (if (blind-value-ready? info raw) raw
+                        (correct-prepared-scalar ctx info raw))]
           (when (and (not (identical? operand-decline value))
                      (collect-blind-unique-value! avs nil 0 fuse? info attr value))
             (.add attrs attr)

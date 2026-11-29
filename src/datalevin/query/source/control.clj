@@ -1,28 +1,50 @@
+;;
+;; Copyright (c) Huahai Yang. All rights reserved.
+;; The use and distribution terms for this software are covered by the
+;; Eclipse Public License 2.0 (https://opensource.org/license/epl-2-0)
+;; which can be found in the file LICENSE at the root of this distribution.
+;; By using this software in any fashion, you are agreeing to be bound by
+;; the terms of this license.
+;; You must not remove this notice, or any other, from this software.
+;;
 (ns ^:no-doc datalevin.query.source.control
   "Invocation-owned controls, cancellation deadlines, and shared resource ledger."
-  (:require [datalevin.query.source.value :as value :refer [fail!]])
-  (:import [java.math BigInteger]
-           [java.util.concurrent CompletableFuture ScheduledThreadPoolExecutor
-            ThreadFactory TimeUnit ScheduledFuture]))
+  (:require
+   [datalevin.query.source.value :as value :refer [fail!]])
+  (:import
+   [java.math BigInteger]
+   [java.util.concurrent CompletableFuture ScheduledThreadPoolExecutor
+    ThreadFactory TimeUnit ScheduledFuture]))
 
 (def default-limits
-  {:batch-rows 4096 :batch-bytes 1048576 :binding-rows 256 :binding-bytes 2097152
-   :in-flight-batches 2
-   :retained-bytes 1073741824 :spill-bytes 1073741824 :result-rows 1000000
-   :result-bytes 67108864 :external-requests 1024 :concurrent-requests 4})
+  {:batch-rows          4096
+   :batch-bytes         1048576
+   :binding-rows        256
+   :binding-bytes       2097152
+   :in-flight-batches   2
+   :retained-bytes      1073741824
+   :spill-bytes         1073741824
+   :result-rows         1000000
+   :result-bytes        67108864
+   :external-requests   1024
+   :concurrent-requests 4})
+
 (def ledger-keys
-  (disj (set (keys default-limits)) :batch-rows :batch-bytes :binding-rows :binding-bytes))
+  (disj (set (keys default-limits))
+        :batch-rows :batch-bytes :binding-rows :binding-bytes))
 
 (deftype Control [limits deadline state timer parent closed children])
 (deftype Registration [control callback])
 (deftype Reservation [control charges status])
 
 (defonce ^:private scheduler
-  (delay (doto (ScheduledThreadPoolExecutor.
-                 1 (reify ThreadFactory
-                     (newThread [_ task]
-                       (doto (Thread. task "datalevin-source-deadline") (.setDaemon true)))))
-           (.setRemoveOnCancelPolicy true))))
+  (delay
+    (doto (ScheduledThreadPoolExecutor.
+            1 (reify ThreadFactory
+                (newThread [_ task]
+                  (doto (Thread. task "datalevin-source-deadline")
+                    (.setDaemon true)))))
+      (.setRemoveOnCancelPolicy true))))
 
 (declare cancel! check-active!)
 

@@ -1545,13 +1545,15 @@
 (defn- bind-flat-upsert-forms
   "Preserve sequence demand and eligibility without native reads.
   Shared compiler form proofs determine stored-owner and syntax eligibility."
-  [entities ctx]
+  [entities ctx compiled-identities]
   ;; :db/ident is implicit, but db-namespaced keys cannot enter this flat
   ;; path. Only identities that an eligible map can name justify the walk.
-  (when (some #(not= "db" (namespace %))
-              (:db.unique/identity (:rschema ctx)))
+  (when (or compiled-identities
+            (some #(not= "db" (namespace %))
+                  (:db.unique/identity (:rschema ctx))))
     (let [schema       (:schema ctx)
-          identity?    #(identical? :db.unique/identity (:db/unique (schema %)))
+          identity?    (or compiled-identities
+                           #(identical? :db.unique/identity (:db/unique (schema %))))
           scalar-types resolution-scalar-types]
       (when (and (seq entities)
                  (not (:auto-entity-time? (:opts ctx)))
@@ -1580,7 +1582,7 @@
                                          (nil? (:db.attr/preds props))))))
                             entity)))
                    entities)
-                 (some #(some identity? (keys %)) entities))
+                 (or compiled-identities (some #(some identity? (keys %)) entities)))
         (let [repeated?       (not= (count entities)
                                     (count (set (map :db/id entities))))
               eligible?       (or (not repeated?)
@@ -1604,14 +1606,14 @@
               syntax-checked? (bit-test (long proof) 1)]
           (when (and eligible? (or safe? (next entities)))
             {:entities        entities :repeated? repeated? :safe? safe?
+             :identity?       identity?
              :syntax-checked? syntax-checked?}))))))
 
 (defn- resolve-flat-upsert-operands
   "Resolve an analyzed flat request under the writer. Native owners, live
   pending overlays and identity correction never enter the reusable proof."
-  [db {:keys [entities repeated? safe? syntax-checked?]} ctx]
-  (let [store     (:store db) schema (:schema ctx)
-        identity? #(identical? :db.unique/identity (:db/unique (schema %)))]
+  [db {:keys [entities repeated? safe? syntax-checked? identity?]} ctx]
+  (let [store (:store db) schema (:schema ctx)]
     (loop [es (seq entities) tempids {} planned (transient [])]
       (if-let [entity (first es)]
         (if-let [a (first (filter identity? (keys entity)))]
@@ -1687,10 +1689,11 @@
                           (cond-> ordinary
                             overlay-source (assoc :stage-resolver? true)))
          plan
-         (or supplied-plan
-             (when-not ordinary
-               (when-let [analysis (bind-flat-upsert-forms initial-es ctx)]
-                 (resolve-flat-upsert-operands db analysis ctx))))
+         (if (nil? supplied-plan)
+           (when-not ordinary
+             (when-let [analysis (bind-flat-upsert-forms initial-es ctx nil)]
+               (resolve-flat-upsert-operands db analysis ctx)))
+           supplied-plan)
          ctx            (if (and plan (not (:stable-schema? plan)))
                           (coreprep/make-prepare-ctx db) ctx)
          initial-es     (or (:entities ordinary) (:entities plan) initial-es)
@@ -1723,6 +1726,24 @@
 
 (declare prepare-and-transact-tx-data)
 
+(defn- assign-implicit-ids
+  "Allocate private IDs in source order for this execution attempt."
+  [entries {:keys [row-width implicit-offsets]}]
+  (if (seq implicit-offsets)
+    (let [width (long row-width) n (count entries) k (count implicit-offsets)]
+      (loop [base 0 j 0 out (transient entries)]
+        (cond
+          (= base n) (persistent! out)
+          (= j k)    (recur (+ base width) 0 out)
+          :else
+          (let [i (+ base (long (nth implicit-offsets j)))
+                ^BoundMap entry (nth entries i)
+                data (assoc (.-data entry) :db/id (txprep/auto-tempid))]
+            (recur base (inc j)
+                   (.assocN ^clojure.lang.ITransientVector out (int i)
+                            (BoundMap. data (.-regular? entry) nil false)))))))
+    entries))
+
 (defn execute-bound-program
   "Run invocation-owned ordered instructions without source reconstruction.
   Generated tuple/cascade/identity work uses the same attempt continuation."
@@ -1730,19 +1751,13 @@
   (let [preparation txcommon/*batch-prepare*]
     (when (satisfies? txcommon/ScalarPendingIndex preparation)
       (txcommon/materialize-scalar-pending! preparation (:db-after initial-report))))
-  (let [entries
-        (mapv (fn [entry]
-                (if (and (instance? BoundMap entry)
-                         (.-implicit? ^BoundMap entry))
-                  (BoundMap.
-                    (assoc (.-data ^BoundMap entry) :db/id (txprep/auto-tempid))
-                    (.-regular? ^BoundMap entry) nil false false)
-                  entry)) (:entries plan))
+  (let [layout (:ordered-layout plan)
+        entries (assign-implicit-ids (:entries plan) layout)
         ctx (:ctx plan)
         upserts
-        (when (every? #(instance? BoundMap %) entries)
+        (when-let [identities (:flat-upsert-identities layout)]
           (when-let [analysis (bind-flat-upsert-forms
-                                (mapv #(.-data ^BoundMap %) entries) ctx)]
+                                (mapv #(.-data ^BoundMap %) entries) ctx identities)]
             (let [database
                   (if (txcommon/resolver-index-active?
                         (:db-after initial-report))
@@ -1757,9 +1772,10 @@
                              (BoundMap.
                                (.-entity source) (.-regular? bound)
                                (.-resolution source)
-                               (.-syntax-checked? source) false))
+                               (.-syntax-checked? source)))
                            bound)) entries (:entities resolved))))))]
-    (execute-tx-loop initial-report entries tx-time ctx false plan upserts)))
+    ;; A declined bound program prepass is final for these instructions.
+    (execute-tx-loop initial-report entries tx-time ctx false plan (or upserts false))))
 
 (defn execute-ordered-region
   "Execute original forms with an optional independent prefix proof.

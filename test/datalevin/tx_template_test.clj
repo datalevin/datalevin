@@ -1,5 +1,6 @@
 (ns datalevin.tx-template-test
   (:require [clojure.test :refer [deftest is]]
+            [datalevin.db.tx.dynamic :as dynamic]
             [datalevin.db.tx.plan :as plan]
             [datalevin.db.tx.execute :as execute]
             [datalevin.db.tx.template :as template]
@@ -261,3 +262,48 @@
     (is (= {:source :kept} (meta instruction)))
     (is (instance? Integer (nth instruction 4)))
     (is (not (identical? instruction (first (:entries b)))))))
+
+(deftest ordered-programs-reuse-bound-entries-with-explicit-ids
+  (let [ctx (-> context
+                (assoc-in [:schema :key] {:db/aid 3 :db/valueType :db.type/string
+                                          :db/unique :db.unique/identity})
+                (assoc-in [:schema :code] {:db/aid 4 :db/valueType :db.type/long
+                                           :db/unique :db.unique/value})
+                (assoc-in [:rschema :db.unique/identity] #{:key}))
+        e (template/parameter :e)
+        op [:db/retract e :code 8]
+        explicit {:db/id e :code e}
+        identity-map {:db/id e :code e :key "key"}]
+    (doseq [[forms identities] [[[op] nil] [[explicit] nil]
+                                [[identity-map op] nil] [[identity-map] #{:key}]]]
+      (let [t (template/prepare-template ctx forms {:batch? true})
+            bound (template/bind-template t [{:e 1} {:e 2}])
+            layout (:ordered-layout bound)
+            entries (:entries bound)]
+        (is (= :ordered-program (:strategy bound)))
+        (is (identical? (:ordered-layout t) layout))
+        (is (= identities (:flat-upsert-identities layout)))
+        (is (identical? entries (#'dynamic/assign-implicit-ids entries layout)))))))
+
+(deftest ordered-implicit-ids-follow-template-offsets-for-each-row
+  (let [ctx (assoc-in context [:schema :code]
+                      {:db/aid 3 :db/valueType :db.type/long :db/unique :db.unique/value})
+        e (template/parameter :e)
+        forms [{:name "first"} [:db/retract e :code 8]
+               {:db/id e :value 7} {:name "last"}]
+        t (template/prepare-template ctx forms {:batch? true})
+        bound (template/bind-template t [{:e 1} {:e 2}])
+        entries (:entries bound)
+        layout (:ordered-layout bound)
+        ids (fn [entries]
+              (mapv #(-> ^datalevin.db.tx.plan.BoundMap (nth entries %) .-data :db/id)
+                    [0 3 4 7]))
+        assigned (#'dynamic/assign-implicit-ids entries layout)
+        private-ids (ids assigned)]
+    (is (= :ordered-program (:strategy bound)))
+    (is (= [0 3] (:implicit-offsets layout)))
+    (is (every? nil? (ids entries)))
+    (is (apply < (map #(.-id ^datalevin.db.tx.prepare.AutoTempid %) private-ids)))
+    (is (not= private-ids (ids (#'dynamic/assign-implicit-ids entries layout))))
+    (doseq [i [1 2 5 6]]
+      (is (identical? (nth entries i) (nth assigned i))))))

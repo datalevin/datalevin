@@ -35,7 +35,7 @@
         (is (= [[:key "second" :value 2] [:key "third" :value 3]]
                (mapv #(vec (.-attrs ^BlindEntity %)) (:entries two))))))))
 
-(deftest automatic-scalar-maps-retain-owned-rows-and-require-independent-entities
+(deftest automatic-scalar-maps-retain-owned-rows-and-detect-dependencies
   (let [registry (prepared/handle-cache)
         forms [(array-map :text "two" :db/id 2 :value 8)
                (array-map :text "one" :db/id 1 :value 7)]
@@ -78,7 +78,7 @@
           (is (= attrs (vec (.-names layout))))
           (is (= aids (vec (.-aids layout)))))))))
 
-(deftest automatic-plans-refresh-schema-and-options-and-decline-duplicate-values
+(deftest automatic-plans-refresh-options-and-handle-repeated-operands
   (let [registry (prepared/handle-cache)
         forms [{:key "same"}]
         one (select-plan registry context forms)
@@ -149,7 +149,20 @@
       (is (nil? (select-plan registry ctx forms)))
       (when-not blind?
         (is (nil? (select-plan registry ctx (mapv #(hash-map :db/id (:e %) :text (:v %)) rows))))))
+    (is (nil? (select-plan registry ctx
+                [(array-map :db/id 1 :value 0 :text "prefix")
+                 (array-map :db/id 2 :value (int 7) host "mismatched key")])))
     (is (empty? @calls))))
+
+(deftest automatic-blind-rows-bind-late-pure-corrections
+  (let [registry (prepared/handle-cache)
+        forms [{:value 1} {:value (int 2)}]
+        plan (select-plan registry context forms)
+        values (mapv #(second (.-attrs ^BlindEntity %)) (:entries plan))]
+    (is (= :blind (:strategy plan)))
+    (is (= [1 2] values))
+    (is (every? #(instance? Long %) values))
+    (is (instance? Integer (:value (peek forms))))))
 
 (deftest automatic-cache-has-the-shared-handle-bound
   (let [registry (prepared/handle-cache)
