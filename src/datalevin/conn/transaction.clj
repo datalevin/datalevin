@@ -12,9 +12,10 @@
   (:require
    [datalevin.constants :as c]
    [datalevin.db :as db]
+   [datalevin.db.read-cache :as cache]
    [datalevin.interface :as i]
    [datalevin.lmdb :as l]
-   [datalevin.remote]
+   [datalevin.remote :as remote]
    [datalevin.storage :as s]
    [datalevin.util :as u])
   (:import
@@ -29,104 +30,120 @@
     (catch Throwable abort-error
       (.addSuppressed ^Throwable primary abort-error))))
 
+(defn- publish-local-db
+  "Publish the final writer view when its counters describe the surviving writes."
+  [^DB before ^DB final-db wrote? kv]
+  (let [^Store initial-store (.-store before)
+        ^Store final-store   (.-store final-db)
+        ;; A raw import may have followed the last report, or the body may
+        ;; have explicitly aborted and still returned normally.
+        committed-tx (s/transaction-max-tx kv)
+        writer-tx    (long (i/max-tx final-store))
+        same-state?  (and (== committed-tx writer-tx)
+                          (identical? (i/schema initial-store) (i/schema final-store)))
+        store        (if same-state?
+                       (s/transfer final-store kv)
+                       (s/transfer-after-schema-change
+                         (if (< committed-tx writer-tx) initial-store final-store) kv))]
+    (if (and wrote? same-state? (== committed-tx (.-max-tx final-db)))
+      (-> (db/transfer final-db store) (db/carry-runtime-opts before) db/adopt-current-db!)
+      (do
+        (s/sync-max-tx-floor! store committed-tx)
+        (db/carry-runtime-opts (db/new-db store nil before) before)))))
+
+(defn- publish-remote-db
+  [^DB before ^DB final-db store info]
+  (if (and final-db (some? (:last-modified info))
+           (= (:max-tx info) (.-max-tx final-db))
+           (= (:max-eid info) (.-max-eid final-db)))
+    (do
+      (cache/ensure-cache store (:last-modified info) (:max-tx info)
+                          (:schema-revision info))
+      (-> (db/transfer final-db store) (db/carry-runtime-opts before) db/adopt-current-db!))
+    (db/carry-runtime-opts (db/new-db store info before) before)))
+
+(defn- remote-transaction!
+  [conn ^DB before timeout-ms body]
+  (let [store (.-store before)]
+    (locking (l/write-txn store)
+      (let [nested? (l/writing? store)
+            writer  (if nested? store (i/open-transact store))
+            final-db (volatile! nil)
+            run-body (fn []
+                       (let [initial (if nested? before (db/transfer before writer))
+                             tx      (if nested? conn (atom initial :meta (meta conn)))
+                             result  (body tx)
+                             after   ^DB @tx]
+                         (vreset! final-db (when (and (not (identical? after initial))
+                                                      (identical? (.-store after) writer))
+                                             after))
+                         result))
+            watchdog (volatile! nil)
+            info     (volatile! nil)
+            result
+            (try
+              (vreset! watchdog (l/start-explicit-transaction-watchdog! timeout-ms))
+              (let [result (if nested? (run-body)
+                               (u/repeat-try-catch c/+in-tx-overflow-times+
+                                                   l/resized? (run-body)))]
+                (l/cancel-explicit-transaction-watchdog! @watchdog)
+                (l/assert-explicit-transaction-live! @watchdog)
+                (vreset! info (if nested?
+                                (when @final-db (remote/writing-db-info writer))
+                                (remote/close-transact-with-db-info! store)))
+                result)
+              (catch Throwable t
+                (when-not nested? (abort-open-datalog-transaction! store t))
+                (l/throw-explicit-transaction-failure! @watchdog t))
+              (finally (l/cancel-explicit-transaction-watchdog! @watchdog)))]
+        (reset! conn (publish-remote-db before @final-db store @info))
+        result))))
+
+(defn- local-transaction!
+  [conn ^DB before timeout-option body]
+  (let [^Store store (.-store before)
+        kv (.-lmdb store)
+        owned? (and (l/writing? kv) (Thread/holdsLock (l/write-txn kv)))
+        [result final-db wrote?]
+        (l/with-transaction-kv [writer kv timeout-option]
+          (let [writer-store (s/transfer store writer)
+                initial (db/transfer before writer-store)
+                ;; A different connection may have written before admission.
+                initial (cond-> initial
+                          (not owned?)
+                          (assoc :max-eid (max (.-max-eid before)
+                                               (long (i/init-max-eid writer-store))))
+                          (and (not owned?) (> (long (i/max-tx writer-store)) (.-max-tx before)))
+                          (assoc :max-tx (i/max-tx writer-store)))
+                tx (atom initial :meta (meta conn))
+                result (body tx)
+                after ^DB @tx
+                after-store (.-store after)
+                writer-view? (and (instance? Store after-store)
+                                  (identical? writer (.-lmdb ^Store after-store)))]
+            [result (if writer-view? after initial)
+             (and writer-view? (> (.-max-tx after) (.-max-tx ^DB initial)))]))]
+    (reset! conn (publish-local-db before final-db wrote? kv))
+    result))
+
+(defn ^:no-doc compatibility-transaction!
+  [conn opts body]
+  (let [timeout-option (l/explicit-transaction-timeout-option opts)]
+    (locking conn
+      (let [before ^DB @conn
+            store (.-store before)
+            disabled? (db/cache-disabled? store)]
+        (db/disable-cache store)
+        (try
+          (if (instance? DatalogStore store)
+            (remote-transaction! conn before
+                                 (l/explicit-transaction-timeout-ms-from-option timeout-option)
+                                 body)
+            (local-transaction! conn before timeout-option body))
+          (finally
+            (when-not disabled? (db/enable-cache (.-store ^DB @conn)))))))))
+
 (defmacro ^:no-doc with-compatibility-transaction
-  "Retain the existing transaction implementation for unmigrated callers."
+  "Run a compatibility transaction and return its body's result after publication."
   [[conn orig-conn opts] & body]
-  `(let [orig-conn#      ~orig-conn
-         tx-timeout-opt# (l/explicit-transaction-timeout-option ~opts)
-         tx-timeout-ms#  (l/explicit-transaction-timeout-ms-from-option
-                           tx-timeout-opt#)]
-     (locking orig-conn#
-       (let [db#  ^DB (deref orig-conn#)
-             s#   (.-store db#)
-             old# (db/cache-disabled? s#)]
-         (db/disable-cache s#)
-         (try
-           (if (instance? DatalogStore s#)
-             (locking (l/write-txn s#)
-               (let [res#
-                     (if (l/writing? s#)
-                       (let [watchdog# (volatile! nil)]
-                         (try
-                           (vreset!
-                             watchdog#
-                             (l/start-explicit-transaction-watchdog!
-                               tx-timeout-ms#))
-                           (let [res# (let [~conn orig-conn#]
-                                        ~@body)]
-                             (l/cancel-explicit-transaction-watchdog!
-                               @watchdog#)
-                             (l/assert-explicit-transaction-live!
-                               @watchdog#)
-                             res#)
-                           (catch Throwable t#
-                             (l/throw-explicit-transaction-failure!
-                               @watchdog# t#))
-                           (finally
-                             (l/cancel-explicit-transaction-watchdog!
-                               @watchdog#))))
-                       (let [s1#       (i/open-transact s#)
-                             w#        #(let [~conn
-                                              (atom (db/transfer db# s1#)
-                                                    :meta (meta orig-conn#))]
-                                          ~@body)
-                             watchdog# (volatile! nil)]
-                         (try
-                           (vreset!
-                             watchdog#
-                             (l/start-explicit-transaction-watchdog!
-                               tx-timeout-ms#))
-                           (let [res# (u/repeat-try-catch
-                                        ~c/+in-tx-overflow-times+
-                                        l/resized? (w#))]
-                             (l/cancel-explicit-transaction-watchdog!
-                               @watchdog#)
-                             (l/assert-explicit-transaction-live!
-                               @watchdog#)
-                             (i/close-transact s#)
-                             res#)
-                           (catch Throwable t#
-                             (abort-open-datalog-transaction! s# t#)
-                             (l/throw-explicit-transaction-failure!
-                               @watchdog# t#))
-                           (finally
-                             (l/cancel-explicit-transaction-watchdog!
-                               @watchdog#)))))
-                     new-db# (db/carry-runtime-opts (db/new-db s# nil db#) db#)]
-                 (reset! orig-conn# new-db#)
-                 res#))
-             (let [kv#     (.-lmdb ^Store s#)
-                   owned?# (and (l/writing? kv#)
-                                (Thread/holdsLock (l/write-txn kv#)))
-                   s1#     (volatile! nil)
-                   res1#   (l/with-transaction-kv [kv1# kv# tx-timeout-opt#]
-                             (let [store1# (s/transfer s# kv1#)
-                                   db1#    (db/transfer db# store1#)
-                                   ;; Refresh once after acquiring the writer;
-                                   ;; a different connection may have written.
-                                   db1#    (cond-> db1#
-                                             (not owned?#)
-                                             (assoc :max-eid
-                                                    (max (long (:max-eid db1#))
-                                                         (long (i/init-max-eid store1#))))
-                                             (and (not owned?#)
-                                                  (> (long (i/max-tx store1#))
-                                                     (long (:max-tx db1#))))
-                                             (assoc :max-tx (i/max-tx store1#)))
-                                   conn1#  (atom db1#
-                                                 :meta (meta orig-conn#))
-                                   res#    (let [~conn conn1#]
-                                             ~@body)]
-                               (vreset! s1# (.-store ^DB (deref conn1#)))
-                               res#))
-                   ;; A schema mutation may have been rolled back explicitly.
-                   ;; Only adopt the schema that survived the transaction.
-                   new-s#  (if (identical? (i/schema s#) (i/schema (deref s1#)))
-                             (s/transfer (deref s1#) kv#)
-                             (s/transfer-after-schema-change (deref s1#) kv#))
-                   new-db# (db/carry-runtime-opts (db/new-db new-s# nil db#) db#)]
-               (reset! orig-conn# new-db#)
-               res1#))
-           (finally
-             (when-not old#
-               (db/enable-cache (.-store ^DB (deref orig-conn#))))))))))
+  `(compatibility-transaction! ~orig-conn ~opts (fn [~conn] ~@body)))

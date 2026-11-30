@@ -1890,17 +1890,19 @@
   [deps server skey message]
   (transact-response deps server skey message cop/tx-data-response-kind))
 
+(defn- store-db-info [^Store store max-eid max-tx]
+  {:max-eid max-eid :max-tx max-tx :last-modified (i/last-modified store)
+   :schema-revision (metadata/schema-revision (.-lmdb store))
+   :opts (i/opts store)})
+
 (defn db-info
   [deps server skey {:keys [args writing?] :as message}]
   (let [db-name  (nth args 0)
         dt-store (dt-store deps server skey db-name writing?)]
     (ensure-ha-read-floor! deps server db-name writing? message dt-store)
     (write-result! deps skey
-                   {:max-eid         (i/init-max-eid dt-store)
-                    :max-tx          (durable-dt-store-max-tx dt-store)
-                    :last-modified   (i/last-modified dt-store)
-                    :schema-revision (metadata/schema-revision (.-lmdb ^Store dt-store))
-                    :opts            (i/opts dt-store)})))
+                   (store-db-info dt-store (i/init-max-eid dt-store)
+                                  (durable-dt-store-max-tx dt-store)))))
 
 (defn tx-data+db-info
   [deps server skey message]
@@ -2367,10 +2369,10 @@
 (defn- finish-transaction!
   "Run on the owning transaction runner. A denied commit must still abort and
   release the writer slot; permission revocation must not prevent owner abort."
-  [deps server skey db-name close-type commit?]
+  [deps server skey db-name close-type commit? return-info?]
   (let [kv-store        ((:get-kv-store deps) server db-name)
-        db-state        (get ((:dbs deps) server) db-name)
-        ^Semaphore lock (:lock db-state)
+        opening-state   (get ((:dbs deps) server) db-name)
+        ^Semaphore lock (:lock opening-state)
         aborted?        (volatile! false)
         completed?
         (group/with-confirmation
@@ -2388,11 +2390,15 @@
                           (when (= close-type :close-transact)
                             ((:add-store deps)
                              server db-name
-                             (st/transfer (:wstore db-state) kv-store)))
+                             (st/transfer (:wstore opening-state) kv-store)))
                           (when (and (= :committed status)
-                                     (some-> (:notification-dirty? db-state) deref))
-                            (database-changed! deps server db-name false)))
-                        true))
+                                     (some-> (:notification-dirty? opening-state) deref))
+                            (database-changed! deps server db-name false))
+                          (if (and return-info? (= :committed status))
+                            (let [db (:dt-db (db-state deps server db-name))]
+                              {:db-info (store-db-info (:store db) (:max-eid db)
+                                                       (:max-tx db))})
+                            true))))
                     (finally
                       ;; Permission denial can throw or send :reconnect without
                       ;; calling the commit callback. Both paths need rollback.
@@ -2404,7 +2410,7 @@
                   (i/close-transact-kv kv-store)
                   (vreset! aborted? true)))
               (finally
-                ((:halt-run deps) (:runner db-state))
+                ((:halt-run deps) (:runner opening-state))
                 ((:update-db deps) server db-name
                  (fn [m]
                    (dissoc m :runner :runner-skey :wlmdb :wstore :wdt-db
@@ -2413,16 +2419,17 @@
                   (vswap! (skey-state skey) assoc-in
                           [:aborted-transaction-closes db-name] close-type))
                 (.release lock)))))]
-    (when (true? completed?)
-      (write-complete! deps skey))))
+    (cond
+      (true? completed?) (write-complete! deps skey)
+      (:db-info completed?) (write-result! deps skey completed?))))
 
 (defn close-transact-kv
   [deps server skey {:keys [args]}]
-  (finish-transaction! deps server skey (nth args 0) :close-transact-kv true))
+  (finish-transaction! deps server skey (nth args 0) :close-transact-kv true false))
 
 (defn abort-transact-kv
   [deps server skey {:keys [args]}]
-  (finish-transaction! deps server skey (nth args 0) :close-transact-kv false))
+  (finish-transaction! deps server skey (nth args 0) :close-transact-kv false false))
 
 (defn open-transact
   [deps server skey {:keys [args]}]
@@ -2430,11 +2437,12 @@
 
 (defn close-transact
   [deps server skey {:keys [args]}]
-  (finish-transaction! deps server skey (nth args 0) :close-transact true))
+  (finish-transaction! deps server skey (nth args 0) :close-transact true
+                       (true? (nth args 1 nil))))
 
 (defn abort-transact
   [deps server skey {:keys [args]}]
-  (finish-transaction! deps server skey (nth args 0) :close-transact false))
+  (finish-transaction! deps server skey (nth args 0) :close-transact false false))
 
 (defn sync
   [deps server skey {:keys [args]}]

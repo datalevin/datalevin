@@ -16,6 +16,7 @@
    [datalevin.conn.transaction :as transaction]
    [datalevin.constants :as c]
    [datalevin.db :as db]
+   [datalevin.db.tx.common :as txcommon]
    [datalevin.db.tx.compile :as txcompile]
    [datalevin.db.tx.template :as txtemplate]
    [datalevin.prepare :as prepare]
@@ -519,10 +520,13 @@
                conn tx-data tx-meta kind outcome request-shape)
              (let [report (with-transaction [c conn]
                             (assert (active-conn-structural? c))
-                            (if (instance? Store (.-store ^DB @c))
-                              (transact-local-in-write-txn!
-                                @c tx-data tx-meta kind outcome request-shape)
-                              (with @c tx-data tx-meta)))]
+                            (let [before ^DB @c
+                                  report (if (instance? Store (.-store before))
+                                           (transact-local-in-write-txn!
+                                             before tx-data tx-meta kind outcome request-shape)
+                                           (with before tx-data tx-meta))]
+                              (reset! c (db/carry-runtime-opts (:db-after report) before))
+                              report))]
                (assoc report :db-after @conn)))))))))
 
 (defn- notify-listeners!
@@ -625,12 +629,14 @@
         (:wal-durability-profile opts) (datalog/batched? control))))
   (let [report
         (db/prepare-local-tx-data
-          before tx-data tx-meta (System/currentTimeMillis) outcome)
+          before tx-data tx-meta (System/currentTimeMillis) outcome nil
+          {:stage? false :owned-max-eid (:max-eid before)
+           :retain-staging? (some? txcommon/*batch-prepare*)})
         independent?
         (db/request-storage-independent? report)
         report
         (if independent? (dissoc report ::db/independent-scalar?) report)]
-    ;; Epoch changes can select ordered execution, whose report carries no proof.
+    ;; Epoch changes can select ordered execution with dependent transitions.
     (local/commit-writing-report!
       before report false :compiled-scalar (boolean independent?) false
       observe-local-wal-tx-path!)))

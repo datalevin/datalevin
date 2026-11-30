@@ -134,7 +134,7 @@
 (def link-type-base       30)
 (def movie-companies-base 20000000)
 (def movie-info-base      30000000)
-(def movie-info-idx-base  40000000)
+(def movie-info-idx-base  45000000)
 (def movie-keyword-base   50000000)
 (def movie-link-base      100000)
 (def name-base            60000000)
@@ -471,51 +471,68 @@
       cat)
     (csv-rows reader)))
 
+(def ^:private tables
+  ;; In entity ID order. Each table owns (base, next-base].
+  [["comp-cast-type"  comp-cast-type-base  add-comp-cast-type]
+   ["company-type"    company-type-base    add-company-type]
+   ["kind-type"       kind-type-base       add-kind-type]
+   ["link-type"       link-type-base       add-link-type]
+   ["role-type"       role-type-base       add-role-type]
+   ["info-type"       info-type-base       add-info-type]
+   ["movie-link"      movie-link-base      add-movie-link]
+   ["aka-name"        aka-name-base        add-aka-name]
+   ["aka-title"       aka-title-base       add-aka-title]
+   ["company-name"    company-name-base    add-company-name]
+   ["complete-cast"   complete-cast-base   add-complete-cast]
+   ["keyword"         keyword-base         add-keyword]
+   ["char-name"       char-name-base       add-char-name]
+   ["movie-companies" movie-companies-base add-movie-companies]
+   ["movie-info"      movie-info-base      add-movie-info]
+   ["movie-info-idx"  movie-info-idx-base  add-movie-info-idx]
+   ["movie-keyword"   movie-keyword-base   add-movie-keyword]
+   ["name"            name-base            add-name]
+   ["person-info"     person-info-base     add-person-info]
+   ["title"           title-base           add-title]
+   ["cast-info"       cast-info-base       add-cast-info]])
+
+(defn- csv-file [table]
+  (io/file "data" (str (s/replace table "-" "_") ".csv")))
+
+(defn- validate-ids!
+  "Check every primary key before writing any part of the database."
+  [table ^long base ^long upper-bound reader]
+  (let [max-id (- upper-bound base)]
+    (when-not (pos? max-id)
+      (throw (ex-info "JOB table bases must be strictly increasing"
+                      {:table table :base base :upper-bound upper-bound})))
+    (doseq [^java.util.List row (csv-rows reader)]
+      (let [id (Long/parseLong (.get row 0))]
+        (when-not (<= 1 id max-id)
+          (throw (ex-info (str "Primary key outside JOB entity ID range for " table)
+                          {:table table :id id :max-id max-id})))))))
+
+(defn- validate-id-ranges! []
+  (doseq [[[table base] [_ next-base]] (partition-all 2 1 tables)]
+    (with-open [reader (io/reader (csv-file table))]
+      (validate-ids! table base (or next-base c/emax) reader))))
+
 (defn- load-table
   "Open a CSV reader, fill db, close reader, show timing."
-  [db start label add-fn csv-file]
-  (let [db (with-open [rdr (io/reader csv-file)]
-             (d/fill-db db (add-fn rdr)))
-        now (System/currentTimeMillis)]
-    (println label "took" (- now @start))
-    (reset! start now)
+  [db [table _ add-fn]]
+  (let [start (System/currentTimeMillis)
+        db    (with-open [rdr (io/reader (csv-file table))]
+                (d/fill-db db (add-fn rdr)))]
+    (println table "took" (- (System/currentTimeMillis) start))
     db))
 
 (defn db [& _opts]
   (println "Loading data to db, please wait...")
   (let [load-start (System/currentTimeMillis)
-        start      (atom load-start)
-        show       (fn [db label]
-                     (let [now (System/currentTimeMillis)]
-                       (println label "took" (- now @start))
-                       (reset! start now))
-                     db)
-        db
-        ;; hard-code dir to be "db" for now
-        (-> (d/empty-db "db" schema {:closed-schema? true
-                                     :kv-opts        {:mapsize 100000}})
-            (show "empty db")
-            (load-table start "comp-cast-type"  add-comp-cast-type  "data/comp_cast_type.csv")
-            (load-table start "company-type"    add-company-type    "data/company_type.csv")
-            (load-table start "kind-type"       add-kind-type       "data/kind_type.csv")
-            (load-table start "link-type"       add-link-type       "data/link_type.csv")
-            (load-table start "role-type"       add-role-type       "data/role_type.csv")
-            (load-table start "info-type"       add-info-type       "data/info_type.csv")
-            (load-table start "movie-link"      add-movie-link      "data/movie_link.csv")
-            (load-table start "aka-name"        add-aka-name        "data/aka_name.csv")
-            (load-table start "aka-title"       add-aka-title       "data/aka_title.csv")
-            (load-table start "company-name"    add-company-name    "data/company_name.csv")
-            (load-table start "complete-cast"   add-complete-cast   "data/complete_cast.csv")
-            (load-table start "keyword"         add-keyword         "data/keyword.csv")
-            (load-table start "char-name"       add-char-name       "data/char_name.csv")
-            (load-table start "movie-companies" add-movie-companies "data/movie_companies.csv")
-            (load-table start "movie-info"      add-movie-info      "data/movie_info.csv")
-            (load-table start "movie-info-idx"  add-movie-info-idx  "data/movie_info_idx.csv")
-            (load-table start "movie-keyword"   add-movie-keyword   "data/movie_keyword.csv")
-            (load-table start "name"            add-name            "data/name.csv")
-            (load-table start "person-info"     add-person-info     "data/person_info.csv")
-            (load-table start "title"           add-title           "data/title.csv")
-            (load-table start "cast-info"       add-cast-info       "data/cast_info.csv"))
+        _          (validate-id-ranges!)
+        db         (reduce load-table
+                           (d/empty-db "db" schema {:closed-schema? true
+                                                    :kv-opts {:mapsize 100000}})
+                           tables)
         load-elapsed (- (System/currentTimeMillis) load-start)]
     (println (format "Total load time: %d ms (%.1f s)"
                      load-elapsed (/ load-elapsed 1000.0)))

@@ -265,10 +265,10 @@
       (#'cl/enable-ha-write-retry! active-client))))
 
 (defn- close-ha-transaction!
-  [routing-client request-type db-name]
+  [routing-client request-type args]
   ;; On failure, keep routing pinned so the with-transaction cleanup path can
   ;; send abort to the session that still owns the transaction.
-  (let [result (#'cl/normal-request routing-client request-type [db-name] true)]
+  (let [result (#'cl/normal-request routing-client request-type args true)]
     (enable-ha-transaction-retry! routing-client)
     result))
 
@@ -932,7 +932,7 @@
 
   (close-transact [_]
     (let [result (metadata-write! metadata-cache
-                                  #(close-ha-transaction! tx-client :close-transact db-name))]
+                                  #(close-ha-transaction! tx-client :close-transact [db-name]))]
       ;; Raw imports can commit before the opening counters are consumed.
       ;; The next DB view must fetch committed metadata and advance its floor.
       (vreset! open-db-info (sampling-open-info @open-db-info))
@@ -952,6 +952,31 @@
     (metadata-write! metadata-cache
                      #(cl/normal-request client :datalog-re-index [db-name schema opts])
                      nil true)))
+
+(defn writing-db-info
+  "Latest metadata seen by this writing handle. Raw writes, schema mutations
+  and aborts invalidate it until the server supplies another snapshot."
+  [^DatalogStore store]
+  (:db-info @(.-metadata-cache store)))
+
+(defn close-transact-with-db-info!
+  "Request the published counters in the close reply. Older servers and an
+  idempotent close following abort return no snapshot."
+  [^DatalogStore store]
+  (let [opening (.-open-db-info store)
+        result  (metadata-write!
+                  (.-metadata-cache store)
+                  #(close-ha-transaction! (.-tx-client store) :close-transact
+                                          [(.-db-name store) true])
+                  (fn [state reply]
+                    (if-let [info (:db-info reply)]
+                      (with-db-info state info)
+                      (without-metadata state)))
+                  false)
+        info    (:db-info result)]
+    (vreset! opening (sampling-open-info @opening))
+    (update-read-floor-tx! (.-read-floor-tx store) (:max-tx info))
+    info))
 
 #_{:clj-kondo/ignore [:redefined-var]}
 (defn ->DatalogStore
@@ -1378,7 +1403,7 @@
                  closed?)))
 
   (close-transact-kv [_]
-    (close-ha-transaction! tx-client :close-transact-kv db-name))
+    (close-ha-transaction! tx-client :close-transact-kv [db-name]))
 
   (abort-transact-kv [_]
     (abort-ha-transaction! tx-client :abort-transact-kv db-name))

@@ -1,11 +1,38 @@
 (ns datalevin-bench.core-test
   (:require [datalevin-bench.core :as sut]
             [datalevin.core :as d]
-            [clojure.test :as t :refer [are deftest]]))
+            [clojure.test :as t :refer [are deftest is]])
+  (:import [java.io StringReader]))
+
+(deftest movie-info-entity-ids-test
+  (let [movie-info (#'sut/add-movie-info
+                     (StringReader. "10000001,1840726,6,Mono,\n14835720,3,6,Stereo,\n"))
+        info-idx   (#'sut/add-movie-info-idx (StringReader. "1,2,99,1000000103,\n"))
+        info-eids  (set (map :e movie-info))
+        idx-eid    (:e (first info-idx))]
+    (is (= 2 (count info-eids)))
+    (is (< (apply max info-eids) idx-eid))))
+
+(deftest primary-key-range-test
+  (let [check (fn [ids]
+                (#'sut/validate-ids! "movie-info" 30000000 45000000
+                                     (StringReader. ids)))]
+    (is (nil? (check "15000000,upper bound\n1,lower bound\n")))
+    (doseq [id [0 -1 15000001 Long/MAX_VALUE]]
+      (let [failure (try
+                      (check (str "1,first row\n" id ",invalid row\n2,last row\n"))
+                      (catch clojure.lang.ExceptionInfo e e))]
+        (is (= {:table "movie-info" :id id :max-id 15000000}
+               (ex-data failure)))))))
 
 (deftest correct-results-test
   (let [conn (d/get-conn "db")
         db   (d/db conn)]
+    (let [attrs [:movie-info/info :movie-info-idx/info]]
+      (is (= {:movie-info/info "Mono"}
+             (d/pull db attrs (+ sut/movie-info-base 10000001))))
+      (is (= {:movie-info-idx/info "1000000103"}
+             (d/pull db attrs (inc sut/movie-info-idx-base)))))
     (are [query result] (= (d/q query db) result)
       sut/q-1a  [["(A Warner Bros.-First National Picture) (presents)"
                   "A Clockwork Orange" 1934]]

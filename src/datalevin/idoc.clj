@@ -8,831 +8,66 @@
 ;; You must not remove this notice, or any other, from this software.
 ;;
 (ns ^:no-doc datalevin.idoc
-  "Indexed document parsing and validation utilities."
+  "Indexed document writes and candidate retrieval."
   (:require
-   [clojure.edn :as edn]
-   [clojure.string :as str]
    [datalevin.bits :as b]
    [datalevin.constants :as c]
    [datalevin.datom :as d]
+   [datalevin.idoc.document :as document]
+   [datalevin.idoc.patch :as patch]
+   [datalevin.idoc.path :as path]
+   [datalevin.idoc.predicate :as predicate]
    [datalevin.index :as idx]
    [datalevin.interface :as i
     :refer [open-dbi open-list-dbi get-value visit transact-kv]]
    [datalevin.lmdb :as l]
    [datalevin.spill :as sp]
-   [datalevin.util :as u :refer [raise map+]]
-   [jsonista.core :as json]
-   [nextjournal.markdown :as md])
+   [datalevin.util :refer [raise map+]])
   (:import
-   [java.util IdentityHashMap HashSet HashMap Collections List Map$Entry Set]
+   [java.util IdentityHashMap HashMap Collections List Map$Entry Set]
    [java.util.concurrent ConcurrentHashMap]
    [java.util.concurrent.atomic AtomicBoolean AtomicInteger AtomicLong]
    [java.util.concurrent.locks Lock ReentrantReadWriteLock]
    [datalevin.spill SpillableMap]
    [datalevin.utl LRUCache]
    [org.eclipse.collections.impl.list.mutable FastList]
-   [java.math BigDecimal BigInteger]
    [org.roaringbitmap RoaringBitmap]))
-
-(def ^:private default-format :edn)
-
-(def ^:private allowed-formats #{:edn :json :markdown})
-
-
-(def ^:private json-mapper
-  (json/object-mapper {:decode-key-fn identity}))
-
-(defn- resolve-format
-  [attr props]
-  (let [fmt (or (:db/idocFormat props) default-format)]
-    (when-not (allowed-formats fmt)
-      (raise
-        "Bad attribute specification for " attr
-        ": {:db/idocFormat " fmt "} should be one of " allowed-formats
-        {:error     :schema/validation
-         :attribute attr
-         :key       :db/idocFormat
-         :value     fmt}))
-    fmt))
-
-(defn- normalize-header
-  [s]
-  (let [s (-> s
-              str
-              str/trim
-              str/lower-case
-              (str/replace #"^[0-9]+[.\)\s-]*" "")
-              (str/replace #"[^\p{L}\p{Nd}\s-]" "")
-              (str/replace #"\s+" "-")
-              (str/replace #"-+" "-")
-              (str/replace #"(^-+|-+$)" ""))]
-    (when (str/blank? s)
-      (raise "Markdown header normalizes to empty string" {:header s}))
-    (keyword s)))
-
-(defn- normalize-seg
-  [format seg]
-  (if (identical? format :markdown)
-    (cond
-      (and (keyword? seg) (#{:? :*} seg)) seg
-
-      (keyword? seg) (normalize-header (subs (str seg) 1))
-      (string? seg)  (normalize-header seg)
-      :else          seg)
-    seg))
-
-(defn- ensure-map
-  [m path ctx]
-  (if (empty? path)
-    m
-    (let [v (get-in m path)]
-      (cond
-        (nil? v) (assoc-in m path {})
-        (map? v) m
-        :else    (raise "Markdown header has both content and subheaders at "
-                        ctx {:path path})))))
-
-(defn- set-content
-  [m path lines]
-  (let [content (str/join "\n" lines)]
-    (cond
-      (empty? path)
-      (do
-        (when-not (str/blank? content)
-          (raise "Markdown content appears before any header" {}))
-        m)
-
-      (str/blank? content) m
-
-      :else (let [existing (get-in m path)]
-              (cond
-                (nil? existing) (assoc-in m path content)
-
-                (map? existing)
-                (raise "Markdown header has both content and subheaders"
-                       {:path path})
-
-                :else (assoc-in m path content))))))
-
-(def ^:private markdown-break-tags
-  #{:softbreak :hardbreak :linebreak :soft-line-break :hard-line-break :br})
-
-(defn- node-children
-  [content]
-  (cond
-    (vector? content)     content
-    (sequential? content) (vec content)
-    :else                 []))
-
-(defn- node-text
-  [node]
-  (cond
-    (string? node) node
-
-    (map? node)
-    (let [tag      (:type node)
-          content  (:content node)
-          children (node-children content)
-          text     (:text node)]
-      (cond
-        (markdown-break-tags tag) "\n"
-        (string? content)         content
-        (string? text)            text
-        (seq children)            (apply str (map node-text children))
-        (sequential? text)        (apply str (map node-text text))
-        :else                     ""))
-
-    (sequential? node) (apply str (map node-text node))
-    :else              ""))
-
-(defn- header-node?
-  [node]
-  (and (map? node) (identical? (:type node) :heading)))
-
-(defn- header-level
-  [node]
-  (let [level (or (:heading-level node)
-                  (:level node)
-                  (get-in node [:attrs :level]))]
-    (when-not level
-      (raise "Markdown heading missing level" {:node node}))
-    (if (string? level)
-      (Long/parseLong level)
-      (long level))))
-
-(defn- header-text [node] (node-text (or (:content node) (:text node) node)))
-
-(defn- top-level-nodes
-  [ir]
-  (cond
-    (map? ir)        (let [content (:content ir)]
-                       (if (sequential? content) content [ir]))
-    (sequential? ir) ir
-    :else            [ir]))
-
-(defn- parse-markdown
-  [s]
-  (let [ir      (md/parse (str s))
-        nodes   (top-level-nodes ir)
-        result  (volatile! {})
-        levels  (volatile! [])
-        path    (volatile! [])
-        content (volatile! [])]
-    (doseq [node nodes]
-      (if (header-node? node)
-        (let [^long level (header-level node)
-              title       (header-text node)
-              key         (normalize-header title)]
-          (vswap! result set-content @path @content)
-          (vreset! content [])
-          (loop []
-            (when (and (seq @levels)
-                       (>= (long (peek @levels)) level))
-              (vswap! levels pop)
-              (vswap! path pop)
-              (recur)))
-          (vswap! result ensure-map @path {:title title})
-          (when (contains? (get-in @result @path) key)
-            (raise "Markdown header collision after normalization: " title
-                   {:path @path :header title}))
-          (vswap! path conj key)
-          (vswap! levels conj level))
-        (let [text (node-text node)]
-          (when (and (empty? @path) (not (str/blank? text)))
-            (raise "Markdown content appears before any header" {}))
-          (when-not (str/blank? text)
-            (vswap! content conj text)))))
-    (vswap! result set-content @path @content)
-    @result))
-
-(defn- parse-json
-  [s]
-  (try
-    (json/read-value s json-mapper)
-    (catch Exception e
-      (raise "Invalid JSON string for idoc" {:error e}))))
-
-(defn- parse-edn
-  [s]
-  (try
-    (edn/read-string s)
-    (catch Exception e
-      (raise "Invalid EDN string for idoc" {:error e}))))
-
-(defn- normalize-doc
-  [doc {:keys [idoc/max-depth]}]
-  (let [seen            (IdentityHashMap.)
-        ^long max-depth (when max-depth (long max-depth))]
-    (letfn [(walk-coll [x depth f]
-              (when (.containsKey seen x)
-                (raise "Circular reference in idoc document" {:content x}))
-              (.put seen x Boolean/TRUE)
-              (try
-                (f depth)
-                (finally
-                  (.remove seen x))))
-
-            (walk [x depth]
-              (cond
-                (map? x)
-                (walk-coll
-                  x depth
-                  (fn [d]
-                    (let [next-depth (unchecked-inc ^long d)]
-                      (when (and max-depth (> next-depth max-depth))
-                        (raise "Idoc exceeds max depth"
-                               {:max-depth max-depth :depth next-depth}))
-                      (or
-                        (reduce-kv
-                          (fn [m k v]
-                            (when-not (or (keyword? k) (string? k))
-                              (raise
-                                "Idoc keys must be keywords or strings"
-                                {:key k}))
-                            (when (identical? v :json/null)
-                              (raise
-                                "Literal :json/null is reserved" {:key k}))
-                            (when (and (sequential? v) (not (vector? v)))
-                              (raise
-                                "Lists are not valid idoc values; use vectors"
-                                {:key k}))
-                            (let [v' (walk v next-depth)]
-                              (if (identical? v v')
-                                m
-                                (assoc (or m x) k v'))))
-                          nil x)
-                        x))))
-
-                (vector? x)
-                (walk-coll
-                  x depth
-                  (fn [d]
-                    (let [n (count x)]
-                      (loop [i 0
-                             v nil]
-                        (if (< ^long i n)
-                          (let [old (nth x i)
-                                new (walk old d)]
-                            (recur (unchecked-inc ^long i)
-                                   (if (identical? old new)
-                                     v
-                                     (assoc (or v x) i new))))
-                          (or v x))))))
-
-                (and (sequential? x) (not (vector? x)))
-                (raise "Lists are not valid idoc values; use vectors"
-                       {:content x})
-
-                (identical? x :json/null)
-                (raise "Literal :json/null is reserved" {})
-
-                (nil? x) :json/null
-
-                :else x))]
-      (walk doc 0))))
 
 (defn parse-value
   [attr props opts v]
-  (let [fmt (resolve-format attr props)
-        doc (cond
-              (string? v) (case fmt
-                            :json     (parse-json v)
-                            :markdown (parse-markdown v)
-                            :edn      (parse-edn v))
-              (or (map? v) (vector? v)) v
-
-              :else
-              (raise "Idoc root must be a map or vector"
-                     {:attribute attr :value v}))]
-    (when-not (or (map? doc) (vector? doc))
-      (raise "Idoc root must be a map or vector"
-             {:attribute attr :value doc}))
-    (normalize-doc doc opts)))
-
-;; idoc patch
-
-(def ^:private patch-update-ops
-  #{:conj :merge :assoc :dissoc :inc :dec})
-
-(defn- normalize-patch-path
-  [path]
-  (let [path (cond
-               (vector? path)  path
-               (keyword? path) [path]
-               (string? path)  [path]
-               :else
-               (raise "Idoc patch path must be a keyword, string, or vector"
-                      {:path path}))]
-    (when (empty? path)
-      (raise "Idoc patch path cannot be empty" {:path path}))
-    (doseq [seg path]
-      (cond
-        (integer? seg)
-        (when (neg? ^long seg)
-          (raise "Idoc patch index must be non-negative"
-                 {:path path :segment seg}))
-
-        (or (keyword? seg) (string? seg))
-        (when (#{:? :*} seg)
-          (raise "Idoc patch path does not allow wildcard segments"
-                 {:path path :segment seg}))
-
-        :else
-        (raise "Idoc patch path segment must be keyword, string, or integer"
-               {:path path :segment seg})))
-    path))
-
-(defn- root-path
-  [path]
-  (let [n (count path)]
-    (loop [i 0]
-      (cond
-        (= i n) path
-        (integer? (nth path i)) (subvec path 0 i)
-        :else (recur (unchecked-inc ^long i))))))
-
-(defn- path-prefix?
-  [prefix path]
-  (and (<= (count prefix) (count path))
-       (= prefix (subvec path 0 (count prefix)))))
-
-(defn- add-minimal-path
-  [paths path]
-  (if (some #(path-prefix? % path) paths)
-    paths
-    (conj (reduce (fn [out existing]
-                    (if (path-prefix? path existing)
-                      out
-                      (conj out existing)))
-                  [] paths)
-          path)))
-
-(defn- normalize-patch-op
-  [op]
-  (when-not (sequential? op)
-    (raise "Idoc patch op must be sequential" {:op op}))
-  (let [argc (count op)
-        kind (nth op 0 nil)
-        path (normalize-patch-path (nth op 1 nil))]
-    (case kind
-      :set    (do
-                (when-not (= 3 argc)
-                  (raise "Idoc patch :set expects exactly one value"
-                         {:op op :path path :args (drop 2 op)}))
-                (object-array [:set path (nth op 2) nil]))
-      :unset  (do
-                (when-not (= 2 argc)
-                  (raise "Idoc patch :unset does not take extra args"
-                         {:op op :path path :args (drop 2 op)}))
-                (object-array [:unset path nil nil]))
-      :update (let [update-op (nth op 2 nil)
-                    uargs     (drop 3 op)]
-                (when-not (patch-update-ops update-op)
-                  (raise "Unknown idoc patch update op"
-                         {:op op :update-op update-op}))
-                (object-array [:update path update-op uargs]))
-
-      (raise "Unknown idoc patch op" {:op op :path path}))))
-
-(defn- apply-update-op
-  [current update-op args]
-  (case update-op
-    :conj
-    (let [v (cond
-              (nil? current)    []
-              (vector? current) current
-              :else             (raise "Idoc patch :conj requires a vector value"
-                                       {:value current}))]
-      (apply conj v args))
-
-    :merge
-    (let [m (cond
-              (nil? current) {}
-              (map? current) current
-              :else          (raise "Idoc patch :merge requires a map value"
-                                    {:value current}))]
-      (apply merge m args))
-
-    :assoc
-    (let [m (cond
-              (nil? current) {}
-              (map? current) current
-              :else          (raise "Idoc patch :assoc requires a map value"
-                                    {:value current}))]
-      (apply assoc m args))
-
-    :dissoc
-    (let [m (cond
-              (nil? current) {}
-              (map? current) current
-              :else          (raise "Idoc patch :dissoc requires a map value"
-                                    {:value current}))]
-      (apply dissoc m args))
-
-    :inc
-    (do
-      (when (seq args)
-        (raise "Idoc patch :inc does not take extra args" {:args args}))
-      (let [n (if (nil? current) 0 current)]
-        (when-not (integer? n)
-          (raise "Idoc patch :inc requires an integer" {:value current}))
-        (inc ^long n)))
-
-    :dec
-    (do
-      (when (seq args)
-        (raise "Idoc patch :dec does not take extra args" {:args args}))
-      (let [n (if (nil? current) 0 current)]
-        (when-not (integer? n)
-          (raise "Idoc patch :dec requires an integer" {:value current}))
-        (dec ^long n)))))
-
-(defn- update-in-idoc*
-  [doc path f]
-  (letfn [(step [node segs]
-            (if (empty? segs)
-              (f node)
-              (let [seg  (first segs)
-                    rest (rest segs)]
-                (cond
-                  (integer? seg)
-                  (let [v   (if (vector? node)
-                              node
-                              (raise "Idoc patch path expects vector"
-                                     {:path path :segment seg}))
-                        idx (long seg)]
-                    (when (or (neg? idx) (>= idx (count v)))
-                      (raise "Idoc patch index out of bounds"
-                             {:path path :segment seg :size (count v)}))
-                    (assoc v idx (step (nth v idx) rest)))
-
-                  (or (keyword? seg) (string? seg))
-                  (let [m (cond
-                            (nil? node) {}
-                            (map? node) node
-                            :else       (raise "Idoc patch path expects map"
-                                               {:path path :segment seg}))]
-                    (assoc m seg (step (get m seg) rest)))
-
-                  :else
-                  (raise
-                    "Idoc patch path segment must be keyword, string, or integer"
-                    {:path path :segment seg})))))]
-    (step doc path)))
-
-(defn- assoc-in-idoc
-  [doc path value]
-  (update-in-idoc* doc path (constantly value)))
-
-(defn- update-in-idoc
-  [doc path f]
-  (update-in-idoc* doc path f))
-
-(defn- unset-in-idoc
-  [doc path]
-  (letfn [(step [node segs ctx]
-            (cond
-              (nil? node)   nil
-              (empty? segs) node
-              :else
-              (let [seg  (first segs)
-                    rest (rest segs)]
-                (cond
-                  (integer? seg)
-                  (let [v   (cond
-                              (vector? node) node
-                              (nil? node)    nil
-                              :else
-                              (raise "Idoc patch path expects vector"
-                                     {:path path :segment seg}))
-                        idx (long seg)]
-                    (when (or (neg? idx) (>= idx (count v)))
-                      (raise "Idoc patch index out of bounds"
-                             {:path path :segment seg :size (count v)}))
-                    (if (seq rest)
-                      (assoc v idx (step (nth v idx) rest (conj ctx seg)))
-                      (into [] cat [(subvec v 0 idx) (subvec v (inc idx))])))
-
-                  (or (keyword? seg) (string? seg))
-                  (let [m (cond
-                            (map? node) node
-                            (nil? node) nil
-                            :else       (raise "Idoc patch path expects map"
-                                               {:path path :segment seg}))]
-                    (if (seq rest)
-                      (if (contains? m seg)
-                        (let [child  (get m seg)
-                              child' (step child rest (conj ctx seg))]
-                          (if (= child child') m (assoc m seg child')))
-                        m)
-                      (dissoc m seg)))
-
-                  :else
-                  (raise
-                    "Idoc patch path segment must be keyword, string, or integer"
-                    {:path path :segment seg})))))]
-    (step doc path [])))
+  (document/parse-value attr props opts v))
 
 (defn apply-patch
   [doc ops]
-  (let [ops (cond
-              (nil? ops) []
-              (sequential? ops) ops
-              :else (raise "Idoc patch ops must be sequential" {:ops ops}))]
-    (loop [doc   doc
-           paths []
-           more  (seq ops)]
-      (if (seq more)
-        (let [op                  (first more)
-              ^objects normalized (normalize-patch-op op)
-              kind                (aget normalized 0)
-              path                (aget normalized 1)
-              value               (aget normalized 2)
-              args                (aget normalized 3)
-              doc'                (case kind
-                                    :set    (assoc-in-idoc doc path value)
-                                    :unset  (unset-in-idoc doc path)
-                                    :update (update-in-idoc
-                                              doc path
-                                              #(apply-update-op % value args)))]
-          (recur doc' (add-minimal-path paths (root-path path)) (next more)))
-        {:doc doc :paths paths}))))
-
-;; path encoding
-
-(defn- encode-string-seg
-  [s]
-  (let [s (-> (str s)
-              (str/replace "%" "%25")
-              (str/replace "/" "%2F"))]
-    (cond
-      (str/starts-with? s ":") (str "%3A" (subs s 1))
-      (str/starts-with? s "#") (str "%23" (subs s 1))
-      :else s)))
-
-(defn- append-path-seg
-  [^String path seg]
-  (cond
-    (keyword? seg) (str path "/:" (subs (str seg) 1))
-    (string? seg)  (str path "/" (encode-string-seg seg))
-    (integer? seg)
-    (if (neg? ^long seg)
-      (raise "Idoc vector index must be non-negative" {:segment seg})
-      (str path "/#" seg))
-    :else
-    (raise "Idoc path segment must be a keyword, string, or integer"
-           {:segment seg})))
+  (patch/apply-patch doc ops))
 
 (defn encode-path
   [segments]
-  (reduce append-path-seg "" segments))
-
-(defn- path-selector->segments
-  [selector k]
-  (let [segments (cond
-                   (keyword? selector) [selector]
-                   (string? selector)  [selector]
-                   (vector? selector)  selector
-                   :else
-                   (raise
-                     "Idoc path selector must be a keyword, string, or vector"
-                     {:key k :selector selector}))]
-    (doseq [seg segments]
-      (when-not (or (keyword? seg) (string? seg)
-                    (and (integer? seg) (not (neg? ^long seg))))
-        (raise
-          "Idoc path selector segments must be keywords, strings, or non-negative integers"
-          {:key k :selector selector :segment seg})))
-    segments))
-
-(defn- normalize-selector
-  [format selector k]
-  (mapv #(normalize-seg format %) (path-selector->segments selector k)))
-
-(defn- compile-path-prefixes
-  [format k selectors]
-  (when (some? selectors)
-    (when-not (sequential? selectors)
-      (raise "Idoc path selector option must be a sequential collection"
-             {:key k :value selectors}))
-    (vec (distinct (map #(normalize-selector format % k)
-                        selectors)))))
-
-(defn compile-path-filter
-  [format {:keys [indexed-paths excluded-paths]}]
-  (let [included (compile-path-prefixes format :indexed-paths indexed-paths)
-        excluded (compile-path-prefixes format :excluded-paths excluded-paths)]
-    (when (or (some? included) (seq excluded))
-      {:included included
-       :excluded (or excluded [])})))
-
-(defn- path-prefix-match?
-  [prefix path]
-  (loop [prefix (seq prefix)
-         path   (seq path)]
-    (cond
-      (nil? prefix)                   true
-      (nil? path)                     false
-      (= (first prefix) (first path)) (recur (next prefix) (next path))
-      (and (integer? (first path)) (not (integer? (first prefix))))
-      (recur prefix (next path))
-      :else                           false)))
-
-(declare decode-path)
-
-(defn- indexed-path?
-  [path-filter path]
-  (if-not path-filter
-    true
-    (let [{:keys [included excluded]} path-filter
-          path (decode-path path)]
-      (and (or (nil? included)
-               (some #(path-prefix-match? % path) included))
-           (not-any? #(path-prefix-match? % path) excluded)))))
-
-(defn- decode-string-seg
-  [s]
-  (let [s (cond
-            (str/starts-with? s "%3A") (str ":" (subs s 3))
-            (str/starts-with? s "%23") (str "#" (subs s 3))
-            :else s)
-        s (str/replace s "%2F" "/")
-        s (str/replace s "%25" "%")]
-    s))
+  (path/encode-path segments))
 
 (defn decode-path
   [path]
-  (if (empty? path)
-    []
-    (do
-      (when-not (str/starts-with? path "/")
-        (raise "Idoc path must start with '/'" {:path path}))
-      (let [len (count path)]
-        (loop [idx 0
-               out []]
-          (if (>= ^long idx len)
-            out
-            (let [idx1 (u/long-inc idx)]
-              (if (and (= (nth path (int idx)) \/)
-                       (< ^long idx1 len)
-                       (= (nth path (int idx1)) \:))
-                (let [start (+ ^long idx 2)
-                      ;; Stop at any "/" (both "/:" for keywords and "/" for strings)
-                      next  (long (or (str/index-of path "/" start) len))
-                      seg   (subs path (int start) (int next))]
-                  (recur next (conj out (keyword seg))))
-                (let [start idx1
-                      next  (long (or (str/index-of path "/" start) len))
-                      seg   (subs path (int start) (int next))]
-                  (recur next
-                         (conj out
-                               (if-let [position
-                                        (when (re-matches #"#(?:0|[1-9][0-9]*)"
-                                                          seg)
-                                          (parse-long (subs seg 1)))]
-                                 position
-                                 (decode-string-seg seg)))))))))))))
+  (path/decode-path path))
 
-;; value typing for index encoding
+(defn compile-path-filter
+  [format {:keys [indexed-paths excluded-paths]}]
+  (path/compile-path-filter format indexed-paths excluded-paths))
 
-(defn- value-type
-  [v]
-  (cond
-    (integer? v)                      [:db.type/long (long v)]
-    (string? v)                       [:db.type/string v]
-    (keyword? v)                      [:db.type/keyword v]
-    (boolean? v)                      [:db.type/boolean v]
-    (instance? Double v)              [:db.type/double (double v)]
-    (instance? Float v)               [:db.type/float (float v)]
-    (ratio? v)                        [:db.type/bigdec (bigdec v)]
-    (number? v)                       [:db.type/double (double v)]
-    (symbol? v)                       [:db.type/symbol v]
-    (uuid? v)                         [:db.type/uuid v]
-    (inst? v)                         [:db.type/instant v]
-    (bytes? v)                        [:db.type/bytes v]
-    (instance? BigInteger v)          [:db.type/bigint v]
-    (instance? clojure.lang.BigInt v) [:db.type/bigint (biginteger v)]
-    (instance? BigDecimal v)          [:db.type/bigdec v]
-    :else                             [:data v]))
+(defn get-path
+  [doc segments]
+  (path/get-path doc segments))
+
+;; Keep the path collector accessible to the sibling position tests.
+#_{:clj-kondo/ignore [:unused-private-var]}
+(def ^:private doc->path-values path/doc->path-values)
 
 ;; borrow triple index encoding for path + value
 (defn- indexable-key
   [^long path-id v]
-  (let [[vt v'] (value-type v)]
+  (let [[vt v'] (document/value-type v)]
     (b/indexable 0 (int path-id) v' vt c/g0)))
 
-(defn- doc->path-values
-  ([doc] (doc->path-values doc []))
-  ([doc path0]
-   (letfn [(add-leaf [acc ^String path v]
-             (assoc! acc path (conj (get acc path #{}) v)))
-           (walk [acc node ^String path]
-             (cond
-               (nil? node)    acc
-               (map? node)    (reduce-kv
-                                (fn [a k v]
-                                  (walk a v (append-path-seg path k)))
-                                acc node)
-               (vector? node) (reduce-kv
-                                (fn [a k v]
-                                  (walk a v (append-path-seg path k)))
-                                acc node)
-               :else          (add-leaf acc path node)))]
-     (persistent! (walk (transient {}) doc (encode-path path0))))))
-
-(defn- collect-path-values!
-  [^HashMap acc node ^String path path-filter]
-  (cond
-    (nil? node) acc
-
-    (map? node)
-    (reduce-kv (fn [a k v]
-                 (collect-path-values!
-                   a v (append-path-seg path k) path-filter))
-               acc node)
-
-    (vector? node)
-    (reduce-kv (fn [a k v]
-                 (collect-path-values!
-                   a v (append-path-seg path k) path-filter))
-               acc node)
-
-    :else
-    (do
-      (when (indexed-path? path-filter path)
-        (let [^HashSet s (or (.get acc path)
-                             (let [s (HashSet.)]
-                               (.put acc path s)
-                               s))]
-          (.add s node)))
-      acc)))
-
-(defn- doc->path-values-mutable
-  ([doc] (doc->path-values-mutable doc []))
-  ([doc path0] (doc->path-values-mutable doc path0 nil))
-  ([doc path0 path-filter]
-   (collect-path-values! (HashMap.) doc (encode-path path0) path-filter)))
-
-(defn- diff-path-values
-  ([old new] (diff-path-values old new []))
-  ([old new path0] (diff-path-values old new path0 nil))
-  ([old new path0 path-filter]
-   (letfn [(add-leaf [^HashMap acc ^String path v]
-             (when (indexed-path? path-filter path)
-               (let [^HashSet s (or (.get acc path)
-                                    (let [s (HashSet.)]
-                                      (.put acc path s)
-                                      s))]
-                 (.add s v)))
-             acc)
-           (collect! [^HashMap acc node ^String path]
-             (cond
-               (nil? node)    acc
-               (map? node)    (reduce-kv
-                                (fn [a k v]
-                                  (collect! a v (append-path-seg path k)))
-                                acc node)
-               (vector? node) (reduce-kv
-                                (fn [a k v]
-                                  (collect! a v (append-path-seg path k)))
-                                acc node)
-               :else          (add-leaf acc path node)))
-           (walk [old new ^String path ^HashMap acc-old ^HashMap acc-new]
-             (cond
-               (identical? old new)
-               [acc-old acc-new]
-
-               (and (map? old) (map? new))
-               (let [step (fn [[ao an] k ov nv]
-                            (walk ov nv (append-path-seg path k) ao an))
-                     acc  (reduce-kv (fn [acc k ov]
-                                       (step acc k ov (get new k)))
-                                     [acc-old acc-new] old)]
-                 (reduce-kv (fn [[ao an] k nv]
-                              (if (contains? old k)
-                                [ao an]
-                                (step [ao an] k nil nv)))
-                            acc new))
-
-               :else
-               [(collect! acc-old old path)
-                (collect! acc-new new path)]))]
-     (let [^HashMap acc-old (HashMap.)
-           ^HashMap acc-new (HashMap.)]
-       (walk old new (encode-path path0) acc-old acc-new)
-       [acc-old acc-new]))))
-
-(declare get-path-strict update-pattern-cache!)
-
-(defn- patch-path-values-mutable
-  ([doc paths] (patch-path-values-mutable doc paths nil))
-  ([doc paths path-filter]
-  (reduce
-    (fn [^HashMap acc path]
-      (if-some [node (get-path-strict doc path)]
-        (collect-path-values! acc node (encode-path path) path-filter)
-        acc))
-    (HashMap.) paths)))
+(declare update-pattern-cache!)
 
 ;; Path ids are append-only and stored in the path-dict DBI.
 
@@ -907,7 +142,7 @@
   [lmdb {:keys [domain format] :as opts}]
   (let [[doc-ref-dbi doc-index-dbi path-dict-dbi]
         (open-dbis lmdb domain)
-        format      (or format default-format)
+        format      (or format document/default-format)
         path-filter (compile-path-filter format opts)
         max-path    (init-paths lmdb path-dict-dbi)
 
@@ -1042,7 +277,7 @@
          ^ConcurrentHashMap seg-cache  (.-path-seg-cache index)
          segs'                         (or segs
                                             (.get seg-cache pid)
-                                            (let [s (decode-path path)]
+                                            (let [s (path/decode-path path)]
                                               (.put seg-cache pid s)
                                               s))
          ^PathTrieNode root            (.-path-trie index)]
@@ -1077,13 +312,13 @@
                      (let [p    (b/read-buffer (l/k kv) :string)
                            pid  (b/read-buffer (l/v kv) :int)
                            segs (or (.get seg-cache pid)
-                                    (let [s (decode-path p)]
+                                    (let [s (path/decode-path p)]
                                       (.put seg-cache pid s)
                                       s))]
                        ;; Retained legacy string paths can decode to the same
                        ;; segments as a new escaped path. Only canonical paths
                        ;; may populate the trie used by positional queries.
-                       (when (= p (encode-path segs))
+                       (when (= p (path/encode-path segs))
                          (cache-path! index p pid segs))))
                    [:all-back]))
           (.set loaded true))))))
@@ -1173,7 +408,7 @@
            (when pending-paths
              (.put pending-paths path pid))
            (.add txs (l/kv-tx :put path-dbi path pid :string :int))
-           (let [segs (decode-path path)]
+           (let [segs (path/decode-path path)]
              (if state-actions
                (add-state-action! state-actions
                                   [index :cache-path path pid segs])
@@ -1259,7 +494,7 @@
        (when pending-doc-ids
          (.put pending-doc-ids doc-ref doc-id))
        (add-state-action! state-actions [index :add-doc doc-id doc-ref])
-       (doseq [[path values] (doc->path-values-mutable doc []
+       (doseq [[path values] (path/doc->path-values-mutable doc []
                                                        (.-path-filter index))
                :let          [pid (ensure-path-id index path txs
                                                   state-actions
@@ -1322,7 +557,7 @@
              (when pending-doc-ids
                (.put pending-doc-ids doc-ref doc-id))
              (add-state-action! state-actions [index :add-doc doc-id doc-ref])
-             (doseq [[path values] (doc->path-values-mutable
+             (doseq [[path values] (path/doc->path-values-mutable
                                      doc [] (.-path-filter index))
                      :let          [pid (ensure-path-id index path txs
                                                         state-actions
@@ -1356,7 +591,7 @@
               (planned-doc-entry index doc-ref pending-doc-ids)]
      (let [index-dbi (.-doc-index-dbi index)
            doc-ids   [doc-id]]
-       (doseq [[path values] (doc->path-values-mutable doc []
+       (doseq [[path values] (path/doc->path-values-mutable doc []
                                                        (.-path-filter index))
                :let          [pid (planned-path-id index path pending-paths)]]
          (when pid
@@ -1394,7 +629,7 @@
                         (if doc-ref-entries
                           (get doc-ref-entries doc-ref)
                           (stored-doc-entry index doc-ref)))]
-           (doseq [[path values] (doc->path-values-mutable doc []
+           (doseq [[path values] (path/doc->path-values-mutable doc []
                                                            (.-path-filter index))
                    :let          [pid (planned-path-id index path pending-paths)]]
              (when pid
@@ -1442,7 +677,7 @@
              doc-ref-dbi       (.-doc-ref-dbi index)
              doc-ids           [doc-id]
              ^Set empty-set    (Collections/emptySet)
-             [old-map new-map] (diff-path-values old-doc new-doc []
+             [old-map new-map] (path/diff-path-values old-doc new-doc []
                                                  (.-path-filter index))]
          (when-not (= old-ref new-ref)
            (.add txs (l/kv-tx :del doc-ref-dbi stored-old-ref :data))
@@ -1485,58 +720,6 @@
                                         old-ref old-doc new-ref new-doc)]
     (commit-idoc-plan! index res txs state-actions)))
 
-(defn- get-path*
-  [doc segments strict?]
-  (letfn [(strict-miss [seg]
-            (cond
-              (integer? seg)
-              (raise "Idoc patch path expects vector"
-                     {:segment seg :path segments})
-
-              (or (keyword? seg) (string? seg))
-              (raise "Idoc patch path expects map"
-                     {:segment seg :path segments})
-
-              :else
-              (raise
-                "Idoc patch path segment must be keyword, string, or integer"
-                {:segment seg :path segments})))
-          (step [node segs]
-            (if (empty? segs)
-              node
-              (let [seg  (first segs)
-                    rest (rest segs)]
-                (cond
-                  (nil? node) nil
-
-                  (vector? node)
-                  (if (integer? seg)
-                    (if (and (<= 0 (long seg)) (< (long seg) (count node)))
-                      (step (nth node (long seg)) rest)
-                      nil)
-                    (if strict?
-                      (strict-miss seg)
-                      (let [vals (keep #(step % segs) node)]
-                        (when (seq vals) (vec vals)))))
-
-                  (and strict? (integer? seg))
-                  (strict-miss seg)
-
-                  (map? node)
-                  (if (or (not strict?) (keyword? seg) (string? seg))
-                    (step (get node seg) rest)
-                    (strict-miss seg))
-
-                  strict?
-                  (strict-miss seg)
-
-                  :else nil))))]
-    (step doc segments)))
-
-(defn- get-path-strict
-  [doc segments]
-  (get-path* doc segments true))
-
 (defn patch-doc-plan!
   ([^IdocIndex index ^FastList txs ^FastList state-actions
     old-ref old-doc new-ref new-doc patch]
@@ -1559,9 +742,9 @@
              doc-ids        [doc-id]
              ^Set empty-set (Collections/emptySet)
              paths          (or paths [])
-             old-map        (patch-path-values-mutable
+             old-map        (path/patch-path-values-mutable
                               old-doc paths (.-path-filter index))
-             new-map        (patch-path-values-mutable
+             new-map        (path/patch-path-values-mutable
                               new-doc paths (.-path-filter index))]
          (when-not (= old-ref new-ref)
            (.add txs (l/kv-tx :del doc-ref-dbi stored-old-ref :data))
@@ -1610,189 +793,13 @@
   of trace data after each domain scan."
   nil)
 
-(defn- normalize-path
-  [format segments]
-  (mapv #(if (integer? %) (long %) (normalize-seg format %)) segments))
-
-(defn- match-path?
-  [pattern path]
-  (let [p    (vec pattern)
-        t    (vec path)
-        lp   (count p)
-        lt   (count t)
-        memo (volatile! {})]
-    (letfn [(step [^long i ^long j]
-              (if-some [res (get @memo [i j])]
-                res
-                (let [res (cond
-                            (= i lp) (every? integer? (subvec t (int j)))
-                            :else
-                            (let [seg (nth p (int i))]
-                              (or
-                                ;; Omitted vector positions retain membership
-                                ;; semantics; an explicit integer selects one.
-                                (and (< j lt) (integer? (nth t (int j)))
-                                     (not (integer? seg))
-                                     (step i (u/long-inc j)))
-                                (cond
-                                  (= seg :*)
-                                  (or (step (u/long-inc i) j)
-                                      (and (< j lt) (step i (u/long-inc j))))
-
-                                  (= seg :?)
-                                  (and (< j lt)
-                                       (step (u/long-inc i) (u/long-inc j)))
-
-                                  :else
-                                  (and (< j lt)
-                                       (= seg (nth t (int j)))
-                                       (step (u/long-inc i)
-                                             (u/long-inc j)))))))]
-                  (vswap! memo assoc [i j] res)
-                  res)))]
-      (step 0 0))))
-
 (defn- update-pattern-cache!
   [^IdocIndex index segs ^long pid]
   (let [^LRUCache pattern-cache (.-pattern-cache index)]
     (doseq [pattern (.keys pattern-cache)]
-      (when (match-path? pattern segs)
+      (when (path/match-path? pattern segs)
         (when-let [cached (.get pattern-cache pattern)]
           (.put pattern-cache pattern (conj cached pid)))))))
-
-(defn- path-expr? [x] (or (keyword? x) (string? x) (vector? x)))
-
-(defn- path-expr->segments
-  [x]
-  (cond
-    (keyword? x) [x]
-    (string? x) [x]
-    (vector? x) x
-    :else (raise "Idoc path must be keyword, string, or vector" {:path x})))
-
-(defn- strict-eq?
-  [a b]
-  (let [[ta a'] (value-type a)
-        [tb b'] (value-type b)]
-    (and (= ta tb) (= a' b'))))
-
-(defn- pred-chain-values
-  [doc-val args ^long pos]
-  (let [argsv (vec args)]
-    (u/concatv (subvec argsv 0 pos) [doc-val] (subvec argsv pos))))
-
-(defn- pred-match?
-  ([op doc-val args]
-   (pred-match? op doc-val args 0))
-  ([op doc-val args pos]
-   (let [vals    (pred-chain-values doc-val args pos)
-         [t0 v0] (value-type (first vals))
-         cmp-ok  (fn [a b]
-                   (case op
-                     :>  (pos? (compare a b))
-                     :>= (not (neg? (compare a b)))
-                     :<  (neg? (compare a b))
-                     :<= (not (pos? (compare a b)))))]
-     (case op
-       :nil? (identical? doc-val :json/null)
-       (:> :>= :< :<=)
-       (when-not (or (nil? v0) (identical? t0 :data))
-         (loop [prev v0
-                i    1]
-           (if (>= i (count vals))
-             true
-             (let [[ti vi] (value-type (nth vals i))]
-               (when (= t0 ti)
-                 (and (cmp-ok prev vi)
-                      (recur vi (u/long-inc i))))))))))))
-
-(declare parse-predicate get-path values-for-path)
-
-(defn- child-entries
-  [doc]
-  (if (map? doc) doc (map-indexed vector doc)))
-
-(defn- doc-matches*
-  [format doc expr ctx-path]
-  (cond
-    (map? expr)
-    (when (or (map? doc) (vector? doc))
-      (if (and (vector? doc) (seq expr)
-               (not-any? #(or (integer? %) (#{:? :*} %)) (keys expr)))
-        ;; A map pattern without positions must match a single array element.
-        (boolean (some #(doc-matches* format % expr ctx-path) doc))
-        (every?
-          (fn [[k v]]
-            (let [k' (normalize-seg format k)]
-              (cond
-                (= k' :?)
-                (or (boolean
-                      (some (fn [[ck cv]]
-                              (doc-matches* format cv v
-                                            (conj (or ctx-path [])
-                                                  (normalize-seg format ck))))
-                            (child-entries doc)))
-                    (and (vector? doc)
-                         (boolean (some #(doc-matches* format % {k v} ctx-path)
-                                        doc))))
-
-                (= k' :*)
-                (letfn [(match-depth [node path]
-                          (or (doc-matches* format node v path)
-                              (cond
-                                (or (map? node) (vector? node))
-                                (boolean
-                                  (some
-                                    (fn [[ck cv]]
-                                      (match-depth
-                                        cv
-                                        (conj path (normalize-seg format ck))))
-                                    (child-entries node)))
-
-                                :else false)))]
-                  (match-depth doc (or ctx-path [])))
-
-                (integer? k')
-                (and (vector? doc)
-                     (<= 0 ^long k')
-                     (< ^long k' (long (count doc)))
-                     (doc-matches* format (nth doc k') v
-                                   (conj (or ctx-path []) k')))
-
-                (vector? doc)
-                (boolean (some #(doc-matches* format % {k v} ctx-path) doc))
-
-                :else
-                (doc-matches* format (get doc k') v (conj (or ctx-path []) k')))))
-          expr)))
-
-    (vector? expr)
-    (let [[op & rest] expr]
-      (case op
-        :and (every? #(doc-matches* format doc % ctx-path) rest)
-        :or  (boolean (some #(doc-matches* format doc % ctx-path) rest))
-        :not (not (doc-matches* format doc (first rest) ctx-path))
-        (raise "Unknown idoc logical operator" {:op op :expr expr})))
-
-    (and (sequential? expr) (not (vector? expr)))
-    (let [op   (keyword (first expr))
-          args (rest expr)]
-      (if (and (nil? ctx-path) (seq args) (some path-expr? args))
-        (let [{:keys [path args pos]} (parse-predicate expr nil)
-              vals                    (values-for-path format doc path)]
-          (boolean (some #(pred-match? op % args pos) vals)))
-        (cond
-          (vector? doc)
-          (boolean (some #(doc-matches* format % expr ctx-path) doc))
-
-          :else
-          (pred-match? op doc args))))
-
-    :else
-    (cond
-      (vector? doc) (boolean (some #(doc-matches* format % expr ctx-path) doc))
-      (nil? doc)    false
-      :else         (strict-eq? doc expr))))
 
 (defn doc-ref->doc
   [lmdb doc-ref]
@@ -1800,26 +807,6 @@
     (let [datom (idx/gt->datom lmdb (second doc-ref))]
       (when datom (d/datom-v datom)))
     (peek doc-ref)))
-
-(defn get-path
-  [doc segments]
-  (get-path* doc segments false))
-
-(defn- values-for-path
-  [format doc path]
-  (let [path (normalize-path format path)]
-    (if (some #{:? :*} path)
-      (let [path-values (doc->path-values doc)]
-        (into [] cat (for [[p vals] path-values
-                           :let     [segs (decode-path p)]
-                           :when    (match-path? path segs)]
-                       vals)))
-      (letfn [(collect [acc node]
-                (cond
-                  (or (nil? node) (map? node)) acc
-                  (vector? node) (reduce collect acc node)
-                  :else (conj! acc node)))]
-        (persistent! (collect (transient []) (get-path doc path)))))))
 
 (defn- indexable-key*
   [^long path-id vt v]
@@ -1899,7 +886,7 @@
                   (doseq [^Map$Entry entry (.entrySet seg-cache)]
                     (let [pid  (long (.getKey entry))
                           segs (.getValue entry)]
-                      (when (match-path? path segs)
+                      (when (path/match-path? path segs)
                         (conj! ids pid))))
                   (persistent! ids)))]
           (.put pattern-cache path res)
@@ -1914,8 +901,8 @@
 
 (defn- ids-for-range-path-id
   [^IdocIndex index ^long pid lo hi]
-  (let [[lo-t lo-v] (when lo (value-type lo))
-        [hi-t hi-v] (when hi (value-type hi))
+  (let [[lo-t lo-v] (when lo (document/value-type lo))
+        [hi-t hi-v] (when hi (document/value-type hi))
         vt          (or lo-t hi-t)]
     (when (and lo-t hi-t (not= lo-t hi-t))
       (raise "Range bounds must have the same type" {:lo lo :hi hi}))
@@ -1954,46 +941,10 @@
               (matching-path-ids index path)))
       (RoaringBitmap.)))
 
-(defn- parse-predicate
-  [expr ctx-path]
-  (let [op        (keyword (first expr))
-        argsv     (vec (rest expr))
-        vec-idxs  (keep-indexed
-                    (fn [idx arg] (when (vector? arg) idx))
-                    argsv)
-        path-idxs (keep-indexed
-                    (fn [idx arg] (when (path-expr? arg) idx))
-                    argsv)]
-    (when (and ctx-path (seq path-idxs))
-      (raise "Map value predicates cannot specify a path" {:expr expr}))
-    (cond
-      ctx-path
-      (do
-        (when-not (seq ctx-path)
-          (raise "Predicate requires a path" {:expr expr}))
-        {:op op :path ctx-path :args argsv :pos 0})
-
-      (empty? path-idxs)
-      (raise "Predicate requires a path" {:expr expr})
-
-      (and (seq vec-idxs) (> (count vec-idxs) 1))
-      (raise "Predicate requires a single path" {:expr expr})
-
-      :else
-      (let [^long pos (if (seq vec-idxs)
-                        (first vec-idxs)
-                        (when (= 1 (count path-idxs)) (first path-idxs)))
-            _         (when (nil? pos)
-                        (raise "Predicate requires a single path" {:expr expr}))
-            path      (path-expr->segments (nth argsv pos))
-            args'     (vec (concat (subvec argsv 0 pos)
-                                   (subvec argsv (inc pos))))]
-        {:op op :path path :args args' :pos pos}))))
-
 (defn- ids-for-predicate
   [^IdocIndex index format expr ctx-path]
-  (let [{:keys [op path args ^long pos]} (parse-predicate expr ctx-path)
-        path                             (normalize-path format path)
+  (let [{:keys [op path args ^long pos]} (predicate/parse-predicate expr ctx-path)
+        path                             (path/normalize-path format path)
         arg-count                        (count args)
         before                           (when (pos? pos) (nth args (dec pos)))
         after                            (when (< pos arg-count) (nth args pos))
@@ -2011,8 +962,8 @@
 
 (defn- strict-predicate-verify-ids
   [^IdocIndex index format expr ctx-path]
-  (let [{:keys [op path args ^long pos]} (parse-predicate expr ctx-path)
-        path                             (normalize-path format path)
+  (let [{:keys [op path args ^long pos]} (predicate/parse-predicate expr ctx-path)
+        path                             (path/normalize-path format path)
         arg-count                        (count args)
         before                           (when (pos? pos) (nth args (dec pos)))
         after                            (when (< pos arg-count) (nth args pos))
@@ -2060,7 +1011,7 @@
     (when-not (empty? expr) ;; empty query matches all documents
       (and-candidate-ids
         (map+ (fn [[k v]]
-                (let [k'   (normalize-seg format k)
+                (let [k'   (document/normalize-seg format k)
                       path (conj (or ctx-path []) k')]
                   (ids-for-expr index format v path)))
               expr)))
@@ -2085,50 +1036,7 @@
       (when (nil? expr)
         (raise "Use (nil? :field) to match null values"
                {:path (or ctx-path [])}))
-      (ids-for-eq index (normalize-path format (or ctx-path [])) expr))))
-
-(defn- index-exact-value?
-  [v]
-  (let [[vt v'] (value-type v)]
-    (not (b/giant? (b/indexable 0 0 v' vt c/g0)))))
-
-(defn- exact-predicate?
-  [expr ctx-path]
-  (let [op   (keyword (first expr))
-        args (rest expr)
-        args (if (and (nil? ctx-path) (some path-expr? args))
-               (:args (parse-predicate expr nil))
-               args)]
-    (if (#{:> :<} op)
-      false
-      (every? index-exact-value? args))))
-
-(defn- exact-expr?
-  ([expr] (exact-expr? expr nil))
-  ([expr ctx-path]
-   (cond
-     (map? expr)
-     (let [n (count expr)]
-       (cond
-         (zero? n) true
-        (= 1 n)
-        (let [[k v] (first expr)]
-          (exact-expr? v (conj (or ctx-path []) k)))
-         :else false))
-
-     (vector? expr)
-     (let [op (first expr)]
-       (case op
-         :or  (every? #(exact-expr? % ctx-path) (rest expr))
-         :and false
-         :not false
-         false))
-
-     (and (sequential? expr) (not (vector? expr)))
-     (exact-predicate? expr ctx-path)
-
-     :else
-     (index-exact-value? expr))))
+      (ids-for-eq index (path/normalize-path format (or ctx-path [])) expr))))
 
 (defn candidate-ids*
   [^IdocIndex index expr]
@@ -2141,7 +1049,7 @@
                   (strict-predicate-verify-ids index format expr nil))
         exact?  (if strict?
                   (and (some? ids) (b/bitmap-empty? verify))
-                  (and (some? ids) (exact-expr? expr)))]
+                  (and (some? ids) (predicate/exact-expr? expr)))]
     (if (nil? ids)
       {:ids (all-doc-ids index) :exact? false}
       {:ids ids :exact? exact? :verify verify})))
@@ -2152,7 +1060,7 @@
 
 (defn matches-doc?
   [^IdocIndex index doc expr]
-  (doc-matches* (.-format index) doc expr nil))
+  (predicate/matches-doc? (.-format index) doc expr))
 
 (defn ids-count
   [ids]

@@ -48,8 +48,11 @@ We translated the SQL schema to equivalent Datalevin
 [schema](src/datalevin_bench/core.clj), as shown in `datalevin-bench.core`
 namespace. The attribute names follow Clojure convention.
 
-This program loads the same set of CSV files into Datalevin, then runs analyze
-function:
+Run this command from `JOB-bench` with a fresh `db/` directory. It checks
+that every CSV primary key fits its table's entity ID range, loads the data,
+and runs analyze. If you have a database built with the old `movie_info_idx`
+offset of 40,000,000, move it aside before rebuilding. Loading over it would
+retain the old entities' attributes.
 
 ```bash
 clj -Xdb

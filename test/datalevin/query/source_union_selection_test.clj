@@ -193,3 +193,40 @@
         barrier {:kind :core :value {:cost-barrier? true} :requires [] :columns [{:variable '?out}]}]
     (is (= :mandatory-prefix (:cost-scope (cost/price [a barrier barrier] [] :rows))))
     (is (nil? (cost/price [barrier a] [] :rows)))))
+
+(defn- subtotal-source [requests accept?]
+  (let [p (fake/source (fake/row-info :bigdec) (fake/row-facts [[1 5M]]))]
+    (reify source/IQuerySource
+      (-source-info [_] (source/-source-info p))
+      (-plan-source [_ session request] (source/-plan-source p session request))
+      (-open-session [_ request] (source/-open-session p request))
+      source/IRelationalQuerySource
+      (-plan-relational [_ request]
+        (swap! requests conj (get-in request [:sources 0 :symbol]))
+        (when accept? {:plan {} :columns (:columns request)})))))
+
+(deftest distributed-sum-checks-disjoint-witnesses-before-negotiation
+  (let [requests (atom [])
+        a (subtotal-source requests true)
+        b (subtotal-source requests true)
+        branch (fn [alias tag]
+                 (list 'and [alias '?g :row/value '?v] [(list 'ground tag) '?tag]))
+        query (fn [tag]
+                {:find '[?g (sum ?v)] :in '[$a $b] :with '[?tag]
+                 :where [(list 'or-join '[?g ?v ?tag] (branch '$a 0) (branch '$b tag))]})]
+    (is (= [:distributed-sum] (mapv :policy (:regions (d/explain {:run? false} (query 1) a b)))))
+    (is (= '[$a $b] @requests))
+    (reset! requests [])
+    (is (= #{[1 5M]} (set (d/q (query 0) a b))))
+    (is (empty? @requests))
+    (let [arm (fn [alias fact-var tag-var tag]
+                (list 'and [alias '?g :row/value '?v] [alias fact-var :row/value '?v]
+                      [(list 'ground tag) tag-var]))
+          mixed (assoc (query 1) :with '[?t ?u]
+                       :where [(list 'or-join '[?g ?v ?t ?u]
+                                     (arm '$a '?t '?u 0) (arm '$b '?u '?t 1))])]
+      (is (= #{[1 10M]} (set (d/q mixed a b))))
+      (is (empty? @requests)))
+    (let [declines (subtotal-source requests false)]
+      (is (= #{[1 10M]} (set (d/q (query 1) declines b))))
+      (is (= '[$a] @requests)))))

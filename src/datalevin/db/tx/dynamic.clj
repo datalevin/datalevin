@@ -1286,7 +1286,7 @@
   "Resume the exact live cursor and owned state within the same writer attempt.
   Restart report/input are separate anchors. Handoff does not initialize buffers,
   clear indexes, finalize a prefix, allocate a transaction ID or obtain a clock."
-  [initial-report initial-es tx-time ordinary context _program continuation]
+  [initial-report initial-es tx-time ordinary context program continuation]
   (let [ordinary? (some? ordinary) implicit-ids? (:implicit-ids? ordinary)]
     (loop [report    (:report continuation)
            es        (:es continuation)
@@ -1318,7 +1318,19 @@
             (recur report (list (first remaining)) (next remaining) prefix)
 
             :else
-            (finalize-report report))
+            (let [finished (finalize-report report)]
+              ;; Only the successful ordered attempt can vouch for the full
+              ;; trace. A supplied prefix or an automatic creation timestamp
+              ;; can enter the append buffer without going through with-datom.
+              (cond-> finished
+                (and (#{:ordered :ordered-program} (:strategy program))
+                     (not (::runtime/skip-resolver-index? report))
+                     (empty? (:tx-data initial-report))
+                     (not (:auto-entity-time? store-opts))
+                     (nil? (txcommon/scalar-pending-index)))
+                (assoc ::runtime/staged-resolver-trace
+                       [(:tx-data finished) (:db-after finished)
+                        txcommon/*batch-prepare*]))))
 
           :let [[entity & entities] es]
 

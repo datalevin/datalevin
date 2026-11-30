@@ -1923,7 +1923,8 @@
   (execute-request-plan initial plan options))
 
 (defn- prepare-local-report*
-  [initial forms tx-time outcome {:keys [stage? route?] :as options}]
+  [initial forms tx-time outcome {:keys [stage? route? simulated? retain-staging?]
+                                  :as options}]
   (let [db                 (:db-after initial)
         captured           (:ctx outcome)
         preserve-overlays? (txcommon/resolver-index-active? db)
@@ -1962,23 +1963,28 @@
               (execute-bound-request initial selected options)
               (execute-compiled-request initial selected options))))
         report
-        (if prepared
-          (if (and stage? (not= :dynamic (:strategy selected)))
-            (txexec/stage-compiled-report! prepared preserve-overlays?) prepared)
-          (do
-            (when (and outcome
-                       (satisfies? txcommon/ScalarPendingIndex
-                                   txcommon/*batch-prepare*))
-              (txcommon/materialize-scalar-pending! txcommon/*batch-prepare* db))
-            (let [forms   (txplan/request-forms forms)
-                  program (txcompile/compile-program ctx forms)
-                  report  (txdynamic/execute-dynamic-region
-                            (request-execution-report initial) program tx-time)]
-              (when *tx-compiler-observer*
-                (*tx-compiler-observer* :execute-dynamic program))
-              (cond-> report
-                route? (assoc ::compiled-route :compiled-dynamic)))))]
+        (or prepared
+            (do
+              (when (and outcome
+                         (satisfies? txcommon/ScalarPendingIndex
+                                     txcommon/*batch-prepare*))
+                (txcommon/materialize-scalar-pending! txcommon/*batch-prepare* db))
+              (let [forms   (txplan/request-forms forms)
+                    program (txcompile/compile-program ctx forms)
+                    report  (txdynamic/execute-dynamic-region
+                              (request-execution-report initial) program tx-time)]
+                (when *tx-compiler-observer*
+                  (*tx-compiler-observer* :execute-dynamic program))
+                (cond-> report
+                  route? (assoc ::compiled-route :compiled-dynamic)))))]
+    (cond
+      (and stage? prepared (not= :dynamic (:strategy selected)))
+      (txexec/stage-compiled-report! report preserve-overlays?)
+
+      simulated? (mark-simulated-tx-cache! report))
     (cond-> report
+      (and (::txexec/staged-resolver-trace report) (not retain-staging?))
+      (dissoc ::txexec/staged-resolver-trace)
       (not route?) (dissoc ::compiled-route)
       stage?       (dissoc ::independent-scalar?))))
 
@@ -2055,35 +2061,29 @@
        (remote-tx-report
          initial-report simulated?
          #(i/tx-data store (remote-tx-input initial-es) simulated?))
-       (let [initial-report
-             (cond-> initial-report
-               (some? owned-max-eid)
-               (assoc ::txexec/max-eid-before owned-max-eid))
-             report
-             (if simulated?
-               (do
-                 (txcommon/flush-batch-prepare!)
-                 (let [after  (:db-after initial-report)
-                       source (cond (pending-tx-cache? after) after
-                                    (pending-tx-cache? db)    db)
-                       owned  (transfer after store)
-                       owned  (if source
-                                (txcommon/copy-resolver-indexes source owned)
-                                owned)]
-                   (binding [txcommon/*batch-prepare*  nil
-                             txcommon/*resolver-index* (:eavt owned)]
-                     (prepare-local-report
-                       (assoc initial-report :db-after owned)
-                       initial-es tx-time nil
-                       {:stage? true :request-shape request-shape}))))
-               (prepare-local-report
-                 initial-report initial-es tx-time nil
-                 {:stage? true :request-shape request-shape}))]
+       (let [initial-report (cond-> initial-report
+                              (some? owned-max-eid)
+                              (assoc ::txexec/max-eid-before owned-max-eid))
+             options {:stage? true :request-shape request-shape}]
          (if simulated?
-           (mark-simulated-tx-cache! report)
-           (assoc report :db-after
-                  (commit-prepared-tx-data!
-                    (:db-after report) (:tx-data report) report))))))))
+           (do
+             (txcommon/flush-batch-prepare!)
+             (let [after  (:db-after initial-report)
+                   source (cond (pending-tx-cache? after) after
+                                (pending-tx-cache? db)    db)
+                   owned  (transfer after store)
+                   owned  (if source
+                            (txcommon/copy-resolver-indexes source owned) owned)]
+               (binding [txcommon/*batch-prepare*  nil
+                         txcommon/*resolver-index* (:eavt owned)]
+                 (prepare-local-report
+                   (assoc initial-report :db-after owned) initial-es tx-time nil
+                   (assoc options :simulated? true)))))
+           (let [report (prepare-local-report
+                          initial-report initial-es tx-time nil options)]
+             (assoc report :db-after
+                    (commit-prepared-tx-data!
+                      (:db-after report) (:tx-data report) report)))))))))
 
 (defn transact-ack
   "Transact on a remote store without fetching a transaction report.

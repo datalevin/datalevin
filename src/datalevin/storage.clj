@@ -316,6 +316,13 @@
                (identical? (Thread/currentThread) (.-owner group)))
       group)))
 
+(defn ^:no-doc transaction-max-tx
+  "The counter visible to this handle, including metadata awaiting a group flush."
+  ^long [lmdb]
+  (let [^WriteGroup group (current-write-group lmdb)
+        pending (if group (aget ^longs (.-metadata group) 0) -1)]
+    (if (neg? pending) (long (init-max-tx lmdb)) pending)))
+
 (defn ^:no-doc write-group
   "Create bookkeeping scoped to one native writing transaction. Retain immutable
   request vectors for pending resolution and, when needed, cache invalidation."

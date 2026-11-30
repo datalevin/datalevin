@@ -14,6 +14,7 @@
    [datalevin.db :as db]
    [datalevin.db.tx.common :as txcommon]
    [datalevin.db.tx.compile :as txcompile]
+   [datalevin.db.tx.execute :as txexec]
    [datalevin.interface :as i]
    [datalevin.lmdb :as l]
    [datalevin.storage :as s])
@@ -287,11 +288,14 @@
 
 (defn commit-writing-report!
   [db report ordered? path independent-scalar? fused? observe!]
-  (let [preparation txcommon/*batch-prepare*
+  (let [proof       (::txexec/staged-resolver-trace report)
+        staged?     (and proof (txexec/staged-resolver-trace? report))
+        report      (if proof (dissoc report ::txexec/staged-resolver-trace) report)
+        preparation txcommon/*batch-prepare*
         ;; Add-only native batches already select ordered index passes. Avoid
         ;; forcing eager encoding when the collector can freeze ordinary datoms.
         ordered? (and ordered? (nil? preparation))]
-    (when (and preparation (not fused?))
+    (when (and preparation (not fused?) (not staged?))
       ;; Scalar preparers already established this for every emitted datom.
       (when-not independent-scalar?
         (let [schema (i/schema (:store db))]
@@ -321,11 +325,11 @@
           (txcommon/stage-batch-datom! (:db-after report) datom))
         ;; The eager conditional put also drained preceding frozen writes.
         ;; Subsequent simple requests can read LMDB without rebuilding hashes.
-        (txcommon/discard-scalar-pending! preparation))))
-  (observe! path)
-  (if (identical? (:db-before report) db)
-    report
-    (assoc report :db-before db)))
+        (txcommon/discard-scalar-pending! preparation)))
+    (observe! path)
+    (if (identical? (:db-before report) db)
+      report
+      (assoc report :db-before db))))
 
 (defn commit-blind-insert!
   [db prepared tx-meta fuse-unique? observe!]
@@ -363,6 +367,7 @@
                            (db/->TxReport db after [] {} tx-meta)
                            {:stage?           false
                             :route?           true
+                            :retain-staging?  (some? txcommon/*batch-prepare*)
                             :owned-max-eid    (:max-eid db)
                             :request-shape    request-shape
                             :identity-upsert? identity-upsert?})

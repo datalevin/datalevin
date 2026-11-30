@@ -682,13 +682,23 @@
     (.clear ^TreeSortedSet (:avet db)))
   db)
 
+(defn staged-resolver-trace?
+  "Evidence from the completed attempt is valid only for its trace, resolver
+  indexes and preparation owner, up to the immediate staging/commit boundary."
+  [report]
+  (when-let [[trace db preparation] (::staged-resolver-trace report)]
+    (and (identical? trace (:tx-data report))
+         (identical? db (:db-after report))
+         (identical? preparation txcommon/*batch-prepare*)
+         (nil? (txcommon/scalar-pending-index)))))
+
 (defn stage-compiled-report!
-  "Populate the existing request-local EAV/AVE view from finalized logical datoms.
-  Queryable preparation uses this outside batch preparation; commit-only writer
-  callers retain the existing commit path's pending-state staging."
+  "Make the finalized datoms visible in the request-local EAV/AVE indexes.
+  A completed ordered attempt may already have staged this exact trace."
   ([report] (stage-compiled-report! report false))
   ([report preserve-overlays?]
-   (let [db (:db-after report)
-         db (if preserve-overlays? db (clear-tx-cache db))]
-     (doseq [datom (:tx-data report)] (txcommon/stage-batch-datom! db datom))
-     report)))
+   (when-not (staged-resolver-trace? report)
+     (let [db (:db-after report)]
+       (when-not preserve-overlays? (clear-tx-cache db))
+       (doseq [datom (:tx-data report)] (txcommon/stage-batch-datom! db datom))))
+   report))
