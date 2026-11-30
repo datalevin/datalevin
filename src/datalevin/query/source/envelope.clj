@@ -46,14 +46,6 @@
   columns)
 (defn- by-variable [columns] (into {} (map (juxt :variable identity)) columns))
 
-(defn- predicate-term! [term check!]
-  (check!)
-  (ensure! (and (vector? term) (= 2 (count term))))
-  (case (first term)
-    :var (ensure! (variable? (second term)))
-    :const (value/value-charge (second term) (fn [_] (check!)))
-    (fail! :query-source/invalid :planning)))
-
 (defn- pattern-types [request clauses check!]
   (reduce (fn [types clause]
             (if (= :pattern (:kind clause))
@@ -70,69 +62,108 @@
                       (map vector (:terms clause) (contract/pattern-columns (contract/pattern-source-info request clause) clause check!)))
               types)) {} clauses))
 
+(defn- source-symbol? [x] (and (symbol? x) (.startsWith (name x) "$")))
+
+(defn- region-descriptors!
+  [sources source-symbol primary descriptor! check!]
+  (ensure! (and (vector? sources) (<= 2 (count sources) 32)))
+  (let [by-symbol
+        (reduce (fn [by-symbol {:keys [symbol descriptor] :as entry}]
+                  (check!)
+                  (fields! entry #{:symbol :descriptor} #{})
+                  (ensure! (and (source-symbol? symbol) (not (contains? by-symbol symbol))))
+                  (when-not (identical? descriptor primary)
+                    (descriptor! descriptor check!)
+                    (ensure! (and (= (:source-instance-id primary) (:source-instance-id descriptor))
+                                  (= (:compute-context-id primary) (:compute-context-id descriptor)))))
+                  (assoc by-symbol symbol descriptor))
+                {} sources)]
+    (ensure! (identical? primary (get by-symbol source-symbol)))
+    by-symbol))
+
+(defn- pattern-vars!
+  [visible clause primary by-symbol check!]
+  (fields! clause #{:id :kind :terms} (if by-symbol #{:source-symbol} #{}))
+  (let [info (if by-symbol
+               (or (get by-symbol (:source-symbol clause)) (fail! :query-source/invalid :planning))
+               primary)
+        columns (contract/pattern-columns info clause check!)
+        terms (:terms clause)]
+    (reduce-kv (fn [visible i column]
+                 (let [[tag x] (nth terms i)]
+                   (case tag
+                     :var (conj visible x)
+                     ;; Constants may compare equal across numeric representations.
+                     :const (do (ensure! (not (value/disjoint-constant? (:type column) x check!)))
+                                visible)
+                     :ignore visible)))
+               visible columns)))
+
+(defn- predicate-vars!
+  [needed {:keys [operator semantics-version args] :as clause} descriptor check!]
+  (fields! clause #{:id :kind :operator :semantics-version :args} #{})
+  (when-not (and (#{:= :not= :< :<= :> :>= :like :not-like :like-any :in :not-in} operator)
+                 (= 1 semantics-version))
+    (fail! :query-source/unsupported :planning))
+  (ensure! (and (vector? args) (= 2 (count args))))
+  (when (= :like-any operator)
+    (ensure! (contains? (:datalevin.query.source/predicate-prefilters descriptor) :like-any)))
+  (reduce (fn [needed term]
+            (check!)
+            (ensure! (and (vector? term) (= 2 (count term))))
+            (let [[tag x] term]
+              (case tag
+                :var (do (ensure! (variable? x)) (conj needed x))
+                :const (do (value/value-charge x (fn [_] (check!))) needed)
+                (fail! :query-source/invalid :planning))))
+          needed args))
+
+(defn- request-clauses!
+  [{:keys [clauses available-inputs required-vars bindings source-descriptor]} by-symbol check!]
+  (columns! available-inputs check!)
+  (loop [i 0 ids #{} visible (into #{} (map :variable) available-inputs)
+         predicate-vars #{} pattern? false]
+    (if (< i (count clauses))
+      (let [clause (nth clauses i) id (:id clause)]
+        (check!)
+        (ensure! (and (nonnegative? id) (not (contains? ids id))))
+        (let [ids (conj ids id)]
+          (case (:kind clause)
+            :pattern (recur (inc i) ids (pattern-vars! visible clause source-descriptor by-symbol check!)
+                            predicate-vars true)
+            :predicate (recur (inc i) ids visible (predicate-vars! predicate-vars clause source-descriptor check!)
+                              pattern?)
+            (fail! :query-source/invalid :planning))))
+      (do
+        ;; A predicate can precede the pattern that supplies its variables.
+        (ensure! (and pattern? (set/subset? required-vars visible)
+                      (set/subset? predicate-vars visible)))
+        (doseq [[variable x] bindings]
+          (ensure! (contains? visible variable))
+          (value/value-charge x (fn [_] (check!))))))))
+
 (defn- request*!
   [runtime request descriptor!]
   (let [ctl (:control runtime) check! #(control/check-active! ctl)
-        {:keys [source-symbol source-descriptor region-id scope-id clauses bindings available-inputs
-                required-vars demand max-alternatives]} request]
+        {:keys [source-symbol source-descriptor features clauses bindings required-vars]} request]
     (check!)
     (fields! request request-fields #{})
     (ensure! (and (= 2 (:spi-version request)) (identical? ctl (:control request))
                   (= (:query-id runtime) (:query-id request)) (= (control/limits ctl) (:limits request))
                   (#{:snapshot :statement :best-effort} (:consistency request))
-                  (set? (:features request)) (every? keyword? (:features request))
-                  (symbol? source-symbol) (.startsWith (name source-symbol) "$")
-                  (nonnegative? region-id) (= scope-id (get-in source-descriptor [:scope :id]))
-                  (vector? clauses) (seq clauses) (value/plain-map? bindings)
-                  (every? variable? (keys bindings)) (set? required-vars) (every? variable? required-vars)
-                  (positive? max-alternatives)
-                  (= {:quality :exact :ordering [] :offset 0 :limit nil} demand)))
+                  (set? features) (every? keyword? features)))
+    (ensure! (and (source-symbol? source-symbol) (nonnegative? (:region-id request))
+                  (= (:scope-id request) (get-in source-descriptor [:scope :id]))
+                  (positive? (:max-alternatives request))
+                  (= {:quality :exact :ordering [] :offset 0 :limit nil} (:demand request))))
+    (ensure! (and (vector? clauses) (pos? (count clauses))
+                  (value/plain-map? bindings) (set? required-vars)))
     (descriptor! source-descriptor check!)
-    (ensure! (and (set/subset? (:features request) (:features source-descriptor))
-                  (set/subset? (:required-features source-descriptor) (:features request))))
-    (when-let [sources (:datalevin.query.source/region-sources request)]
-      (ensure! (and (vector? sources) (<= 2 (count sources) 32)
-                    (= (count sources) (count (set (map :symbol sources))))))
-      (doseq [{:keys [symbol descriptor] :as entry} sources]
-        (fields! entry #{:symbol :descriptor} #{})
-        (ensure! (and (symbol? symbol) (.startsWith (name symbol) "$")))
-        (descriptor! descriptor check!)
-        (ensure! (= (select-keys source-descriptor [:source-instance-id :compute-context-id])
-                    (select-keys descriptor [:source-instance-id :compute-context-id]))))
-      (ensure! (identical? source-descriptor
-                          (some #(when (= source-symbol (:symbol %)) (:descriptor %)) sources))))
-    (columns! available-inputs check!)
-    (ensure! (and (every? #(nonnegative? (:id %)) clauses)
-                  (= (count clauses) (count (set (map :id clauses))))))
-    (doseq [clause clauses]
-      (check!)
-      (case (:kind clause)
-        :pattern
-        (do (fields! clause #{:id :kind :terms} (if (:datalevin.query.source/region-sources request) #{:source-symbol} #{}))
-            (doseq [[term column] (map vector (:terms clause)
-                                      (contract/pattern-columns (contract/pattern-source-info request clause) clause check!))]
-              (when (= :const (first term))
-                ;; A constant is a predicate operand, not a provider output.
-                ;; Numeric/sequence representations can compare equal without
-                ;; satisfying the declared representation of returned facts.
-                (ensure! (not (value/disjoint-constant? (:type column) (second term) check!))))))
-        :predicate
-        (do (fields! clause #{:id :kind :operator :semantics-version :args} #{})
-            (when-not (and (#{:= :not= :< :<= :> :>= :like :not-like :like-any :in :not-in} (:operator clause))
-                           (= 1 (:semantics-version clause)))
-              (fail! :query-source/unsupported :planning))
-            (ensure! (and (vector? (:args clause)) (= 2 (count (:args clause)))))
-            (when (= :like-any (:operator clause))
-              (ensure! (contains? (:datalevin.query.source/predicate-prefilters source-descriptor) :like-any)))
-            (doseq [term (:args clause)] (predicate-term! term check!)))
-        (fail! :query-source/invalid :planning)))
-    (doseq [x (vals bindings)] (value/value-charge x (fn [_] (check!))))
-    (let [visible (into (set (map :variable available-inputs)) (mapcat contract/variables)
-                        (filter #(= :pattern (:kind %)) clauses))]
-      (ensure! (and (some #(= :pattern (:kind %)) clauses)
-                    (set/subset? (set (keys bindings)) visible)
-                    (set/subset? required-vars visible)))
-      (doseq [clause clauses] (ensure! (set/subset? (contract/variables clause) visible))))
+    (ensure! (and (set/subset? features (:features source-descriptor))
+                  (set/subset? (:required-features source-descriptor) features)))
+    (let [by-symbol (when-let [sources (:datalevin.query.source/region-sources request)]
+                      (region-descriptors! sources source-symbol source-descriptor descriptor! check!))]
+      (request-clauses! request by-symbol check!))
     request))
 
 (defn request!

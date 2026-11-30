@@ -22,6 +22,7 @@
             [datalevin.txlog.append :as append])
   (:import [datalevin.lmdb DatomKVTxData KVTxData]
            [datalevin.kv.encoding StorageRows]
+           [clojure.lang Var]
            [org.eclipse.collections.impl.list.mutable FastList]
            [java.util.concurrent.atomic AtomicBoolean]
            [java.util ArrayList Arrays]))
@@ -50,6 +51,13 @@
 (defn- submit! [collector request]
   (try (batch/submit! collector request)
        (catch Throwable t (throw (public-error t)))))
+
+(defn- frame-bindings [frame]
+  (let [owner (Var/getThreadBindingFrame)]
+    (try
+      (Var/resetThreadBindingFrame frame)
+      (get-thread-bindings)
+      (finally (Var/resetThreadBindingFrame owner)))))
 
 (defn- caller-context []
   (let [before cpp/*before-write-commit-fn*
@@ -267,7 +275,10 @@
                         (let [result (volatile! nil) completed? (volatile! false)
                               aborted? (volatile! false)
                               submitter (Thread/currentThread)
-                              bindings (get-thread-bindings)
+                              ;; The blocking submitter keeps its frame alive.
+                              ;; Only foreign owners need a binding map and
+                              ;; thread-local boxes for dynamic set!.
+                              frame (Var/getThreadBindingFrame)
                               run (fn [tx]
                                     (vreset! result (body tx))
                                     (vreset! completed? true)
@@ -275,7 +286,7 @@
                           (try (public/run-body c (fn [tx]
                                                    (if (identical? submitter (Thread/currentThread))
                                                      (run tx)
-                                                     (with-bindings bindings (run tx))))
+                                                     (with-bindings (frame-bindings frame) (run tx))))
                                                 (assoc opts :ready? true
                                                        :context (assoc (merge (:context opts) (caller-context))
                                                                        ;; Explicit bodies can abort after arbitrary

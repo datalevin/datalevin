@@ -149,7 +149,7 @@
   l/ITransactionRollback
   (transaction-states [_] rollback-states)
   (enlist-transaction-state! [_ identity state]
-    (when-not rollback-states (set! rollback-states (IdentityHashMap.)))
+    (when-not rollback-states (set! rollback-states (IdentityHashMap. (int 2))))
     (.putIfAbsent rollback-states identity state)
     nil)
   (commit-transaction-state! [_]
@@ -387,7 +387,9 @@
                       (when before-commit
                         (before-commit wdb {:operation :close-transact-kv}))
                       (close-resolution-cursor! wtxn)
-                      (.commit txn)
+                      (if-let [boundary (l/transaction-commit-boundary wtxn)]
+                        (l/commit-with-publication! boundary #(.commit txn))
+                        (.commit txn))
                       (l/commit-transaction-state! wtxn)
                       (catch Util$MapFullException _
                         (close-resolution-cursor! wtxn)

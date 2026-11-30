@@ -963,6 +963,14 @@
 
 (declare schedule-for release-batch-charges!)
 
+(defn- sealed-batch
+  ^Batch [^Collector collector ^FastList descriptors ^long bytes ^long cutoff]
+  (let [taken (.size descriptors)]
+    (->Batch (.getAndIncrement ^AtomicLong (.next-id collector))
+             descriptors nil bytes cutoff (schedule-for taken)
+             (AtomicLong. 0) (AtomicBoolean. false)
+             (volatile! nil) collector taken taken false)))
+
 (defn- take-prefix!
   "Gather the bounded FIFO prefix and its cutoff while expiring queued deadlines.
   Stop at a boundary once no unvisited queue entries have deadlines.
@@ -1003,10 +1011,7 @@
                        remaining-deadlines))))
         (let [taken (.size descriptors)]
           (when (and (pos? taken) (nil? @(.result own)))
-            (let [batch (->Batch (.getAndIncrement ^AtomicLong (.next-id collector))
-                                descriptors nil bytes cutoff (schedule-for taken)
-                                (AtomicLong. 0) (AtomicBoolean. false)
-                                (volatile! nil) collector taken taken false)]
+            (let [batch (sealed-batch collector descriptors bytes cutoff)]
               (try
                 (dotimes [_ taken]
                   (let [^Descriptor descriptor (.peek queue)]
@@ -1396,7 +1401,8 @@
   [^Collector collector ^Batch batch]
   (try
     (phase/phase! :batch-sealed batch)
-    (publish-active-batch! collector batch)
+    (when-not (identical? batch @(.active-batch collector))
+      (publish-active-batch! collector batch))
     (execute-batch! batch)
     (catch Throwable t
       ;; Sealed storage initialization/observation may fail before execution's
@@ -1533,9 +1539,9 @@
 
   Publication and election are a single coordination step, so a terminal fence
   can neither strand an already published request nor let it activate a batch
-  in a runtime that is no longer serving. Returns true when this caller owns the
-  single active batch slot."
-  [^Collector collector ^Descriptor descriptor]
+  in a runtime that is no longer serving. An idle, untimed request can seal
+  directly. Otherwise return true if this caller must seal the queued prefix."
+  [^Collector collector ^Descriptor descriptor seal-idle?]
   (let [^ReentrantLock lock (.lock collector)]
     ;; Ready publishers may take a free lock immediately. Selection uses fair
     ;; acquisition, so it cannot cut ahead of publishers already waiting. This
@@ -1544,18 +1550,33 @@
     (try
       (when-not (.get ^AtomicBoolean (.serving collector))
         (throw (fenced-error collector)))
-      (.add ^ConcurrentLinkedQueue (.ready collector) descriptor)
-      (.incrementAndGet ^AtomicInteger (.queued collector))
-      (when (pos? (.deadline-nanos descriptor))
-        (.incrementAndGet ^AtomicInteger (.queued-deadlines collector)))
-      ;; Emit at the enqueue point, under the same coordination that fixes FIFO,
-      ;; so a trace observer records the real publication order.
-      (phase/phase! :ready-published descriptor)
-      ;; The queue head owns the next election. A returning writer may publish
-      ;; before a woken head runs, but cannot seal a smaller batch ahead of it.
-      (and (identical? descriptor
-                       (.peek ^ConcurrentLinkedQueue (.ready collector)))
-           (.compareAndSet ^AtomicBoolean (.active collector) false true))
+      (let [^ConcurrentLinkedQueue queue (.ready collector)
+            ^AtomicBoolean active (.active collector)]
+        (if (and seal-idle? (not (.get active)) (.isEmpty queue)
+                 (zero? (.deadline-nanos descriptor))
+                 (or (not (pos? (.collection-delay-nanos collector)))
+                     (== 1 (.batch-limit collector)))
+                 ;; Queue observers rely on the actual enqueue/selection seam.
+                 (not (phase/observed?)))
+          (let [descriptors (FastList. (int 1))
+                _ (.add descriptors descriptor)
+                batch (sealed-batch collector descriptors (.allowance descriptor) 0)]
+            ;; The carrier is complete before transferring ownership. Native
+            ;; preparation can still grow it if another caller publishes.
+            (claim-flag! descriptor selected-bit)
+            (.set active true)
+            (vreset! ^clojure.lang.IDeref (.active-batch collector) batch)
+            batch)
+          (do
+            (.add queue descriptor)
+            (.incrementAndGet ^AtomicInteger (.queued collector))
+            (when (pos? (.deadline-nanos descriptor))
+              (.incrementAndGet ^AtomicInteger (.queued-deadlines collector)))
+            ;; Emit under coordination to expose the real publication order.
+            (phase/phase! :ready-published descriptor)
+            ;; A returning writer cannot cut ahead of a woken queue head.
+            (and (identical? descriptor (.peek queue))
+                 (.compareAndSet active false true)))))
       (finally (.unlock lock)))))
 
 (defn- collect-idle-burst!
@@ -1644,9 +1665,13 @@
         ;; environment instead.
         (when (.isInterrupted (Thread/currentThread))
           (throw (interrupted-error)))
-        (when (publish-and-elect! collector descriptor)
-          (collect-idle-burst! collector deadline)
-          (lead! collector descriptor))
+        (let [election (publish-and-elect! collector descriptor true)]
+          (cond
+            (identical? true election)
+            (do (collect-idle-burst! collector deadline)
+                (lead! collector descriptor))
+
+            election (run-sealed-batch! collector election)))
         ;; Completed callers need no waiter state or interrupt loop.
         (if (some? @(.result descriptor))
           (result! (.result descriptor))

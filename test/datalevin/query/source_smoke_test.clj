@@ -86,6 +86,30 @@
     (is (= #{[1 2] [2 2] [3 1]} (d/q q s)))
     (is (= 2 (count (filter #{:close-session} (events s)))))))
 
+(deftest grouped-query-admits-context-and-binds-source-aliases-by-position
+  (let [s (pair-source row-info [[1 "a"] [2 "a"] [3 "b"]])
+        inner '[:find (count ?id) ?v :in $left $right :where
+                [$left ?id :row/value ?v] [$right ?id :row/value ?v]]
+        inner-map '{:find [(count ?id) ?v] :in [$left $right]
+                    :where [[$left ?id :row/value ?v] [$right ?id :row/value ?v]]}
+        query (fn [form outputs]
+                [:find '?name :in '$s :timeout 30000 :where
+                 [(list 'q form '$s '$s) [outputs]]])]
+    (doseq [form [(conj inner :timeout [60000] :query-source {:limits {}})
+                  (assoc inner-map :timeout [[60000]] :query-source {:limits {}})]]
+      (is (= #{["a"] ["b"]} (d/q (query form '[?n ?name]) s))))
+    (reset! (:events s) [])
+    (doseq [[form outputs category phase]
+            [[(conj inner :query-source {} {}) '[?n ?name] :query-source/invalid :context]
+             [(assoc inner-map :query-source [{}]) '[?n ?name] :query-source/invalid :context]
+             [(conj inner :timeout "invalid") '[?n ?name] :query-source/invalid :syntax]
+             [(assoc inner-map :timeout 1000) '[?n ?name] :query-source/unsupported :planning]
+             [inner '[?name ?name] :query-source/unsupported :planning]]]
+      (is (= {:error category :phase phase}
+             (try (d/q (query form outputs) s) nil
+                  (catch clojure.lang.ExceptionInfo e (select-keys (ex-data e) [:error :phase]))))))
+    (is (empty? (filter #{:acquire} (events s))))))
+
 (defn- priced-facts [info facts scan-rows lookup-rows]
   (let [s (fake/source info facts {:mode :both})]
     (reify source/IQuerySource

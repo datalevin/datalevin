@@ -2,6 +2,7 @@
   "Choose a direction and a placement for a single equality between two sites."
   (:require [clojure.set :as set]
             [datalevin.parser :as parser]
+            [datalevin.query.source :as source]
             [datalevin.query.source.contract :as contract]
             [datalevin.query.source.control :as control]
             [datalevin.query.source.diagnostics :as diagnostics]
@@ -106,22 +107,28 @@
                           (assoc p :reference-key (when reference? k) :exports exports :find elements :with (if reduction? (vec (sort with)) [])
                                  :existence? (and (= [k] exports) (not reduction?))))) parts)}))))
 
-(defn- plan! [runtime p k id domain]
+(defn- unrestricted-plan! [runtime p]
   (let [group (:group p) entries (:entries group)
         columns (mapv (fn [{:keys [kind variable]}]
                         {:variable variable :type (cond (= (:reference-key p) variable) :long (= :aggregate kind) :data :else ((:types p) variable))
                          :nullable? false}) (:find p))
         parsed (parser/map->Query {:qfind (parser/->FindRel (mapv parser/->Variable (:exports p)))})
-        pred {:id id :kind :predicate :operator :in :semantics-version 1 :args [[:var k] [:const domain]]}
         request (merge (:request group)
                   {:mode :relational :semantics-version 1 :bindings {} :find (:find p) :with (:with p)
                    :columns columns :sources (mapv #(select-keys % [:symbol :descriptor]) entries)
-                   :clauses (cond-> (into (:patterns p) (:filters p)) domain (conj pred))}
-                  (when domain {:datalevin.query.source/fanout-key k})
-                  (when (:reference-key p) {:datalevin.query.source/integer-reference-key k})
-                  (when (seq (:calculations p)) {:datalevin.query.source/decimal-expressions (:calculations p)})
-                  (when (and domain (:existence? p)) {:datalevin.query.source/existence-key k}))]
+                   :clauses (into (:patterns p) (:filters p))}
+                  (when-let [k (:reference-key p)] {:datalevin.query.source/integer-reference-key k})
+                  (when (seq (:calculations p)) {:datalevin.query.source/decimal-expressions (:calculations p)}))]
     (relational/local-plan! runtime group (:source (first entries)) request parsed)))
+
+(defn- restricted-plan! [runtime plain existence? key id domain]
+  (let [{:keys [group request parsed]} plain
+        pred {:id id :kind :predicate :operator :in :semantics-version 1
+              :args [[:var key] [:const domain]]}
+        request (cond-> (assoc request :clauses (conj (:clauses request) pred)
+                               :datalevin.query.source/fanout-key key)
+                  existence? (assoc :datalevin.query.source/existence-key key))]
+    (relational/local-plan! runtime group (get-in group [:entries 0 :source]) request parsed)))
 
 (defn transfer-cost
   "Price a placement using cardinality or projected serial exchanges, returned
@@ -180,7 +187,9 @@
 (defn- restricted-rows! [runtime target key id chunks first-plan read!]
   (into [] (mapcat (fn [chunk initial?]
                      (control/check-active! (:control runtime))
-                     (let [plan (if initial? first-plan (plan! runtime target key id (vec chunk)))]
+                     (let [plan (if initial?
+                                  first-plan
+                                  (restricted-plan! runtime (:plain target) (:existence? target) key id (vec chunk)))]
                        (if plan (read! plan nil)
                          ;; A provider can decline a subsequent membership predicate.
                          (let [domain (set chunk)
@@ -267,10 +276,11 @@
         ;; optional probe over the actual domain. Every key still runs once.
         chunks (partition-all cap (sort-by (juxt hash identity) domain))
         first-batch (some-> (first chunks) vec)
-        probe (when (and first-batch (:bound target)) (plan! runtime target key id first-batch))
+        probe (when (and first-batch (:bound target))
+                (restricted-plan! runtime plain (:existence? target) key id first-batch))
         keys (when (and probe hint) (vec (take 256 first-batch)))
         small (when keys (if (= (count first-batch) (count keys)) probe
-                           (plan! runtime target key id keys)))
+                           (restricted-plan! runtime plain (:existence? target) key id keys)))
         sample (when small (estimate session small))
         decision (cond (empty? domain) {:mode :empty}
                        (nil? probe) {:mode :independent}
@@ -351,41 +361,61 @@
                                    (if (:existence? target) "key-existence" "costed-key-restriction"))])
      :operators []}))
 
+(defn- site-join-query? [{:keys [regions sites rules parsed]}]
+  (and (= 1 (count regions)) (empty? sites) (empty? rules)
+       (instance? FindRel (:qfind parsed)) (empty? (:qhaving parsed))
+       (<= 1 (count (:patterns (first regions))) 32)
+       (<= (count (:qwhere parsed)) 48)))
+
+(defn- site-join-sources? [groups input]
+  (let [[a b] groups
+        n (+ (count (:entries a)) (count (:entries b)))]
+    (and (<= 2 n 12) (= n (count (:entries input)))
+         (every? (fn [{:keys [entries]}]
+                   (and (every? #(pos-int? (get-in % [:descriptor :datalevin.query.source/integer-domain-limit]))
+                                entries)
+                        (satisfies? source/IRelationalQuerySource (:source (first entries)))))
+                 groups))))
+
+(defn- negotiate-plans! [runtime {:keys [parts key type next-id]}]
+  ;; Either direction needs unrestricted plans from both sites.
+  (let [[a b] parts]
+    (when-let [left (unrestricted-plan! runtime a)]
+      (when-let [right (unrestricted-plan! runtime b)]
+        (let [example [(if (= :long type) 0 "")]
+              plain [left right]
+              bound (mapv #(restricted-plan! runtime %1 (:existence? %2) key next-id example) plain parts)]
+          (when (some some? bound)
+            [plain bound]))))))
+
 (defn try-plan! [runtime {:keys [compiled prepared] :as compilation} input execute? join! finish! fallback!]
-  (let [groups (:groups prepared) parsed (:parsed compiled) root (first (:regions compiled))
-        entries (mapcat :entries groups)
-        planning (:planning prepared)]
-    (when (and (or (empty? (:native-extrema prepared))
+  (let [{:keys [groups native-extrema planning]} prepared
+        parsed (:parsed compiled)]
+    (when (and (= 2 (count groups))
+               (empty? (:columns input)) (= 1 (count (get-in input [:relation :tuples])))
+               (nil? *math-context*) (empty? (:ignore-nil-extrema prepared))
+               (site-join-query? compiled)
+               (or (empty? native-extrema)
                    (and (= :elapsed (:cost-model planning)) (pos? (long (:estimate-max-requests planning)))
                         (pos? (long (:estimate-budget-ms planning)))))
-               (= 2 (count groups)) (<= 2 (count entries) 12)
-               (= (count entries) (count (:entries input)))
-               (every? #(pos-int? (get-in % [:descriptor :datalevin.query.source/integer-domain-limit])) entries)
-               (= 1 (count (:regions compiled))) (empty? (:sites compiled)) (empty? (:rules compiled))
-               (empty? (:columns input)) (= 1 (count (get-in input [:relation :tuples])))
-               (<= 1 (count (:patterns root)) 32) (<= (count (:qwhere parsed)) 48)
-               (instance? FindRel (:qfind parsed)) (empty? (:qhaving parsed)) (nil? *math-context*)
-               (empty? (:ignore-nil-extrema prepared)))
-      (when-let [{:keys [key type parts next-id] :as shape} (layout compiled groups (:native-extrema prepared))]
+               (site-join-sources? groups input))
+      (when-let [{:keys [type parts] :as shape} (layout compiled groups native-extrema)]
         (charge! runtime (+ 8192 (* 2048 (count (:qwhere parsed)))))
-        (let [plain (mapv #(plan! runtime % key next-id nil) parts)
-              example [(if (= :long type) 0 "")]
-              bound (mapv #(plan! runtime % key next-id example) parts)]
-          (when (and (every? some? plain) (some some? bound))
-            (let [sessions (session/acquire! runtime prepared)
-                  ordering (when (:native? shape) (extrema/prepare! runtime compilation sessions))
-                  estimate (relational/estimator runtime planning)
-                  estimates (mapv estimate sessions plain)
-                  per-key (if (:native? shape) [nil nil] (mapv estimate sessions bound))
-                  i (or (:driver-index shape) (driver-index parts type estimates per-key bound planning))
-                  sites (mapv (fn [p s a b h k] (assoc p :session s :plain a :bound b :hint h :per-key k))
-                              parts sessions plain bound estimates per-key)
-                  driver (sites i) target (assoc (sites (- 1 (long i))) :ordinary-fallback? (:native? shape))
-                  skip-driver? (and (:native? shape) (prefer-ordinary-start? driver target type planning))
-                  result (cond skip-driver? {:mode :ordinary :reason :filtered-receiver-transfer}
-                               execute? (execute-join! runtime (assoc shape :ordering ordering) parsed
-                                                      driver target planning estimate join! finish!))]
-              (when (:diagnostics runtime) (describe! runtime sites driver target result))
-              (if (= :ordinary (:mode result))
-                {:result (fallback! sessions (estimate))}
-                (or result {:result nil})))))))))
+        (when-let [[plain bound] (negotiate-plans! runtime shape)]
+          (let [sessions (session/acquire! runtime prepared)
+                ordering (when (:native? shape) (extrema/prepare! runtime compilation sessions))
+                estimate (relational/estimator runtime planning)
+                estimates (mapv estimate sessions plain)
+                per-key (if (:native? shape) [nil nil] (mapv estimate sessions bound))
+                i (or (:driver-index shape) (driver-index parts type estimates per-key bound planning))
+                sites (mapv (fn [p s a b h k] (assoc p :session s :plain a :bound b :hint h :per-key k))
+                            parts sessions plain bound estimates per-key)
+                driver (sites i) target (assoc (sites (- 1 (long i))) :ordinary-fallback? (:native? shape))
+                skip-driver? (and (:native? shape) (prefer-ordinary-start? driver target type planning))
+                result (cond skip-driver? {:mode :ordinary :reason :filtered-receiver-transfer}
+                             execute? (execute-join! runtime (assoc shape :ordering ordering) parsed
+                                                    driver target planning estimate join! finish!))]
+            (when (:diagnostics runtime) (describe! runtime sites driver target result))
+            (if (= :ordinary (:mode result))
+              {:result (fallback! sessions (estimate))}
+              (or result {:result nil}))))))))

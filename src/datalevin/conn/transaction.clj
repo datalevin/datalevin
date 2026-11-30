@@ -94,6 +94,7 @@
                 result)
               (catch Throwable t
                 (when-not nested? (abort-open-datalog-transaction! store t))
+                (when-not nested? (cache/invalidate-remote-cache! store))
                 (l/throw-explicit-transaction-failure! @watchdog t))
               (finally (l/cancel-explicit-transaction-watchdog! @watchdog)))]
         (reset! conn (publish-remote-db before @final-db store @info))
@@ -120,8 +121,13 @@
                 after ^DB @tx
                 after-store (.-store after)
                 writer-view? (and (instance? Store after-store)
-                                  (identical? writer (.-lmdb ^Store after-store)))]
-            [result (if writer-view? after initial)
+                                  (identical? writer (.-lmdb ^Store after-store)))
+                ^DB final-db (if writer-view? after initial)]
+            ;; Raw imports can advance the Store without producing a report.
+            (when (and (not owned?)
+                       (> (long (i/max-tx (.-store final-db))) (.-max-tx final-db)))
+              (cache/refresh-cache (.-store final-db)))
+            [result final-db
              (and writer-view? (> (.-max-tx after) (.-max-tx ^DB initial)))]))]
     (reset! conn (publish-local-db before final-db wrote? kv))
     result))
@@ -131,17 +137,12 @@
   (let [timeout-option (l/explicit-transaction-timeout-option opts)]
     (locking conn
       (let [before ^DB @conn
-            store (.-store before)
-            disabled? (db/cache-disabled? store)]
-        (db/disable-cache store)
-        (try
-          (if (instance? DatalogStore store)
-            (remote-transaction! conn before
-                                 (l/explicit-transaction-timeout-ms-from-option timeout-option)
-                                 body)
-            (local-transaction! conn before timeout-option body))
-          (finally
-            (when-not disabled? (db/enable-cache (.-store ^DB @conn)))))))))
+            store (.-store before)]
+        (if (instance? DatalogStore store)
+          (remote-transaction! conn before
+                               (l/explicit-transaction-timeout-ms-from-option timeout-option)
+                               body)
+          (local-transaction! conn before timeout-option body))))))
 
 (defmacro ^:no-doc with-compatibility-transaction
   "Run a compatibility transaction and return its body's result after publication."

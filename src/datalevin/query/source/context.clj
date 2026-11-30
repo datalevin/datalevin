@@ -71,15 +71,35 @@
           :else                     (min (long timeout/*deadline*)
                                          (long local)))))
 
+(defn- options!
+  [options]
+  (let [options (or options {})]
+    (when-not (value/plain-map? options)
+      (fail! :query-source/invalid :context))
+    options))
+
+(defn grouped-query-map!
+  "Read a grouped query already charged to the parent. Its context can only
+  constrain admission, so it needs neither a child control nor a deadline."
+  [runtime form]
+  (let [vector-form? (vector? form)
+        ;; A custom value supplied its own charge, even if it looks like syntax.
+        _ (when (value/custom-value? form) (header! runtime form))
+        qm (if vector-form? (parser/query->map form) form)
+        options (:query-source qm)
+        timeout (:timeout qm)]
+    (when (and vector-form? (next options)) (fail! :query-source/invalid :context))
+    (cond-> qm
+      (some? options) (assoc :query-source (options! (if vector-form? (first options) options)))
+      (some? timeout) (assoc :timeout (timeout! runtime (if vector-form? (first timeout) timeout))))))
+
 (defn read!
   "Read a bounded invocation header without copying query constants or input
   values. The caller still owns this syntax; limits are validated on control
   creation and complete context validation precedes provider callbacks."
   [runtime query options]
   (let [header    (header! runtime query)
-        options   (or (if (nil? options) (:query-source header) options) {})
-        _         (when-not (value/plain-map? options)
-                  (fail! :query-source/invalid :context))
+        options   (options! (if (nil? options) (:query-source header) options))
         millis    (timeout! runtime (:timeout header))
         inherited (timeout/time-left)
         duration  (cond (nil? millis)    inherited

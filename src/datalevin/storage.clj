@@ -92,7 +92,7 @@
    [datalevin.validate :as vld]
    [datalevin.vector :as v])
   (:import
-   [java.util List Collection HashMap LinkedHashMap HashSet IdentityHashMap UUID Objects]
+   [java.util List Collection HashMap LinkedHashMap HashSet IdentityHashMap UUID Objects Arrays]
    [datalevin.utl QueryKey QueryKey$KeyMap]
    [java.util.concurrent TimeUnit ScheduledExecutorService ConcurrentHashMap ScheduledFuture]
    [java.util.concurrent.locks ReentrantReadWriteLock]
@@ -1704,6 +1704,23 @@
 (def ^:private ^:const vi-jobs-slot 5)
 (def ^:private ^:const em-jobs-slot 6)
 (def ^:private ^:const id-jobs-slot 7)
+(def ^:private ^:const em-candidates-slot 8)
+(def ^:private ^:const ft-deletes-slot 9)
+(def ^:private ^:const vi-deletes-slot 10)
+
+(deftype ^:private PendingTextOp [^Datom datom op])
+
+(def ^:private ^:const recent-attr-slot 0)
+(def ^:private ^:const recent-info-slot 1)
+(def ^:private ^:const attr-infos-slot 2)
+(def ^:private ^:const work-slot 3)
+(def ^:private ^:const giants-slot 4)
+
+(defn- index-work! ^objects [^objects state]
+  (or (aget state work-slot)
+      (let [work (object-array (inc vi-deletes-slot))]
+        (aset state work-slot work)
+        work)))
 
 (defn- add-index-work!
   "Allocate a transaction's secondary-index list only on its first item."
@@ -1722,16 +1739,19 @@
         {})))
 
 (defn- collect-fulltext
-  [^Store store work domains text ref job-op op]
+  [^Store store state domains text ref job-op op candidate]
   (when-not (str/blank? text)
     (doseq [domain domains]
-      (if (si/async-indexing? (search-domain-config store domain))
-        (add-index-work! work ft-jobs-slot {:type :fulltext
-                                          :domain domain
-                                          :op job-op
-                                          :ref ref
-                                          :value text})
-        (add-index-work! work ft-ds-slot [[domain] op])))))
+      (let [^objects work (index-work! state)]
+        (if (si/async-indexing? (search-domain-config store domain))
+          (let [job {:type :fulltext :domain domain :op job-op :ref ref :value text}]
+            (add-index-work! work ft-jobs-slot
+                             (if candidate (PendingTextOp. candidate job) job)))
+          (let [op [[domain] op]]
+            (add-index-work! work ft-ds-slot
+                             (if candidate (PendingTextOp. candidate op) op))
+            (when (identical? :delete job-op)
+              (aset work ft-deletes-slot true))))))))
 
 (defn embedding-domain-config
   [^Store store domain]
@@ -1740,6 +1760,23 @@
 (defn- async-embedding-domain?
   [^Store store domain]
   (si/async-indexing? (embedding-domain-config store domain)))
+
+(defn- collect-embedding-work
+  [store state domains ^Datom datom ref added? ^IdentityHashMap embedding-plan candidate]
+  (let [^HashMap vectors (when embedding-plan (.get embedding-plan datom))]
+    (doseq [domain domains]
+      (if (async-embedding-domain? store domain)
+        (let [job {:type :embedding :domain domain
+                   :op (if added? :add :delete) :ref ref :value (.-v datom)}]
+          (add-index-work! (index-work! state) em-jobs-slot
+                           (if candidate (PendingTextOp. candidate job) job)))
+        (let [vec-data (when vectors (.get vectors domain))]
+          ;; Pending synchronous additions receive their vectors after the KV
+          ;; loop has established cancellations and physical document refs.
+          (when (or candidate vec-data (not added?))
+            (let [op [domain (if added? [:a [ref vec-data]] [:d ref])]]
+              (add-index-work! (index-work! state) em-ds-slot
+                               (if candidate (PendingTextOp. candidate op) op)))))))))
 
 (defn- vector-domain-config
   [^Store store domain]
@@ -1777,8 +1814,8 @@
                  {} (store-idoc-indices store)))))
 
 (defn- collect-idoc
-  [^Store store work domain op]
-  (add-index-work! work
+  [^Store store state domain op]
+  (add-index-work! (index-work! state)
                    (if (async-idoc-domain? store domain)
                      id-jobs-slot id-ds-slot)
                    [domain op]))
@@ -2396,6 +2433,44 @@
     {:embedding-plan (prepare-embedding-plan store additions embedding-skips)
      :embedding-skips embedding-skips}))
 
+(defn- resolve-pending-text-op
+  [^PendingTextOp pending ^IdentityHashMap plan ^IdentityHashMap skips embedding?]
+  (let [datom (.-datom pending)
+        op    (.-op pending)]
+    (when-not (and skips (.containsKey skips datom))
+      (if (and embedding? (d/datom-added datom))
+        (let [[domain [_ [ref]]] op
+              ^HashMap vectors (when plan (.get plan datom))]
+          (when-let [vec-data (when vectors (.get vectors domain))]
+            [domain [:a [ref vec-data]]]))
+        op))))
+
+(defn- finish-embedding-work!
+  [store ^objects work]
+  (when-let [candidates (aget work em-candidates-slot)]
+    (let [{:keys [embedding-plan embedding-skips]}
+          (prepare-secondary-index-plan store candidates)]
+      ;; Pending entries occupy their eventual positions among other index
+      ;; work, including fulltext work for unrelated attributes.
+      (doseq [slot [ft-ds-slot ft-jobs-slot em-ds-slot em-jobs-slot]]
+        (when-let [^FastList pending (aget work (int slot))]
+          (let [resolved (FastList. (.size pending))
+                embedding? (= slot em-ds-slot)
+                recheck-deletes? (and (= slot ft-ds-slot)
+                                      embedding-skips
+                                      (aget work ft-deletes-slot))]
+            (when recheck-deletes?
+              (aset work ft-deletes-slot nil))
+            (doseq [op pending]
+              (when-let [op (if (instance? PendingTextOp op)
+                              (resolve-pending-text-op
+                                op embedding-plan embedding-skips embedding?)
+                              op)]
+                (when (and recheck-deletes? (not (indexing/index-add? (peek op))))
+                  (aset work ft-deletes-slot true))
+                (.add resolved op)))
+            (aset work (int slot) (when-not (.isEmpty resolved) resolved))))))))
+
 (defn- buffered-datom-value?
   [value]
   ;; Mutable values and giants retain their eager encoding/native lookup scope.
@@ -2825,6 +2900,11 @@
        (enqueue-secondary-index-work! store))
      (if return-modified-ms? modified-ms res))))
 
+(defn ^:no-doc load-prepared-datoms!
+  "Commit resolved datoms and discover embedding work during KV preparation."
+  [^Store store datoms commit-opts]
+  (load-datoms-with-plan! store datoms ::discover-embedding commit-opts))
+
 (defn- load-datoms-with-tuples!
   [^Store store datoms]
   (let [lmdb (.-lmdb store)
@@ -2875,20 +2955,34 @@
          (conjv (:db.vec/domains props) (v/attr-domain attr)))])))
 
 (defn- write-attr-info
-  [^Store store ^HashMap attr-infos attr value insert?]
-  (or (.get attr-infos attr)
-      (let [^objects info (make-write-attr-info store attr value insert?)]
-        (when (aget info 0) (.put attr-infos attr info))
-        info)))
+  [^Store store ^objects cache attr value insert?]
+  (if-let [^HashMap infos (aget cache attr-infos-slot)]
+    (or (.get infos attr)
+        (let [^objects info (make-write-attr-info store attr value insert?)]
+          (when (aget info 0) (.put infos attr info))
+          info))
+    (let [recent (aget cache recent-info-slot)]
+      (if (and recent (= attr (aget cache recent-attr-slot)))
+        recent
+        (let [^objects info (make-write-attr-info store attr value insert?)]
+          (when (aget info 0)
+            (if recent
+              (let [infos (HashMap.)]
+                (.put infos (aget cache recent-attr-slot) recent)
+                (.put infos attr info)
+                (aset cache attr-infos-slot infos))
+              (do (aset cache recent-attr-slot attr)
+                  (aset cache recent-info-slot info))))
+          info)))))
 
 (defn- giant-datom-key
-  [e a v]
+  [^long e a v]
   (if (bytes? v) [e a ::bytes (ByteBuffer/wrap ^bytes v)] [e a v]))
 
 (defn- insert-datom
   "Append a datom's writes and return the next giant ID."
-  [^Store store ^Datom d ^FastList txs work
-   ^HashMap giants ^objects ai embedding-plan embedding-work?
+  [^Store store ^Datom d ^FastList txs ^objects state
+   ^objects ai embedding-plan embedding-work? candidate
    ^ByteBuffer avg-bf max-gt utf8-context]
   (let [attr       (.-a d)
         e          (.-e d)
@@ -2918,10 +3012,12 @@
         ;; probe. In particular, do not serialize a user value a second time.
         ^Indexable i          (if (and refresh? (not= (.-g i) (long max-gt)))
                                 (Indexable. nil aid v (.-f i) (.-b i) max-gt)
-                                i)]
+                                i)
+        key        (when giant? (giant-datom-key e attr v))
+        ^HashMap giants (when giant? (aget state giants-slot))]
     ;; Reports can retain repeated adds after a retraction. Reuse their
     ;; logical identity instead of allocating another physical giant key.
-    (if (and giant? (.containsKey giants (giant-datom-key e attr v)))
+    (if (and giants (not (.isEmpty giants)) (.containsKey giants key))
       max-gt
       (do
         (.add txs (lmdb/datom-kv-tx
@@ -2937,7 +3033,11 @@
             (let [{:keys [value vtype]}
                   (encode-giant-datom (d/datom e attr v)
                                       (when (zero? (.-f i)) vb))]
-              (.put giants (giant-datom-key e attr v) max-gt)
+              (let [^HashMap giants (or giants
+                                       (let [giants (HashMap.)]
+                                         (aset state giants-slot giants)
+                                         giants))]
+                (.put giants key max-gt))
               (.add txs (lmdb/kv-tx :put c/giants max-gt value
                                     :id vtype (when-not noindex?
                                                 [:append])))))
@@ -2946,25 +3046,17 @@
                   op  (if giant? [:g [e aid max-gt v]] [:a [e aid v]])]
               (doseq [domain (aget ai 6)]
                 (if (async-vector-domain? store domain)
-                  (add-index-work! work vi-jobs-slot {:type :vector
+                  (add-index-work! (index-work! state) vi-jobs-slot {:type :vector
                                                     :domain domain
                                                     :op :add
                                                     :ref ref
                                                     :value v})
-                  (add-index-work! work vi-ds-slot [[domain] op])))))
+                  (add-index-work! (index-work! state) vi-ds-slot [[domain] op])))))
           (when embedding-domains
-            (let [doc-ref     (if giant? [:g max-gt e aid] [e aid v])
-                  domain-vecs (some-> ^IdentityHashMap embedding-plan (.get d))]
-              (doseq [domain embedding-domains]
-                (if (async-embedding-domain? store domain)
-                  (add-index-work! work em-jobs-slot {:type :embedding
-                                                    :domain domain
-                                                    :op :add
-                                                    :ref doc-ref
-                                                    :value v})
-                  (when-let [vec-data (some-> ^HashMap domain-vecs (.get domain))]
-                    (add-index-work! work em-ds-slot
-                                     [domain [:a [doc-ref vec-data]]]))))))
+            (collect-embedding-work
+              store state embedding-domains d
+              (if giant? [:g max-gt e aid] [e aid v]) true embedding-plan
+              candidate))
           (when (identical? vt :db.type/idoc)
             (let [domain (or (props :db/domain) (u/keyword->string attr))
                   op     (if giant?
@@ -2972,22 +3064,24 @@
                            [:a [e aid v]])
                   patch  (some-> (meta d) :idoc/patch)
                   op     (if patch (with-meta op {:idoc/patch patch}) op)]
-              (collect-idoc store work domain op)))
+              (collect-idoc store state domain op)))
           (when fulltext-domains
             (let [text (str v)
                   ref  (if giant? [:g max-gt e aid] [e aid text])]
               (collect-fulltext store
-                                work
+                                state
                                 fulltext-domains
                                 text
                                 ref
                                 :add
-                                (if giant? [:g [e aid max-gt text]] [:a ref]))))
+                                (if giant? [:g [e aid max-gt text]] [:a ref])
+                                candidate)))
           next-gt)))))
 
 (defn- delete-datom
-  [^Store store ^Datom d ^FastList txs work
-   ^HashMap giants ^objects ai embedding-work? ^ByteBuffer avg-bf utf8-context]
+  [^Store store ^Datom d ^FastList txs ^objects state
+   ^objects ai embedding-work? candidate
+   ^ByteBuffer avg-bf utf8-context]
   (let [e          (.-e d)
         attr       (.-a d)
         v          (.-v d)
@@ -2997,9 +3091,11 @@
         embedding-domains (when embedding-work? (aget ai 3))
         fulltext-domains (when embedding-work? (aget ai 4))
         noindex?   (aget ai 5)
+        ^HashMap giants (aget state giants-slot)
+        planned? (and giants (not (.isEmpty giants)))
         candidate-key (when (d/storage-reference d)
                         (idx/take-giant-key! (.-lmdb store) d aid))
-        plan-key   (when (and candidate-key (not (.isEmpty giants)))
+        plan-key   (when (and candidate-key planned?)
                      (giant-datom-key e attr v))
         plan-gt    (when plan-key (.get giants plan-key))
         ;; A same-plan addition owns a newer ID even while the old row is
@@ -3008,15 +3104,18 @@
                                 (i/in-list? (.-lmdb store) c/eav e
                                             candidate-key :id :raw))
                        candidate-key)
-        encoded (when-not retained-key (b/encode-avg aid v vt avg-bf utf8-context))
+        prefix-key (when-not retained-key (b/retraction-indexable aid v vt avg-bf))
+        encoded (when-not (or retained-key prefix-key)
+                  (b/encode-avg aid v vt avg-bf utf8-context))
         inline-avg (when (bytes? encoded) encoded)
         ^Indexable i (when-not (or retained-key inline-avg)
-                       (if (instance? EncodedGiant encoded)
-                         (b/indexable nil aid v vt c/g0 (.-bytes ^EncodedGiant encoded))
-                         (b/indexable nil aid v vt c/g0)))
+                       (or prefix-key
+                           (if (instance? EncodedGiant encoded)
+                             (b/indexable nil aid v vt c/g0 (.-bytes ^EncodedGiant encoded))
+                             (b/indexable nil aid v vt c/g0))))
         giant?     (or retained-key (and i (b/giant? i)))
         d-eav      (or plan-key
-                       (when (and giant? (not (.isEmpty giants)))
+                       (when (and giant? planned?)
                          (giant-datom-key e attr v)))
         gt-cur     (if plan-key plan-gt (when d-eav (.get giants d-eav)))
         gt-read    (when (and giant? (not retained-key))
@@ -3047,25 +3146,20 @@
       (let [text (str v)
             ref  (if gt [:g gt e aid] [e aid text])]
         (collect-fulltext store
-                          work
+                          state
                           fulltext-domains
                           text
                           ref
                           :delete
-                          (if gt [:r [e aid gt]] [:d ref]))))
+                          (if gt [:r [e aid gt]] [:d ref])
+                          candidate)))
     (when embedding-domains
-      (let [doc-ref (if gt [:g gt e aid] [e aid v])]
-        (doseq [domain embedding-domains]
-          (if (async-embedding-domain? store domain)
-            (add-index-work! work em-jobs-slot {:type :embedding
-                                              :domain domain
-                                              :op :delete
-                                              :ref doc-ref
-                                              :value v})
-            (add-index-work! work em-ds-slot [domain [:d doc-ref]])))))
+      (collect-embedding-work
+        store state embedding-domains d (if gt [:g gt e aid] [e aid v])
+        false nil candidate))
     (when (identical? vt :db.type/idoc)
       (let [domain (or (props :db/domain) (u/keyword->string attr))]
-        (collect-idoc store work domain
+        (collect-idoc store state domain
                       (if gt [:r [e aid gt v]] [:d [e aid v]]))))
     (let [avg (or retained-key inline-avg
                   (b/indexable-bytes
@@ -3079,13 +3173,16 @@
         (let [ref (if gt [:g gt e aid] [e aid v])
               op  (if gt [:r [e aid gt]] [:d [e aid v]])]
           (doseq [domain (aget ai 6)]
-            (if (async-vector-domain? store domain)
-              (add-index-work! work vi-jobs-slot {:type :vector
-                                                :domain domain
-                                                :op :delete
-                                                :ref ref
-                                                :value v})
-              (add-index-work! work vi-ds-slot [[domain] op]))))))))
+            (let [^objects work (index-work! state)]
+              (if (async-vector-domain? store domain)
+                (add-index-work! work vi-jobs-slot {:type :vector
+                                                   :domain domain
+                                                   :op :delete
+                                                   :ref ref
+                                                   :value v})
+                (do
+                  (add-index-work! work vi-ds-slot [[domain] op])
+                  (aset work vi-deletes-slot true))))))))))
 
 (defn- ^:redef prepare-datoms-kv-plan
   "Prepare KV write plan for a datom batch.
@@ -3124,23 +3221,26 @@
          ;; Encoding metadata is stable until preparation changes the schema.
          ;; Reuse it across the owned group instead of resolving each attribute
          ;; and allocating its cache again for every request.
-         ^HashMap attr-infos
-         (if (and attr-cache (identical? (aget attr-cache 0) store-schema))
-           (aget attr-cache 1)
-           (let [infos (HashMap.)]
-             (when attr-cache
+         state (object-array (inc giants-slot))
+         ^objects attr-infos
+         (if attr-cache
+           (if (identical? (aget attr-cache 0) store-schema)
+             (aget attr-cache 1)
+             (let [infos (object-array (inc attr-infos-slot))]
                (aset attr-cache 0 store-schema)
-               (aset attr-cache 1 infos))
-             infos))
+               (aset attr-cache 1 infos)
+               infos))
+           state)
          native-write (when (cd/custom-schema? store-schema)
                         (lmdb/write-txn (.-lmdb store)))
          descriptor-txn (when native-write (volatile! @native-write))
          n (count datoms)
          txs    (FastList. (+ 2 n (count extra-kv-txs)))
          unindexed-txs (when (seq (:db/noindex (rschema store))) (FastList.))
-         ;; Nil slots mean no work; each list is allocated on its first item.
-         work   (object-array 8)
-         giants (HashMap.)
+         discover? (and (identical? ::discover-embedding embedding-plan)
+                        (seq (.-embedding-indices store)))
+         embedding-plan (when-not (identical? ::discover-embedding embedding-plan)
+                          embedding-plan)
          ;; Bulk rows amortize a JDK encoder and its bounded character scratch.
          ;; The encoder itself is allocated only for a short typed text value.
          utf8-context (when (>= n 32) (object-array 1))
@@ -3153,7 +3253,7 @@
            ;; this plan is being prepared. Resolve its callbacks again before
            ;; encoding another datom against that new native transaction.
            (when (and native-write (not (identical? @descriptor-txn @native-write)))
-             (.clear attr-infos)
+             (Arrays/fill attr-infos (int recent-attr-slot) (int (inc attr-infos-slot)) nil)
              (vreset! descriptor-txn @native-write))
            (let [added? (d/datom-added datom)
                  ^objects ai (write-attr-info store attr-infos (.-a datom) (.-v datom)
@@ -3161,8 +3261,11 @@
                  vt (aget ai 1)
                  noindex? (aget ai 5)
                  datom-txs (if noindex? unindexed-txs txs)
+                 candidate (when (and discover? (aget ai 3) (string? (.-v datom)))
+                             datom)
                  embedding-work? (not (and embedding-skips
                                            (.containsKey embedding-skips datom)))]
+             (when candidate (add-index-work! (index-work! state) em-candidates-slot candidate))
              (if-let [type (when (map? vt) (:custom/type vt))]
                (let [lmdb (.-lmdb store)
                      ;; Serializer callbacks can grow the map. The collector
@@ -3173,11 +3276,11 @@
                   writer (.-e datom) (aget ai 2) type (.-v datom) noindex?)
                  max-gt)
                (if added?
-                 (insert-datom store datom datom-txs work giants ai embedding-plan
-                               embedding-work?
+                 (insert-datom store datom datom-txs state ai embedding-plan
+                               embedding-work? candidate
                                avg-bf max-gt utf8-context)
-                 (do (delete-datom store datom datom-txs work giants ai
-                                   embedding-work? avg-bf utf8-context)
+                 (do (delete-datom store datom datom-txs state ai
+                                   embedding-work? candidate avg-bf utf8-context)
                      max-gt)))))
          ;; Explicit writers have already refreshed on entry. Custom plans
          ;; retain their eager refresh before invoking serializer callbacks.
@@ -3187,17 +3290,21 @@
          datoms)
        (finally
          (bf/return-array-buffer avg-bf)))
-     ;; Keep primitive datom operations first for native executor selection.
-     ;; Attribute IDs are disjoint, so the EAV-only writes can follow them.
-     (when unindexed-txs (.addAll txs ^FastList unindexed-txs))
-     (let [ft-jobs (when-let [jobs (aget work ft-jobs-slot)]
+     (let [^objects work (aget state work-slot)
+           _       (when work (finish-embedding-work! store work))
+           ;; Keep primitive datom operations first for native executor selection.
+           ;; Attribute IDs are disjoint, so the EAV-only writes can follow them.
+           _       (when unindexed-txs (.addAll txs ^FastList unindexed-txs))
+           ft-ds   (when work (aget work ft-ds-slot))
+           vi-ds   (when work (aget work vi-ds-slot))
+           ft-jobs (when-let [jobs (when work (aget work ft-jobs-slot))]
                      (if coalesce-fulltext?
                        (indexing/coalesce-fulltext-operations
                          jobs :op (juxt :domain :ref))
                        jobs))
-           vi-jobs (aget work vi-jobs-slot)
-           em-jobs (aget work em-jobs-slot)
-           id-jobs (when-let [ops (aget work id-jobs-slot)]
+           vi-jobs (when work (aget work vi-jobs-slot))
+           em-jobs (when work (aget work em-jobs-slot))
+           id-jobs (when-let [ops (when work (aget work id-jobs-slot))]
                      (mapv (fn [[domain changes]]
                              {:type :idoc :domain domain :op :transact
                               ;; Carry old/new documents, including giants, and
@@ -3219,7 +3326,6 @@
                                 (max (long (or last-modified-ms
                                                (System/currentTimeMillis)))
                                      (long (observed-state-sync-ms store)))))]
-       (aset work ft-jobs-slot ft-jobs)
        (when (or ft-jobs vi-jobs em-jobs id-jobs)
          (doseq [[ordinal job] (map-indexed vector
                                             (concat ft-jobs vi-jobs em-jobs id-jobs))]
@@ -3228,8 +3334,6 @@
                                        :ordinal ordinal
                                        :created-ms modified-ms
                                        :updated-ms modified-ms)))))
-       ;; Only used to decide whether to wake the worker after staging writes.
-       (when id-jobs (aset work id-jobs-slot id-jobs))
        (if group
          (when-not *enforce-blind-unique-inserts?*
            (let [^longs metadata (.-metadata group)]
@@ -3245,17 +3349,17 @@
        (when extra-kv-txs-fn
          (doseq [tx (extra-kv-txs-fn modified-ms)]
            (.add txs tx)))
-       {:txs txs
-        :tx-id tx-id
-        :modified-ms modified-ms
-        :ft-ds (aget work ft-ds-slot)
-        :vi-ds (aget work vi-ds-slot)
-        :em-ds (aget work em-ds-slot)
-        :id-ds (aget work id-ds-slot)
-        :secondary-index-job-count (+ (count (aget work ft-jobs-slot))
-                                      (count (aget work vi-jobs-slot))
-                                      (count (aget work em-jobs-slot))
-                                      (count (aget work id-jobs-slot)))}))))
+       (cond-> {:txs txs
+                :tx-id tx-id
+                :modified-ms modified-ms
+                :ft-ds ft-ds
+                :vi-ds vi-ds
+                :em-ds (when work (aget work em-ds-slot))
+                :id-ds (when work (aget work id-ds-slot))
+                :secondary-index-job-count (+ (count ft-jobs) (count vi-jobs)
+                                              (count em-jobs) (count id-jobs))}
+         ft-ds (assoc :ft-add-only? (not (aget work ft-deletes-slot)))
+         vi-ds (assoc :vi-add-only? (not (aget work vi-deletes-slot))))))))
 
 (defn- commit-datoms-kv-plan!
   "Commit a prepared datom KV plan."
@@ -3263,16 +3367,16 @@
    (commit-datoms-kv-plan! lmdb search-engines vector-indices embedding-indices
                           idoc-indices plan false))
   ([lmdb search-engines vector-indices embedding-indices idoc-indices
-    {:keys [txs ft-ds vi-ds em-ds id-ds]} coalesce-fulltext?]
+    {:keys [txs ft-ds vi-ds em-ds id-ds ft-add-only? vi-add-only?]} coalesce-fulltext?]
    ;; Transaction bodies can change indexing modes after admission and Store
    ;; transfer. Validate the prepared work before any engine state is mutated.
    (when (and *validate-secondary-indexing!* (or ft-ds vi-ds em-ds id-ds)
               (current-write-group lmdb))
      (*validate-secondary-indexing!* lmdb))
    (when ft-ds
-     (fulltext-index search-engines ft-ds coalesce-fulltext?))
+     (fulltext-index search-engines ft-ds coalesce-fulltext? ft-add-only?))
    (when vi-ds
-     (vector-index vector-indices vi-ds))
+     (vector-index vector-indices vi-ds vi-add-only?))
    (when em-ds
      (embedding-index embedding-indices em-ds))
    (let [idoc-state-actions (when id-ds

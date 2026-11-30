@@ -159,7 +159,7 @@
 (defn refresh-cache-if-stale
   "Refresh a local read cache only when the store has advanced past its target.
   Writers already invalidate affected entries and advance that target. Empty
-  capacity and transaction-disabled caches need no read-side validation."
+  capacity and writer views need no read-side validation."
   [store]
   (cache/refresh-cache-if-stale store))
 
@@ -309,18 +309,18 @@
     [(System/identityHashCode registry) (udf/generation registry)]))
 
 (defn ^:no-doc make-write-group
-  "Create a group after disabling its read cache. Empty disabled caches cannot
-  admit entries, so only pending resolver work needs request datom vectors."
+  "Keep precise dependencies for a warm cache. A cold cache can be cleared
+  at commit if concurrent readers populated it."
   [^Store store]
   (let [^LRUCache cache (cache/cache-for-store store)
         retain?         (if cache
                           (locking cache
-                            (not (and (.isDisabled cache) (.isEmpty cache))))
+                            (not (.isEmpty cache)))
                           true)]
     (s/write-group (.-lmdb store) retain?)))
 
 (defn ^:no-doc invalidate-write-group!
-  "Invalidate committed Datalog writes using their consolidated metadata."
+  "Register consolidated dependencies for the native commit boundary."
   [store ^WriteGroup group]
   (let [^longs metadata (.-metadata group)]
     (when-not (neg? (aget metadata 0))
@@ -330,11 +330,10 @@
         (aget metadata 1) nil (aget metadata 2)))))
 
 (defn ^:no-doc execute-write-group
-  "Execute logical writes on a private writing connection with caching disabled.
-  Flush final metadata and invalidate combined dependencies before native commit."
+  "Execute on a private writing connection and register combined dependencies."
   [conn execute]
   (let [^Store store      (:store @conn)
-        _                 (assert (cache-disabled? store))
+        _                 (assert (cache/writing-view? store))
         ^WriteGroup group (make-write-group store)]
     (binding [s/*write-group* group]
       (let [result (execute conn)]
@@ -1326,33 +1325,22 @@
                                 (not s/*enforce-blind-unique-inserts?*)
                                 (not (:client-op/id tx-meta)))
                        (s/commit-empty-tx! store))
-                     (let [{:keys [embedding-plan embedding-skips]}
-                           (s/prepare-secondary-index-plan store tx-data)
-                           ;; Preparation may create attributes and advance the
-                           ;; schema version. Storage chooses the final floor.
-                           commit-ms  (max (long (s/observed-state-sync-ms store))
-                                           (System/currentTimeMillis))
-                           client-op? (and (:client-op/id tx-meta)
+                     (let [client-op? (and (:client-op/id tx-meta)
                                            (:client-op/request-type tx-meta)
                                            (:client-op/hash tx-meta)
                                            (:client-op/response-kind tx-meta))
                            commit-opts
-                           (cond-> {:last-modified-ms commit-ms
-                                    ;; Raw bulk loads can add an existing fact
+                           (cond-> {;; Raw bulk loads can add an existing fact
                                     ;; before deleting it. Only resolved reports
                                     ;; prove the initial index membership here.
                                     :coalesce-fulltext? (some? report)
                                     :return-modified-ms? true}
-                             embedding-skips
-                             (assoc :embedding-skips embedding-skips)
-
                              client-op?
                              (assoc :extra-kv-txs-fn
                                     (fn [modified-ms]
                                       [(committed-client-op-response
                                          report modified-ms)])))]
-                       (s/load-datoms-with-plan! store tx-data embedding-plan
-                                                 commit-opts))))]
+                       (s/load-prepared-datoms! store tx-data commit-opts))))]
            (when ensures
              (txcommon/flush-batch-prepare!)
              (run-report-ensures! (transfer (:db-after report) store)
@@ -1664,7 +1652,7 @@
 
 (defn- capture-compiled-request
   [db forms shape
-   {:keys [allow-small-unique? check-unique-avs? ordered? scalar-admission?]
+   {:keys [allow-small-unique? check-unique-avs? ordered? scalar-admission? capture-decline?]
     :or   {allow-small-unique? true check-unique-avs? true ordered? true}}]
   (let [outcome (txcompile/compile-tx
                   (prepare/make-prepare-ctx db)
@@ -1673,8 +1661,10 @@
                    :allow-small-unique? allow-small-unique?
                    :check-unique-avs?   check-unique-avs?
                    :ordered?            ordered?
+                   :capture-decline?     capture-decline?
                    :scalar-admission?   scalar-admission?})]
-    (if (identical? :scalar-decline (:outcome outcome))
+    (if (or (identical? :scalar-decline (:outcome outcome))
+            (txcompile/family-decline? outcome))
       outcome
       (when (and (instance? TxPlan outcome)
                  ;; Datom/general callers retain their allocation/report boundary
@@ -1722,16 +1712,18 @@
           plan))))
 
 (defn ^:no-doc prepare-local-compiled-request
-  "Capture inert plans before caller binding. Requesting scalar admission also captures
-  scalar declines so correction can run at the existing binding checkpoint."
+  "Capture inert plans and optionally retain declined families and raw operands
+  for the established binding checkpoint."
   ([db forms] (prepare-local-compiled-request db forms nil))
   ([db forms request-shape] (prepare-local-compiled-request db forms request-shape nil))
-  ([db forms request-shape scalar-admission?]
+  ([db forms request-shape retain-declines?]
    (when (and (instance? Store (:store db))
               (let [lmdb (.-lmdb ^Store (:store db))]
                 (and (not (l/writing? lmdb))
                      (not (Thread/holdsLock (l/write-txn lmdb))))))
-     (let [forms (txcompile/snapshot-request forms)]
+     (let [original forms
+           forms (txcompile/snapshot-request forms)
+           retain-declines? (and request-shape retain-declines? (identical? original forms))]
        (when-let [shape (or request-shape
                             (txcompile/literal-request-shape forms))]
          (when (and (not (identical? :ordered shape))
@@ -1743,7 +1735,37 @@
              db forms shape {:ordered? false
                              ;; A mutable snapshot cannot carry a decline to
                              ;; another owner; the writer takes its own snapshot.
-                             :scalar-admission? (and request-shape scalar-admission?)})))))))
+                             :scalar-admission? retain-declines?
+                             :capture-decline? retain-declines?})))))))
+
+(defn ^:no-doc finish-blind-admission
+  "Resume blind binding at its existing correction checkpoint. Literal and
+  mixed selection have already run for this request under the captured epoch."
+  [db forms decision allow-small-unique? check-unique-avs?]
+  (let [ctx (:ctx decision) store (:store db)]
+    (if (and (identical? (:input decision) forms)
+             (identical? (:schema ctx) (schema store))
+             (identical? (:opts ctx) (opts store)))
+      (if-let [^BlindTemplate template (:blind-template decision)]
+        (or (when (or allow-small-unique? (> (count forms) 1)
+                      (not (.-identity? template)))
+              (when-let [plan (txbind/bind-blind-operands template check-unique-avs?)]
+                (assoc plan ::bound-operands? true)))
+            (dissoc decision :blind-template))
+        (let [fallback (txcompile/continue-declined-family decision forms)]
+          ;; Strict literal rejection can leave an ordered plan or input that
+          ;; only the legacy binder accepts (for example annotated new maps).
+          (if (identical? :ordered (:strategy fallback))
+            (do (when *tx-compiler-observer* (*tx-compiler-observer* :prepared fallback))
+                fallback)
+            (or (prepare-admitted-request db forms {:strategy :blind
+                                                    ;; The carried shape admits
+                                                    ;; implicit IDs and tempids.
+                                                    :entity-kinds 1
+                                                    :allow-small-unique? allow-small-unique?
+                                                    :check-unique-avs? check-unique-avs?})
+                (assoc decision :fallback fallback)))))
+      decision)))
 
 (defn ^:no-doc prepare-classified-blind-request
   "Prepare an admitted blind request without a failed literal probe followed by
@@ -1977,6 +1999,8 @@
         preserve-overlays? (txcommon/resolver-index-active? db)
         valid?
         (and outcome
+             (or (not (txcompile/family-decline? outcome))
+                 (identical? (:input outcome) forms))
              (identical? (:schema captured) (schema (:store db)))
              (identical? (:opts captured) (opts (:store db))))
         eligible?
@@ -1990,11 +2014,18 @@
         selected
         (when eligible?
           (if valid?
-            (if (identical? :scalar-decline (:outcome outcome))
+            (cond
+              (identical? :scalar-decline (:outcome outcome))
               (let [fallback (:fallback outcome)]
                 (when *tx-compiler-observer* (*tx-compiler-observer* :prepared fallback))
                 fallback)
-              outcome)
+
+              (txcompile/family-decline? outcome)
+              (let [fallback (txcompile/continue-declined-family outcome forms)]
+                (when *tx-compiler-observer* (*tx-compiler-observer* :prepared fallback))
+                fallback)
+
+              :else outcome)
             (let [forms (txplan/request-forms forms)]
               (when (and outcome *tx-compiler-observer*)
                 (*tx-compiler-observer* :recompile forms))
@@ -2021,8 +2052,10 @@
                          (satisfies? txcommon/ScalarPendingIndex
                                      txcommon/*batch-prepare*))
                 (txcommon/materialize-scalar-pending! txcommon/*batch-prepare* db))
-              (let [forms   (txplan/request-forms forms)
-                    program (txcompile/compile-program ctx forms (:request-shape options))
+              (let [program (if (identical? :dynamic (:strategy selected))
+                              selected
+                              (txcompile/compile-program ctx (txplan/request-forms forms)
+                                                         (:request-shape options)))
                     report  (txdynamic/execute-dynamic-region
                               (request-execution-report initial) program tx-time)]
                 (when *tx-compiler-observer*

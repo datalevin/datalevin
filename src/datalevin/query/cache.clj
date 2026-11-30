@@ -14,7 +14,6 @@
    [datalevin.constants :as c]
    [datalevin.db :as db]
    [datalevin.interface :refer [db-name dir]]
-   [datalevin.lmdb :as l]
    [datalevin.parser :as dp]
    [datalevin.pull-api :as pull]
    [datalevin.query.execute :as qexec]
@@ -194,21 +193,6 @@
                 fns)))]
     (merge-deps (pattern-deps parsed-q) (tuple-fn-deps parsed-q))))
 
-(defn- store-write-context-token
-  [store]
-  (if (instance? Store store)
-    (let [lmdb      (.-lmdb ^Store store)
-          tx-holder (l/write-txn lmdb)
-          tx        @tx-holder
-          writing?  (l/writing? lmdb)]
-      (when tx
-        [(if writing? :write :read)
-         (System/identityHashCode tx-holder)
-         (System/identityHashCode tx)]))
-    (let [tx-holder (l/write-txn store)]
-      (when (l/writing? store)
-        [(System/identityHashCode tx-holder) 0]))))
-
 (defn- cache-input-token
   [input]
   (if (db/-searchable? input)
@@ -216,7 +200,6 @@
       [:db-input
        (db-name store)
        (dir store)
-       (store-write-context-token store)
        (when (instance? Store store)
          (s/async-idoc-cache-token store))])
     input))

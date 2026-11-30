@@ -73,7 +73,6 @@
          ;; borrow may drain pending rows or reject a foreign/stale view. The
          ;; existing transaction entry still performs native validation.
          (Thread/holdsLock (l/write-txn store))
-         (db/cache-disabled? store)
          ;; Keep the nested watchdog when a global timeout is enabled.
          ;; An explicit outer timeout is still enforced by its owner.
          (nil? (l/explicit-transaction-timeout)))))
@@ -84,8 +83,7 @@
       (when (and (instance? Store store)
                  (l/writing? (.-lmdb ^Store store))
                  (Thread/holdsLock (l/write-txn store))
-                 (or (not (db/cache-disabled? store))
-                     (some? (l/explicit-transaction-timeout))))
+                 (some? (l/explicit-transaction-timeout)))
         ;; Compilation stays inside the existing guarded scope. The request's
         ;; structural decision can still be carried into that scope.
         true)))
@@ -102,56 +100,51 @@
     (let [db    ^DB (deref conn)
           store ^Store (.-store db)]
       (when (db/blind-local-tx-valid? db prepared)
-        (let [old (db/cache-disabled? store)]
-          (db/disable-cache store)
-          (try
-            (let [kv             (.-lmdb store)
-                  prepared-store (volatile! nil)
-                  result
-                  (l/with-transaction-kv [kv1 kv]
-                    (let [store1        ^Store (s/transfer store kv1)
-                          stored-max-tx (long (i/max-tx store1))
-                          ;; A current DB already carries both allocation maxima.
-                          db1
-                          ^DB    (cond-> (db/transfer db store1)
-                                   (not (== stored-max-tx (long (:max-tx db))))
-                                   (assoc :max-eid
-                                          (max (long (:max-eid db))
-                                               (long (i/init-max-eid store1)))
-                                          :max-tx
-                                          (max (long (:max-tx db))
-                                               stored-max-tx)))
-                          fused?        (boolean
-                                          (:fuse-unique-inserts? prepared))]
-                      (when (and (db/blind-local-tx-valid? db1 prepared)
-                                 (or fused?
-                                     (db/blind-local-tx-unique-values-absent?
-                                       db1 prepared)))
-                        (vreset! prepared-store store1)
-                        (let [report (db/stamp-prepared-request
-                                       db1 prepared tx-meta)]
-                          (binding [s/*enforce-blind-unique-inserts?* fused?
-                                    c/*ordered-datom-writes?*         true]
-                            (db/commit-prepared-tx-data!
-                              db1 (:tx-data report) report))
-                          report))))]
-              (when result
-                (let [report    result
-                      new-store ^Store (s/transfer
-                                         ^Store @prepared-store kv)
-                      new-db    (-> (:db-after report)
-                                    (db/transfer new-store)
-                                    (db/carry-runtime-opts db)
-                                    (db/adopt-current-db!))]
-                  (reset! conn new-db)
-                  (assoc report :db-after @conn))))
-            (catch clojure.lang.ExceptionInfo e
-              (if (l/blind-unique-collision? e)
-                nil
-                (throw e)))
-            (finally
-              (when-not old
-                (db/enable-cache (.-store ^DB @conn))))))))))
+        (try
+          (let [kv             (.-lmdb store)
+                prepared-store (volatile! nil)
+                result
+                (l/with-transaction-kv [kv1 kv]
+                  (let [store1        ^Store (s/transfer store kv1)
+                        stored-max-tx (long (i/max-tx store1))
+                        ;; A current DB already carries both allocation maxima.
+                        db1
+                        ^DB    (cond-> (db/transfer db store1)
+                                 (not (== stored-max-tx (long (:max-tx db))))
+                                 (assoc :max-eid
+                                        (max (long (:max-eid db))
+                                             (long (i/init-max-eid store1)))
+                                        :max-tx
+                                        (max (long (:max-tx db))
+                                             stored-max-tx)))
+                        fused?        (boolean
+                                        (:fuse-unique-inserts? prepared))]
+                    (when (and (db/blind-local-tx-valid? db1 prepared)
+                               (or fused?
+                                   (db/blind-local-tx-unique-values-absent?
+                                     db1 prepared)))
+                      (vreset! prepared-store store1)
+                      (let [report (db/stamp-prepared-request
+                                     db1 prepared tx-meta)]
+                        (binding [s/*enforce-blind-unique-inserts?* fused?
+                                  c/*ordered-datom-writes?*         true]
+                          (db/commit-prepared-tx-data!
+                            db1 (:tx-data report) report))
+                        report))))]
+            (when result
+              (let [report    result
+                    new-store ^Store (s/transfer
+                                       ^Store @prepared-store kv)
+                    new-db    (-> (:db-after report)
+                                  (db/transfer new-store)
+                                  (db/carry-runtime-opts db)
+                                  (db/adopt-current-db!))]
+                (reset! conn new-db)
+                (assoc report :db-after @conn))))
+          (catch clojure.lang.ExceptionInfo e
+            (if (l/blind-unique-collision? e)
+              nil
+              (throw e))))))))
 
 (defn direct-identity-transact!
   [conn prepared tx-meta]
@@ -159,53 +152,47 @@
     (let [db    ^DB @conn
           store ^Store (.-store db)]
       (when (db/blind-local-tx-valid? db prepared)
-        (let [old (db/cache-disabled? store)]
-          (db/disable-cache store)
-          (try
-            (let [kv             (.-lmdb store)
-                  prepared-store (volatile! nil)
-                  result
-                  (l/with-transaction-kv [kv1 kv]
-                    (let [store1        ^Store (s/transfer store kv1)
-                          stored-max-tx (long (i/max-tx store1))
-                          db1
-                          ^DB    (cond-> (db/transfer db store1)
-                                   (not (== stored-max-tx (long (:max-tx db))))
-                                   (assoc
-                                     :max-eid
-                                     (max (long (:max-eid db))
-                                          (long (i/init-max-eid store1)))
-                                     :max-tx
-                                     (max (long (:max-tx db)) stored-max-tx)))]
-                      (when-let [[report upsert? :as result]
-                                 (or
-                                   (db/stamp-blind-local-identity-tx
-                                     db1 prepared tx-meta)
-                                   (when-let [report
-                                              (db/stamp-blind-local-upsert-tx
-                                                db1 prepared tx-meta)]
-                                     [report true]))]
-                        (vreset! prepared-store store1)
-                        (binding [s/*enforce-blind-unique-inserts?* false
-                                  c/*ordered-datom-writes?*
-                                  (not upsert?)]
-                          (db/commit-prepared-tx-data!
-                            db1 (:tx-data report) report))
-                        result)))]
-              (when result
-                (let [[report upsert?] result
-                      new-store        ^Store (s/transfer
-                                                ^Store @prepared-store kv)
-                      new-db           (-> (:db-after report)
-                                           (db/transfer new-store)
-                                           (db/carry-runtime-opts db)
-                                           (db/adopt-current-db!))
-                      report           (assoc report :db-after new-db)]
-                  (reset! conn new-db)
-                  [report upsert?])))
-            (finally
-              (when-not old
-                (db/enable-cache (.-store ^DB @conn))))))))))
+        (let [kv             (.-lmdb store)
+              prepared-store (volatile! nil)
+              result
+              (l/with-transaction-kv [kv1 kv]
+                (let [store1        ^Store (s/transfer store kv1)
+                      stored-max-tx (long (i/max-tx store1))
+                      db1
+                      ^DB    (cond-> (db/transfer db store1)
+                               (not (== stored-max-tx (long (:max-tx db))))
+                               (assoc
+                                 :max-eid
+                                 (max (long (:max-eid db))
+                                      (long (i/init-max-eid store1)))
+                                 :max-tx
+                                 (max (long (:max-tx db)) stored-max-tx)))]
+                  (when-let [[report upsert? :as result]
+                             (or
+                               (db/stamp-blind-local-identity-tx
+                                 db1 prepared tx-meta)
+                               (when-let [report
+                                          (db/stamp-blind-local-upsert-tx
+                                            db1 prepared tx-meta)]
+                                 [report true]))]
+                    (vreset! prepared-store store1)
+                    (binding [s/*enforce-blind-unique-inserts?* false
+                              c/*ordered-datom-writes?*
+                              (not upsert?)]
+                      (db/commit-prepared-tx-data!
+                        db1 (:tx-data report) report))
+                    result)))]
+          (when result
+            (let [[report upsert?] result
+                  new-store        ^Store (s/transfer
+                                            ^Store @prepared-store kv)
+                  new-db           (-> (:db-after report)
+                                       (db/transfer new-store)
+                                       (db/carry-runtime-opts db)
+                                       (db/adopt-current-db!))
+                  report           (assoc report :db-after new-db)]
+              (reset! conn new-db)
+              [report upsert?])))))))
 
 (defn direct-patch-idoc-transact!
   [conn prepared tx-meta]
@@ -214,36 +201,30 @@
           store ^Store (.-store db)]
       (when (and (identical? (:schema (:ctx prepared)) (i/schema (:store db)))
                  (identical? (:opts (:ctx prepared)) (i/opts (:store db))))
-        (let [old (db/cache-disabled? store)]
-          (db/disable-cache store)
-          (try
-            (let [kv             (.-lmdb store)
-                  prepared-store (volatile! nil)
-                  result
-                  (l/with-transaction-kv [kv1 kv]
-                    (let [store1 ^Store (s/transfer store kv1)
-                          db1    ^DB    (db/transfer db store1)]
-                      (when-let [report
-                                 (db/stamp-prepared-request db1 prepared
-                                                            tx-meta)]
-                        (vreset! prepared-store store1)
-                        (db/commit-prepared-tx-data!
-                          db1 (:tx-data report) report)
-                        report)))]
-              (when result
-                (let [report    result
-                      new-store ^Store (s/transfer
-                                         ^Store @prepared-store kv)
-                      new-db    (-> (:db-after report)
-                                    (db/transfer new-store)
-                                    (db/carry-runtime-opts db)
-                                    (db/adopt-current-db!))
-                      report    (assoc report :db-after new-db)]
-                  (reset! conn new-db)
-                  report)))
-            (finally
-              (when-not old
-                (db/enable-cache (.-store ^DB @conn))))))))))
+        (let [kv             (.-lmdb store)
+              prepared-store (volatile! nil)
+              result
+              (l/with-transaction-kv [kv1 kv]
+                (let [store1 ^Store (s/transfer store kv1)
+                      db1    ^DB    (db/transfer db store1)]
+                  (when-let [report
+                             (db/stamp-prepared-request db1 prepared
+                                                        tx-meta)]
+                    (vreset! prepared-store store1)
+                    (db/commit-prepared-tx-data!
+                      db1 (:tx-data report) report)
+                    report)))]
+          (when result
+            (let [report    result
+                  new-store ^Store (s/transfer
+                                     ^Store @prepared-store kv)
+                  new-db    (-> (:db-after report)
+                                (db/transfer new-store)
+                                (db/carry-runtime-opts db)
+                                (db/adopt-current-db!))
+                  report    (assoc report :db-after new-db)]
+              (reset! conn new-db)
+              report)))))))
 
 (defn direct-scalar-update!
   "Resolve a scalar plan through the compiler hook and commit in one native writer."
@@ -251,42 +232,36 @@
   (locking conn
     (let [db    ^DB (deref conn)
           store ^Store (.-store db)
-          old   (db/cache-disabled? store)]
-      (db/disable-cache store)
-      (try
-        (let [kv             (.-lmdb store)
-              prepared-store (volatile! nil)
-              result
-              (l/with-transaction-kv [kv1 kv]
-                (let [store1        ^Store (s/transfer store kv1)
-                      stored-max-tx (long (i/max-tx store1))
-                      ;; Keep both allocation floors current: later blind inserts
-                      ;; use the transaction counter to recognize a fresh DB.
-                      db1
-                      ^DB (cond-> (db/transfer db store1)
-                            (not (== stored-max-tx (long (:max-tx db))))
-                            (assoc :max-eid
-                                   (max (long (:max-eid db))
-                                        (long (i/init-max-eid store1)))
-                                   :max-tx
-                                   (max (long (:max-tx db)) stored-max-tx)))]
-                  (when-let [report (db/prepare-local-tx-data
-                                      db1 tx-data tx-meta
-                                      (System/currentTimeMillis) prepared)]
-                    (vreset! prepared-store store1)
-                    (db/commit-prepared-tx-data! db1 (:tx-data report) report)
-                    report)))]
-          (when result
-            (let [new-store ^Store (s/transfer ^Store @prepared-store kv)
-                  new-db    (-> (:db-after result)
-                                (db/transfer new-store)
-                                (db/carry-runtime-opts db)
-                                (db/adopt-current-db!))]
-              (reset! conn new-db)
-              (assoc result :db-after @conn))))
-        (finally
-          (when-not old
-            (db/enable-cache (.-store ^DB @conn))))))))
+          kv             (.-lmdb store)
+          prepared-store (volatile! nil)
+          result
+          (l/with-transaction-kv [kv1 kv]
+            (let [store1        ^Store (s/transfer store kv1)
+                  stored-max-tx (long (i/max-tx store1))
+                  ;; Keep both allocation floors current: later blind inserts
+                  ;; use the transaction counter to recognize a fresh DB.
+                  db1
+                  ^DB (cond-> (db/transfer db store1)
+                        (not (== stored-max-tx (long (:max-tx db))))
+                        (assoc :max-eid
+                               (max (long (:max-eid db))
+                                    (long (i/init-max-eid store1)))
+                               :max-tx
+                               (max (long (:max-tx db)) stored-max-tx)))]
+              (when-let [report (db/prepare-local-tx-data
+                                  db1 tx-data tx-meta
+                                  (System/currentTimeMillis) prepared)]
+                (vreset! prepared-store store1)
+                (db/commit-prepared-tx-data! db1 (:tx-data report) report)
+                report)))]
+      (when result
+        (let [new-store ^Store (s/transfer ^Store @prepared-store kv)
+              new-db    (-> (:db-after result)
+                            (db/transfer new-store)
+                            (db/carry-runtime-opts db)
+                            (db/adopt-current-db!))]
+          (reset! conn new-db)
+          (assoc result :db-after @conn))))))
 
 (defn commit-writing-report!
   [db report ordered? path independent-scalar? fused? observe!]
@@ -395,12 +370,19 @@
                             (txcompile/stable-request-shape tx-data)))
         kind          (or kind request-shape)
         outcome
-        (or outcome
-            (if (identical? kind :blind)
-              (prepare-classified-blind-tx
-                db tx-data true (not fuse-unique?))
-              (db/prepare-writer-request
-                db tx-data request-shape (and patch-idoc? (identical? kind :patch)))))
+        (cond
+          (and (txcompile/family-decline? outcome)
+               (identical? :blind (:request-shape outcome)))
+          (db/finish-blind-admission db tx-data outcome true (not fuse-unique?))
+
+          outcome outcome
+
+          (identical? kind :blind)
+          (prepare-classified-blind-tx db tx-data true (not fuse-unique?))
+
+          :else
+          (db/prepare-writer-request
+            db tx-data request-shape (and patch-idoc? (identical? kind :patch))))
         outcome (db/finish-scalar-admission db tx-data outcome :owned)]
     (db/seed-request-storage-attributes! db outcome)
     (execute-local-request!
@@ -415,32 +397,26 @@
   (locking conn
     (let [before ^DB @conn
           store  ^Store (.-store before)
-          old    (db/cache-disabled? store)]
-      (db/disable-cache store)
-      (try
-        (let [kv (.-lmdb store)
-              report
-              (l/with-transaction-kv [kv1 kv]
-                (let [store1   (s/transfer store kv1)
-                      database (assoc (db/transfer before store1)
-                                      :max-eid
-                                      (max (long (:max-eid before))
-                                           (long (i/init-max-eid store1)))
-                                      :max-tx
-                                      (max (long (:max-tx before))
-                                           (long (i/max-tx store1))))]
-                  (transact-in-writer!
-                    database tx-data tx-meta kind outcome request-shape)))
-              after
-              (-> (:db-after report)
-                  (db/transfer (s/transfer (:store (:db-after report)) kv))
-                  (db/carry-runtime-opts before)
-                  (db/adopt-current-db!))]
-          (reset! conn after)
-          (assoc report :db-before before :db-after after))
-        (finally
-          (when-not old
-            (db/enable-cache (.-store ^DB @conn))))))))
+          kv (.-lmdb store)
+          report
+          (l/with-transaction-kv [kv1 kv]
+            (let [store1   (s/transfer store kv1)
+                  database (assoc (db/transfer before store1)
+                                  :max-eid
+                                  (max (long (:max-eid before))
+                                       (long (i/init-max-eid store1)))
+                                  :max-tx
+                                  (max (long (:max-tx before))
+                                       (long (i/max-tx store1))))]
+              (transact-in-writer!
+                database tx-data tx-meta kind outcome request-shape)))
+          after
+          (-> (:db-after report)
+              (db/transfer (s/transfer (:store (:db-after report)) kv))
+              (db/carry-runtime-opts before)
+              (db/adopt-current-db!))]
+      (reset! conn after)
+      (assoc report :db-before before :db-after after))))
 
 (defn transact-in-owned-txn!
   [conn tx-data tx-meta kind outcome request-shape transact-in-writer!]

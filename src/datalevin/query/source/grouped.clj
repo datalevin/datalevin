@@ -18,67 +18,88 @@
 (defn- require-shape! [valid?]
   (when-not valid? (fail! :query-source/unsupported :planning)))
 
-(defn- compatible-context? [runtime options timeout outer-timeout]
-  ;; The child uses the parent's control. A tighter cap or a separate result
-  ;; quota would require another enforcement boundary.
-  (let [limits (control/limits (:control runtime))]
-    (and (every? #{:limits} (keys options))
-         (or (nil? (:limits options)) (map? (:limits options)))
-         (every? (fn [[k n]]
-                   (and (contains? limits k) (not (#{:result-rows :result-bytes} k))
-                        (integer? n) (<= (limits k) n Long/MAX_VALUE)))
-                 (:limits options))
-         (or (nil? timeout) (and outer-timeout (<= (long outer-timeout) (long timeout)))))))
+(defn- compatible-limits? [runtime options]
+  ;; The child shares its parent's control and result quotas.
+  (let [requested (:limits options)]
+    (cond
+      (empty? options) true
+      (not (every? #{:limits} (keys options))) false
+      (nil? requested) true
+      (map? requested)
+      (let [limits (control/limits (:control runtime))]
+        (every? (fn [[k n]]
+                  (and (contains? limits k) (not (#{:result-rows :result-bytes} k))
+                       (integer? n) (<= (limits k) n Long/MAX_VALUE)))
+                requested))
+      :else false)))
 
-(defn- projection? [element]
-  (or (instance? Variable element)
-      (and (instance? Aggregate element)
-           (#{'sum 'count 'count-distinct 'avg} (get-in element [:fn :symbol]))
-           (= 1 (count (:args element))) (instance? Variable (first (:args element))))))
+(defn- supported-aggregate? [element]
+  (and (instance? Aggregate element)
+       (#{'sum 'count 'count-distinct 'avg} (get-in element [:fn :symbol]))
+       (= 1 (count (:args element))) (instance? Variable (first (:args element)))))
+
+(defn- output-layout! [bindings elements]
+  (let [n (count elements)]
+    (require-shape! (= n (count bindings)))
+    (loop [i 0 group-keys 0 outputs [] exports #{}]
+      (if (= i n)
+        (do (require-shape! (< 0 group-keys n))
+            {:outputs outputs :exports exports})
+        (let [element (nth elements i)
+              key? (instance? Variable element)
+              output (:variable (nth bindings i))
+              sym (:symbol output)]
+          (require-shape! (and (instance? Variable output) (not (contains? exports sym))
+                               (or key? (supported-aggregate? element))))
+          (recur (inc i) (if key? (inc group-keys) group-keys)
+                 (conj outputs sym) (conj exports sym)))))))
+
+(defn- source-aliases! [inputs args sources]
+  (require-shape! (= (count args) (inc (count inputs))))
+  ;; parse-query has already checked that formal source names are distinct.
+  (reduce-kv (fn [aliases i binding]
+               (let [formal (:variable binding)
+                     actual (nth args (inc (long i)))]
+                 (require-shape! (and (instance? SrcVar formal) (sources (:symbol actual))))
+                 (assoc aliases (:symbol formal) actual)))
+             {} inputs))
 
 (defn capture!
   "Resolve source parameters by position. Inner logic variables are private;
   only the positional relation binding is visible to the caller."
   [runtime node outer-timeout sources]
-  (let [[literal & actuals] (:args node)
+  (let [args (:args node)
+        literal (first args)
         form (:value literal)
         binding (:binding node)
         check! #(control/check-active! (:control runtime))]
     (require-shape! (and (instance? Constant literal) (or (vector? form) (map? form))
-                         (every? #(instance? SrcVar %) actuals)
+                         (every? #(instance? SrcVar %) (next args))
                          (instance? BindColl binding) (instance? BindTuple (:binding binding))))
     (let [reservation (rt/charge! runtime form 2048 8)
           _ (rt/own! runtime #(control/release! reservation))
-          {:keys [options]} (context/read! runtime form nil)
-          parsed (input-program/parse! parser/parse-query (normalize/normalize runtime form check!))
-          elements (parser/find-elements (:qfind parsed))
-          inputs (mapv :variable (:qin parsed))
-          outputs (mapv :variable (get-in binding [:binding :bindings]))
-          aliases (zipmap (map :symbol inputs) (map :symbol actuals))]
-      (require-shape!
-        (and (compatible-context? runtime options (:qtimeout parsed) outer-timeout)
-             (instance? FindRel (:qfind parsed)) (nil? (:qreturn-map parsed))
-             (nil? (:qhaving parsed)) (empty? (:qorder parsed))
-             (nil? (:qlimit parsed)) (nil? (:qoffset parsed))
-             (= (count inputs) (count actuals) (count aliases))
-             (every? #(instance? SrcVar %) inputs) (every? sources (vals aliases))
-             (= (count outputs) (count elements) (count (set outputs)))
-             (every? #(instance? Variable %) outputs)
-             (some #(instance? Variable %) elements) (some parser/aggregate? elements)
-             (every? projection? elements)))
-      (let [clauses
-            (mapv (fn [clause]
-                    (check!)
-                    (cond
-                      (instance? Pattern clause)
-                      (let [src (:source clause)
-                            actual (aliases (if (instance? DefaultSrc src) '$ (:symbol src)))]
-                        (require-shape! actual)
-                        (assoc clause :source (parser/->SrcVar actual)))
-                      (and (or (instance? Predicate clause) (instance? Function clause))
-                           (expression/flat-scalar? clause)) clause
-                      :else (require-shape! false))) (:qwhere parsed))]
-        {:query parsed :clauses clauses :outputs (mapv :symbol outputs)}))))
+          qm (context/grouped-query-map! runtime form)
+          parsed (input-program/parse! parser/parse-query (normalize/normalize runtime qm check!))
+          timeout (:qtimeout parsed)]
+      (require-shape! (and (compatible-limits? runtime (:query-source qm))
+                           (or (nil? timeout) (and outer-timeout (<= (long outer-timeout) (long timeout))))))
+      (require-shape! (and (instance? FindRel (:qfind parsed)) (nil? (:qreturn-map parsed))
+                           (nil? (:qhaving parsed)) (empty? (:qorder parsed))
+                           (nil? (:qlimit parsed)) (nil? (:qoffset parsed))))
+      (let [layout (output-layout! (get-in binding [:binding :bindings]) (parser/find-elements (:qfind parsed)))
+            aliases (source-aliases! (:qin parsed) args sources)
+            clauses (mapv (fn [clause]
+                            (check!)
+                            (cond
+                              (instance? Pattern clause)
+                              (let [src (:source clause)
+                                    actual (aliases (if (instance? DefaultSrc src) '$ (:symbol src)))]
+                                (require-shape! actual)
+                                (assoc clause :source actual))
+                              (and (or (instance? Predicate clause) (instance? Function clause))
+                                   (expression/flat-scalar? clause)) clause
+                              :else (require-shape! false))) (:qwhere parsed))]
+        (assoc layout :query parsed :clauses clauses)))))
 
 (defn columns [site schema]
   (mapv (fn [element variable]

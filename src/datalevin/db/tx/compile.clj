@@ -88,6 +88,7 @@
                          (identical? (:db/unique props) :db.unique/identity)))
                 (contains? blind-unique-types (:db/valueType props))))
        (not (:db.attr/preds props))
+       (not (identical? :db.type/tuple (:db/valueType props)))
        (not (contains? props :db/tupleAttrs))
        (not (contains? props :db/tupleType))
        (not (contains? props :db/tupleTypes))
@@ -2908,6 +2909,20 @@
       ;; A declined snapshot must not freeze the live dynamic cursor.
       (when dynamic? (compile-program ctx original fallback-shape))))
 
+(defn family-decline?
+  [decision]
+  (identical? :family-decline (:outcome decision)))
+
+(defn continue-declined-family
+  "Resume ordered/dynamic selection after an immutable request's independent
+  rules declined under the same metadata snapshot."
+  [decision forms]
+  (or (:fallback decision)
+      (let [shape (:fallback-shape decision)]
+        (compile-fallback (:ctx decision) forms forms nil
+                          (not (dynamic-request-shape? (:request-shape decision)))
+                          true shape))))
+
 (defn snapshot-request
   "Snapshot an exact FastList for planning without inspecting its elements.
   Custom and lazy containers retain their original identity and demand order."
@@ -2942,12 +2957,13 @@
 (defn compile-tx
   "Select an independent or ordered rule from a pure structural decision.
   With :dynamic? true, retain remaining input for demanded execution.
-  :scalar-admission? also retains a scalar decline's fallback
-  and pending binding work for this request and metadata snapshot."
+  Admission options retain declined families and pending binding work for
+  this request and metadata snapshot."
   ([ctx forms] (compile-tx ctx forms {}))
-  ([ctx forms {:keys [literal-shape request-shape] :as options}]
+  ([ctx forms {:keys [literal-shape request-shape capture-decline?] :as options}]
    (let [original forms
          forms    (snapshot-request forms)
+         capture-decline? (and capture-decline? (identical? original forms))
          shape    (or literal-shape request-shape
                       (classify-request forms))
          ;; Reuse each multi-form independent rule's existing metadata table if
@@ -2973,20 +2989,33 @@
            (compile-scalar-family ctx forms original shape infos (some? literal-shape)
                                   (:scalar-admission? options))
            :blind
-           (or (when-not (:skip-blind? options)
-                 (compile-blind-plan ctx forms options))
-               (when (needs-ordinary-insert-plan? ctx forms)
-                 (compile-mixed-region ctx forms)))
+           (let [candidate (when-not (:skip-blind? options)
+                             (compile-blind-candidate ctx forms options capture-decline?))]
+             (if (instance? BlindTemplate candidate)
+               ;; A complete template excludes tuples and unresolved refs,
+               ;; which are the only blind shapes that can use the mixed rule.
+               {:outcome :family-decline :ctx ctx :input forms :request-shape shape
+                :fallback-shape shape :blind-template candidate}
+               (or candidate
+                   (when (needs-ordinary-insert-plan? ctx forms)
+                     (compile-mixed-region ctx forms)))))
            :mixed
            (compile-mixed-region* ctx forms infos)
-           nil)]
-     (if (and selected (not (identical? ::small-unique-decline selected))
-              (not (identical? :dynamic-non-ordinary selected)))
+           nil)
+         fallback-shape (if (identical? :dynamic-non-ordinary selected) selected shape)]
+     (cond
+       (and selected (not (identical? ::small-unique-decline selected))
+            (not (identical? :dynamic-non-ordinary selected)))
        selected
-       (when-not literal-shape
-         (compile-fallback
-           ctx forms original infos
-           (and (not (dynamic-request-shape? shape)) (not= false (:ordered? options))
-                (not (identical? ::small-unique-decline selected)))
-           (:dynamic? options)
-           (if (identical? :dynamic-non-ordinary selected) selected shape)))))))
+
+       (and capture-decline? (#{:blind :mixed :explicit-additions} shape)
+            (not (identical? ::small-unique-decline selected)))
+       {:outcome :family-decline :ctx ctx :input forms
+        :request-shape shape :fallback-shape fallback-shape}
+
+       (not literal-shape)
+       (compile-fallback
+         ctx forms original infos
+         (and (not (dynamic-request-shape? shape)) (not= false (:ordered? options))
+              (not (identical? ::small-unique-decline selected)))
+         (:dynamic? options) fallback-shape)))))

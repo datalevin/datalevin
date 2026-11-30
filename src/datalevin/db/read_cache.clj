@@ -51,6 +51,30 @@
   ^LRUCache [store]
   (.get ^ConcurrentHashMap caches (dir store)))
 
+(defn writing-view?
+  [store]
+  (if (instance? Store store)
+    (l/writing? (.-lmdb ^Store store))
+    (and (satisfies? l/IWriting store) (l/writing? store))))
+
+(declare stage-invalidation!)
+
+(defn- with-current-cache
+  "Coordinate replacement and native commit with the current cache monitor."
+  [cache-dir f]
+  (loop []
+    (if-let [^LRUCache cache (.get ^ConcurrentHashMap caches cache-dir)]
+      (let [result (locking cache
+                     (if (identical? cache (.get ^ConcurrentHashMap caches cache-dir))
+                       (f cache)
+                       ::retry))]
+        (if (identical? result ::retry) (recur) result))
+      (let [result (locking caches
+                     (if (.get ^ConcurrentHashMap caches cache-dir)
+                       ::retry
+                       (f nil)))]
+        (if (identical? result ::retry) (recur) result)))))
+
 (def ^:private cache-dependencies
   (reify Function
     (apply [_ k] (deps/cache-key-dependencies (deps/cache-key-pattern k)))))
@@ -105,21 +129,24 @@
   ([store target]
    (refresh-cache store target nil))
   ([store target remote-max-tx]
-   ;; An older DB can retain a Store wrapper from before a schema change.
-   ;; Refresh its attribute-ID map along with the cached query results.
-   (s/maybe-ensure-current! store)
-   (let [target (long (or target 0))
-         old    (cache-for-store store)
-         cache  (LRUCache.
-                  (:cache-limit (opts store)) target cache-dependencies)]
-     ;; Schema changes can replace the cache inside an explicit transaction.
-     ;; Keep it disabled until that transaction exits, so staged reads never
-     ;; enter the shared cache (including when the transaction aborts).
-     (when (and old (.isDisabled old))
-       (.disable cache))
-     (.put ^ConcurrentHashMap caches (dir store) cache)
-     (mark-remote-cache-max-tx! store remote-max-tx)
-     (mark-remote-cache-check! store))))
+   (if (writing-view? store)
+     (when (instance? Store store)
+       (stage-invalidation! store nil target 1 nil))
+     (do
+       ;; An older wrapper can retain attribute IDs from before a schema change.
+       (s/maybe-ensure-current! store)
+       (with-current-cache
+         (dir store)
+         (fn [^LRUCache old]
+           (let [target (long (or target 0))
+                 cache  (LRUCache. (:cache-limit (opts store)) target cache-dependencies)]
+             (when old
+               (when (.isDisabled old) (.disable cache))
+               (.beginInvalidation old (.target old))
+               (.clear old))
+             (.put ^ConcurrentHashMap caches (dir store) cache)
+             (mark-remote-cache-max-tx! store remote-max-tx)
+             (mark-remote-cache-check! store))))))))
 
 (defn ensure-cache
   ([store target]
@@ -127,55 +154,58 @@
   ([store target remote-max-tx]
    (ensure-cache store target remote-max-tx nil))
   ([store target remote-max-tx schema-revision]
-   (let [target        (long (or target 0))
+   (when-not (writing-view? store)
+     (let [target        (long (or target 0))
          cached-max-tx (cached-remote-cache-max-tx store)]
-     (if-some [^LRUCache cache (cache-for-store store)]
-       (if (or (< ^long (.target cache) ^long target)
-               (remote-schema-changed? store schema-revision)
-               (and (some? remote-max-tx)
-                    (some? cached-max-tx)
-                    (< (long cached-max-tx)
-                       (long remote-max-tx))))
-         (refresh-cache store target remote-max-tx)
-         (do
-           (.setTarget cache target)
-           (mark-remote-cache-max-tx! store remote-max-tx)
-           (mark-remote-cache-check! store)))
-       (refresh-cache store target remote-max-tx))
-     (mark-remote-schema-revision! store schema-revision))))
+       (if-some [^LRUCache cache (cache-for-store store)]
+         (if (or (< ^long (.target cache) ^long target)
+                 (remote-schema-changed? store schema-revision)
+                 (and (some? remote-max-tx)
+                      (some? cached-max-tx)
+                      (< (long cached-max-tx)
+                         (long remote-max-tx))))
+           (refresh-cache store target remote-max-tx)
+           (do
+             (.setTarget cache target)
+             (mark-remote-cache-max-tx! store remote-max-tx)
+             (mark-remote-cache-check! store)))
+         (refresh-cache store target remote-max-tx))
+       (mark-remote-schema-revision! store schema-revision)))))
 
 (defn refresh-remote-cache!
   [store]
-  (let [cache (cache-for-store store)]
-    (when (should-check-remote-cache? store cache)
-      (let [{:keys [last-modified max-tx schema-revision]}
-            (i/db-info store)
-            target        (long (or last-modified 0))
-            cached-max-tx (cached-remote-cache-max-tx store)]
-        (if (or (nil? cache)
-                (remote-schema-changed? store schema-revision)
-                (< ^long (.target ^LRUCache cache) ^long target)
-                (and (some? max-tx)
-                     (some? cached-max-tx)
-                     (< (long cached-max-tx)
-                        (long max-tx))))
-          (refresh-cache store target max-tx)
-          (do
-            (mark-remote-cache-max-tx! store max-tx)
-            (mark-remote-cache-check! store)))
-        (mark-remote-schema-revision! store schema-revision)))))
+  (when-not (writing-view? store)
+    (let [cache (cache-for-store store)]
+      (when (should-check-remote-cache? store cache)
+        (let [{:keys [last-modified max-tx schema-revision]}
+              (i/db-info store)
+              target        (long (or last-modified 0))
+              cached-max-tx (cached-remote-cache-max-tx store)]
+          (if (or (nil? cache)
+                  (remote-schema-changed? store schema-revision)
+                  (< ^long (.target ^LRUCache cache) ^long target)
+                  (and (some? max-tx)
+                       (some? cached-max-tx)
+                       (< (long cached-max-tx)
+                          (long max-tx))))
+            (refresh-cache store target max-tx)
+            (do
+              (mark-remote-cache-max-tx! store max-tx)
+              (mark-remote-cache-check! store)))
+          (mark-remote-schema-revision! store schema-revision))))))
 
 (defn refresh-cache-if-stale
   "Refresh a local read cache only when the store has advanced past its target.
   Writers already invalidate affected entries and advance that target. Empty
-  capacity and transaction-disabled caches need no read-side validation."
+  capacity and writer views need no read-side validation."
   [store]
-  (if-some [^LRUCache cache (cache-for-store store)]
-    (when (and (pos? (.capacity cache)) (not (.isDisabled cache)))
-      (let [target (long (or (last-modified store) 0))]
-        (when (< (.target cache) target)
-          (refresh-cache store target))))
-    (refresh-cache store)))
+  (when-not (writing-view? store)
+    (if-some [^LRUCache cache (cache-for-store store)]
+      (when (and (pos? (.capacity cache)) (not (.isDisabled cache)))
+        (let [target (long (or (last-modified store) 0))]
+          (when (< (.target cache) target)
+            (refresh-cache store target))))
+      (refresh-cache store))))
 
 (defn cache-disabled?
   [store]
@@ -184,8 +214,9 @@
 (defn ^:no-doc cache-active?
   "Whether results can be retained. Zero capacity avoids the LRU monitor."
   [store]
-  (let [cache (cache-for-store store)]
-    (and cache (pos? (.capacity cache)) (not (.isDisabled cache)))))
+  (when-not (writing-view? store)
+    (let [cache (cache-for-store store)]
+      (and cache (pos? (.capacity cache)) (not (.isDisabled cache))))))
 
 (defn disable-cache
   [store]
@@ -197,23 +228,25 @@
 
 (defn cache-get
   [store k]
-  (when-let [^LRUCache cache (cache-for-store store)]
+  (when-let [^LRUCache cache (when-not (writing-view? store) (cache-for-store store))]
     (when-some [entry (.get cache k)]
       (result-cache/restore entry))))
 
 (defn cache-put
   [store k v]
-  (when-some [entry (result-cache/snapshot v)]
-    (.put (cache-for-store store) k entry)))
+  (when-let [^LRUCache cache (when-not (writing-view? store) (cache-for-store store))]
+    (when-some [entry (result-cache/snapshot v)]
+      (.put cache k entry))))
 
 (defn ^:no-doc cache-token
   [store]
-  (when-let [^LRUCache cache (cache-for-store store)]
+  (when-let [^LRUCache cache (when-not (writing-view? store) (cache-for-store store))]
     [cache (.generation cache)]))
 
 (defn- cache-entry-if-current
   [store [^LRUCache cache generation] k entry]
   (and cache
+       (not (writing-view? store))
        (identical? cache
                    (cache-for-store store))
        (.putIfGeneration cache k entry (long generation))))
@@ -273,7 +306,6 @@
    (when (and validate (nil? (cache-for-store store)))
      (validate))
    (if (and (cache-active? store)
-            (not (and (satisfies? l/IWriting store) (l/writing? store)))
             (remote-cache/immutable-data? key)
             (remote-read-cacheable? store true))
      (let [key    [:remote-read (remote-cache/serialized-key key)]
@@ -300,10 +332,13 @@
 
 (defn- remove-cache-by-dir!
   [cache-dir]
-  (when-let [^LRUCache cache (.remove ^ConcurrentHashMap caches cache-dir)]
-    (locking cache
-      (.beginInvalidation cache (.target cache))
-      (.clear cache)))
+  (with-current-cache
+    cache-dir
+    (fn [^LRUCache cache]
+      (when cache
+        (.remove ^ConcurrentHashMap caches cache-dir)
+        (.beginInvalidation cache (.target cache))
+        (.clear cache))))
   (.remove ^ConcurrentHashMap remote-cache-max-tx cache-dir)
   (.remove ^ConcurrentHashMap remote-cache-schema-revision cache-dir)
   (.remove ^ConcurrentHashMap remote-cache-check-ms cache-dir))
@@ -453,7 +488,7 @@
          ;; Direct index reads can bypass db?, including on retained DB views.
          _#          (when (and remote?# (cache-active? store#))
                        (refresh-remote-cache! store#))
-         cache#      (cache-for-store store#)
+         cache#      (when-not (writing-view? store#) (cache-for-store store#))
          cache?#     (and cache#
                           (pos? (.capacity cache#))
                           (not (.isDisabled cache#))
@@ -479,38 +514,92 @@
   [store attr compute-capacity]
   (wrap-cache store [:string-cache-capacity attr] (compute-capacity)))
 
+(defn- invalidation-limit ^long [^LRUCache cache]
+  (max 4096 (* 8 (if cache (long (.capacity cache)) 0))))
+
+(defn- invalidate-local!
+  [store ^LRUCache cache tx-data target n]
+  (if (pos? (long n))
+    (do
+      (.beginInvalidation cache (long target))
+      (when-not (.isEmpty cache)
+        (if (or (nil? tx-data) (>= (long n) (invalidation-limit cache)))
+          (.clear cache)
+          (let [touches (deps/tx-touch-summary tx-data cache)]
+            (deps/remove-affected-cache-entries! store cache touches tx-data)))))
+    (.setTarget cache (long target))))
+
+(deftype ^:private ReadCacheCommit [store ^objects pending]
+  l/ITransactionState
+  (restore-transaction-state! [_ _] nil)
+  l/ITransactionCommitBoundary
+  (commit-with-publication! [_ commit!]
+    (with-current-cache
+      (dir store)
+      (fn [^LRUCache cache]
+        (when cache
+          (let [batches (aget pending 3)
+                datoms (if batches (eduction cat batches) (aget pending 0))]
+            (invalidate-local! store cache datoms
+                               (long (aget pending 1)) (long (aget pending 2)))))
+        (commit!)))))
+
+(defn- stage-invalidation!
+  [^Store store tx-data target n cache]
+  ;; The Store's shared native slot identifies the transaction without borrowing
+  ;; the scoped writer or draining a frozen suffix.
+  (let [rtx @(.-write-txn store)
+        ^ReadCacheCommit boundary
+        (or (l/transaction-commit-boundary rtx)
+            (let [boundary (ReadCacheCommit. store (object-array [nil 0 0 nil]))]
+              (l/enlist-commit-boundary! rtx boundary)
+              boundary))
+        ^objects pending (.-pending boundary)
+        before (long (aget pending 2))
+        total (+ before (long n))]
+    (aset pending 1 (Long/valueOf (max (long (aget pending 1)) (long (or target 0)))))
+    (aset pending 2 (Long/valueOf total))
+    (when (pos? (long n))
+      (if (and tx-data (< total (invalidation-limit cache)))
+        (if-let [^FastList batches (aget pending 3)]
+          (.add batches tx-data)
+          (if (zero? before)
+            (aset pending 0 tx-data)
+            (when-let [first-batch (aget pending 0)]
+              (let [batches (FastList. (int 2))]
+                (.add batches first-batch)
+                (.add batches tx-data)
+                (aset pending 0 nil)
+                (aset pending 3 batches)))))
+        ;; Once precise invalidation has been abandoned, keep only the count.
+        (do (aset pending 0 nil)
+            (aset pending 3 nil))))))
+
 (defn invalidate-cache
   ([store tx-data target]
    (invalidate-cache store tx-data target nil))
   ([store tx-data target remote-max-tx]
    (invalidate-cache store tx-data target remote-max-tx nil))
   ([store tx-data target remote-max-tx datom-count]
-   (if-some [^LRUCache cache (cache-for-store store)]
-     (do
-       (if (remote-store? store)
-         ;; Reports omit other clients' commits and in-flight remote reads.
-         (locking cache
-           (.beginInvalidation cache (long (or target 0)))
-           (.clear cache))
-         (if (if (some? datom-count) (pos? (long datom-count)) (seq tx-data))
-           (locking cache
-             (.beginInvalidation cache (long (or target 0)))
-             (when-not (.isEmpty cache)
-               ;; Bound invalidation work for bulk writes. Counted requests and
-               ;; grouped metadata decide this without scanning their datoms.
-               (let [limit (max 4096 (* 8 (long (.capacity cache))))
-                     n     (or datom-count
-                               (when (instance? Collection tx-data)
-                                 (.size ^Collection tx-data))
-                               (bounded-count limit tx-data))]
-                 (if (or (nil? tx-data) (>= (long n) limit))
-                   (.clear cache)
-                   (let [touches (deps/tx-touch-summary tx-data cache)]
-                     (deps/remove-affected-cache-entries!
-                       store cache touches tx-data))))))
-           (.setTarget cache (long (or target 0)))))
-       (mark-remote-cache-max-tx! store remote-max-tx))
-     (refresh-cache store target remote-max-tx))))
+   (let [^LRUCache cache (cache-for-store store)
+         n (long (or datom-count
+                     (when (instance? Collection tx-data) (.size ^Collection tx-data))
+                     (bounded-count (invalidation-limit cache) tx-data)))]
+     (if (writing-view? store)
+       (when (instance? Store store)
+         (stage-invalidation! store tx-data target n cache))
+       (if cache
+         (with-current-cache
+           (dir store)
+           (fn [^LRUCache current]
+             (when current
+               (if (remote-store? store)
+                 ;; Reports omit other clients' commits and in-flight reads.
+                 (do (.beginInvalidation current (long (or target 0)))
+                     (.clear current))
+                 (invalidate-local! store current tx-data (long (or target 0)) n)))
+             (mark-remote-cache-max-tx! store remote-max-tx)))
+         (refresh-cache store target remote-max-tx))))))
 
 (defn invalidate-remote-cache!
   "Discard results after an uncertain write without fetching remote metadata."

@@ -8,6 +8,30 @@ import java.nio.charset.StandardCharsets;
 
 public class BufOps {
 
+    /** Byte count for String.getBytes(UTF_8), including '?' for lone surrogates. */
+    public static long utf8Length(String value) {
+        long bytes = 0;
+        for (int i = 0; i < value.length(); i++) {
+            char ch = value.charAt(i);
+            if (ch < 0x80) {
+                bytes++;
+            } else if (ch < 0x800) {
+                bytes += 2;
+            } else if (Character.isSurrogate(ch)) {
+                if (Character.isHighSurrogate(ch) && i + 1 < value.length()
+                        && Character.isLowSurrogate(value.charAt(i + 1))) {
+                    bytes += 4;
+                    i++;
+                } else {
+                    bytes++;
+                }
+            } else {
+                bytes += 3;
+            }
+        }
+        return bytes;
+    }
+
     /** Request-owned UTF-8 scratch; uses the JDK array encoder and replacement rules. */
     public static final class Utf8Encoder {
         private CharBuffer chars;

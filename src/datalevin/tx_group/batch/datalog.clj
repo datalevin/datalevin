@@ -160,9 +160,7 @@
           committed-store (if changed?
                             (s/transfer-after-schema-change store raw)
                             (s/transfer store raw))
-          committed (db/transfer current committed-store)
-          ^WriteGroup group @(:group context)]
-      (db/invalidate-write-group! committed-store group)
+          committed (db/transfer current committed-store)]
       (doseq [entry (.entrySet connections)]
         (let [conn (.getKey ^java.util.Map$Entry entry)
               {:keys [before publications]} (.getValue ^java.util.Map$Entry entry)
@@ -173,10 +171,8 @@
       (dotimes [idx (batch/batch-count b)]
         (let [d (batch/batch-at b idx)
               data (batch/data d)
-              publication (:datalog-publication (batch/context d))
               conn (:datalog-conn (batch/context d))
-              after (or (when conn @conn)
-                        (when publication @publication) committed)]
+              after (if conn @conn committed)]
           (batch/set-data! d (batch/with-data-result!
                               data (readable-result (:result data) after)))))
       committed)))
@@ -213,7 +209,7 @@
              :wrap-execution
              (fn [execute b]
                (let [ctx {:current (volatile! nil) :group (volatile! nil)
-                          :cache (volatile! nil) :connections (IdentityHashMap.)
+                          :connections (IdentityHashMap.)
                           :native-view (object-array 2)
                           :resolver-native (volatile! nil)
                           :resolver-store (volatile! nil)
@@ -226,17 +222,19 @@
                           :batch b}]
                  (vreset! context ctx)
                  (try (execute)
-                      (finally
-                        (when-let [[store disabled?] @(:cache ctx)]
-                          (when-not disabled? (db/enable-cache store)))
-                        (vreset! context nil)))))
+                      (finally (vreset! context nil)))))
              :native-view! (fn [native]
                              ;; This is the owned writer, not an exposed member
                              ;; handle. RMW refreshes it after native map growth.
                              (vreset! (:resolver-native @context) native))
              :finish-preparation! (fn [_ _]
                                     (when-let [group @(:group @context)]
-                                      (s/write-group-metadata group)))
+                                      (let [current @(:current @context)
+                                            store (:store current)]
+                                        (when (> (long (i/max-tx store)) (long (:max-tx current)))
+                                          (db/refresh-cache store (s/observed-state-sync-ms store)))
+                                        (db/invalidate-write-group! store group)
+                                        (s/write-group-metadata group))))
              :storage-rows! (fn [native]
                               (when-let [group @(:group @context)]
                                 (binding [s/*write-group* group
@@ -270,7 +268,8 @@
 
 (defn- resolver-indexes!
   [context store]
-  (vreset! (:resolver-store context) store)
+  (let [store-ref (:resolver-store context)]
+    (when-not (identical? @store-ref store) (vreset! store-ref store)))
   (or @(:resolver-indexes context)
       (let [native (kv/->KVLMDB @(:resolver-native context) nil)
             index-store (s/transfer store native)
@@ -289,78 +288,72 @@
         indexes)))
 
 (defn- writing-db!
-  [context conn lmdb]
+  [context conn lmdb native request]
   (let [^DB before @conn
-        ^DB previous (or @(:current context) before)
+        current @(:current context)
+        ^DB previous (or current before)
         ^Store store (.-store previous)
-        _ (when-not @(:current context) (s/maybe-ensure-current! store))
-        tx-store (if (identical? (kv/raw-lmdb (.-lmdb store))
-                                (kv/raw-lmdb lmdb))
+        _ (when-not current (s/maybe-ensure-current! store))
+        same-writer? (identical? (kv/raw-lmdb (.-lmdb store)) native)
+        tx-store (if same-writer?
                    store (s/transfer store lmdb))
         ;; Option publication can race the earlier queue checks. Transfer owns
         ;; the options snapshot this writer will use; validate that exact Store
         ;; before user code or secondary indexing can mutate external state.
-        _ (check-store-isolation! (:batch context)
-                                  (l/request-context (kv/raw-lmdb lmdb)) tx-store)
+        _ (check-store-isolation! (:batch context) request tx-store)
         tx-db (cond-> (cond
-                       (:datalog-prepare? (l/request-context (kv/raw-lmdb lmdb)))
+                       (:datalog-prepare? request)
                        ;; Order caches belong to the batch; custom functions
                        ;; receive the active member's capture and validity.
                        (let [[eavt avet] (resolver-indexes! context tx-store)]
-                         (if (and (identical? tx-store store)
+                         (if (and same-writer?
                                   (identical? eavt (:eavt previous))
                                   (identical? avet (:avet previous)))
                            previous
                            (assoc previous :store tx-store :eavt eavt :avet avet)))
 
-                       (and (identical? tx-store store)
+                       (and same-writer?
                             (empty? (:eavt previous)) (empty? (:avet previous)))
                        previous
 
                        :else (db/transfer previous tx-store))
-                (nil? @(:current context))
+                (nil? current)
                 (assoc :max-eid (i/init-max-eid tx-store)
                        :max-tx (i/max-tx tx-store)))
         tx-db (if (identical? (db/runtime-opts tx-db) (db/runtime-opts before))
                 tx-db (db/carry-runtime-opts tx-db before))]
-    (when-not @(:cache context)
-      (vreset! (:cache context) [store (db/cache-disabled? store)])
-      (db/disable-cache store))
-    (when-not @(:group context)
+    (when-not current
       (vreset! (:group context) (db/make-write-group tx-store)))
     tx-db))
 
 (defn- record-connection!
   [context conn publication]
   (let [^IdentityHashMap connections (:connections context)
-        entry (or (.get connections conn) {:before @conn})]
-    (.put connections conn (if publication
-                             (update entry :publications (fnil conj []) publication)
-                             entry))))
+        entry (.get connections conn)]
+    (when (or publication (nil? entry))
+      (let [entry (or entry {:before @conn})]
+        (.put connections conn (if publication
+                                 (update entry :publications (fnil conj []) publication)
+                                 entry))))))
 
-(defn- resolver-bindings! [context tx-db]
-  (let [native (kv/raw-lmdb (.-lmdb ^Store (:store tx-db)))]
-    (if (:datalog-prepare? (l/request-context native))
-      (or @(:resolver-bindings context)
-          (let [bindings {#'s/*write-group* @(:group context)
-                          #'s/*validate-secondary-indexing!*
-                          (:validate-secondary-indexing! context)
-                          #'txcommon/*batch-prepare*
-                          (PreparationContext. (l/prepare-flush native)
-                                               (:group context) nil false
-                                               (.-scalar-pending ^WriteGroup @(:group context))
-                                               (HashMap.) true
-                                               (long (.size ^FastList
-                                                            (.-datom-batches ^WriteGroup
-                                                                      @(:group context))))
-                                               (long (.size ^FastList
-                                                            (.-datom-batches ^WriteGroup
-                                                                      @(:group context)))))}]
-            (vreset! (:resolver-bindings context) bindings)
-            bindings))
-      {#'s/*write-group* @(:group context)
-       #'s/*validate-secondary-indexing!* (:validate-secondary-indexing! context)
-       #'txcommon/*batch-prepare* nil})))
+(defn- resolver-bindings! [context native request]
+  (if (:datalog-prepare? request)
+    (or @(:resolver-bindings context)
+        (let [group (:group context)
+              ^WriteGroup writing @group
+              start (long (.size ^FastList (.-datom-batches writing)))
+              bindings {#'s/*write-group* writing
+                        #'s/*validate-secondary-indexing!*
+                        (:validate-secondary-indexing! context)
+                        #'txcommon/*batch-prepare*
+                        (PreparationContext. (l/prepare-flush native) group nil false
+                                             (.-scalar-pending writing)
+                                             (HashMap.) true start start)}]
+          (vreset! (:resolver-bindings context) bindings)
+          bindings))
+    {#'s/*write-group* @(:group context)
+     #'s/*validate-secondary-indexing!* (:validate-secondary-indexing! context)
+     #'txcommon/*batch-prepare* nil}))
 
 (defn- native-kv-view! [context native]
   (let [^objects scope (:native-view context)]
@@ -375,7 +368,8 @@
         [eavt avet] (resolver-indexes! context (:store before))
         tx-db (assoc before :eavt eavt :avet avet)]
     (reset! conn tx-db)
-    (Var/pushThreadBindings (resolver-bindings! context tx-db))
+    (let [native (kv/raw-lmdb (.-lmdb ^Store (:store tx-db)))]
+      (Var/pushThreadBindings (resolver-bindings! context native (l/request-context native))))
     (try
       (txcommon/prepare-pending-index! txcommon/*batch-prepare* tx-db)
       (let [report (transact! conn tx-data tx-meta)
@@ -468,34 +462,31 @@
       (try (body tx)
            (finally (.setBeforeRead writer nil))))))
 
-(defn- execute-bound-body!
-  [context conn tx-db body publication notifications]
+(defn- prepare-body-indexes!
+  [context tx-db request]
   (when-let [preparation (get @(:resolver-bindings context) #'txcommon/*batch-prepare*)]
-    (if (:datalog-fast? (l/request-context
-                        (kv/raw-lmdb (.-lmdb ^Store (:store tx-db)))))
+    (if (:datalog-fast? request)
       (txcommon/prepare-pending-index! preparation tx-db)
-      (txcommon/materialize-scalar-pending! preparation tx-db)))
+      (txcommon/materialize-scalar-pending! preparation tx-db))))
+
+(defn- execute-bound-body!
+  [context conn tx-db request body publication notifications]
+  (prepare-body-indexes! context tx-db request)
   (let [tx (atom tx-db :meta (cond-> (meta conn)
                               notifications (assoc ::notifications notifications)))
-        result (if (:datalog-prepare?
-                     (l/request-context (kv/raw-lmdb (.-lmdb ^Store (:store tx-db)))))
+        result (if (:datalog-prepare? request)
                  (body tx)
                  (execute-explicit-body! context tx body))]
-    (record-connection! context conn publication)
+    (record-connection! context conn (when (and notifications @notifications) publication))
     (vreset! (:current context) @tx)
     result))
-
-(defn- execute-body!
-  [context conn tx-db body publication notifications]
-  (Var/pushThreadBindings (resolver-bindings! context tx-db))
-  (try (execute-bound-body! context conn tx-db body publication notifications)
-       (finally (Var/popThreadBindings))))
 
 (defn- execute-scalar!
   [control conn prepared tx-data tx-meta stamp! fallback! native]
   (let [context @(:datalog-context control)
-        tx-db (writing-db! context conn (native-kv-view! context native))]
-    (Var/pushThreadBindings (resolver-bindings! context tx-db))
+        request (l/request-context native)
+        tx-db (writing-db! context conn (native-kv-view! context native) native request)]
+    (Var/pushThreadBindings (resolver-bindings! context native request))
     (try
       (when-let [preparation txcommon/*batch-prepare*]
         (txcommon/prepare-pending-index! preparation tx-db))
@@ -505,7 +496,7 @@
             report)
         ;; Stale preparation uses the general runner in this same transaction.
         ;; No caller body is resubmitted or evaluated twice.
-        (execute-bound-body! context conn tx-db
+        (execute-bound-body! context conn tx-db request
                              #(fallback! % tx-data tx-meta) nil nil))
       (finally (Var/popThreadBindings)))))
 
@@ -532,33 +523,57 @@
        :isolated? (or (:isolated? opts)
                       (s/synchronous-secondary-indexing? (:store @conn)))}))))
 
+(defn- submit-transaction!
+  [control conn body opts]
+  ((:body! control)
+   (fn [lmdb]
+     (let [context @(:datalog-context control)
+           native (kv/raw-lmdb lmdb)
+           request (l/request-context native)
+           tx-db (writing-db! context conn lmdb native request)]
+       (Var/pushThreadBindings (resolver-bindings! context native request))
+       (try (body context tx-db request)
+            (finally (Var/popThreadBindings)))))
+   (update opts :context assoc :datalog-conn conn
+           :isolated? (or (get-in opts [:context :isolated?])
+                          (s/synchronous-secondary-indexing? (:store @conn))))))
+
+(defn transact!
+  "Run an internal report-producing operation against the batch's writer DB."
+  [control conn transact opts]
+  (submit-transaction!
+    control conn
+    (fn [context tx-db request]
+      (prepare-body-indexes! context tx-db request)
+      (let [report (transact tx-db)]
+        (record-connection! context conn nil)
+        (vreset! (:current context) (db/carry-runtime-opts (:db-after report) tx-db))
+        report))
+    opts))
+
 (defn with-transaction!
   "Run one Datalog body on the elected native owner and publish after commit."
   [control conn body opts]
   (let [publication (volatile! nil)
-        notifications (FastList.)
-        result
-        ((:body! control)
-         (fn [lmdb]
-           (let [context @(:datalog-context control)]
-             (execute-body! context conn (writing-db! context conn lmdb)
-                            body publication notifications)))
-         (assoc opts :context (assoc (:context opts) :datalog-conn conn
-                               :datalog-publication publication
-                               :isolated? (or (get-in opts [:context :isolated?])
-                                              (s/synchronous-secondary-indexing?
-                                                (:store @conn))))))]
+        notifications (volatile! nil)
+        result (submit-transaction! control conn
+                                    (fn [context tx-db request]
+                                      (execute-bound-body! context conn tx-db request
+                                                           body publication notifications))
+                                    opts)]
     ;; Explicit abort returns the body's result but publishes neither its
     ;; staged connection nor its listeners. Callbacks run after owner handoff.
     (when-let [after @publication]
-      (doseq [[callback report] notifications]
+      (doseq [[callback report] @notifications]
         (callback (readable-result report after))))
     result))
 
 (defn defer-listeners!
   "Retain transaction-local listeners until the enclosing native commit."
   [conn report]
-  (when-let [^FastList notifications (::notifications (meta conn))]
-    (doseq [[_ callback] (some-> (:listeners (meta conn)) deref)]
-      (.add notifications [callback report]))
+  (when-let [notifications (::notifications (meta conn))]
+    (when-let [listeners (some-> (:listeners (meta conn)) deref seq)]
+      (let [^FastList pending (or @notifications (vreset! notifications (FastList.)))]
+        (doseq [[_ callback] listeners]
+          (.add pending [callback report]))))
     true))

@@ -16,7 +16,8 @@
    [datalevin.vector :as v])
   (:import
    [java.util HashMap IdentityHashMap]
-   [org.eclipse.collections.impl.list.mutable FastList]))
+   [org.eclipse.collections.impl.list.mutable FastList]
+   [org.eclipse.collections.impl.list.mutable.primitive IntArrayList]))
 
 (defn- op-ref
   "Extract the document reference from a fulltext or idoc index operation."
@@ -39,11 +40,11 @@
         (:a :g) (add-doc engine ref (peek d) false)
         (:d :r) (remove-doc engine ref)))))
 
-(defn- fulltext-entry
-  [ref text]
+(defn- index-entry
+  [ref value]
   (let [entry (object-array 2)]
     (aset entry 0 ref)
-    (aset entry 1 text)
+    (aset entry 1 value)
     entry))
 
 (defn- fulltext-op-entry
@@ -55,6 +56,24 @@
     entry))
 
 (def ^:private ^:const max-fulltext-batch-size 1024)
+
+(defn- record-fulltext-transition!
+  [^objects state kind ^long position]
+  (when-let [last-kind (aget state 1)]
+    ;; Repeated same-kind operations do not prove initial membership.
+    (if (= kind last-kind)
+      (aset state 1 nil)
+      (do
+        (aset state 1 kind)
+        (aset state 3 (Long/valueOf position))))))
+
+(defn- retain-fulltext-transition?
+  [^objects state ^long position]
+  (if-let [last-kind (when state (aget state 1))]
+    (let [first-kind (aget state 0)]
+      (and (= first-kind last-kind)
+           (== position (long (aget state (if (= first-kind :add) 3 2))))))
+    true))
 
 (defn coalesce-fulltext-operations
   "Retain net effects of resolved transitions, in their original order.
@@ -77,27 +96,17 @@
 
       :else
       (let [states (HashMap.)]
-        (doseq [op operations]
-          (let [ref (ref-fn op)]
-            (if-let [^objects state (.get states ref)]
-              (do
-                ;; Repeated same-kind operations are not resolved transitions.
-                ;; Preserve them rather than infer their initial membership.
-                (when (= (kind-fn op) (kind-fn (aget state 1)))
-                  (aset state 2 false))
-                (aset state 1 op))
-              (.put states ref (object-array [op op true])))))
+        (dotimes [position n]
+          (let [op   (.get operations position)
+                ref  (ref-fn op)
+                kind (kind-fn op)]
+            (if-let [state (.get states ref)]
+              (record-fulltext-transition! state kind position)
+              (.put states ref (object-array [kind kind position position])))))
         (loop [idx 0 result nil]
           (if (< idx n)
             (let [op (.get operations idx)
-                  ^objects state (.get states (ref-fn op))
-                  first-op (aget state 0)
-                  last-op (aget state 1)
-                  first-kind (kind-fn first-op)
-                  keep? (or (not (aget state 2))
-                            (and (= first-kind (kind-fn last-op))
-                                 (identical? op (if (identical? first-kind :add)
-                                                  last-op first-op))))
+                  keep? (retain-fulltext-transition? (.get states (ref-fn op)) idx)
                   ^FastList result
                   (if keep?
                     (when result (doto ^FastList result (.add op)))
@@ -105,6 +114,92 @@
                                                 (.subList operations 0 idx))))]
               (recur (unchecked-inc-int idx) result))
             (or result operations)))))))
+
+(defn index-add?
+  [op]
+  (case (nth op 0)
+    (:a :g) true
+    false))
+
+(defn- add-only-index-ops?
+  [^FastList operations]
+  (loop [idx 0]
+    (or (= idx (.size operations))
+        (and (index-add? (peek (.get operations idx)))
+             (recur (unchecked-inc-int idx))))))
+
+(defn- engine-state
+  [^IdentityHashMap engines engine]
+  (or (.get engines engine)
+      (let [state (HashMap.)]
+        (.put engines engine state)
+        state)))
+
+(defn- add-engine-entry!
+  [^IdentityHashMap batches engine entry]
+  (let [^FastList entries
+        (or (.get batches engine)
+            (let [entries (FastList.)]
+              (.put batches engine entries)
+              entries))]
+    (.add entries entry)))
+
+(defn- fulltext-batches
+  [search-engines ^FastList operations add-only?]
+  (let [batches (IdentityHashMap.)]
+    (doseq [res operations
+            :let [op   (peek res)
+                  ref  (op-ref op)
+                  add? (or add-only? (index-add? op))
+                  text (when add? (peek (nth op 1)))]
+            domain (nth res 0)]
+      (add-engine-entry! batches (search-engines domain)
+                         (if add-only?
+                           (index-entry ref text)
+                           (fulltext-op-entry (if add? :add :delete) ref text))))
+    batches))
+
+(defn- coalesced-fulltext-batches
+  [search-engines ^FastList operations]
+  (let [n (.size operations)]
+    ;; Two operations on distinct physical references cannot cancel each other.
+    (if (and (= n 2)
+             (not= (op-ref (peek (.get operations 0)))
+                   (op-ref (peek (.get operations 1)))))
+      (fulltext-batches search-engines operations false)
+      (let [engines     (IdentityHashMap.)
+            transitions (FastList. n)
+            source-rows (IntArrayList. n)
+            batches     (IdentityHashMap.)]
+        ;; One shared state per engine/reference. Keep occurrence positions
+        ;; because callers can reuse a raw operation object or alias an engine.
+        (dotimes [row n]
+          (let [res  (.get operations row)
+                op   (peek res)
+                ref  (op-ref op)
+                kind (if (index-add? op) :add :delete)]
+            (doseq [domain (nth res 0)]
+              (let [engine (search-engines domain)
+                    ^HashMap states (engine-state engines engine)
+                    position (.size transitions)
+                    state (if-let [state (.get states ref)]
+                            (do (record-fulltext-transition! state kind position)
+                                state)
+                            (let [state (object-array [kind kind position position engine])]
+                              (.put states ref state)
+                              state))]
+                (.add transitions state)
+                (.add source-rows (int row))))))
+        (dotimes [position (.size transitions)]
+          (let [^objects state (.get transitions position)]
+            (when (retain-fulltext-transition? state position)
+              (let [op   (peek (.get operations (.get source-rows position)))
+                    add? (index-add? op)]
+                (add-engine-entry!
+                  batches (aget state 4)
+                  (fulltext-op-entry (if add? :add :delete) (op-ref op)
+                                     (when add? (peek (nth op 1)))))))))
+        batches))))
 
 (defn- add-fulltext-batches!
   [engine ^FastList entries]
@@ -128,63 +223,17 @@
   ([search-engines ft-ds]
    (fulltext-index search-engines ft-ds false))
   ([search-engines ft-ds coalesce?]
-   (let [^FastList ft-ds ft-ds
-         n               (.size ft-ds)]
-     (if (= n 1)
-       (apply-fulltext-op! search-engines (.get ft-ds 0))
-       (let [add-only? (loop [idx 0]
-                         (if (< idx n)
-                           (let [op   (peek (.get ft-ds idx))
-                                 kind (nth op 0)]
-                             (if (or (identical? kind :a)
-                                     (identical? kind :g))
-                               (recur (unchecked-inc-int idx))
-                               false))
-                           true))]
-         (if add-only?
-           (let [batches (IdentityHashMap.)]
-             (doseq [res    ft-ds
-                     :let   [op   (peek res)
-                             d    (nth op 1)]
-                     domain (nth res 0)
-                     :let   [engine (search-engines domain)
-                             ^FastList entries
-                             (or (.get batches engine)
-                                 (let [entries (FastList.)]
-                                   (.put batches engine entries)
-                                   entries))]]
-               (.add entries
-                     (fulltext-entry
-                       (op-ref op)
-                       (peek d))))
-             (doseq [[engine entries] batches]
-               (add-fulltext-batches! engine entries)))
-           (let [batches (IdentityHashMap.)]
-             (doseq [res    ft-ds
-                     :let   [op   (peek res)
-                             d    (nth op 1)
-                             kind (nth op 0)]
-                     domain (nth res 0)
-                     :let   [engine (search-engines domain)
-                             ^FastList entries
-                             (or (.get batches engine)
-                                 (let [entries (FastList.)]
-                                   (.put batches engine entries)
-                                   entries))]]
-               (.add entries
-                     (case kind
-                       :a (fulltext-op-entry :add d (peek d))
-                       :d (fulltext-op-entry :delete d nil)
-                       :g (fulltext-op-entry :add (op-ref op)
-                                             (peek d))
-                       :r (fulltext-op-entry :delete (op-ref op)
-                                             nil))))
-             (doseq [[engine entries] batches]
-               (transact-fulltext-batches!
-                 engine (if coalesce?
-                          (coalesce-fulltext-operations
-                            entries #(aget ^objects % 0) #(aget ^objects % 1))
-                          entries))))))))))
+   (fulltext-index search-engines ft-ds coalesce? nil))
+  ([search-engines ^FastList ft-ds coalesce? add-only?]
+   (if (= 1 (.size ft-ds))
+     (apply-fulltext-op! search-engines (.get ft-ds 0))
+     (let [add-only? (if (nil? add-only?) (add-only-index-ops? ft-ds) add-only?)
+           batches   (if (and coalesce? (not add-only?))
+                       (coalesced-fulltext-batches search-engines ft-ds)
+                       (fulltext-batches search-engines ft-ds add-only?))
+           apply!    (if add-only? add-fulltext-batches! transact-fulltext-batches!)]
+       (doseq [[engine entries] batches]
+         (apply! engine entries))))))
 
 (defn- apply-vector-op!
   [vector-indices res]
@@ -198,50 +247,32 @@
         :g (add-vec index [:g (nth d 2) (nth d 0) (nth d 1)] (peek d))
         :r (remove-vec index [:g (nth d 2) (nth d 0) (nth d 1)])))))
 
-(defn- vector-entry
-  [ref value]
-  (let [entry (object-array 2)]
-    (aset entry 0 ref)
-    (aset entry 1 value)
-    entry))
-
 (defn vector-index
-  [vector-indices vi-ds]
-  (let [^FastList vi-ds vi-ds
-        n               (.size vi-ds)]
-    (if (= n 1)
-      (apply-vector-op! vector-indices (.get vi-ds 0))
-      (let [add-only? (loop [idx 0]
-                        (if (< idx n)
-                          (let [op   (peek (.get vi-ds idx))
-                                kind (nth op 0)]
-                            (if (or (identical? kind :a)
-                                    (identical? kind :g))
-                              (recur (unchecked-inc-int idx))
-                              false))
-                          true))]
-        (if add-only?
-          (let [batches (IdentityHashMap.)]
-            (doseq [res    vi-ds
-                    :let   [op   (peek res)
-                            d    (nth op 1)
-                            kind (nth op 0)]
-                    domain (nth res 0)
-                    :let   [index   (vector-indices domain)
-                            ^FastList entries
-                            (or (.get batches index)
-                                (let [entries (FastList.)]
-                                  (.put batches index entries)
-                                  entries))]]
-              (.add entries (vector-entry
-                             (if (identical? kind :g)
-                               [:g (nth d 2) (nth d 0) (nth d 1)]
-                               d)
-                             (peek d))))
-            (doseq [[index entries] batches]
-              (v/add-vecs index entries)))
-          (doseq [res vi-ds]
-            (apply-vector-op! vector-indices res)))))))
+  ([vector-indices vi-ds]
+   (vector-index vector-indices vi-ds nil))
+  ([vector-indices ^FastList vi-ds add-only?]
+   (cond
+     (= 1 (.size vi-ds)) (apply-vector-op! vector-indices (.get vi-ds 0))
+
+     (if (nil? add-only?) (add-only-index-ops? vi-ds) add-only?)
+     (let [batches (IdentityHashMap.)]
+       (doseq [[domains op] vi-ds
+               :let   [ref   (op-ref op)
+                       value (peek (nth op 1))]
+               domain domains
+               :let   [index (vector-indices domain)
+                       ^FastList entries
+                       (or (.get batches index)
+                           (let [entries (FastList.)]
+                             (.put batches index entries)
+                             entries))]]
+         (.add entries (index-entry ref value)))
+       (doseq [[index entries] batches]
+         (v/add-vecs index entries)))
+
+     :else
+     (doseq [res vi-ds]
+       (apply-vector-op! vector-indices res)))))
 
 (defn embedding-index
   [embedding-indices em-ds]

@@ -18,7 +18,8 @@
    [clojure.string :as s]
    [taoensso.nippy :as nippy]
    [taoensso.nippy.io :as nippy-io]
-   [taoensso.nippy.impl :as nippy-impl])
+   [taoensso.nippy.impl :as nippy-impl]
+   [taoensso.nippy.schema :as nippy-schema])
   (:import
    [java.util Arrays UUID Date Base64 Base64$Decoder Base64$Encoder]
    [java.util.regex Pattern]
@@ -1158,6 +1159,99 @@
                (put-byte buffer c/separator)
                (put-byte buffer c/false-value)
                (Arrays/copyOfRange (.array buffer) 0 (.position buffer))))))))))
+
+(defn- put-utf8-prefix
+  [^ByteBuffer buffer ^String value]
+  (let [^bytes bytes (.getBytes
+                       ;; One extra UTF-16 unit lets a surrogate pair cross the
+                       ;; character cutoff without changing the emitted prefix.
+                       (.substring value 0 (min (.length value) (inc (.remaining buffer))))
+                       StandardCharsets/UTF_8)]
+    (.put buffer bytes 0 (min (alength bytes) (.remaining buffer)))))
+
+(defn- text-retraction-key
+  [aid value vt ^ByteBuffer buffer]
+  (let [string? (identical? vt :db.type/string)
+        ns (when-not string? (namespace value))
+        text (if string? value (name value))
+        chars (+ (count text) (if string? 0 (inc (count ns))))]
+    ;; Up to three UTF-8 bytes per UTF-16 unit. Leave short values to encode-avg.
+    (when (> chars (quot c/+val-bytes-wo-hdr+ 3))
+      (.clear buffer)
+      (.limit buffer (inc c/+val-bytes-wo-hdr+))
+      (when-not string?
+        (when ns (put-utf8-prefix buffer ns))
+        (when (.hasRemaining buffer) (.put buffer (byte c/separator))))
+      (when (.hasRemaining buffer) (put-utf8-prefix buffer text))
+      (let [size (.position buffer)
+            giant? (> size c/+val-bytes-wo-hdr+)]
+        (Indexable. nil aid value (val-header value vt)
+                    (Arrays/copyOfRange (.array buffer) 0
+                                        (int (if giant? c/+val-bytes-trunc+ size)))
+                    (if giant? c/g0 c/normal))))))
+
+(defn- data-retraction-prefix
+  [aid value ^ByteBuffer buffer]
+  (let [raw? (bytes? value)
+        size (long
+               (cond raw? (alength ^bytes value)
+                     (and (string? value) (nil? nippy/*shared-dict*)
+                          (> (count value) (quot c/+val-bytes-wo-hdr+ 3)))
+                     (BufOps/utf8Length value)
+                     :else 0))]
+    ;; Giant strings/byte arrays use Nippy's medium or large count framing.
+    ;; Write that same frame and copy just enough payload to fill the key.
+    (when (and (<= size Integer/MAX_VALUE) (> (+ size 3) c/+val-bytes-wo-hdr+))
+      (.clear buffer)
+      (.limit buffer c/+val-bytes-trunc+)
+      (if (nippy-impl/md-count? size)
+        (do #_{:clj-kondo/ignore [:unresolved-var]}
+            (nippy-io/write-id buffer (if raw? nippy-schema/id-byte-array-md nippy-schema/id-str-md))
+            (nippy-io/write-md-count buffer size))
+        (do (nippy-io/write-id buffer (if raw? nippy-schema/id-byte-array-lg nippy-schema/id-str-lg))
+            (nippy-io/write-lg-count buffer size)))
+      (if raw?
+        (.put buffer ^bytes value 0 (.remaining buffer))
+        (put-utf8-prefix buffer value))
+      (Indexable. nil aid value c/type-nil
+                  (Arrays/copyOfRange (.array buffer) 0 c/+val-bytes-trunc+) c/g0))))
+
+(def ^:private floats-class (class (float-array 0)))
+
+(defn- float-array-retraction-prefix
+  [aid value ^ByteBuffer buffer]
+  (when (and (nippy-impl/target-release>= 370)
+             (instance? floats-class value)
+             (> (+ 5 (* Float/BYTES (alength ^floats value))) c/+val-bytes-wo-hdr+))
+    (.clear buffer)
+    #_{:clj-kondo/ignore [:unresolved-var]}
+    (nippy-io/write-id buffer nippy-schema/id-float-array-lg)
+    (nippy-io/write-lg-count buffer (alength ^floats value))
+    ;; Include the leading bytes of the last float even if the cut bisects it.
+    (let [start (.position buffer)
+          width (int (quot (- c/+val-bytes-trunc+ start) Float/BYTES))]
+      (.put (.asFloatBuffer buffer) ^floats value 0 width)
+      (.position buffer (+ start (* width Float/BYTES)))
+      (.putFloat buffer (aget ^floats value width))
+      (Indexable. nil aid value c/type-nil
+                  (Arrays/copyOfRange (.array buffer) 0 c/+val-bytes-trunc+) c/g0))))
+
+(defn ^:no-doc retraction-indexable
+  "Build an index key without encoding a full built-in large text or array payload.
+  Return nil for values that should use the ordinary writer encoding."
+  [aid value vt ^ByteBuffer buffer]
+  (case vt
+    :db.type/string (when (string? value) (text-retraction-key aid value vt buffer))
+    :db.type/symbol (when (symbol? value) (text-retraction-key aid value vt buffer))
+    :db.type/keyword (when (and (keyword? value)
+                               (not (#{:db.value/sysMin :db.value/sysMax} value)))
+                       (text-retraction-key aid value vt buffer))
+    (when (identical? ByteOrder/BIG_ENDIAN (.order buffer))
+      (cond
+        (identical? vt :db.type/vec) (float-array-retraction-prefix aid value buffer)
+        (or (nil? vt) (identical? vt :data))
+        (or (data-retraction-prefix aid value buffer)
+            (float-array-retraction-prefix aid value buffer))))))
 
 (deftype Retrieved [e a v g])
 

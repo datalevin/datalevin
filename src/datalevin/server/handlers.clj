@@ -1483,7 +1483,9 @@
           (with-direct-db-transaction-slot
             deps server db-name writing?
             (fn []
-              (apply i/set-schema store (rest args)))))))))
+              (let [result (apply i/set-schema store (rest args))]
+                (db/refresh-cache store)
+                result))))))))
 
 (defn index-attr
   [deps server skey {:keys [args writing?]}]
@@ -1496,8 +1498,10 @@
                        (with-direct-db-transaction-slot
                          deps server db-name writing?
                          (fn []
-                           (i/index-attr (dt-store deps server skey db-name writing?)
-                                         attr))))))))
+                           (let [store (dt-store deps server skey db-name writing?)
+                                 result (i/index-attr store attr)]
+                             (db/refresh-cache store)
+                             result))))))))
 
 (defn- refresh-db-after-resize!
   [deps server db-name writing? previous]
@@ -1752,8 +1756,8 @@
                             (when-let [report (transact-prepared db prepared tx-meta)]
                               (stamp-report report)))
                           (fn [tx _ _] (body tx)))
-                        (datalog/with-transaction!
-                          *datalog-write-control* conn body
+                        (datalog/transact!
+                          *datalog-write-control* conn #(stamp-report (transact %))
                           {:context {:datalog-prepare? true
                                      :isolated? (st/synchronous-secondary-indexing? (:store db0))}}))]
            report)
@@ -2329,15 +2333,7 @@
     deps server skey db-name
     "Don't have permission to alter the database"
     (fn []
-      (let [release-capacity! ((:acquire-transaction-slot! deps) server)
-            cache-store       (atom nil)
-            ;; Owner cleanup covers commit, abort and disconnect. Restore the
-            ;; current cache once, including replacements after schema writes.
-            release-slot!     (fn []
-                                (try
-                                  (when-let [store (first (reset-vals! cache-store nil))]
-                                    (db/enable-cache store))
-                                  (finally (release-capacity!))))]
+      (let [release-slot! ((:acquire-transaction-slot! deps) server)]
         (try
           (let [^Semaphore lock (db-lock deps server db-name)]
             (acquire-db-transaction-slot! deps server db-name lock)
@@ -2352,13 +2348,7 @@
                                :notification-dirty? (volatile! false)}
                         datalog?
                         (merge
-                          (let [_ (when-not (db/cache-disabled? store)
-                                    ;; Index and query caches are shared with
-                                    ;; committed readers. Never retain staged
-                                    ;; reads, even when the transaction aborts.
-                                    (db/disable-cache store)
-                                    (reset! cache-store store))
-                                wstore (st/transfer store wlmdb)
+                          (let [wstore (st/transfer store wlmdb)
                                 opts ((:current-runtime-opts deps)
                                       ((:db-state deps) server db-name))]
                             {:wstore wstore

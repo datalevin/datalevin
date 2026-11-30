@@ -108,6 +108,22 @@
   (commit-transaction-state! [rtx]
     "Discard recovery participants after the native transaction commits."))
 
+(defprotocol ITransactionCommitBoundary
+  (commit-with-publication! [boundary commit!]
+    "Serialize cache publication with the native commit."))
+
+(def ^:private commit-boundary-key (Object.))
+
+(defn transaction-commit-boundary
+  [rtx]
+  (when-let [^java.util.IdentityHashMap states (transaction-states rtx)]
+    (.get states commit-boundary-key)))
+
+(defn enlist-commit-boundary!
+  [rtx boundary]
+  ;; Keep the same boundary when a frozen WAL plan is replayed after map growth.
+  (enlist-transaction-state! rtx commit-boundary-key boundary))
+
 (defn enlist-transaction-states!
   "Retain the original recovery identities when retrying frozen rows."
   [rtx states]
@@ -269,15 +285,18 @@
   ([op dbi k v kt vt f]
    (KVTxData. op dbi k v kt vt f)))
 
-(defn ^:no-doc datom-kv-tx
+(definline ^:no-doc datom-kv-tx
   "Use ordinary EAV operations for unindexed attributes so WAL replay and
-   native batches preserve the same index participation."
+   native batches preserve the same index participation. Inline the five-arg
+   constructor call to keep the indexed entity ID primitive at call sites."
   [e avg added? no-overwrite? noindex?]
-  (if noindex?
-    (if added?
-      (kv-tx :put c/eav e avg :id :raw)
-      (kv-tx :del-list c/eav e [avg] :id :raw))
-    (DatomKVTxData. (long e) avg (boolean added?) (boolean no-overwrite?))))
+  `(let [e# ~e avg# ~avg added?# ~added?
+         no-overwrite?# ~no-overwrite? noindex?# ~noindex?]
+     (if noindex?#
+       (if added?#
+         (kv-tx :put c/eav e# avg# :id :raw)
+         (kv-tx :del-list c/eav e# [avg#] :id :raw))
+       (DatomKVTxData. (long e#) avg# (boolean added?#) (boolean no-overwrite?#)))))
 
 (defn ^:no-doc datom-kv-txs?
   [txs]

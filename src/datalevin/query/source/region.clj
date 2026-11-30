@@ -278,12 +278,12 @@
                           (cond
                             (instance? Pattern node) (pattern! id node location inherited outside bindings literals)
                             (and (empty? path) (grouped/call? node))
-                            (let [{:keys [query clauses outputs] :as spec}
+                            (let [{:keys [query clauses] :as spec}
                                   (grouped/capture! runtime node (:qtimeout parsed) entries-by-source)
                                   live (node-vars [(:qfind query) (:qwith query)])
                                   child (body! clauses (conj location :grouped) source #{} live {} #{} #{} (inc (long depth)))]
                               (site! (assoc (dissoc spec :clauses) :kind :grouped-query :path location
-                                            :parent-region id :branches [child] :exports (set outputs))))
+                                            :parent-region id :branches [child])))
                             (instance? And node)
                             ;; And is grouping, so its clauses belong to this same
                             ;; conjunction. The parser only emits And under Or.
