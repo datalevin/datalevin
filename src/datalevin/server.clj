@@ -25,6 +25,7 @@
    [datalevin.protocol :as p]
    [datalevin.storage :as st]
    [datalevin.storage.options :as store-opts]
+   [datalevin.storage.schema :as store-schema]
    [datalevin.ha :as dha]
    [datalevin.ha.replication :as drep]
    [datalevin.server.auth :as auth]
@@ -1511,7 +1512,8 @@
         (fn [own!]
           (let [lmdb (own! (l/open-kv dir) i/close-kv)]
             (ensure-ha-client-op-dbi-open! lmdb)
-            (doseq [dbi dbis] (i/open-dbi lmdb dbi))
+            (doseq [dbi dbis :when (i/dbi-opts lmdb dbi)]
+              (i/get-dbi lmdb dbi false))
             lmdb))))))
 
 (defn- reusable-open-store
@@ -1641,6 +1643,12 @@
               :expected {:db-id expected-db-id :db-type expected-db-type}
               :actual {:db-id (:db/id catalog) :db-type (:database/type catalog)}}))))
 
+(defn- check-read-only-open-schema! [store requested]
+  (let [installed (i/schema store)
+        effective (store-schema/prepare-schema-update installed requested)]
+    (when (store-schema/schema-update-required? installed effective)
+      (raise "Don't have permission to alter the database schema" {}))))
+
 (defn- open-server-store
   "Open a store. NB. stores are left open"
   [^Server server ^SelectionKey skey
@@ -1682,6 +1690,11 @@
                     open-opts        opts
                     opts             (replica/local-open-opts open-opts)
                     existing-db-now? (db-exists? server db-name)
+                    check-schema?    (and existing-db-now? (some? schema)
+                                          (not (has-permission?
+                                                 ::alter ::database (db-eid sys-conn db-name)
+                                                 (:permissions (get-client server client-id)))))
+                    open-schema      (when-not check-schema? schema)
                     bootstrap-meta   (when (and (replica/enabled? open-opts)
                                                 (not existing-db-now?))
                                        (replica/bootstrap-copy-if-needed!
@@ -1696,18 +1709,18 @@
                                         requested-db-type db-type)
                     store            (or (some-> (get-store server db-name)
                                                  (reusable-store-for-db-type
-                                                   schema opts db-type))
+                                                   open-schema opts db-type))
                                          (try
                                            (case db-type
                                              :datalog   (do
                                                           (dha/recover-ha-local-store-dir-if-needed! dir)
-                                                          (st/open dir schema opts))
+                                                          (st/open dir open-schema opts))
                                              :key-value (ensure-ha-client-op-dbi-open!
                                                           (l/open-kv dir opts)))
                                            (catch Exception e
                                              (if (multiple-lmdb-open-error? e)
                                                (or (await-reusable-store
-                                                    server db-name schema opts db-type)
+                                                    server db-name open-schema opts db-type)
                                                    (throw e))
                                                (throw e)))))
                     store            (if (and (= requested-db-type c/dl-type)
@@ -1717,6 +1730,8 @@
                                          server db-name permissions store opts)
                                        store)
                     store            (try
+                                       (when (and check-schema? (instance? Store store))
+                                         (check-read-only-open-schema! store schema))
                                        (add-store
                                          server db-name store activate-runtime?
                                          runtime-open-opts)

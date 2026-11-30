@@ -701,6 +701,12 @@
     denied-message
     f))
 
+(defn- require-db-alter [handler]
+  (fn [deps server skey {:keys [args] :as message}]
+    (db-alter-permission!
+      deps server skey (first args) "Don't have permission to alter the database"
+      #(handler deps server skey message))))
+
 (defn- client-op-request
   [{:keys [client-op-id client-op-hash client-op-response-kind type]
     :as   message}]
@@ -1969,18 +1975,26 @@
 (defn open-dbi
   [deps server ^SelectionKey skey {:keys [args writing?]}]
   (let [{:keys [client-id]} @(skey-state skey)
-        db-name             (nth args 0)
-        kv                  (kv-store deps server skey db-name writing?)
-        args                (rest args)
-        dbi-name            (first args)]
-    (with-direct-db-transaction-slot
-      deps server db-name writing?
-      (fn []
-        (apply i/open-dbi kv args)))
-    ((:update-client deps) server client-id
-     (fn [m]
-       (update-in m [:stores db-name :dbis] conj dbi-name)))
-    (write-complete! deps skey)))
+        [db-name dbi-name opts] args
+        target (auth/db-eid (sys-conn deps server) db-name)]
+    (with-client-permissions!
+      deps server skey
+      (fn [permissions]
+        (when-not (auth/has-permission? view-act database-obj target permissions)
+          (raise "Don't have permission to open the database" {}))
+        (let [kv (kv-store deps server skey db-name writing?)]
+          (with-direct-db-transaction-slot
+            deps server db-name writing?
+            (fn []
+              (if (auth/has-permission? alter-act database-obj target permissions)
+                (i/open-dbi kv dbi-name opts)
+                (let [installed (i/dbi-opts kv dbi-name)]
+                  (when-not (and installed (= installed (merge installed opts)))
+                    (raise "Don't have permission to alter the database" {}))
+                  (i/get-dbi kv dbi-name false))))))
+        ((:update-client deps) server client-id
+         (fn [m] (update-in m [:stores db-name :dbis] conj dbi-name)))
+        (write-complete! deps skey)))))
 
 (defn list-dbis
   [deps server skey {:keys [args writing?]}]
@@ -3132,9 +3146,9 @@
    :datalog-register-type register-type
    :init-max-eid (normal-dt-handler i/init-max-eid)
    :max-tx (normal-dt-handler i/max-tx)
-   :swap-attr (deserialized-normal-dt-handler 2 i/swap-attr true)
-   :del-attr (normal-dt-handler i/del-attr true)
-   :rename-attr (normal-dt-handler i/rename-attr true)
+   :swap-attr (require-db-alter (deserialized-normal-dt-handler 2 i/swap-attr true))
+   :del-attr (require-db-alter (normal-dt-handler i/del-attr true))
+   :rename-attr (require-db-alter (normal-dt-handler i/rename-attr true))
    :datom-count (normal-dt-handler i/datom-count)
    :load-datoms load-datoms
    :tx-data tx-data
@@ -3145,7 +3159,7 @@
    :open-transact open-transact
    :close-transact close-transact
    :abort-transact abort-transact
-   :set-env-flags (normal-kv-handler i/set-env-flags true)
+   :set-env-flags (require-db-alter (normal-kv-handler i/set-env-flags true))
    :get-env-flags (normal-kv-handler i/get-env-flags)
    :sync sync
    :ha-watermark ha-watermark
@@ -3202,8 +3216,8 @@
    :closed-kv? (normal-kv-handler i/closed-kv?)
    :open-dbi open-dbi
    :register-type register-type
-   :clear-dbi clear-dbi
-   :drop-dbi drop-dbi
+   :clear-dbi (require-db-alter clear-dbi)
+   :drop-dbi (require-db-alter drop-dbi)
    :list-dbis list-dbis
    :copy copy
    :stat stat
