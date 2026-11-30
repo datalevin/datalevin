@@ -164,7 +164,7 @@
       datoms)
     datoms))
 
-(defn cached-av-first-e
+(defn- cached-av-first-e
   "Resolve an identity in the transaction index, skipping retracted values."
   [db a v]
   (let [^SortedSet cached (.subSet ^TreeSortedSet (:avet db)
@@ -173,17 +173,32 @@
 
 (defn ea-first-datom
   "Resolve the first current entity/attribute datom during write preparation."
-  [db e a]
-  (if (resolver-index-active? db)
-    (let [^SortedSet cached (.subSet ^TreeSortedSet (:eavt db)
-                                    (datom e a nil tx0) (datom e a nil txmax))]
-      (if (.isEmpty cached)
-        (i/ea-first-datom (:store db) e a)
-        (or (first-added-datom cached)
-            (first (visible-stored
-                     db (i/slice (:store db) :eav
-                                 (datom e a v0) (datom e a vmax)))))))
-    (i/ea-first-datom (:store db) e a)))
+  ([db e a] (ea-first-datom db e a true))
+  ([db e a stored?]
+   (if (resolver-index-active? db)
+     (let [^SortedSet cached (.subSet ^TreeSortedSet (:eavt db)
+                                      (datom e a nil tx0) (datom e a nil txmax))]
+       (if (.isEmpty cached)
+         (when stored? (i/ea-first-datom (:store db) e a))
+         (or (first-added-datom cached)
+             (when stored?
+               (first (visible-stored
+                        db (i/slice (:store db) :eav
+                                    (datom e a v0) (datom e a vmax))))))))
+     (when stored? (i/ea-first-datom (:store db) e a)))))
+
+(defn eav-first-datom
+  "Resolve an exact value. The pending index holds one addition or tombstone
+  per E/A/V, so either one completely answers the read."
+  [db e a v stored?]
+  (let [^Datom pending
+        (when (resolver-index-active? db)
+          (let [^SortedSet cached (.subSet ^TreeSortedSet (:eavt db)
+                                           (datom e a v tx0) (datom e a v txmax))]
+            (when-not (.isEmpty cached) (.first cached))))]
+    (if pending
+      (when (d/datom-added pending) pending)
+      (when stored? (first (i/fetch (:store db) (datom e a v)))))))
 
 (defn preparation-first-v
   "Resolve a value, retaining a giant reference under the current writer.
@@ -235,30 +250,26 @@
                                 (datom stored-eid a v txmax))))
     stored-eid))
 
+(defmacro ^:private resolve-av-owner
+  "Consult the active overlay before demanding the native owner."
+  [db a v stored-eid]
+  `(if-let [^HashMap pending# (when (scalar-pending-index)
+                                (pending-unique-index *batch-prepare*))]
+     (if-let [^Datom datom# (.get pending# (plan/unique-av-key [~a ~v]))]
+       (when (d/datom-added datom#) (.-e datom#))
+       ~stored-eid)
+     (if (resolver-index-active? ~db)
+       (or (cached-av-first-e ~db ~a ~v)
+           (visible-av-owner ~db ~a ~v ~stored-eid))
+       ~stored-eid)))
+
 (defn av-first-e
   "Resolve the current owner of a unique indexed value during write preparation.
-  The four-argument form carries a planned native result, including absence;
-  the changing pending indexes still determine its current visibility."
+  The four-argument form carries a planned native result, including absence."
   ([db a v]
-   (if-let [^HashMap pending (when (scalar-pending-index)
-                              (pending-unique-index *batch-prepare*))]
-     (if-let [^Datom datom (.get pending (plan/unique-av-key [a v]))]
-       (when (d/datom-added datom) (.-e datom))
-       (i/av-first-e (:store db) a v))
-     (if (resolver-index-active? db)
-       (or (cached-av-first-e db a v)
-           (visible-av-owner db a v (i/av-first-e (:store db) a v)))
-       (i/av-first-e (:store db) a v))))
+   (resolve-av-owner db a v (i/av-first-e (:store db) a v)))
   ([db a v stored-eid]
-   (if-let [^HashMap pending (when (scalar-pending-index)
-                              (pending-unique-index *batch-prepare*))]
-     (if-let [^Datom datom (.get pending (plan/unique-av-key [a v]))]
-       (when (d/datom-added datom) (.-e datom))
-       stored-eid)
-     (if (resolver-index-active? db)
-       (or (cached-av-first-e db a v)
-           (visible-av-owner db a v stored-eid))
-       stored-eid))))
+   (resolve-av-owner db a v stored-eid)))
 
 (defn ea-datoms
   "Resolve current attribute datoms for CAS and retraction preparation."
@@ -353,12 +364,9 @@
       (boolean? value) (uuid? value)
       (and (vector? value) (every? immutable-lookup-value? value))))
 
-(defn lookup-ref-eid
-  "Resolve a proven lookup against current pending ownership and native state.
-  The ordinary attempt cache holds only native results; pending writes always
-  override them. Callers retain lookup syntax and attribute validation."
+(defn- stored-lookup-ref-eid
   [db attr value]
-  (let [store                 (:store db)
+  (let [store (:store db)
         ^LookupRefCache cache *lookup-ref-cache*]
     (if (and (nil? *batch-prepare*)
              cache
@@ -369,15 +377,19 @@
       (let [^HashMap entries (.-entries cache)
             key              [attr value]
             cached           (.getOrDefault entries key ::uncached)]
-        ;; Cache only the native result. Pending additions and retractions may
-        ;; change ownership after any lookup within this attempt.
-        (av-first-e
-          db attr value (if-not (identical? cached ::uncached)
-                          cached
-                          (let [eid (i/av-first-e store attr value)]
-                            (.put entries key eid)
-                            eid))))
-      (av-first-e db attr value))))
+        (if-not (identical? cached ::uncached)
+          cached
+          (let [eid (i/av-first-e store attr value)]
+            (.put entries key eid)
+            eid)))
+      (i/av-first-e store attr value))))
+
+(defn lookup-ref-eid
+  "Resolve a proven lookup against current pending ownership and native state.
+  The ordinary attempt cache holds only native results; pending writes always
+  override them. Callers retain lookup syntax and attribute validation."
+  [db attr value]
+  (resolve-av-owner db attr value (stored-lookup-ref-eid db attr value)))
 
 (defn entid
   [db eid]
@@ -398,12 +410,10 @@
         nil
 
         :else
-        (or (cached-av-first-e db attr value)
-            (lookup-ref-eid db attr value))))
+        (lookup-ref-eid db attr value)))
 
     (keyword? eid)
-    (or (cached-av-first-e db :db/ident eid)
-        (lookup-ref-eid db :db/ident eid))
+    (lookup-ref-eid db :db/ident eid)
 
     :else
     (vld/validate-entity-id-syntax eid)))

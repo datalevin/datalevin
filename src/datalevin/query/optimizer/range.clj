@@ -14,6 +14,7 @@
    [clojure.walk :as w]
    [datalevin.bits :as b]
    [datalevin.constants :as c]
+   [datalevin.parser]
    [datalevin.query.predicate :as qpred]
    [datalevin.query-util :as qu]
    [datalevin.util :as u])

@@ -42,59 +42,61 @@
 
 (defn- nonnegative? [x] (and (integer? x) (<= 0 x Long/MAX_VALUE)))
 
-(defn- captured!
-  "Execution identity comes from the captured request, never caller overrides.
-  The caller has already validated all descriptors, alternatives and regions."
-  [runtime group plan dependent?]
-  (let [options                       (get-in plan [:path :options])
-        {:keys [request alternative]} (:capture options)
+(defn- matching-columns?
+  "Compare the ordered layout, ignoring provider annotations on typed columns."
+  [planned columns]
+  (and (vector? planned) (vector? columns) (= (count planned) (count columns))
+       (reduce-kv
+         (fn [_ i {:keys [variable type nullable?]}]
+           (let [column (nth planned i)]
+             (if (and (value/plain-map? column) variable type (some? nullable?)
+                      (= variable (:variable column))
+                      (= type (:type column))
+                      (= nullable? (:nullable? column))
+                      (= 3 (count column)))
+               true
+               (reduced false))))
+         true columns)))
 
-        entry      (some #(when (= (:symbol %) (:source-symbol options))
-                            %)
-                         (:entries group))
-        descriptor (:descriptor entry)
-        columns    #(mapv
-                      (fn [c] (select-keys c [:variable :type :nullable?]))
-                      %)]
-    (control/check-active! (:control runtime))
-    (ensure!
-      (and (= :query-source (get-in plan [:path :method]))
-           (identical? (:control runtime) (get-in group [:context :control]))
-           (= (:query-id runtime) (get-in group [:context :query-id]))
-           (= 2 (get-in group [:context :spi-version]))
-           (= (:context group) (select-keys request common-keys))
-           (satisfies? source/IQuerySourceSession (:session group))
-           entry
-           (identical? descriptor (:source-descriptor request))
-           (= (:source-symbol options) (:source-symbol request))
-           (= (:region-id options) (:region-id request))
-           (nonnegative? (:region-id options))
-           (= (:scope-id options)
-              (:scope-id request)
-              (:scope-id alternative)
-              (get-in descriptor [:scope :id]))
-           (= :all-bindings (:completion alternative))
-           (= (:alternative-id options) (:id alternative))
-           (some? (:plan alternative))
-           (= (:requires options) (columns (:requires alternative)))
-           (= (:columns options) (columns (:columns alternative)))
-           (vector? (:requires alternative))
-           (= dependent? (boolean (seq (:requires alternative))))
-           (identical? (:consumption options) (:consumption group)))
-      :open)
-    {:alternative alternative
-     :request
-     (cond-> (assoc
-               (:context group)
-               :alternative-id (:id alternative)
-               :plan (:plan alternative)
-               :source-symbol (:symbol entry)
-               :definition-fingerprint (:definition-fingerprint descriptor)
-               :scope-id (:scope-id options)
-               :region-id (:region-id options))
-       (contains? (:properties alternative) :consumption-group)
-       (assoc :consumption-group
-              (get-in alternative [:properties :consumption-group])))}))
+(defn- captured!
+  "Bind the selected plan to this invocation and construct its open request."
+  [runtime group path dependent?]
+  (control/check-active! (:control runtime))
+  (let [{:keys [method options]} path
+        {:keys [request alternative]} (:capture options)
+        context (:context group)]
+    (ensure! (and (= :query-source method)
+                  (identical? (:control runtime) (:control context))
+                  (= (:query-id runtime) (:query-id context))
+                  (= 2 (:spi-version context))
+                  (identical? (:consumption options) (:consumption group))
+                  (satisfies? source/IQuerySourceSession (:session group))
+                  (= context (select-keys request common-keys)))
+             :open)
+    (let [{:keys [source-symbol region-id scope-id alternative-id]} options
+          entry (some #(when (= source-symbol (:symbol %)) %) (:entries group))
+          descriptor (:descriptor entry)]
+      (ensure! (and entry (identical? descriptor (:source-descriptor request))
+                    (= source-symbol (:source-symbol request))
+                    (= region-id (:region-id request)) (nonnegative? region-id)
+                    (= scope-id (:scope-id request) (:scope-id alternative)
+                       (get-in descriptor [:scope :id]))
+                    (= alternative-id (:id alternative)) (some? (:plan alternative))
+                    (= :all-bindings (:completion alternative)))
+               :open)
+      (ensure! (and (matching-columns? (:requires options) (:requires alternative))
+                    (= dependent? (boolean (seq (:requires alternative))))
+                    (matching-columns? (:columns options) (:columns alternative)))
+               :open)
+      {:alternative alternative
+       :request (cond-> (assoc context
+                               :alternative-id (:id alternative) :plan (:plan alternative)
+                               :source-symbol (:symbol entry)
+                               :definition-fingerprint (:definition-fingerprint descriptor)
+                               :scope-id scope-id :region-id region-id)
+                  (contains? (:properties alternative) :consumption-group)
+                  (assoc :consumption-group
+                         (get-in alternative [:properties :consumption-group])))})))
 
 (defn- deliver-batch!
   [runtime columns dependent? request batch deliver!]
@@ -189,46 +191,47 @@
     (fail! :query-source/incomplete :execution))
   (control/check-active! (:control runtime)))
 
+(defn- scan-captured!
+  [runtime group {:keys [alternative request]} emit!]
+  (rt/with-context
+    runtime request
+    (fn [runtime]
+      (read-open!
+        runtime group alternative request false
+        (fn [batch]
+          (doseq [row (:rows batch)]
+            (emit-all! runtime emit! row)))))))
+
 (defn scan!
   "Exhaust one input-free access. emit! borrows one row until it returns.
   This path constructs no binding IDs, input vectors, or association indexes."
   [runtime group plan emit!]
-  (let [{:keys [alternative request]} (captured! runtime group plan false)]
-    (rt/with-context
-      runtime (select-keys request [:source-symbol :region-id :alternative-id])
-      (fn [runtime]
-        (read-open!
-          runtime group alternative request false
-          (fn [batch]
-            (doseq [row (:rows batch)]
-              (emit-all! runtime emit! row))))))))
+  (scan-captured! runtime group (captured! runtime group (:path plan) false) emit!))
 
 (defn- lookup-keys!
-  [runtime group plan ids collect! emit!]
-  (let [{:keys [alternative request]} (captured! runtime group plan true)]
-    (rt/with-context
-      runtime (select-keys request
-                           [:source-symbol :region-id :alternative-id])
-      (fn [runtime]
-        (with-open [^Closeable keys
-                    (binding/collect! runtime @ids (:requires alternative))]
-          (collect! runtime keys (:requires alternative))
-          (let [opens (:opens (permissions/planning-permission
-                                (:consumption group) alternative))
-                n     (binding/seal! keys (:constraints alternative) opens)]
-            (dotimes [i n]
-              (read-open!
-                runtime group alternative
-                (assoc request :bindings (binding/batch-inputs keys i))
-                true
-                (fn [batch]
-                  (binding/consume!
-                    keys i (:columns alternative) (:rows batch)
-                    (:binding-ids batch)
-                    (:exhausted? batch)
-                    #(emit-all! runtime emit! %1 %2)))))
-            (when-not (binding/complete? keys)
-              (fail! :query-source/incomplete :execution))))))))
+  [runtime group {:keys [alternative request]} ids collect! emit!]
+  (rt/with-context
+    runtime request
+    (fn [runtime]
+      (with-open [^Closeable keys
+                  (binding/collect! runtime @ids (:requires alternative))]
+        (collect! runtime keys (:requires alternative))
+        (let [opens (:opens (permissions/planning-permission
+                              (:consumption group) alternative))
+              n     (binding/seal! keys (:constraints alternative) opens)]
+          (dotimes [i n]
+            (read-open!
+              runtime group alternative
+              (assoc request :bindings (binding/batch-inputs keys i))
+              true
+              (fn [batch]
+                (binding/consume!
+                  keys i (:columns alternative) (:rows batch)
+                  (:binding-ids batch)
+                  (:exhausted? batch)
+                  #(emit-all! runtime emit! %1 %2)))))
+          (when-not (binding/complete? keys)
+            (fail! :query-source/incomplete :execution)))))))
 
 (defn lookup!
   "Collect all outer bindings before any lookup, then exhaust each legal
@@ -236,7 +239,7 @@
   emit! borrows [outer row]; retaining operators must copy/account separately."
   [runtime group plan ids outer-bindings emit!]
   (lookup-keys!
-    runtime group plan ids
+    runtime group (captured! runtime group (:path plan) true) ids
     (fn [runtime keys requires]
       (let [^Iterator iterator (clojure.lang.RT/iter outer-bindings)]
         (while (.hasNext iterator)
@@ -318,7 +321,6 @@
 (defn- execute-shared!
   [runtime group path demand bounds work ids input-cols output-cols tuples]
   (let [ctl        (:control runtime)
-        plan       {:path path}
         dependent? (boolean (seq (get-in path [:options :requires])))
         columns    (get-in path [:options :columns])
         tokens     (volatile! [])
@@ -336,9 +338,9 @@
              (nil? (:required-count bounds))
              (nil? (:max-candidates work)))
         :execution)
-      (captured! runtime group plan dependent?)
-      (own! (control/reserve! ctl {:retained-bytes 2048}))
-      (let [output       (FastList.)
+      (let [capture      (captured! runtime group path dependent?)
+            _            (own! (control/reserve! ctl {:retained-bytes 2048}))
+            output       (FastList.)
             input-tokens (volatile! [])
             ;; Realize maps once under admission, including a streaming/reused
             ;; input tuple. Collector deduplication never reads a mutable outer
@@ -433,12 +435,12 @@
                 (cond
                   dependent?
                   (do (lookup-keys!
-                        runtime group plan ids
+                        runtime group capture ids
                         (partial collect-tuples! input-cols tuples)
                         save-tuple!)
                       output)
                   unit-input?
-                  (do (scan! runtime group plan #(save-tuple! [] %))
+                  (do (scan-captured! runtime group capture #(save-tuple! [] %))
                       output)
                   outer-input?
                   (let [owned (into [] outers)]
@@ -463,8 +465,8 @@
                           ;; after the provider releases its final batch.
                           (doseq [token @input-tokens] (own! token))
                           (vreset! input-tokens [])
-                          (scan!
-                            runtime group plan
+                          (scan-captured!
+                            runtime group capture
                             (fn [row]
                               (own! (rt/charge-copy! runtime row))
                               (.add right-rows
@@ -488,7 +490,7 @@
                                                    (sort-by val (:attrs joined))))
                               :execution)
                             (:tuples joined)))))
-                  :else (do (scan! runtime group plan #(save! {} %)) output))]
+                  :else (do (scan-captured! runtime group capture #(save! {} %)) output))]
             (check!)
             (let [held @tokens]
               ;; Shared operators may retain these tuples after cursor/session
@@ -529,7 +531,7 @@
     (rt/own! runtime #(control/release! token))
     (let [matched (BitSet. n)]
       (lookup-keys!
-        runtime group plan ids
+        runtime group (captured! runtime group (:path plan) true) ids
         (fn [_ keys _]
           (dotimes [i n]
             (control/check-active! ctl)

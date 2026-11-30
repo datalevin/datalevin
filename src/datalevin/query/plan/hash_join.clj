@@ -1,0 +1,348 @@
+;;
+;; Copyright (c) Huahai Yang. All rights reserved.
+;; The use and distribution terms for this software are covered by the
+;; Eclipse Public License 2.0 (https://opensource.org/license/epl-2-0)
+;; which can be found in the file LICENSE at the root of this distribution.
+;; By using this software in any fashion, you are agreeing to be bound by
+;; the terms of this license.
+;; You must not remove this notice, or any other, from this software.
+;;
+(ns ^:no-doc datalevin.query.plan.hash-join
+  "Execute ordinary hash joins, batched probes, and sideways information passing."
+  (:refer-clojure :exclude [update assoc])
+  (:require
+   [datalevin.bits :as b]
+   [datalevin.constants :as c]
+   [datalevin.db :as db]
+   [datalevin.inline :refer [update assoc]]
+   [datalevin.interface :as i]
+   [datalevin.join :as j]
+   [datalevin.pipe :as p]
+   [datalevin.query.optimizer.range :as qor]
+   [datalevin.query.plan.columns :as cols]
+   [datalevin.query.predicate :as qpred]
+   [datalevin.relation :as r]
+   [datalevin.timeout :as timeout])
+  (:import
+   [java.util List]
+   [java.util.concurrent CompletableFuture ConcurrentHashMap]
+   [datalevin.db DB]
+   [org.eclipse.collections.impl.list.mutable FastList]))
+
+(defn- sip-domain-future
+  ^CompletableFuture [^ConcurrentHashMap domains domain-id]
+  (when (and domain-id domains)
+    (or (.get domains domain-id)
+        (let [created (CompletableFuture.)]
+          (or (.putIfAbsent domains domain-id created) created)))))
+
+(defn reusable-domain-capture
+  [domains domain-id]
+  (when-let [future (sip-domain-future domains domain-id)]
+    (let [bitmap (b/bitmap64)]
+      (fn
+        ([] (.complete ^CompletableFuture future bitmap))
+        ([v]
+         (when (integer? v)
+           (b/bitmap64-add bitmap (long v))))))))
+
+(defn late-sip?
+  [link ^long in-size ^long tgt-size]
+  (and (identical? (:type link) :_ref)
+       (> tgt-size (* in-size (long c/sip-ratio-threshold)))))
+
+(declare hash-join-execute-into)
+
+(defn hash-join-execute
+  [db in-cols tgt-steps ^List tuples execute-steps]
+  (let [out (FastList. (.size tuples))]
+    (hash-join-execute-into db in-cols tgt-steps tuples out execute-steps)
+    out))
+
+(defn hash-join-execute-into
+  ([db in-cols tgt-steps tuples sink execute-steps]
+   (when (and tuples (pos? (.size ^List tuples)))
+     (let [tgt-rel (execute-steps nil db tgt-steps)]
+       (hash-join-execute-into in-cols tgt-rel tuples sink))))
+  ([in-cols tgt-rel tuples sink]
+   (when (and tuples (pos? (.size ^List tuples)))
+     (let [in-rel (r/relation! (cols/cols->attrs in-cols) tuples)]
+       (j/hash-join-into in-rel tgt-rel sink)))))
+
+(defn normal-hash-join-execute-pipe
+  [db in-cols tgt-steps src sink execute-steps]
+  (let [tgt-rel (execute-steps nil db tgt-steps)
+        input   (FastList.)]
+    (when src
+      (loop []
+        (when-let [tuple (p/produce src)]
+          (.add input tuple)
+          (recur))))
+    (hash-join-execute-into in-cols tgt-rel input sink)))
+
+(defn- sip-target-attr
+  [link]
+  (case (:type link)
+    :val-eq ((:attrs link) (:tgt link))
+    (:attr link)))
+
+(defn- sip-input-var
+  [link link-e]
+  (if (identical? (:type link) :val-eq)
+    (:var link)
+    link-e))
+
+(defn reusable-sip-bitmap
+  [step domains explain]
+  (when-let [future (sip-domain-future domains (:sip-domain-id step))]
+    (timeout/assert-time-left)
+    (let [bitmap      (.get ^CompletableFuture future)
+          cardinality (b/bitmap64-cardinality bitmap)
+          threshold   (double c/sip-ratio-threshold)
+          in-size     (double (long (:in-size step)))
+          tgt-size    (double (long (:tgt-size step)))
+          useful?     (and (pos? cardinality)
+                           (> in-size (* (double cardinality) threshold))
+                           (> tgt-size (* (double cardinality) threshold)))]
+      (timeout/assert-time-left)
+      (when explain
+        (locking explain
+          (vswap! explain update :reusable-sip-domains (fnil conj [])
+                  {:var (:sip-domain-var step)
+                   :primary-var (get-in step [:link :var])
+                   :target-attr (:sip-target-attr step)
+                   :domain-size cardinality
+                   :input-size (long (:in-size step))
+                   :target-size (long (:tgt-size step))
+                   :used? useful?})))
+      (when useful? bitmap))))
+
+(defn- hash-probe-domain
+  [^List input ^long index]
+  (let [bitmap (b/bitmap64)
+        limit  (long c/hash-join-max-probe-keys)]
+    (loop [n 0]
+      (if (< n (.size input))
+        (let [_ (when (zero? (bit-and n 4095)) (timeout/assert-time-left))
+              v (aget ^objects (.get input n) index)]
+          ;; Do not truncate floating point, arbitrary precision or nil keys.
+          ;; The full hash join retains their normal comparison semantics.
+          (if (int? v)
+            (do
+              (b/bitmap64-add bitmap (long v))
+              (if (<= (b/bitmap64-cardinality bitmap) limit)
+                (recur (inc n))
+                {:reason :domain-limit}))
+            {:reason :unsupported-key}))
+        {:keys (b/bitmap64->longs bitmap)
+         :domain-size (b/bitmap64-cardinality bitmap)}))))
+
+(defn- hash-probe-cost
+  [database {:keys [attr initial-rows]} domain]
+  (let [keys       (:keys domain)
+        probe-cost (* (double (:domain-size domain))
+                      (double c/magic-cost-link-probe))
+        row-cost   (double c/magic-cost-link-retrieval)
+        limit      (/ (* (double initial-rows) row-cost)
+                      (double c/sip-ratio-threshold))]
+    (loop [remaining (seq keys) rows 0]
+      (let [cost (+ probe-cost (* (double rows) row-cost))]
+        (cond
+          (> cost limit) (assoc domain :reason :dense-domain
+                               :candidate-rows rows :probe-cost cost)
+          remaining
+          (do
+            (timeout/assert-time-left)
+            ;; Counts decide which physical path to take, never which keys
+            ;; exist. Every domain key is still probed if this path is used.
+            (recur (next remaining)
+                   (+ rows (long (i/av-size (.-store ^DB database)
+                                           attr (first remaining))))))
+          :else (assoc domain :candidate-rows rows :probe-cost cost))))))
+
+(defn- probe-hash-target
+  [database tgt-steps attr keys step-execute]
+  (let [input (FastList.)]
+    (doseq [key keys] (.add input (object-array [key])))
+    (let [matches (db/-val-eq-scan-e-list database input 0 attr)
+          tuples  (FastList. (.size ^List matches))]
+      ;; The batched lookup emits [key entity]; InitStep emits [entity key].
+      (doseq [^objects tuple matches]
+        (.add tuples (object-array [(aget tuple 1) (aget tuple 0)])))
+      (r/relation! (cols/cols->attrs (:cols (peek tgt-steps)))
+                   (reduce #(step-execute %2 database %1)
+                           tuples (rest tgt-steps))))))
+
+(defn batched-hash-join-execute-into
+  "Restrict only the target initialization, then run the original projection
+  and hash join with every shared key and its original multiplicity."
+  [database in-cols tgt-steps target ^List input sink
+   step-execute execute-steps explain]
+  (when (and input (pos? (.size input)))
+    (let [domain   (hash-probe-domain input (:index target))
+          decision (if (:reason domain) domain
+                       (hash-probe-cost database target domain))
+          used?    (nil? (:reason decision))
+          tgt-rel  (if used?
+                     (probe-hash-target database tgt-steps (:attr target)
+                                        (:keys decision) step-execute)
+                     (execute-steps nil database tgt-steps))]
+      (when explain
+        (locking explain
+          (vswap! explain update :batched-hash-targets (fnil conj [])
+                  (assoc (dissoc decision :keys)
+                         :attr (:attr target) :used? used?
+                         :initial-rows (:initial-rows target)
+                         :target-rows (.size ^List (:tuples tgt-rel))))))
+      (hash-join-execute-into in-cols tgt-rel input sink))))
+
+(defn- build-sip-bitmap
+  "Build a 64-bit bitmap from the values at col-idx in input tuples"
+  [^List input ^long col-idx]
+  (let [bm (b/bitmap64)]
+    (dotimes [i (.size input)]
+      (let [tuple ^objects (.get input i)
+            v     (aget tuple col-idx)]
+        (when (integer? v)
+          (b/bitmap64-add bm (long v)))))
+    bm))
+
+(defn- values->ranges
+  "Convert a collection of values to single-value ranges"
+  [values]
+  (mapv (fn [v] [[:closed v] [:closed v]]) values))
+
+(defn- compose-pred
+  "Compose a new predicate with an existing one"
+  [existing-pred new-pred]
+  (qpred/combine-predicates existing-pred new-pred false))
+
+(defn- find-attr-in-attrs-v
+  "Find the index of attr in attrs-v and return [index opts]"
+  [attrs-v attr]
+  (reduce-kv
+    (fn [_ i [a opts]]
+      (when (= a attr)
+        (reduced [i opts])))
+    nil attrs-v))
+
+(defn- modify-init-step-for-sip
+  "Modify InitStep with SIP optimization - either ranges or bitmap pred"
+  [init-step bm]
+  (let [cardinality (b/bitmap64-cardinality bm)]
+    (if (<= cardinality ^long c/sip-range-threshold)
+      (let [values     (b/bitmap64->longs bm)
+            new-ranges (values->ranges values)
+            old-range  (:range init-step)]
+        (assoc init-step :range (if old-range
+                                  (qor/intersect-ranges old-range new-ranges)
+                                  new-ranges)))
+      (let [min-v     (b/bitmap64-min bm)
+            max-v     (b/bitmap64-max bm)
+            new-range [[[:closed min-v] [:closed max-v]]]
+            old-range (:range init-step)
+            bm-pred   (qpred/shareable-predicate
+                        (fn [v] (b/bitmap64-contains? bm v)))
+            old-pred  (:pred init-step)]
+        (assoc init-step
+               :range (if old-range
+                        (qor/intersect-ranges old-range new-range)
+                        new-range)
+               :pred (compose-pred old-pred bm-pred))))))
+
+(defn- modify-merge-scan-step-for-sip
+  "Modify MergeScanStep attrs-v to add bitmap predicate for join attr"
+  [merge-step bm join-attr]
+  (let [attrs-v (:attrs-v merge-step)
+        bm-pred (qpred/shareable-predicate
+                  (fn [v] (b/bitmap64-contains? bm v)))
+        new-attrs-v
+        (mapv (fn [[a opts :as entry]]
+                (if (= a join-attr)
+                  [a (-> opts
+                         (update :pred #(compose-pred % bm-pred))
+                         (dissoc :range-pred?))]
+                  entry))
+              attrs-v)]
+    (assoc merge-step :attrs-v new-attrs-v)))
+
+(defn- apply-sip-to-tgt-steps
+  "Apply SIP optimization to the target step that scans the join attribute."
+  [tgt-steps bm join-attr step-type]
+  (let [tgt-steps (vec tgt-steps)
+        init-step (first tgt-steps)
+        init-attr (:attr init-step)]
+    (if (= init-attr join-attr)
+      (assoc tgt-steps 0 (modify-init-step-for-sip init-step bm))
+      (if-let [merge-index
+               (first
+                 (keep-indexed
+                   (fn [i step]
+                     (when (and (= :merge (step-type step))
+                                (find-attr-in-attrs-v
+                                  (:attrs-v step) join-attr))
+                       i))
+                   tgt-steps))]
+        (assoc tgt-steps merge-index
+               (modify-merge-scan-step-for-sip
+                 (tgt-steps merge-index) bm join-attr))
+        tgt-steps))))
+
+(defn sip-execute-pipe
+  "Execute hash join with SIP (Sideways Information Passing) optimization.
+   Called when SIP is determined to be beneficial."
+  [db link link-e in-cols tgt-steps ^FastList input sink
+   step-type execute-steps]
+  (let [join-attr   (sip-target-attr link)
+        col-idx     (cols/find-index (sip-input-var link link-e) in-cols)
+        bm          (build-sip-bitmap input col-idx)
+        cardinality (b/bitmap64-cardinality bm)]
+    (when (pos? cardinality)
+      (let [modified-tgt-steps (apply-sip-to-tgt-steps tgt-steps bm join-attr step-type)
+            tgt-rel            (execute-steps nil db modified-tgt-steps)]
+        (hash-join-execute-into in-cols tgt-rel input sink)))))
+
+(defn sip-hash-join-execute
+  "Execute hash join with SIP optimization (for -execute path)"
+  [db link link-e in-cols tgt-steps input step-type execute-steps]
+  (when (and input (pos? (.size ^List input)))
+    (let [join-attr   (sip-target-attr link)
+          col-idx     (cols/find-index (sip-input-var link link-e) in-cols)
+          bm          (build-sip-bitmap input col-idx)
+          cardinality (b/bitmap64-cardinality bm)]
+      (if (pos? cardinality)
+        (let [modified-tgt-steps (apply-sip-to-tgt-steps tgt-steps bm join-attr step-type)
+              tgt-rel            (execute-steps nil db modified-tgt-steps)
+              out                (FastList. cardinality)]
+          (hash-join-execute-into in-cols tgt-rel input out)
+          out)
+        (FastList.)))))
+
+(defn reusable-sip-hash-join-execute
+  "Execute a hash join using a domain captured before input expansion."
+  [db target-attr in-cols tgt-steps input bitmap step-type execute-steps]
+  (if (and input (pos? (.size ^List input)))
+    (let [modified-tgt-steps
+          (apply-sip-to-tgt-steps tgt-steps bitmap target-attr step-type)
+          tgt-rel (execute-steps nil db modified-tgt-steps)
+          out     (FastList. (.size ^List input))]
+      (hash-join-execute-into in-cols tgt-rel input out)
+      out)
+    (FastList.)))
+
+(defn reusable-sip-hash-join-execute-pipe
+  "Push a captured domain into the target scan before draining expanded input."
+  [db target-attr in-cols tgt-steps src sink bitmap
+   step-type execute-steps]
+  (let [modified-tgt-steps
+        (apply-sip-to-tgt-steps tgt-steps bitmap target-attr step-type)
+        ;; The or-join publishes its domain before beginning the expanded AVE
+        ;; scan. Starting the target here lets both storage scans overlap.
+        tgt-rel (execute-steps nil db modified-tgt-steps)
+        input   (FastList.)]
+    (when src
+      (loop []
+        (when-let [tuple (p/produce src)]
+          (.add input tuple)
+          (recur))))
+    (hash-join-execute-into in-cols tgt-rel input sink)))

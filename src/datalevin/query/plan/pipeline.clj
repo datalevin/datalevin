@@ -1,0 +1,226 @@
+;;
+;; Copyright (c) Huahai Yang. All rights reserved.
+;; The use and distribution terms for this software are covered by the
+;; Eclipse Public License 2.0 (https://opensource.org/license/epl-2-0)
+;; which can be found in the file LICENSE at the root of this distribution.
+;; By using this software in any fashion, you are agreeing to be bound by
+;; the terms of this license.
+;; You must not remove this notice, or any other, from this software.
+;;
+(ns ^:no-doc datalevin.query.plan.pipeline
+  "Schedule step pipelines, collect counts, and stream their output."
+  (:refer-clojure :exclude [assoc])
+  (:require
+   [datalevin.constants :as c]
+   [datalevin.inline :refer [assoc]]
+   [datalevin.lmdb :as l]
+   [datalevin.pipe :as p]
+   [datalevin.util :as u :refer [raise]])
+  (:import
+   [java.util Collection List]
+   [java.util.concurrent Callable ExecutorService Executors Future TimeUnit]
+   [datalevin.db DB]
+   [datalevin.storage Store]
+   [org.eclipse.collections.impl.list.mutable FastList]))
+
+(defonce ^:private pipe-thread-pool-atom (atom nil))
+
+(defn get-pipe-thread-pool
+  []
+  (locking pipe-thread-pool-atom
+    (let [^ExecutorService pool @pipe-thread-pool-atom]
+      (if (or (nil? pool) (.isShutdown pool))
+        (let [pool (Executors/newCachedThreadPool)]
+          (reset! pipe-thread-pool-atom pool)
+          pool)
+        pool))))
+
+(defn ^:no-doc shutdown-pipe-thread-pool!
+  []
+  (locking pipe-thread-pool-atom
+    (when-let [^ExecutorService pool @pipe-thread-pool-atom]
+      (.shutdownNow pool)
+      (.awaitTermination pool 100 TimeUnit/MILLISECONDS)
+      (reset! pipe-thread-pool-atom nil)))
+  nil)
+
+(defn save-intermediates
+  [res steps ^objects sinks ^Collection tuples]
+  (when res
+    (vswap! res merge
+            (u/reduce-indexed
+              (fn [m step i]
+                (assoc m (:out step)
+                       {:tuples-count
+                        (let [sink (aget sinks i)]
+                          (if (p/pipe? sink)
+                            (p/total sink)
+                            (.size ^Collection (p/remove-end-scan sink))))}))
+              {(:out (peek steps)) {:tuples-count (.size tuples)}}
+              (butlast steps)))))
+
+(defn writing?
+  [db]
+  (l/writing? (.-lmdb ^Store (.-store ^DB db))))
+
+(defn- run-pipeline-into
+  ^objects [db steps n input sink counting? step-execute-pipe]
+  (let [n-1    (dec ^long n)
+        pipes
+        (object-array (repeatedly n-1 #(if counting?
+                                         (p/counted-tuple-pipe)
+                                         (p/tuple-pipe))))
+        work   (fn [step ^long i]
+                 (if (zero? i)
+                   (step-execute-pipe step db input (aget pipes 0))
+                   (let [src (aget pipes (dec i))]
+                     (if (= i n-1)
+                       (step-execute-pipe step db src sink)
+                       (step-execute-pipe step db src (aget pipes i))))))
+        finish #(when (not= % n-1) (p/finish (aget pipes %)))]
+    (if (writing? db)
+      (dotimes [i n]
+        (let [step (nth steps i)]
+          (try
+            (work step i)
+            (finally (finish i)))))
+      (let [bindings (get-thread-bindings)
+            tasks    (mapv (fn [step i]
+                             ^Callable
+                             #(with-bindings bindings
+                                (try
+                                  (work step i)
+                                  (finally
+                                    (finish i)))))
+                           steps (range))]
+        (doseq [^Future f (.invokeAll ^ExecutorService
+                                      (get-pipe-thread-pool) tasks)]
+          (.get f))))
+    pipes))
+
+(defn save-intermediate-counts
+  [res steps counts]
+  (when res
+    (vswap! res merge
+            (into {}
+                  (map (fn [step count]
+                         [(:out step) {:tuples-count count}])
+                       steps counts)))))
+
+(defn execute-into
+  [db steps n sink counting? step-execute-pipe]
+  (run-pipeline-into db steps n nil sink counting? step-execute-pipe))
+
+(defn execute-span
+  [db steps ^List source counting? step-execute step-execute-pipe]
+  (let [n (long (count steps))]
+    (case n
+      0 {:tuples (or source (FastList.)) :counts []}
+      1 (let [tuples (or (step-execute (first steps) db source)
+                         (FastList.))]
+          {:tuples tuples
+           :counts (when counting? [(.size ^List tuples)])})
+      (let [input  (when source (p/list-tuple-pipe source))
+            tuples (FastList.
+                     (int (if source
+                            (.size source)
+                            c/init-exec-size-threshold)))
+            pipes  (run-pipeline-into
+                     db steps n input tuples counting? step-execute-pipe)]
+        (p/remove-end-scan tuples)
+        {:tuples tuples
+         :counts (when counting?
+                   (conj
+                     (mapv (fn [^long i] (p/total (aget pipes i)))
+                           (range (dec n)))
+                     (.size tuples)))}))))
+
+(defn count-steps
+  "Execute a component plan and count its output without retaining the final
+  tuples. This is intended for offline exact-cardinality measurements."
+  [db steps step-execute-pipe]
+  (let [n        (count steps)
+        pipes    (object-array
+                   (mapv (fn [i]
+                           (if (= i (dec n))
+                             (p/counted-tuple-pipe)
+                             (p/tuple-pipe)))
+                         (range n)))
+        bindings (get-thread-bindings)
+        workers
+        (mapv
+          (fn [step ^long i]
+            ^Callable
+            #(with-bindings bindings
+               (try
+                 (step-execute-pipe
+                   step db
+                   (when (pos? i) (aget pipes (dec i)))
+                   (aget pipes i))
+                 (finally
+                   (p/finish (aget pipes i))))))
+          steps (range))
+        output   (aget pipes (dec n))
+        drain    ^Callable
+        #(with-bindings bindings
+           (loop []
+             (when (p/produce output)
+               (recur))))]
+    (when (zero? n)
+      (raise "Cannot count an empty query plan" {}))
+    (when (writing? db)
+      (raise "Exact plan counting requires a read-only database" {}))
+    (doseq [^Future f (.invokeAll ^ExecutorService (get-pipe-thread-pool)
+                                  (conj workers drain))]
+      (.get f))
+    (p/total output)))
+
+(defn reduce-step-batches
+  "Execute a component plan and reduce bounded batches of its output. The
+  reducing function receives the accumulator and a `FastList` of tuples. This
+  is intended for offline measurements that must apply post-plan clauses
+  without retaining the complete intermediate relation."
+  [db steps batch-size rf init step-execute-pipe]
+  (let [steps      (vec steps)
+        n          (count steps)
+        batch-size (long batch-size)
+        pipes      (object-array (repeatedly n p/tuple-pipe))
+        bindings   (get-thread-bindings)
+        workers
+        (mapv
+          (fn [step ^long i]
+            ^Callable
+            #(with-bindings bindings
+               (try
+                 (step-execute-pipe
+                   step db
+                   (when (pos? i) (aget pipes (dec i)))
+                   (aget pipes i))
+                 (finally
+                   (p/finish (aget pipes i))))))
+          steps (range))
+        output     (aget pipes (dec n))
+        drain      ^Callable
+        #(with-bindings bindings
+           (loop [acc   init
+                  batch (FastList. (int batch-size))]
+             (if-some [tuple (p/produce output)]
+               (do
+                 (.add batch tuple)
+                 (if (>= (.size batch) batch-size)
+                   (recur (rf acc batch) (FastList. (int batch-size)))
+                   (recur acc batch)))
+               (if (pos? (.size batch)) (rf acc batch) acc))))]
+    (when (zero? n)
+      (raise "Cannot reduce an empty query plan" {}))
+    (when-not (pos? batch-size)
+      (raise "Plan reduction batch size must be positive"
+               {:batch-size batch-size}))
+    (when (writing? db)
+      (raise "Exact plan reduction requires a read-only database" {}))
+    (let [^java.util.List futures
+          (.invokeAll ^ExecutorService (get-pipe-thread-pool)
+                      (conj workers drain))]
+      (doseq [^Future f (butlast futures)]
+        (.get f))
+      (.get ^Future (.get futures (unchecked-dec-int (.size futures)))))))

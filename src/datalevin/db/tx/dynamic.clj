@@ -29,7 +29,7 @@
    [datalevin.datom Datom]
    [datalevin.db.tx.plan AttrInfo BoundMap BoundOperation]
    [datalevin.db.tx.prepare IdentityResolution ResolvedIdentityAdd]
-   [java.util ArrayList Collection HashMap HashSet List SortedSet]
+   [java.util ArrayList Collection HashMap HashSet List]
    [org.eclipse.collections.impl.set.sorted.mutable TreeSortedSet]))
 
 ;; Preserve report and internal-annotation keyword identities for existing
@@ -78,33 +78,6 @@
     report
     (refresh-context report context)))
 
-(defn- cached-ea-first-datom
-  [db ^long e a]
-  (if (txcommon/resolver-index-active? db)
-    (txcommon/first-added-datom
-      (.subSet ^TreeSortedSet (:eavt db)
-               (datom e a nil tx0) (datom e a nil txmax)))
-    (let [^SortedSet tail (.tailSet ^TreeSortedSet (:eavt db)
-                                    (datom e a nil tx0))]
-      (when-not (.isEmpty tail)
-        (let [^Datom d (.first tail)]
-          (when (and (== e (.-e d)) (= a (.-a d))) d))))))
-
-(defn- cached-eav-first-datom
-  [db ^long e a v]
-  (if (txcommon/resolver-index-active? db)
-    (txcommon/first-added-datom
-      (.subSet ^TreeSortedSet (:eavt db)
-               (datom e a v tx0) (datom e a v txmax)))
-    (let [^SortedSet tail (.tailSet ^TreeSortedSet (:eavt db)
-                                    (datom e a v tx0))]
-      (when-not (.isEmpty tail)
-        (let [^Datom d (.first tail)]
-          (when (and (== e (.-e d))
-                     (= a (.-a d))
-                     (= v (.-v d)))
-            d))))))
-
 (defn- validate-datom
   [db ^Datom datom resolution props]
   (when (and (datom-added datom) (:db/unique props))
@@ -116,8 +89,7 @@
         (fn []
           (if resolution
             (txprep/identity-owner db resolution)
-            (or (when (txcommon/cached-av-first-e db a v) true)
-                (txcommon/av-first-e db a v))))))))
+            (txcommon/av-first-e db a v)))))))
 
 (defn- current-tx
   {:inline (fn [report] `(-> ~report :db-before :max-tx long inc))}
@@ -323,7 +295,7 @@
     ;; New entities have no stored values to mask. The existing EAV overlay
     ;; already reflects their additions and retractions; avoid scanning all
     ;; preceding transaction datoms each time a new tuple is queued.
-    (when-let [^Datom d (cached-ea-first-datom db e a)] (.-v d))
+    (when-let [^Datom d (txcommon/ea-first-datom db e a false)] (.-v d))
     (let [pending (pending-attr-state report e a)]
       (cond
         (identical? pending ::runtime/missing-attr-state)
@@ -381,19 +353,17 @@
          report (if (or props (contains? (::runtime/new-attributes report) a))
                   report
                   (update report ::runtime/new-attributes u/conjv a))
+         stored? (<= e ^long (::runtime/max-eid-before report))
+         many?   (identical? (:db/cardinality props) :db.cardinality/many)
          ^Datom old-datom
-         (if (identical? (:db/cardinality props) :db.cardinality/many)
-           (or (when-not (::runtime/skip-resolver-index? report)
-                 (cached-eav-first-datom db e a value))
-               (when (<= (long e) ^long (::runtime/max-eid-before report))
-                 (first (txcommon/visible-stored
-                          db (fetch store (datom e a value))))))
-           (or (when-not (::runtime/skip-resolver-index? report)
-                 (cached-ea-first-datom db e a))
-               ;; Capture the store boundary before allocation, including writes
-               ;; made by other connections since db-before was obtained.
-               (when (<= (long e) ^long (::runtime/max-eid-before report))
-                 (txcommon/ea-first-datom db e a))))]
+         (if (::runtime/skip-resolver-index? report)
+           (when stored?
+             (if many?
+               (first (fetch store (datom e a value)))
+               (i/ea-first-datom store e a)))
+           (if many?
+             (txcommon/eav-first-datom db e a value stored?)
+             (txcommon/ea-first-datom db e a stored?)))]
      (apply-add
        report new-datom (idx/datom-prepared-value old-datom) resolution props
        context))))
@@ -659,8 +629,7 @@
                       (compile/compile-patch-region @context nil e a ops))]
         (if (empty? ops)
           [report entities]
-          (let [old-datom (or (cached-ea-first-datom db e a)
-                              (txcommon/ea-first-datom db e a))
+          (let [old-datom (txcommon/ea-first-datom db e a)
                 before    (idx/datom-prepared-value old-datom)
                 addition  (runtime/prepare-patch-addition
                             (:ctx plan) (first (:entries plan))
@@ -683,11 +652,7 @@
             (if many?
               (let [old-v'    (coreprep/correct-value-with-props
                                 (opts store) props a old-v)
-                    old-datom (or (cached-eav-first-datom db e a old-v')
-                                  (first
-                                    (txcommon/visible-stored
-                                      db (fetch (:store db)
-                                                (datom e a old-v')))))]
+                    old-datom (txcommon/eav-first-datom db e a old-v' true)]
                 (vld/validate-patch-idoc-old-value old-datom old-v a)
                 (let [old-doc             (.-v ^Datom old-datom)
                       {:keys [doc paths]} (idoc/apply-patch old-doc ops)
@@ -699,10 +664,8 @@
                                 {:idoc/patch {:paths paths}})]
                       [(transact-add report ent context)
                        (cons [:db/retract e a old-doc] entities)]))))
-              (let [old-datom
-                    (or (cached-ea-first-datom db e a)
-                        (txcommon/ea-first-datom db e a))
-                    old-doc             (when old-datom (.-v ^Datom old-datom))
+              (let [old-datom (txcommon/ea-first-datom db e a)
+                    old-doc   (when old-datom (.-v ^Datom old-datom))
                     {:keys [doc paths]} (idoc/apply-patch (or old-doc {}) ops)
                     report
                     (refresh-patch-context report context a old-v)
@@ -735,8 +698,7 @@
    initial-es tx-time context]
   (let [[op e a v] entity
         upserted-eid  (when unique-identity?
-                        (or (txcommon/cached-av-first-e db a v)
-                            (txcommon/av-first-e db a v)))
+                        (txcommon/av-first-e db a v))
         allocated-eid (get tempids e)]
     (if (and upserted-eid allocated-eid (not= upserted-eid allocated-eid))
       (retry-with-tempid initial-report report initial-es e upserted-eid
@@ -766,10 +728,7 @@
                    (= (count tuple-attrs) (count v))
                    (every?
                      (fn [[tuple-attr tuple-value]]
-                       (let [db-value
-                             (or (:v (cached-ea-first-datom db e tuple-attr))
-                                 (txcommon/ea-first-v db e tuple-attr))]
-                         (= tuple-value db-value)))
+                       (= tuple-value (txcommon/ea-first-v db e tuple-attr)))
                      (mapv vector tuple-attrs v)))]
       (vld/validate-tuple-direct-write
         match? (if match? entity (plan/operation-form entity))))
@@ -809,7 +768,7 @@
     [op e a v']))
 
 (defn- handle-retract-value
-  [report db store entity entities context]
+  [report db _store entity entities context]
   (let [[_ e a v] entity]
     (if-some [e (txcommon/entid db e)]
       (let [v (if (txcommon/ref? db a)
@@ -817,9 +776,7 @@
                 v)]
         (vld/validate-attr a entity)
         (vld/validate-val v entity)
-        (if-some [old-datom (or (cached-eav-first-datom db e a v)
-                                (first (txcommon/visible-stored
-                                         db (fetch store (datom e a v)))))]
+        (if-some [old-datom (txcommon/eav-first-datom db e a v true)]
           [(transact-retract-datom report old-datom context) entities]
           [report entities]))
       [report entities])))
@@ -896,14 +853,10 @@
        (let [id (txcommon/entid-strict db old-eid)]
          [report (cons (assoc entity :db/id id) entities)])
 
-       :let [[entity' resolution-result]
+       :let [[fields upserted-eid]
              (if resolution
                (txprep/resolve-identity-map db entity resolution syntax-checked?)
-               (txprep/resolve-upserts db entity ctx))
-             upserted-eid
-             (if resolution
-               resolution-result
-               (txprep/validate-upserts entity' resolution-result))
+               (txprep/prepare-upsert-expansion db entity ctx))
              report (if resolution report (refresh-context report context))
              ctx (or @context ctx)]
 
@@ -918,16 +871,16 @@
                 (update ::runtime/tx-redundant conjv
                         (datom upserted-eid nil nil tx0)))
             (concat (txprep/explode
-                      db (assoc entity' :db/id upserted-eid) resolution ctx)
+                      db fields resolution ctx upserted-eid)
                     entities)]))
 
        (txprep/tempid? old-eid)
-       (if (txprep/contains-nested-map? db entity resolution ctx)
-         [report (concat (txprep/explode db entity nil ctx) entities)]
+       (if (txprep/contains-nested-map? db fields resolution ctx)
+         [report (concat (txprep/explode db fields nil ctx old-eid) entities)]
          (let [allocated-eid (get (:tempids report) old-eid)
                eid           (or allocated-eid (next-eid db))
                txs           (txprep/explode
-                               db (assoc entity :db/id eid) resolution ctx)]
+                               db fields resolution ctx eid)]
            (if (.isEmpty ^List txs)
              [report entities]
              [(if allocated-eid
@@ -939,7 +892,7 @@
            (nil? old-eid)
            (string? old-eid)
            (txprep/auto-tempid? old-eid))
-       [report (concat (txprep/explode db entity nil ctx) entities)]
+       [report (concat (txprep/explode db fields nil ctx old-eid) entities)]
 
        :else
        (vld/validate-map-entity-id-syntax old-eid)))))
@@ -1130,8 +1083,7 @@
                                   (contains? (::runtime/reverse-tempids report)
                                              e)
                                   e)
-                            (or (txcommon/cached-av-first-e db a v)
-                                (txcommon/av-first-e db a v)))]
+                            (txcommon/av-first-e db a v))]
 
        (and upserted-eid (not= e upserted-eid))
        (handle-reverse-tempid-upsert initial-report report entity entities

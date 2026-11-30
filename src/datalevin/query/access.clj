@@ -10,6 +10,7 @@
 (ns ^:no-doc datalevin.query.access
   "Logical and physical abstractions for query access methods."
   (:require
+   [datalevin.parser]
    [datalevin.query-util :as qu]
    [datalevin.util :refer [raise]])
   (:import

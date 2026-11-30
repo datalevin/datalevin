@@ -5,6 +5,8 @@
             [datalevin.db.tx.compile :as compile]
             [datalevin.db.tx.plan :as plan]
             [datalevin.db.tx.execute :as execute]
+            [datalevin.db.tx.dynamic :as dynamic]
+            [datalevin.db.tx.prepare :as txprep]
             [datalevin.db.tx.bind :as binder]
             [datalevin.interface :as i]
             [datalevin.prepare :as prepare]))
@@ -374,3 +376,113 @@
     (is (= [(merge (zipmap attrs (repeat 2)) partials) full nil
             (zipmap attrs (repeat 3)) (merge (zipmap attrs (repeat 1)) partials)]
            result))))
+
+(defn- counting-resolver-index [comparator probes]
+  (proxy [org.eclipse.collections.impl.set.sorted.mutable.TreeSortedSet]
+      [^java.util.Comparator comparator]
+    (subSet [lo hi]
+      (swap! probes inc)
+      (proxy-super subSet lo hi))))
+
+(deftest ordinary-existing-entities-read-old-values-without-overlay-probes
+  (let [probes (atom 0)
+        reads (atom [])
+        props {:value {:db/valueType :db.type/long}
+               :tags {:db/valueType :db.type/long :db/cardinality :db.cardinality/many}}
+        db {:max-eid 3 :max-tx 1
+            :store (reify i/IStore
+                     (schema [_] props)
+                     (rschema [_] {:db.cardinality/many #{:tags}})
+                     (opts [_] {})
+                     (init-max-eid [_] 3)
+                     (ea-first-datom [_ e a]
+                       (swap! reads conj [e a]) (datom/datom e a 4))
+                     (fetch [_ d] (swap! reads conj [(:e d) (:a d)]) [d]))
+            :eavt (counting-resolver-index datom/cmp-datoms-eavt probes)
+            :avet (counting-resolver-index datom/cmp-datoms-avet probes)}
+        report (dynamic/execute-tx-loop
+                 {:db-before db :db-after db :tx-data [] :tempids {}}
+                 [[:db/add 1 :value 5] [:db/add 2 :tags 7] [:db/add 4 :value 8]] 0)]
+    (is (= [[1 :value] [2 :tags]] @reads))
+    (is (zero? @probes))
+    (is (= [[1 4 false] [1 5 true] [4 8 true]]
+           (mapv (juxt :e :v datom/datom-added) (:tx-data report))))))
+
+(deftest lookup-ref-probes-the-active-index-once-and-defers-native-reads
+  (let [probes (atom 0)
+        reads (atom 0)
+        db {:max-tx 1
+            :store (reify i/IStore
+                     (rschema [_] {:db/unique #{:db/ident}})
+                     (max-tx [_] 1)
+                     (av-first-e [_ _ _] (swap! reads inc) 2))
+            :eavt (counting-resolver-index datom/cmp-datoms-eavt (atom 0))
+            :avet (counting-resolver-index datom/cmp-datoms-avet probes)}]
+    (common/with-lookup-ref-cache db
+      (binding [common/*resolver-index* (:eavt db)]
+        (doseq [eid [:x [:db/ident :x]]]
+          (is (= 2 (common/entid db eid))))
+        (is (= [2 1] [@probes @reads]))
+        (common/stage-batch-datom! db (datom/datom 3 :db/ident :y) {})
+        (is (= 3 (common/entid db :y)))
+        (is (= [3 1] [@probes @reads]))
+        (common/stage-batch-datom! db (datom/datom 2 :db/ident :x 1 false) {})
+        (is (nil? (common/entid db :x)))
+        (is (= [4 1] [@probes @reads])))
+      ;; The same tree is now a committed cache and cannot shadow storage.
+      (is (= 2 (common/entid db :y)))
+      (is (= [4 2] [@probes @reads])))))
+
+(deftest general-upserts-expand-from-one-source-map-walk
+  (let [props {:db/unique :db.unique/identity :db/valueType :db.type/string}
+        ctx (prepare/->PrepareCtx {:key props} {:db.unique/identity #{:key}} {})
+        db {:store (reify i/IStore (av-first-e [_ _ value] (when (= "known" value) 7)))}
+        scans (atom 0)]
+    (doseq [[key owner] [["known" 7] ["new" nil]]]
+      (reset! scans 0)
+      (let [input (proxy [clojure.lang.PersistentArrayMap]
+                      [(object-array [:db/id "t" :before 1 :key key :after false])]
+                    (kvreduce [f init] (swap! scans inc) (proxy-super kvreduce f init)))
+            [fields eid] (txprep/prepare-upsert-expansion db input ctx)
+            target (or eid 9)]
+        (is (= owner eid))
+        (is (false? (txprep/contains-nested-map? db fields nil ctx)))
+        (is (= (cond-> [[:db/add target :before 1]]
+                 (nil? owner) (conj [:db/add target :key key])
+                 true (conj [:db/add target :after false]))
+               (vec (txprep/explode db fields nil ctx target))))
+        (is (= 1 @scans))
+        (when-not owner
+          (is (identical? input (first (txprep/resolve-upserts db input ctx)))))))))
+
+(deftest general-upsert-expansion-uses-schema-after-identity-coercion
+  (let [attrs (atom {:key {:db/unique :db.unique/identity :db/valueType :db.type/string}})
+        db {:store (reify i/IStore
+                     (av-first-e [_ _ v] (when (= v "existing") 7))
+                     (schema [_] @attrs)
+                     (rschema [_] (cond-> {:db.unique/identity #{:key}}
+                                    (:link @attrs) (assoc :db.type/ref #{:link})))
+                     (opts [_] {}))
+            :max-eid 10}
+        context (volatile! (prepare/make-prepare-ctx db))
+        key (proxy [Object] []
+              (toString [] (swap! attrs assoc :link {:db/valueType :db.type/ref})
+                "existing"))
+        entity (array-map :db/id "parent" :link {:db/id 8} :key key)
+        report {:db-before db :db-after db :tx-data [] :tempids {}}
+        [result ops] (#'dynamic/handle-map-entity
+                       report report db entity [] [entity] 0 nil context)]
+    (is (= 7 (get (:tempids result) "parent")))
+    (is (= [{:db/id 8 :_link 7}] (vec ops)))))
+
+(deftest wide-ordered-upsert-maps-preserve-report-field-order
+  (let [ctx (prepare/->PrepareCtx {:key {:db/unique :db.unique/identity
+                                         :db/valueType :db.type/string}}
+                                  {:db.unique/identity #{:key}} {})
+        db {:store (reify i/IStore (av-first-e [_ _ _] 11))}
+        input (array-map :db/id "t" :z 1 :b 2 :h 3 :key "known" :e 4 :f 5
+                         :c 6 :a 7 :d 8 :i 9)
+        [fields eid] (txprep/prepare-upsert-expansion db input ctx)
+        retained (into {} (remove #(= :key (key %))) input)]
+    (is (= (mapv (fn [[a v]] [:db/add 11 a v]) (dissoc retained :db/id))
+           (vec (txprep/explode db fields nil ctx eid))))))
