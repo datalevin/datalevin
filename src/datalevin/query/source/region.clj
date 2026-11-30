@@ -50,6 +50,40 @@
 (defn- head-vars [branch]
   (mapv :symbol (concat (get-in branch [:vars :required]) (get-in branch [:vars :free]))))
 
+(defn- ordered-positions? [positions width required]
+  ;; Required rule arguments occupy positions 0 through required - 1.
+  (and (vector? positions) (<= required (count positions) width)
+       (loop [i 0 previous -1]
+         (if (= i (count positions))
+           true
+           (let [p (nth positions i)]
+             (and (integer? p) (< previous p width)
+                  (or (>= i required) (= i p))
+                  (recur (inc i) (long p))))))))
+
+(defn- head-segment-matches? [head offset variables]
+  (loop [i 0]
+    (or (= i (count variables))
+        (and (= (nth head (+ (long offset) i)) (:symbol (nth variables i)))
+             (recur (inc i))))))
+
+(defn- check-rule-header! [entries rules key header]
+  (ensure! (and (vector? key) (= 2 (count key)) (:native (entries (first key)))))
+  (ensure! (and (map? header)
+                (every? #{:head-vars :required-count :input-positions :observable-positions} (keys header))))
+  (let [rule (rules (second key))
+        {:keys [head-vars required-count input-positions observable-positions]} header
+        {:keys [required free]} (:vars (first (:branches rule)))
+        n (count required)]
+    (ensure! (and rule (vector? head-vars) (= (count head-vars) (+ n (count free)))
+                  (integer? required-count) (= n required-count)
+                  (head-segment-matches? head-vars 0 required)
+                  (head-segment-matches? head-vars n free)))
+    (let [width (count head-vars)]
+      (ensure! (ordered-positions? input-positions width n))
+      (when (some? observable-positions)
+        (ensure! (ordered-positions? observable-positions width 0))))))
+
 (defn- like-union-prefilters
   "Derive advisory LIKE disjunctions without replacing their scoped operators.
   Every branch must be one flat LIKE on the same variable with a literal pattern."
@@ -102,7 +136,7 @@
         (ensure! (and (instance? datalevin.parser.Query parsed) (vector? entries) (vector? rules)
                       (every? #(instance? Rule %) rules) (value/plain-map? bindings) (set? input-vars)
                       (every? variable? input-vars)
-                      (set/subset? (set (keys bindings)) input-vars)))
+                      (every? input-vars (keys bindings))))
         (own! (rt/charge-copy! runtime [bindings input-vars]))
         (reserve-node! (+ 4096 (* 1024 (count entries)) (* 1024 (count rules))))
         (let [entries-by-source (into {} (map (juxt :symbol identity)) entries)
@@ -112,40 +146,18 @@
           (ensure! (and (= (count entries-by-source) (count entries))
                         (= (count rules-by-name) (count rules))))
           (when compiler-context
-            (ensure! (and (value/plain-map? compiler-context)
-                          (set/subset? #{:default-source :rule-relations} (set (keys compiler-context)))
-                          (set/subset? (set (keys compiler-context)) #{:default-source :rule-relations :literal-vars})
-                          (symbol? (:default-source compiler-context))
-                          (.startsWith (name (:default-source compiler-context)) "$")
-                          (or (nil? (entries-by-source (:default-source compiler-context)))
-                              (:native (entries-by-source (:default-source compiler-context))))
-                          (value/plain-map? (:rule-relations compiler-context))
-                          (or (nil? (:literal-vars compiler-context))
-                              (and (set? (:literal-vars compiler-context))
-                                   (set/subset? (:literal-vars compiler-context) (set (keys bindings)))))))
-            (doseq [[key {head :head-vars :keys [required-count input-positions observable-positions] :as header}] (:rule-relations compiler-context)
-                    :let [branch (first (:branches (rules-by-name (second key))))]]
-              (check!)
-              (ensure! (and (vector? key) (= 2 (count key))
-                            (:native (entries-by-source (first key)))
-                            (rules-by-name (second key))
-                            (set/subset? #{:head-vars :required-count :input-positions} (set (keys header)))
-                            (set/subset? (set (keys header)) #{:head-vars :required-count :input-positions :observable-positions})
-                            (vector? head) (integer? required-count)
-                            (= head (head-vars branch))
-                            (= required-count (count (get-in branch [:vars :required])))
-                            (vector? input-positions)
-                            (every? #(and (integer? %)
-                                          (not (value/at-most? % -1))
-                                          (value/at-most? % (dec (count head)))) input-positions)
-                            (= input-positions (vec (sort (set input-positions))))
-                            (set/subset? (set (range required-count)) (set input-positions))
-                            (or (nil? observable-positions)
-                                (and (vector? observable-positions)
-                                     (every? #(and (integer? %)
-                                                   (not (value/at-most? % -1))
-                                                   (value/at-most? % (dec (count head)))) observable-positions)
-                                     (= observable-positions (vec (sort (set observable-positions))))))))))
+            (ensure! (value/plain-map? compiler-context))
+            (let [{:keys [default-source rule-relations literal-vars]} compiler-context
+                  entry (entries-by-source default-source)]
+              (ensure! (and (every? #{:default-source :rule-relations :literal-vars} (keys compiler-context))
+                            (symbol? default-source) (.startsWith (name default-source) "$")
+                            (or (nil? entry) (:native entry))
+                            (value/plain-map? rule-relations)))
+              (when (some? literal-vars)
+                (ensure! (and (set? literal-vars) (every? #(contains? bindings %) literal-vars))))
+              (doseq [[key header] rule-relations]
+                (check!)
+                (check-rule-header! entries-by-source rules-by-name key header))))
           (doseq [entry entries]
             (own! (rt/charge-metadata! runtime (:symbol entry) :inputs))
             (ensure! (and (symbol? (:symbol entry)) (.startsWith (name (:symbol entry)) "$"))))

@@ -317,9 +317,7 @@
                        previous
 
                        :else (db/transfer previous tx-store))
-                (nil? current)
-                (assoc :max-eid (i/init-max-eid tx-store)
-                       :max-tx (i/max-tx tx-store)))
+                (nil? current) db/refresh-writer-counters)
         tx-db (if (identical? (db/runtime-opts tx-db) (db/runtime-opts before))
                 tx-db (db/carry-runtime-opts tx-db before))]
     (when-not current

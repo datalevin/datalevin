@@ -46,6 +46,7 @@
    [datalevin.relation :as r]
    [datalevin.remote :as remote]
    [datalevin.scan :as scan]
+   [datalevin.search :as search]
    [datalevin.secondary-index :as si]
    [datalevin.storage.entity :as entity]
    [datalevin.storage.domains
@@ -287,7 +288,9 @@
   (observed-state-sync-ms [this])
   (ensure-current! [this])
   (sync-giant-id! [this]
-    "Refresh the giant ID floor while holding the shared LMDB write lock."))
+    "Refresh the giant ID floor while holding the shared LMDB write lock.")
+  (giant-id-for-write! [this]
+    "Return the next giant ID, refreshing the floor on first use of a writer."))
 
 (defn maybe-ensure-current!
   [this]
@@ -388,6 +391,8 @@
             (decode lmdb bf)))))))
 
 (deftype Store [lmdb
+                index-lmdb
+                writer-indexes
                 search-engines
                 vector-indices
                 embedding-indices
@@ -400,6 +405,7 @@
                 ^:volatile-mutable attrs    ; aid -> attr
                 ^:volatile-mutable max-aid
                 ^:volatile-mutable max-gt
+                ^:volatile-mutable giant-id-writer
                 ^:volatile-mutable max-tx
                 ^:volatile-mutable state-sync-ms
                 scheduled-sampling
@@ -431,6 +437,13 @@
 
   (sync-giant-id! [_]
     (set! max-gt (max (long max-gt) (long (init-max-gt lmdb)))))
+
+  (giant-id-for-write! [this]
+    (let [writer (when (lmdb/writing? lmdb) @write-txn)]
+      (when (or (nil? writer) (not (identical? giant-id-writer writer)))
+        (sync-giant-id! this)
+        (set! giant-id-writer writer))
+      max-gt))
 
   (ensure-current! [this]
     (when-not (closed? this)
@@ -1244,13 +1257,15 @@
    Keys mirror the `Store` deftype fields."
   [fields]
   (assert (map? fields) "make-store requires a literal field map")
-  (let [{:keys [lmdb search-engines vector-indices embedding-indices idoc-indices
+  (let [{:keys [lmdb index-lmdb writer-indexes
+               search-engines vector-indices embedding-indices idoc-indices
                embedding-providers counts opts schema rschema attrs max-aid max-gt
                max-tx state-sync-ms scheduled-sampling write-txn sampling-lock
                local-closed? shared-dir-key]} fields]
-    `(Store. ~lmdb ~search-engines ~vector-indices ~embedding-indices ~idoc-indices
+    `(Store. ~lmdb ~(or index-lmdb lmdb) ~writer-indexes
+             ~search-engines ~vector-indices ~embedding-indices ~idoc-indices
              ~embedding-providers ~counts ~opts ~schema ~rschema ~attrs ~max-aid
-             ~max-gt ~max-tx ~state-sync-ms ~scheduled-sampling ~write-txn
+             ~max-gt nil ~max-tx ~state-sync-ms ~scheduled-sampling ~write-txn
              ~sampling-lock ~local-closed? ~shared-dir-key)))
 
 (defn ^:no-doc select-entities
@@ -1691,8 +1706,7 @@
    encoding, all in a single atomic `transact-kv` call."
   [^Store store attr new-vt]
   (locking (.-write-txn store)
-    (when-not (lmdb/writing? (.-lmdb store))
-      (sync-giant-id! store))
+    (giant-id-for-write! store)
     (migrate-attr-values* store attr new-vt)))
 
 (def ^:private ^:const ft-ds-slot 0)
@@ -1846,9 +1860,52 @@
   (or (get-in (opts store) [:embedding-domain-providers domain])
       ((.-embedding-providers store) domain)))
 
+(defn- bound-index-view
+  [^ConcurrentHashMap views index lmdb]
+  (when-let [^objects entry (.get views index)]
+    (when (identical? (aget entry 0) lmdb)
+      (aget entry 1))))
+
+(defn- index-lookup
+  "Use the committed domain map for reads and bind requested domains to a
+  scoped writer on demand. Index operators group work by handle identity."
+  [^Store store indices transfer]
+  (if-let [writer-indexes (.-writer-indexes store)]
+    (let [lmdb (.-lmdb store)]
+      (fn [domain]
+        (when-let [index (indices domain)]
+          (let [^ConcurrentHashMap views
+                (or @writer-indexes
+                    (locking writer-indexes
+                      (or @writer-indexes
+                          (vreset! writer-indexes (ConcurrentHashMap.)))))]
+            (or (bound-index-view views index lmdb)
+                (locking views
+                  (or (bound-index-view views index lmdb)
+                      (let [view (transfer index lmdb)]
+                        (.put views index (object-array [lmdb view]))
+                        view))))))))
+    indices))
+
+(defn ^:no-doc search-engine-lookup
+  [^Store store]
+  (index-lookup store (.-search-engines store) search/transfer))
+
+(defn ^:no-doc vector-index-lookup
+  [^Store store]
+  (index-lookup store (.-vector-indices store) v/transfer))
+
+(defn ^:no-doc embedding-index-lookup
+  [^Store store]
+  (index-lookup store (.-embedding-indices store) v/transfer))
+
+(defn ^:no-doc idoc-index-lookup
+  [^Store store]
+  (index-lookup store (store-idoc-indices store) idoc/transfer))
+
 (defn embedding-index-by-domain
   [^Store store domain]
-  ((.-embedding-indices store) domain))
+  ((embedding-index-lookup store) domain))
 
 (defn secondary-index-jobs
   [^Store store]
@@ -1940,7 +1997,7 @@
   [^Store store job]
   (let [domain (:job/domain job)
         ref    (:job/ref job)
-        index  (or ((.-vector-indices store) domain)
+        index  (or ((vector-index-lookup store) domain)
                    (raise "Vector index is not initialized"
                             {:domain domain
                              :job job}))]
@@ -1963,7 +2020,7 @@
   [^Store store job]
   (let [domain (:job/domain job)
         ref    (:job/ref job)
-        engine (or ((.-search-engines store) domain)
+        engine (or ((search-engine-lookup store) domain)
                    (raise "Fulltext search engine is not initialized"
                             {:domain domain
                              :job job}))]
@@ -1984,7 +2041,7 @@
 (defn- idoc-job-application
   [^Store store job]
   (let [domain (:job/domain job)
-        index (or ((store-idoc-indices store) domain)
+        index (or ((idoc-index-lookup store) domain)
                   (raise "Idoc index is not initialized" {:domain domain :job job}))]
     (when-not (= :transact (:job/op job))
       (raise "Unsupported idoc secondary index op" {:job job}))
@@ -2878,9 +2935,7 @@
                                     extra-kv-txs-fn last-modified-ms nil embedding-skips
                                     coalesce-fulltext?)
                              res (commit-datoms-kv-plan!
-                                  tx-lmdb (.-search-engines store)
-                                  (.-vector-indices store) (.-embedding-indices store)
-                                  (store-idoc-indices store) plan coalesce-fulltext?)]
+                                  store tx-lmdb plan coalesce-fulltext?)]
                          (when *enforce-blind-unique-inserts?*
                            (.advance-max-tx store)
                            (when-let [^WriteGroup group (current-write-group tx-lmdb)]
@@ -2889,10 +2944,6 @@
                                (aset metadata 1 (long (:modified-ms plan))))))
                          [res (:secondary-index-job-count plan)
                           (:modified-ms plan)]))]
-             ;; Custom callbacks retain their entry-time allocator state.
-             ;; Ordinary direct plans refresh only when they allocate a giant.
-             (when (and custom-schema? (not (lmdb/writing? (.-lmdb store))))
-               (sync-giant-id! store))
              (if custom-schema?
                (lmdb/with-transaction-kv [tx-lmdb (.-lmdb store)] (run tx-lmdb))
                (run (.-lmdb store)))))]
@@ -2911,7 +2962,6 @@
         run (fn [writer]
               (let [tx-store (transfer store writer)
                     datoms (tuples/prepare-bulk-datoms tx-store datoms)]
-                (sync-giant-id! tx-store)
                 [(when (seq datoms)
                    (load-datoms-with-plan! tx-store datoms))
                  tx-store]))]
@@ -3001,12 +3051,11 @@
         ^Indexable i          (when-not avg
                                (b/indexable nil aid v vt (or max-gt c/g0) vb))
         giant?     (and i (b/giant? i))
-        ;; A nil cursor means this ordinary direct plan has not allocated a
-        ;; giant yet. The caller still owns the shared writer lock: refresh
-        ;; before consuming an ID, without treating inline writes as a refresh.
+        ;; Inline writes leave allocation untouched. The first giant asks
+        ;; for the next ID under the shared writer lock.
         refresh?   (and giant? (nil? max-gt))
         max-gt     (if refresh?
-                     (do (sync-giant-id! store) (i/max-gt store))
+                     (giant-id-for-write! store)
                      max-gt)
         ;; Reuse the encoded prefix when the refreshed ID differs from the
         ;; probe. In particular, do not serialize a user value a second time.
@@ -3282,12 +3331,7 @@
                  (do (delete-datom store datom datom-txs state ai
                                    embedding-work? candidate avg-bf utf8-context)
                      max-gt)))))
-         ;; Explicit writers have already refreshed on entry. Custom plans
-         ;; retain their eager refresh before invoking serializer callbacks.
-         ;; Ordinary direct plans initialize this cursor at their first giant.
-         (when (or native-write (lmdb/writing? (.-lmdb store)))
-           (max-gt store))
-         datoms)
+         nil datoms)
        (finally
          (bf/return-array-buffer avg-bf)))
      (let [^objects work (aget state work-slot)
@@ -3363,31 +3407,29 @@
 
 (defn- commit-datoms-kv-plan!
   "Commit a prepared datom KV plan."
-  ([lmdb search-engines vector-indices embedding-indices idoc-indices plan]
-   (commit-datoms-kv-plan! lmdb search-engines vector-indices embedding-indices
-                          idoc-indices plan false))
-  ([lmdb search-engines vector-indices embedding-indices idoc-indices
-    {:keys [txs ft-ds vi-ds em-ds id-ds ft-add-only? vi-add-only?]} coalesce-fulltext?]
-   ;; Transaction bodies can change indexing modes after admission and Store
-   ;; transfer. Validate the prepared work before any engine state is mutated.
-   (when (and *validate-secondary-indexing!* (or ft-ds vi-ds em-ds id-ds)
-              (current-write-group lmdb))
-     (*validate-secondary-indexing!* lmdb))
-   (when ft-ds
-     (fulltext-index search-engines ft-ds coalesce-fulltext? ft-add-only?))
-   (when vi-ds
-     (vector-index vector-indices vi-ds vi-add-only?))
-   (when em-ds
-     (embedding-index embedding-indices em-ds))
-   (let [idoc-state-actions (when id-ds
-                             (idoc-index idoc-indices id-ds txs))]
-     ;; The collector already owns this writer. Its capture validates and
-     ;; freezes the storage rows without repeating public KV routing.
-     (if-let [capture (when *write-group*
-                       (lmdb/row-capture (kv/raw-lmdb lmdb)))]
-       (capture nil (encoding/storage-rows txs) :data :data)
-       (transact-kv lmdb txs))
-     (idoc/apply-state-actions! idoc-state-actions))))
+  [store lmdb {:keys [txs ft-ds vi-ds em-ds id-ds ft-add-only? vi-add-only?]}
+   coalesce-fulltext?]
+  ;; Transaction bodies can change indexing modes after admission and Store
+  ;; transfer. Validate the prepared work before any engine state is mutated.
+  (when (and *validate-secondary-indexing!* (or ft-ds vi-ds em-ds id-ds)
+             (current-write-group lmdb))
+    (*validate-secondary-indexing!* lmdb))
+  (when ft-ds
+    (fulltext-index (search-engine-lookup store) ft-ds coalesce-fulltext?
+                    ft-add-only?))
+  (when vi-ds
+    (vector-index (vector-index-lookup store) vi-ds vi-add-only?))
+  (when em-ds
+    (embedding-index (embedding-index-lookup store) em-ds))
+  (let [idoc-state-actions (when id-ds
+                             (idoc-index (idoc-index-lookup store) id-ds txs))]
+    ;; The collector already owns this writer. Its capture validates and
+    ;; freezes the storage rows without repeating public KV routing.
+    (if-let [capture (when *write-group*
+                      (lmdb/row-capture (kv/raw-lmdb lmdb)))]
+      (capture nil (encoding/storage-rows txs) :data :data)
+      (transact-kv lmdb txs))
+    (idoc/apply-state-actions! idoc-state-actions)))
 
 (defn ea-tuples
   [^Store store e a]
@@ -3695,26 +3737,45 @@
 
 (defn- transfer-with-schema
   [^Store old lmdb schema* reuse-derived-schema-state?]
-  (let [writing?     (lmdb/writing? lmdb)
-        ;; Refresh under the shared write lock on transaction entry.
-        ;; Nested transfers carry the allocator forward.
-        max-gt*      (if (and writing? (not (lmdb/writing? (.-lmdb old))))
-                       (locking (lmdb/write-txn lmdb)
-                         (max (long (max-gt old)) (long (init-max-gt lmdb))))
-                       (max-gt old))
+  (let [writing?       (lmdb/writing? lmdb)
+        writer-indexes (.-writer-indexes old)
+        old-index-lmdb (.-index-lmdb old)
+        same-index-lmdb? (or writing?
+                             (identical? old-index-lmdb lmdb)
+                             (identical? (kv/raw-lmdb old-index-lmdb)
+                                         (kv/raw-lmdb lmdb)))
+        index-lmdb   (if same-index-lmdb? old-index-lmdb lmdb)
+        engines      (.-search-engines old)
         opts*        (opts old)
-        idoc-indices (transfer-idoc-indices (store-idoc-indices old) lmdb)
+        idoc-indices (if same-index-lmdb?
+                       (store-idoc-indices old)
+                       (transfer-idoc-indices (store-idoc-indices old) index-lmdb))
         ;; Reusing the derived schema state means the schema is identical, so
         ;; its document domains are already reflected in idoc-indices.
         idoc-indices (if (and (not writing?) (not reuse-derived-schema-state?))
                        (merge-missing-idoc-indices
-                         lmdb idoc-indices schema* opts*)
+                         index-lmdb idoc-indices schema* opts*)
                        idoc-indices)]
+    ;; Writer wrappers have private search caches. Refresh the shared readers
+    ;; for domains used by the writer once its native scope has closed.
+    (when-not writing?
+      (when-let [^ConcurrentHashMap views (some-> writer-indexes deref)]
+        (doseq [engine (vals engines)
+                :when (.containsKey views engine)]
+          (search/invalidate-cache! engine))))
     (make-store
       {:lmdb lmdb
-       :search-engines (transfer-engines (.-search-engines old) lmdb)
-       :vector-indices (transfer-indices (.-vector-indices old) lmdb)
-       :embedding-indices (transfer-indices (.-embedding-indices old) lmdb)
+       :index-lmdb index-lmdb
+       :writer-indexes (when writing? (or writer-indexes (volatile! nil)))
+       :search-engines (if same-index-lmdb?
+                         engines
+                         (transfer-engines engines index-lmdb))
+       :vector-indices (if same-index-lmdb?
+                         (.-vector-indices old)
+                         (transfer-indices (.-vector-indices old) index-lmdb))
+       :embedding-indices (if same-index-lmdb?
+                            (.-embedding-indices old)
+                            (transfer-indices (.-embedding-indices old) index-lmdb))
        :idoc-indices idoc-indices
        :embedding-providers (.-embedding-providers old)
        :counts (.-counts old)
@@ -3729,7 +3790,7 @@
        :max-aid (if reuse-derived-schema-state?
                   (max-aid old)
                   (init-max-aid schema*))
-       :max-gt max-gt*
+       :max-gt (max-gt old)
        :max-tx (if (and writing? (not (lmdb/writing? (.-lmdb old))))
                  (max (long (max-tx old)) (long (init-max-tx lmdb)))
                  (max-tx old))
@@ -3792,6 +3853,8 @@
                         schema* new-opts*))]
       (make-store
         {:lmdb lmdb
+         :index-lmdb (.-index-lmdb old)
+         :writer-indexes (.-writer-indexes old)
          :search-engines (or search-engines (.-search-engines old))
          :vector-indices (or vector-indices (.-vector-indices old))
          :embedding-indices (or embedding-indices (.-embedding-indices old))

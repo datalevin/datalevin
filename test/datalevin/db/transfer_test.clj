@@ -13,6 +13,29 @@
                   :pull-patterns (Object.) :pull-readers (Object.)})
       {:test/marker :preserved})))
 
+(deftest writer-counters-seek-only-when-the-transaction-counter-differs
+  (let [reads (atom 0)
+        stored-tx (volatile! 20)
+        stored-eid (volatile! 100)
+        store (reify i/IStore
+                (schema [_] {})
+                (max-tx [_] @stored-tx)
+                (init-max-eid [_] (swap! reads inc) @stored-eid))
+        before (database store)]
+    (is (identical? before (db/refresh-writer-counters before)))
+    (is (zero? @reads))
+    (vreset! stored-tx 21)
+    (let [after (db/refresh-writer-counters before)]
+      (is (= [100 21] [(:max-eid after) (:max-tx after)]))
+      (is (= 1 @reads))
+      (is (identical? after (db/refresh-writer-counters after)))
+      (is (= 1 @reads))
+      (vreset! stored-eid 1)
+      (vreset! stored-tx 22)
+      (let [next (db/refresh-writer-counters after)]
+        (is (= [100 22] [(:max-eid next) (:max-tx next)]))
+        (is (= 2 @reads))))))
+
 (deftest same-store-transfers-share-comparators-and-isolate-mutations
   (let [store (reify i/IStore (schema [_] {}))
         source (database store)

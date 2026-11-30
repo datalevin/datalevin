@@ -1072,7 +1072,7 @@
   (try
     (if (get (:regions program) (:root program))
       (if-let [demand (:key-demand program)]
-        (key-demand/run! (:runtime program) demand (terminal-query! (get-in program [:compilation :compiled]))
+        (key-demand/run! (:runtime program) demand
           (:qualify! demand) (:fallback! demand))
         (@(:runner program) (:root program) (:input program)))
       (relation/relation! {} (FastList.)))

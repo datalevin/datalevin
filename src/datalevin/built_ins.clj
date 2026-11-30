@@ -219,7 +219,6 @@
   fulltext access paths."
   [^DB db arg1 arg2 arg3 ^ints needed]
   (let [^Store store (.-store db)
-        engines      (.-search-engines store)
         attr?        (keyword? arg1)
         domains      (if attr?
                        [(u/keyword->string arg1)]
@@ -230,8 +229,8 @@
       (when-not (-> store schema arg1 :db.fulltext/autoDomain)
         (raise ":db.fulltext/autoDomain is not true for " arg1 {})))
     (->FulltextRequest
-      store (.-lmdb store) engines (attrs store) query opts
-      (if (seq domains) domains (keys engines)) needed)))
+      store (.-lmdb store) (st/search-engine-lookup store) (attrs store) query opts
+      (if (seq domains) domains (keys (.-search-engines store))) needed)))
 
 (defn ^:no-doc execute-fulltext-request
   "Execute a normalized fulltext request and return its compact tuples."
@@ -336,7 +335,6 @@
   searches."
   [^DB db arg1 arg2 arg3 ^ints needed]
   (let [^Store store (.-store db)
-        indices      (.-vector-indices store)
         attr?        (keyword? arg1)
         domains      (if attr?
                        [(v/attr-domain arg1)]
@@ -346,7 +344,7 @@
     (when-not (and (sequential? domains) (seq domains))
       (raise "Need a vector search domain." {}))
     (->VectorRequest
-      :vector store (.-lmdb store) indices (attrs store) query opts
+      :vector store (.-lmdb store) (st/vector-index-lookup store) (attrs store) query opts
       (vec domains) needed)))
 
 (defn ^:no-doc embedding-neighbors-request
@@ -373,7 +371,8 @@
       (when missing
         (raise "Embedding domain not found: " missing {:domains missing}))
       (->VectorRequest
-        :embedding store (.-lmdb store) indices (attrs store) query opts
+        :embedding store (.-lmdb store) (st/embedding-index-lookup store)
+        (attrs store) query opts
         domains needed))))
 
 (defn- embedding-query-vector
@@ -738,7 +737,7 @@
         missing      (seq (remove indices domains))]
     (when missing
       (raise "Idoc domain not found: " missing {:domains missing}))
-    (->IdocMatchRequest store indices query opts domains needed)))
+    (->IdocMatchRequest store (st/idoc-index-lookup store) query opts domains needed)))
 
 (defn ^:no-doc execute-idoc-match-request
   "Execute a normalized idoc match request and return its compact tuples."

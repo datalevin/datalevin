@@ -143,6 +143,15 @@
     (is (some #(= [:window-plan 512] %) (mapcat #(deref (:events %)) ps)))
     (released! ps)))
 
+(deftest demand-counts-distinct-projected-rows-in-find-order
+  (let [left [[1 "a"] [2 "a"] [3 "b"]]
+        right [[1 "x"] [2 "x"] [3 "y"]]
+        ps (fixtures [left left right right] [])]
+    (is (= #{["x" "a"] ["y" "b"]}
+           (set (apply d/q (assoc query :find '[?w ?v]) (sources ps)))))
+    (is (= 1 (count (filter #(= :window-open (first %)) (mapcat #(deref (:events %)) ps)))))
+    (released! ps)))
+
 (deftest later-window-decline-uses-the-captured-ordinary-fallback
   (let [left (mapv #(vector % "left") (range 300)) right [[299 "right"]]
         ps (fixtures [left left right right]
@@ -216,7 +225,8 @@
 
 (deftest explain-and-unsupported-window-shapes-do-not-read
   (doseq [q [query (assoc query :order-by '[?e :asc]) (assoc query :offset 1)
-              (dissoc query :limit) (assoc query :find '[(count ?e)]) (assoc query :with '[?av])]]
+              (dissoc query :limit) (assoc query :limit 513) (assoc query :find '[?v ?v])
+              (assoc query :find '[(count ?e)]) (assoc query :with '[?av])]]
     (let [ps (fixtures (repeat 4 [[1 "same"]]) []) result (apply d/explain {:run? false} q (sources ps))]
       (is (not-any? #(= :window-open (first %)) (mapcat #(deref (:events %)) ps)))
       (when (not= q query) (is (nil? (get-in result [:operators :key-demand]))))

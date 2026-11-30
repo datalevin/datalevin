@@ -2,6 +2,7 @@
   "Place independent dimension restrictions at a common fact source."
   (:require [clojure.set :as set]
             [datalevin.parser :as parser]
+            [datalevin.query.source :as source]
             [datalevin.query.source.contract :as contract]
             [datalevin.query.source.control :as control]
             [datalevin.query.source.diagnostics :as diagnostics]
@@ -10,8 +11,7 @@
             [datalevin.query.source.runtime :as rt]
             [datalevin.query.source.session :as session]
             [datalevin.relation :as relation])
-  (:import [datalevin.parser Pattern Predicate]
-           [org.eclipse.collections.impl.list.mutable FastList]))
+  (:import [org.eclipse.collections.impl.list.mutable FastList]))
 
 (defn- variables [patterns]
   (into #{} (mapcat contract/variables) patterns))
@@ -32,12 +32,24 @@
         filters (filterv #(set/subset? (contract/variables %) vars) predicates)]
     {:entries entries :patterns patterns :vars vars :filters filters}))
 
+(defn- terminal-vars [parsed]
+  (reduce (fn [vars element]
+            (if-let [p (relational/projection element)]
+              (conj vars (:variable p))
+              (reduced nil)))
+          (into #{} (map :symbol) (:qwith parsed))
+          (parser/find-elements (:qfind parsed))))
+
 (defn- shape [entries groups root terminal]
   (let [patterns (mapv #(assoc (:clause %) :source-symbol (:source-symbol %)) (:patterns root))
         by-source (group-by :source-symbol patterns)
         predicates (region/predicate-clauses root (variables patterns))
         types (contract/variable-types entries patterns)]
-    (when (= (count predicates) (count (:core-clauses root)))
+    ;; In a single region without sites every clause must lower to a fact
+    ;; pattern or one of the represented predicates.
+    (when (and (= (count predicates) (count (:core-clauses root)))
+               (every? #(= 1 (count %)) (vals types))
+               (every? #(contains? types %) terminal))
       (some (fn [group]
               (let [fact (component (:entries group) by-source predicates)
                     leaves (mapv #(component [%] by-source predicates)
@@ -47,19 +59,17 @@
                 (when (and (seq (:patterns fact)) (connected? (:patterns fact)) (<= 2 (count leaves) 4)
                            (every? #(= 1 (count %)) shared) (= (count keys) (count (set keys)))
                            (every? #(= #{:long} (types %)) keys)
-                           (every? #(= 1 (count %)) (vals types))
                            (every? #(and (seq (:patterns %)) (connected? (:patterns %))
                                          (or (seq (:filters %))
                                              (some (fn [p] (= :const (first (last (:terms p))))) (:patterns %)))) leaves)
                            ;; Distinct required keys do not imply independent predicates.
                            ;; A variable shared by two dimensions makes their tuples correlated.
                            (= (reduce + (map #(count (:vars %)) leaves)) (count (apply set/union (map :vars leaves))))
-                           (= (set predicates) (into #{} (mapcat :filters) (cons fact leaves)))
-                           (set/subset? terminal (set (clojure.core/keys types))))
+                           (= (set predicates) (into #{} (mapcat :filters) (cons fact leaves))))
                   {:fact fact :leaves leaves :keys keys :types (update-vals types first)
                    :terminal terminal :next-id (inc (long (reduce max -1 (map :id (concat patterns predicates)))))}))) groups))))
 
-(defn- local-plan! [runtime groups shape part filters]
+(defn- local-plan! [runtime groups shape part]
   (let [entries (:entries part) leader (first entries) group (groups (:symbol leader))
         vars (vec (sort (set/intersection (:vars part) (into (:terminal shape) (:keys shape)))))
         parsed (parser/map->Query {:qfind (parser/->FindRel (mapv parser/->Variable vars)) :qwith []})
@@ -68,11 +78,30 @@
                    :find (mapv #(hash-map :kind :variable :variable %) vars)
                    :columns (mapv #(hash-map :variable % :type ((:types shape) %) :nullable? false) vars)
                    :sources (mapv #(select-keys % [:symbol :descriptor]) entries)
-                   :clauses (into (into (:patterns part) (:filters part)) filters)})]
+                   :clauses (into (:patterns part) (:filters part))})]
     (relational/local-plan! runtime group (:source leader) request parsed)))
 
 (defn- membership [id variable keys]
   {:id id :kind :predicate :operator :in :semantics-version 1 :args [[:var variable] [:const keys]]})
+
+(defn- filtered-plan! [runtime {:keys [group parsed request]} filters]
+  (relational/local-plan! runtime group (get-in group [:entries 0 :source])
+    (update request :clauses into filters) parsed))
+
+(defn- negotiate! [runtime groups {:keys [fact leaves keys next-id] :as shape} clause-count]
+  ;; Each part negotiates through its first alias, including a multi-alias fact.
+  (when (every? #(satisfies? source/IRelationalQuerySource (get-in % [:entries 0 :source]))
+                (cons fact leaves))
+    (charge! runtime (+ 8192 (* 2048 clause-count)))
+    (let [by-alias (session/groups-by-alias groups)
+          plan #(local-plan! runtime by-alias shape %)
+          leaf-plans (reduce (fn [plans leaf]
+                               (if-let [p (plan leaf)] (conj plans p) (reduced nil)))
+                             [] leaves)]
+      (when leaf-plans
+        (when-let [plain (plan fact)]
+          (when (filtered-plan! runtime plain (mapv #(membership %1 %2 [0]) (iterate inc next-id) keys))
+            [leaf-plans plain]))))))
 
 (defn- rows! [runtime groups plan]
   (let [alias (get-in plan [:request :sources 0 :symbol])
@@ -92,32 +121,30 @@
               (let [ks (conj ks (aget row i))]
                 (if (> (count ks) cap) (reduced nil) ks))) #{} (:tuples rel))))
 
+(defn- domain-limit [entries]
+  (reduce (fn [cap entry]
+            (let [n (get-in entry [:descriptor :datalevin.query.source/integer-domain-limit])]
+              (if (pos-int? n) (min cap n) (reduced nil))))
+          8192 entries))
+
+(defn- flat-query? [{:keys [parsed regions sites rules]}]
+  (and (= 1 (count regions)) (empty? rules) (empty? sites)
+       (empty? (:qhaving parsed)) (<= (count (:qwhere parsed)) 48)))
+
 (defn try-plan!
   "Negotiate leaf projections and the fact access before any reads. Actual
   independent key sets become optional predicates on the pinned fact source.
   Complete joins still restore every projected dimension value and witness."
   [runtime {:keys [entries compiled prepared]} input execute? join! finish!]
-  (let [groups (:groups prepared) parsed (:parsed compiled) root (first (:regions compiled))
-        caps (map #(get-in % [:descriptor :datalevin.query.source/integer-domain-limit]) entries)]
+  (let [groups (:groups prepared) parsed (:parsed compiled)]
     (when (and (<= 2 (count groups) 5) (<= 3 (count entries) 8)
-               (every? #(and (int? %) (pos? (long %))) caps)
                (empty? (:columns input)) (= 1 (count (get-in input [:relation :tuples])))
-               (= 1 (count (:regions compiled))) (empty? (:rules compiled)) (empty? (:sites compiled))
-               (empty? (:native-extrema prepared)) (empty? (:ignore-nil-extrema prepared))
-               (nil? *math-context*) (empty? (:qhaving parsed))
-               (every? #(or (instance? Pattern %) (instance? Predicate %)) (:qwhere parsed))
-               (every? relational/projection (parser/find-elements (:qfind parsed)))
-               (<= (count (:qwhere parsed)) 48))
-      (when-let [shape (shape entries groups root (into (set (parser/find-vars (:qfind parsed))) (map :symbol (:qwith parsed))))]
-        (charge! runtime (+ 8192 (* 2048 (count (:qwhere parsed)))))
-        (let [prepared-groups (session/groups-by-alias groups)
-              plan #(local-plan! runtime prepared-groups shape %1 %2)
-              leaves (mapv #(plan % []) (:leaves shape))
-              plain (plan (:fact shape) [])
-              check (mapv #(membership %1 %2 [0]) (iterate inc (:next-id shape)) (:keys shape))]
-          (when (and (every? some? leaves) plain (plan (:fact shape) check))
+               (nil? *math-context*) (empty? (:native-extrema prepared)) (empty? (:ignore-nil-extrema prepared))
+               (flat-query? compiled))
+      (when-let [cap (domain-limit entries)]
+        (when-let [shape (some->> (terminal-vars parsed) (shape entries groups (first (:regions compiled))))]
+          (when-let [[leaves plain] (negotiate! runtime groups shape (count (:qwhere parsed)))]
             (let [sessions (session/acquire! runtime prepared) acquired (session/groups-by-alias sessions)
-                  cap (min 8192 (long (apply min caps)))
                   applied (volatile! nil)
                   result (when execute?
                            (let [dims (mapv #(rows! runtime acquired %) leaves)
@@ -126,7 +153,7 @@
                                                           (when-let [ks (domain runtime rel key cap)]
                                                             (membership id key (vec (sort ks))))))
                                                (map vector dims (:keys shape) (iterate inc (:next-id shape))))
-                                 target (or (when (seq filters) (plan (:fact shape) filters)) plain)
+                                 target (or (when (seq filters) (filtered-plan! runtime plain filters)) plain)
                                  _ (vreset! applied (if (identical? target plain) [] (mapv #(second (first (:args %))) filters)))
                                  fact (rows! runtime acquired target)]
                              (finish! parsed (reduce join! fact dims))))]

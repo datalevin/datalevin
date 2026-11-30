@@ -15,25 +15,28 @@
            [java.util List]
            [org.eclipse.collections.impl.list.mutable FastList]))
 
-(defn- eligible? [compiled root]
-  (let [parsed (:parsed compiled) limit (:qlimit parsed)]
-    (and (instance? FindRel (:qfind parsed))
-         (every? #(instance? Variable %) (parser/find-elements (:qfind parsed)))
-         (seq (parser/find-elements (:qfind parsed)))
-         (= (count (parser/find-elements (:qfind parsed))) (count (set (parser/find-vars (:qfind parsed)))))
-         (empty? (:qwith parsed)) (empty? (:qhaving parsed)) (empty? (:qorder parsed))
-         (nil? (:qreturn-map parsed)) (= 0 (or (:qoffset parsed) 0))
-         (integer? limit) (<= 1 limit 512) (empty? (:rules compiled))
-         (empty? (:inputs root))
-         ;; The scalar work must distribute over batches of outer rows.
-         (every? (fn [{:keys [core-clauses]}]
-                   (every? (fn [{:keys [node]}]
-                             (let [f (get-in node [:fn :symbol]) arg (first (:args node))]
-                               (and (instance? Function node) (= 1 (count (:args node)))
-                                    (#{'ground 'identity} f)
-                                    (or (instance? Constant arg)
-                                        (and (= 'identity f) (instance? Variable arg)))))) core-clauses))
-                 (:regions compiled)))))
+(defn- unordered-window? [parsed]
+  (let [limit (:qlimit parsed)]
+    (and (integer? limit) (<= 1 limit 512)
+         (= 0 (or (:qoffset parsed) 0)) (empty? (:qorder parsed))
+         (empty? (:qwith parsed)) (empty? (:qhaving parsed))
+         (nil? (:qreturn-map parsed)) (instance? FindRel (:qfind parsed)))))
+
+(defn- result-vars [find]
+  (loop [elements (seq (parser/find-elements find)) seen #{} vars []]
+    (if elements
+      (let [element (first elements) v (:symbol element)]
+        (when (and (instance? Variable element) (not (contains? seen v)))
+          (recur (next elements) (conj seen v) (conj vars v))))
+      (when (seq vars) vars))))
+
+(defn- batch-scalar? [{:keys [node]}]
+  ;; Scalar work must distribute over batches of outer rows.
+  (when (instance? Function node)
+    (let [args (:args node) f (get-in node [:fn :symbol]) arg (first args)]
+      (and (= 1 (count args)) (#{'ground 'identity} f)
+           (or (instance? Constant arg)
+               (and (= 'identity f) (instance? Variable arg)))))))
 
 (defn- repeatable? [schedules]
   (every? #(= :identical (get-in % [:path :options :capture :alternative :properties :replay]))
@@ -68,13 +71,12 @@
                         (= :planning (:phase (ex-data e))))
            (throw e)))))
 
-(defn- union-demand! [runtime work normal root changed planning groups limit]
+(defn- union-demand! [runtime by-id normal root changed planning groups limit]
   (when (and (<= (long limit) 256) (empty? (get-in root [:region :patterns]))
              (<= 2 (count changed) 8)
              (= (count changed) (count (filter #(get-in % [:step :conditional-union]) (:operators root)))))
     (let [operators (sort-by :id (vals changed))
           keys (apply set/intersection (map #(set (map :variable (get-in % [:step :conditional-union :columns]))) operators))
-          by-id (into {} (map #(vector (get-in % [:region :region-id]) %)) work)
           by-alias (into {} (mapcat (fn [g] (map #(vector % g) (:aliases g)))) groups)
           size (max (long limit)
                     (min 256 (long (:binding-rows (control/limits (:control runtime))))))]
@@ -151,15 +153,18 @@
 
 (defn select!
   "Select bounded input windows with a complete captured fallback schedule."
-  [runtime work normal changed planning {:keys [compiled groups]}]
-  (let [root (some #(when (empty? (get-in % [:region :path])) %) work)
-        limit (get-in compiled [:parsed :qlimit])]
-    (when (and compiled (eligible? compiled root)
-               (every? #(and (= :snapshot (:actual-consistency %))
-                             (permissions/repeatable-default? (:consumption %))) groups)
-               (repeatable? normal))
-      (or (union-demand! runtime work normal root changed planning groups limit)
-          (access-demand! runtime normal root groups compiled planning limit)))))
+  [runtime by-id normal changed planning {:keys [compiled groups]}]
+  (let [parsed (:parsed compiled) root (by-id (:root-region compiled))]
+    (when (and (unordered-window? parsed) (empty? (:rules compiled)) (empty? (:inputs root)))
+      (when-let [vars (result-vars (:qfind parsed))]
+        (when (and (every? #(every? batch-scalar? (:core-clauses %)) (:regions compiled))
+                   (every? #(and (= :snapshot (:actual-consistency %))
+                                 (permissions/repeatable-default? (:consumption %))) groups)
+                   (repeatable? normal))
+          (let [limit (:qlimit parsed)]
+            (some-> (or (union-demand! runtime by-id normal root changed planning groups limit)
+                        (access-demand! runtime normal root groups compiled planning limit))
+                    (assoc :result-vars vars))))))))
 
 (defn explanation [demand]
   (when demand
@@ -172,12 +177,12 @@
 (defn run!
   "Read exact key windows, fully qualify each binding batch, and retain only
   final distinct rows. All work shares pinned sessions, permits and one ledger."
-  [runtime demand parsed qualify! fallback!]
+  [runtime demand qualify! fallback!]
   (let [ctl (:control runtime) check! #(control/check-active! ctl)
         columns (:columns demand) input-attrs (zipmap (map :variable columns) (range))
-        vars (vec (parser/find-vars (:qfind parsed)))
-        collector (window/collector! runtime parsed)
-        sufficient? #(>= (count ((:rows collector))) (long (:limit demand)))
+        vars (:result-vars demand)
+        collector (window/collector! runtime (count vars) {:limit (:limit demand) :offset 0 :order []})
+        sufficient? (:full? collector)
         initial-requests (long (:external-requests (control/usage ctl)))
         request-budget (min 2048 (max 8 (quot (long (:external-requests (control/limits ctl))) 8)))
         spent? #(or (>= (long (:windows @(:stats demand))) 8)

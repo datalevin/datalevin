@@ -108,14 +108,8 @@
         [result final-db wrote?]
         (l/with-transaction-kv [writer kv timeout-option]
           (let [writer-store (s/transfer store writer)
-                initial (db/transfer before writer-store)
-                ;; A different connection may have written before admission.
-                initial (cond-> initial
-                          (not owned?)
-                          (assoc :max-eid (max (.-max-eid before)
-                                               (long (i/init-max-eid writer-store))))
-                          (and (not owned?) (> (long (i/max-tx writer-store)) (.-max-tx before)))
-                          (assoc :max-tx (i/max-tx writer-store)))
+                initial (cond-> (db/transfer before writer-store)
+                          (not owned?) db/refresh-writer-counters)
                 tx (atom initial :meta (meta conn))
                 result (body tx)
                 after ^DB @tx

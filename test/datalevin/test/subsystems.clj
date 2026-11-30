@@ -1,9 +1,12 @@
 (ns datalevin.test.subsystems
   "Public API smoke coverage for the native release runner."
   (:require [clojure.test :refer [deftest is testing use-fixtures]]
+            [datalevin.built-ins :as bi]
             [datalevin.core :as d]
             [datalevin.test.core :refer [db-fixture]]
-            [datalevin.util :as u]))
+            [datalevin.util :as u])
+  (:import [datalevin.storage Store]
+           [java.lang AutoCloseable]))
 
 (use-fixtures :each db-fixture)
 
@@ -97,6 +100,33 @@
       (is (= #{} (d/q query @conn "hello")))
       (is (= #{[1]} (d/q query @conn "goodbye")))
       (finally (d/close conn) (u/delete-files dir)))))
+
+(deftest general-writes-reuse-committed-search-domains
+  (doseq [wal? [false true]]
+    (testing (str "WAL=" wal?)
+      (let [schema {:n    {:db/valueType :db.type/long}
+                    :text {:db/valueType :db.type/string :db/fulltext true}}
+            opts   {:wal? wal?}
+            dir    (u/tmp-dir (str "search-writer-views-" (random-uuid)))
+            hits   (fn [conn] (into #{} (map first) (bi/fulltext @conn "common")))]
+        (try
+          (with-open [^AutoCloseable conn   (d/create-conn dir schema opts)
+                      ^AutoCloseable reader (d/create-conn dir nil opts)]
+            (d/transact! conn [{:db/id 1 :n 0 :text "first common"}])
+            (is (= #{1} (hits conn) (hits reader)))
+            (let [engines (.-search-engines ^Store (:store @conn))]
+              (d/transact! conn [[:db/cas 1 :n 0 1]])
+              (is (identical? engines (.-search-engines ^Store (:store @conn)))))
+            (d/with-transaction [tx conn]
+              (d/transact! tx [{:db/id 2 :text "second common"}])
+              (is (= #{1 2} (hits tx))))
+            (is (= #{1 2} (hits conn) (hits reader)))
+            (d/with-transaction [tx conn]
+              (d/transact! tx [{:db/id 3 :text "aborted common"}])
+              (is (= #{1 2 3} (hits tx)))
+              (d/abort-transact tx))
+            (is (= #{1 2} (hits conn) (hits reader))))
+          (finally (u/delete-files dir)))))))
 
 (deftest idoc-map-and-vector-storage-and-matching
   (let [dir (u/tmp-dir (str "idoc-smoke-" (random-uuid)))

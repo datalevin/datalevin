@@ -978,6 +978,17 @@
            (.-pull-readers old))
       old)))
 
+(defn ^:no-doc refresh-writer-counters
+  "Refresh the allocation bounds of a local DB after entering its native writer."
+  [^DB db]
+  (let [store  (.-store db)
+        stored (long (max-tx store))
+        cached (.-max-tx db)]
+    (if (== stored cached)
+      db
+      (assoc db :max-tx (max cached stored)
+                :max-eid (max (.-max-eid db) (long (init-max-eid store)))))))
+
 (defn ^:no-doc transfer-report-db
   "Publish a report view using the committed store's index comparators.
   Each view still owns fresh mutable indexes, while comparator setup is shared."

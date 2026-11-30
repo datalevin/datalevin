@@ -24,11 +24,14 @@
 (defn collector!
   "Return a bounded collector for finite relational results, or nil. Borrowed
   rows may include :with witnesses; distinctness is on the final find tuple.
-  All rows are still consumed/validated. Replaced rows release their charges."
-  [runtime parsed]
-  (when-let [{:keys [limit offset order]} (specification parsed)]
+  Replaced rows release their charges. A planner that has already validated
+  the projection width and window specification can supply them directly.
+  :full? reports whether the collector holds limit + offset distinct rows."
+  ([runtime parsed]
+   (when-let [spec (specification parsed)]
+     (collector! runtime (count (parser/find-elements (:qfind parsed))) spec)))
+  ([runtime width {:keys [limit offset order]}]
     (let [ctl (:control runtime) check! #(control/check-active! ctl)
-          width (count (parser/find-elements (:qfind parsed)))
           capacity (+' (long limit) (long offset))
           cmp (result/order-comps get [] (mapcat (juxt :column :direction) order) check!)
           worst-first (reify Comparator (compare [_ a b] (.compare ^Comparator cmp (:key b) (:key a))))
@@ -54,6 +57,7 @@
                        (let [owned (value/owned-copy row check!) entry {:row owned :key (subvec owned 0 width) :tokens [token overhead]}]
                          (.add heap entry) (.put members (:key entry) entry))
                        (catch Throwable e (control/release! token) (control/release! overhead) (throw e)))))))
+       :full? (fn [] (check!) (value/at-most? capacity (.size heap)))
        :rows (fn [] (check!)
                (if (<= (.size heap) (long offset)) []
                    (mapv :row (iterator-seq (.iterator heap)))))})))

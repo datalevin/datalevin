@@ -105,20 +105,9 @@
                 prepared-store (volatile! nil)
                 result
                 (l/with-transaction-kv [kv1 kv]
-                  (let [store1        ^Store (s/transfer store kv1)
-                        stored-max-tx (long (i/max-tx store1))
-                        ;; A current DB already carries both allocation maxima.
-                        db1
-                        ^DB    (cond-> (db/transfer db store1)
-                                 (not (== stored-max-tx (long (:max-tx db))))
-                                 (assoc :max-eid
-                                        (max (long (:max-eid db))
-                                             (long (i/init-max-eid store1)))
-                                        :max-tx
-                                        (max (long (:max-tx db))
-                                             stored-max-tx)))
-                        fused?        (boolean
-                                        (:fuse-unique-inserts? prepared))]
+                  (let [store1 (s/transfer store kv1)
+                        db1    (db/refresh-writer-counters (db/transfer db store1))
+                        fused? (boolean (:fuse-unique-inserts? prepared))]
                     (when (and (db/blind-local-tx-valid? db1 prepared)
                                (or fused?
                                    (db/blind-local-tx-unique-values-absent?
@@ -156,17 +145,8 @@
               prepared-store (volatile! nil)
               result
               (l/with-transaction-kv [kv1 kv]
-                (let [store1        ^Store (s/transfer store kv1)
-                      stored-max-tx (long (i/max-tx store1))
-                      db1
-                      ^DB    (cond-> (db/transfer db store1)
-                               (not (== stored-max-tx (long (:max-tx db))))
-                               (assoc
-                                 :max-eid
-                                 (max (long (:max-eid db))
-                                      (long (i/init-max-eid store1)))
-                                 :max-tx
-                                 (max (long (:max-tx db)) stored-max-tx)))]
+                (let [store1 (s/transfer store kv1)
+                      db1    (db/refresh-writer-counters (db/transfer db store1))]
                   (when-let [[report upsert? :as result]
                              (or
                                (db/stamp-blind-local-identity-tx
@@ -236,18 +216,8 @@
           prepared-store (volatile! nil)
           result
           (l/with-transaction-kv [kv1 kv]
-            (let [store1        ^Store (s/transfer store kv1)
-                  stored-max-tx (long (i/max-tx store1))
-                  ;; Keep both allocation floors current: later blind inserts
-                  ;; use the transaction counter to recognize a fresh DB.
-                  db1
-                  ^DB (cond-> (db/transfer db store1)
-                        (not (== stored-max-tx (long (:max-tx db))))
-                        (assoc :max-eid
-                               (max (long (:max-eid db))
-                                    (long (i/init-max-eid store1)))
-                               :max-tx
-                               (max (long (:max-tx db)) stored-max-tx)))]
+            (let [store1 (s/transfer store kv1)
+                  db1    (db/refresh-writer-counters (db/transfer db store1))]
               (when-let [report (db/prepare-local-tx-data
                                   db1 tx-data tx-meta
                                   (System/currentTimeMillis) prepared)]
@@ -401,13 +371,8 @@
           report
           (l/with-transaction-kv [kv1 kv]
             (let [store1   (s/transfer store kv1)
-                  database (assoc (db/transfer before store1)
-                                  :max-eid
-                                  (max (long (:max-eid before))
-                                       (long (i/init-max-eid store1)))
-                                  :max-tx
-                                  (max (long (:max-tx before))
-                                       (long (i/max-tx store1))))]
+                  database (db/refresh-writer-counters
+                             (db/transfer before store1))]
               (transact-in-writer!
                 database tx-data tx-meta kind outcome request-shape)))
           after

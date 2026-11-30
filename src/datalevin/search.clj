@@ -33,7 +33,8 @@
    [datalevin.search TermDictionary TermDictionary$Match TermDictionary$Budget
     TermDictionary$WorkLimitException]
    [java.util.function IntPredicate]
-   [java.util ArrayList List Map$Entry Arrays HashMap HashSet WeakHashMap]
+   [java.util ArrayList List Map$Entry Arrays HashMap HashSet IdentityHashMap
+    WeakHashMap]
    [java.util.concurrent.atomic AtomicInteger]
    [java.io Writer FileOutputStream FileInputStream DataOutputStream
     DataInputStream]
@@ -292,7 +293,7 @@
 
 (declare doc-ref->id stored-doc-entry remove-doc* add-doc* hydrate-query display-xf
          cached-search-results score-docs get-rawtext new-search-engine* restore-search-state!
-         parse-query* parse-query get-pos-info hydrate-matching-query)
+         parse-query* parse-query get-pos-info hydrate-matching-query invalidate-cache!)
 
 (defprotocol IPositions
   (cur-pos [this] "return the current position, or nil if there is no more")
@@ -886,7 +887,7 @@
       (.empty terms)
       (.clear dictionary)
       (.clear norms)
-      (.clear ^LRUCache cache)
+      (invalidate-cache! this)
       (clear-dbi lmdb terms-dbi)
       (clear-dbi lmdb docs-dbi)
       (clear-dbi lmdb positions-dbi)
@@ -1093,11 +1094,20 @@
 (defmacro wrap-cache
   [engine k v]
   `(let [^LRUCache c# (.-cache ~engine)
-         k#           ~k]
+         k#           ~k
+         generation#  (.generation c#)]
      (or (.get c# k#)
          (let [v# ~v]
-           (.put c# k# v#)
+           (.putIfGeneration c# k# v# generation#)
            v#))))
+
+(defn ^:no-doc invalidate-cache!
+  "Discard the committed view's postings and reject in-flight publications."
+  [^SearchEngine engine]
+  (let [^LRUCache cache (.-cache engine)]
+    (locking cache
+      (.beginInvalidation cache (.target cache))
+      (.clear cache))))
 
 (defn- get-pos-info
   [^SearchEngine engine doc-id term-id]
@@ -1232,7 +1242,7 @@
     (transact-kv (.-lmdb engine) txs)
     (.remove cache [:doc-ref->id doc-ref])
     (.remove cache [:doc-ref->term-ids doc-ref])
-    (.clear cache))
+    (invalidate-cache! engine))
   :doc-removed)
 
 (defn- add-doc*
@@ -1285,7 +1295,7 @@
       (transact-kv (.-lmdb engine) txs)
       (doseq [[term tid] dictionary-terms]
         (.put ^TermDictionary (.-dictionary engine) term (int tid)))
-      (.clear cache)))
+      (invalidate-cache! engine)))
   :doc-added)
 
 (deftype ^:private PendingTerm [^int id
@@ -1345,7 +1355,6 @@
           norms           ^IntShortHashMap (.-norms engine)
           index-position? (.-index-position? engine)
           include-text?   (.-include-text? engine)
-          ^LRUCache cache (.-cache engine)
           pending-terms   (HashMap.)
           new-docs        (FastList.)
           txs             (FastList.)]
@@ -1406,7 +1415,7 @@
             (.put norms doc-id unique)))
         :docs-added
         (finally
-          (.clear cache))))))
+          (invalidate-cache! engine))))))
 
 (defn ^:no-doc transact-docs
   "Apply ordered `[:add|:delete doc-ref doc-text]` object arrays in one LMDB
@@ -1421,7 +1430,6 @@
           norms           ^IntShortHashMap (.-norms engine)
           index-position? (.-index-position? engine)
           include-text?   (.-include-text? engine)
-          ^LRUCache cache (.-cache engine)
           pending-terms   (HashMap.)
           pending-doc-ids (HashMap.)
           pending-doc-terms (HashMap.)
@@ -1535,7 +1543,7 @@
                     (.remove norms doc-id))))))
         :docs-transacted
         (finally
-          (.clear cache))))))
+          (invalidate-cache! engine))))))
 
 (defn- hydrate-query*
   [^SearchEngine engine ^AtomicInteger max-doc tokens]
@@ -1755,7 +1763,7 @@
     (.empty ^SpillableMap (.-terms engine))
     (.clear ^TermDictionary (.-dictionary engine))
     (.clear ^IntShortHashMap (.-norms engine))
-    (.clear ^LRUCache (.-cache engine))
+    (invalidate-cache! engine)
     (let [[max-doc] (init-docs committed-db (.-docs-dbi engine)
                               (.-norms engine) (.-docs engine))
           [max-term] (init-terms committed-db (.-terms-dbi engine)
@@ -1772,36 +1780,45 @@
   (locking open-engines (.put open-engines engine true))
   engine)
 
+(defn- publish-writer-state!
+  [lmdb ^SearchEngine engine ^HashMap hit-terms ^List new-docs]
+  ;; A registered view can outlive its transaction. Use the committing
+  ;; handle's write monitor for the shared state.
+  (with-document-write-lock lmdb (.-docs engine) engine
+    (let [^SpillableMap terms (.-terms engine)
+          ^TermDictionary dictionary (.-dictionary engine)
+          ^SpillableMap docs (.-docs engine)
+          ^IntShortHashMap norms (.-norms engine)
+          ^AtomicInteger max-term (.-max-term engine)
+          ^AtomicInteger max-doc (.-max-doc engine)]
+      (doseq [^Map$Entry entry (when hit-terms (.entrySet hit-terms))]
+        (let [term (.getKey entry)
+              tid  (int (first (.getValue entry)))]
+          (.put terms tid term)
+          (.put dictionary term tid)
+          (.set max-term (max (.get max-term) tid))))
+      (doseq [[id ref norm] new-docs]
+        (.put docs id ref)
+        (.put norms id norm)
+        (.set max-doc (max (.get max-doc) (int id))))
+      (when hit-terms
+        (invalidate-cache! engine)))))
+
 (defn- publish-writer-batch
-  [lmdb terms-dbi ^HashMap hit-terms ^List new-docs]
+  [lmdb terms-dbi hit-terms new-docs]
   (let [owner (if/kv-info lmdb)
-        engines (locking open-engines (vec (.keySet open-engines)))]
+        engines (locking open-engines (vec (.keySet open-engines)))
+        published (when (< 1 (count engines)) (IdentityHashMap.))]
     (doseq [^SearchEngine engine engines
             :when (and (if owner
                          (identical? owner (if/kv-info (.-lmdb engine)))
                          (identical? lmdb (.-lmdb engine)))
                        (= terms-dbi (.-terms-dbi engine)))]
-      ;; Registered views can outlive their native transaction. Publish through
-      ;; the committing handle's monitor, which belongs to this same environment.
-      (with-document-write-lock lmdb (.-docs engine) engine
-        (let [^SpillableMap terms (.-terms engine)
-              ^TermDictionary dictionary (.-dictionary engine)
-              ^SpillableMap docs (.-docs engine)
-              ^IntShortHashMap norms (.-norms engine)
-              ^AtomicInteger max-term (.-max-term engine)
-              ^AtomicInteger max-doc (.-max-doc engine)]
-          (doseq [^Map$Entry entry (when hit-terms (.entrySet hit-terms))]
-            (let [term (.getKey entry)
-                  tid (int (first (.getValue entry)))]
-              (.put terms tid term)
-              (.put dictionary term tid)
-              (.set max-term (max (.get max-term) tid))))
-          (doseq [[id ref norm] new-docs]
-            (.put docs id ref)
-            (.put norms id norm)
-            (.set max-doc (max (.get max-doc) (int id))))
-          (when hit-terms
-            (.clear ^LRUCache (.-cache engine))))))))
+      ;; Transfer shares the metadata guarded by docs, including ID counters.
+      ;; Every view owns a separate cache and must see the committed terms.
+      (if (and published (.put published (.-docs engine) true))
+        (when hit-terms (invalidate-cache! engine))
+        (publish-writer-state! lmdb engine hit-terms new-docs)))))
 
 (def default-opts {:analyzer        a/en-analyzer
                    :index-position? false

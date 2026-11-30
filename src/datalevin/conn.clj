@@ -270,9 +270,11 @@
              ;; General resolution reads entity state (including CAS).
              ;; Acquiring the writer only during commit lets another
              ;; connection invalidate those reads before they are written.
+             ;; This standalone path already owns a fresh writer DB.
              (let [db     ^DB @tx
-                   report (with-isolated-tx-cache db tx-data tx-meta false
-                            request-shape outcome)]
+                   report (db/transact-tx-data
+                            (db/->TxReport db db [] {} tx-meta)
+                            tx-data false (:max-eid db) request-shape outcome)]
                (reset! tx (db/carry-runtime-opts (:db-after report) db))
                report))
            after @conn]

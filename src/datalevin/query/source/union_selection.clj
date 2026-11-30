@@ -204,9 +204,11 @@
             selected (assoc selected root-id chosen)
             schedules (mapv #(selected (get-in % [:region :region-id])) work)
             demand (when (and context (not grouped?))
-                     (key-demand/select! runtime work schedules changed planning context))]
+                     (key-demand/select! runtime by-id schedules changed planning context))]
         ;; Every selected region still appears exactly once in the original order.
-        (mapv #(cond-> % (and demand (= root-id (:region-id %))) (assoc :key-demand demand)) schedules)))))
+        (if demand
+          (mapv #(if (= root-id (:region-id %)) (assoc % :key-demand demand) %) schedules)
+          schedules)))))
 
 (defn select!
   "Select region schedules and account for all optional comparison work.
