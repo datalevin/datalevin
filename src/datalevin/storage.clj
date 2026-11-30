@@ -330,7 +330,7 @@
   ([lmdb retain-cache-datoms?]
    {:pre [(lmdb/writing? lmdb)]}
    (WriteGroup. lmdb (Thread/currentThread) (long-array [-1 0 0]) (FastList.)
-                ;; Store, detached region, independence proof, operation kinds,
+                ;; Store, detached region, independent EID bounds, operation kinds,
                 ;; staged attribute metadata, and its immutable schema snapshot.
                 (object-array 2) (FastList.) (object-array 6) (LongObjectHashMap. 8)
                 (boolean retain-cache-datoms?))))
@@ -2407,31 +2407,24 @@
       (and (keyword? value) (<= (count (str value)) 100))))
 
 (defn- buffered-tuple-value?
-  ([value props] (buffered-tuple-value? value props (idx/value-type props)))
-  ([value props types]
-   ;; Admit immutable components only. Bound both each variable component and
-   ;; the complete tuple, including headers, separators and the size trailer,
-   ;; without encoding it twice or deferring giant/native lookups.
-   (and (identical? :db.type/tuple (:db/valueType props))
-        (vector? value) (<= 1 (count value) 8)
-        (loop [idx 0 size 3]
-          (if (< idx (count value))
-            (let [v (nth value idx)
-                  bytes (cond
-                          (nil? v) 0
-                          (string? v) (when (<= (count v) 48) (* 4 (count v)))
-                          (keyword? v) (let [n (count (str v))]
-                                         (when (<= n 48) (* 4 n)))
-                          (buffered-datom-value? v) 16)]
-              (and bytes
-                   (<= (+ size 3 (long bytes)) c/+val-bytes-wo-hdr+)
-                   (recur (inc idx) (+ size 3 (long bytes)))))
-            true))
-        (and (vector? types)
-             (every? #{:db.type/long :db.type/ref :db.type/double :db.type/float
-                       :db.type/boolean :db.type/uuid :db.type/string :db.type/keyword}
-                     types)
-             (b/valid-data? value types)))))
+  [value types]
+  ;; Attribute preflight has checked the component types. Bound the components
+  ;; and the complete tuple before deferring native encoding.
+  (and (vector? types) (vector? value) (<= 1 (count value) 8)
+       (loop [idx 0 size 3]
+         (if (< idx (count value))
+           (let [v (nth value idx)
+                 bytes (cond
+                         (nil? v) 0
+                         (string? v) (when (<= (count v) 48) (* 4 (count v)))
+                         (keyword? v) (let [n (count (str v))]
+                                        (when (<= n 48) (* 4 n)))
+                         (buffered-datom-value? v) 16)]
+             (and bytes
+                  (<= (+ size 3 (long bytes)) c/+val-bytes-wo-hdr+)
+                  (recur (inc idx) (+ size 3 (long bytes)))))
+           true))
+       (b/valid-data? value types)))
 
 (defn- group-storage-attr-info
   [store-schema attr]
@@ -2487,66 +2480,151 @@
             (seed-storage-attributes!
               (group-storage-attrs! context store-schema) store-schema captured-schema bindings)))))))
 
+(defn- stageable-attr?
+  [^objects info]
+  (let [props (aget info 3)
+        vt    (aget info 1)]
+    (and (aget info 0) (not (:db/fulltext props)) (not (:db/embedding props))
+         (if (identical? :db.type/tuple (:db/valueType props))
+           (and (vector? vt) (<= 1 (count vt) 8)
+                (every? #{:db.type/long :db.type/ref :db.type/double :db.type/float
+                          :db.type/boolean :db.type/uuid :db.type/string :db.type/keyword}
+                        vt))
+           (not (#{:db.type/vec :db.type/idoc :db.type/bytes :db.type/instant
+                   :db.type/bigint :db.type/bigdec :db.type/symbol} vt))))))
+
+(defn- storage-layout
+  "Precheck the distinct attributes of a report before touching its values.
+  Ordered E/A runs need no membership set; disjoint EIDs need no pair checks."
+  [datoms ^HashMap attrs store-schema independent?]
+  (let [checked (HashSet.)]
+    (loop [i (dec (count datoms)) next-datom nil kinds 0
+           low Long/MAX_VALUE high Long/MIN_VALUE order :distinct]
+      (if (neg? i)
+        [(cond (or independent? (identical? order :distinct)) :independent
+               (not (== kinds 3)) :single-kind
+               :else order)
+         (long-array [low high kinds])]
+        (let [^Datom datom (nth datoms i)
+              a (.-a datom) e (.-e datom)
+              ^Datom later next-datom
+              same-attr? (and later (= a (.-a later)))]
+          (when (or same-attr? (not (.add checked a))
+                    (stageable-attr? (group-storage-attr-info! attrs store-schema a)))
+            (recur (dec i) datom
+                   (bit-or kinds (if (d/datom-added datom) 1 2))
+                   (min low e) (max high e)
+                   (cond (or independent? (identical? order :unordered)) :unordered
+                         (or (nil? later) (< e (.-e later))) order
+                         (and (== e (.-e later)) same-attr?) :ordered
+                         :else :unordered))))))))
+
+(defn- independent-storage-run?
+  "An E/A may occur once or as an adjacent retract/add of different physical
+  values. Unordered runs also have to be distinct from every previous run."
+  [^LongHashSet seen ^Datom previous ^Datom datom]
+  (let [e (.-e datom) a (.-a datom)]
+    (if (and previous (== e (.-e previous)) (= a (.-a previous)))
+      (and (not (d/datom-added previous)) (d/datom-added datom)
+           (not (Objects/equals (.-v previous) (.-v datom))))
+      (or (nil? seen)
+          (.add seen (bit-xor e (bit-shift-left (long (hash a)) 32)))))))
+
+(defn- stageable-datom?
+  [^Datom datom ^HashMap attrs store-schema ^HashSet stream-attrs]
+  (let [a (.-a datom) v (.-v datom)]
+    (and (or (nil? stream-attrs) (not (.add stream-attrs a))
+             (stageable-attr? (group-storage-attr-info! attrs store-schema a)))
+         (or (buffered-datom-value? v)
+             (and (vector? v)
+                  (let [^objects info (.get attrs a)]
+                    (buffered-tuple-value? v (aget info 1))))))))
+
+(defn- stage-storage-request
+  [datoms ^HashMap attrs store-schema independent?]
+  (let [t (class datoms)
+        materialized? (or (identical? t clojure.lang.PersistentVector)
+                          (and (identical? t clojure.lang.APersistentVector$SubVector)
+                               (identical? clojure.lang.PersistentVector
+                                           (class (.-v ^clojure.lang.APersistentVector$SubVector
+                                                       datoms)))))]
+    (when-let [[mode ^longs summary]
+               (if materialized?
+                 (storage-layout datoms attrs store-schema independent?)
+                 [(if independent? :independent :unordered)
+                  (long-array [Long/MAX_VALUE Long/MIN_VALUE 0])])]
+      (let [n (int (if materialized? (count datoms) 0))
+            staged (FastList. n)
+            stream-attrs (when-not materialized? (HashSet.))
+            seen (when (identical? mode :unordered) (LongHashSet. n))
+            proven? (identical? mode :independent)
+            safe? (reduce
+                    (fn [safe? ^Datom datom]
+                      (if (stageable-datom? datom attrs store-schema stream-attrs)
+                        (let [safe? (and safe?
+                                         (or proven?
+                                             (independent-storage-run?
+                                               seen (.getLast staged) datom)))]
+                          ;; One-shot sources have no layout preflight. Read
+                          ;; their metadata and values at the same demand point.
+                          (when-not materialized?
+                            (let [e (.-e datom)]
+                              (aset summary 0 (min (aget summary 0) e))
+                              (aset summary 1 (max (aget summary 1) e))
+                              (aset summary 2 (bit-or (aget summary 2)
+                                                      (if (d/datom-added datom) 1 2)))))
+                          (.add staged datom)
+                          safe?)
+                        (reduced nil)))
+                    (not (identical? mode :single-kind)) datoms)]
+        (when (some? safe?)
+          [staged (aget summary 2) (when safe? summary)])))))
+
+(defn- merge-storage-bounds
+  "Two local independence proofs compose when their entity ranges are disjoint."
+  [^longs prefix ^longs request]
+  (when (and prefix request
+             (or (< (aget prefix 1) (aget request 0))
+                 (< (aget request 1) (aget prefix 0))))
+    (aset request 0 (min (aget prefix 0) (aget request 0)))
+    (aset request 1 (max (aget prefix 1) (aget request 1)))
+    request))
+
 (defn ^:no-doc stage-group-datoms!
-  "Retain ordinary resolved datoms for one storage preparation per group.
-   Reserve logical metadata now; encoding is drained before native-read scopes.
-   independent? carries a preparer's proof of distinct scalar E/A transitions;
-   combining nonempty requests invalidates that proof for the segment."
+  "Publish a fully accepted request to the group, reserving logical metadata.
+  Value bounds and compaction evidence belong to this exact datom trace."
   ([^Store store datoms] (stage-group-datoms! store datoms false))
   ([^Store store datoms independent?]
    (when-let [^WriteGroup group (current-write-group (.-lmdb store))]
      (let [native (kv/raw-lmdb (.-lmdb store))
            store-schema (schema store)
-           ^objects context (.-storage-context group)
-           ^FastList pending (or (aget context 1) (.-storage-datoms group))]
+           ^objects context (.-storage-context group)]
        (when (and (:datalog-prepare? (lmdb/request-context native))
                   (not lmdb/*raw-kv?*)
                   (not *enforce-blind-unique-inserts?*)
                   (not c/*ordered-datom-writes?*)
                   (not (cd/custom-schema? store-schema)))
-         (let [^HashMap attrs (group-storage-attrs! context store-schema)
-               start (.size pending)
-               accepted-kinds
-               (try
-                 (reduce
-                   (fn [kinds ^Datom datom]
-                     (let [^objects info (group-storage-attr-info! attrs store-schema (.-a datom))
-                           props (aget info 3)
-                           vt (aget info 1)]
-                       (if (and (aget info 0) (not (:db/fulltext props))
-                                (not (:db/embedding props))
-                                (not (#{:db.type/vec :db.type/idoc} vt))
-                                (or (buffered-datom-value? (.-v datom))
-                                    (buffered-tuple-value? (.-v datom) props (aget info 1))))
-                         (do
-                           (.add pending datom)
-                           ;; Once both kinds occur, further flags are irrelevant.
-                           (if (== (long kinds) 3) kinds
-                               (bit-or (long kinds) (if (d/datom-added datom) 1 2))))
-                         (reduced nil))))
-                   (long (or (aget context 3) 0)) datoms)
-                 (catch Throwable error
-                   (.removeRange pending start (.size pending))
-                   (throw error)))]
-           (if accepted-kinds
-             (let [^longs metadata (.-metadata group)
+         (when-let [[^FastList request kinds bounds]
+                    (stage-storage-request datoms (group-storage-attrs! context store-schema)
+                                           store-schema independent?)]
+           ;; Demanding a one-shot source can invoke caller code under the writer.
+           (when (identical? store-schema (schema store))
+             (let [^FastList pending (or (aget context 1) (.-storage-datoms group))
+                   first? (.isEmpty pending)
+                   ^longs metadata (.-metadata group)
                    modified-ms (long (max (long (observed-state-sync-ms store))
                                           (System/currentTimeMillis)))]
                (aset metadata 0 (long (.advance-max-tx store)))
                (aset metadata 1 modified-ms)
                (aset context 0 store)
-               (aset context 3 accepted-kinds)
-               (when (< start (.size pending))
-                 ;; The guarantee belongs to one request, not to the group.
-                 ;; Empty or rejected requests cannot invalidate the prefix.
-                 (aset context 2 (when (and independent? (zero? start)) true))
+               (aset context 3 (Long/valueOf (bit-or (long (or (aget context 3) 0))
+                                                     (long kinds))))
+               (when-not (.isEmpty request)
+                 (.addAll pending request)
+                 (aset context 2 (if first? bounds
+                                     (merge-storage-bounds (aget context 2) bounds)))
                  ((lmdb/storage-staged native)))
-               modified-ms)
-             (do
-               ;; The owner holds the writer lock; an unaccepted prefix cannot
-               ;; become visible to another request or to native storage reads.
-               (.removeRange pending start (.size pending))
-               nil))))))))
+               modified-ms))))))))
 
 (deftype ^:private StorageDatomKey [^Datom datom]
   Object
@@ -2560,64 +2638,10 @@
                 ;; distinguish signed zero and serialized numeric classes.
                 (Objects/equals (.-v datom) (.-v that)))))))
 
-(defn- scalar-storage-updates?
-  "Recognize one retract/add pair per distinct entity, with no canceling fact."
-  [^FastList datoms]
-  (let [n (.size datoms)]
-    (when (even? n)
-      (loop [i (int 0) previous-e (long -1) ^LongHashSet seen nil]
-        (if (< i n)
-          (let [^Datom before (.get datoms i)
-                ^Datom after (.get datoms (inc i))
-                e (.-e before)]
-            (when (and (== e (.-e after))
-                       (= (.-a before) (.-a after))
-                       (not (d/datom-added before)) (d/datom-added after)
-                       (not (Objects/equals (.-v before) (.-v after))))
-              ;; Increasing IDs prove distinctness without a set. On the first
-              ;; disorder, retain the prefix IDs and check the remaining pairs.
-              (let [^LongHashSet seen
-                    (or seen
-                        (when (<= e previous-e)
-                          (let [ids (LongHashSet.)]
-                            (loop [j (int 0)]
-                              (when (< j i)
-                                (.add ids (.-e ^Datom (.get datoms j)))
-                                (recur (+ j 2))))
-                            ids)))]
-                (when (or (nil? seen) (.add seen e))
-                  (recur (+ i 2) e seen)))))
-          true)))))
-
-(defn- distinct-storage-eas?
-  "Prove that no E/A repeats. Fingerprint collisions conservatively decline."
-  [^FastList datoms]
-  (let [^Datom first-datom (.get datoms 0)
-        ^Datom second-datom (.get datoms 1)]
-    ;; Cycles and chains usually repeat their E/A immediately. Decline without
-    ;; allocating the gate's set, before inspecting any values.
-    (when-not (and (== (.-e first-datom) (.-e second-datom))
-                   (= (.-a first-datom) (.-a second-datom)))
-      (let [seen (LongHashSet.)
-            n (.size datoms)]
-        (loop [i (int 0)]
-          (if (< i n)
-            (let [^Datom datom (.get datoms i)
-                  fingerprint (bit-xor (.-e datom)
-                                       (bit-shift-left (long (hash (.-a datom))) 32))]
-              (when (.add seen fingerprint)
-                (recur (unchecked-inc-int i))))
-            true))))))
-
 (defn- compact-group-storage-datoms
-  "Compact resolved, unconditional transitions within one native-read segment."
-  [^FastList datoms ^long kinds]
-  (if (or (< (.size datoms) 2)
-          ;; Inserts and deletes alone cannot cancel. Keep their ordinary path
-          ;; free of per-fact keys and a compaction map.
-          (not (== kinds 3))
-          (scalar-storage-updates? datoms)
-          (distinct-storage-eas? datoms))
+  "Apply exact E/A/V compaction when staging could not rule out cancellation."
+  [^FastList datoms ^long kinds independent-bounds]
+  (if (or (not (== kinds 3)) independent-bounds)
     datoms
     (let [changes (LinkedHashMap.)
           compacted (FastList.)]
@@ -2700,10 +2724,9 @@
        (let [store (group-storage-store context lmdb)
              store-schema (schema store)
              attrs (group-storage-attrs! context store-schema)
-             rows (encode-group-storage-datoms
-                    store-schema (if (aget context 2) datoms
-                                       (compact-group-storage-datoms
-                                         datoms (long (aget context 3)))) attrs)]
+             compacted (compact-group-storage-datoms
+                         datoms (long (aget context 3)) (aget context 2))
+             rows (encode-group-storage-datoms store-schema compacted attrs)]
          (.clear datoms)
          (aset context 0 nil)
          (aset context 2 nil)
@@ -2721,9 +2744,8 @@
        (let [store (group-storage-store context lmdb)
              store-schema (schema store)
              attrs (group-storage-attrs! context store-schema)
-             compacted (if (aget context 2) datoms
-                           (compact-group-storage-datoms
-                             datoms (long (aget context 3))))
+             compacted (compact-group-storage-datoms
+                         datoms (long (aget context 3)) (aget context 2))
              ;; This is a scheduling bound, not a charge or serialized length.
              bytes (group-storage-byte-estimate compacted)]
          ;; The old region belongs exclusively to the frozen plan. Any later
