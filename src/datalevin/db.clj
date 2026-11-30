@@ -1527,15 +1527,19 @@
   patch rule. Results carry ::bound-operands? to select the binding adapter.
   Ownership and old-value reads remain current-writer work."
   [db forms {:keys [strategy defer-entity-resolution?
-                    allow-small-unique? check-unique-avs? entity-kinds]
+                    allow-small-unique? check-unique-avs? entity-kinds scalar-decision]
              :or   {check-unique-avs? true}}]
   (case strategy
     :scalar
     (let [prepare-plan
           (fn []
-            (let [ctx (binding-context db)]
-              (when-let [entries (txbind/prepare-scalar-operands
-                                   db ctx forms defer-entity-resolution?)]
+            (let [ctx (or (:ctx scalar-decision) (binding-context db))
+                  candidates (:binding scalar-decision)]
+              (when-let [entries
+                         (if (instance? FastList candidates)
+                           (txbind/bind-resolved-scalar-candidates db ctx candidates)
+                           (txbind/prepare-scalar-operands
+                             db ctx forms defer-entity-resolution?))]
                 (let [deferred? (and defer-entity-resolution?
                                      (some #(not (integer? (first %))) entries))]
                   (cond->
@@ -1565,6 +1569,21 @@
                           (binding-context db) forms)]
       (assoc prepared ::bound-operands? true))
     nil))
+
+(defn ^:no-doc finish-scalar-admission
+  "Apply deferred correction at the caller's binding checkpoint. A changed
+  epoch leaves the captured fallback for the authoritative writer to recompile."
+  [db forms decision defer-entities?]
+  (if (:binding decision)
+    (let [ctx (:ctx decision) store (:store db)]
+      (or (when (and (identical? (:schema ctx) (schema store))
+                     (identical? (:opts ctx) (opts store)))
+            (prepare-admitted-request db forms {:strategy :scalar
+                                                :scalar-decision decision
+                                                :defer-entity-resolution?
+                                                defer-entities?}))
+          (dissoc decision :binding)))
+    decision))
 
 (defn ^:no-doc stamp-prepared-request
   "Execute shared scalar/blind/patch operands against the current writer snapshot.
@@ -1639,9 +1658,9 @@
                 (*tx-compiler-observer* :prepared outcome))
               outcome)))))))
 
-(defn- successful-compiled-request
+(defn- capture-compiled-request
   [db forms shape
-   {:keys [allow-small-unique? check-unique-avs? ordered?]
+   {:keys [allow-small-unique? check-unique-avs? ordered? scalar-admission]
     :or   {allow-small-unique? true check-unique-avs? true ordered? true}}]
   (let [outcome (txcompile/compile-tx
                   (prepare/make-prepare-ctx db)
@@ -1649,22 +1668,22 @@
                   {:request-shape       shape
                    :allow-small-unique? allow-small-unique?
                    :check-unique-avs?   check-unique-avs?
-                   :ordered?            ordered?})]
-    ;; Generic adapters admit successful plans only. The isolated scalar
-    ;; admission hook owns deferred rejections.
-    (when (and
-            (instance? TxPlan outcome)
-            ;; Datom/general callers retain their allocation/report boundary
-            ;; when a literal ID is above the published floor. This grants
-            ;; no ownership proof; accepted plans still bind on the writer.
-            (or (not (:explicit-tx? outcome))
-                (every?
-                  (fn [[e]]
-                    (or (not (instance? Long e))
-                        (<= (long e) (long (:max-eid db)))))
-                  (:entries outcome))))
-      (when *tx-compiler-observer* (*tx-compiler-observer* :prepared outcome))
-      outcome)))
+                   :ordered?            ordered?
+                   :scalar-admission    scalar-admission})]
+    (if (identical? :scalar-decline (:outcome outcome))
+      outcome
+      (when (and (instance? TxPlan outcome)
+                 ;; Datom/general callers retain their allocation/report boundary
+                 ;; when a literal ID is above the published floor. This grants
+                 ;; no ownership proof; accepted plans still bind on the writer.
+                 (or (not (:explicit-tx? outcome))
+                     (every?
+                       (fn [[e]]
+                         (or (not (instance? Long e))
+                             (<= (long e) (long (:max-eid db)))))
+                       (:entries outcome))))
+        (when *tx-compiler-observer* (*tx-compiler-observer* :prepared outcome))
+        outcome))))
 
 (defn ^:no-doc prepare-compiled-request
   "Capture one pure decision for materialized local/server input. Writer
@@ -1678,13 +1697,14 @@
        (when-let [shape (or (:request-shape options)
                             (txcompile/literal-request-shape forms))]
          (when-not (identical? :dynamic shape)
-           (successful-compiled-request db forms shape options)))))))
+           (capture-compiled-request db forms shape options)))))))
 
 (defn ^:no-doc prepare-local-compiled-request
   "Capture inert plans before caller binding. Timed scalar requests retain their
   pre-writer preparation phase; provisional rejections retain caller correction."
   ([db forms] (prepare-local-compiled-request db forms nil))
-  ([db forms request-shape]
+  ([db forms request-shape] (prepare-local-compiled-request db forms request-shape nil))
+  ([db forms request-shape scalar-admission]
    (when (and (instance? Store (:store db))
               (let [lmdb (.-lmdb ^Store (:store db))]
                 (and (not (l/writing? lmdb))
@@ -1696,7 +1716,11 @@
                     (or (nil? (l/explicit-transaction-timeout))
                         (#{:scalar :scalar-operations :scalar-aliases
                            :explicit-additions} shape)))
-           (successful-compiled-request db forms shape {:ordered? false})))))))
+           (capture-compiled-request
+             db forms shape {:ordered? false
+                             ;; A mutable snapshot cannot carry a decline to
+                             ;; another owner; the writer takes its own snapshot.
+                             :scalar-admission (when request-shape scalar-admission)})))))))
 
 (defn ^:no-doc prepare-classified-blind-request
   "Prepare an admitted blind request without a failed literal probe followed by
@@ -1942,8 +1966,13 @@
             (prepare/make-prepare-ctx (if eligible? db (:db-before initial))))
         selected
         (when eligible?
-          (if valid? outcome
-              (let [forms (txplan/request-forms forms)]
+          (if valid?
+            (if (identical? :scalar-decline (:outcome outcome))
+              (let [fallback (:fallback outcome)]
+                (when *tx-compiler-observer* (*tx-compiler-observer* :prepared fallback))
+                fallback)
+              outcome)
+            (let [forms (txplan/request-forms forms)]
                 (when (and outcome *tx-compiler-observer*)
                   (*tx-compiler-observer* :recompile forms))
                 (let [selected (txcompile/compile-tx
@@ -2054,6 +2083,8 @@
   ([initial-report initial-es simulated? owned-max-eid]
    (transact-tx-data initial-report initial-es simulated? owned-max-eid nil))
   ([initial-report initial-es simulated? owned-max-eid request-shape]
+   (transact-tx-data initial-report initial-es simulated? owned-max-eid request-shape nil))
+  ([initial-report initial-es simulated? owned-max-eid request-shape outcome]
    (let [^DB db  (:db-before initial-report)
          store   (.-store db)
          tx-time (System/currentTimeMillis)]
@@ -2080,7 +2111,7 @@
                    (assoc initial-report :db-after owned) initial-es tx-time nil
                    (assoc options :simulated? true)))))
            (let [report (prepare-local-report
-                          initial-report initial-es tx-time nil options)]
+                          initial-report initial-es tx-time outcome options)]
              (assoc report :db-after
                     (commit-prepared-tx-data!
                       (:db-after report) (:tx-data report) report)))))))))

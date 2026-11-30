@@ -1,5 +1,10 @@
 # Change Log
 
+## WIP
+
+### Fixed
+- [Server] Disallow view only users to alter DB.
+
 ## 1.2.11 (2026-11-20)
 
 ### Added

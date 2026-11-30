@@ -149,6 +149,21 @@
                      (ScalarSequence. entries (.-slots operands) (.-slot-count operands))))
             (aget required-eid 0)))))))
 
+(defn bind-resolved-scalar-candidates
+  "Finish compiler-collected numeric operands at the caller's allocation floor.
+  A request can be retried, so only correct a private copy of its operands."
+  [db ctx ^FastList candidates]
+  (let [floor (long (:max-eid db))]
+    (when (loop [i 0]
+            (or (= i (.size candidates))
+                (and (<= (long (.get candidates i)) floor)
+                     (recur (+ i 4)))))
+      (let [scratch (FastList. ^java.util.Collection candidates)]
+        (compile/correct-scalar-candidates!
+          scratch #(coreprep/correct-scalar-value
+                     (:validate-data? (:opts ctx)) %1 %2))
+        (plan/scalar-candidate-entries scratch)))))
+
 (defn prepare-scalar-operands
   "Use the compiler's source/correction operands at the caller checkpoint.
   Eager aliases resolve before correction; deferred aliases retain their inputs.

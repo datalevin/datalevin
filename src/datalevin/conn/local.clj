@@ -27,10 +27,12 @@
   published DB value cannot observe transaction-local mutations."
   ([db tx-data tx-meta simulated?]
    (with-isolated-tx-cache db tx-data tx-meta simulated? nil))
-  ([^DB db tx-data tx-meta simulated? request-shape]
-  (db/transact-tx-data
-    (db/->TxReport db (db/transfer db (.-store db)) [] {} tx-meta)
-    tx-data simulated? nil request-shape)))
+  ([db tx-data tx-meta simulated? request-shape]
+   (with-isolated-tx-cache db tx-data tx-meta simulated? request-shape nil))
+  ([^DB db tx-data tx-meta simulated? request-shape outcome]
+   (db/transact-tx-data
+     (db/->TxReport db (db/transfer db (.-store db)) [] {} tx-meta)
+     tx-data simulated? nil request-shape outcome)))
 
 (defn holds-store-write-lock?
   [store]
@@ -398,18 +400,18 @@
               (prepare-classified-blind-tx
                 db tx-data true (not fuse-unique?))
               (db/prepare-compiled-request
-                db tx-data {:request-shape request-shape}))
+                db tx-data {:request-shape request-shape
+                            :scalar-admission (when request-shape :owned)}))
             ;; Bind operands at their admitted checkpoint,
             ;; then use the same compiler hook. Implicit-ID and
             ;; correction timing belong to binding, not a second
             ;; execution route.
             (case kind
-              (:scalar :scalar-operations :scalar-aliases)
-              (db/prepare-admitted-request db tx-data {:strategy :scalar})
               :patch
               (when patch-idoc?
                 (db/prepare-admitted-request db tx-data {:strategy :patch}))
-              nil))]
+              nil))
+        outcome (db/finish-scalar-admission db tx-data outcome false)]
     (db/seed-request-storage-attributes! db outcome)
     (execute-local-request!
       db tx-data tx-meta outcome fuse-unique? request-shape
