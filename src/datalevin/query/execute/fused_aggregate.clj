@@ -217,7 +217,8 @@
         (when (and (value-types (:db/valueType spec))
                    (not= :db.cardinality/many (:db/cardinality spec))
                    (not (:db/noindex spec)) (integer? (:db/aid spec)))
-          {:entity (:symbol entity) :attr attribute :variable (:symbol value)})))))
+          {:entity (:symbol entity) :attr attribute :aid (:db/aid spec)
+           :variable (:symbol value)})))))
 
 (defn- plan-scan
   [{:keys [parsed-q rels] :as context} database ^Store store anchor size]
@@ -238,10 +239,8 @@
             total
             (max population-size
                  (sampling/estimated-entity-count (.-lmdb ^Store store)))
-            fields
-            (sort-by #(get-in schema [(:attr %) :db/aid]) fields)
-            aids
-            (mapv #(get-in schema [(:attr %) :db/aid]) fields)
+            fields          (sort-by :aid fields)
+            aids            (mapv :aid fields)
             entity          (:entity (first fields))
             variables
             (into [entity] (concat (map :variable fields) input-vars))
@@ -253,8 +252,8 @@
         (when (and total (pos? total)
                    (<= (double *min-scan-fraction*)
                        (/ (double size) (double total)))
-                   (< (long (last aids)) Integer/MAX_VALUE)
-                   (<= (inc (- (long (last aids)) (long (first aids)))) 4096)
+                   (< (long (peek aids)) Integer/MAX_VALUE)
+                   (<= (inc (- (long (peek aids)) (long (first aids)))) 4096)
                    (every? scalar? values))
           (when-let [program (row-program clauses columns context)]
             (when-let [aggregate (aggregate-plan

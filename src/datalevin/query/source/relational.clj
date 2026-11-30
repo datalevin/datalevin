@@ -149,8 +149,8 @@
           site)))))
 
 (defn- optional-projection [regions by-parent sources patterns site]
-  (let [[left right] (:branches site)
-        left (nth regions left) right (nth regions right)
+  (let [[left-id right-id] (:branches site)
+        left (nth regions left-id) right (nth regions right-id)
         [present absent] (if (seq (:patterns left)) [left right] [right left])
         [pattern :as facts] (:patterns present)]
     (when (and (= 1 (count facts)) (empty? (:patterns absent))
@@ -187,8 +187,10 @@
         sites (:sites compiled)
         patterns (mapv #(assoc (:clause %) :source-symbol (:source-symbol %)) (:patterns root))
         optional (optional-projections compiled sources patterns)
-        consumed (into #{} (mapcat :sites) optional)
-        sites (filterv #(not (contains? consumed (:path %))) sites)
+        sites (if (seq optional)
+                (let [consumed (into #{} (mapcat :sites) optional)]
+                  (filterv #(not (contains? consumed (:path %))) sites))
+                sites)
         optionals (mapv :clause optional)
         nullable (into #{} (map :variable) optional)
         ignore-nil (:ignore-nil-extrema prepared)

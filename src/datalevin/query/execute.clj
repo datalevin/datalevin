@@ -39,7 +39,7 @@
    [datalevin.query.execute.point-lookup :as point-lookup
     :refer [execute-point-lookup-projection
             explain-point-lookup-projection-plan! point-lookup-projection-db
-            point-lookup-projection-key point-lookup-projection-shape]]
+            point-lookup-projection-shape]]
    [datalevin.query.execute.ordered-range :as ordered-range]
    [datalevin.query.execute.result :as result
     :refer [*deferred-result-explain* adaptive-limit-query?
@@ -1337,8 +1337,7 @@
            point-result
            (if point-reader
              (point-reader inputs)
-             (let [shape    (or (get parsed-q point-lookup-projection-key)
-                                (point-lookup-projection-shape parsed-q))
+             (let [shape    (point-lookup-projection-shape parsed-q)
                    database (when shape
                               (point-lookup-projection-db shape inputs))]
                (if database
@@ -1392,8 +1391,7 @@
   "Retain result processing, point projections and simple ordered range plans.
   General plans continue to use current inputs, sources and optimizer settings."
   [parsed-q]
-  (let [shape        (or (get parsed-q point-lookup-projection-key)
-                         (point-lookup-projection-shape parsed-q))
+  (let [shape        (point-lookup-projection-shape parsed-q)
         point-reader (point-lookup/prepared-executor parsed-q shape)
         range-reader (ordered-range/prepared-executor parsed-q)
         processor    [parsed-q (result-processor parsed-q)]]
@@ -1427,8 +1425,7 @@
 
 (defn plan*
   [parsed-q inputs]
-  (let [shape    (or (get parsed-q point-lookup-projection-key)
-                     (point-lookup-projection-shape parsed-q))
+  (let [shape    (point-lookup-projection-shape parsed-q)
         database (when shape (point-lookup-projection-db shape inputs))]
     (if database
       (explain-point-lookup-projection-plan! shape)

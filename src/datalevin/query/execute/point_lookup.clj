@@ -13,7 +13,6 @@
   (:require
    [datalevin.db :as db]
    [datalevin.inline :refer [assoc]]
-   [datalevin.parser :as dp]
    [datalevin.query.execute.result
     :refer [query-result-size result-explain tuple->persistent-vector]]
    [datalevin.query.plan :as qplan]
@@ -34,81 +33,65 @@
 (def point-lookup-projection-key
   :datalevin.query.execute/point-lookup-projection)
 
+(defn- lookup-input [inputs]
+  (when (= 2 (count inputs))
+    (let [[source value] inputs]
+      (when (and (instance? BindScalar source) (instance? SrcVar (:variable source))
+                 (= '$ (:symbol (:variable source)))
+                 (instance? BindScalar value) (instance? Variable (:variable value)))
+        (:symbol (:variable value))))))
+
+(defn- projection-variables [{:keys [qfind qwhere qwith qreturn-map qhaving
+                                     qorder qlimit qoffset]}]
+  (when (and (nil? qwith) (nil? qreturn-map) (empty? qhaving)
+             (nil? qorder) (nil? qlimit) (nil? qoffset))
+    (let [elements (:elements qfind)
+          width (count elements)]
+      (when (and (or (and (instance? FindRel qfind) (<= 2 width))
+                     (and (instance? FindTuple qfind) (pos? width)))
+                 (= (inc width) (count qwhere))
+                 (every? #(instance? Variable %) elements))
+        (mapv :symbol elements)))))
+
+(defn- projection-attributes [patterns entity]
+  (reduce
+    (fn [attrs clause]
+      (let [[e a v :as terms] (:pattern clause)]
+        (if (and (instance? Pattern clause) (instance? DefaultSrc (:source clause))
+                 (= 3 (count terms))
+                 (instance? Variable e) (= entity (:symbol e))
+                 (instance? Constant a) (keyword? (:value a))
+                 (instance? Variable v) (not= entity (:symbol v)))
+          (assoc attrs (:symbol v) (:value a))
+          (reduced nil))))
+    {} patterns))
+
+(defn- recognize-projection [parsed-q]
+  (when-let [input (lookup-input (:qin parsed-q))]
+    (when-let [variables (projection-variables parsed-q)]
+      (let [patterns (:qwhere parsed-q)
+            entity (-> patterns first :pattern first :symbol)
+            attrs (projection-attributes patterns entity)]
+        (when-let [identity-attr (get attrs input)]
+          ;; There is one pattern per output plus the anchor. Covering that
+          ;; many distinct variables accounts for every pattern exactly once.
+          (when (and (apply distinct? input variables) (every? attrs variables))
+            {:find-type (if (instance? FindTuple (:qfind parsed-q)) :tuple :relation)
+             :entity entity :identity identity-attr :input input
+             :projections (mapv (fn [v] {:attr (attrs v) :value v}) variables)}))))))
+
 (defn point-lookup-projection-shape
+  "Read the parse-time decision, or recognize a query supplied directly by the parser."
   [parsed-q]
-  (let [find          (:qfind parsed-q)
-        find-elements (dp/find-elements find)
-        find-symbols  (when (and (or (instance? FindRel find)
-                                     (instance? FindTuple find))
-                                 (<= (if (instance? FindTuple find) 1 2)
-                                     (count find-elements))
-                                 (every? #(instance? Variable %) find-elements))
-                        (mapv :symbol find-elements))
-        in            (:qin parsed-q)
-        source-in     (first in)
-        value-in      (second in)
-        source-var    (when (instance? BindScalar source-in)
-                        (:variable source-in))
-        input-var     (when (instance? BindScalar value-in)
-                        (:variable value-in))
-        input-symbol  (when (instance? Variable input-var)
-                        (:symbol input-var))
-        patterns      (:qwhere parsed-q)]
-    (when (and find-symbols
-               (apply distinct? find-symbols)
-               (= 2 (count in))
-               (instance? SrcVar source-var)
-               (= '$ (:symbol source-var))
-               input-symbol
-               (nil? (:qwith parsed-q))
-               (nil? (:qreturn-map parsed-q))
-               (empty? (:qhaving parsed-q))
-               (nil? (:qorder parsed-q))
-               (nil? (:qlimit parsed-q))
-               (nil? (:qoffset parsed-q))
-               (= (inc (count find-symbols)) (count patterns))
-               (every? #(and (instance? Pattern %)
-                             (instance? DefaultSrc (:source %))
-                             (= 3 (count (:pattern %))))
-                       patterns))
-      (let [parts
-            (mapv
-              (fn [pattern]
-                (let [[entity attr value] (:pattern pattern)]
-                  (when (and (instance? Variable entity)
-                             (instance? Constant attr)
-                             (keyword? (:value attr))
-                             (instance? Variable value))
-                    {:entity (:symbol entity)
-                     :attr   (:value attr)
-                     :value  (:symbol value)})))
-              patterns)]
-        (when (every? some? parts)
-          (let [entities    (set (map :entity parts))
-                anchor      (filterv #(= input-symbol (:value %)) parts)
-                projections (into {} (map (juxt :value identity)) parts)]
-            (when (and (= 1 (count entities))
-                       (= 1 (count anchor))
-                       (not (contains? (set (map :value parts))
-                                       (first entities)))
-                       (not (contains? (set find-symbols) input-symbol))
-                       (= (set find-symbols)
-                          (disj (set (map :value parts)) input-symbol))
-                       (every? #(contains? projections %) find-symbols))
-              {:find-type (if (instance? FindTuple find) :tuple :relation)
-               :entity    (first entities)
-               :identity  (:attr (first anchor))
-               :input     input-symbol
-               :projections
-               (mapv #(select-keys (get projections %) [:attr :value])
-                     find-symbols)})))))))
+  (let [shape (get (meta parsed-q) point-lookup-projection-key ::unprepared)]
+    (if (identical? shape ::unprepared)
+      (or (get parsed-q point-lookup-projection-key) (recognize-projection parsed-q))
+      shape)))
 
 (defn prepare-query
-  "Attach immutable execution metadata for query shapes with a direct path."
+  "Record point-lookup eligibility on the parsed query, including a miss."
   [parsed-q]
-  (if-let [shape (point-lookup-projection-shape parsed-q)]
-    (assoc parsed-q point-lookup-projection-key shape)
-    parsed-q))
+  (vary-meta parsed-q assoc point-lookup-projection-key (recognize-projection parsed-q)))
 
 (defn point-lookup-projection-db
   [shape inputs]

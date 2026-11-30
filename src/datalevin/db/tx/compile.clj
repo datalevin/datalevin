@@ -23,7 +23,7 @@
     MixedInsert MixedOperands MixedUpdate ScalarEntityRead ScalarSequence]
    [datalevin.utl QueryKey$EquivSet QueryKey$KeySet]
    [clojure.lang MapEntry]
-   [java.util ArrayList Collection HashMap HashSet List Set Iterator]
+   [java.util ArrayList Collection Collections HashMap HashSet List Set Iterator]
    [org.eclipse.collections.api.block HashingStrategy]
    [org.eclipse.collections.impl.set.strategy.mutable
     UnifiedSetWithHashingStrategy]
@@ -967,21 +967,22 @@
                                 (not auto-time?)
                                 (= 1 (.size entities)))
                        (if layout
-                         (when (:identity-attr layout) (.get avs 0))
+                         (when (:identity-attrs layout) (.get avs 0))
                          (blind-identity-upsert-av schema (.get entities 0))))
          independent-identities?
          (boolean
            (and has-unique? (not auto-time?) (not has-many?)
                 (= (.size entities) (.size avs))
                 (if layout
-                  (some? (:identity-attr layout))
+                  (some? (:identity-attrs layout))
                   (if (= 1 (.size entities)) (some? identity-av)
                       (every? #(blind-identity-upsert-av schema %)
                               entities)))))]
      (when-let [distinctness (when-not (.isEmpty entities) (blind-av-distinctness avs true))]
-       ;; The binder constructs immutable AV pairs. Freeze their order as well
-       ;; before passing a reusable proof through writer admission and execution.
-       (let [proven-avs (when (identical? :immutable distinctness) (List/copyOf avs))]
+       ;; Each binder transfers its private list here. Only its read-only view
+       ;; escapes, and each pair is an immutable vector or MapEntry.
+       (let [proven-avs (when (identical? :immutable distinctness)
+                          (Collections/unmodifiableList avs))]
          (cond-> (assoc (plan/->TxPlan ctx :blind entities nil)
                         :auto-entity-time? auto-time?
                         :has-unique? has-unique?
@@ -993,7 +994,7 @@
                         :identity-upsert-reads (when independent-identities? (:entity-reads layout))
                         :identity-upsert-read
                         (if layout
-                          (when identity-av (:entity-read layout))
+                          (when identity-av (first (:entity-reads layout)))
                           (blind-identity-entity-read schema entities identity-av)))
            proven-avs (assoc ::unique-av-proof (BlindUniqueAVProof. proven-avs))))))))
 

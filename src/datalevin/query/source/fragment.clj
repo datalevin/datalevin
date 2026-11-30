@@ -32,10 +32,10 @@
 (defn- fresh [taken stem]
   (first (remove taken (map #(symbol (str "?fragment_" stem "_" %)) (range)))))
 
-(defn- shape [compilation input]
+(defn- shape [compilation input external]
   (let [{:keys [entries compiled prepared]} compilation
         parsed (:parsed compiled) [root] (:regions compiled)
-        external (filterv :descriptor entries) native (filterv :native entries)
+        native (filterv :native entries)
         patterns (mapv #(assoc (:clause %) :source-symbol (:source-symbol %)) (:patterns root))
         descriptors (into {} (map (juxt :symbol :descriptor)) external)
         native-nodes (filterv #(instance? Pattern %) (map :node (:core-clauses root)))
@@ -94,17 +94,12 @@
                          :type (if (= :variable (:kind element)) (if (= group-var (:variable element)) :long (types (:variable element)))
                                    (if (#{:count :count-distinct} (:operator element)) :long :data))
                          :nullable? (boolean (#{:min :max} (:operator element)))}) (range) remote-find)]
-    (when (and (= 1 (count (:groups prepared))) (seq external)
-               (or (and (seq native) (seq native-nodes))
+    (when (and (or (and (seq native) (seq native-nodes))
                    (and (empty? native) (empty? (:native clauses)) (seq parameters)
                         (every? #(= (input-types %) (types %)) (set/intersection native-vars remote-vars))))
                (or (empty? parameters) (seq anchors))
-               (every? #(satisfies? source/IRelationalFragmentSource (:source %)) external)
-               (= 1 (count (:regions compiled))) (empty? (:sites compiled)) (empty? (:rules compiled))
-               (not (or (seq (:qhaving parsed)) (seq (:qorder parsed)))) (nil? *math-context*)
-               (every? #(or (instance? Pattern %) (instance? Predicate %)) (:qwhere parsed))
-               clauses (seq boundary) (seq prefix-vars) (seq patterns) (every? some? elements)
-               (every? (set/union native-vars remote-vars) (concat (map :variable elements) with))
+               clauses (seq boundary) (every? some? elements)
+               (every? taken (concat (map :variable elements) with))
                (every? #(or (not= :aggregate (:kind %)) (remote-vars (:variable %))) elements)
                (not-any? #{::mixed} (vals types)))
       {:native-entries native :prefix-vars prefix-vars :native-find native-find :native-with native-with
@@ -123,16 +118,13 @@
                    :with (if aggregate? (cond-> (filterv remote-vars with)
                                          (seq native-with) (conj witness-var)) [])})})))
 
-(defn- plan! [runtime compilation input]
-  (when (and (= 1 (count (get-in compilation [:prepared :groups])))
-             (or (some :native (:entries compilation)) (seq (:columns input)))
-             (every? #(satisfies? source/IRelationalFragmentSource (:source %)) (filter :descriptor (:entries compilation))))
-   (let [compiled (:compiled compilation)
+(defn- request-plan! [runtime compilation input external]
+  (let [compiled (:compiled compilation)
         n (+ (count (get-in compiled [:regions 0 :patterns])) (count (get-in compiled [:regions 0 :core-clauses]))
              (count (parser/find-elements (get-in compiled [:parsed :qfind]))) (count (get-in compiled [:parsed :qwith])))
         workspace (control/reserve! (:control runtime) {:retained-bytes (+ 8192 (* 8192 n))})]
     (try
-      (when-let [shape (shape compilation input)]
+      (when-let [shape (shape compilation input external)]
         (let [token (rt/charge-copy! runtime (dissoc (:request shape) :control))]
           (try
             (if-let [response (rt/invoke runtime :planning
@@ -153,7 +145,20 @@
                 (assoc shape :response (value/owned-copy response)))
               (do (control/release! token) nil))
             (catch Throwable e (control/release! token) (throw e)))))
-      (finally (control/release! workspace))))))
+      (finally (control/release! workspace)))))
+
+(defn- plan! [runtime {:keys [compiled prepared entries] :as compilation} input]
+  (let [parsed (:parsed compiled)]
+    (when (and (= 1 (count (:groups prepared)))
+               (= 1 (count (:regions compiled))) (seq (get-in compiled [:regions 0 :patterns]))
+               (empty? (:sites compiled)) (empty? (:rules compiled))
+               (empty? (:qhaving parsed)) (empty? (:qorder parsed)) (nil? *math-context*)
+               (or (seq (:columns input)) (some :native entries))
+               (every? #(or (instance? Pattern %) (instance? Predicate %)) (:qwhere parsed)))
+      (let [external (filterv :descriptor entries)]
+        (when (and (seq external)
+                   (every? #(satisfies? source/IRelationalFragmentSource (:source %)) external))
+          (request-plan! runtime compilation input external))))))
 
 (defn- independent-driver [runtime shape input snapshots]
   (let [{:keys [aggregate? native-entries prefix-query request response]} shape

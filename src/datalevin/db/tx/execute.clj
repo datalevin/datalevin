@@ -458,17 +458,26 @@
                           :tx-data tx-data :tempids tempids)]
       result)))
 
+(deftype ^:private BlindOwnerHit [db avs ^long row ^long eid])
+
+(defn first-blind-owner
+  "Return the first owner visible to this writer. Earlier keys have no owner
+  in this view. Consume the result before any writes or changes to pending state."
+  [db ^List avs]
+  (when avs
+    (loop [i 0]
+      (when (< i (.size avs))
+        (let [[a v] (.get avs i)]
+          (if-some [eid (txcommon/av-first-e db a v)]
+            (BlindOwnerHit. db avs i (long eid))
+            (recur (unchecked-inc i))))))))
+
 (defn blind-unique-values-absent?
   "Require distinct normalized unique AVs before probing the current view."
   ([db avs] (blind-unique-values-absent? db avs nil))
-  ([db ^List avs proof]
+  ([db avs proof]
    (and (compile/blind-unique-avs-distinct? avs proof)
-        (or (nil? avs)
-            (loop [i 0]
-              (or (>= i (.size avs))
-                  (let [[a v] (.get avs i)]
-                    (and (nil? (txcommon/av-first-e db a v))
-                         (recur (unchecked-inc i))))))))))
+        (nil? (first-blind-owner db avs)))))
 
 (defn- append-blind-identity-upsert!
   [db ^BlindEntity entity identity-attr eid tx-id old-values tx-data]
@@ -546,11 +555,18 @@
    (execute-blind-upserts report entities identity-avs store-schema nil))
   ([report entities identity-avs store-schema layouts]
    (execute-blind-upserts report entities identity-avs store-schema layouts nil))
-  ([report ^FastList entities ^List identity-avs store-schema layouts proof]
+  ([report entities identity-avs store-schema layouts proof]
+   (execute-blind-upserts report entities identity-avs store-schema layouts proof nil))
+  ([report ^FastList entities ^List identity-avs store-schema layouts proof ^BlindOwnerHit first-owner]
    (when (and (empty? (:tx-data report)) (empty? (:tempids report)))
      (let [db                    (:db-after report)
            seen-avs              (when-not (compile/proven-unique-avs? identity-avs proof)
                                    (QueryKey$EquivSet.))
+           ;; Only immutable, row-aligned AVs can reuse the absence scan.
+           hit-row               (if (and first-owner (nil? seen-avs)
+                                          (identical? db (.-db first-owner))
+                                          (identical? identity-avs (.-avs first-owner)))
+                                   (.-row first-owner) -1)
            seen-eids             (HashSet.)
            ^FastList resolutions (FastList. (.size entities))
            max-eid
@@ -562,7 +578,9 @@
                             (compile/blind-identity-upsert-av
                               store-schema (.get entities i)))]
                  (when (or (nil? seen-avs) (.add seen-avs (plan/unique-av-key av)))
-                   (let [stored-eid (txcommon/av-first-e db a v)
+                   (let [stored-eid (cond
+                                      (> i hit-row) (txcommon/av-first-e db a v)
+                                      (= i hit-row) (.-eid first-owner))
                          eid        (if stored-eid
                                       (long stored-eid)
                                       (inc max-eid))]

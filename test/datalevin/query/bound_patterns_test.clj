@@ -1,10 +1,28 @@
 (ns datalevin.query.bound-patterns-test
   (:require [clojure.test :refer [deftest is testing use-fixtures]]
             [datalevin.core :as d]
+            [datalevin.parser :as parser]
             [datalevin.query :as query]
+            [datalevin.query.execute.point-lookup :as point]
             [datalevin.test.core :refer [db-fixture]]))
 
 (use-fixtures :each db-fixture)
+
+(deftest point-projection-accounts-for-every-pattern
+  (let [query {:find '[[?b ?a]] :in '[$ ?id]
+               :where '[[?e :a ?a] [?e :id ?id] [?e :b ?b]]}
+        shape {:find-type :tuple :entity '?e :input '?id :identity :id
+               :projections '[{:value ?b :attr :b} {:value ?a :attr :a}]}]
+    (doseq [[form expected] [[query shape]
+                             [(assoc query :find '[[?a ?a]]) nil]
+                             [(assoc query :find '[[?a ?id]]) nil]
+                             [(assoc-in query [:where 2 0] '?other) nil]
+                             [(assoc-in query [:where 1 0] '?id) nil]]]
+      (let [raw (parser/parse-query form)
+            prepared (point/prepare-query raw)]
+        (is (= expected (point/point-lookup-projection-shape raw)
+                        (point/point-lookup-projection-shape prepared)))
+        (is (= raw prepared))))))
 
 (def ^:private stock-query
   '[:find (count-distinct ?item) .

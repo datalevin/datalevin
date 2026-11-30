@@ -1,5 +1,5 @@
 ;;
-;; Copyright (c) Nikita Prokopov, Huahai Yang. All rights reserved.
+;; Copyright (c) Huahai Yang. All rights reserved.
 ;; The use and distribution terms for this software are covered by the
 ;; Eclipse Public License 2.0 (https://opensource.org/license/epl-2-0)
 ;; which can be found in the file LICENSE at the root of this distribution.

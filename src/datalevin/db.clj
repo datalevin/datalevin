@@ -1434,11 +1434,8 @@
          (txcompile/blind-unique-avs-distinct?
            (:unique-avs prepared) (::txcompile/unique-av-proof prepared)))))
 
-(defn ^:no-doc stamp-blind-local-upsert-tx
-  "Reuse a collided blind batch's normalized scalar values. Independent maps
-   with one identity each can resolve insert versus upsert under the same
-   writer. Repeated owners and ambiguous identities retain general resolution."
-  [^DB db prepared tx-meta]
+(defn- stamp-blind-upserts
+  [^DB db prepared tx-meta first-owner]
   (let [^FastList entities     (:entries prepared)
         bound?                 (::bound-operands? prepared)
         identity-avs           (when (:independent-identity-upserts? prepared)
@@ -1452,10 +1449,28 @@
       (when-let [report (txexec/execute-blind-upserts
                           (->TxReport db db [] {} tx-meta) entities
                           identity-avs (:schema (:ctx prepared))
-                          (:identity-upsert-reads prepared) (::txcompile/unique-av-proof prepared))]
+                          (:identity-upsert-reads prepared) (::txcompile/unique-av-proof prepared)
+                          first-owner)]
         (when *tx-compiler-observer*
           (*tx-compiler-observer* :execute-blind-upsert prepared))
         report))))
+
+(defn ^:no-doc stamp-blind-local-upsert-tx
+  "Reuse a collided blind batch's normalized scalar values. Independent maps
+   with one identity each can resolve insert versus upsert under the same
+   writer. Repeated owners and ambiguous identities retain general resolution."
+  [db prepared tx-meta]
+  (stamp-blind-upserts db prepared tx-meta nil))
+
+(defn- stamp-blind-batch
+  [db plan tx-meta identity-upsert?]
+  (let [avs (:unique-avs plan)]
+    (when (txcompile/blind-unique-avs-distinct? avs (::txcompile/unique-av-proof plan))
+      (if-let [first-owner (txexec/first-blind-owner db avs)]
+        (when identity-upsert?
+          (when-let [report (stamp-blind-upserts db plan tx-meta first-owner)]
+            [report true]))
+        [(stamp-prepared-request db plan tx-meta) false]))))
 
 (defn ^:no-doc stamp-blind-local-identity-tx
   "Stamp one eligible simple identity transaction, resolving insert versus
@@ -1857,13 +1872,7 @@
         (when-let [[report upsert?]
                    (if (and identity-upsert? (:identity-upsert-av plan))
                      (stamp-blind-local-identity-tx db plan (:tx-meta initial))
-                     (if (blind-local-tx-unique-values-absent? db plan)
-                       [(stamp-prepared-request
-                          db plan (:tx-meta initial)) false]
-                       (when identity-upsert?
-                         (when-let [report (stamp-blind-local-upsert-tx
-                                             db plan (:tx-meta initial))]
-                           [report true]))))]
+                     (stamp-blind-batch db plan (:tx-meta initial) identity-upsert?))]
           (compiled-report
             initial report (if upsert? :identity-upsert :blind-insert)
             (or upsert? (false? (:has-many? plan))) (:ctx plan)))
