@@ -4,7 +4,7 @@
             [datalevin.db.tx.template :as template]
             [datalevin.prepare :as prepare]
             [datalevin.prepared :as prepared])
-  (:import [datalevin.db.tx.plan BlindEntity ScalarEntityRead ScalarMapRows ScalarSequence TxParam]
+  (:import [datalevin.db.tx.plan BlindEntity ScalarEntityRead ScalarMapRows TxParam]
            [org.eclipse.collections.impl.list.mutable FastList]))
 
 (def context
@@ -51,7 +51,7 @@
     (.set mutable 0 (assoc (first forms) :value 99))
     (is (= forms (.-rows ^ScalarMapRows (:entries mutable-plan))))
     (is (= 1 (.size registry)))
-    (is (= :scalar-sequence (:strategy (select-plan registry context
+    (is (= :scalar-map-sequence (:strategy (select-plan registry context
                                          [(first forms) (assoc (second forms) :db/id 2)]))))
     (doseq [row [(assoc (second forms) :db/id (int 1))
                  (assoc (second forms) :value nil)
@@ -71,37 +71,37 @@
                  (:entries (select-plan registry ctx (mapv #(assoc row :db/id %) ids))))
           ^ScalarMapRows first-batch (bind [1 2])
           ^ScalarMapRows next-batch (bind [9 8 7])
+          ^ScalarMapRows repeated (bind [9 8 9 8 7])
           ^ScalarEntityRead layout (.-read-layout first-batch)]
       (is (identical? layout (.-read-layout next-batch)))
+      (is (identical? layout (.-read-layout repeated)))
       (if (= width 7)
-        (is (nil? layout))
+        (is (nil? (or layout (.-read-ids repeated))))
         (do
+          (is (identical? (.-eids first-batch) (.-read-ids first-batch)))
+          (is (= [9 8 nil nil 7] (vec (.-read-ids repeated))))
           (is (= attrs (vec (.-names layout))))
           (is (= aids (vec (.-aids layout)))))))))
 
-(deftest repeated-rows-bind-slots-and-maximum-from-this-invocation
+(deftest repeated-rows-retain-their-layout-and-invocation-local-dependencies
   (let [registry (prepared/handle-cache)
         row (fn [e v] (array-map :text (str v) :db/id e :value v))
         rows [(row 7 1) (row 2 2) (row 7 3) (row 3 4) (row 2 5)]
         bound (select-plan registry context rows)
         layout (.get registry (template/automatic-key rows))
-        ^ScalarSequence operands (:entries bound)
+        ^ScalarMapRows operands (:entries bound)
         next-bound (select-plan registry context [(row 2 6) (row 2 7)])]
     (is (identical? layout (.get registry (template/automatic-key rows))))
     (is (= [:text :value] (mapv first (:fields layout))))
     (is (= 2 (:field-count layout)))
     (is (= 7 ((:entity layout) (first rows))))
-    (is (= :scalar-sequence (:strategy bound) (:strategy next-bound)))
-    (is (= 6 (.-slot-count operands)))
-    (is (= [0 1 2 3 0 1 4 5 2 3] (vec (.-slots operands))))
-    (is (= (vec (mapcat (fn [row] [[(:db/id row) :text (:text row)]
-                                    [(:db/id row) :value (:value row)]]) rows))
-           (.-entries operands)))
-    (is (execute/scalar-plan-within-bound? bound 7))
-    (is (false? (execute/scalar-plan-within-bound? bound 6)))
-    (is (execute/scalar-plan-within-bound? next-bound 2))
-    (is (false? (execute/scalar-plan-within-bound?
-                  (assoc next-bound :entries operands) 2)))))
+    (is (= :scalar-map-sequence (:strategy bound) (:strategy next-bound)))
+    (is (identical? rows (.-rows operands)))
+    (is (= [1 2 1 0 2] (vec (.-first-rows operands))))
+    (is (= 7 (.-max-eid operands)))
+    (is (= 2 (.-max-eid ^ScalarMapRows (:entries next-bound))))
+    (is (nil? (execute/execute-scalar-map-report
+                {:db-after {:max-eid 6}} operands 100)))))
 
 (deftest automatic-plans-refresh-options-and-handle-repeated-operands
   (let [registry (prepared/handle-cache)

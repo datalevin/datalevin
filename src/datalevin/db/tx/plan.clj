@@ -94,7 +94,7 @@
 ;; For a repeated entity, first-rows holds its first row index plus one at
 ;; every occurrence. Zero denotes an independent row. Distinct batches omit it.
 (deftype ScalarMapRows [rows ^longs eids ^long max-eid
-                        ^ScalarEntityRead read-layout ^ints first-rows])
+                        ^ScalarEntityRead read-layout read-ids ^ints first-rows])
 
 (deftype ScalarSequence [entries ^ints slots ^long slot-count])
 

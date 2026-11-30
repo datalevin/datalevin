@@ -31,7 +31,7 @@
    [org.eclipse.collections.impl.list.mutable FastList]
    [org.eclipse.collections.impl.map.mutable.primitive LongObjectHashMap]
    [org.eclipse.collections.impl.set.sorted.mutable TreeSortedSet]
-   [java.util Arrays HashMap HashSet]))
+   [java.util Arrays HashMap HashSet List]))
 
 (defn- select-scalar-rows
   [store ids ^ScalarEntityRead layout]
@@ -376,22 +376,13 @@
             ^ints first-rows (.-first-rows operands)
             forwarded   (when first-rows (object-array size))
             projected   (when layout
-                          (let [ids (if first-rows
-                                      (mapv (fn [i]
-                                              (let [first-row (aget first-rows i)]
-                                                (when (or (zero? first-row)
-                                                          (= first-row (inc (long i))))
-                                                  (aget eids i))))
-                                            (range size))
-                                      eids)]
-                            ((projection-reader db) ids layout)))
+                          ((projection-reader db) (.-read-ids operands) layout))
             tx-data
             (loop [index 0 out (transient [])]
               (if (< index size)
                 (let [e (aget eids index)
                       slot (if first-rows (dec (aget first-rows index)) -1)
-                      prior (when (and (>= slot 0) (< slot index))
-                              (aget forwarded slot))
+                      prior (when (>= slot 0) (aget forwarded slot))
                       ^HashMap next-values
                       (or prior (when (= slot index)
                                   (aset forwarded slot (HashMap.))))
@@ -469,14 +460,15 @@
 
 (defn blind-unique-values-absent?
   "Require distinct normalized unique AVs before probing the current view."
-  [db ^FastList avs]
-  (and (compile/blind-unique-avs-distinct? avs)
-       (or (nil? avs)
-           (loop [i 0]
-             (or (>= i (.size avs))
-                 (let [[a v] (.get avs i)]
-                   (and (nil? (txcommon/av-first-e db a v))
-                        (recur (unchecked-inc i)))))))))
+  ([db avs] (blind-unique-values-absent? db avs nil))
+  ([db ^List avs proof]
+   (and (compile/blind-unique-avs-distinct? avs proof)
+        (or (nil? avs)
+            (loop [i 0]
+              (or (>= i (.size avs))
+                  (let [[a v] (.get avs i)]
+                    (and (nil? (txcommon/av-first-e db a v))
+                         (recur (unchecked-inc i))))))))))
 
 (defn- append-blind-identity-upsert!
   [db ^BlindEntity entity identity-attr eid tx-id old-values tx-data]
@@ -552,10 +544,13 @@
   an updated fresh report, or nil for ambiguous AVs/owners without changing state."
   ([report entities identity-avs store-schema]
    (execute-blind-upserts report entities identity-avs store-schema nil))
-  ([report ^FastList entities ^FastList identity-avs store-schema layouts]
+  ([report entities identity-avs store-schema layouts]
+   (execute-blind-upserts report entities identity-avs store-schema layouts nil))
+  ([report ^FastList entities ^List identity-avs store-schema layouts proof]
    (when (and (empty? (:tx-data report)) (empty? (:tempids report)))
      (let [db                    (:db-after report)
-           seen-avs              (QueryKey$EquivSet.)
+           seen-avs              (when-not (compile/proven-unique-avs? identity-avs proof)
+                                   (QueryKey$EquivSet.))
            seen-eids             (HashSet.)
            ^FastList resolutions (FastList. (.size entities))
            max-eid
@@ -566,7 +561,7 @@
                             (.get identity-avs i)
                             (compile/blind-identity-upsert-av
                               store-schema (.get entities i)))]
-                 (when (.add seen-avs (plan/unique-av-key av))
+                 (when (or (nil? seen-avs) (.add seen-avs (plan/unique-av-key av)))
                    (let [stored-eid (txcommon/av-first-e db a v)
                          eid        (if stored-eid
                                       (long stored-eid)

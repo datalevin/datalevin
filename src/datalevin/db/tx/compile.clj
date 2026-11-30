@@ -23,7 +23,7 @@
     MixedInsert MixedOperands MixedUpdate ScalarEntityRead ScalarSequence]
    [datalevin.utl QueryKey$EquivSet QueryKey$KeySet]
    [clojure.lang MapEntry]
-   [java.util ArrayList Collection HashMap HashSet Set Iterator]
+   [java.util ArrayList Collection HashMap HashSet List Set Iterator]
    [org.eclipse.collections.api.block HashingStrategy]
    [org.eclipse.collections.impl.set.strategy.mutable
     UnifiedSetWithHashingStrategy]
@@ -186,16 +186,37 @@
     (<= (count (str value)) 100)
     true))
 
+(defn- immutable-blind-key? [value]
+  (or (string? value) (instance? Long value) (keyword? value)
+      (instance? Boolean value) (uuid? value)
+      (identical? clojure.lang.Symbol (class value))))
+
+(defn- blind-av-distinctness
+  "Classify a bound list while checking storage equivalence. A mutable key
+  makes the result valid only for this check."
+  [^List avs classify?]
+  (if (or (nil? avs) (<= (.size avs) 1))
+    :distinct
+    (let [seen (QueryKey$EquivSet.)]
+      (loop [index 0 immutable? classify?]
+        (if (= index (.size avs))
+          (if immutable? :immutable :distinct)
+          (let [av (.get avs index)]
+            (when (.add seen (plan/unique-av-key av))
+              (recur (unchecked-inc index)
+                     (and immutable? (immutable-blind-key? (nth av 1)))))))))))
+
+(deftype ^:private BlindUniqueAVProof [avs])
+
+(defn proven-unique-avs? [avs proof]
+  (and (instance? BlindUniqueAVProof proof)
+       (identical? avs (.-avs ^BlindUniqueAVProof proof))))
+
 (defn blind-unique-avs-distinct?
-  "Prove request-local uniqueness independently of native insert enforcement.
-  Match blind-value-set's instant and numeric equivalence without changing AVs."
-  [^FastList avs]
-  (or (nil? avs) (<= (.size avs) 1)
-      (let [seen (QueryKey$EquivSet.)]
-        (loop [index 0]
-          (or (= index (.size avs))
-              (and (.add seen (plan/unique-av-key (.get avs index)))
-                   (recur (unchecked-inc index))))))))
+  "Reuse the binding check only for its exact immutable list of normalized AVs."
+  ([avs] (boolean (blind-av-distinctness avs false)))
+  ([avs proof]
+   (or (proven-unique-avs? avs proof) (blind-unique-avs-distinct? avs))))
 
 (defn- collect-blind-unique-value!
   [^FastList unique-avs seen-avs set-capacity fuse-unique-inserts?
@@ -957,20 +978,24 @@
                   (if (= 1 (.size entities)) (some? identity-av)
                       (every? #(blind-identity-upsert-av schema %)
                               entities)))))]
-     (when (and (not (.isEmpty entities)) (blind-unique-avs-distinct? avs))
-       (assoc (plan/->TxPlan ctx :blind entities nil)
-              :auto-entity-time? auto-time?
-              :has-unique? has-unique?
-              :has-many? has-many?
-              :fuse-unique-inserts? (and has-unique? fuse?)
-              :unique-avs avs
-              :independent-identity-upserts? independent-identities?
-              :identity-upsert-av identity-av
-              :identity-upsert-reads (when independent-identities? (:entity-reads layout))
-              :identity-upsert-read
-              (if layout
-                (when identity-av (:entity-read layout))
-                (blind-identity-entity-read schema entities identity-av)))))))
+     (when-let [distinctness (when-not (.isEmpty entities) (blind-av-distinctness avs true))]
+       ;; The binder constructs immutable AV pairs. Freeze their order as well
+       ;; before passing a reusable proof through writer admission and execution.
+       (let [proven-avs (when (identical? :immutable distinctness) (List/copyOf avs))]
+         (cond-> (assoc (plan/->TxPlan ctx :blind entities nil)
+                        :auto-entity-time? auto-time?
+                        :has-unique? has-unique?
+                        :has-many? has-many?
+                        :fuse-unique-inserts? (and has-unique? fuse?)
+                        :unique-avs (or proven-avs avs)
+                        :independent-identity-upserts? independent-identities?
+                        :identity-upsert-av identity-av
+                        :identity-upsert-reads (when independent-identities? (:entity-reads layout))
+                        :identity-upsert-read
+                        (if layout
+                          (when identity-av (:entity-read layout))
+                          (blind-identity-entity-read schema entities identity-av)))
+           proven-avs (assoc ::unique-av-proof (BlindUniqueAVProof. proven-avs))))))))
 
 (defn- accept-bound-blind-value!
   "Prove one corrected value before emission. True emits, ::duplicate skips a

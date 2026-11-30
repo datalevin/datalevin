@@ -124,56 +124,64 @@
                  (some #(and (= source (:source-symbol %)) (= entity (first (:terms %)))) patterns))
         (assoc clause :kind :absence :source-symbol source :terms [entity attribute [:ignore]])))))
 
+(defn- grounds-nil? [region variable]
+  (let [[clause :as clauses] (:core-clauses region)
+        ground (:node clause)]
+    (when (and (= 1 (count clauses)) (instance? datalevin.parser.Function ground)
+               (= 'ground (get-in ground [:fn :symbol])))
+      (let [[arg :as args] (:args ground)
+            binding (:binding ground)
+            [item :as items] (:bindings binding)]
+        (and (= 1 (count args)) (instance? Constant arg) (= [nil] (:value arg))
+             (instance? datalevin.parser.BindTuple binding) (= 1 (count items))
+             (= variable (get-in item [:variable :symbol])))))))
+
+(defn- optional-negation [regions by-parent absent source entity attribute]
+  (let [[site :as sites] (get by-parent (:region-id absent))]
+    (when (and (= 1 (count sites)) (= :negation (:kind site))
+               (= #{(second entity)} (:exports site)))
+      (let [body (get regions (first (:branches site)))
+            [probe :as patterns] (:patterns body)]
+        (when (and (= 1 (count patterns)) (empty? (:core-clauses body))
+                   (empty? (get by-parent (:region-id body)))
+                   (= source (:source-symbol probe))
+                   (= [entity attribute [:ignore]] (get-in probe [:clause :terms])))
+          site)))))
+
+(defn- optional-projection [regions by-parent sources patterns site]
+  (let [[left right] (:branches site)
+        left (nth regions left) right (nth regions right)
+        [present absent] (if (seq (:patterns left)) [left right] [right left])
+        [pattern :as facts] (:patterns present)]
+    (when (and (= 1 (count facts)) (empty? (:patterns absent))
+               (empty? (:core-clauses present)) (empty? (by-parent (:region-id present))))
+      (let [[entity attribute val] (get-in pattern [:clause :terms])
+            [etag e] entity [vtag v] val
+            source (:source-symbol pattern)
+            descriptor (sources source)]
+        (when (and (= :var etag) (= :var vtag) (not= e v) (= :const (first attribute))
+                   (= #{e v} (:exports site)) (= #{e} (:required-inputs site))
+                   (true? (:datalevin.query.source/nullable-projections-relational? descriptor))
+                   (= :one (get-in descriptor [:logical-schema :attributes (second attribute) :cardinality]))
+                   (grounds-nil? absent v))
+          (when-let [negative (optional-negation regions by-parent absent source entity attribute)]
+            (when (and (not-any? #(contains? (contract/variables %) v) patterns)
+                       (some #(and (= source (:source-symbol %)) (= entity (first (:terms %)))) patterns))
+              {:clause (assoc (:clause pattern) :kind :optional :source-symbol source)
+               :sites #{(:path site) (:path negative)} :variable v})))))))
+
 (defn- optional-projections
   "Recognize a complete bound fact-or-absence union. Keep every other scoped
   operator in core; a nullable column is never an independent row witness."
-  [compiled sources patterns]
-  (let [sites (:sites compiled) by-parent (group-by :parent-region sites)
-        regions (:regions compiled) root (:root-region compiled)]
-    (into []
-      (keep (fn [site]
-              (when (and (= :union (:kind site)) (= root (:parent-region site))
-                         (= 2 (count (:branches site))))
-                (let [branches (mapv #(nth regions %) (:branches site))
-                      present (first (filter #(= 1 (count (:patterns %))) branches))
-                      absent (first (remove #(identical? present %) branches))
-                      pattern (first (:patterns present))
-                      [entity attribute val] (get-in pattern [:clause :terms])
-                      [etag e] entity [vtag v] val source (:source-symbol pattern)
-                      negative (first (get by-parent (:region-id absent)))
-                      body (get regions (first (:branches negative)))
-                      probe (first (:patterns body))
-                      ground (get-in absent [:core-clauses 0 :node])]
-                  (when (and (= :var etag) (= :var vtag) (not= e v)
-                             (= :const (first attribute))
-                             (= #{e v} (:exports site)) (= #{e} (:required-inputs site))
-                             (empty? (:core-clauses present))
-                             (empty? (get by-parent (:region-id present)))
-                             (empty? (:patterns absent)) (= 1 (count (:core-clauses absent)))
-                             (instance? datalevin.parser.Function ground)
-                             (= 'ground (get-in ground [:fn :symbol])) (= 1 (count (:args ground)))
-                             (instance? datalevin.parser.Constant (first (:args ground)))
-                             (= [nil] (:value (first (:args ground))))
-                             (instance? datalevin.parser.BindTuple (:binding ground))
-                             (= 1 (count (get-in ground [:binding :bindings])))
-                             (= v (get-in ground [:binding :bindings 0 :variable :symbol]))
-                             (= 1 (count (get by-parent (:region-id absent))))
-                             (= :negation (:kind negative)) (= #{e} (:exports negative))
-                             (= 1 (count (:patterns body))) (empty? (:core-clauses body))
-                             (empty? (get by-parent (:region-id body)))
-                             (= source (:source-symbol probe))
-                             (= [entity attribute [:ignore]] (get-in probe [:clause :terms]))
-                             (true? (:datalevin.query.source/nullable-projections-relational? (sources source)))
-                             (= :one (get-in (sources source) [:logical-schema :attributes (second attribute) :cardinality]))
-                             (not-any? #(contains? (contract/variables %) v) patterns)
-                             (some #(and (= source (:source-symbol %)) (= entity (first (:terms %)))) patterns))
-                    {:clause (assoc (:clause pattern) :kind :optional :source-symbol source)
-                     :sites #{(:path site) (:path negative)} :variable v}))))) sites)))
+  [{:keys [sites regions root-region]} sources patterns]
+  (let [candidates (filter #(and (= :union (:kind %)) (= root-region (:parent-region %))
+                                 (= 2 (count (:branches %)))) sites)]
+    (when (seq candidates)
+      (let [by-parent (group-by :parent-region sites)]
+        (into [] (keep #(optional-projection regions by-parent sources patterns %)) candidates)))))
 
-(defn- request [compilation input]
-  (let [{:keys [entries compiled prepared]} compilation
-        parsed (:parsed compiled) [root] (:regions compiled)
-        elements (mapv projection (parser/find-elements (:qfind parsed)))
+(defn- relational-request [entries compiled prepared parsed root input]
+  (let [elements (mapv projection (parser/find-elements (:qfind parsed)))
         sources (into {} (map (juxt :symbol :descriptor)) entries)
         native-extrema (:native-extrema prepared)
         sites (:sites compiled)
@@ -191,15 +199,15 @@
                           (every? #(= 1 (count (:exports %))) unions)
                           (= (count unions) (count (:source-prefilters root)))
                           (every? #(contains? (:datalevin.query.source/predicate-prefilters (:descriptor %)) :like-any) entries))
-        variables (into #{} (mapcat contract/variables) (into patterns optionals))
-        groups (set (map #(vector (:source-symbol %) (first (:terms %))) patterns))
+        facts (into patterns optionals)
+        variables (into #{} (mapcat contract/variables) facts)
         types (reduce (fn [out {:keys [source-symbol terms] :as clause}]
                         (reduce (fn [out [term column]]
                                   (if (= :var (first term))
                                     (update out (second term) #(if (or (nil? %) (= % (:type column)))
                                                                (:type column) ::mixed)) out))
                                 out (map vector terms (contract/pattern-columns (sources source-symbol) clause))))
-                      {} (into patterns optionals))
+                      {} facts)
         booleans (when (and (seq unions) (not pure-unions?)
                             (every? #(true? (:datalevin.query.source/boolean-filters-relational? (:descriptor %))) entries))
                    (scalar-unions compiled sites variables types))
@@ -211,33 +219,32 @@
                          (and (every? #(= (:region-id root) (:parent-region %)) sites)
                               (= (count sites) (+ (count unions) (count negatives)))
                               (or (empty? unions) pure-unions?)))))]
-    (when (and (= 1 (count (:groups prepared))) (every? :descriptor entries)
-               flat?
+    (when (and flat?
                (or (empty? native-extrema)
                    (and (empty? (:qorder parsed)) (nil? (:qlimit parsed)) (nil? (:qoffset parsed))
                         (every? #(true? (:datalevin.query.source/native-extrema-relational? (:descriptor %))) entries)))
                (set/subset? ignore-nil (into #{} (keep #(when (#{:min :max} (:operator %)) (:variable %))) elements))
                (every? #(or (not (nullable (:variable %))) (= :variable (:kind %))
                             (and (#{:min :max} (:operator %)) (contains? ignore-nil (:variable %)))) elements)
-               (empty? (:rules compiled)) (local-having? (:qhaving parsed) elements)
-               (not (and (:qreturn-map parsed) (seq (:qorder parsed))))
-               (nil? *math-context*)
+               (local-having? (:qhaving parsed) elements)
                (every? #(or (instance? Pattern %) (instance? Predicate %)
                             (and (or pure-unions? booleans (seq optional)) (instance? datalevin.parser.Or %))
                             (and (seq absences) (instance? datalevin.parser.Not %))) (:qwhere parsed))
-               (= 1 (.size ^List (get-in input [:relation :tuples])))
-               (set/subset? (set (map :variable (:columns input))) (set (keys (:bindings input))))
-               (seq patterns) (every? some? elements)
+               (every? some? elements)
                (every? variables (concat (map :variable elements) (map :symbol (:qwith parsed))))
                (not-any? #{::mixed} (vals types))
-               (or (> (count groups) 1) (seq absences) (seq optionals) (some #(= :aggregate (:kind %)) elements)
+               (or (seq absences) (seq optionals) (some #(= :aggregate (:kind %)) elements)
+                   (let [{:keys [source-symbol terms]} (first patterns)]
+                     (some #(or (not= source-symbol (:source-symbol %))
+                                (not= (first terms) (first (:terms %)))) (rest patterns)))
                    (window/specification parsed)))
       ;; Every scalar operator must be represented. A function, ternary
       ;; predicate, scoped body, or unknown operator keeps the core path.
       (when-let [predicates (whole-predicates root variables types)]
         ;; SQL NULL comparisons need separate semantics from local predicates.
-        (when-not (some #(seq (set/intersection nullable (filter-variables %)))
-                        (into (into predicates (:clauses booleans)) (when pure-unions? (:source-prefilters root))))
+        (when-not (and (seq nullable)
+                       (some #(some nullable (filter-variables %))
+                             (concat predicates (:clauses booleans) (when pure-unions? (:source-prefilters root)))))
           (let [predicates (mapv (fn [i predicate] (assoc predicate :id i))
                                 (range (inc (long (reduce max -1 (map :id patterns)))) Long/MAX_VALUE)
                                 (into (into (into (into predicates absences) optionals) (:clauses booleans))
@@ -256,6 +263,17 @@
                                                 (if (#{:count :count-distinct} operator) :long :data))
                                       :nullable? (boolean (or (#{:min :max} operator)
                                                               (and (= kind :variable) (nullable variable))))}) (range) elements)})))))))
+
+(defn- request [{:keys [entries compiled prepared]} input]
+  (let [parsed (:parsed compiled)
+        root (first (:regions compiled))]
+    (when (and (= 1 (count (:groups prepared))) (seq (:patterns root))
+               (empty? (:rules compiled)) (nil? *math-context*)
+               (not (and (:qreturn-map parsed) (seq (:qorder parsed))))
+               (= 1 (.size ^List (get-in input [:relation :tuples])))
+               (every? #(contains? (:bindings input) (:variable %)) (:columns input))
+               (every? :descriptor entries))
+      (relational-request entries compiled prepared parsed root input))))
 
 (defn plan!
   "Try a pure, owned relational plan before ordinary acquisition. Declining

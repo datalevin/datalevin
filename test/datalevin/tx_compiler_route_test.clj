@@ -76,9 +76,40 @@
           (is (= expected (mapv (juxt :e :a :v datom/datom-added)
                                 (:tx-data report)))))))))
 
+(deftest repeated-wide-map-rows-forward-pending-and-redundant-values
+  (let [attrs (mapv #(keyword (str "field" %)) (range 8))
+        schema (zipmap attrs (repeat {:db/valueType :db.type/string}))
+        row (fn [eid value]
+              (apply array-map :db/id eid (mapcat #(vector % value) (reverse attrs))))
+        giant (apply str (repeat 1500 "x"))]
+    (with-open [cn (d/create-conn nil schema {:wal? true :background-sampling? false})]
+      (d/transact! cn [(row 1 giant) (row 2 "stored")])
+      (d/with-transaction [tx cn]
+        (d/transact! tx [[:db/add 2 (first attrs) "pending"]])
+        (let [rows [(row 1 giant) (row 2 "next") (row 1 "last") (row 2 "last")]
+              events (atom [])
+              report (binding [db/*tx-compiler-observer*
+                               #(swap! events conj [%1 (:strategy %2)])]
+                       (d/transact! tx rows))
+              expected (for [[eid old new] [[2 "stored" "next"] [1 giant "last"]
+                                             [2 "next" "last"]]
+                             attr (reverse attrs)
+                             [v added?] [[(if (and (= old "stored") (= attr (first attrs)))
+                                            "pending" old) false] [new true]]]
+                         [eid attr v added?])]
+          (is (some #{[:execute-scalar-sequence :scalar-map-sequence]} @events))
+          (is (= expected (mapv (juxt :e :a :v datom/datom-added) (:tx-data report))))))
+      (is (= ["last" "last"] (mapv #(get (d/entity @cn %) (first attrs)) [1 2])))
+      (let [report (d/transact! cn [(row 4 "first") (row 4 "next")])]
+        (is (= 4 (:max-eid (:db-after report))))
+        (is (= [["first" true] ["first" false] ["next" true]]
+               (mapv (juxt :v datom/datom-added)
+                     (filter #(= (first attrs) (:a %)) (:tx-data report)))))))))
+
 (deftest automatic-scalar-binding-keeps-the-prefix-through-correction-and-dependency
   (doseq [wal? [false true]
-          row [(fn [e v] {:db/id e :value v}) (fn [e v] [:db/add e :value v])]]
+          [row strategy] [[(fn [e v] {:db/id e :value v}) :scalar-map-sequence]
+                          [(fn [e v] [:db/add e :value v]) :scalar-sequence]]]
     (with-open [cn (d/create-conn nil {:value {:db/valueType :db.type/long}}
                     {:wal? wal? :background-sampling? false :snapshot-scheduler? false})]
       (d/transact! cn [(row 1 0) (row 2 0)])
@@ -86,7 +117,7 @@
             report (binding [db/*tx-compiler-observer*
                              #(swap! events conj [%1 (:strategy %2)])]
                      (d/transact! cn [(row 1 10) (row 2 (int 20)) (row 1 (short 30))]))]
-        (is (some #{[:execute-scalar-sequence :scalar-sequence]} @events))
+        (is (some #{[:execute-scalar-sequence strategy]} @events))
         (is (= [[1 0 false] [1 10 true] [2 0 false] [2 20 true]
                 [1 10 false] [1 30 true]]
                (mapv (juxt :e :v datom/datom-added) (:tx-data report))))

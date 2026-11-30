@@ -1,14 +1,24 @@
+;;
+;; Copyright (c) Huahai Yang. All rights reserved.
+;; The use and distribution terms for this software are covered by the
+;; Eclipse Public License 2.0 (https://opensource.org/license/epl-2-0)
+;; which can be found in the file LICENSE at the root of this distribution.
+;; By using this software in any fashion, you are agreeing to be bound by
+;; the terms of this license.
+;; You must not remove this notice, or any other, from this software.
+;;
 (ns ^:no-doc datalevin.query.source.envelope
   "Revised flat EAV planning envelopes. Only explicit :plan handles are opaque.
   Public source execution admits captured envelopes through this boundary."
-  (:require [clojure.set :as set]
-            [datalevin.query.access.dependency :as dependency]
-            [datalevin.query.source.contract :as contract]
-            [datalevin.query.source.control :as control]
-            [datalevin.query.source.descriptor :as descriptor]
-            [datalevin.query.source.permissions :as permissions]
-            [datalevin.query.source.runtime :as rt]
-            [datalevin.query.source.value :as value :refer [fail!]])
+  (:require
+   [clojure.set :as set]
+   [datalevin.query.access.dependency :as dependency]
+   [datalevin.query.source.contract :as contract]
+   [datalevin.query.source.control :as control]
+   [datalevin.query.source.descriptor :as descriptor]
+   [datalevin.query.source.permissions :as permissions]
+   [datalevin.query.source.runtime :as rt]
+   [datalevin.query.source.value :as value :refer [fail!]])
   (:import [datalevin.utl QueryKey]))
 
 (def ^:private common-fields

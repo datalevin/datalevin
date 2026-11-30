@@ -17,6 +17,7 @@
    [datalevin.db.tx.plan AttrInfo BlindSource BoundMap BoundOperation MixedInsert
     ScalarMapRows ScalarSequence TxParam WriteOp]
    [java.util ArrayList HashMap HashSet LinkedHashSet]
+   [org.eclipse.collections.api.block.procedure.primitive LongIntProcedure]
    [org.eclipse.collections.impl.list.mutable FastList]
    [org.eclipse.collections.impl.map.mutable.primitive LongIntHashMap]))
 
@@ -913,12 +914,25 @@
                      (:operations template)))
           (assoc template ::row-matches? (automatic-row-matcher key)))))))
 
+(defn- scalar-map-read-ids
+  "The storage projection accepts nil at positions with no read. Each repeated
+  entity needs its stored values only at its first occurrence."
+  [^longs eids first-rows ^LongIntHashMap positions]
+  (if first-rows
+    (let [ids (object-array (alength eids))]
+      (.forEachKeyValue positions
+                        (reify LongIntProcedure
+                          (value [_ eid first-row]
+                            (aset ^objects ids first-row (Long/valueOf eid)))))
+      ids)
+    eids))
+
 (defn- bind-automatic-scalar-map
   [^ScalarMapTemplate template forms]
   (let [rows       (compile/snapshot-request forms)
         size       (count rows)
         eids       (long-array size)
-        positions  (when (> size 1) (LongIntHashMap.))
+        positions  (when (> size 1) (LongIntHashMap. (int size)))
         width      (inc (long (.-field-count template)))
         entity     (.-entity template)]
     ;; Matching rows have the same distinct, nonempty attribute set. Their
@@ -932,22 +946,24 @@
                 (when (and (instance? Long e) (pos? (long e)))
                   (aset-long eids index (long e))
                   (let [first-row (if positions
-                                    (.getIfAbsentPut positions (long e) (int index))
+                                    (long (.getIfAbsentPut positions (long e) (int index)))
                                     index)]
                     (recur (unchecked-inc index) (max max-eid (long e))
                            (if (identical? original row) bound-rows
                                (assoc bound-rows index row))
                            (if (= first-row index) first-rows
                                (let [^ints links (or first-rows (int-array size))
-                                     position (inc first-row)]
+                                     position (inc (long first-row))]
                                  (aset-int links first-row position)
                                  (aset-int links index position)
                                  links))))))))
-          (plan/->TxPlan (.-ctx template)
-                         (if first-rows :scalar-map-sequence :scalar-map)
-                         (ScalarMapRows. bound-rows eids max-eid
-                                         (.-read-layout template) first-rows)
-                         nil))))))
+          (let [layout (.-read-layout template)]
+            (plan/->TxPlan
+              (.-ctx template) (if first-rows :scalar-map-sequence :scalar-map)
+              (ScalarMapRows. bound-rows eids max-eid layout
+                              (when layout (scalar-map-read-ids eids first-rows positions))
+                              first-rows)
+              nil)))))))
 
 (defn- bind-automatic-template
   [template forms]

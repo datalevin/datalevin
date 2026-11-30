@@ -2,6 +2,8 @@
   (:require [clojure.test :refer [deftest is testing]]
             [datalevin.datom :as d]
             [datalevin.db :as db]
+            [datalevin.db.cache-dependencies :as deps]
+            [datalevin.db.read-cache :as cache]
             [datalevin.interface :as i])
   (:import [datalevin.utl LRUCache]
            [java.util.function Function]))
@@ -9,7 +11,7 @@
 (defn- indexed-cache ^LRUCache [capacity]
   (LRUCache. capacity 0
              (reify Function
-               (apply [_ k] (#'db/cache-key-dependencies k)))))
+               (apply [_ k] (deps/cache-key-dependencies k)))))
 
 (deftest candidates-preserve-full-scan-invalidation-semantics
   (let [keys (vec
@@ -47,16 +49,16 @@
     (doseq [tx [[(d/datom 1 :a 10)] [(d/datom 2 :b 20)]
                 [(d/datom 3 :c 30)] [(d/datom 1 :b :ident)]
                 [(d/datom 1 :a 10) (d/datom 2 :b 20)]]]
-      (let [touches (#'db/tx-touch-summary tx)
-            affected? #(#'db/tx-affects-cache-key? touches %)
+      (let [touches (deps/tx-touch-summary tx)
+            affected? #(deps/tx-affects-cache-key? touches %)
             expected (set (filter affected? keys))
-            candidates (.candidateKeys cache (#'db/cache-invalidation-dependencies touches false))]
+            candidates (.candidateKeys cache (deps/cache-invalidation-dependencies touches false))]
         (is (= expected (set (filter affected? candidates))) (str tx))
-        (let [selective (#'db/tx-touch-summary tx cache)]
+        (let [selective (deps/tx-touch-summary tx cache)]
           (is (= expected
-                 (set (filter #(#'db/tx-affects-cache-key? selective %)
+                 (set (filter #(deps/tx-affects-cache-key? selective %)
                               (.candidateKeys cache
-                                (#'db/cache-invalidation-dependencies selective false)))))
+                                (deps/cache-invalidation-dependencies selective false)))))
               (str "selective summary: " tx)))
         ;; Local native range checks can be broader than the remote predicate.
         ;; They must all remain candidates, including unresolved reference bounds.
@@ -69,13 +71,13 @@
   (let [cache (indexed-cache 512)]
     (doseq [e (range 1 513)] (.put cache [:e-datoms e] e))
     (testing "a point write selects just that entity from a full cache"
-      (let [touches (#'db/tx-touch-summary [(d/datom 42 :a 10)])]
+      (let [touches (deps/tx-touch-summary [(d/datom 42 :a 10)])]
         (is (= #{[:e-datoms 42]}
-               (set (.candidateKeys cache (#'db/cache-invalidation-dependencies touches false)))))))
+               (set (.candidateKeys cache (deps/cache-invalidation-dependencies touches false)))))))
     (testing "eviction removes the old dependency before the key is reused"
       (.put cache [:e-datoms 513] 513)
-      (let [touches (#'db/tx-touch-summary [(d/datom 1 :a 10)])]
-        (is (empty? (.candidateKeys cache (#'db/cache-invalidation-dependencies touches false)))))
+      (let [touches (deps/tx-touch-summary [(d/datom 1 :a 10)])]
+        (is (empty? (.candidateKeys cache (deps/cache-invalidation-dependencies touches false)))))
       (.put cache [:e-datoms 1] :new)
       (is (= #{[:e-datoms 1]}
              (set (.candidateKeys cache [[:datalevin.db/entity 1]])))))))
@@ -83,30 +85,30 @@
 (deftest pull-ranges-use-entity-buckets-only-for-local-invalidation
   (let [cache (indexed-cache 512)
         key (fn [e] [:range-datoms :eav (d/datom e :a nil) (d/datom e :z nil)])
-        touches (#'db/tx-touch-summary [(d/datom 42 :m 10)])]
+        touches (deps/tx-touch-summary [(d/datom 42 :m 10)])]
     ;; Explicit pull projections cache a native range, even for one entity.
     (doseq [e (range 1 513)] (.put cache (key e) e))
     (is (= #{(key 42)}
-           (set (.candidateKeys cache (#'db/cache-invalidation-dependencies touches true)))))
+           (set (.candidateKeys cache (deps/cache-invalidation-dependencies touches true)))))
     ;; Remote invalidation keeps its existing schema-independent fallback.
     (is (= 512 (count (.candidateKeys cache
-                                     (#'db/cache-invalidation-dependencies touches false))))))
+                                     (deps/cache-invalidation-dependencies touches false))))))
   (let [cache (indexed-cache 4)
         broad [:range-datoms :eav (d/datom 1 :a nil) (d/datom 10 :z nil)]
         unknown [:range-datoms :unknown (d/datom 1 :a nil) (d/datom 1 :z nil)]
-        touches (#'db/tx-touch-summary [(d/datom 20 :m 10)])]
+        touches (deps/tx-touch-summary [(d/datom 20 :m 10)])]
     (.put cache broad :broad)
     (.put cache unknown :unknown)
     (is (= #{broad unknown}
-           (set (.candidateKeys cache (#'db/cache-invalidation-dependencies touches true)))))))
+           (set (.candidateKeys cache (deps/cache-invalidation-dependencies touches true)))))))
 
 (deftest exact-value-lookups-avoid-unrelated-cache-entries
   (testing "a point value write selects just that value from a full cache"
     (let [cache (indexed-cache 512)]
       (doseq [v (range 1 513)] (.put cache [:av-datoms :a v] v))
-      (let [touches (#'db/tx-touch-summary [(d/datom 42 :a 10)])]
+      (let [touches (deps/tx-touch-summary [(d/datom 42 :a 10)])]
         (is (= #{[:av-datoms :a 10]}
-               (set (.candidateKeys cache (#'db/cache-invalidation-dependencies
+               (set (.candidateKeys cache (deps/cache-invalidation-dependencies
                                             touches false))))))))
   (testing "unresolved values and range windows stay on the attribute bucket"
     (let [cache          (indexed-cache 8)
@@ -118,12 +120,12 @@
           seek-other     [:seek :eav nil :b 20]
           seek-unresolved [:seek :eav nil :a [:id "one"]]
           seek-entity    [:seek :eav 1 :a 10]
-          touches        (#'db/tx-touch-summary [(d/datom 42 :a 10)])]
+          touches        (deps/tx-touch-summary [(d/datom 42 :a 10)])]
       (doseq [k [exact other-value range lookup
                  seek-same-attr seek-other seek-unresolved seek-entity]]
         (.put cache k k))
       (let [candidates (set (.candidateKeys
-                              cache (#'db/cache-invalidation-dependencies
+                              cache (deps/cache-invalidation-dependencies
                                       touches false)))]
         (is (contains? candidates exact))
         (is (not (contains? candidates other-value)))
@@ -150,7 +152,7 @@
                  [:query-result {:attrs #{:a}} :query :inputs]]]
       (.put cache key :cached))
     (let [order (.orderedKeys cache)
-          touches (#'db/tx-touch-summary tx cache)]
+          touches (deps/tx-touch-summary tx cache)]
       (is (= #{1 2} (:eids touches)))
       (is (= #{:a :b} (:attrs touches)))
       (is (empty? (:values touches)))
@@ -159,38 +161,38 @@
       (is (= order (.orderedKeys cache))))
     (let [key [:av-datoms :a "retained"]]
       (.put cache key :cached)
-      (let [touches (#'db/tx-touch-summary
+      (let [touches (deps/tx-touch-summary
                       [(d/datom 1 :a "same") (d/datom 2 :a "same")
                        (d/datom 3 :b value) (d/datom 4 :b value)] cache)]
         (is (= {:a #{"same"}} (:values-by-attr touches)))
         (is (empty? (:values touches)))
         (is (zero? @calls)))
       (.remove cache key)
-      (is (empty? (:values-by-attr (#'db/tx-touch-summary tx cache))))
+      (is (empty? (:values-by-attr (deps/tx-touch-summary tx cache))))
       (is (zero? @calls)))))
 
 (deftest unknown-attribute-patterns-collect-global-values-only
   (let [cache (indexed-cache 4)]
     (.put cache [:search nil nil "needle"] :cached)
-    (let [touches (#'db/tx-touch-summary
+    (let [touches (deps/tx-touch-summary
                     [(d/datom 1 :a "needle") (d/datom 2 :b "other")] cache)]
       (is (= #{"needle" "other"} (:values touches)))
       (is (empty? (:values-by-attr touches)))
-      (is (#'db/tx-affects-cache-key? touches [:search nil nil "needle"])))
+      (is (deps/tx-affects-cache-key? touches [:search nil nil "needle"])))
     (.clear cache)
     (.put cache [:search 1 :a "needle"] :cached)
-    (let [touches (#'db/tx-touch-summary [(d/datom 1 :a "needle")] cache)]
+    (let [touches (deps/tx-touch-summary [(d/datom 1 :a "needle")] cache)]
       (is (empty? (:values touches)))
       (is (= {:a #{"needle"}} (:values-by-attr touches)))
-      (is (#'db/tx-affects-cache-key? touches [:search 1 :a "needle"])))
+      (is (deps/tx-affects-cache-key? touches [:search 1 :a "needle"])))
     ;; Eviction must remove the last global-value requirement as well.
     (.clear cache)
     (doseq [key [[:search nil nil "needle"] [:e-datoms 1]
                  [:e-datoms 2] [:e-datoms 3]]]
       (.put cache key :cached))
-    (#'db/tx-touch-summary [(d/datom 1 :a "needle")] cache)
+    (deps/tx-touch-summary [(d/datom 1 :a "needle")] cache)
     (.put cache [:e-datoms 4] :cached)
-    (is (empty? (:values (#'db/tx-touch-summary [(d/datom 1 :a "needle")] cache))))))
+    (is (empty? (:values (deps/tx-touch-summary [(d/datom 1 :a "needle")] cache))))))
 
 (deftest dependency-prefixes-count-buckets-and-survive-shared-keys
   (let [cache (indexed-cache 4)
@@ -232,9 +234,9 @@
       (fn [store]
         (let [key (db/index-cache-key store pattern)]
           (db/cache-put store key :retained)
-          (#'db/invalidate-cache store [(d/datom 1 :a different)] 2)
+          (cache/invalidate-cache store [(d/datom 1 :a different)] 2)
           (is (= :retained (db/cache-get store key)))
-          (#'db/invalidate-cache store [(d/datom 1 :a value)] 3)
+          (cache/invalidate-cache store [(d/datom 1 :a value)] 3)
           (is (nil? (db/cache-get store key))))))))
 
 (deftest dependency-inspection-and-removal-exclude-stale-publication
@@ -250,7 +252,7 @@
                      (deliver entered true)
                      (assert (deref release 10000 false)))
                    (seq [(d/datom 1 :a "needle")])))
-            writer (future (#'db/invalidate-cache store tx 2))]
+            writer (future (cache/invalidate-cache store tx 2))]
         (try
           (is (deref entered 10000 false))
           (let [started (promise)
@@ -264,7 +266,7 @@
             (is (false? (deref publisher 10000 ::timeout)))
             (is (nil? (db/cache-get store [:av-datoms :a "needle"])))
             (db/cache-put store [:av-datoms :a "needle"] :current)
-            (#'db/invalidate-cache store [(d/datom 1 :a "needle")] 3)
+            (cache/invalidate-cache store [(d/datom 1 :a "needle")] 3)
             (is (nil? (db/cache-get store [:av-datoms :a "needle"]))))
           (finally
             (deliver release true)

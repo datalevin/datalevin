@@ -114,7 +114,6 @@
 (defn- aggregate-plan
   [parsed columns entity]
   (let [elements (parser/find-elements (:qfind parsed))
-        group?   (some #(instance? Variable %) elements)
         retained (set (concat (parser/find-vars (:qfind parsed))
                               (map :symbol (:qwith parsed))))
         plans
@@ -135,9 +134,7 @@
                 (when-some [index (get columns
                                        (get-in element [:args 0 :symbol]))]
                   [index op])))) elements)]
-    (when (and (instance? FindRel (:qfind parsed)) group?
-               (some #(instance? Aggregate %) elements)
-               (contains? retained entity)
+    (when (and (contains? retained entity)
                (set/subset? retained (set (keys columns)))
                (every? some? plans))
       {:aggregate-columns    (int-array (map first plans))
@@ -208,142 +205,139 @@
                  (= :double (types (get-in % [:args 0 :symbol]))))
             (parser/find-elements (:qfind parsed)))))
 
+(defn- scan-field [schema pattern]
+  (let [[entity attr value :as terms] (:pattern pattern)
+        source (:source pattern)]
+    (when (and (= 3 (count terms))
+               (or (instance? DefaultSrc source) (= '$ (:symbol source)))
+               (instance? Variable entity) (instance? Variable value)
+               (instance? Constant attr) (keyword? (:value attr)))
+      (let [attribute (:value attr)
+            spec (get schema attribute)]
+        (when (and (value-types (:db/valueType spec))
+                   (not= :db.cardinality/many (:db/cardinality spec))
+                   (not (:db/noindex spec)) (integer? (:db/aid spec)))
+          {:entity (:symbol entity) :attr attribute :variable (:symbol value)})))))
+
+(defn- plan-scan
+  [{:keys [parsed-q rels] :as context} database ^Store store anchor size]
+  (let [schema (db/-schema database)
+        inputs (rest (:qin parsed-q))
+        input-vars (mapv #(get-in % [:variable :symbol]) inputs)
+        input-set (set input-vars)
+        fields (into [] (comp (filter #(instance? Pattern %))
+                              (map #(scan-field schema %))) (:qwhere parsed-q))]
+    (when (and (<= 1 (count fields) 32) (every? some? fields)
+               (apply = (map :entity fields))
+               (apply distinct? (concat (map :variable fields)
+                                        [(:entity (first fields))] input-vars))
+               (apply distinct? (map :attr fields))
+               (every? #(and (= 1 (count (:tuples %)))
+                             (every? input-set (keys (:attrs %)))) rels))
+      (let [population-size (long (i/a-size store (:attr anchor)))
+            total
+            (max population-size
+                 (sampling/estimated-entity-count (.-lmdb ^Store store)))
+            fields
+            (sort-by #(get-in schema [(:attr %) :db/aid]) fields)
+            aids
+            (mapv #(get-in schema [(:attr %) :db/aid]) fields)
+            entity          (:entity (first fields))
+            variables
+            (into [entity] (concat (map :variable fields) input-vars))
+            columns         (zipmap variables (range))
+            values
+            (mapv #(resolve/context-resolve-val context %) input-vars)
+            clauses
+            (remove #(instance? Pattern %) (:qwhere parsed-q))]
+        (when (and total (pos? total)
+                   (<= (double *min-scan-fraction*)
+                       (/ (double size) (double total)))
+                   (< (long (last aids)) Integer/MAX_VALUE)
+                   (<= (inc (- (long (last aids)) (long (first aids)))) 4096)
+                   (every? scalar? values))
+          (when-let [program (row-program clauses columns context)]
+            (when-let [aggregate (aggregate-plan
+                                   parsed-q (:columns program) entity)]
+              (let [small?  (small-group-domain?
+                              parsed-q fields database schema)
+                    ordered (when-not small?
+                              (ordered-plan/plan
+                                parsed-q fields database schema size))]
+                (when (or small? ordered)
+                  (let [snapshot (i/schema-snapshot store)]
+                    (when (= schema (:schema snapshot))
+                      (let [materialization
+                            (scan/entity-materialization-plan
+                              (.-lmdb ^Store store) schema (:attr anchor)
+                              (count fields) population-size)
+                            string-cache
+                            (when (#{:full :selective} (:mode materialization))
+                              (scan/string-value-cache-plan
+                                schema (mapv :attr fields)
+                                (fn [attr]
+                                  (db/cached-string-capacity
+                                    store attr
+                                    #(scan/string-value-cache-capacity
+                                       (.-lmdb ^Store store) schema attr)))))]
+                        (when (or (nil? ordered)
+                                  (#{:full :selective}
+                                    (:mode materialization)))
+                          (merge
+                            aggregate program
+                            {:database                database
+                             :aids                    (int-array aids)
+                             :ordered-aggregation     ordered
+                             :materialization         materialization
+                             :string-cache-capacities (:capacities string-cache)
+                             :schema-revision         (:revision snapshot)
+                             :scan-columns
+                             (int-array (map columns (map :variable fields)))
+                             :input-columns
+                             (int-array (map columns input-vars))
+                             :input-values            values
+                             :program-clauses         clauses :program-columns columns
+                             :parallel?
+                             (and (#{:full :selective} (:mode materialization))
+                                  (or ordered
+                                      (parallel-aggregates?
+                                        parsed-q fields schema clauses
+                                        input-vars values entity)))
+                             :summary
+                             {:operator              :fused-aggregate :scan :eav
+                              :aggregation           (if ordered :ordered :hash)
+                              :attributes            (mapv :attr fields)
+                              :eav-materialization   materialization
+                              :string-value-cache    (:summary string-cache)
+                              :expressions
+                              (count (filter #(instance? Function %) clauses))
+                              :estimated-input       size
+                              :retained-input-tuples 0
+                              :scratch-width
+                              (count (:columns program))}}))))))))))))))
+
 (defn plan
-  "Admit a broad, single-entity native scan. Schema, bindings and the ordinary
-  plan's selectivity estimate are checked for each execution. Return nil when
-  the existing executor must retain control."
-  [{:keys [parsed-q sources rels rules access-plans] :as context}]
-  (when (and *enabled?* (empty? rules) (empty? access-plans)
-             (= #{'$} (set (keys sources))))
-    (let [database    (get sources '$)
-          store       (when (instance? DB database) (.-store ^DB database))
-          schema      (when (instance? Store store) (db/-schema database))
-          patterns    (filterv #(instance? Pattern %) (:qwhere parsed-q))
-          fields
-          (mapv
-            (fn [pattern]
-              (let [[entity attr value] (:pattern pattern)]
-                (when (and (= 3 (count (:pattern pattern)))
-                           (or (instance? DefaultSrc (:source pattern))
-                               (= '$ (get-in pattern [:source :symbol])))
-                           (instance? Variable entity)
-                           (instance? Constant attr) (keyword? (:value attr))
-                           (instance? Variable value))
-                  {:entity   (:symbol entity) :attr (:value attr)
-                   :variable (:symbol value)}))) patterns)
-          inputs      (rest (:qin parsed-q))
-          input-vars  (mapv #(get-in % [:variable :symbol]) inputs)
-          first-input (first (:qin parsed-q))
-          steps       (vec (mapcat :steps (ffirst (vals (:plan context)))))
-          anchor      (first steps)
-          size        (:mcount anchor)]
-      (when (and schema (not (db/pending-tx-cache? database))
-                 (not (lmdb/writing? (.-lmdb ^Store store)))
-                 (instance? BindScalar first-input)
-                 (instance? SrcVar (:variable first-input))
-                 (= '$ (get-in first-input [:variable :symbol]))
-                 (every? #(and (instance? BindScalar %)
-                               (instance? Variable (:variable %))) inputs)
-                 (seq fields) (<= (count fields) 32) (every? some? fields)
-                 (= 1 (count (set (map :entity fields))))
-                 (apply distinct? (concat (map :variable fields)
-                                          [(-> fields first :entity)]
-                                          input-vars))
-                 (apply distinct? (map :attr fields))
-                 (every?
-                   #(and (contains? value-types
-                                    (get-in schema [(:attr %) :db/valueType]))
-                         (not= :db.cardinality/many
-                               (get-in schema [(:attr %) :db/cardinality]))
-                         (not (get-in schema [(:attr %) :db/noindex]))
-                         (integer? (get-in schema [(:attr %) :db/aid])))
-                   fields)
-                 (every? #(and (= 1 (count (:tuples %)))
-                               (set/subset? (set (keys (:attrs %)))
-                                            (set input-vars)))
-                         rels)
-                 (number? size) (<= (double *min-input*) (double size)))
-        (let [population-size (long (i/a-size store (:attr anchor)))
-              total
-              (max population-size
-                   (sampling/estimated-entity-count (.-lmdb ^Store store)))
-              fields
-              (sort-by #(get-in schema [(:attr %) :db/aid]) fields)
-              aids
-              (mapv #(get-in schema [(:attr %) :db/aid]) fields)
-              entity          (:entity (first fields))
-              variables
-              (into [entity] (concat (map :variable fields) input-vars))
-              columns         (zipmap variables (range))
-              values
-              (mapv #(resolve/context-resolve-val context %) input-vars)
-              clauses
-              (remove #(instance? Pattern %) (:qwhere parsed-q))]
-          (when (and total (pos? total)
-                     (<= (double *min-scan-fraction*)
-                         (/ (double size) (double total)))
-                     (< (long (last aids)) Integer/MAX_VALUE)
-                     (<= (inc (- (long (last aids)) (long (first aids)))) 4096)
-                     (every? scalar? values))
-            (when-let [program (row-program clauses columns context)]
-              (when-let [aggregate (aggregate-plan
-                                     parsed-q (:columns program) entity)]
-                (let [small?  (small-group-domain?
-                                parsed-q fields database schema)
-                      ordered (when-not small?
-                                (ordered-plan/plan
-                                  parsed-q fields database schema size))]
-                  (when (or small? ordered)
-                    (let [snapshot (i/schema-snapshot store)]
-                      (when (= schema (:schema snapshot))
-                        (let [materialization
-                              (scan/entity-materialization-plan
-                                (.-lmdb ^Store store) schema (:attr anchor)
-                                (count fields) population-size)
-                              string-cache
-                              (when (#{:full :selective} (:mode materialization))
-                                (scan/string-value-cache-plan
-                                  schema (mapv :attr fields)
-                                  (fn [attr]
-                                    (db/cached-string-capacity
-                                      store attr
-                                      #(scan/string-value-cache-capacity
-                                         (.-lmdb ^Store store) schema attr)))))]
-                          (when (or (nil? ordered)
-                                    (#{:full :selective}
-                                      (:mode materialization)))
-                            (merge
-                              aggregate program
-                              {:database                database
-                               :aids                    (int-array aids)
-                               :ordered-aggregation     ordered
-                               :materialization         materialization
-                               :string-cache-capacities (:capacities string-cache)
-                               :schema-revision         (:revision snapshot)
-                               :scan-columns
-                               (int-array (map columns (map :variable fields)))
-                               :input-columns
-                               (int-array (map columns input-vars))
-                               :input-values            values
-                               :program-clauses         clauses :program-columns columns
-                               :parallel?
-                               (and (#{:full :selective} (:mode materialization))
-                                    (or ordered
-                                        (parallel-aggregates?
-                                          parsed-q fields schema clauses
-                                          input-vars values entity)))
-                               :summary
-                               {:operator              :fused-aggregate :scan :eav
-                                :aggregation           (if ordered :ordered :hash)
-                                :attributes            (mapv :attr fields)
-                                :eav-materialization   materialization
-                                :string-value-cache    (:summary string-cache)
-                                :expressions
-                                (count (filter #(instance? Function %) clauses))
-                                :estimated-input       size
-                                :retained-input-tuples 0
-                                :scratch-width
-                                (count (:columns program))}})))))))))))))))
+  "Admit a broad, single-entity native scan for a grouped aggregate."
+  [{:keys [parsed-q sources rules access-plans] :as context}]
+  (let [find-spec (:qfind parsed-q)]
+    (when (and *enabled?* (instance? FindRel find-spec)
+               (empty? rules) (empty? access-plans) (= 1 (count sources)))
+      (let [elements (parser/find-elements find-spec)
+            database (get sources '$)]
+        (when (and (instance? DB database) (some parser/aggregate? elements)
+                   (some #(instance? Variable %) elements))
+          (let [anchor (some #(first (:steps %)) (ffirst (vals (:plan context))))
+                size (:mcount anchor)
+                store (.-store ^DB database)
+                [source & inputs] (:qin parsed-q)]
+            (when (and (number? size) (<= (double *min-input*) (double size))
+                       (instance? Store store) (not (db/pending-tx-cache? database))
+                       (not (lmdb/writing? (.-lmdb ^Store store)))
+                       (instance? BindScalar source) (instance? SrcVar (:variable source))
+                       (= '$ (get-in source [:variable :symbol]))
+                       (every? #(and (instance? BindScalar %)
+                                     (instance? Variable (:variable %))) inputs))
+              (plan-scan context database store anchor size))))))))
 
 (defn- reduce-range
   [{:keys [database aids scan-columns columns input-columns input-values

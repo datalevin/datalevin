@@ -1140,6 +1140,24 @@
              {:type :txlog/corrupt
               :opcode opcode}))))
 
+(defn- inverse-eav-datom [ave eav op]
+  (when (and (= 6 (count eav)) (= c/eav (nth eav 1)) (= op (nth eav 0))
+             (= :id (nth eav 4)) (= :raw (nth eav 5)))
+    (let [avg (nth ave 2)
+          e (nth eav 2)
+          value (nth ave 3)
+          inverse (nth eav 3)
+          added? (= :put op)]
+      (when (and (bytes? avg) (integer? e))
+        (let [other (if added?
+                      (when (= value e) inverse)
+                      (when (and (vector? value) (= 1 (count value))
+                                 (= e (nth value 0))
+                                 (vector? inverse) (= 1 (count inverse)))
+                        (nth inverse 0)))]
+          (when (and (bytes? other) (Arrays/equals ^bytes avg ^bytes other))
+            (DatomKVTxData. (long e) avg added? false)))))))
+
 (defn compact-replay-rows
   "Reconstitute compact datoms from adjacent physical AVE/EAV replay rows.
   Only exact, flag-free inverse pairs qualify; other KV rows retain their order."
@@ -1149,26 +1167,15 @@
         out (FastList. n)]
     (loop [i 0]
       (when (< i n)
-        (let [[op dbi avg value kt vt flags :as row] (nth rows i)
-              [op2 dbi2 e value2 kt2 vt2 flags2 :as row2]
-              (when (< (inc i) n) (nth rows (inc i)))
-              added? (= op :put)
-              pair? (and (or added? (= op :del-list))
-                         (= op op2) (= dbi c/ave) (= dbi2 c/eav)
-                         (= kt :raw) (= vt :id) (= kt2 :id) (= vt2 :raw)
-                         (= 6 (count row)) (= 6 (count row2))
-                         (nil? flags) (nil? flags2)
-                         (bytes? avg) (integer? e)
-                         (if added?
-                           (= value e)
-                           (and (vector? value) (= value [e])
-                                (vector? value2) (= 1 (count value2))))
-                         (let [other (if added? value2 (first value2))]
-                           (and (bytes? other)
-                                (Arrays/equals ^bytes avg ^bytes other))))]
-          (if pair?
-            (do (.add out (DatomKVTxData. (long e) avg added? false))
-                (recur (+ i 2)))
+        (let [row (nth rows i)
+              datom (when (and (= c/ave (nth row 1 nil)) (= 6 (count row))
+                               (= :raw (nth row 4)) (= :id (nth row 5))
+                               (< (inc i) n))
+                      (let [op (nth row 0)]
+                        (when (or (= :put op) (= :del-list op))
+                          (inverse-eav-datom row (nth rows (inc i)) op))))]
+          (if datom
+            (do (.add out datom) (recur (+ i 2)))
             (do (.add out row) (recur (inc i)))))))
     out))
 

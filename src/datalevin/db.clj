@@ -9,21 +9,17 @@
 ;;
 (ns ^:no-doc datalevin.db
   "Datalog DB abstraction"
-  (:refer-clojure :exclude [update assoc sync])
+  (:refer-clojure :exclude [update assoc])
   (:require
    [clojure.walk]
-   [clojure.data]
-   [clojure.set]
    [datalevin.bits :as b]
    [datalevin.client-op :as cop]
-   [datalevin.client.request :as cr]
    [datalevin.constants :as c :refer [e0 emax v0 vmax]]
    [datalevin.datom :as d :refer [datom datom?]]
    [datalevin.custom-datalog :as cd]
-   [datalevin.db.range-cache :as range-cache]
-   [datalevin.db.result-cache :as result-cache]
-   [datalevin.native-value :as nv]
-   [datalevin.remote-cache :as remote-cache]
+   [datalevin.db.cache-dependencies :as cache-deps]
+   [datalevin.db.read-cache :as cache]
+   [datalevin.db.store :as store]
    [datalevin.db.tx.add :as txadd]
    [datalevin.db.tx.common :as txcommon]
    [datalevin.db.tx.compile :as txcompile]
@@ -32,22 +28,21 @@
    [datalevin.db.tx.bind :as txbind]
    [datalevin.db.tx.dynamic :as txdynamic]
    [datalevin.db.tx.prepare :as txprep]
-      [datalevin.index :as idx]
+   [datalevin.db.tx.overlay :as overlay]
+   [datalevin.index :as idx]
    [datalevin.util :as u
-    :refer [ case-tree defrecord-updatable raise]]
+    :refer [case-tree defrecord-updatable raise]]
    [datalevin.lmdb :as l]
-   [datalevin.kv.txlog :as kvtx]
    [datalevin.storage :as s]
    [datalevin.storage.metadata :as metadata]
    [datalevin.storage.scan :as scans]
    [datalevin.prepare :as prepare]
-   [datalevin.query-util :as qu]
    [datalevin.udf :as udf]
    [datalevin.validate :as vld]
    [datalevin.relation :as rel]
    [datalevin.inline :refer [update assoc]]
    [datalevin.interface :as i
-    :refer [last-modified dir opts schema rschema ave-tuples ave-tuples-list
+    :refer [last-modified opts schema rschema ave-tuples ave-tuples-list
             sample-ave-tuples sample-ave-tuples-list e-sample eav-scan-v
             eav-scan-v-list val-eq-scan-e val-eq-scan-e-list val-eq-filter-e
             val-eq-filter-e-list fetch slice slice-filter e-datoms av-datoms
@@ -56,18 +51,14 @@
             datom-count populated? rslice cardinality default-ratio
             av-range-size init-max-eid db-name start-sampling load-datoms
             stop-sampling close assoc-opt
-            max-tx get-env-flags set-env-flags sync abort-transact-kv
-            kv-info]])
+            max-tx abort-transact-kv]])
   (:import
    [datalevin.datom Datom]
    [datalevin.db.tx.plan TxPlan MixedOperands BlindTemplate]
-   [datalevin.interface IRemoteDB IRemotePrepared IStore]
+   [datalevin.interface IStore]
    [datalevin.storage Store WriteGroup]
    [datalevin.utl LRUCache QueryKey]
-   [java.util Collection Comparator Date]
-   [java.util.concurrent ConcurrentHashMap]
-   [java.util.concurrent.atomic AtomicBoolean]
-   [java.util.function Function]
+   [java.util Comparator List]
    [org.eclipse.collections.impl.list.mutable FastList]
    [org.eclipse.collections.impl.set.sorted.mutable TreeSortedSet]))
 
@@ -146,223 +137,75 @@
 
 (defonce dbs (atom {}))
 
-;; read caches
 (defn remote-store?
   "Fast Datalog routing for built-in stores. Keep protocol extensions available
   to other store implementations without paying their lookup cost locally."
   [store]
-  (cond
-    (instance? Store store) false
-    (instance? IRemoteDB store) true
-    :else (satisfies? i/IRemoteDB store)))
+  (store/remote-store? store))
 
 (defn remote-prepared-store?
   "Whether a Datalog store provides remote prepared reads."
   [store]
-  (cond
-    (instance? Store store) false
-    (instance? IRemotePrepared store) true
-    :else (satisfies? i/IRemotePrepared store)))
-
-(defonce ^:private caches (ConcurrentHashMap.))
-(defonce ^:private cache-owners (atom {}))
-(defonce ^:private remote-cache-check-ms (ConcurrentHashMap.))
-(defonce ^:private remote-cache-max-tx (ConcurrentHashMap.))
-(defonce ^:private remote-cache-schema-revision (ConcurrentHashMap.))
-
-(declare cache-key-dependencies refresh-remote-cache!)
-
-(defn- cache-key-pattern
-  [k]
-  (or (::index-pattern (meta k)) k))
-
-(def ^:private cache-dependencies
-  (reify Function
-    (apply [_ k] (cache-key-dependencies (cache-key-pattern k)))))
-
-(defn- mark-remote-cache-check!
-  [store]
-  (when (remote-store? store)
-    (.put ^ConcurrentHashMap remote-cache-check-ms
-          (dir store)
-          (System/currentTimeMillis))))
-
-(defn- cached-remote-cache-max-tx
-  [store]
-  (when (remote-store? store)
-    (.get ^ConcurrentHashMap remote-cache-max-tx (dir store))))
-
-(defn- mark-remote-cache-max-tx!
-  [store remote-max-tx]
-  (when (and (remote-store? store)
-             (some? remote-max-tx))
-    (.put ^ConcurrentHashMap remote-cache-max-tx
-          (dir store)
-          (long remote-max-tx))))
-
-(defn- remote-schema-changed?
-  [store revision]
-  (and (some? revision)
-       (not= revision
-             (.get ^ConcurrentHashMap remote-cache-schema-revision
-                   (dir store)))))
-
-(defn- mark-remote-schema-revision!
-  [store revision]
-  (when (and (remote-store? store) (some? revision))
-    (.put ^ConcurrentHashMap remote-cache-schema-revision (dir store) revision)))
-
-(defn- should-check-remote-cache?
-  [store cache]
-  (let [interval-ms (long c/*remote-db-last-modified-check-interval-ms*)]
-    (or (nil? cache)
-        (not (pos? interval-ms))
-        (let [last-check-ms (.get ^ConcurrentHashMap remote-cache-check-ms
-                                  (dir store))]
-          (or (nil? last-check-ms)
-              (let [elapsed-ms (- (System/currentTimeMillis)
-                                  (long last-check-ms))]
-                (>= elapsed-ms interval-ms)))))))
+  (store/remote-prepared-store? store))
 
 (defn refresh-cache
   ([store]
-   (refresh-cache store (last-modified store) nil))
+   (cache/refresh-cache store))
   ([store target]
-   (refresh-cache store target nil))
+   (cache/refresh-cache store target))
   ([store target remote-max-tx]
-   ;; An older DB can retain a Store wrapper from before a schema change.
-   ;; Refresh its attribute-ID map along with the cached query results.
-   (s/maybe-ensure-current! store)
-   (let [target (long (or target 0))
-         old    ^LRUCache (.get ^ConcurrentHashMap caches (dir store))
-         cache  (LRUCache.
-                  (:cache-limit (opts store)) target cache-dependencies)]
-     ;; Schema changes can replace the cache inside an explicit transaction.
-     ;; Keep it disabled until that transaction exits, so staged reads never
-     ;; enter the shared cache (including when the transaction aborts).
-     (when (and old (.isDisabled old))
-       (.disable cache))
-     (.put ^ConcurrentHashMap caches (dir store) cache)
-     (mark-remote-cache-max-tx! store remote-max-tx)
-     (mark-remote-cache-check! store))))
-
-(defn- ensure-cache
-  ([store target]
-   (ensure-cache store target nil))
-  ([store target remote-max-tx]
-   (ensure-cache store target remote-max-tx nil))
-  ([store target remote-max-tx schema-revision]
-   (let [target        (long (or target 0))
-         cached-max-tx (cached-remote-cache-max-tx store)]
-     (if-some [^LRUCache cache (.get ^ConcurrentHashMap caches (dir store))]
-       (if (or (< ^long (.target cache) ^long target)
-               (remote-schema-changed? store schema-revision)
-               (and (some? remote-max-tx)
-                    (some? cached-max-tx)
-                    (< (long cached-max-tx)
-                       (long remote-max-tx))))
-         (refresh-cache store target remote-max-tx)
-         (do
-           (.setTarget cache target)
-           (mark-remote-cache-max-tx! store remote-max-tx)
-           (mark-remote-cache-check! store)))
-       (refresh-cache store target remote-max-tx))
-     (mark-remote-schema-revision! store schema-revision))))
+   (cache/refresh-cache store target remote-max-tx)))
 
 (defn refresh-cache-if-stale
   "Refresh a local read cache only when the store has advanced past its target.
   Writers already invalidate affected entries and advance that target. Empty
   capacity and transaction-disabled caches need no read-side validation."
   [store]
-  (if-some [^LRUCache cache (.get ^ConcurrentHashMap caches (dir store))]
-    (when (and (pos? (.capacity cache)) (not (.isDisabled cache)))
-      (let [target (long (or (last-modified store) 0))]
-        (when (< (.target cache) target)
-          (refresh-cache store target))))
-    (refresh-cache store)))
+  (cache/refresh-cache-if-stale store))
 
 (defn cache-disabled?
   [store]
-  (.isDisabled ^LRUCache (.get ^ConcurrentHashMap caches (dir store))))
+  (cache/cache-disabled? store))
 
 (defn ^:no-doc cache-active?
   "Whether results can be retained. Zero capacity avoids the LRU monitor."
   [store]
-  (let [cache ^LRUCache (.get ^ConcurrentHashMap caches (dir store))]
-    (and cache (pos? (.capacity cache)) (not (.isDisabled cache)))))
+  (cache/cache-active? store))
 
 (defn disable-cache
   [store]
-  (.disable ^LRUCache (.get ^ConcurrentHashMap caches (dir store))))
+  (cache/disable-cache store))
 
 (defn enable-cache
   [store]
-  (.enable ^LRUCache (.get ^ConcurrentHashMap caches (dir store))))
+  (cache/enable-cache store))
 
 (defn cache-get
   [store k]
-  (when-let [^LRUCache cache (.get ^ConcurrentHashMap caches (dir store))]
-    (when-some [entry (.get cache k)]
-      (result-cache/restore entry))))
+  (cache/cache-get store k))
 
 (defn cache-put
   [store k v]
-  (when-some [entry (result-cache/snapshot v)]
-    (.put ^LRUCache (.get ^ConcurrentHashMap caches (dir store)) k entry)))
+  (cache/cache-put store k v))
 
 (defn ^:no-doc cache-token
   [store]
-  (when-let [^LRUCache cache (.get ^ConcurrentHashMap caches (dir store))]
-    [cache (.generation cache)]))
-
-(defn- cache-entry-if-current
-  [store [^LRUCache cache generation] k entry]
-  (and cache
-       (identical? cache
-                   (.get ^ConcurrentHashMap caches (dir store)))
-       (.putIfGeneration cache k entry (long generation))))
+  (cache/cache-token store))
 
 (defn ^:no-doc cache-put-if-current
   [store token k v]
-  (if-some [entry (result-cache/snapshot v)]
-    (cache-entry-if-current store token k entry)
-    false))
-
-(def ^:private owned-tuple-cache-ops
-  ;; These native readers allocate their result lists and rows.
-  #{:init-tuples :search-tuples})
+  (cache/cache-put-if-current store token k v))
 
 (defn ^:no-doc cache-result
   "Publish an owned snapshot. Fresh native tuple lists already belong to the
   caller; other results retain normalization through the cache entry."
   [store token k result]
-  (if-some [entry (result-cache/snapshot result)]
-    (do
-      (cache-entry-if-current store token k entry)
-      (if (and (instance? Store store) (instance? FastList result)
-               (contains? owned-tuple-cache-ops (first k)))
-        result
-        (result-cache/restore entry)))
-    result))
+  (cache/cache-result store token k result))
 
 (defn ^:no-doc check-remote-read!
   "Validate local lifecycle and cancellation before a remote read, without an RPC."
   [store]
-  ;; Cache hits may run without a request budget. Do not clear the interrupt.
-  (when (.isInterrupted (Thread/currentThread))
-    (throw (InterruptedException. "Request interrupted")))
-  (cr/check! :request)
-  (when (satisfies? i/IRemoteReadLifecycle store)
-    (i/check-remote-read-open! store)))
-
-(defn- remote-read-cacheable?
-  ([store] (remote-read-cacheable? store false))
-  ([store prepare?]
-   (and (not nv/*wire-reader*)
-        (or (not (satisfies? i/IRemoteReadCache store))
-            (do
-              (when prepare? (i/prepare-remote-read-cache! store))
-              (i/remote-read-cacheable? store))))))
+  (cache/check-remote-read! store))
 
 (defn ^:no-doc cached-remote-read
   "Retain an RPC result in the DB's bounded read cache. Callers either validate
@@ -371,291 +214,74 @@
   receiver bindings, and mutable inputs/results bypass retention. Local lifecycle
   and cancellation checks apply independently of the freshness interval. Request
   identity uses serialized bytes."
-  ([store key read-result] (cached-remote-read store key nil read-result))
+  ([store key read-result]
+   (cache/cached-remote-read store key read-result))
   ([store key validate read-result]
-   (check-remote-read! store)
-   (when (and validate (nil? (.get ^ConcurrentHashMap caches (dir store))))
-     (validate))
-   (if (and (cache-active? store)
-            (not (and (satisfies? l/IWriting store) (l/writing? store)))
-            (remote-cache/immutable-data? key)
-            (remote-read-cacheable? store true))
-     (let [key    [:remote-read (remote-cache/serialized-key key)]
-           cached (cache-get store key)
-           _      (when (and validate cached) (validate))
-           token  (cache-token store)
-           cached (if (and validate cached) (cache-get store key) cached)]
-       (if-some [cached cached]
-         (if (remote-read-cacheable? store)
-           (do
-             ;; Validation and policy checks can overlap close or cancellation.
-             (check-remote-read! store)
-             (first cached))
-           (read-result))
-         (let [result (read-result)]
-           ;; Publication only inspects local policy. Missing metadata skips
-           ;; retention without another RPC that could discard this success.
-           ;; Wrap nil and false so both can be distinguished from a miss.
-           (when (and (remote-read-cacheable? store)
-                      (remote-cache/immutable-data? result))
-             (cache-put-if-current store token key [result]))
-           result)))
-     (read-result))))
-
-(defn- remove-cache-by-dir!
-  [cache-dir]
-  (when-let [^LRUCache cache (.remove ^ConcurrentHashMap caches cache-dir)]
-    (locking cache
-      (.beginInvalidation cache (.target cache))
-      (.clear cache)))
-  (.remove ^ConcurrentHashMap remote-cache-max-tx cache-dir)
-  (.remove ^ConcurrentHashMap remote-cache-schema-revision cache-dir)
-  (.remove ^ConcurrentHashMap remote-cache-check-ms cache-dir))
+   (cache/cached-remote-read store key validate read-result)))
 
 (defn remove-cache
   [store]
-  (remove-cache-by-dir! (dir store)))
+  (cache/remove-cache store))
 
 (defn ^:no-doc retain-cache!
   "Retain a connection's shared result cache and return an idempotent release.
   The last release retires results and freshness metadata. Capture only the
   directory so closed connections do not retain their Store through this hook."
   [store]
-  (let [cache-dir (dir store)
-        released? (AtomicBoolean.)]
-    (locking cache-owners
-      ;; A prior connection can close between new-db and connection creation.
-      (when-not (.containsKey ^ConcurrentHashMap caches cache-dir)
-        (refresh-cache store))
-      (swap! cache-owners update cache-dir (fnil inc 0)))
-    (fn []
-      (when (.compareAndSet released? false true)
-        (locking cache-owners
-          (if (> (long (get @cache-owners cache-dir 0)) 1)
-            (swap! cache-owners update cache-dir dec)
-            (do
-              (remove-cache-by-dir! cache-dir)
-              (swap! cache-owners dissoc cache-dir))))))))
-
-(def ^:private stored-value-cache-ops
-  #{:search :search-tuples :first :count :populated? :datoms :av-datoms
-    :e-datoms :range-datoms :seek :rseek :index-range :index-range-size})
-
-(defn- representation-sensitive?
-  [value]
-  (if (d/datom? value)
-    (or (representation-sensitive? (.-a ^Datom value))
-        (representation-sensitive? (.-v ^Datom value)))
-    (or (some? (meta value))
-        (not (or (nil? value) (instance? Long value) (string? value)
-                 (keyword? value) (symbol? value) (boolean? value)
-                 (char? value) (uuid? value))))))
-
-(defn- portable-index-input?
-  [value]
-  (if (d/datom? value)
-    (and (portable-index-input? (.-a ^Datom value))
-         (portable-index-input? (.-v ^Datom value))
-         (remote-cache/immutable-data? (meta value)))
-    (or (bytes? value) (= Date (class value))
-        (remote-cache/immutable-data? value))))
-
-(defn- mutable-index-input?
-  [value]
-  (if (d/datom? value)
-    (or (mutable-index-input? (.-a ^Datom value))
-        (mutable-index-input? (.-v ^Datom value)))
-    (or (bytes? value) (= Date (class value)))))
-
-(defn- storage-cache-dependencies
-  "Keep lookup identity intact while matching invalidation at storage precision.
-  Numeric tuple reports can retain uncoerced components, so use their attribute
-  bucket rather than comparing those components with decoded native values."
-  [store key]
-  (if (instance? Store store)
-    (let [pattern  (cache-key-pattern key)
-          position (case (first pattern)
-                     (:search :search-tuples :first :count) 3
-                     :av-datoms                             2
-                     (:datoms :populated?)                  (case (get pattern 1)
-                                                              :ave 3
-                                                              :eav 4
-                                                              nil)
-                     nil)
-          value    (when position (get pattern position))]
-      (if (or (number? value) (sequential? value))
-        (let [attr (get pattern (dec (long position)))
-              vt   (when attr (idx/value-type ((schema store) attr)))
-              normalized
-              (case vt
-                (:db.type/long :db.type/ref)
-                (if (and (number? value) (not (instance? Long value)))
-                  (long value)
-                  value)
-
-                :db.type/double
-                (if (and (number? value) (not (instance? Double value)))
-                  (double value)
-                  value)
-
-                :db.type/float
-                (if (and (number? value) (not (instance? Float value)))
-                  (float value)
-                  value)
-
-                (if (and (vector? vt)
-                         (some #{:db.type/long :db.type/ref
-                                 :db.type/double :db.type/float} vt)
-                         (not (qu/lookup-ref? value)))
-                  nil value))]
-          (if (identical? value normalized)
-            key
-            (with-meta key (assoc (meta key) ::index-pattern
-                                  (assoc pattern position normalized)))))
-        key))
-    key))
+  (cache/retain-cache! store))
 
 (defn ^:no-doc index-cache-key
   "Distinguish storage representations and custom-codec generations. Keep an
   owned snapshot of mutable lookup inputs for dependency and range checks.
   Opaque representation-sensitive inputs bypass retention."
   [store pattern]
-  (when-let [pattern
-             (if (and (stored-value-cache-ops (first pattern))
-                      (some representation-sensitive? (next pattern)))
-               (when (every? portable-index-input? pattern)
-                 (let [mutable? (some mutable-index-input? pattern)
-                       owned    (if mutable?
-                                  (result-cache/restore
-                                    (result-cache/snapshot pattern))
-                                  pattern)
-                       ;; Keep immutable components, including signed zero,
-                       ;; which serialization alone does not distinguish.
-                       identity (if mutable?
-                                  (mapv #(if (mutable-index-input? %)
-                                           ::mutable-input %) owned)
-                                  owned)
-                       key      (conj identity ::storage-key
-                                      (remote-cache/serialized-key owned))]
-                   ;; Metadata is excluded from key equality and hashing.
-                   (if mutable? (with-meta key {::index-pattern owned}) key)))
-               pattern)]
-    (storage-cache-dependencies
-      store
-      (if-let [registry (when (instance? Store store)
-                          (get-in @(kv-info (.-lmdb ^Store store))
-                                  [:runtime-opts :udf-registry]))]
-        (if (cd/custom-schema? (schema store))
-          (conj pattern ::codec [registry (udf/generation registry)])
-          pattern)
-        pattern))))
+  (cache/index-cache-key store pattern))
+
+(defn cached-string-capacity
+  "Cache advisory string-dictionary eligibility until the attribute changes.
+  compute-capacity is called outside the cache monitor on a miss."
+  [store attr compute-capacity]
+  (cache/cached-string-capacity store attr compute-capacity))
 
 (defmacro wrap-cache
   [store pattern body]
-  `(let [store#      ~store
-         remote?#    (remote-store? store#)
-         ;; Direct index reads can bypass db?, including on retained DB views.
-         _#          (when (and remote?# (cache-active? store#))
-                       (refresh-remote-cache! store#))
-         cache#      ^LRUCache (.get ^ConcurrentHashMap caches (dir store#))
-         cache?#     (and cache#
-                          (pos? (.capacity cache#))
-                          (not (.isDisabled cache#))
-                          (or (not remote?#)
-                              (remote-read-cacheable? store# true)))
-         generation# (if cache?# (.generation cache#) 0)
-         key#        (when cache?# (index-cache-key store# ~pattern))]
-     ;; A zero entry limit bypasses key construction and the LRU monitor as
-     ;; well as retention. Keep the native read and transaction-overlay paths.
-     (if-some [cached# (when key# (.get ^LRUCache cache# key#))]
-       (do
-         ;; A positive freshness interval can skip the RPC's termination checks.
-         (when remote?# (check-remote-read! store#))
-         (result-cache/restore cached#))
-       (let [res# ~body]
-         (if (and key# (or (not remote?#) (remote-read-cacheable? store#)))
-           (cache-result store# [cache# generation#] key# res#)
-           res#)))))
+  `(cache/wrap-cache ~store ~pattern ~body))
+
+;; The sibling integration suite inspects shared cache state and dependencies.
+#_{:clj-kondo/ignore [:unused-private-var]}
+(def ^:private caches cache/caches)
+#_{:clj-kondo/ignore [:unused-private-var]}
+(def ^:private cache-owners cache/cache-owners)
+#_{:clj-kondo/ignore [:unused-private-var]}
+(def ^:private remote-cache-check-ms cache/remote-cache-check-ms)
+#_{:clj-kondo/ignore [:unused-private-var]}
+(def ^:private remote-cache-max-tx cache/remote-cache-max-tx)
+#_{:clj-kondo/ignore [:unused-private-var]}
+(def ^:private remote-cache-schema-revision cache/remote-cache-schema-revision)
+#_{:clj-kondo/ignore [:unused-private-var]}
+(def ^:private invalidate-cache cache/invalidate-cache)
+#_{:clj-kondo/ignore [:unused-private-var]}
+(def ^:private cache-key-dependencies cache-deps/cache-key-dependencies)
+#_{:clj-kondo/ignore [:unused-private-var]}
+(def ^:private tx-touch-summary cache-deps/tx-touch-summary)
+#_{:clj-kondo/ignore [:unused-private-var]}
+(def ^:private tx-affects-cache-key? cache-deps/tx-affects-cache-key?)
 
 (defn- sample-init-cache-key
   [a mcount v-ranges pred get-v?]
   [:sample-init-tuples a mcount v-ranges pred get-v?
    u/*reservoir-sampling-seed*])
 
-(defn cached-string-capacity
-  "Cache advisory string-dictionary eligibility until the attribute changes.
-  compute-capacity is called outside the cache monitor on a miss."
-  [store attr compute-capacity]
-  (wrap-cache store [:string-cache-capacity attr] (compute-capacity)))
-
 (defn- e-sample-cache-key
   [a mcount]
   [:e-sample a mcount c/init-exec-size-threshold
    u/*reservoir-sampling-seed*])
-
-(defn- tx-touch-summary
-  ([tx-data] (tx-touch-summary tx-data true true nil))
-  ([tx-data ^LRUCache cache]
-   ;; The caller holds the cache monitor through dependency inspection,
-   ;; summarization and removal, excluding newly published dependencies.
-   (tx-touch-summary tx-data (.hasDependency cache ::all-values)
-                     (or (.hasDependencyGroup cache ::attribute-value)
-                         (.hasDependencyGroup cache ::value-filter)) cache))
-  ([tx-data all-values? attribute-values? ^LRUCache cache]
-   (loop [datoms         (seq tx-data)
-          eids           (transient #{})
-          attrs          (transient #{})
-          values         (when all-values? (LRUCache/dependencySet))
-          values-by-attr nil]
-     (if-let [^Datom datom (first datoms)]
-       (let [e (.-e datom)
-             a (.-a datom)
-             v (.-v datom)
-             bucket
-             (when attribute-values?
-               (or (get values-by-attr a)
-                   ;; Consult the dependency index once per new touched
-                   ;; attribute. Needed buckets still deduplicate eagerly.
-                   (when (and (not (contains? attrs a))
-                              (or (nil? cache)
-                                  (.hasDependencyGroup cache ::attribute-value a)
-                                  (.hasDependencyGroup cache ::value-filter a)))
-                     (LRUCache/dependencySet))))]
-         (when values (.add ^java.util.Set values v))
-         (recur (next datoms) (conj! eids e) (conj! attrs a)
-                values
-                (if bucket
-                  (do
-                    (.add ^java.util.Set bucket v)
-                    (assoc! (or values-by-attr (transient {})) a bucket))
-                  values-by-attr)))
-       {:eids   (persistent! eids)
-        :attrs  (persistent! attrs)
-        :values (or values #{})
-        :values-by-attr
-        (if values-by-attr
-          (persistent! values-by-attr)
-          {})}))))
 
 (defn- full-index-value-match?
   [db ^Datom low]
   (let [schema (-schema db)]
     (or (cd/custom-type? (:db/valueType (schema (.-a low))))
         (b/giant? (idx/datom->indexable schema low false)))))
-
-(defn- tx-affects-pattern?
-  [{:keys [eids attrs values values-by-attr]} e a v]
-  (and (or (nil? e) (contains? eids e))
-       (or (nil? a) (contains? attrs a))
-       (or (nil? v)
-           (let [vs (if (nil? a) values (get values-by-attr a #{}))]
-             ;; Stored datoms decode fresh arrays, so identity-based set
-             ;; membership cannot invalidate a cached byte-value lookup.
-             (if (bytes? v)
-               (boolean (some #(d/value-equal? v %) vs))
-               (contains? vs v))))))
-
-(defn- unresolved-entid? [x] (or (qu/lookup-ref? x) (keyword? x)))
 
 (defn runtime-opts [x] (or (:runtime-opts (meta x)) {}))
 
@@ -682,320 +308,11 @@
   (when-some [registry (udf-registry x)]
     [(System/identityHashCode registry) (udf/generation registry)]))
 
-(defn- unresolved-pattern?
-  [e v]
-  (or (unresolved-entid? e)
-      (unresolved-entid? v)))
-
-(defn- index-components->pattern
-  [index c1 c2 c3]
-  (case index
-    :eav [c1 c2 c3]
-    :ave [c3 c1 c2]
-    nil))
-
-(defn- tx-affects-attrs-v?
-  [{:keys [attrs]} attrs-v]
-  (boolean
-    (some
-      (fn [av]
-        (if (sequential? av)
-          (contains? attrs (first av))
-          (contains? attrs av)))
-      attrs-v)))
-
-(defn- exact-cache-value?
-  "Whether an exact pattern value can own a value-level dependency bucket.
-   Immutable values have stable equality and hashing; ranges, lookup refs and
-   mutable containers stay on their broader attribute bucket."
-  [v]
-  (or (string? v)
-      (number? v)
-      (boolean? v)
-      (symbol? v)
-      (uuid? v)
-      (and (vector? v) (every? exact-cache-value? v))))
-
-(defn- pattern-cache-dependencies
-  ([e a v] (pattern-cache-dependencies e a v true))
-  ([e a v exact?]
-   (let [unresolved? (unresolved-pattern? e v)
-         value-bucket? (and (not unresolved?) (nil? e) exact? (some? a)
-                            (exact-cache-value? v))
-         deps (cond
-                unresolved? [::all]
-                (some? e) [[::entity e]]
-                value-bucket? [[::attribute-value a v]]
-                (some? a) [[::attribute a]]
-                :else [::all])]
-     ;; These tokens describe precise-filter requirements, not candidates.
-     ;; Entity and mutable-value buckets also need values for exact matching.
-     (if (and exact? (not unresolved?) (some? v))
-       (if (some? a)
-         (if value-bucket?
-           deps
-           (conj deps [::value-filter a nil]))
-         (conj deps ::all-values))
-       deps))))
-
-(defn- cache-key-dependencies
-  "Candidate buckets, computed once when a key enters the LRU. Exact immutable
-  patterns bucket by attribute and value; ranges, unresolved patterns and
-  mutable values stay on their coarser attribute/entity/all bucket. Exact
-  invalidation still checks the key. Fixed-entity native ranges use the entity
-  index locally; remote range invalidation and broader ranges stay conservative."
-  [k]
-  (if (and (vector? k) (keyword? (first k)))
-    (case (first k)
-      (:search :search-tuples :first :count)
-      (let [[_ e a v] k] (pattern-cache-dependencies e a v))
-
-      (:populated? :datoms)
-      (let [[_ index c1 c2 c3] k]
-        (if-some [[e a v] (index-components->pattern index c1 c2 c3)]
-          (pattern-cache-dependencies e a v)
-          [::all]))
-
-      ;; Seek ranges start at the given components; any later value for the
-      ;; attribute can enter the window, so they stay attribute-wide.
-      (:seek :rseek)
-      (let [[_ index c1 c2 c3] k]
-        (if-some [[e a v] (index-components->pattern index c1 c2 c3)]
-          (pattern-cache-dependencies e a v false)
-          [::all]))
-
-      :e-datoms
-      (pattern-cache-dependencies (get k 1) nil nil)
-
-      :av-datoms
-      (pattern-cache-dependencies nil (get k 1) (get k 2))
-
-      :range-datoms
-      (let [[_ index low high] k]
-        (if (and (#{:eav :ave} index)
-                 (instance? Datom low) (instance? Datom high)
-                 (= (.-e ^Datom low) (.-e ^Datom high)))
-          [::native-range [::entity (.-e ^Datom low)]]
-          [::all]))
-
-      (:init-tuples :sample-init-tuples :e-sample :default-ratio :cardinality
-       :string-cache-capacity)
-      [[::attribute (get k 1)]]
-
-      (:val-eq-scan-e :val-eq-filter-e)
-      [[::attribute (get k 3)]]
-
-      :eav-scan-v
-      (mapv (fn [av] [::attribute (if (sequential? av) (first av) av)])
-            (get k 3))
-
-      :query-result
-      (let [deps (get k 1)]
-        (if (and (map? deps) (not (:all? deps)))
-          (mapv (fn [a] [::attribute a]) (:attrs deps))
-          [::all]))
-
-      [::all])
-    [::all]))
-
-(defn- cache-invalidation-dependencies
-  [{:keys [eids attrs values-by-attr]} local?]
-  (let [deps (reduce
-               (fn [deps e] (conj! deps [::entity e]))
-               (transient (if local? [::all] [::all ::native-range])) eids)
-        deps (reduce
-               (fn [deps a] (conj! deps [::attribute a]))
-               deps attrs)]
-    (persistent!
-      (reduce-kv
-        (fn [deps a vs]
-          (reduce
-            (fn [deps v]
-              (if (exact-cache-value? v)
-                (conj! deps [::attribute-value a v])
-                deps)) deps vs))
-        deps values-by-attr))))
-
-(defn- tx-affects-cache-key?
-  [touches k]
-  (if (and (vector? k) (keyword? (first k)))
-    (let [{:keys [attrs]} touches
-          tag             (first k)]
-      (case tag
-        :init-tuples
-        (let [[_ a] k]
-          (contains? attrs a))
-
-        :sample-init-tuples
-        (let [[_ a] k]
-          (contains? attrs a))
-
-        :e-sample
-        (let [[_ a] k]
-          (contains? attrs a))
-
-        :default-ratio
-        (let [[_ a] k]
-          (contains? attrs a))
-
-        :eav-scan-v
-        (let [[_ _ _ attrs-v] k]
-          (tx-affects-attrs-v? touches attrs-v))
-
-        :val-eq-scan-e
-        (let [[_ _ _ a] k]
-          (contains? attrs a))
-
-        :val-eq-filter-e
-        (let [[_ _ _ a] k]
-          (contains? attrs a))
-
-        :search
-        (let [[_ e a v] k]
-          (or (unresolved-pattern? e v)
-              (tx-affects-pattern? touches e a v)))
-
-        :search-tuples
-        (let [[_ e a v] k]
-          (or (unresolved-pattern? e v)
-              (tx-affects-pattern? touches e a v)))
-
-        :first
-        (let [[_ e a v] k]
-          (or (unresolved-pattern? e v)
-              (tx-affects-pattern? touches e a v)))
-
-        :count
-        (let [[_ e a v] k]
-          (or (unresolved-pattern? e v)
-              (tx-affects-pattern? touches e a v)))
-
-        :populated?
-        (let [[_ index c1 c2 c3] k]
-          (if-some [[e a v] (index-components->pattern index c1 c2 c3)]
-            (or (unresolved-pattern? e v)
-                (tx-affects-pattern? touches e a v))
-            true))
-
-        :datoms
-        (let [[_ index c1 c2 c3] k]
-          (if-some [[e a v] (index-components->pattern index c1 c2 c3)]
-            (or (unresolved-pattern? e v)
-                (tx-affects-pattern? touches e a v))
-            true))
-
-        :e-datoms
-        (let [[_ e] k]
-          (or (unresolved-entid? e)
-              (tx-affects-pattern? touches e nil nil)))
-
-        :av-datoms
-        (let [[_ a v] k]
-          (or (unresolved-entid? v)
-              (tx-affects-pattern? touches nil a v)))
-
-        :range-datoms
-        true
-
-        :seek
-        (let [[_ index c1 c2 c3] k]
-          (if-some [[_ a _] (index-components->pattern index c1 c2 c3)]
-            (let [[e* _ v*] (index-components->pattern index c1 c2 c3)]
-              (or (unresolved-pattern? e* v*)
-                  (tx-affects-pattern? touches e* a nil)))
-            true))
-
-        :rseek
-        (let [[_ index c1 c2 c3] k]
-          (if-some [[_ a _] (index-components->pattern index c1 c2 c3)]
-            (let [[e* _ v*] (index-components->pattern index c1 c2 c3)]
-              (or (unresolved-pattern? e* v*)
-                  (tx-affects-pattern? touches e* a nil)))
-            true))
-
-        (:cardinality :string-cache-capacity)
-        (let [[_ a] k]
-          (contains? attrs a))
-
-        (:index-range :index-range-size)
-        (let [[_ a start end] k]
-          (or (unresolved-pattern? nil start)
-              (unresolved-pattern? nil end)
-              (contains? attrs a)))
-
-        :query-result
-        (let [[_ deps] k]
-          (if (map? deps)
-            (or (:all? deps)
-                (boolean (some attrs (:attrs deps))))
-            true))
-
-        true))
-    true))
-
-(defn- remove-affected-cache-entries!
-  [store ^LRUCache cache touches tx-data]
-  (let [ranges (delay (range-cache/context
-                        (when (instance? Store store) (schema store)) tx-data))]
-    (doseq [k     (.candidateKeys cache (cache-invalidation-dependencies
-                                          touches (instance? Store store)))
-            :let  [pattern (cache-key-pattern k)]
-            :when (if (and (instance? Store store)
-                           (range-cache/range-key? pattern))
-                    (range-cache/affected? @ranges pattern)
-                    (tx-affects-cache-key? touches pattern))]
-      (.remove cache k))))
-
-(defn- invalidate-cache
-  ([store tx-data target]
-   (invalidate-cache store tx-data target nil))
-  ([store tx-data target remote-max-tx]
-   (invalidate-cache store tx-data target remote-max-tx nil))
-  ([store tx-data target remote-max-tx datom-count]
-   (if-some [^LRUCache cache (.get ^ConcurrentHashMap caches (dir store))]
-     (do
-       (if (remote-store? store)
-         ;; Reports omit other clients' commits and in-flight remote reads.
-         (locking cache
-           (.beginInvalidation cache (long (or target 0)))
-           (.clear cache))
-         (if (if (some? datom-count) (pos? (long datom-count)) (seq tx-data))
-           (locking cache
-             (.beginInvalidation cache (long (or target 0)))
-             (when-not (.isEmpty cache)
-               ;; Bound invalidation work for bulk writes. Counted requests and
-               ;; grouped metadata decide this without scanning their datoms.
-               (let [limit (max 4096 (* 8 (long (.capacity cache))))
-                     n     (or datom-count
-                               (when (instance? Collection tx-data)
-                                 (.size ^Collection tx-data))
-                               (bounded-count limit tx-data))]
-                 (if (or (nil? tx-data) (>= (long n) limit))
-                   (.clear cache)
-                   (let [touches (tx-touch-summary tx-data cache)]
-                     (remove-affected-cache-entries!
-                       store cache touches tx-data))))))
-           (.setTarget cache (long (or target 0)))))
-       (mark-remote-cache-max-tx! store remote-max-tx))
-     (refresh-cache store target remote-max-tx))))
-
-(defn- invalidate-remote-cache!
-  "Discard results after an uncertain write without fetching remote metadata."
-  [store]
-  (let [cache-dir (dir store)]
-    (when-let [^LRUCache cache (.get ^ConcurrentHashMap caches cache-dir)]
-      (locking cache
-        ;; Even an empty cache may have readers awaiting pre-commit responses.
-        ;; Preserve the target until the next successful metadata refresh.
-        (.beginInvalidation cache (.target cache))
-        (.clear cache)))
-    (.remove ^ConcurrentHashMap remote-cache-check-ms cache-dir)))
-
 (defn ^:no-doc make-write-group
   "Create a group after disabling its read cache. Empty disabled caches cannot
   admit entries, so only pending resolver work needs request datom vectors."
   [^Store store]
-  (let [^LRUCache cache (.get ^ConcurrentHashMap caches (dir store))
+  (let [^LRUCache cache (cache/cache-for-store store)
         retain?         (if cache
                           (locking cache
                             (not (and (.isDisabled cache) (.isEmpty cache))))
@@ -1007,7 +324,7 @@
   [store ^WriteGroup group]
   (let [^longs metadata (.-metadata group)]
     (when-not (neg? (aget metadata 0))
-      (invalidate-cache
+      (cache/invalidate-cache
         store (when (.-retain-cache-datoms? group)
                 (eduction cat (.-datom-batches group)))
         (aget metadata 1) nil (aget metadata 2)))))
@@ -1026,108 +343,9 @@
         {:result   result
          :changed? (pos? (aget ^longs (.-metadata group) 2))}))))
 
-(defn- tx-cache-empty?
-  [db]
-  (let [^TreeSortedSet eavt (:eavt db)
-        ^TreeSortedSet avet (:avet db)]
-    (and (or (nil? eavt) (.isEmpty eavt))
-         (or (nil? avet) (.isEmpty avet)))))
-
-(defn- tx-cache-active?
-  [db]
-  (and (not (tx-cache-empty? db))
-       (or (and (some? txcommon/*resolver-index*)
-                (identical? txcommon/*resolver-index* (:eavt db)))
-           (> (long (:max-tx db)) (long (or (max-tx (:store db)) 0))))))
-
 (defn ^:no-doc pending-tx-cache?
   [db]
-  (tx-cache-active? db))
-
-(defn- tx-cache-e-datoms
-  [db e]
-  (filter #(= e (.-e ^Datom %)) (:eavt db)))
-
-(defn- cmp-attrs-by-aid
-  [schema a b]
-  (let [aid-a (:db/aid (schema a))
-        aid-b (:db/aid (schema b))]
-    (if (and aid-a aid-b)
-      (Long/compare (long aid-a) (long aid-b))
-      (d/nil-cmp a b))))
-
-(defn- cmp-datoms-eavt-schema
-  [schema value-cmp ^Datom d1 ^Datom d2]
-  (u/combine-cmp
-    (Long/compare (.-e d1) (.-e d2))
-    (cmp-attrs-by-aid schema (.-a d1) (.-a d2))
-    (value-cmp (.-a d1) (.-v d1) (.-v d2))
-    (Long/compare (d/datom-tx d1) (d/datom-tx d2))))
-
-(defn- cmp-datoms-avet-schema
-  [schema value-cmp ^Datom d1 ^Datom d2]
-  (u/combine-cmp
-    (cmp-attrs-by-aid schema (.-a d1) (.-a d2))
-    (value-cmp (.-a d1) (.-v d1) (.-v d2))
-    (Long/compare (.-e d1) (.-e d2))
-    (Long/compare (d/datom-tx d1) (d/datom-tx d2))))
-
-(defn- tx-cache-index-comparator
-  [db index]
-  (let [schema (-schema db)
-        store (:store db)
-        kv (when (instance? Store store) (.-lmdb ^Store store))
-        value-cmp (cd/value-comparator kv (constantly schema))]
-    (case index
-      :eav #(cmp-datoms-eavt-schema schema value-cmp %1 %2)
-      :ave #(cmp-datoms-avet-schema schema value-cmp %1 %2)
-      nil)))
-
-(defn- tx-cache-range-datoms
-  [db index start-datom end-datom]
-  (let [store (:store db)
-        kv (when (instance? Store store) (.-lmdb ^Store store))]
-    (filter (idx/datom-range-predicate kv (-schema db) start-datom end-datom)
-            (case index :eav (:eavt db) :ave (:avet db) nil))))
-
-(defn- merge-tx-cache-datoms
-  [db index base cached]
-  (let [cached    (vec cached)
-        additions (filter d/datom-added cached)]
-    (sort (tx-cache-index-comparator db index)
-          ;; Either pending polarity replaces the native E/A/V. Re-adding a
-          ;; native value must not publish both its stored and virtual datoms.
-          (concat (txcommon/visible-stored db base)
-                  additions))))
-
-(defn- with-tx-cache-range
-  [db index start-datom end-datom base]
-  (if-not (tx-cache-active? db)
-    base
-    (if-let [cached (seq (tx-cache-range-datoms db index start-datom end-datom))]
-      (merge-tx-cache-datoms db index base cached)
-      base)))
-
-(defn- with-tx-cache-e-datoms
-  [db e base]
-  (if-not (tx-cache-active? db)
-    base
-    (let [cached (tx-cache-e-datoms db e)]
-      (if (seq cached)
-        (merge-tx-cache-datoms db :eav base cached)
-        base))))
-
-(defn- with-tx-cache-search
-  [db [e a v] base]
-  (if-not (tx-cache-active? db)
-    base
-    (let [value? (when (some? v) (s/vpred v))
-          cached (filter (fn [^Datom datom]
-                           (and (or (nil? e) (= e (.-e datom)))
-                                (or (nil? a) (= a (.-a datom)))
-                                (or (nil? value?) (value? (.-v datom)))))
-                         (:eavt db))]
-      (merge-tx-cache-datoms db :eav base cached))))
+  (overlay/tx-cache-active? db))
 
 (defn- content-search?
   [store attr value]
@@ -1302,7 +520,7 @@
     [db pattern]
     (let [[e a v _] pattern]
       (when (nil? e) (vld/validate-indexed-attr (schema store) a))
-      (with-tx-cache-search
+      (overlay/with-tx-cache-search
         db pattern
         (wrap-cache
           store [:search e a v]
@@ -1355,7 +573,7 @@
 
   (-first
     [db pattern]
-    (if (tx-cache-active? db)
+    (if (overlay/tx-cache-active? db)
       (first (-search db pattern))
       (let [[e a v _] pattern]
         (when (nil? e) (vld/validate-indexed-attr (schema store) a))
@@ -1385,7 +603,7 @@
     (.-count db pattern nil))
   (-count
     [db pattern cap]
-    (if (tx-cache-active? db)
+    (if (overlay/tx-cache-active? db)
       (if cap
         (bounded-count cap (-search db pattern))
         (count (-search db pattern)))
@@ -1413,7 +631,7 @@
   IIndexAccess
   (-populated?
     [db index c1 c2 c3]
-    (if (tx-cache-active? db)
+    (if (overlay/tx-cache-active? db)
       (boolean (seq (-datoms db index c1 c2 c3)))
       (wrap-cache
         store [:populated? index c1 c2 c3]
@@ -1433,14 +651,14 @@
   (-datoms
     [db index c1 c2 c3]
     (let [native (stored-datoms db store index c1 c2 c3)]
-      (if (tx-cache-active? db)
-        (with-tx-cache-range db index
+      (if (overlay/tx-cache-active? db)
+        (overlay/with-tx-cache-range db index
           (components->pattern db index c1 c2 c3 e0 v0)
           (components->pattern db index c1 c2 c3 emax vmax) native)
         native)))
   (-datoms
     [db index c1 c2 c3 n]
-    (if (tx-cache-active? db)
+    (if (overlay/tx-cache-active? db)
       (take n (-datoms db index c1 c2 c3))
       (wrap-cache
         store [:datoms index c1 c2 c3 n]
@@ -1454,30 +672,30 @@
 
   (-e-datoms
     [db e]
-    (if (tx-cache-empty? db)
+    (if (overlay/tx-cache-empty? db)
       (wrap-cache store [:e-datoms e] (e-datoms store e))
-      (with-tx-cache-e-datoms db e (e-datoms store e))))
+      (overlay/with-tx-cache-e-datoms db e (e-datoms store e))))
 
   (-av-datoms
     [db attr v]
     (vld/validate-indexed-attr (schema store) attr)
-    (with-tx-cache-search db [nil attr v]
+    (overlay/with-tx-cache-search db [nil attr v]
       (wrap-cache store [:av-datoms attr v] (av-datoms store attr v))))
 
   (-range-datoms
     [db index start-datom end-datom]
-    (if (tx-cache-empty? db)
+    (if (overlay/tx-cache-empty? db)
       (wrap-cache
         store [:range-datoms index start-datom end-datom]
         (slice store index start-datom end-datom))
-      (with-tx-cache-range
+      (overlay/with-tx-cache-range
         db index start-datom end-datom
         (slice store index start-datom end-datom))))
 
   (-seek-datoms
     [db index c1 c2 c3]
-    (if (tx-cache-active? db)
-      (with-tx-cache-range
+    (if (overlay/tx-cache-active? db)
+      (overlay/with-tx-cache-range
         db index (components->pattern db index c1 c2 c3 e0 v0)
         (components->end-datom db index c1 c2 c3 emax vmax)
         (slice store index (components->pattern db index c1 c2 c3 e0 v0)
@@ -1489,7 +707,7 @@
                (components->end-datom db index c1 c2 c3 emax vmax)))))
   (-seek-datoms
     [db index c1 c2 c3 n]
-    (if (tx-cache-active? db)
+    (if (overlay/tx-cache-active? db)
       (take n (-seek-datoms db index c1 c2 c3))
       (wrap-cache
         store [:seek index c1 c2 c3 n]
@@ -1500,9 +718,9 @@
 
   (-rseek-datoms
     [db index c1 c2 c3]
-    (if (tx-cache-active? db)
+    (if (overlay/tx-cache-active? db)
       (reverse
-        (with-tx-cache-range
+        (overlay/with-tx-cache-range
           db index (components->end-datom db index c1 c2 c3 e0 v0)
           (components->pattern db index c1 c2 c3 emax vmax)
           (slice store index (components->end-datom db index c1 c2 c3 e0 v0)
@@ -1514,7 +732,7 @@
                 (components->end-datom db index c1 c2 c3 e0 v0)))))
   (-rseek-datoms
     [db index c1 c2 c3 n]
-    (if (tx-cache-active? db)
+    (if (overlay/tx-cache-active? db)
       (take n (-rseek-datoms db index c1 c2 c3))
       (wrap-cache
         store [:rseek index c1 c2 c3 n]
@@ -1532,8 +750,8 @@
   (-index-range
     [db attr start end]
     (vld/validate-indexed-attr (schema store) attr)
-    (if (tx-cache-active? db)
-      (with-tx-cache-range db :ave
+    (if (overlay/tx-cache-active? db)
+      (overlay/with-tx-cache-range db :ave
         (resolve-datom db nil attr start e0 v0)
         (resolve-datom db nil attr end emax vmax)
         (slice store :ave (resolve-datom db nil attr start e0 v0)
@@ -1578,27 +796,6 @@
 ;;            :max-eid       max-eid
 ;;            :max-tx        max-tx}))))
 
-(defn- refresh-remote-cache!
-  [store]
-  (let [cache (.get ^ConcurrentHashMap caches (dir store))]
-    (when (should-check-remote-cache? store cache)
-      (let [{:keys [last-modified max-tx schema-revision]}
-            (i/db-info store)
-            target        (long (or last-modified 0))
-            cached-max-tx (cached-remote-cache-max-tx store)]
-        (if (or (nil? cache)
-                (remote-schema-changed? store schema-revision)
-                (< ^long (.target ^LRUCache cache) ^long target)
-                (and (some? max-tx)
-                     (some? cached-max-tx)
-                     (< (long cached-max-tx)
-                        (long max-tx))))
-          (refresh-cache store target max-tx)
-          (do
-            (mark-remote-cache-max-tx! store max-tx)
-            (mark-remote-cache-check! store)))
-        (mark-remote-schema-revision! store schema-revision)))))
-
 (defn db?
   "Check if x is an instance of DB.
   For remote DBs, refresh the local cache when the server reports newer state.
@@ -1607,7 +804,7 @@
   (when (-searchable? x)
     (let [store (.-store ^DB x)]
       (when (remote-store? store)
-        (refresh-remote-cache! store)))
+        (cache/refresh-remote-cache! store)))
     true))
 
 (defn search-datoms [db e a v] (-search db [e a v]))
@@ -1654,12 +851,6 @@
     [(dissoc opts :runtime-opts) (:runtime-opts opts)]
     [opts nil]))
 
-(defn- open-store
-  [dir schema opts]
-  (if (u/dtlv-uri? dir)
-    (i/open-remote-store dir schema opts)
-    (s/open dir schema opts)))
-
 (defn- custom-tx-datom-comparator
   [store index schema-fn resolver-kv]
   (let [kv        (when (instance? Store store) (.-lmdb ^Store store))
@@ -1682,7 +873,6 @@
                    (value-cmp (.-a x) (.-v x) (.-v y))
                    (Long/compare (.-e x) (.-e y))
                    (Long/compare (d/datom-tx x) (d/datom-tx y))))))))))
-
 
 (deftype ^:private TxDatomComparator
     [store index schema-fn resolver-kv ordinary ^:volatile-mutable state]
@@ -1760,7 +950,7 @@
               (.-pull-readers previous)
               (LRUCache. 64))})]
      (swap! dbs assoc (db-name store) db)
-     (ensure-cache
+     (cache/ensure-cache
        store (if info (:last-modified info) (last-modified store))
        (when info (:max-tx info))
        (when info (:schema-revision info)))
@@ -1818,45 +1008,16 @@
    {:pre [(or (nil? schema) (map? schema))]}
    (vld/validate-schema-update schema)
    (let [[_ runtime-opts] (split-runtime-opts opts)]
-     (cond-> (new-db (open-store dir schema opts))
+     (cond-> (new-db (store/open-store dir schema opts))
        (some? runtime-opts) (with-runtime-opts runtime-opts)))))
 
 (def coerce-inst prepare/coerce-inst)
 
 (def coerce-uuid prepare/coerce-uuid)
 
-(defn- correct-datom
-  [store ^Datom datom]
-  (prepare/correct-datom store datom))
-
-(defn- pour
-  [store datoms]
-  (let [batch-size (long c/*fill-db-batch-size*)]
-    (when-not (<= 1 batch-size Integer/MAX_VALUE)
-      (raise "Invalid fill-db batch size" {:batch-size batch-size}))
-    (let [;; Remote schema/options are RPCs: fetch them once per load, not
-          ;; twice for every datom.
-          correct (if (remote-store? store)
-                    (let [store-opts (opts store)
-                          schema     (schema store)]
-                      (fn [^Datom datom]
-                        (prepare/correct-datom*
-                          datom
-                          (prepare/correct-value-with-props
-                            store-opts (schema (.-a datom))
-                            (.-a datom) (.-v datom)))))
-                    #(correct-datom store %))
-          ;; Allocate backing storage only as datoms arrive.
-          ^FastList batch (FastList.)]
-      (doseq [datom datoms]
-        ;; Check each element here so lazy input is not walked before loading.
-        (vld/validate-datom datom)
-        (.add batch (correct datom))
-        (when (= batch-size (.size batch))
-          (load-datoms store batch)
-          (.clear batch)))
-      (when-not (.isEmpty batch)
-        (load-datoms store batch)))))
+;; The sibling bulk-loading suite exercises this bounded loader directly.
+#_{:clj-kondo/ignore [:unused-private-var]}
+(def ^:private pour store/pour)
 
 (defn close-db [^DB db]
   (let [store ^IStore (.-store db)]
@@ -1895,38 +1056,6 @@
     (local-store db :wait-for-secondary-index)
     opts)))
 
-(defn- quick-fill-local
-  [^Store store datoms]
-  (let [lmdb (.-lmdb store)]
-    ;; Own the shared writer before taking either settings snapshot. Another
-    ;; load must not save temporary WAL/:nosync values as its restore target.
-    ;; The existing guard also keeps runtime administration in lock order.
-    (kvtx/with-runtime-txlog-rollback
-      lmdb
-      (fn []
-        (let [flags   (get-env-flags lmdb)
-              nosync? (:nosync flags)
-              loaded  (volatile! nil)]
-          (set-env-flags lmdb #{:nosync} true)
-          (try
-            (binding [c/*ordered-datom-writes?* true]
-              (l/with-transaction-kv [writer lmdb]
-                (let [tx-store (s/transfer store writer)]
-                  (pour tx-store datoms)
-                  (vreset! loaded tx-store))))
-            (finally
-              (when-not nosync? (set-env-flags lmdb #{:nosync} false))))
-          (sync lmdb)
-          (s/transfer @loaded lmdb))))))
-
-(defn- quick-fill
-  [store datoms]
-  (if (remote-store? store)
-    ;; Each bounded batch uses the server's regular write path, preserving
-    ;; its WAL/HA settings. Large batches use the copy-in wire protocol.
-    (do (pour store datoms) store)
-    (quick-fill-local store datoms)))
-
 (defn init-db
   ([datoms] (init-db datoms nil nil nil))
   ([datoms dir] (init-db datoms dir nil nil))
@@ -1935,28 +1064,9 @@
    {:pre [(or (nil? schema) (map? schema))]}
    (vld/validate-schema-update schema)
    (let [[_ runtime-opts] (split-runtime-opts opts)
-         store            (open-store dir schema opts)]
+         store            (store/open-store dir schema opts)]
      (try
-       (let [loaded-store
-             (if (remote-store? store)
-               (do
-                 (locking (l/write-txn store)
-                   ;; Map growth discards earlier batches in the native
-                   ;; transaction. Abort and replay the entire import.
-                   (u/repeat-try-catch c/+in-tx-overflow-times+ l/resized?
-                     (let [tx-store (i/open-transact store)]
-                       (try
-                         (pour tx-store datoms)
-                         (i/close-transact store)
-                         (catch Throwable failure
-                           (try
-                             (i/abort-transact store)
-                             (catch Throwable abort-error
-                               (when-not (identical? failure abort-error)
-                                 (.addSuppressed failure abort-error))))
-                           (throw failure))))))
-                 store)
-               (quick-fill store datoms))]
+       (let [loaded-store (store/load-initial-datoms! store datoms)]
          (cond-> (new-db loaded-store)
            (some? runtime-opts) (with-runtime-opts runtime-opts)))
        (catch Throwable failure
@@ -1973,7 +1083,7 @@
   [db datoms]
   (let [store (.-store ^DB db)]
     (try
-      (let [loaded-store (quick-fill store datoms)
+      (let [loaded-store (store/quick-fill store datoms)
             target (last-modified loaded-store)]
         (when (instance? Store loaded-store)
           (s/mark-state-current! ^Store loaded-store target))
@@ -1984,12 +1094,7 @@
           ;; Earlier remote batches can commit before a later batch fails.
           ;; Clear without RPCs so cleanup preserves the original failure,
           ;; and prevent pre-import readers from repopulating this cache.
-          (let [cache-key (dir store)]
-            (when-let [^LRUCache cache (.get ^ConcurrentHashMap caches cache-key)]
-              (locking cache
-                (.beginInvalidation cache (.target cache))
-                (.clear cache)))
-            (.remove ^ConcurrentHashMap remote-cache-check-ms cache-key)))
+          (cache/invalidate-remote-cache! store))
         (throw failure)))))
 
 ;; ----------------------------------------------------------------------------
@@ -2265,14 +1370,14 @@
                    ;; collections before retaining their pending history.
                    (.add ^FastList (.-datom-batches group)
                          (if (vector? tx-data) tx-data (vec tx-data))))))
-             (invalidate-cache store tx-data modified-ms))
+             (cache/invalidate-cache store tx-data modified-ms))
            db)
          (do
            (load-datoms store tx-data)
            (when ensures
              (run-report-ensures! (transfer (:db-after report) store)
                                   report))
-           (invalidate-cache store tx-data (last-modified store))
+           (cache/invalidate-cache store tx-data (last-modified store))
            db))))))
 
 (defn- remote-tx-result
@@ -2317,7 +1422,8 @@
    The caller invokes this after opening its LMDB write transaction, so all
    probes share that transaction and no concurrent insert can race the check."
   [db prepared]
-  (txexec/blind-unique-values-absent? db (:unique-avs prepared)))
+  (txexec/blind-unique-values-absent?
+    db (:unique-avs prepared) (::txcompile/unique-av-proof prepared)))
 
 (defn ^:no-doc blind-local-tx-valid?
   [^DB db prepared]
@@ -2325,7 +1431,8 @@
     (and (identical? :blind (:strategy prepared))
          (identical? (:schema (:ctx prepared)) (schema store))
          (identical? (:opts (:ctx prepared)) (opts store))
-         (txcompile/blind-unique-avs-distinct? (:unique-avs prepared)))))
+         (txcompile/blind-unique-avs-distinct?
+           (:unique-avs prepared) (::txcompile/unique-av-proof prepared)))))
 
 (defn ^:no-doc stamp-blind-local-upsert-tx
   "Reuse a collided blind batch's normalized scalar values. Independent maps
@@ -2334,18 +1441,18 @@
   [^DB db prepared tx-meta]
   (let [^FastList entities     (:entries prepared)
         bound?                 (::bound-operands? prepared)
-        ^FastList identity-avs (when (:independent-identity-upserts? prepared)
+        identity-avs           (when (:independent-identity-upserts? prepared)
                                  (:unique-avs prepared))]
     (when (and (not (:auto-entity-time? prepared))
                (not (:has-many? prepared))
                (:has-unique? prepared)
-               (= (.size entities) (.size ^FastList (:unique-avs prepared)))
+               (= (.size entities) (.size ^List (:unique-avs prepared)))
                (or bound? identity-avs)
                (blind-local-tx-valid? db prepared))
       (when-let [report (txexec/execute-blind-upserts
                           (->TxReport db db [] {} tx-meta) entities
                           identity-avs (:schema (:ctx prepared))
-                          (:identity-upsert-reads prepared))]
+                          (:identity-upsert-reads prepared) (::txcompile/unique-av-proof prepared))]
         (when *tx-compiler-observer*
           (*tx-compiler-observer* :execute-blind-upsert prepared))
         report))))
@@ -2909,7 +2016,7 @@
             info    (resolved-remote-db-info
                       store db (or db-info {}) max-eid simulated?)]
         (when-not simulated?
-          (invalidate-cache store tx-data (:last-modified info) (:max-tx info)))
+          (cache/invalidate-cache store tx-data (:last-modified info) (:max-tx info)))
         (cond->
             (assoc initial-report
                    :db-after
@@ -2921,7 +2028,7 @@
           (seq new-attributes) (assoc :new-attributes new-attributes)
           simulated?           mark-simulated-tx-cache!))
       (catch Throwable e
-        (when-not simulated? (invalidate-remote-cache! store))
+        (when-not simulated? (cache/invalidate-remote-cache! store))
         (throw e)))))
 
 (defn transact-tx-data
@@ -2981,20 +2088,10 @@
             info (:db-info response)]
         (when-not (= :transacted (:result response))
           (raise "Invalid transaction acknowledgement" {:response response}))
-        ;; Without changed datoms we cannot selectively invalidate cached reads.
-        ;; Reuse the cache's capacity without an extra remote `opts` request, and
-        ;; advance its generation so pre-commit readers cannot repopulate it.
-        (if-some [^LRUCache cache (.get ^ConcurrentHashMap caches (dir store))]
-          (do
-            (locking cache
-              (.beginInvalidation cache (long (:last-modified info)))
-              (.clear cache))
-            (mark-remote-cache-max-tx! store (:max-tx info))
-            (mark-remote-cache-check! store))
-          (refresh-cache store (:last-modified info) (:max-tx info)))
+        (cache/invalidate-remote-ack! store info)
         (carry-runtime-opts (new-db store info db) db))
       (catch Throwable e
-        (invalidate-remote-cache! store)
+        (cache/invalidate-remote-cache! store)
         (throw e)))))
 
 (defn tx-data->simulated-report

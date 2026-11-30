@@ -4,6 +4,7 @@
             [datalevin.core :as d]
             [datalevin.datom :as datom]
             [datalevin.db :as db]
+            [datalevin.db.read-cache :as cache]
             [datalevin.interface :as i]
             [datalevin.native-value :as nv]
             [datalevin.test.core :refer [db-fixture]])
@@ -57,11 +58,11 @@
             (is (= [:stored] (read stored-pattern :unexpected)))
             (is (= [] (read missing-pattern :unexpected)))
             (is (= 2 @calls))
-            (#'db/invalidate-cache store [(datom/datom 1 :value stored)] 1 2)
+            (cache/invalidate-cache store [(datom/datom 1 :value stored)] 1 2)
             (is (= [:updated] (read stored-pattern [:updated])))
             (is (= [] (read missing-pattern [])))
             (is (<= 3 @calls 4))
-            (#'db/invalidate-cache store [(datom/datom 1 :value missing)] 1 3)
+            (cache/invalidate-cache store [(datom/datom 1 :value missing)] 1 3)
             (is (= [:created] (read missing-pattern [:created])))))))))
 
 (defrecord OpaqueValue [rank])
@@ -84,12 +85,12 @@
       (let [key #(db/index-cache-key store [:string-cache-capacity %])]
         (db/cache-put store (key :value) 3)
         (db/cache-put store (key :other) 4)
-        (#'db/invalidate-cache store [(datom/datom 1 :value "changed")] 1 2)
+        (cache/invalidate-cache store [(datom/datom 1 :value "changed")] 1 2)
         (is (nil? (db/cache-get store (key :value))))
         (is (= 4 (db/cache-get store (key :other))))
         ;; Exercise the dependency index after its first invalidation built it.
         (db/cache-put store (key :value) 2)
-        (#'db/invalidate-cache store [(datom/datom 2 :other "changed")] 2 3)
+        (cache/invalidate-cache store [(datom/datom 2 :other "changed")] 2 3)
         (is (= 2 (db/cache-get store (key :value))))
         (is (nil? (db/cache-get store (key :other))))))))
 
@@ -102,7 +103,7 @@
         (is (zero? (read)))
         (is (zero? (read)))
         (is (= 1 @calls))
-        (#'db/invalidate-cache store [(datom/datom 1 :value "changed")] 1 2)
+        (cache/invalidate-cache store [(datom/datom 1 :value "changed")] 1 2)
         (is (zero? (read)))
         (is (= 2 @calls))))))
 
@@ -126,10 +127,10 @@
                                  (db/index-cache-key store
                                                      [:datoms :ave :value (make-value) nil]))))
             (when indexed?
-              (#'db/invalidate-cache store [(datom/datom 2 :other 1)] 2 2))
+              (cache/invalidate-cache store [(datom/datom 2 :other 1)] 2 2))
             (mutate! input)
             (is (= [:stored] (db/cache-get store key)))
-            (#'db/invalidate-cache store [(datom/datom 1 :value (make-value))] 3 3)
+            (cache/invalidate-cache store [(datom/datom 1 :value (make-value))] 3 3)
             (restore! input)
             (is (nil? (db/cache-get store key)))
             (is (nil? (db/cache-get store
