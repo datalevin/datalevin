@@ -333,3 +333,44 @@
       (is (nil? (execute/execute-scalar-report prefix entries nil 7 true))))
     (is (empty? @reads))
     (is (= 6 (:max-tx database)))))
+
+(deftest wide-instruction-reads-share-a-projection-and-retain-operand-slots
+  (let [attrs (mapv #(keyword (str "a" %)) (range 10))
+        schema (zipmap attrs (map #(hash-map :db/aid %) (range)))
+        entries (vec (mapcat (fn [a b c] [[3 a 1] [1 b 2] [2 c 3]])
+                             (take 8 attrs) (reverse (take 8 attrs)) (drop 2 attrs)))
+        layouts (compile/scalar-update-entity-reads schema entries)
+        reads (atom [])
+        read-rows (fn [ids ^datalevin.db.tx.plan.ScalarEntityRead layout]
+                    (swap! reads conj [(set ids) (vec (.-names layout))])
+                    (vec ids))
+        rows (#'execute/reduce-projected-rows read-rows layouts #'execute/layout-attributes
+               identity (fn [out eid _ value] (assoc out eid value)) {})]
+    (is (= {1 1 2 2 3 3} rows))
+    (is (= #{[#{1 3} (vec (take 8 attrs))] [#{2} (vec (drop 2 attrs))]} (set @reads)))
+    (is (= 2 (count @reads)))
+    (doseq [[eid ^datalevin.db.tx.plan.ScalarEntityRead layout] layouts]
+      (is (= (mapv (fn [a] [eid a]) (.-names layout))
+             (mapv #(subvec (nth entries %) 0 2) (.-operand-slots layout)))))))
+
+(deftest pending-columns-share-residual-projections-and-skip-fully-covered-rows
+  (let [attrs (mapv #(keyword (str "a" %)) (range 8))
+        schema (zipmap attrs (map #(hash-map :db/aid %) (range)))
+        layout (compile/prepare-scalar-entity-read schema attrs)
+        full (zipmap attrs (repeat false))
+        partials {(attrs 0) false (attrs 2) nil}
+        pending {1 partials 2 partials 4 full}
+        reads (atom [])
+        stored (fn [ids ^datalevin.db.tx.plan.ScalarEntityRead layout]
+                 (let [names (vec (.-names layout))]
+                   (swap! reads conj [(vec ids) names])
+                   (is (= (mapv #(:db/aid (schema %)) names) (vec (.-aids layout))))
+                   (mapv #(zipmap names (repeat %)) ids)))
+        result (#'execute/read-overlay-rows stored [2 4 nil 3 1] layout
+                 (fn [eid _] (get pending eid)))]
+    (is (= #{[[2 1] (into [] (remove (set (keys partials))) attrs)] [[3] attrs]}
+           (set @reads)))
+    (is (= 2 (count @reads)))
+    (is (= [(merge (zipmap attrs (repeat 2)) partials) full nil
+            (zipmap attrs (repeat 3)) (merge (zipmap attrs (repeat 1)) partials)]
+           result))))

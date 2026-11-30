@@ -147,11 +147,6 @@
   ([m-or-state]
    (.orderedKeys ^LRUCache (:lru (ha-client-cache-state m-or-state)))))
 
-(defn- ha-client-cache-entry
-  [_cache-key future _now-ms]
-  {:future future
-   :last-used-ms (AtomicLong. 0)})
-
 (defn- pending-ha-client-cache-entry?
   [entry]
   (and entry
@@ -383,48 +378,42 @@
   ([uri db-name client-opts]
    (cached-ha-client nil uri db-name client-opts))
   ([m-or-state uri db-name client-opts]
-   (let [cache-state              (ha-client-cache-state m-or-state)
-         cache-key                (ha-client-cache-key uri client-opts)
-         ^ConcurrentHashMap cache (:cache cache-state)]
-     (maybe-prune-ha-client-cache! cache-state (hu/ha-now-ms) nil)
-     (let [pending-entry (ha-client-cache-entry
-                           cache-key (CompletableFuture.) (hu/ha-now-ms))
-           stale-entry-v (volatile! nil)
-           cache-entry
-           (.compute cache cache-key
-                     (reify BiFunction
-                       (apply [_ _ existing]
-                         (let [now-ms (hu/ha-now-ms)]
-                           (if (reusable-ha-client-cache-entry?
-                                 existing now-ms)
-                             (touch-ha-client-cache-entry!
-                               cache-state cache-key existing now-ms)
-                             (do
-                               (when existing
-                                 (vreset! stale-entry-v existing))
-                               (touch-ha-client-cache-entry!
-                                 cache-state cache-key
-                                 pending-entry now-ms)))))))
-           installer?    (identical? cache-entry pending-entry)]
-       (when-let [stale-entry @stale-entry-v]
-         (when-not (identical? stale-entry cache-entry)
-           (close-ha-client-cache-entry! stale-entry)))
-       (let [client
-             (if installer?
-               (let [^CompletableFuture future (:future pending-entry)]
-                 (try
-                   (let [client (open-ha-client uri db-name client-opts)]
-                     (.complete future client)
-                     client)
-                   (catch Throwable e
-                     (.remove cache cache-key pending-entry)
-                     (.remove ^LRUCache (:lru cache-state)
-                              cache-key)
-                     (.completeExceptionally future e)
-                     (throw e))))
-               (await-ha-client-cache-entry-client! cache-entry))]
-         (maybe-prune-ha-client-cache! cache-state (hu/ha-now-ms) cache-entry)
-         client)))))
+   (let [cache-state (ha-client-cache-state m-or-state)
+         cache-key   (ha-client-cache-key uri client-opts)
+         ^ConcurrentHashMap cache (:cache cache-state)
+         replaced    (volatile! ::reuse)
+         cache-entry
+         (.compute cache cache-key
+                   (reify BiFunction
+                     (apply [_ _ existing]
+                       (let [now-ms (hu/ha-now-ms)
+                             entry (if (reusable-ha-client-cache-entry? existing now-ms)
+                                     existing
+                                     (do (vreset! replaced existing)
+                                         {:future (CompletableFuture.)
+                                          :last-used-ms (AtomicLong. 0)}))]
+                         (touch-ha-client-cache-entry! cache-state cache-key entry now-ms)))))
+         pending? (pending-ha-client-cache-entry? cache-entry)]
+     (try
+       (if (identical? ::reuse @replaced)
+         (await-ha-client-cache-entry-client! cache-entry)
+         (let [^CompletableFuture future (:future cache-entry)]
+           (try
+             (when-let [stale @replaced]
+               (close-ha-client-cache-entry! stale))
+             (let [client (open-ha-client uri db-name client-opts)]
+               (.complete future client)
+               client)
+             (catch Throwable e
+               (.remove cache cache-key cache-entry)
+               (.remove ^LRUCache (:lru cache-state) cache-key)
+               (.completeExceptionally future e)
+               (throw e)))))
+       (finally
+         (maybe-prune-ha-client-cache!
+           cache-state
+           (if pending? (hu/ha-now-ms) (ha-client-cache-entry-last-used-ms cache-entry))
+           cache-entry))))))
 
 (defn- invalidate-cached-ha-client!
   ([uri client-opts client]

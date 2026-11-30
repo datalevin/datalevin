@@ -344,8 +344,8 @@
                           :ha-members (:ha-members m)}))))
 
 (defn- try-promote-with-cas
-  [deps db-name m authority db-identity observed-lease version now-ms lag-check]
-  (let [local-start-ms    now-ms
+  [deps db-name m authority db-identity observed-lease version lag-check]
+  (let [local-start-ms    (ha-now-ms deps)
         local-start-nanos (System/nanoTime)
         acquire
         (ctrl/try-acquire-lease
@@ -409,7 +409,7 @@
                             :leader-lag-input lag-input})
         (try-promote-with-cas
           deps db-name m authority db-identity observed-lease version
-          now-ms lag-check)))))
+          lag-check)))))
 
 (defn- maybe-promote-after-authority-observation
   [deps db-name m authority db-identity obs now-ms]
@@ -485,12 +485,11 @@
               m1               (dissoc m
                                        :ha-candidate-pre-cas-wait-until-ms
                                        :ha-candidate-pre-cas-observed-version
-                                       :ha-promotion-wait-before-cas-ms)
-              now-ms-2         (ha-now-ms deps)]
+                                       :ha-promotion-wait-before-cas-ms)]
           (if (= observed-version (:version current-obs))
             (maybe-promote-after-authority-observation
               deps db-name m1 (:ha-authority m1) (:ha-db-identity m1)
-              current-obs now-ms-2)
+              current-obs (ha-now-ms deps))
             restart-ha-candidate-promotion))))))
 
 (defn attempt-ha-candidate-promotion
@@ -517,15 +516,14 @@
 
       (false? (:ha-authority-read-ok? m))
       (fail-ha-candidate
-        m :authority-read-failed (auth/ha-authority-read-failure-details m))
+        m :authority-read-failed (auth/ha-authority-read-failure-details m now-ms))
 
       :else
-      (let [promotion-now-ms (ha-now-ms deps)]
-        (maybe-promote-after-authority-observation
-          deps db-name m (:ha-authority m) (:ha-db-identity m)
-          (auth/promotion-authority-observation
-            (:observe-authority-state-fn deps) m promotion-now-ms)
-          promotion-now-ms)))))
+      (maybe-promote-after-authority-observation
+        deps db-name m (:ha-authority m) (:ha-db-identity m)
+        (auth/promotion-authority-observation
+          (:observe-authority-state-fn deps) m now-ms)
+        now-ms))))
 
 (defn maybe-promote-ha-candidate
   [deps db-name m now-ms]
@@ -549,10 +547,10 @@
                                      :ha-candidate-pre-cas-wait-until-ms
                                      :ha-candidate-pre-cas-observed-version
                                      :ha-promotion-wait-before-cas-ms)
-                now-ms)
+                (ha-now-ms deps))
 
               :else
-              (attempt-ha-candidate-promotion deps db-name m now-ms)))))
+              (attempt-ha-candidate-promotion deps db-name m (ha-now-ms deps))))))
       (catch Exception e
         (fail-ha-candidate m :promotion-exception
                            {:message (ex-message e)})))))
@@ -566,6 +564,6 @@
         (let [m1 (maybe-clear-ha-rejoin-promotion-block deps m state-now-ms)
               m2 (maybe-enter-ha-candidate deps m1 state-now-ms)]
           (if (= :candidate (:ha-role m2))
-            (maybe-promote-ha-candidate deps db-name m2 (ha-now-ms deps))
+            (maybe-promote-ha-candidate deps db-name m2 state-now-ms)
             m2))))
     m))

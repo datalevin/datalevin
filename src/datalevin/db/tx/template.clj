@@ -488,7 +488,10 @@
       (and (seq blind-layouts) (every? some? blind-layouts))
       (assoc ::direct-blind-layout
              (if (apply = (map :identity-attr blind-layouts))
-               (first blind-layouts) {:identity-attr nil})))))
+               (assoc (first blind-layouts) :entity-reads
+                      (if (some :entity-read blind-layouts)
+                        (mapv :entity-read blind-layouts) []))
+               {:identity-attr nil})))))
 
 (defn input-rows
   "Validate only parameter structure. Values, including lazy/host objects,

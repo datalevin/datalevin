@@ -33,77 +33,127 @@
    [org.eclipse.collections.impl.set.sorted.mutable TreeSortedSet]
    [java.util Arrays HashSet]))
 
-(defn read-scalar-entity
-  [store eid ^ScalarEntityRead layout]
-  (first (s/select-entities
-           store [eid] (.-names layout) (.-aids layout)
-           false idx/avg-buffer->prepared-value)))
+(defn- select-scalar-rows
+  [store ids ^ScalarEntityRead layout]
+  (s/select-entities store ids (.-names layout) (.-aids layout)
+                     false idx/avg-buffer->prepared-value))
 
-(defn- read-scalar-update-entity
-  [db eid ^ScalarEntityRead layout]
-  (let [store (:store db)]
-    (if-let [^LongObjectHashMap pending (txcommon/scalar-pending-index)]
-      (if-let [^java.util.HashMap pending (.get pending (long eid))]
-        (let [^objects names (.-names layout)
-              ^longs aids    (.-aids layout)
-              n              (alength names)]
-          (loop [idx 0 values {} remaining []]
-            (if (< idx n)
-              (let [attr (aget names idx)]
-                (if-let [^Datom datom (.get pending attr)]
-                  (recur (unchecked-inc idx)
-                         (assoc values attr (when (d/datom-added datom)
-                                              (.-v datom)))
-                         remaining)
-                  (recur (unchecked-inc idx) values (conj remaining idx))))
-              (if (empty? values)
-                (read-scalar-entity store eid layout)
-                (merge
-                  (when (seq remaining)
-                    (first (s/select-entities
-                             store [eid]
-                             (object-array (map #(aget names %) remaining))
-                             (long-array (map #(aget aids %) remaining))
-                             false idx/avg-buffer->prepared-value)))
-                  values)))))
-        (read-scalar-entity store eid layout))
-      (if (txcommon/resolver-index-active? db)
-        (let [^TreeSortedSet eavt (:eavt db)
-              ^java.util.SortedSet pending
-              (.subSet eavt
-                       (datom eid nil nil c/tx0) (datom eid nil nil c/txmax))]
-          (if (.isEmpty pending)
-            (read-scalar-entity store eid layout)
-            (let [^objects names (.-names layout)
-                  ^longs aids    (.-aids layout)
-                  n              (alength names)]
-              (loop [idx 0 values {} remaining []]
-                (if (< idx n)
-                  (let [attr (aget names idx)
-                        ^java.util.SortedSet pending
-                        (.subSet eavt (datom eid attr nil c/tx0)
-                                 (datom eid attr nil c/txmax))]
-                    (if (.isEmpty pending)
-                      (recur (unchecked-inc idx) values (conj remaining idx))
-                      ;; Scalar attributes have at most one current addition.
-                      ;; Retractions alone mean absent, and never override an
-                      ;; addition regardless of index sort order. Seek only the
-                      ;; requested attributes, avoiding unrelated pending datoms.
-                      (recur (unchecked-inc idx)
-                             (assoc values attr
-                                    (:v (first (filter d/datom-added pending))))
-                             remaining)))
-                  (if (empty? values)
-                    (read-scalar-entity store eid layout)
-                    (merge
-                      (when (seq remaining)
-                        (first (s/select-entities
-                                 store [eid]
-                                 (object-array (map #(aget names %) remaining))
-                                 (long-array (map #(aget aids %) remaining))
-                                 false idx/avg-buffer->prepared-value)))
-                      values)))))))
-        (read-scalar-entity store eid layout)))))
+(defn read-scalar-entity
+  [store eid layout]
+  (first (select-scalar-rows store [eid] layout)))
+
+(defn- projection-overlay
+  "Return a reader for projected pending values when the active index has data.
+  A present key with a nil value denotes a pending retraction."
+  [db]
+  (if-let [^LongObjectHashMap index (txcommon/scalar-pending-index)]
+    (when-not (.isEmpty index)
+      (fn [eid names]
+        (when-let [^java.util.HashMap pending (.get index (long eid))]
+          (reduce (fn [values attr]
+                    (if-let [^Datom d (.get pending attr)]
+                      (assoc values attr (when (d/datom-added d) (.-v d)))
+                      values))
+                  nil names))))
+    (when (txcommon/resolver-index-active? db)
+      (let [^TreeSortedSet index (:eavt db)]
+        (when-not (.isEmpty index)
+          (fn [eid names]
+            (when-not (.isEmpty (.subSet index (datom eid nil nil c/tx0)
+                                         (datom eid nil nil c/txmax)))
+              (reduce (fn [values attr]
+                        (let [pending (.subSet index (datom eid attr nil c/tx0)
+                                               (datom eid attr nil c/txmax))]
+                          (if (.isEmpty pending) values
+                              (assoc values attr (:v (txcommon/first-added-datom pending))))))
+                      nil names))))))))
+
+(defn- read-overlay-rows
+  "Return rows aligned with ids. Share a cursor among rows needing the same
+  stored columns, and omit reads for columns supplied by the pending overlay."
+  [read-stored ids ^ScalarEntityRead layout overlay]
+  (let [^objects names (.-names layout)
+        ^longs aids (.-aids layout)
+        pending (mapv #(when % (overlay % names)) ids)]
+    (if-not (some some? pending)
+      (read-stored ids layout)
+      (let [groups
+            (reduce-kv
+              (fn [groups i values]
+                (if (or (nil? (nth ids i)) (= (count values) (alength names)))
+                  groups
+                  (let [missing (when values
+                                  (filterv #(not (contains? values (aget names %)))
+                                           (range (alength names))))]
+                    (update groups missing (fnil conj []) i))))
+              {} pending)]
+        (persistent!
+          (reduce-kv
+            (fn [out missing positions]
+              (let [layout (if missing
+                             (ScalarEntityRead.
+                               (object-array (map #(aget names %) missing))
+                               (long-array (map #(aget aids %) missing)) nil)
+                             layout)
+                    stored (read-stored (mapv #(nth ids %) positions) layout)]
+                (reduce-kv (fn [out j i]
+                             (assoc! out i (merge (nth stored j) (nth pending i))))
+                           out positions)))
+            (transient pending) groups))))))
+
+(defn- projection-reader [db]
+  (let [read-stored (partial select-scalar-rows (:store db))]
+    (if-let [overlay (projection-overlay db)]
+      (fn [ids layout] (read-overlay-rows read-stored ids layout overlay))
+      read-stored)))
+
+(defn- layout-attributes [^ScalarEntityRead layout]
+  (Arrays/asList (.-names layout)))
+
+(defn- reduce-projected-rows
+  "Call append for each EID and its selected row, sharing a read across
+  equivalent projections. Raw upsert shapes are prepared once per group."
+  [read-rows layouts layout-key prepare-layout append init]
+  (let [read-group
+        (fn [out group]
+          (let [ids (mapv key group)
+                layout (prepare-layout (val (first group)))
+                rows (read-rows ids layout)]
+            (reduce-kv (fn [out i entry]
+                         (append out (key entry) (val entry) (nth rows i)))
+                       out group)))]
+    (if (= 1 (count layouts))
+      (read-group init [(first layouts)])
+      (reduce read-group init (vals (group-by (comp layout-key val) layouts))))))
+
+(def ^:private projected-absent (Object.))
+
+(defn- projected-value [row attr]
+  (let [v (get row attr)]
+    (if (nil? v) projected-absent v)))
+
+(defn- projected-operand-values
+  [db entries layouts attr-offset]
+  (when (seq layouts)
+    (let [^objects out (object-array (count entries))
+          unindexed
+          (reduce-projected-rows
+            (projection-reader db) layouts layout-attributes identity
+            (fn [unindexed eid ^ScalarEntityRead layout row]
+              (if-let [^ints slots (.-operand-slots layout)]
+                (let [^objects names (.-names layout)]
+                  (dotimes [j (alength slots)]
+                    (aset out (int (aget slots j)) (projected-value row (aget names j))))
+                  unindexed)
+                (assoc unindexed eid (or row {}))))
+            nil)]
+      ;; A caller can also supply a standalone projection without operand slots.
+      (when unindexed
+        (dotimes [i (count entries)]
+          (let [entry (nth entries i)]
+            (when-let [row (get unindexed (nth entry (dec (long attr-offset))))]
+              (aset out i (projected-value row (nth entry attr-offset)))))))
+      out)))
 
 (defn- scalar-update-datoms
   [db entries tx-id entry-offset]
@@ -181,11 +231,7 @@
          value-offset (+ 2 entry-offset)]
      (if (and specialize? (nil? layouts))
        (scalar-update-datoms db entries tx-id entry-offset)
-       (let [old-values
-             (reduce-kv
-               (fn [values eid layout]
-                 (assoc values eid (read-scalar-update-entity db eid layout)))
-               {} layouts)]
+       (let [^objects old-values (projected-operand-values db entries layouts attr-offset)]
          (loop [i 0, out (transient [])]
            (if (< i n)
              (let [entry       (nth entries i)
@@ -197,8 +243,8 @@
                    tx-id       (long (or (nth entry (inc value-offset) nil)
                                          tx-id))
                    annotations (nth entry (+ value-offset 2) nil)
-                   old-value   (if (contains? layouts e)
-                                 (get (get old-values e) attr)
+                   old-value   (if-some [v (when old-values (aget old-values i))]
+                                 (when-not (identical? v projected-absent) v)
                                  (txcommon/preparation-first-v db e attr))]
                (recur (unchecked-inc i)
                       (txcommon/emit-transition
@@ -313,12 +359,13 @@
             ^longs eids (.-eids operands)
             layout      (.-read-layout operands)
             size        (count rows)
+            projected   (when layout
+                          ((projection-reader db) eids layout))
             tx-data
             (loop [index 0 out (transient [])]
               (if (< index size)
                 (let [e (aget eids index)
-                      old-values (when layout
-                                   (read-scalar-update-entity db e layout))]
+                      old-values (when projected (nth projected index))]
                   (recur
                     (unchecked-inc index)
                     (reduce-kv
@@ -399,17 +446,15 @@
                         (recur (unchecked-inc i)))))))))
 
 (defn- append-blind-identity-upsert!
-  [db ^BlindEntity entity identity-attr eid tx-id layout tx-data]
-  (let [^FastList attrs (.-attrs entity)
-        old-values      (when layout
-                          (read-scalar-entity (:store db) eid layout))]
+  [db ^BlindEntity entity identity-attr eid tx-id old-values tx-data]
+  (let [^FastList attrs (.-attrs entity)]
     (loop [i 0 tx-data tx-data]
       (if (< i (.size attrs))
         (let [attr  (.get attrs i)
               value (.get attrs (unchecked-inc i))]
           (if (= attr identity-attr)
             (recur (+ i 2) tx-data)
-            (let [old-value (if layout
+            (let [old-value (if old-values
                               (get old-values attr)
                               (txcommon/preparation-first-v db eid attr))]
               (recur (+ i 2)
@@ -422,12 +467,13 @@
   batches retain point reads; other callers may supply the existing read layout."
   [report ^BlindEntity entity identity-attr eid layout]
   (when (and (empty? (:tx-data report)) (empty? (:tempids report)))
-    (let [db       (:db-after report)
-          tx-id    (inc (long (:max-tx db)))
-          layout   (when-not (txcommon/resolver-index-active? db) layout)
+    (let [db         (:db-after report)
+          tx-id      (inc (long (:max-tx db)))
+          old-values (when (and layout (not (txcommon/resolver-index-active? db)))
+                       (or (read-scalar-entity (:store db) eid layout) {}))
           tx-data  (persistent!
                      (append-blind-identity-upsert!
-                       db entity identity-attr eid tx-id layout (transient [])))
+                       db entity identity-attr eid tx-id old-values (transient [])))
           tempid   (.-tempid entity)
           tempids  (cond-> {:db/current-tx tx-id}
                      (and tempid (not (txprep/auto-tempid? tempid)))
@@ -436,60 +482,95 @@
                      (> (long eid) (long (:max-eid db))) (assoc :max-eid eid))]
       (assoc report :db-after db-after :tx-data tx-data :tempids tempids))))
 
+(defn- blind-upsert-projections
+  "Read only confirmed owners. A fixed layout repeats with its template's
+  operation count. Raw programs derive layouts from the actual stored rows."
+  [db ^FastList entities ^FastList resolutions store-schema layouts]
+  (when (and (instance? datalevin.storage.Store (:store db))
+             (or (nil? layouts) (seq layouts)))
+    (if (= 1 (count layouts))
+      (let [ids (mapv (fn [[_ eid stored?]] (when stored? eid)) resolutions)]
+        (when (some some? ids)
+          (let [rows ((projection-reader db) ids (first layouts))]
+            (fn [i _] (or (nth rows i) {})))))
+      (let [entity-layouts
+            (loop [i 0 out (transient {})]
+              (if (< i (.size entities))
+                (let [[attr eid stored?] (.get resolutions i)
+                      layout (when stored?
+                               (if layouts
+                                 (nth layouts (mod i (count layouts)))
+                                 (compile/blind-projection-attrs (.get entities i) attr)))]
+                  (recur (inc i) (if layout (assoc! out eid layout) out)))
+                (persistent! out)))]
+        (when (seq entity-layouts)
+          (let [values
+                (persistent!
+                  (reduce-projected-rows
+                    (projection-reader db) entity-layouts (if layouts layout-attributes identity)
+                    (if layouts identity #(compile/prepare-scalar-entity-read store-schema %))
+                    (fn [out eid _ row] (assoc! out eid (or row {})))
+                    (transient {})))]
+            (fn [_ eid] (get values eid))))))))
+
 (defn execute-blind-upserts
   "Bind every independent identity owner before old-value reads or emission.
   Consume shared normalized operands and optional preproven identity AVs. Return
   an updated fresh report, or nil for ambiguous AVs/owners without changing state."
-  [report ^FastList entities ^FastList identity-avs store-schema]
-  (when (and (empty? (:tx-data report)) (empty? (:tempids report)))
-    (let [db                    (:db-after report)
-          seen-avs              (QueryKey$EquivSet.)
-          seen-eids             (HashSet.)
-          ^FastList resolutions (FastList. (.size entities))
-          max-eid
-          (loop [i 0 max-eid (long (:max-eid db))]
-            (if (< i (.size entities))
-              (when-let [[a v :as av]
-                         (if identity-avs
-                           (.get identity-avs i)
-                           (compile/blind-identity-upsert-av
-                             store-schema (.get entities i)))]
-                (when (.add seen-avs (plan/unique-av-key av))
-                  (let [stored-eid (txcommon/av-first-e db a v)
-                        eid        (if stored-eid
-                                     (long stored-eid)
-                                     (inc max-eid))]
-                    (when (.add seen-eids eid)
-                      (.add resolutions [a eid (some? stored-eid)])
-                      (recur (inc i) (if stored-eid max-eid eid))))))
-              max-eid))]
-      (when max-eid
-        (let [tx-id (inc (long (:max-tx db)))
-              [tx-data tempids]
-              (loop [i 0 tx-data (transient []) tempids (transient {})]
-                (if (< i (.size entities))
-                  (let [^BlindEntity entity         (.get entities i)
-                        [identity-attr eid stored?] (.get resolutions i)
-                        ^FastList attrs             (.-attrs entity)
-                        tx-data
-                        (if stored?
-                          (append-blind-identity-upsert!
-                            db entity identity-attr eid tx-id nil tx-data)
-                          (loop [j 0 tx-data tx-data]
-                            (if (< j (.size attrs))
-                              (recur (+ j 2)
-                                     (conj! tx-data
-                                            (d/datom eid (.get attrs j)
-                                                     (.get attrs (inc j)) tx-id)))
-                              tx-data)))
-                        tempid                      (.-tempid entity)]
-                    (recur (inc i) tx-data
-                           (if (and tempid (not (txprep/auto-tempid? tempid)))
-                             (assoc! tempids tempid eid) tempids)))
-                  [(persistent! tx-data)
-                   (assoc! tempids :db/current-tx tx-id)]))]
-          (assoc report :db-after (assoc db :max-eid max-eid :max-tx tx-id)
-                 :tx-data tx-data :tempids (persistent! tempids)))))))
+  ([report entities identity-avs store-schema]
+   (execute-blind-upserts report entities identity-avs store-schema nil))
+  ([report ^FastList entities ^FastList identity-avs store-schema layouts]
+   (when (and (empty? (:tx-data report)) (empty? (:tempids report)))
+     (let [db                    (:db-after report)
+           seen-avs              (QueryKey$EquivSet.)
+           seen-eids             (HashSet.)
+           ^FastList resolutions (FastList. (.size entities))
+           max-eid
+           (loop [i 0 max-eid (long (:max-eid db))]
+             (if (< i (.size entities))
+               (when-let [[a v :as av]
+                          (if identity-avs
+                            (.get identity-avs i)
+                            (compile/blind-identity-upsert-av
+                              store-schema (.get entities i)))]
+                 (when (.add seen-avs (plan/unique-av-key av))
+                   (let [stored-eid (txcommon/av-first-e db a v)
+                         eid        (if stored-eid
+                                      (long stored-eid)
+                                      (inc max-eid))]
+                     (when (.add seen-eids eid)
+                       (.add resolutions [a eid (some? stored-eid)])
+                       (recur (inc i) (if stored-eid max-eid eid))))))
+               max-eid))]
+       (when max-eid
+         (let [tx-id (inc (long (:max-tx db)))
+               projected (blind-upsert-projections db entities resolutions store-schema layouts)
+               [tx-data tempids]
+               (loop [i 0 tx-data (transient []) tempids (transient {})]
+                 (if (< i (.size entities))
+                   (let [^BlindEntity entity         (.get entities i)
+                         [identity-attr eid stored?] (.get resolutions i)
+                         ^FastList attrs             (.-attrs entity)
+                         tx-data
+                         (if stored?
+                           (append-blind-identity-upsert!
+                             db entity identity-attr eid tx-id
+                             (when projected (projected i eid)) tx-data)
+                           (loop [j 0 tx-data tx-data]
+                             (if (< j (.size attrs))
+                               (recur (+ j 2)
+                                      (conj! tx-data
+                                             (d/datom eid (.get attrs j)
+                                                      (.get attrs (inc j)) tx-id)))
+                               tx-data)))
+                         tempid                      (.-tempid entity)]
+                     (recur (inc i) tx-data
+                            (if (and tempid (not (txprep/auto-tempid? tempid)))
+                              (assoc! tempids tempid eid) tempids)))
+                   [(persistent! tx-data)
+                    (assoc! tempids :db/current-tx tx-id)]))]
+           (assoc report :db-after (assoc db :max-eid max-eid :max-tx tx-id)
+                  :tx-data tx-data :tempids (persistent! tempids))))))))
 
 (defn prepare-patch-addition
   "Apply one eligible nonempty patch to its known old document. Return the

@@ -194,7 +194,7 @@
          :ha-clock-skew-refresh-future nil
          :ha-clock-skew-refresh-pending? false
          :ha-clock-skew-paused? (true? (:paused? result))
-         :ha-clock-skew-last-check-ms (ha-now-ms-fn)
+         :ha-clock-skew-last-check-ms (when-not (:skipped? result) (ha-now-ms-fn))
          :ha-clock-skew-last-observed-ms (:clock-skew-ms result)
          :ha-clock-skew-last-result result))
 

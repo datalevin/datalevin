@@ -2344,7 +2344,8 @@
                (blind-local-tx-valid? db prepared))
       (when-let [report (txexec/execute-blind-upserts
                           (->TxReport db db [] {} tx-meta) entities
-                          identity-avs (:schema (:ctx prepared)))]
+                          identity-avs (:schema (:ctx prepared))
+                          (:identity-upsert-reads prepared))]
         (when *tx-compiler-observer*
           (*tx-compiler-observer* :execute-blind-upsert prepared))
         report))))

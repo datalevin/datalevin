@@ -2343,20 +2343,20 @@
            :ha-follower-next-sync-not-before-ms
            (+ (long now-ms) (long backoff-ms)))))
 
+(defn- remote-leader-lease
+  [m]
+  (when (= :follower (:ha-role m))
+    (let [lease (:ha-authority-lease m)
+          owner (:leader-node-id lease)]
+      (when (and (some? owner) (not= owner (:ha-node-id m)))
+        lease))))
+
 (defn ^:redef sync-ha-follower-state
+  "Sync from the remote leader. With nil now-ms, sample time once a source exists."
   [db-name m now-ms]
-  (if (not= :follower (:ha-role m))
-    m
-    (let [lease          (:ha-authority-lease m)
-          local-node-id  (:ha-node-id m)
-          leader-node-id (:leader-node-id lease)]
+  (if-let [lease (remote-leader-lease m)]
+    (let [now-ms (or now-ms (hu/ha-now-ms))]
       (cond
-        (or (nil? lease) (nil? leader-node-id))
-        m
-
-        (= leader-node-id local-node-id)
-        m
-
         (lease/lease-expired? lease now-ms)
         m
 
@@ -2456,4 +2456,5 @@
                              :ha-follower-sync-backoff-ms backoff-ms
                              :ha-follower-next-sync-not-before-ms
                              (+ (long now-ms)
-                                (long backoff-ms))))))))))))))
+                                (long backoff-ms))))))))))))
+    m))

@@ -381,11 +381,8 @@
   (if-not (:ha-authority m)
     m
     (let [m0 (repl/refresh-ha-local-watermarks m)]
-      (cond-> (if (= :follower (:ha-role m0))
-                (repl/sync-ha-follower-state db-name m0 (hu/ha-now-ms))
-                m0)
-        :always
-        (dissoc repl/ha-local-watermark-snapshot-key)))))
+      (dissoc (repl/sync-ha-follower-state db-name m0 nil)
+              repl/ha-local-watermark-snapshot-key))))
 
 (defn- authority-deps
   []

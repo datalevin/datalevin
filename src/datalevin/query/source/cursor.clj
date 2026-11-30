@@ -1,33 +1,46 @@
+;;
+;; Copyright (c) Huahai Yang. All rights reserved.
+;; The use and distribution terms for this software are covered by the
+;; Eclipse Public License 2.0 (https://opensource.org/license/epl-2-0)
+;; which can be found in the file LICENSE at the root of this distribution.
+;; By using this software in any fashion, you are agreeing to be bound by
+;; the terms of this license.
+;; You must not remove this notice, or any other, from this software.
+;;
 (ns ^:no-doc datalevin.query.source.cursor
   "Exhaustive execution of captured v2 access plans. Provider batches are
   borrowed only during delivery; a retaining operator must own its output."
-  (:require [datalevin.join :as join]
-            [datalevin.parser]
-            [datalevin.query.access :as access]
-            [datalevin.query.source :as source]
-            [datalevin.query.source.batch :as batch]
-            [datalevin.query.source.binding :as binding]
-            [datalevin.query.source.control :as control]
-            [datalevin.query.source.diagnostics :as diagnostics]
-            [datalevin.query.source.permissions :as permissions]
-            [datalevin.query.source.runtime :as rt]
-            [datalevin.query.source.value :as value :refer [fail!]]
-            [datalevin.relation :as relation])
-  (:import [datalevin.utl QueryKey]
-           [java.io Closeable]
-           [java.util BitSet Iterator List]
-           [org.eclipse.collections.impl.list.mutable FastList]))
+  (:require
+   [datalevin.join :as join]
+   [datalevin.parser]
+   [datalevin.query.access :as access]
+   [datalevin.query.source :as source]
+   [datalevin.query.source.batch :as batch]
+   [datalevin.query.source.binding :as binding]
+   [datalevin.query.source.control :as control]
+   [datalevin.query.source.diagnostics :as diagnostics]
+   [datalevin.query.source.permissions :as permissions]
+   [datalevin.query.source.runtime :as rt]
+   [datalevin.query.source.value :as value :refer [fail!]]
+   [datalevin.relation :as relation])
+  (:import
+   [datalevin.utl QueryKey]
+   [java.io Closeable]
+   [java.util BitSet Iterator List]
+   [org.eclipse.collections.impl.list.mutable FastList]))
 
 (def ^:private common-keys
-  [:spi-version :features :query-id :authorization :consistency :control :limits])
+  [:spi-version :features :query-id :authorization :consistency :control
+   :limits])
 
 (def ^:private object-array-class (Class/forName "[Ljava.lang.Object;"))
 
-(defn- ensure! [ok phase]
-  (when-not ok (fail! :query-source/invalid phase)))
+(defn- ensure!
+  [ok phase]
+  (when-not ok
+    (fail! :query-source/invalid phase)))
 
-(defn- nonnegative? [x]
-  (and (integer? x) (<= 0 x Long/MAX_VALUE)))
+(defn- nonnegative? [x] (and (integer? x) (<= 0 x Long/MAX_VALUE)))
 
 (defn- captured!
   "Execution identity comes from the captured request, never caller overrides.

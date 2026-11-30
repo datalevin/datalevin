@@ -439,28 +439,32 @@
 
 (defn prepare-scalar-entity-read
   [store-schema attributes]
-  ;; Four-attribute projections cost more CPU on Linux. Use point seeks for
-  ;; narrow updates; retain a layout for wider updates so stamping can read
-  ;; their attributes with one shared cursor inside the write transaction.
+  ;; Four-attribute projections cost more CPU on Linux. Keep narrow rows on
+  ;; point reads and sort only the physical projection.
   (when (>= (count attributes) scalar-entity-read-min-attrs)
     (let [names (sort-by #(:db/aid (store-schema %)) attributes)]
       (ScalarEntityRead.
         (object-array names)
-        (long-array (map #(:db/aid (store-schema %)) names))))))
+        (long-array (map #(:db/aid (store-schema %)) names))
+        nil))))
+
+(defn blind-projection-attrs
+  "Wide cardinality-one attributes whose existing values an upsert replaces."
+  [^BlindEntity entity identity-attr]
+  (let [^FastList attrs (.-attrs entity)]
+    (when (>= (.size attrs) (* 2 (inc scalar-entity-read-min-attrs)))
+      (loop [i 0 attrs-to-read (transient #{})]
+        (if (< i (.size attrs))
+          (let [attr (.get attrs i)]
+            (recur (+ i 2) (if (= attr identity-attr) attrs-to-read
+                                (conj! attrs-to-read attr))))
+          (persistent! attrs-to-read))))))
 
 (defn blind-identity-entity-read
-  "Select the existing single-identity projection from normalized operands and
-  captured schema. Header/provenance and current ownership remain caller work."
   [store-schema ^FastList entities identity-av]
   (when identity-av
-    (let [^BlindEntity entity (.get entities 0)
-          ^FastList attrs (.-attrs entity)
-          identity-attr (first identity-av)]
-      (prepare-scalar-entity-read
-        store-schema
-        (for [offset (range 0 (.size attrs) 2)
-              :let [attr (.get attrs offset)]
-              :when (not= attr identity-attr)] attr)))))
+    (when-let [attrs (blind-projection-attrs (.get entities 0) (first identity-av))]
+      (prepare-scalar-entity-read store-schema attrs))))
 
 (defn scalar-update-entity-reads
   ([store-schema entries]
@@ -479,18 +483,27 @@
                       (let [width (long (.getValue entry))]
                         (if (>= width scalar-entity-read-min-attrs)
                           (assoc attributes (.getKey entry)
-                                 (FastList. (int width)))
+                                 (HashMap. (int width)))
                           attributes)))
                     nil (.entrySet widths))]
-         (doseq [entry entries]
-           (let [eid  (nth entry entry-offset)
-                 attr (nth entry (inc (long entry-offset)))]
-             (when-let [^FastList names (get attributes eid)]
-               (.add names attr))))
-         (reduce-kv (fn [layouts eid names]
-                      (assoc layouts eid
-                             (prepare-scalar-entity-read store-schema names)))
-                    {} attributes))))))
+         (reduce (fn [i entry]
+                   (when-let [^HashMap slots (get attributes (nth entry entry-offset))]
+                     (.put slots (nth entry (inc (long entry-offset))) i))
+                   (inc (long i)))
+                 0 entries)
+         ;; Entity order and operand slots may differ even when the physical
+         ;; read is identical. Sort the projection only once per attribute set.
+         (reduce-kv
+           (fn [layouts names group]
+             (if-let [^ScalarEntityRead layout (prepare-scalar-entity-read store-schema names)]
+               (let [names (.-names layout) aids (.-aids layout)]
+                 (reduce (fn [layouts [eid slots]]
+                           (assoc layouts eid
+                                  (ScalarEntityRead. names aids
+                                    (int-array (map #(get slots %) names)))))
+                         layouts group))
+               layouts))
+           nil (group-by (fn [[_ ^HashMap slots]] (.keySet slots)) attributes)))))))
 
 (def ^:private inert-value-classes
   #{String Long Integer Short Byte Double Float Boolean
@@ -950,6 +963,7 @@
               :unique-avs avs
               :independent-identity-upserts? independent-identities?
               :identity-upsert-av identity-av
+              :identity-upsert-reads (when independent-identities? (:entity-reads layout))
               :identity-upsert-read
               (if layout
                 (when identity-av (:entity-read layout))

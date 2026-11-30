@@ -77,7 +77,9 @@
   (if (instance? PreparedTxInput input)
     (force (.-forms ^PreparedTxInput input)) input))
 
-(deftype ScalarEntityRead [^objects names ^longs aids])
+;; Instruction layouts carry the destination of each physical column in the
+;; bound operand vector. Homogeneous row layouts already have row-aligned reads.
+(deftype ScalarEntityRead [^objects names ^longs aids ^ints operand-slots])
 
 (deftype ScalarMapRows [rows ^longs eids ^long max-eid
                         ^ScalarEntityRead read-layout])

@@ -1185,8 +1185,9 @@
          deadline   (long (unchecked-add (long (control-now-ms))
                                          timeout-ms))]
      (loop [attempt 0]
-       (let [remaining  (long (unchecked-subtract deadline
-                                                  (long (control-now-ms))))
+       (let [remaining  (if (zero? attempt)
+                          timeout-ms
+                          (unchecked-subtract deadline (long (control-now-ms))))
              ^Node node (running-node! authority)]
          (if (<= remaining 0)
            (raise "HA control readIndex timed out"
@@ -1764,7 +1765,9 @@
     (let [peer-ids (validated-peer-ids! voters :ha-control-plane-voters)
           deadline (+ (long (control-now-ms)) (long operation-timeout-ms))]
       (loop [attempt 0]
-        (let [remaining (- deadline (long (control-now-ms)))]
+        (let [remaining (if (zero? attempt)
+                          (long operation-timeout-ms)
+                          (- deadline (long (control-now-ms))))]
           (when (<= remaining 0)
             (raise "HA control voter reconfiguration timed out"
                    {:error    :ha/control-timeout
@@ -1889,14 +1892,13 @@
           (when-let [^Node node @node-v]
             (when (.isLeader node)
               (locking leadership-transfer-state
-                (let [now-nanos (System/nanoTime)
-                      previous-nanos
-                      (:attempt-nanos @leadership-transfer-state)
+                (let [previous-nanos (:attempt-nanos @leadership-transfer-state)
+                      now-nanos (when previous-nanos (System/nanoTime))
                       cooldown-nanos
                       (.toNanos TimeUnit/MILLISECONDS
                                 (max 1000 (* 3 (long election-timeout-ms))))]
                   (when (or (nil? previous-nanos)
-                            (>= (- now-nanos (long previous-nanos))
+                            (>= (- (long now-nanos) (long previous-nanos))
                                 cooldown-nanos))
                     (let [now-ms (long (control-now-ms))
                           ^PeerId target
@@ -1907,7 +1909,7 @@
                                  (some #(= target %) (.listPeers node))
                                  (some #(= target %) (.listAlivePeers node)))
                         (let [attempt {:attempt-ms     now-ms
-                                       :attempt-nanos  now-nanos
+                                       :attempt-nanos  (or now-nanos (System/nanoTime))
                                        :target-peer-id (peer-id-string target)}
                               result
                               (try

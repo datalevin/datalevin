@@ -234,60 +234,55 @@
       (:ha-role state)
       (:replica/read-only? state)))
 
+(defn- ha-read-lease-error
+  [state now-ms]
+  (let [deadline-nanos (:ha-lease-local-deadline-nanos state)
+        deadline-ms    (:ha-lease-local-deadline-ms state)
+        now-nanos      (when (integer? deadline-nanos) (System/nanoTime))]
+    (when (if (some? now-nanos)
+            (>= (long now-nanos) (long deadline-nanos))
+            (and (integer? deadline-ms) (>= (long now-ms) (long deadline-ms))))
+      {:reason                     :lease-expired
+       :lease-until-ms             (:ha-lease-until-ms state)
+       :lease-local-deadline-ms    deadline-ms
+       :lease-local-deadline-nanos deadline-nanos
+       :ha-authority-now-ms        (:ha-authority-now-ms state)
+       :now-ms                     now-ms
+       :now-nanos                  (or now-nanos (System/nanoTime))})))
+
 (defn- ha-read-admission-error
   [db-name state]
   (when (:ha-authority state)
-    (let [now-ms            (System/currentTimeMillis)
-          now-nanos         (System/nanoTime)
-          local-node-id     (:ha-node-id state)
-          owner-node-id     (:ha-authority-owner-node-id state)
-          owner-endpoint    (get-in state [:ha-authority-lease
-                                           :leader-endpoint])
-          common-meta       {:error :ha/read-rejected
-                             :db-name db-name
-                             :ha-role (:ha-role state)
-                             :ha-node-id local-node-id
-                             :ha-authoritative-leader-node-id owner-node-id
-                             :ha-authoritative-leader-endpoint owner-endpoint
-                             :ha-retry-endpoints
-                             (ha-read-retry-endpoints state)
-                             :retryable? true}
-          deadline-nanos    (:ha-lease-local-deadline-nanos state)
-          deadline-ms       (:ha-lease-local-deadline-ms state)]
-      (cond
-        (not= :leader (:ha-role state))
-        (assoc common-meta :reason :not-leader)
+    (let [role (:ha-role state)
+          details
+          (if (= :leader role)
+            (let [now-ms (System/currentTimeMillis)]
+              (cond
+                (not (ha-auth/ha-authority-read-fresh? state now-ms))
+                (let [failure (ha-auth/ha-authority-read-failure-details
+                                state now-ms)]
+                  (assoc failure :reason (:reason failure)))
 
-        (not (ha-auth/ha-authority-read-fresh? state now-ms))
-        (let [details (ha-auth/ha-authority-read-failure-details state
-                                                                 now-ms)]
-          (merge common-meta details {:reason (:reason details)}))
+                (true? (:ha-clock-skew-paused? state))
+                {:reason :clock-skew-paused
+                 :ha-clock-skew-last-result (:ha-clock-skew-last-result state)}
 
-        (true? (:ha-clock-skew-paused? state))
-        (assoc common-meta
-               :reason :clock-skew-paused
-               :ha-clock-skew-last-result (:ha-clock-skew-last-result state))
+                (not= (:ha-node-id state) (:ha-authority-owner-node-id state))
+                {:reason :owner-mismatch}
 
-        (not= local-node-id owner-node-id)
-        (assoc common-meta
-               :reason :owner-mismatch)
-
-        (or (and (integer? deadline-nanos)
-                 (>= (long now-nanos) (long deadline-nanos)))
-            (and (not (integer? deadline-nanos))
-                 (integer? deadline-ms)
-                 (>= (long now-ms) (long deadline-ms))))
-        (assoc common-meta
-               :reason :lease-expired
-               :lease-until-ms (:ha-lease-until-ms state)
-               :lease-local-deadline-ms deadline-ms
-               :lease-local-deadline-nanos deadline-nanos
-               :ha-authority-now-ms (:ha-authority-now-ms state)
-               :now-ms now-ms
-               :now-nanos now-nanos)
-
-        :else
-        nil))))
+                :else (ha-read-lease-error state now-ms)))
+            {:reason :not-leader})]
+      (when details
+        (merge {:error :ha/read-rejected
+                :db-name db-name
+                :ha-role role
+                :ha-node-id (:ha-node-id state)
+                :ha-authoritative-leader-node-id (:ha-authority-owner-node-id state)
+                :ha-authoritative-leader-endpoint (get-in state [:ha-authority-lease
+                                                                  :leader-endpoint])
+                :ha-retry-endpoints (ha-read-retry-endpoints state)
+                :retryable? true}
+               details)))))
 
 (defn- ensure-ha-read-floor!
   [deps server db-name writing? message dt-store]

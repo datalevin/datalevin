@@ -11,30 +11,26 @@
   "Native binding to LMDB using JavaCPP"
   (:refer-clojure :exclude [sync])
   (:require
-   [clojure.java.io :as io]
    [clojure.string :as s]
    [datalevin.binding.cpp.buffer :as buffer]
+   [datalevin.binding.cpp.catalog :as catalog]
    [datalevin.binding.cpp.iter :as iter]
    [datalevin.binding.cpp.lifecycle :as lifecycle]
+   [datalevin.binding.cpp.list-seek :as list-seek]
    [datalevin.binding.cpp.open :as open]
+   [datalevin.binding.cpp.reader :as reader]
    [datalevin.binding.cpp.write :as write]
    [datalevin.bits :as b]
    [datalevin.util :as u :refer [raise]]
-   [datalevin.validate :as vld]
    [datalevin.constants :as c]
-   [datalevin.compress :as cp]
    [datalevin.buffer :as bf]
-   [datalevin.migrate :as m]
    [datalevin.scan :as scan]
    [datalevin.tx-state.lifetime :as lifetime]
    [datalevin.tx-state.protocol :as protocol]
-   [datalevin.tx-group.batch.charge :as charge]
    [datalevin.tx-group.failure :as failure]
    [datalevin.interface :as i
-    :refer [IList ILMDB IAdmin open-dbi close-kv env-dir close-vecs
-            transact-kv stat key-compressor
-            val-compressor
-            set-key-compressor set-val-compressor]]
+    :refer [IList ILMDB IAdmin env-dir close-vecs stat key-compressor
+            val-compressor]]
    [datalevin.lmdb :as l
     :refer [open-kv IBuffer IRange IRtx IWriting ICompress]])
   (:import
@@ -43,16 +39,12 @@
    [datalevin.binding.cpp.buffer DBI]
    [datalevin.lmdb RangeContext]
    [datalevin.utl BitOps WriterContext]
-   [java.util.concurrent ConcurrentHashMap CountDownLatch]
+   [java.util.concurrent ConcurrentHashMap]
    [java.util.concurrent.atomic AtomicBoolean]
-   [java.util UUID]
    [java.lang AutoCloseable]
-   [java.io File]
-   [java.util HashMap IdentityHashMap Arrays Collection List ArrayList ArrayDeque
-    Map$Entry]
+   [java.util ArrayDeque ArrayList HashMap IdentityHashMap]
    [java.nio BufferOverflowException ByteBuffer]
-   [java.nio.charset StandardCharsets]
-   [org.bytedeco.javacpp IntPointer LongPointer]
+   [org.bytedeco.javacpp LongPointer]
    [clojure.lang IObj]))
 
 ;; Compatibility aliases for callers that use `datalevin.binding.cpp`; the
@@ -62,32 +54,10 @@
 (def shutdown-hooks lifecycle/shutdown-hooks)
 (def add-only-datom-batch? write/add-only-datom-batch?)
 
-(defn- version-file
-  [^File dir]
-  (io/file dir c/version-file-name))
-
-(defn- write-version-file
-  [^File dir version]
-  (when (and version (not (s/blank? ^String version)))
-    (spit (version-file dir) version)
-    version))
-
-(defn- read-version-file
-  [^File dir]
-  (try
-    (let [^File f (version-file dir)]
-      (when (.exists f)
-        (some-> (slurp f) s/trim not-empty)))
-    (catch Exception e
-      (raise "Unable to read VERSION file"
-             {:msg (.getMessage e)}))))
-
 (defn needs-migration?
   "Check the version marker for startup scheduling. The actual open rechecks it."
   [dir]
-  (when (and c/require-migration? (.isFile (io/file dir c/data-file-name)))
-    (when-let [version (some-> (read-version-file (io/file dir)) c/parse-version)]
-      (neg? (long (c/compare-storage-versions version (c/parse-version c/version)))))))
+  (open/needs-migration? dir))
 
 (def ^:dynamic *before-write-commit-fn*
   nil)
@@ -222,150 +192,25 @@
   (rtx-stop-val-buf [_] stop-vp)
 
   IListSeekBuffer
-  (filter-list-id-int-prefix! [this cur in id-idx prefix out]
-    (let [^Cursor cur      cur
-          ^List in         in
-          ^Collection out  out
-          id-idx           (int id-idx)
-          prefix           (long prefix)
-          nt               (.size in)
-          key-compressor   (key-compressor lmdb)
-          value-compressor (val-compressor lmdb)
-          ^BufVal cur-val  (.val cur)]
-      (buffer/put-bufval start-vp prefix :int value-compressor
-                         (when value-compressor (.val-bf this)))
-      (loop [i           (long 0)
-             last-id     (long 0)
-             last-found? false
-             have-last?  false]
-        (when (< i nt)
-          (let [^objects tuple (.get in (int i))
-                id             (long (aget tuple id-idx))
-                found?
-                (if (and have-last? (== id last-id))
-                  last-found?
-                  (do
-                    (buffer/put-id-bufval start-kp id key-compressor k-comp-bf)
-                    (boolean
-                      (and (.get cur ^BufVal start-kp ^BufVal start-vp
-                                 DTLV/MDB_GET_BOTH_RANGE)
-                           (== prefix (.getInt (.outBuf cur-val) 0))))))]
-            (when found?
-              (.add out tuple))
-            (recur (u/long-inc i) (long id) found? true))))
-      out))
+  (filter-list-id-int-prefix!
+    [this cur in id-idx prefix out]
+    (list-seek/filter-id-int-prefix! lmdb this start-kp start-vp k-comp-bf
+      cur in id-idx prefix out))
 
-  (list-avg-id? [_ cur aid value value-type id giant-lmdb giant-match?]
-    (let [^Cursor cur cur
-          key         (b/indexable nil (long aid) value value-type c/g0)]
-      (if (b/giant? key)
-        (giant-match? giant-lmdb key id)
-        (do
-          (buffer/put-bufval start-kp key :avg (key-compressor lmdb) k-comp-bf)
-          (buffer/put-id-bufval start-vp (long id) nil v-comp-bf)
-          (boolean
-            (.get cur ^BufVal start-kp ^BufVal start-vp DTLV/MDB_GET_BOTH))))))
+  (list-avg-id?
+    [_ cur aid value value-type id giant-lmdb giant-match?]
+    (list-seek/avg-id? lmdb start-kp start-vp k-comp-bf v-comp-bf
+      cur aid value value-type id giant-lmdb giant-match?))
 
   (filter-list-avg-bound-id!
     [_ cur in value-idx aid value-type bound-id out giant-lmdb giant-match?]
-    (let [^Cursor cur      cur
-          ^List in         in
-          ^Collection out  out
-          value-idx        (int value-idx)
-          aid              (long aid)
-          bound-id         (long bound-id)
-          nt               (.size in)
-          key-compressor   (key-compressor lmdb)
-          value-compressor nil]
-      (buffer/put-id-bufval start-vp bound-id value-compressor v-comp-bf)
-      (loop [i           (long 0)
-             last-value  nil
-             last-key    nil
-             last-found? false
-             have-last?  false]
-        (when (< i nt)
-          (let [^objects tuple (.get in (int i))
-                value          (aget tuple value-idx)
-                same-value?    (and have-last?
-                                    (or (identical? value last-value)
-                                        (= value last-value)))
-                key            (if same-value? last-key
-                                   (b/indexable nil aid value value-type c/g0))
-                found?
-                (cond
-                  same-value?    last-found?
-                  (b/giant? key) (giant-match? giant-lmdb key bound-id)
-                  :else
-                  (do
-                    ;; A nested giant scan may reuse seek buffers.
-                    (when (and last-key (b/giant? last-key))
-                      (buffer/put-id-bufval
-                        start-vp bound-id value-compressor v-comp-bf))
-                    (buffer/put-bufval
-                      start-kp key
-                      :avg key-compressor k-comp-bf)
-                    (boolean
-                      (.get cur
-                            ^BufVal start-kp
-                            ^BufVal start-vp
-                            DTLV/MDB_GET_BOTH))))]
-            (when found?
-              (let [tuple-size      (alength tuple)
-                    ^objects joined (Arrays/copyOf
-                                      tuple (int (inc tuple-size)))]
-                (aset joined tuple-size (Long/valueOf bound-id))
-                (.add out joined)))
-            (recur (u/long-inc i) value key found? true))))
-      out))
+    (list-seek/filter-avg-bound-id! lmdb start-kp start-vp k-comp-bf v-comp-bf
+      cur in value-idx aid value-type bound-id out giant-lmdb giant-match?))
 
   (filter-list-avg-tuple-id!
     [_ cur in value-idx entity-idx aid value-type out giant-lmdb giant-match?]
-    (let [^Cursor cur      cur
-          ^List in         in
-          ^Collection out  out
-          value-idx        (int value-idx)
-          entity-idx       (int entity-idx)
-          aid              (long aid)
-          nt               (.size in)
-          key-compressor   (key-compressor lmdb)
-          value-compressor nil]
-      (loop [i           (long 0)
-             last-value  nil
-             last-key    nil
-             last-id     (long 0)
-             last-found? false
-             have-last?  false]
-        (when (< i nt)
-          (let [^objects tuple (.get in (int i))
-                value          (aget tuple value-idx)
-                id             (long (aget tuple entity-idx))
-                same-value?    (and have-last?
-                                    (or (identical? value last-value)
-                                        (= value last-value)))
-                same-id?       (and have-last? (== id last-id))
-                same-probe?    (and same-value? same-id?)
-                key            (if same-value? last-key
-                                   (b/indexable nil aid value value-type c/g0))
-                giant?         (b/giant? key)]
-            (when (and (not giant?) (not same-value?))
-              (buffer/put-bufval start-kp key :avg key-compressor k-comp-bf))
-            (when (and (not giant?)
-                       (or (not same-id?)
-                           (and last-key (b/giant? last-key))))
-              (buffer/put-id-bufval start-vp id value-compressor v-comp-bf))
-            (let [found? (cond
-                           same-probe? last-found?
-                           giant?      (giant-match? giant-lmdb key id)
-                           :else
-                           (boolean
-                             (.get cur
-                                   ^BufVal start-kp
-                                   ^BufVal start-vp
-                                   DTLV/MDB_GET_BOTH)))]
-              (when found?
-                (.add out tuple))
-              (recur (u/long-inc i) value key id found? true)))))
-      out))
+    (list-seek/filter-avg-tuple-id! lmdb start-kp start-vp k-comp-bf v-comp-bf
+      cur in value-idx entity-idx aid value-type out giant-lmdb giant-match?))
 
   IBuffer
   (put-key [_ x t]
@@ -488,89 +333,25 @@
                         (.me_mapsize ^DTLV$MDB_envinfo (.get info))))
     (.close info)))
 
-(defn- close-rtx-quiet!
-  [^Rtx rtx]
-  (when rtx
-    (try
-      (.close ^AutoCloseable rtx)
-      (catch Throwable _))))
+(defn- new-reader-rtx
+  [lmdb ^Env env]
+  (Rtx. lmdb (Txn/createReadOnly env) (volatile! 1)
+        (buffer/new-bufval c/+max-key-size+)
+        (buffer/new-bufval 0)
+        (buffer/new-bufval c/+max-key-size+)
+        (buffer/new-bufval c/+max-key-size+)
+        (buffer/new-bufval c/+max-key-size+)
+        (buffer/new-bufval c/+max-key-size+)
+        (bf/allocate-buffer c/+max-key-size+) nil (volatile! false)
+        (AtomicBoolean.) true (ArrayList. 1) nil nil))
 
-(defn- discard-thread-reader!
-  [^ThreadLocal tl-reader ^ConcurrentHashMap reader-registry
-   ^Thread thread ^Rtx rtx]
-  (.remove tl-reader)
-  (.remove reader-registry thread rtx)
-  (close-rtx-quiet! rtx)
-  nil)
+(defn- retain-reader-lease!
+  [^Rtx rtx lease]
+  (.add ^ArrayList (.-native-leases rtx) lease))
 
-(defn- sweep-dead-reader-rtxs!
-  [^ConcurrentHashMap reader-registry]
-  (let [closed (volatile! 0)]
-    (doseq [^Map$Entry entry (.entrySet reader-registry)]
-      (let [^Thread thread (.getKey entry)
-            ^Rtx rtx      (.getValue entry)]
-        (when-not (.isAlive thread)
-          (when (.remove reader-registry thread rtx)
-            (close-rtx-quiet! rtx)
-            (vswap! closed u/long-inc)))))
-    @closed))
-
-(defn- close-reader-rtxs!
-  [^ConcurrentHashMap reader-registry]
-  (doseq [^Map$Entry entry (.entrySet reader-registry)]
-    (let [^Thread thread (.getKey entry)
-          ^Rtx rtx      (.getValue entry)]
-      (when (.remove reader-registry thread rtx)
-        (close-rtx-quiet! rtx)))))
-
-(defn- reusable-reader-rtx
-  [_this ^ThreadLocal tl-reader ^ConcurrentHashMap reader-registry]
-  (let [thread (Thread/currentThread)]
-    (when-not (.isVirtual thread)
-      (when-let [^Rtx rtx (.get tl-reader)]
-        (try
-          (.renew rtx)
-          (catch Exception _
-            ;; Storage faults can leave a cached reader txn stale even though
-            ;; the LMDB env itself remains valid. Drop the stale reader and let
-            ;; the caller open a fresh one instead of surfacing a misleading
-            ;; "multiple connections" error for subsequent reads.
-            (discard-thread-reader! tl-reader reader-registry thread rtx)))))))
-
-(defn- fresh-reader-rtx
-  [this ^Env env ^ThreadLocal tl-reader ^ConcurrentHashMap reader-registry]
-  (let [thread        (Thread/currentThread)
-        rtx (Rtx. this
-                  (Txn/createReadOnly env)
-                  (volatile! 1)
-                  (buffer/new-bufval c/+max-key-size+)
-                  (buffer/new-bufval 0)
-                  (buffer/new-bufval c/+max-key-size+)
-                  (buffer/new-bufval c/+max-key-size+)
-                  (buffer/new-bufval c/+max-key-size+)
-                  (buffer/new-bufval c/+max-key-size+)
-                  (bf/allocate-buffer c/+max-key-size+)
-                  nil
-                  (volatile! false)
-                  (AtomicBoolean.)
-                  true (ArrayList. 1) nil nil)]
-    (.set tl-reader rtx)
-    (when-not (.isVirtual thread)
-      (when-let [^Rtx old (.put reader-registry thread rtx)]
-        (when-not (identical? old rtx)
-          (close-rtx-quiet! old))))
-    rtx))
-
-(defn- read-transaction-acquisition-error
-  [dir ^Exception e]
-  (ex-info
-    (str "Failed to acquire LMDB read transaction: " (ex-message e))
-    {:type      :lmdb/read-transaction
-     :operation :acquire
-     :dir       dir
-     :cause     (ex-message e)}
-    e))
-
+#_{:clj-kondo/ignore [:unused-private-var]}
+(def ^:private read-transaction-acquisition-error
+  reader/read-transaction-acquisition-error)
 
 (declare key-range-list-count-fast)
 
@@ -641,46 +422,6 @@
     WAL append, collector, or dynamically scoped commit hook. `body` receives the
     writable view and returns its result; `before-commit` receives that same
     writable view and an operation map, and may throw to abort the transaction."))
-
-(defn- borrow-reader!
-  [this env info tl-reader reader-registry public?]
-  (loop []
-    (let [lease (when-let [guard (:native-lifetime @info)]
-                  (when-not (lifetime/teardown-owner? guard)
-                    (lifetime/borrow! guard)))
-          ^Rtx rtx
-          (try
-            (if (i/closed-kv? this)
-              (do (when lease (.close ^AutoCloseable lease)) nil)
-              (let [^Rtx rtx
-                    (or (reusable-reader-rtx this tl-reader reader-registry)
-                        (do
-                          (sweep-dead-reader-rtxs! reader-registry)
-                          (fresh-reader-rtx this env tl-reader reader-registry)))]
-                (when lease (.add ^ArrayList (.-native-leases rtx) lease))
-                rtx))
-            (catch Throwable e
-              (when lease (.close ^AutoCloseable lease))
-              (if (instance? Exception e)
-                (throw (read-transaction-acquisition-error (env-dir this) e))
-                (throw e))))
-          unpublished
-          (when rtx
-            (try
-              (when public?
-                (when-let [check (:unpublished-reader-lsn @info)] (check rtx)))
-              (catch Throwable e
-                (i/return-rtx this rtx)
-                (throw e))))]
-      (if unpublished
-        (do
-          ;; Release both the native snapshot and its lifetime lease before
-          ;; waiting. Recheck the replacement snapshot after publication.
-          (i/return-rtx this rtx)
-          ((:await-native-publication! @info) unpublished)
-          (recur))
-        rtx))))
-
 
 (defmacro ^:private native-call [info & body]
   `(if-let [guard# (:native-lifetime @~info)]
@@ -883,10 +624,10 @@
             (when-not (.isClosed env)
               (lifecycle/unregister-shutdown-hook! dir)
               (lifecycle/stop-scheduled-sync scheduled-sync)
-              (close-reader-rtxs! reader-registry)
+              (reader/close-all! reader-registry)
               (when-let [^Rtx wtxn @write-txn]
                 (vreset! write-txn nil)
-                (close-rtx-quiet! wtxn))
+                (reader/close-rtx-quiet! wtxn))
               (.remove tl-reader)
               (let [dir-prefix (str (.env-dir this) u/+separator+)
                     indices    (->> @l/vector-indices
@@ -973,117 +714,9 @@
     [this dbi-name]
     (.open-dbi this dbi-name nil))
   (open-dbi
-    [this dbi-name
-     {:keys [key-size val-size flags validate-data?]
-
-      :or
-      {key-size       (or (get-in @info [:dbis dbi-name :key-size])
-                          c/+max-key-size+)
-       val-size       (or (get-in @info [:dbis dbi-name :val-size])
-                          c/*init-val-size*)
-       flags          (or (get-in @info [:dbis dbi-name :flags])
-                          c/default-dbi-flags)
-       validate-data? (or (get-in @info
-                                  [:dbis dbi-name :validate-data?])
-                          false)} :as supplied}]
-    (.check-ready this)
-    (assert (< ^long key-size 512) "Key size cannot be greater than 511 bytes")
-    (locking dbis
-      (let [{info-dbis :dbis max-dbis :max-dbs} @info]
-        ;; A known DBI can always be reopened: it does not consume another LMDB
-        ;; named-database slot. This matters when an environment already has
-        ;; max-dbs persisted DBIs and is opened by a fresh process.
-        (if (or (contains? info-dbis dbi-name)
-                (< (count info-dbis) ^long max-dbis))
-          (let [existing-opts (get info-dbis dbi-name)
-
-                _ (doseq [k     [:key-type :value-type]
-                          :when (and existing-opts (contains? supplied k)
-                                     (not= (get existing-opts k)
-                                           (get supplied k)))]
-                    (raise "Cannot change a DBI's installed custom type"
-                           {:error :custom-type/dbi-conflict
-                            :dbi   dbi-name :option k}))
-
-                opts (merge {:key-size       key-size
-                             :val-size       val-size
-                             :flags          flags
-                             :validate-data? validate-data?}
-                            (select-keys existing-opts [:key-type :value-type])
-                            (select-keys supplied [:key-type :value-type]))
-
-                raw-existing? (:raw-existing? @info)
-
-                _ (when (and raw-existing? (not= dbi-name c/kv-info)
-                             (not (contains? info-dbis dbi-name)))
-                    (raise "Raw copy finalization cannot create a DBI"
-                           {:dbi dbi-name}))
-
-                flags     (cond-> (set flags) raw-existing? (disj :create))
-                dupsort?  (if (:dupsort flags) true false)
-                dupfixed? (if (:dupfixed flags) true false)
-                counted?  (if (:counted flags) true false)
-
-                _ (when (and v-comp dupsort? (not dupfixed?))
-                    (raise
-                      "Value compression is not supported on ordered duplicate values"
-                      {:error :compression/ordered-duplicates
-                       :dbi   dbi-name :val-compress :zstd}))
-
-                raw? (= dbi-name c/kv-info)
-                kp   (buffer/new-bufval key-size)
-                vp   (buffer/new-bufval val-size)
-                kc   (bf/allocate-buffer key-size)
-                vc   (bf/allocate-buffer val-size)
-                dbi  (if (and (not raw-existing?)
-                              (not raw?)
-                              (not= existing-opts opts))
-                       ;; Create the native DBI and persist its metadata in
-                       ;; one write transaction, so the HA commit guard
-                       ;; fences the catalog change and a rejection rolls
-                       ;; the DBI back out of the environment instead of
-                       ;; leaking a native handle.
-                       (do
-                         (.open-transact-kv this)
-                         (let [native-dbi (Dbi/open (.-txn ^Rtx @write-txn)
-                                                    dbi-name
-                                                    (buffer/kv-flags flags))]
-                           (try
-                             (transact-kv
-                               this [(l/kv-tx :put c/kv-info
-                                              [:dbis dbi-name] opts
-                                              [:keyword :string])])
-                             (let [status (.close-transact-kv this)]
-                               (when-not (= :committed status)
-                                 (raise
-                                   "DBI creation transaction did not commit"
-                                   {:dbi dbi-name :status status}))
-                               native-dbi)
-                             (catch Throwable e
-                               (when (some? @write-txn)
-                                 (.abort-transact-kv this)
-                                 (.close-transact-kv this))
-                               (.close native-dbi)
-                               (throw e)))))
-                       (Dbi/create env dbi-name (buffer/kv-flags flags)))
-                db   (buffer/->DBI
-                       this (when-not raw? k-comp)
-                       (when-not (or raw? dupfixed?) v-comp)
-                       dbi kp vp kc vc 0
-                       dupsort? dupfixed? counted?
-                       ;; The custom KV adapter validates logical data;
-                       ;; this DBI receives encoded references and bytes.
-                       (and validate-data?
-                            (not (or (:key-type opts) (:value-type opts))))
-                       nil nil)]
-            (when (and (not raw-existing?) (not raw?) (not= existing-opts opts))
-              ;; Publish cached metadata only after the guarded commit.
-              (vswap! info assoc-in [:dbis dbi-name] opts))
-            (when (or (:key-type opts) (:value-type opts))
-              (vswap! info update :custom-dbis (fnil conj #{}) dbi-name))
-            (.put dbis dbi-name db)
-            db)
-          (raise (str "Reached maximal number of DBI: " max-dbis) {})))))
+    [this dbi-name opts]
+    (catalog/open-dbi! this env info dbis write-txn k-comp v-comp
+                       dbi-name opts))
 
   (get-dbi
     [this dbi-name]
@@ -1129,32 +762,7 @@
 
   (drop-dbi
     [this dbi-name]
-    (.check-ready this)
-    (try
-      (locking dbis
-        (let [^DBI db  (.get-dbi this dbi-name)
-              ^Dbi dbi (.-db db)
-              dropped? (volatile! false)
-              ^Txn txn (Txn/create env)]
-          (try
-            (Util/checkRc (DTLV/mdb_drop (.get txn) (.get dbi) 1))
-            ;; del=1 closes the native handle immediately, even if the commit
-            ;; or later metadata update fails. Its wrapper must be retired.
-            (vreset! dropped? true)
-            (.commit txn)
-            (vswap! info update :dbis dissoc dbi-name)
-            (vswap! info update :custom-dbis disj dbi-name)
-            (transact-kv this c/kv-info
-                         [[:del [:dbis dbi-name]]] [:keyword :string])
-            nil
-            (finally
-              (try
-                (.close txn)
-                (finally
-                  (when @dropped?
-                    (.remove dbis dbi-name)
-                    (buffer/close-dbi-quiet! db))))))))
-      (catch Exception e (raise "Fail to drop DBI: " dbi-name e {}))))
+    (catalog/drop-dbi! this env info dbis dbi-name))
 
   (list-dbis [_] (keys (@info :dbis)))
 
@@ -1171,27 +779,12 @@
 
   (get-rtx
     [this]
-    (borrow-reader! this env info tl-reader reader-registry true))
+    (reader/borrow! this env info tl-reader reader-registry
+                    new-reader-rtx retain-reader-lease!))
 
   (return-rtx
     [this rtx]
-    (let [^Rtx rtx          rtx
-          ^ArrayList leases (.-native-leases rtx)
-          lease             (when-not (.isEmpty leases)
-                              (.get leases (dec (.size leases))))]
-      (try
-        (when-not (.closed-kv? this)
-          (if (.isVirtual (Thread/currentThread))
-            (try
-              (close-rtx-quiet! rtx)
-              (finally (.remove tl-reader)))
-            (.reset rtx)))
-        (finally
-          ;; Virtual-thread close already released the whole borrow stack.
-          (when (and lease (not (.isEmpty leases))
-                     (identical? lease (.get leases (dec (.size leases)))))
-            (.remove leases (int (dec (.size leases))))
-            (.close ^AutoCloseable lease))))))
+    (reader/return! this tl-reader rtx (.-native-leases ^Rtx rtx)))
 
   (stat
     [this]
@@ -1779,7 +1372,7 @@
                  (vreset! failure t)))))
       (when-let [t @failure] (throw t))
       (finally
-        (close-reader-rtxs! readers)
+        (reader/close-all! readers)
         (.remove local)))))
 
 (defn committed-txn-id
@@ -1790,76 +1383,11 @@
       (try (.me_last_txnid ^DTLV$MDB_envinfo (.get info))
            (finally (.close info))))))
 
-(defn- dbi-state
-  "Copy the named tree's opaque catalog record, including its root page."
-  [^Txn txn ^String dbi-name]
-  (with-open [main  (IntPointer. 1)
-              key   (BufVal. c/+max-key-size+)
-              value (BufVal. 0)]
-    (Util/checkRc (DTLV/mdb_dbi_open (.get txn) ^String (cast String nil)
-                                     (int 0) main))
-    (buffer/put-bufval
-      key (.getBytes dbi-name StandardCharsets/UTF_8) :raw nil nil)
-    (let [rc (DTLV/mdb_get (.get txn) (.get main) (.ptr key) (.ptr value))]
-      (when-not (= rc DTLV/MDB_NOTFOUND)
-        (Util/checkRc rc)
-        (b/get-bytes (.outBuf value))))))
-
 (defrecord DBISnapshot [dbi-name state close-reader! ^AtomicBoolean closed?]
   AutoCloseable
   (close [_]
     (when (.compareAndSet closed? false true)
       (close-reader!))))
-
-(defn- direct-dbi-snapshot [^Env env dbi-name]
-  (let [txn (Txn/createReadOnly env)]
-    (try
-      (->DBISnapshot
-        dbi-name (dbi-state txn dbi-name) #(.close txn) (AtomicBoolean.))
-      (catch Throwable e
-        (.close txn)
-        (throw e)))))
-
-(defn- join-reader-owner! [^Thread owner]
-  ;; Cancellation must not let environment teardown race a live reader or its
-  ;; native TLS destructor. Restore interruption after the owner has exited.
-  (loop [interrupted? false]
-    (let [joined? (try (.join owner) true (catch InterruptedException _ false))]
-      (if joined?
-        (when interrupted? (.interrupt (Thread/currentThread)))
-        (recur true)))))
-
-(defn- thread-dbi-snapshot [^Env env dbi-name]
-  (let [ready   (promise)
-        release (CountDownLatch. 1)
-        failure (volatile! nil)
-        owner   (Thread.
-                (fn []
-                  (try
-                    (let [txn (Txn/createReadOnly env)]
-                      (try
-                        (deliver ready {:state (dbi-state txn dbi-name)})
-                        (.await release)
-                        (finally (.close txn))))
-                    (catch Throwable e
-                      (vreset! failure e)
-                      (deliver ready {:error e}))))
-                "datalevin-dbi-snapshot")
-        close!  (fn []
-                 (.countDown release)
-                 (join-reader-owner! owner)
-                  (when-let [e @failure] (throw e)))]
-    (.setDaemon owner true)
-    (.start owner)
-    (try
-      (let [{:keys [state error]} @ready]
-        (when error (throw error))
-        (->DBISnapshot dbi-name state close! (AtomicBoolean.)))
-      (catch Throwable e
-        (try (close!)
-             (catch Throwable cleanup
-               (when-not (identical? e cleanup) (.addSuppressed e cleanup))))
-        (throw e)))))
 
 (defn dbi-snapshot
   "Retain a read snapshot and a named tree's catalog state. The reader prevents
@@ -1870,10 +1398,7 @@
   [^CppLMDB lmdb dbi-name]
   (native-call (.-info lmdb)
     (i/check-ready lmdb)
-    (let [^Env env (.-env lmdb)]
-      (if (zero? (bit-and (.getFlags env) DTLV/MDB_NOTLS))
-        (thread-dbi-snapshot env dbi-name)
-        (direct-dbi-snapshot env dbi-name)))))
+    (catalog/snapshot! (.-env lmdb) dbi-name ->DBISnapshot)))
 
 (defn dbi-snapshot-current?
   "Verify the retained tree against a fresh reader, independently of other DBIs.
@@ -1881,13 +1406,7 @@
   [^CppLMDB lmdb ^DBISnapshot snapshot]
   (native-call (.-info lmdb)
     (i/check-ready lmdb)
-    (when (.get ^AtomicBoolean (:closed? snapshot))
-      (throw (IllegalStateException. "DBI snapshot is closed")))
-    (let [txn (Txn/createReadOnly (.-env lmdb))]
-      (try
-        (Arrays/equals ^bytes (:state snapshot)
-                       ^bytes (dbi-state txn (:dbi-name snapshot)))
-        (finally (.close txn))))))
+    (catalog/snapshot-current? (.-env lmdb) snapshot)))
 
 (defn invalidate-thread-reader!
   [lmdb]
@@ -1899,7 +1418,7 @@
       (when-let [^Rtx rtx (.get tl-reader)]
         (native-call (.-info lmdb)
           (.remove reader-registry thread rtx)
-          (close-rtx-quiet! rtx)
+          (reader/close-rtx-quiet! rtx)
           (.remove tl-reader)))))
   nil)
 
@@ -2043,282 +1562,25 @@
   [^PreparedCopy prepared]
   (.copyPrepared ^Env (:env prepared) (:handle prepared)))
 
+(defn- new-lmdb
+  [^Env env info scheduled-sync]
+  (->CppLMDB env info
+             (ThreadLocal.) (ConcurrentHashMap.) (HashMap.) scheduled-sync
+             (buffer/new-bufval c/+max-key-size+)
+             (buffer/new-bufval 0)
+             (buffer/new-bufval c/+max-key-size+)
+             (buffer/new-bufval c/+max-key-size+)
+             (buffer/new-bufval c/+max-key-size+)
+             (buffer/new-bufval c/+max-key-size+)
+             (bf/allocate-buffer c/+max-key-size+)
+             (volatile! nil) false nil nil nil nil))
+
 (defn open-existing-raw
   "Open staged, uncompressed LMDB bytes for metadata finalization only. Never
   creates an environment or DBI, starts WAL/background work, or upgrades data."
   [dir]
-  (let [file (io/file dir c/data-file-name)]
-    (when-not (.isFile file)
-      (raise "Copy payload does not exist" {:error :copy/missing-payload}))
-    (let [dir-key    (lifecycle/reserve-local-kv-handle!
-                       (u/file dir) c/default-env-flags)
-          native-env (volatile! nil)
-          opened     (volatile! nil)]
-      (try
-        (let [env  (Env/create
-                     dir (* (long (c/pick-mapsize file)) 1024 1024)
-                     c/*max-readers* c/*max-dbs*
-                     (buffer/kv-flags c/default-env-flags))
-              _    (vreset! native-env env)
-              lmdb (->CppLMDB
-                     env
-                     (volatile! {:dir           dir
-                                 :max-dbs       c/*max-dbs*
-                                 :max-readers   c/*max-readers*
-                                 :flags         c/default-env-flags
-                                 :wal?          false
-                                 :spill?        true
-                                 :raw-existing? true})
-                     (ThreadLocal.) (ConcurrentHashMap.) (HashMap.)
-                     (volatile! nil)
-                     (buffer/new-bufval c/+max-key-size+)
-                     (buffer/new-bufval 0)
-                     (buffer/new-bufval c/+max-key-size+)
-                     (buffer/new-bufval c/+max-key-size+)
-                     (buffer/new-bufval c/+max-key-size+)
-                     (buffer/new-bufval c/+max-key-size+)
-                     (bf/allocate-buffer c/+max-key-size+)
-                     (volatile! nil) false nil nil nil nil)]
-          (vreset! opened lmdb)
-          (i/open-dbi lmdb c/kv-info)
-          (let [runtime @(i/kv-info lmdb)]
-            (vswap! (i/kv-info lmdb) merge
-                    (open/load-info-from-kv lmdb) runtime))
-          lmdb)
-        (catch Throwable e
-          (try
-            (if-let [lmdb @opened] (i/close-kv lmdb)
-                    (try (when-let [^Env env @native-env] (.close env))
-                         (finally
-                           (lifecycle/release-local-kv-handle! dir-key))))
-            (catch Throwable cleanup (.addSuppressed e cleanup)))
-          (throw e))))))
-
-(defn- open-kv*
-  [dir dir-file db-file {:keys [mapsize max-readers flags max-dbs temp?
-                                key-compress val-compress]
-                         :or   {max-readers c/*max-readers*
-                                max-dbs     c/*max-dbs*
-                                mapsize     c/*init-db-size*
-                                flags       c/default-env-flags
-                                temp?       false}
-                         :as   opts}]
-  (doseq [k     [:write-batch-size :write-batch-delay-us :write-batch-max-bytes
-                 :wal-pending-max-requests :wal-pending-max-bytes
-                 :wal-rmw-max-bytes :wal-preparation-timeout-ms
-                 :write-close-timeout-ms :write-mode]
-          :when (contains? opts k)]
-    (vld/validate-option-mutation k (get opts k)))
-  (when (some #(contains? opts %)
-              [:wal-pending-max-requests :wal-pending-max-bytes
-               :write-batch-max-bytes :wal-rmw-max-bytes])
-    (charge/resolve-limits opts))
-  (let [runtime-opts      (:runtime-opts opts)
-        opts              (dissoc opts :runtime-opts :compression)
-        opened            (volatile! nil)
-        flags             (cond-> flags
-                            temp? (conj :nosync))
-        _                 (when (and (or temp? (some #{:inmemory} flags))
-                                     (or key-compress val-compress))
-                            (raise "Compression requires a persistent environment"
-                                   {:error :compression/persistent-only}))
-        ;; Reject a bad dictionary before creating data.mdb without a VERSION
-        ;; file. An existing environment must first read its raw manifest.
-        prepared          (when (and (not temp?)
-                                     (not (some #{:inmemory} flags))
-                                     (not (.exists ^File db-file)))
-                            (cp/open-compression dir opts {}))
-        local-handle-key  (lifecycle/reserve-local-kv-handle! dir-file flags)
-        compat-open-lease (try
-                            (when (and (not temp?)
-                                       (not (some #{:inmemory} flags)))
-                              (protocol/acquire-compat-open-lease! dir))
-                            (catch Throwable t
-                              (lifecycle/release-local-kv-handle!
-                                local-handle-key)
-                              (throw t)))]
-    (try
-      (let [inmemory?     (some #{:inmemory} flags)
-            ;; MDB_INMEMORY on Windows expects a simple env identifier instead of
-            ;; a filesystem path (which may include ':' or '\').
-            env-path      (if (and inmemory? (u/windows?))
-                            (str "datalevin-inmemory-" (UUID/randomUUID))
-                            dir)
-            mapsize       (* (long
-                               (if (or inmemory? (not (.exists ^File db-file)))
-                                 mapsize
-                                 (c/pick-mapsize db-file)))
-                             1024 1024)
-            flags         (cond-> flags
-                            inmemory? (conj :nosync))
-            ;; WRITEMAP cannot be enabled after mdb_env_open. For an implicit
-            ;; reopen, inspect only uncompressed kv-info through a read-only
-            ;; environment, before allocating DBIs, buffers, or WAL runtime state.
-            ;; The local-open reservation above also covers this short probe.
-            wal-default?  (and (not temp?) (not inmemory?)
-                               (not (contains? opts :flags))
-                               (if (contains? opts :wal?)
-                                 (true? (:wal? opts))
-                                 (when (.exists ^File db-file)
-                                   (with-open [probe (Env/create
-                                                       env-path mapsize
-                                                       max-readers max-dbs
-                                                       (buffer/kv-flags
-                                                         (conj flags :rdonly-env)))]
-                                     (open/persisted-wal? probe)))))
-            ;; Windows WRITEMAP environments do not open a synchronous metadata
-            ;; handle. Enable WAL's NOSYNC flag before the first DBI commit so
-            ;; those writes use the data handle, then flush initialization below.
-            flags         (cond-> flags wal-default? (conj :writemap :nosync))
-            ^Env env      (Env/create env-path mapsize max-readers max-dbs
-                                      (buffer/kv-flags flags))
-            info          (cond-> (merge opts {:dir dir
-                                               :flags flags
-                                               :max-readers max-readers
-                                               :max-dbs max-dbs
-                                               :temp? temp?})
-                            key-compress (assoc :key-compress key-compress)
-                            val-compress (assoc :val-compress val-compress))
-            ^CppLMDB lmdb (->CppLMDB env
-                                     (volatile! info)
-                                     (ThreadLocal.)
-                                     (ConcurrentHashMap.)
-                                     (HashMap.)
-                                     (volatile! nil)
-                                     (buffer/new-bufval c/+max-key-size+)
-                                     (buffer/new-bufval 0)
-                                     (buffer/new-bufval c/+max-key-size+)
-                                     (buffer/new-bufval c/+max-key-size+)
-                                     (buffer/new-bufval c/+max-key-size+)
-                                     (buffer/new-bufval c/+max-key-size+)
-                                     (bf/allocate-buffer c/+max-key-size+)
-                                     (volatile! nil)
-                                     false
-                                     nil
-                                     nil
-                                     nil
-                                     nil)]
-        (vreset! opened lmdb)
-        (vswap! (.-info lmdb) assoc :compat-open-lease compat-open-lease)
-        ;; Spill collections may outlive the application database until GC.
-        ;; Their synchronous temporary stores must not keep global executors
-        ;; alive after the last application database closes.
-        (when-not (:spill? opts)
-          (swap! l/lmdb-dirs conj dir))
-        (open-dbi lmdb c/kv-info) ;; never compressed
-        (cond
-          inmemory? nil
-          temp?     (u/delete-on-exit dir-file)
-          :else
-          (let [loaded-info (when (pos? ^long (i/entries lmdb c/kv-info))
-                              (open/load-info-from-kv lmdb))
-
-                {:keys [manifest key-codec value-codec key-compress val-compress]}
-                (or (when (empty? loaded-info) prepared)
-                    (cp/open-compression dir opts loaded-info))
-                merged-info (assoc (merge loaded-info info)
-                                   :dbis (:dbis loaded-info)
-                                   :compression manifest
-                                   :key-compress key-compress
-                                   :val-compress val-compress)
-                merged-info (open/retain-wal-durability-profile!
-                              lmdb loaded-info merged-info)]
-            (if (empty? loaded-info)
-              (vreset! (.-info lmdb)
-                       (assoc (open/init-info lmdb merged-info)
-                              :compat-open-lease compat-open-lease))
-              (do
-                (vreset!
-                  (.-info lmdb)
-                  (assoc merged-info :compat-open-lease compat-open-lease))
-                (when-not (:compression loaded-info)
-                  (transact-kv lmdb [[:put c/kv-info :compression manifest]]))))
-            (set-key-compressor lmdb key-codec)
-            (set-val-compressor lmdb value-codec)
-            (lifecycle/register-shutdown-hook!
-              dir (Thread. #(lifecycle/run-shutdown-close! dir lmdb)))
-            (lifecycle/start-scheduled-sync (.-scheduled-sync lmdb) dir lmdb
-                                            (.-write-txn lmdb))))
-        ;; Initialization precedes WAL recovery and logging. Persist its
-        ;; metadata even when snapshot bootstrapping is disabled.
-        (when wal-default? (.sync env 1))
-        ;; Runtime state is installed after persistence/loading and before the
-        ;; handle is published. It is shared by marked-write views and omitted
-        ;; from env-opts and stored metadata.
-        (vswap! (.-info lmdb) assoc :custom-type-cache (atom {})
-                :write-groups (ConcurrentHashMap.)
-                :runtime-opts runtime-opts)
-        (lifecycle/register-local-kv-handle! local-handle-key
-                                             (l/wrap-open-kv lmdb)))
-      (catch Exception e
-        (when-let [lmdb @opened]
-          (try (close-kv lmdb) (catch Throwable _)))
-        (when (or (nil? @opened) (i/closed-kv? @opened))
-          (lifecycle/release-local-kv-handle! local-handle-key)
-          (protocol/release-compat-open-lease! compat-open-lease))
-        (throw (ex-info (str "Fail to open database: " (pr-str e))
-                        {:dir dir} e))))))
+  (open/open-existing-raw new-lmdb dir))
 
 (defmethod open-kv :cpp
   ([dir] (open-kv dir {}))
-  ([dir opts]
-   (let [migration-kv-types (:migration-kv-types opts)
-
-         opts (c/canonicalize-wal-opts (dissoc opts :migration-kv-types))
-
-         _ (when (and (= :independent (:write-mode opts))
-                      (not protocol/*independent-native-open?*))
-             (raise "Use the public embedded KV opener for independent write mode"
-                    {:error :txlog/write-protocol-mismatch}))
-
-         inmemory? (or (nil? dir)
-                       (:inmemory? opts)
-                       (some #{:inmemory} (:flags opts)))
-         dir       (or dir (str (u/tmp-dir) (java.util.UUID/randomUUID)))
-         _         (assert (string? dir) "directory should be a string.")
-         dir-file  (u/file dir)
-         db-file   (io/file dir c/data-file-name)
-         opts      (if inmemory?
-                     (update opts :flags
-                             (fnil conj c/default-env-flags) :inmemory)
-                     opts)]
-     (when-not inmemory? (protocol/assert-native-open! dir))
-     (if inmemory?
-       (open-kv* dir dir-file db-file opts)
-       (let [exist-db? (.exists db-file)
-             version   (read-version-file dir-file)]
-         (cond
-           (not exist-db?)
-           (let [lmdb (open-kv* dir dir-file db-file opts)]
-             (write-version-file dir-file c/version)
-             lmdb)
-           version
-           (do
-             (when (not= version c/version)
-               (if-let [{:keys [major minor patch] :as stored-version}
-                        (c/parse-version version)]
-                 (let [current-version (c/parse-version c/version)
-
-                       order (long (c/compare-storage-versions
-                                     stored-version current-version))]
-                   (cond
-                     (neg? order)
-                     (do
-                       (when c/require-migration?
-                         (m/perform-migration dir major minor patch
-                                              migration-kv-types))
-                       (write-version-file dir-file c/version))
-
-                     (pos? order)
-                     (raise "Database was opened by a newer Datalevin version"
-                            {:database-version version
-                             :current-version  c/version
-                             :dir              dir})
-
-                     :else
-                     (write-version-file dir-file c/version)))
-                 (raise "Corrupt VERSION file" {:input version})))
-             (open-kv* dir dir-file db-file opts))
-           :else
-           (raise "Database requires migration. Please follow instruction at https://github.com/datalevin/datalevin/blob/master/doc/upgrade.md"
-                  {:dir dir})))))))
+  ([dir opts] (open/open-env new-lmdb dir opts)))
