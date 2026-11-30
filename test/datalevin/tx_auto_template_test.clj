@@ -1,9 +1,10 @@
 (ns datalevin.tx-auto-template-test
   (:require [clojure.test :refer [deftest is]]
+            [datalevin.db.tx.execute :as execute]
             [datalevin.db.tx.template :as template]
             [datalevin.prepare :as prepare]
             [datalevin.prepared :as prepared])
-  (:import [datalevin.db.tx.plan BlindEntity ScalarEntityRead ScalarMapRows TxParam]
+  (:import [datalevin.db.tx.plan BlindEntity ScalarEntityRead ScalarMapRows ScalarSequence TxParam]
            [org.eclipse.collections.impl.list.mutable FastList]))
 
 (def context
@@ -77,6 +78,30 @@
         (do
           (is (= attrs (vec (.-names layout))))
           (is (= aids (vec (.-aids layout)))))))))
+
+(deftest repeated-rows-bind-slots-and-maximum-from-this-invocation
+  (let [registry (prepared/handle-cache)
+        row (fn [e v] (array-map :text (str v) :db/id e :value v))
+        rows [(row 7 1) (row 2 2) (row 7 3) (row 3 4) (row 2 5)]
+        bound (select-plan registry context rows)
+        layout (.get registry (template/automatic-key rows))
+        ^ScalarSequence operands (:entries bound)
+        next-bound (select-plan registry context [(row 2 6) (row 2 7)])]
+    (is (identical? layout (.get registry (template/automatic-key rows))))
+    (is (= [:text :value] (mapv first (:fields layout))))
+    (is (= 2 (:field-count layout)))
+    (is (= 7 ((:entity layout) (first rows))))
+    (is (= :scalar-sequence (:strategy bound) (:strategy next-bound)))
+    (is (= 6 (.-slot-count operands)))
+    (is (= [0 1 2 3 0 1 4 5 2 3] (vec (.-slots operands))))
+    (is (= (vec (mapcat (fn [row] [[(:db/id row) :text (:text row)]
+                                    [(:db/id row) :value (:value row)]]) rows))
+           (.-entries operands)))
+    (is (execute/scalar-plan-within-bound? bound 7))
+    (is (false? (execute/scalar-plan-within-bound? bound 6)))
+    (is (execute/scalar-plan-within-bound? next-bound 2))
+    (is (false? (execute/scalar-plan-within-bound?
+                  (assoc next-bound :entries operands) 2)))))
 
 (deftest automatic-plans-refresh-options-and-handle-repeated-operands
   (let [registry (prepared/handle-cache)

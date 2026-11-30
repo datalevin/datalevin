@@ -378,11 +378,11 @@
 
 (defn ^:redef ha-follower-sync-step
   [db-name m]
-  (if-not (:ha-authority m)
-    m
+  (if (and (= :follower (:ha-role m)) (:ha-authority m))
     (let [m0 (repl/refresh-ha-local-watermarks m)]
       (dissoc (repl/sync-ha-follower-state db-name m0 nil)
-              repl/ha-local-watermark-snapshot-key))))
+              repl/ha-local-watermark-snapshot-key))
+    m))
 
 (defn- authority-deps
   []
@@ -785,30 +785,34 @@
       (and (nil? now-nanos) (not (integer? deadline-ms)))
       (ha-lease-deadline-rejection m :lease-deadline-unknown now-ms nil margin-ms))))
 
+(defn db-write-admission-error
+  "Check a write against the supplied database runtime state."
+  ([db-name m] (db-write-admission-error db-name m hu/ha-now-ms))
+  ([db-name m now-ms-fn]
+   (when (:ha-authority m)
+     (let [role (:ha-role m)
+           details
+           (case role
+             :leader
+             (let [now-ms (now-ms-fn)]
+               (or (ha-leader-state-rejection m now-ms)
+                   (ha-leader-lease-rejection m now-ms)))
+
+             :demoting
+             (assoc-ha-retry-after-ms
+               {:reason :demoting :ha-role role}
+               (ha-demotion-retry-after-ms m now-ms-fn))
+
+             {:reason :not-leader :ha-role role})]
+       (when details (ha-write-rejection db-name m details))))))
+
 (defn ha-write-admission-error
   ([dbs message]
    (ha-write-admission-error dbs message hu/ha-now-ms))
   ([dbs {:keys [type args]} now-ms-fn]
    (when (cmd/ha-write? type)
-     (let [db-name (nth args 0 nil)
-           m       (and db-name (get dbs db-name))]
-       (when (:ha-authority m)
-         (let [role    (:ha-role m)
-               details
-               (case role
-                 :leader
-                 (let [now-ms (now-ms-fn)]
-                   (or (ha-leader-state-rejection m now-ms)
-                       (ha-leader-lease-rejection m now-ms)))
-
-                 :demoting
-                 (assoc-ha-retry-after-ms
-                   {:reason :demoting :ha-role role}
-                   (ha-demotion-retry-after-ms m now-ms-fn))
-
-                 {:reason :not-leader :ha-role role})]
-           (when details
-             (ha-write-rejection db-name m details))))))))
+     (when-let [db-name (nth args 0 nil)]
+       (db-write-admission-error db-name (get dbs db-name) now-ms-fn)))))
 
 (defn- startup-read-ha-authority-state
   [db-name authority db-identity]

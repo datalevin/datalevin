@@ -18,7 +18,7 @@
     ScalarMapRows ScalarSequence TxParam WriteOp]
    [java.util ArrayList HashMap HashSet LinkedHashSet]
    [org.eclipse.collections.impl.list.mutable FastList]
-   [org.eclipse.collections.impl.set.mutable.primitive LongHashSet]))
+   [org.eclipse.collections.impl.map.mutable.primitive LongIntHashMap]))
 
 (defn parameter [key]
   (when-not (keyword? key)
@@ -631,6 +631,7 @@
   (let [ctx        (:ctx template)
         candidates (FastList.)
         entries    (volatile! (transient []))
+        required-eid (long-array 1)
         aliases?   (volatile! false)
         resolve?   (volatile! false)]
     (when (and
@@ -643,6 +644,10 @@
                       opcode    (:opcode op)
                       raw-match (when-let [f (:match op)] (f row))
                       tx        (when-let [f (:tx op)] (f row))]
+                  (when e
+                    (if (instance? Long e)
+                      (aset-long required-eid 0 (max (aget required-eid 0) (long e)))
+                      (do (vreset! aliases? true) (vreset! resolve? true))))
                   (and e
                        (not (and (map? (:source op)) (keyword? raw-e)))
                        (or (nil? tx) (compile/prepared-positive-id? tx))
@@ -678,9 +683,6 @@
                                            ctx info candidates nil e attr
                                            raw-value))))
                                (do
-                                 (when-not (instance? Long e)
-                                   (vreset! aliases? true)
-                                   (vreset! resolve? true))
                                  (when (and reference?
                                             (some #(and (some? %)
                                                         (not (instance? Long %)))
@@ -715,6 +717,7 @@
                           entries (.-slots fixed) (.-slot-count fixed))
               :else     (plan/scalar-sequence entries))]
         (cond-> (plan/->TxPlan ctx :scalar-program operands nil)
+          (not @resolve?) (plan/with-scalar-eid-bound (aget required-eid 0))
           @resolve? (assoc :resolve-ids? true
                            :deferred-entity-resolution? @aliases?
                            :reference-attrs reference-attrs))))))
@@ -840,45 +843,49 @@
              (nil? (meta row)) (= 4 (count row))
              (identical? :db/add (nth row 0)) (= attr (nth row 2)))))))
 
+;; Constructed only for eligible schema fields. The cached descriptors and
+;; accessors can therefore be used with any invocation matching this shape.
+(defrecord ^:private ScalarMapTemplate
+  [ctx strategy fields entity field-count canonical-step same-keys? read-layout])
+
 (defn- prepare-automatic-scalar-map
   [ctx names]
-  (let [fields (mapv (fn [attr]
-                       (when-not (identical? :db/id attr)
-                         [attr nil (compile/prepared-write-attribute
-                                     ctx nil attr :scalar)]))
-                     names)
-        attrs  (filterv some? fields)]
-    (when (compile/canonical-binding-fields? attrs)
-      (let [size (count names)
-            same-keys? (automatic-map-key-matcher names)
-            match-field
+  (let [columns (mapv (fn [attr]
+                        (when-not (identical? :db/id attr)
+                          [attr attr (compile/prepared-write-attribute
+                                      ctx nil attr :scalar)]))
+                      names)
+        fields (filterv some? columns)]
+    (when (compile/canonical-binding-fields? fields)
+      (let [canonical-step
             (fn [index attr value]
               (let [index (long index)]
                 (if (and (keyword? attr) (= attr (nth names index))
                          (or (identical? :db/id attr)
                              (compile/blind-value-ready?
-                               (nth (nth fields index) 2) value)))
+                               (nth (nth columns index) 2) value)))
                   (unchecked-inc index)
                   (reduced -1))))]
-        {:ctx ctx
-         :strategy :scalar-map
-         ::read-layout (compile/prepare-scalar-entity-read
-                         (:schema ctx) (mapv first attrs))
-         ::bind-row
-         (fn [row]
-           (when (and (plain-map? row) (nil? (meta row)) (= size (count row)))
-             (if (= size (reduce-kv match-field 0 row))
-               row
-               ;; Prove every key before looking up or replacing values.
-               (when (same-keys? row)
-                 (reduce (fn [out [attr _ info]]
-                           (let [raw (get row attr)
-                                 value (compile/prepared-scalar-value ctx info raw)]
-                             (cond
-                               (identical? compile/operand-decline value) (reduced nil)
-                               (identical? raw value) out
-                               :else (assoc out attr value))))
-                         row attrs)))))}))))
+        (->ScalarMapTemplate
+          ctx :scalar-map fields :db/id (count fields) canonical-step
+          (automatic-map-key-matcher names)
+          (compile/prepare-scalar-entity-read (:schema ctx) (mapv first fields)))))))
+
+(defn- bind-scalar-map-row
+  [^ScalarMapTemplate template ^long width row]
+  (when (and (plain-map? row) (nil? (meta row)) (= width (count row)))
+    (if (= width (reduce-kv (.-canonical-step template) 0 row))
+      row
+      ;; Prove every key before looking up or replacing values.
+      (when ((.-same-keys? template) row)
+        (reduce (fn [out [attr value-of info]]
+                  (let [raw (value-of row)
+                        value (compile/prepared-scalar-value (.-ctx template) info raw)]
+                    (cond
+                      (identical? compile/operand-decline value) (reduced nil)
+                      (identical? raw value) out
+                      :else (assoc out attr value))))
+                row (.-fields template))))))
 
 (defn- prepare-automatic-template
   [ctx key]
@@ -906,48 +913,41 @@
                      (:operations template)))
           (assoc template ::row-matches? (automatic-row-matcher key)))))))
 
-(defn- scalar-map-sequence
-  "Project validated rows into ordered slots only when an entity repeats."
-  [rows ^longs eids]
-  (plan/scalar-sequence
-    (persistent!
-      (reduce-kv (fn [out i row]
-                   (let [e (aget eids i)]
-                     (reduce-kv (fn [out attr value]
-                                  (if (identical? attr :db/id) out
-                                      (conj! out [e attr value])))
-                                out row)))
-                 (transient []) rows))))
-
 (defn- bind-automatic-scalar-map
-  [template forms]
+  [^ScalarMapTemplate template forms]
   (let [rows       (compile/snapshot-request forms)
         size       (count rows)
         eids       (long-array size)
-        seen       (when (> size 1) (LongHashSet.))
-        bind-row (::bind-row template)]
+        positions  (when (> size 1) (LongIntHashMap.))
+        width      (inc (long (.-field-count template)))
+        entity     (.-entity template)]
     ;; Matching rows have the same distinct, nonempty attribute set. Their
     ;; entity IDs alone prove that no entity/attribute pair is repeated.
     (when (pos? size)
-      (loop [index 0 max-eid 0 bound-rows rows dependent? false]
+      (loop [index 0 max-eid 0 bound-rows rows first-rows nil]
         (if (< index size)
           (let [original (nth rows index)]
-            (when-let [row (bind-row original)]
-              (let [e (:db/id row)]
+            (when-let [row (bind-scalar-map-row template width original)]
+              (let [e (entity row)]
                 (when (and (instance? Long e) (pos? (long e)))
                   (aset-long eids index (long e))
-                  (recur (unchecked-inc index) (max max-eid (long e))
-                         (if (identical? original row) bound-rows
-                             (assoc bound-rows index row))
-                         (or dependent?
-                             (and seen (not (.add ^LongHashSet seen (long e))))))))))
-          (if dependent?
-            (plan/->TxPlan (:ctx template) :scalar-sequence
-                           (scalar-map-sequence bound-rows eids) nil)
-            (plan/->TxPlan (:ctx template) :scalar-map
-                           (ScalarMapRows. bound-rows eids max-eid
-                                           (::read-layout template))
-                           nil)))))))
+                  (let [first-row (if positions
+                                    (.getIfAbsentPut positions (long e) (int index))
+                                    index)]
+                    (recur (unchecked-inc index) (max max-eid (long e))
+                           (if (identical? original row) bound-rows
+                               (assoc bound-rows index row))
+                           (if (= first-row index) first-rows
+                               (let [^ints links (or first-rows (int-array size))
+                                     position (inc first-row)]
+                                 (aset-int links first-row position)
+                                 (aset-int links index position)
+                                 links))))))))
+          (plan/->TxPlan (.-ctx template)
+                         (if first-rows :scalar-map-sequence :scalar-map)
+                         (ScalarMapRows. bound-rows eids max-eid
+                                         (.-read-layout template) first-rows)
+                         nil))))))
 
 (defn- bind-automatic-template
   [template forms]

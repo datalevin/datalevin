@@ -2704,8 +2704,7 @@
                                           (:deferred-entity-resolution? plan))
                                     (bind-scalar-entities
                                       db plan (:schema (:ctx plan)))
-                                    (when (txexec/scalar-entities-within-bound?
-                                            (:entries plan) before offset)
+                                    (when (txexec/scalar-plan-within-bound? plan before)
                                       plan))]
                        (when bound
                          (txexec/execute-scalar-report
@@ -2719,11 +2718,15 @@
             (and txcommon/*batch-prepare*
                  (> (count (:tx-data report)) 2)) (:ctx plan)))
 
+        :scalar-map-sequence
+        (when-let [report (txexec/execute-scalar-map-report initial (:entries plan) tx-id)]
+          (when *tx-compiler-observer*
+            (*tx-compiler-observer* :execute-scalar-sequence plan))
+          (compiled-report initial report :compiled-ordered false (:ctx plan)))
+
         :scalar-sequence
         (let [operands (:entries plan)]
-          (when (txexec/scalar-entities-within-bound?
-                  (.-entries ^datalevin.db.tx.plan.ScalarSequence operands)
-                  before)
+          (when (txexec/scalar-plan-within-bound? plan before)
             (let [report (txexec/execute-scalar-sequence initial operands tx-id)]
               (when *tx-compiler-observer*
                 (*tx-compiler-observer* :execute-scalar-sequence plan))
@@ -2735,9 +2738,7 @@
                            (txbind/resolve-scalar-program db plan)
                            plan)]
           (let [operands (:entries bound)]
-            (when (txexec/scalar-entities-within-bound?
-                    (.-entries ^datalevin.db.tx.plan.ScalarSequence operands)
-                    before)
+            (when (txexec/scalar-plan-within-bound? bound before)
               (let [report (txexec/execute-scalar-program
                              initial operands tx-id)]
                 (when *tx-compiler-observer*

@@ -25,7 +25,6 @@
    [datalevin.util :as u :refer [raise]]
    [taoensso.timbre :as log])
   (:import
-   [java.util.concurrent ConcurrentHashMap]
    [java.util.concurrent CountDownLatch ExecutorService Future FutureTask
     RejectedExecutionException Semaphore TimeUnit]
    [java.util.concurrent.atomic AtomicBoolean]
@@ -40,7 +39,7 @@
      :get-kv-store-fn :get-lock-fn :ha-follower-loop-sleep-ms-fn
      :ha-follower-sync-step-fn :ha-loop-error-backoff-fn :ha-loop-sleep-ms-fn
      :ha-renew-step-fn :halt-run-fn :log-ha-loop-crash!-fn
-     :persist-ha-follower-side-effects!-fn :replace-db-state-if-current-fn
+     :replace-db-state-if-current-fn
      :running-fn :sleep-ha-loop-fn :start-ha-authority-fn
      :stop-ha-authority-fn :stop-ha-follower-sync-loop-fn
      :stop-ha-renew-loop-fn :transform-db-state-when-fn
@@ -96,7 +95,6 @@
    :ha-local-persisted-lsn
    :ha-local-last-persisted-applied-ms
    :ha-follower-last-apply-readback
-   :ha-follower-last-batch-records
    :ha-follower-last-applied-term
    :ha-follower-batches-since-persist
    :ha-follower-requested-batch-records
@@ -265,14 +263,6 @@
             :ha-renew-loop-running?))
     (apply-state-patch current-state patch)
     current-state))
-
-(defn persist-ha-follower-side-effects!
-  [expected-state next-state local-patch]
-  ;; Follower replay now throttles `:ha/local-applied-lsn` persistence inside
-  ;; the HA sync step and relies on txlog watermarks for crash recovery between
-  ;; flushes. Keep the server-side publication hook free of extra per-batch KV
-  ;; writes so catch-up can amortize those tiny updates.
-  next-state)
 
 (defn consensus-ha-opts
   [store]
@@ -587,8 +577,7 @@
 
 (defn publish-ha-renew-state!
   [deps server db-name expected-state next-state ^AtomicBoolean running?]
-  (let [renew-patch (ha-renew-state-patch expected-state next-state)
-        promotion-result? (ha-renew-promotion-result? expected-state next-state)
+  (let [promotion-result? (ha-renew-promotion-result? expected-state next-state)
         publish!
         (fn []
           (let [{:keys [updated? state]}
@@ -598,8 +587,10 @@
                  expected-state
                  #(identical? running? (:ha-renew-loop-running? %))
                  next-state)
+                renew-patch (when-not updated?
+                              (ha-renew-state-patch expected-state next-state))
                 state
-                (if (and (not updated?) renew-patch)
+                (if renew-patch
                   (:state
                    ((:transform-db-state-when-fn deps)
                     server
@@ -695,6 +686,32 @@
     (finally
       (.countDown stopped-latch))))
 
+(defn- sync-and-publish-follower!
+  [deps server db-name m running?]
+  (let [next-state
+        (binding [drep/*ha-current-state-fn* #(get ((:dbs-fn deps) server) db-name)
+                  drep/*ha-follower-apply-record-fn*
+                  (fn [state record]
+                    (ha-follower-apply-record-with-guard deps server db-name state record))
+                  drep/*ha-with-local-store-swap-fn*
+                  #(ha-follower-store-swap-with-guard deps server db-name m %)
+                  drep/*ha-with-local-store-read-fn*
+                  #((:with-db-runtime-store-read-access-fn deps) server db-name %)]
+          ((:ha-follower-sync-step-fn deps) db-name m))]
+    (if (identical? m next-state)
+      (get ((:dbs-fn deps) server) db-name)
+      (let [running-loop? #(identical? running? (:ha-follower-loop-running? %))
+            {:keys [updated? state]}
+            ((:replace-db-state-if-current-fn deps)
+             server db-name m running-loop? next-state)]
+        (if-let [patch (when-not updated? (ha-follower-side-effect-patch m next-state))]
+          (:state
+            ((:transform-db-state-when-fn deps)
+             server db-name running-loop?
+             #(merge-ha-follower-side-effect-patch
+                % m (select-keys patch ha-follower-local-side-effect-keys) patch)))
+          state)))))
+
 (defn run-ha-follower-sync-loop
   [deps server db-name ^AtomicBoolean running? ^CountDownLatch stopped-latch]
   (try
@@ -711,58 +728,7 @@
               ;; Follower replay can block on remote txlog fetch and local apply
               ;; work. Keep it off the authority renew path so lease reads and
               ;; promotions are not rate-limited by replication latency.
-              (let [next-state (binding [drep/*ha-current-state-fn*
-                                         #(get ((:dbs-fn deps) server) db-name)
-                                         drep/*ha-follower-apply-record-fn*
-                                         (fn [state record]
-                                           (ha-follower-apply-record-with-guard
-                                            deps
-                                            server
-                                            db-name
-                                            state
-                                            record))
-                                         drep/*ha-with-local-store-swap-fn*
-                                         (fn [f]
-                                           (ha-follower-store-swap-with-guard
-                                            deps
-                                            server
-                                            db-name
-                                            m
-                                            f))
-                                         drep/*ha-with-local-store-read-fn*
-                                         (fn [f]
-                                           ((:with-db-runtime-store-read-access-fn deps)
-                                            server
-                                            db-name
-                                            f))]
-                                 ((:ha-follower-sync-step-fn deps) db-name m))
-                    local-patch (ha-follower-local-side-effect-patch
-                                 m next-state)
-                    side-effect-patch (ha-follower-side-effect-patch
-                                       m next-state)
-                    _ ((:persist-ha-follower-side-effects!-fn deps)
-                       m next-state local-patch)
-                    {:keys [updated? state]}
-                    ((:replace-db-state-if-current-fn deps)
-                     server
-                     db-name
-                     m
-                     #(identical? running? (:ha-follower-loop-running? %))
-                     next-state)
-                    state
-                    (if (and (not updated?)
-                             (or local-patch side-effect-patch))
-                      (:state
-                       ((:transform-db-state-when-fn deps)
-                        server
-                        db-name
-                        #(identical? running? (:ha-follower-loop-running? %))
-                        #(merge-ha-follower-side-effect-patch
-                          %
-                          m
-                          local-patch
-                          side-effect-patch)))
-                      state)]
+              (let [state (sync-and-publish-follower! deps server db-name m running?)]
                 (if (or (nil? state)
                         (nil? (:ha-authority state))
                         (not (identical? running?
@@ -1004,22 +970,18 @@
        (satisfies? ctrl/ILeaseAuthority (:ha-authority m))))
 
 (defn ha-write-admission-error
-  [deps server message]
-  (let [write?  (dha/ha-write-message? message)
-        db-name (nth (:args message) 0 nil)
-        m0      (when (and db-name (contains? ((:dbs-fn deps) server) db-name))
-                  (if write?
-                    ((:update-db-fn deps)
-                     server db-name (:ensure-udf-readiness-state-fn deps))
-                    (get ((:dbs-fn deps) server) db-name)))
-        m       m0]
-    (or (and write?
-             db-name
-             (not (contains? (sdeps/value deps
-                                          :udf-admission-exempt-write-types)
-                             (:type message)))
-             ((:udf-write-admission-error-fn deps) db-name m))
-        (dha/ha-write-admission-error ((:dbs-fn deps) server) message))))
+  [deps server {:keys [type args]}]
+  (when (cmd/ha-write? type)
+    (when-let [db-name (nth args 0 nil)]
+      (when-let [state (get ((:dbs-fn deps) server) db-name)]
+        (if (true? (:ha-require-udf-ready? ((:current-runtime-opts-fn deps) state)))
+          (let [ready-state
+                (:state ((:transform-db-state-when-fn deps)
+                         server db-name (constantly true) (:ensure-udf-readiness-state-fn deps)))]
+            (or (when-not (contains? (sdeps/value deps :udf-admission-exempt-write-types) type)
+                  ((:udf-write-admission-error-fn deps) db-name ready-state))
+                (dha/db-write-admission-error db-name ready-state)))
+          (dha/db-write-admission-error db-name state))))))
 
 (defn ha-write-commit-admission!
   [deps server message]
@@ -1086,8 +1048,7 @@
          (= (:leader-node-id lease) (:ha-node-id state))
          (= (:term lease) (:ha-leader-term state) (:ha-authority-term state))
          (integer? (:ha-last-authority-refresh-ms state))
-         (nil? (dha/ha-write-admission-error
-                 {db-name state} {:type :tx-data :args [db-name]})))))
+         (nil? (dha/db-write-admission-error db-name state)))))
 
 (defn- publish-ha-write-commit-lsn!
   ([deps server db-name txlog-lsn]
@@ -1180,20 +1141,9 @@
 
 (defn with-ha-write-admission
   [deps server message f]
-  (let [write?  (dha/ha-write-message? message)
-        db-name (nth (:args message) 0 nil)
-        ^ConcurrentHashMap dbs ((:dbs-fn deps) server)]
-    (if (and write? db-name (.containsKey dbs db-name))
-      ;; Request and commit admission both use the periodic renew loop's
-      ;; cached state. Neither path serializes on control-plane I/O or the
-      ;; per-database admission lock.
-      (if-let [err (ha-write-admission-error deps server message)]
-        {:ok? false
-         :error err}
-        {:ok? true
-         :result (f)})
-      {:ok? true
-       :result (f)})))
+  (if-let [err (ha-write-admission-error deps server message)]
+    {:ok? false :error err}
+    {:ok? true :result (f)}))
 
 (defn cleanup-rejected-close-transact!
   [deps server {:keys [type args]}]

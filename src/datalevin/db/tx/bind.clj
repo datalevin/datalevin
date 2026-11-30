@@ -121,6 +121,7 @@
               (txcommon/lookup-ref-eid db :db/ident value)
               :else
               (txcommon/lookup-ref-eid db (nth value 0) (nth value 1))))
+          required-eid (long-array 1)
           entries
           (reduce
             (fn [out [e attr opcode match value tx annotations raw-value]]
@@ -134,17 +135,19 @@
                 (if (and eid
                          (or (nil? match) (some? expected))
                          (or (nil? value) (some? value')))
-                  (conj! out [eid attr opcode expected value' tx annotations
-                              (if reference? value' raw-value)])
+                  (do (aset-long required-eid 0 (max (aget required-eid 0) (long eid)))
+                      (conj! out [eid attr opcode expected value' tx annotations
+                                  (if reference? value' raw-value)]))
                   (reduced nil))))
             (transient []) (.-entries operands))]
       (when entries
         (let [entries (persistent! entries)]
-          (assoc prepared :entries
-                 (if (:deferred-entity-resolution? prepared)
-                   (plan/scalar-sequence entries)
-                   (ScalarSequence.
-                     entries (.-slots operands) (.-slot-count operands)))))))))
+          (plan/with-scalar-eid-bound
+            (assoc prepared :entries
+                   (if (:deferred-entity-resolution? prepared)
+                     (plan/scalar-sequence entries)
+                     (ScalarSequence. entries (.-slots operands) (.-slot-count operands))))
+            (aget required-eid 0)))))))
 
 (defn prepare-scalar-operands
   "Use the compiler's source/correction operands at the caller checkpoint.

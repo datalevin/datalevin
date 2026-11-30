@@ -43,13 +43,11 @@
   []
   (u/env-enabled? "HA_REPLAY_DEBUG"))
 
-(defn- ha-replay-debug!
-  [event data]
-  (when (ha-replay-debug-enabled?)
-    (binding [*out* *err*]
-      (prn (assoc data
-                  :ha-replay-debug true
-                  :event event)))))
+(defmacro ^:private ha-replay-debug!
+  [enabled? event data]
+  `(when ~enabled?
+     (binding [*out* *err*]
+       (prn (assoc ~data :ha-replay-debug true :event ~event)))))
 
 (def ^:private long-max2 hu/long-max2)
 (def ^:private long-min2 hu/long-min2)
@@ -286,7 +284,7 @@
                         (cache/ha-client-request
                          client
                          :ha-watermark
-                         [db-name]
+                         [db-name :replication]
                          false)
                         (catch Exception e
                           (if (cache/unknown-ha-watermark-command? e)
@@ -1860,7 +1858,7 @@
                                        :ha-follower-last-apply-readback readback)
                                 (dissoc next-state
                                         :ha-follower-last-apply-readback))]
-        (ha-replay-debug!
+        (ha-replay-debug! debug?
           :apply-ha-follower-record
           {:record-lsn        (long (:lsn record))
            :ha-node-id        (:ha-node-id next-state)
@@ -1882,7 +1880,7 @@
                                         (long v))))
                               last)]
             (st/sync-max-tx-floor! (:store next-state) (long target-max-tx))
-            (ha-replay-debug!
+            (ha-replay-debug! debug?
               :apply-ha-follower-record-max-tx
               {:record-lsn        (long (:lsn record))
                :ha-node-id        (:ha-node-id next-state)
@@ -2160,7 +2158,7 @@
                   source-last-applied-lsn]}
           (fetch-records db-name m lease next-lsn upto-lsn)
 
-          _ (ha-replay-debug!
+          _ (ha-replay-debug! (ha-replay-debug-enabled?)
               :sync-ha-follower-batch-fetch
               {:ha-node-id            (:ha-node-id m)
                :ha-local-endpoint     (:ha-local-endpoint m)

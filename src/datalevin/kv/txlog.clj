@@ -1181,6 +1181,18 @@
       :rollback? (not write-path-enabled?)}
      (txlog-vector-checkpoint-summary lmdb))))
 
+(defn- applied-watermark
+  ^long [state marker-state]
+  (long (or (:applied-lsn (:current marker-state))
+            (some-> (:meta-last-applied-lsn state) deref)
+            0)))
+
+(defn local-applied-lsn
+  "Return the active WAL's applied watermark, including a persisted commit marker."
+  [lmdb]
+  (when-let [state (txlog/state lmdb)]
+    (applied-watermark state (read-commit-marker-state lmdb))))
+
 (defn txlog-watermarks-map
   [lmdb state]
   (let [sync-state
@@ -1189,17 +1201,13 @@
         rollout-mode            (txlog-rollout-mode lmdb)
         write-path-enabled?     (= :active rollout-mode)
         marker-state            (read-commit-marker-state lmdb)
-        marker-current          (:current marker-state)
         info-v                  (i/kv-info lmdb)
         info                    (if info-v @info-v {})
         now-ms                  (System/currentTimeMillis)
         next-lsn                (long @(:next-lsn state))
         last-committed          (max 0 (dec next-lsn))
         last-durable            (long (:last-durable-lsn sync-state))
-        last-applied
-        (long (or (:applied-lsn marker-current)
-                  (some-> (:meta-last-applied-lsn state) deref)
-                  0))
+        last-applied            (applied-watermark state marker-state)
         durable-applied-lag-lsn (max 0 (- last-durable last-applied))
 
         durable-applied-lag-threshold-lsn (txlog-lag-alert-threshold-lsn lmdb)

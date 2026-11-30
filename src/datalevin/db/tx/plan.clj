@@ -8,7 +8,9 @@
 ;; You must not remove this notice, or any other, from this software.
 ;;
 (ns ^:no-doc datalevin.db.tx.plan
-  "Owned transaction operands and schema-independent literal helpers."
+  "Write templates retain field accessors and layout proofs for a schema and
+  options snapshot. TxPlans carry one request's operands and dependency proofs.
+  The writer checks the snapshot and resolves outstanding identities."
   (:require
    [datalevin.datom :as datom])
   (:import
@@ -16,6 +18,14 @@
    [org.eclipse.collections.impl.list.mutable FastList]))
 
 (defrecord TxPlan [ctx strategy entries entity-reads])
+
+(deftype ScalarEidBound [operands strategy ^long required-eid])
+
+(defn with-scalar-eid-bound
+  "Attach the maximum concrete EID to the operands and interpretation that
+  proved it. Replacing either invalidates the shortcut."
+  [plan ^long required-eid]
+  (assoc plan :eid-bound (ScalarEidBound. (:entries plan) (:strategy plan) required-eid)))
 
 (deftype TxParam [key])
 
@@ -81,8 +91,10 @@
 ;; bound operand vector. Homogeneous row layouts already have row-aligned reads.
 (deftype ScalarEntityRead [^objects names ^longs aids ^ints operand-slots])
 
+;; For a repeated entity, first-rows holds its first row index plus one at
+;; every occurrence. Zero denotes an independent row. Distinct batches omit it.
 (deftype ScalarMapRows [rows ^longs eids ^long max-eid
-                        ^ScalarEntityRead read-layout])
+                        ^ScalarEntityRead read-layout ^ints first-rows])
 
 (deftype ScalarSequence [entries ^ints slots ^long slot-count])
 

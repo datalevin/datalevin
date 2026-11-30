@@ -349,6 +349,7 @@
                                                                         (f {:operation :clear-dbi
                                                                             :txlog-lsn (append/last-lsn token)})))) %)
                  :watermarks #(kvtx/txlog-watermarks raw)
+                 :last-applied-lsn #(kvtx/local-applied-lsn raw)
                  :force! #(kvtx/with-runtime-txlog-state-guard
                             raw (fn [] (assoc (kvtx/txlog-force-sync! state)
                                               :watermarks (kvtx/txlog-watermarks-map raw state))))

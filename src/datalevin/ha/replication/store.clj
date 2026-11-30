@@ -361,7 +361,7 @@
 (defn- read-ha-local-watermark-lsn*
   [kv-store]
   (long (or (try
-              (get (kv/txlog-watermarks kv-store) :last-applied-lsn)
+              (kv/txlog-last-applied-lsn kv-store)
               (catch Throwable t
                 (when-not (closed-kv-race? t kv-store)
                   (throw t))

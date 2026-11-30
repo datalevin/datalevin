@@ -1933,6 +1933,17 @@
             ;; Alignment must never turn successful maintenance into a failure.
             (log/debug e "Could not align HA control leadership")))))))
 
+(defn node-role-status
+  "Read the local Raft role for a watermark response."
+  [authority]
+  (let [^Node node (when (instance? SofaJraftLeaseAuthority authority)
+                     (some-> (:node-v authority) deref))]
+    (try
+      {:ha-control-node-leader? (when node (.isLeader node))
+       :ha-control-node-state   (when node (some-> (safe-node-value #(.getNodeState node)) str))}
+      (catch Exception _
+        {:ha-control-node-leader? nil :ha-control-node-state nil}))))
+
 (defn authority-diagnostics
   "Best-effort runtime snapshot for HA control authorities."
   [authority]

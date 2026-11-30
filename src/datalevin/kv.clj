@@ -194,6 +194,18 @@
     ((:watermarks control))
     (kvtx/txlog-watermarks db)))
 
+(defn ^:no-doc txlog-last-applied-lsn
+  "Read the applied LSN without collecting local WAL diagnostics."
+  [db]
+  (if-let [control (independent-control db)]
+    (if-let [applied-lsn (:last-applied-lsn control)]
+      (applied-lsn)
+      (:last-applied-lsn ((:watermarks control))))
+    (let [raw (raw-lmdb db)]
+      (if (satisfies? i/ITxLog raw)
+        (:last-applied-lsn (i/txlog-watermarks raw))
+        (kvtx/local-applied-lsn raw)))))
+
 (defn force-lmdb-sync!
   [db]
   (i/force-lmdb-sync! db))

@@ -1,10 +1,12 @@
 (ns datalevin.tx-template-test
   (:require [clojure.test :refer [deftest is]]
+            [datalevin.db.tx.bind :as bind]
             [datalevin.db.tx.dynamic :as dynamic]
             [datalevin.db.tx.plan :as plan]
             [datalevin.db.tx.execute :as execute]
             [datalevin.db.tx.template :as template]
             [datalevin.datom :as datom]
+            [datalevin.interface :as i]
             [datalevin.prepare :as prepare]))
 
 (def context
@@ -307,3 +309,32 @@
     (is (not= private-ids (ids (#'dynamic/assign-implicit-ids entries layout))))
     (doseq [i [1 2 5 6]]
       (is (identical? (nth entries i) (nth assigned i))))))
+
+(deftest scalar-bindings-carry-only-proven-entity-bounds
+  (let [ctx (assoc-in context [:schema :key]
+                      {:db/aid 3 :db/valueType :db.type/string :db/unique :db.unique/identity})
+        e (template/parameter :e) f (template/parameter :f)
+        t (template/prepare-template ctx [[:db/add e :value 1] [:db/add f :value 2]] nil)
+        independent (template/bind-template t [{:e 2 :f 8}])
+        dependent (template/bind-template t [{:e 3 :f 3}])
+        alias (template/bind-template t [{:e [:key "later"] :f 1}])
+        cas (template/prepare-template ctx [[:db/cas e :value 1 2]] nil)
+        literal (template/bind-template cas [{:e 9}])
+        symbolic (template/bind-template cas [{:e [:key "later"]}])]
+    (doseq [[plan strategy maximum] [[independent :scalar 8]
+                                     [dependent :scalar-sequence 3]
+                                     [literal :scalar-program 9]]]
+      (is (= strategy (:strategy plan)))
+      (is (some? (:eid-bound plan)))
+      (is (execute/scalar-plan-within-bound? plan maximum))
+      (is (false? (execute/scalar-plan-within-bound? plan (dec maximum)))))
+    (is (= :scalar-aliases (:strategy alias)))
+    (is (nil? (:eid-bound alias)))
+    (is (:resolve-ids? symbolic))
+    (is (nil? (:eid-bound symbolic)))
+    (doseq [owner [10 4]]
+      (let [view {:store (reify i/IStore (av-first-e [_ _ _] owner))}
+            resolved (bind/resolve-scalar-program view symbolic)]
+        (is (some? (:eid-bound resolved)))
+        (is (execute/scalar-plan-within-bound? resolved owner))
+        (is (false? (execute/scalar-plan-within-bound? resolved (dec owner))))))))

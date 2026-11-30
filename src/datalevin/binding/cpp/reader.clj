@@ -70,7 +70,8 @@
             (discard-thread-reader! tl-reader reader-registry thread rtx)))))))
 
 (defn- fresh-reader-rtx
-  [lmdb ^Env env ^ThreadLocal tl-reader ^ConcurrentHashMap reader-registry new-reader]
+  [lmdb ^Env env ^ThreadLocal tl-reader
+   ^ConcurrentHashMap reader-registry new-reader]
   (let [thread (Thread/currentThread)
         rtx    (new-reader lmdb env)]
     (.set tl-reader rtx)
@@ -104,7 +105,8 @@
                     (or (reusable-reader-rtx tl-reader reader-registry)
                         (do
                           (sweep-dead-reader-rtxs! reader-registry)
-                          (fresh-reader-rtx lmdb env tl-reader reader-registry new-reader)))]
+                          (fresh-reader-rtx
+                            lmdb env tl-reader reader-registry new-reader)))]
                 (when lease (retain-lease! rtx lease))
                 rtx))
             (catch Throwable e

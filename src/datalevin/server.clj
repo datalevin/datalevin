@@ -573,9 +573,6 @@
     {:updated? @updated?
      :state (when @present? @final-v)}))
 
-(def ^:private persist-ha-follower-side-effects!
-  sha/persist-ha-follower-side-effects!)
-
 (def ^:dynamic *server-runtime-opts-fn*
   (fn [_ _ _ _] nil))
 
@@ -2664,7 +2661,6 @@
      :with-db-runtime-store-swap-fn #'with-db-runtime-store-swap
      :ha-renew-step-fn #'ha-renew-step
      :ha-follower-sync-step-fn #'ha-follower-sync-step
-     :persist-ha-follower-side-effects!-fn #'persist-ha-follower-side-effects!
      :running-fn #'server-running
      :work-executor-fn #'server-background-executor
      :update-db-fn #'update-db

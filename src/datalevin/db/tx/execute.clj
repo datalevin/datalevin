@@ -25,13 +25,13 @@
    [datalevin.validate :as vld])
   (:import
    [datalevin.datom Datom]
-   [datalevin.db.tx.plan BlindEntity ScalarEntityRead ScalarMapRows ScalarSequence]
+   [datalevin.db.tx.plan BlindEntity ScalarEidBound ScalarEntityRead ScalarMapRows ScalarSequence]
    [datalevin.utl QueryKey$EquivSet]
    [clojure.lang LazilyPersistentVector]
    [org.eclipse.collections.impl.list.mutable FastList]
    [org.eclipse.collections.impl.map.mutable.primitive LongObjectHashMap]
    [org.eclipse.collections.impl.set.sorted.mutable TreeSortedSet]
-   [java.util Arrays HashSet]))
+   [java.util Arrays HashMap HashSet]))
 
 (defn- select-scalar-rows
   [store ids ^ScalarEntityRead layout]
@@ -219,6 +219,20 @@
          (and (<= (long (nth (nth entries i) entry-offset)) max-eid)
               (recur (unchecked-inc i)))))))
 
+(defn scalar-plan-within-bound?
+  "Check scalar instructions against the active allocation floor. Ad hoc plans
+  and replaced operands use the ordinary per-entry check."
+  [plan ^long max-eid]
+  (let [operands (:entries plan)
+        strategy (:strategy plan)
+        ^ScalarEidBound bound (:eid-bound plan)]
+    (if (and bound (identical? operands (.-operands bound))
+             (identical? strategy (.-strategy bound)))
+      (<= (.-required-eid bound) max-eid)
+      (scalar-entities-within-bound?
+        (if (instance? ScalarSequence operands) (.-entries ^ScalarSequence operands) operands)
+        max-eid (if (identical? strategy :scalar-operations) 1 0)))))
+
 (defn execute-scalar-region
   "Read current values and emit one owned logical datom vector. Caller supplies
   validated distinct E/A operands and owns the writer or simulation scope."
@@ -359,25 +373,44 @@
             ^longs eids (.-eids operands)
             layout      (.-read-layout operands)
             size        (count rows)
+            ^ints first-rows (.-first-rows operands)
+            forwarded   (when first-rows (object-array size))
             projected   (when layout
-                          ((projection-reader db) eids layout))
+                          (let [ids (if first-rows
+                                      (mapv (fn [i]
+                                              (let [first-row (aget first-rows i)]
+                                                (when (or (zero? first-row)
+                                                          (= first-row (inc (long i))))
+                                                  (aget eids i))))
+                                            (range size))
+                                      eids)]
+                            ((projection-reader db) ids layout)))
             tx-data
             (loop [index 0 out (transient [])]
               (if (< index size)
                 (let [e (aget eids index)
-                      old-values (when projected (nth projected index))]
+                      slot (if first-rows (dec (aget first-rows index)) -1)
+                      prior (when (and (>= slot 0) (< slot index))
+                              (aget forwarded slot))
+                      ^HashMap next-values
+                      (or prior (when (= slot index)
+                                  (aset forwarded slot (HashMap.))))
+                      old-values (or prior (when projected (or (nth projected index) {})))]
                   (recur
                     (unchecked-inc index)
                     (reduce-kv
                       (fn [out attr value]
                         (if (identical? :db/id attr)
                           out
-                          (let [old-value (if layout
-                                            (get old-values attr)
-                                            (txcommon/preparation-first-v
-                                              db e attr))]
-                            (txcommon/emit-transition
-                              conj! out e attr old-value value tx-id))))
+                          (let [old (if old-values (get old-values attr)
+                                        (txcommon/preparation-first-v db e attr))
+                                before (when next-values (count out))
+                                out (txcommon/emit-transition
+                                      conj! out e attr old value tx-id)]
+                            ;; Redundant additions retain a stored giant's reference.
+                            (when next-values
+                              (.put next-values attr (if (= before (count out)) old value)))
+                            out)))
                       out (nth rows index))))
                 (persistent! out)))]
         (assoc report :db-after (assoc db :max-tx tx-id) :tx-data tx-data

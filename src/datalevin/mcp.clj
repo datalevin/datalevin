@@ -617,13 +617,17 @@
              "code"  (str (or (:code data) :tool-error))}
       (seq details) (assoc "details" details))))
 
+(defn- invalid-field!
+  [field message-suffix]
+  (throw (ex-info (str field message-suffix)
+                  {:code  :invalid-params
+                   :field field})))
+
 (defn- require-string
   [x field]
   (if (string? x)
     x
-    (raise (str field " must be a string.")
-           {:code  :invalid-params
-            :field field})))
+    (invalid-field! field " must be a string.")))
 
 (defn- require-map
   [x field]
@@ -632,9 +636,7 @@
     (map? x)                    x
     (instance? java.util.Map x) (into {} x)
     :else
-    (raise (str field " must be an object.")
-           {:code  :invalid-params
-            :field field})))
+    (invalid-field! field " must be an object.")))
 
 (defn- require-vector
   [x field]
@@ -643,25 +645,19 @@
     (sequential? x)              (vec x)
     (instance? java.util.List x) (vec x)
     :else
-    (raise (str field " must be an array.")
-           {:code  :invalid-params
-            :field field})))
+    (invalid-field! field " must be an array.")))
 
 (defn- require-boolean
   [x field]
   (if (instance? Boolean x)
     x
-    (raise (str field " must be a boolean.")
-           {:code  :invalid-params
-            :field field})))
+    (invalid-field! field " must be a boolean.")))
 
 (defn- require-present
   [m field]
   (if (contains? m field)
     (get m field)
-    (raise (str field " is required.")
-           {:code  :invalid-params
-            :field field})))
+    (invalid-field! field " is required.")))
 
 (defn- require-request-id
   [request]

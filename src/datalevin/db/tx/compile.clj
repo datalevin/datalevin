@@ -496,11 +496,14 @@
          (reduce-kv
            (fn [layouts names group]
              (if-let [^ScalarEntityRead layout (prepare-scalar-entity-read store-schema names)]
-               (let [names (.-names layout) aids (.-aids layout)]
-                 (reduce (fn [layouts [eid slots]]
-                           (assoc layouts eid
-                                  (ScalarEntityRead. names aids
-                                    (int-array (map #(get slots %) names)))))
+               (let [^objects names (.-names layout)
+                     aids (.-aids layout)
+                     width (alength names)]
+                 (reduce (fn [layouts [eid ^HashMap slots]]
+                           (let [positions (int-array width)]
+                             (dotimes [j width]
+                               (aset-int positions j (int (.get slots (aget names j)))))
+                             (assoc layouts eid (ScalarEntityRead. names aids positions))))
                          layouts group))
                layouts))
            nil (group-by (fn [[_ ^HashMap slots]] (.keySet slots)) attributes)))))))
@@ -2155,6 +2158,7 @@
         explicit?  (:explicit? template)
         seen       (when-not fixed (HashMap.))
         entries    (volatile! (transient []))
+        required-eid (long-array 1)
         aliases?   (volatile! false)
         dependent? (volatile! (boolean (:dependent? fixed)))
         bind-op!
@@ -2162,7 +2166,9 @@
           (let [e  (scalar-entity-operand ctx ((:entity op) row) true)
                 tx (when-let [f (:tx op)] (f row))]
             (when (and e (or (nil? tx) (prepared-positive-id? tx)))
-              (when-not (instance? Long e) (vreset! aliases? true))
+              (if (instance? Long e)
+                (aset-long required-eid 0 (max (aget required-eid 0) (long e)))
+                (vreset! aliases? true))
               (let [fields (:fields op)]
                 (loop [i 0]
                   (if (< i (count fields))
@@ -2213,6 +2219,7 @@
                     (:entity-reads fixed)
                     (scalar-update-entity-reads
                       #(.-props ^AttrInfo (get (:infos template) %)) entries))))
+            (not @aliases?)               (plan/with-scalar-eid-bound (aget required-eid 0))
             explicit?                     (assoc :explicit-tx? true)
             (:single-attribute? template) (assoc :single-attribute? true)))))))
 
@@ -2339,7 +2346,7 @@
           size  (count forms)
           seen  (when (> size 1) (LongHashSet.))]
       (when (pos? size)
-        (loop [index 0 bound forms dependent? false]
+        (loop [index 0 bound forms dependent? false required-eid 0]
           (if (< index size)
             (let [row (nth forms index)]
               (when (match-row? row)
@@ -2352,12 +2359,15 @@
                                (if (identical? raw value) bound
                                    (assoc bound index (assoc row 3 value)))
                                (or dependent?
-                                   (and seen (not (.add ^LongHashSet seen (long e))))))))))))
-            (if dependent?
-              (plan/->TxPlan ctx :scalar-sequence
-                             (plan/scalar-sequence (mapv #(subvec % 1) bound)) nil)
-              (assoc (plan/->TxPlan ctx :scalar-operations bound nil)
-                     :single-attribute? true))))))))
+                                   (and seen (not (.add ^LongHashSet seen (long e)))))
+                               (max required-eid (long e)))))))))
+            (plan/with-scalar-eid-bound
+              (if dependent?
+                (plan/->TxPlan ctx :scalar-sequence
+                               (plan/scalar-sequence (mapv #(subvec % 1) bound)) nil)
+                (assoc (plan/->TxPlan ctx :scalar-operations bound nil)
+                       :single-attribute? true))
+              required-eid)))))))
 
 (defn prepared-literal?
   "Prove a definition's scalar map key without invoking a host method."
