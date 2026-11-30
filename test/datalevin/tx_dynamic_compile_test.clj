@@ -15,6 +15,46 @@
     (is (identical? context (:ctx program)))
     (is (empty? @effects))))
 
+(deftest dynamic-programs-carry-only-proven-ordinary-declines
+  (let [ctx (prepare/->PrepareCtx {:n {:db/aid 1 :db/valueType :db.type/long}} {} {})
+        prefix (mapv #(vector :db/add 1 :n %) (range 32))
+        compile-plan #(compile/compile-tx ctx % {:dynamic? true})
+        marked? (fn [forms]
+                  (let [plan (compile-plan forms)]
+                    (is (= :dynamic (:strategy plan)))
+                    (is (identical? forms (:entries plan)))
+                    (:ordinary-preflight-declined? plan)))
+        late-call (conj prefix [:db.fn/call identity])
+        effects (atom [])
+        opaque (proxy [Object clojure.lang.IMeta] []
+                 (meta [] (swap! effects conj :meta) nil))]
+    (is (marked? late-call))
+    (let [forms (conj prefix [:db/add [:key "one"] :unknown [1 2]])]
+      (is (marked? forms))
+      (doseq [input [forms (org.eclipse.collections.impl.list.mutable.FastList.
+                             ^java.util.Collection forms)]]
+        (let [admitted (compile/compile-tx ctx input {:scalar-admission? true})
+              fallback (:fallback admitted)]
+          (is (= :dynamic (:strategy fallback)))
+          (is (identical? input (:entries fallback)))
+          (is (= (identical? input forms)
+                 (boolean (:ordinary-preflight-declined? fallback)))))))
+    (let [value (lazy-seq (swap! effects conj :value) [1])]
+      (is (marked? (conj prefix [:db/add 1 :n value])))
+      (is (marked? (conj prefix {:db/id 1 :n value}))))
+    ;; The explicit-additions preflight already rejected the annotated tail,
+    ;; even though the untyped, ordinary prefix stops the ordered rule first.
+    (is (marked? [[:db/add 1 :unknown 1 7] (with-meta [:db/add 2 :n 2] {:app/x 1})]))
+    (is (not (marked? [[:db/add 0 :unknown 7]])))
+    (is (not (marked? [{:db/id 0 :unknown 7}])))
+    (is (not (marked? (with-meta prefix {:caller true}))))
+    (is (not (marked? (conj prefix opaque [:db.fn/call identity]))))
+    (is (not (marked? (lazy-seq (swap! effects conj :root) late-call))))
+    (let [mutable (org.eclipse.collections.impl.list.mutable.FastList.
+                    ^java.util.Collection late-call)]
+      (is (not (marked? mutable))))
+    (is (empty? @effects))))
+
 (deftest request-shapes-never-bind-opaque-ids
   (let [effects (atom [])
         host (proxy [Number] []

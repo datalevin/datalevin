@@ -1,0 +1,517 @@
+;;
+;; Copyright (c) Huahai Yang. All rights reserved.
+;; The use and distribution terms for this software are covered by the
+;; Eclipse Public License 2.0 (https://opensource.org/license/epl-2-0)
+;; which can be found in the file LICENSE at the root of this distribution.
+;; By using this software in any fashion, you are agreeing to be bound by
+;; the terms of this license.
+;; You must not remove this notice, or any other, from this software.
+;;
+(ns ^:no-doc datalevin.query.optimizer.plan-build.scan
+  "Count matching datoms and construct and price native entity scans."
+  (:require
+   [datalevin.constants :as c]
+   [datalevin.db :as db]
+   [datalevin.lmdb :as l]
+   [datalevin.query-util :as qu]
+   [datalevin.query.optimizer.estimates :refer [estimate-round]]
+   [datalevin.query.optimizer.plan-cost
+    :refer [estimate-base-cost estimate-base-size estimate-scan-v-cost
+            fast-clause-count zero-count-clause-size]]
+   [datalevin.query.optimizer.range :as qor]
+   [datalevin.query.optimizer.sampling :refer [-sample]]
+   [datalevin.query.plan :as qplan :refer [find-index]]
+   [datalevin.query.predicate :as qpred]
+   [datalevin.query.resolve :as qresolve]
+   [datalevin.util :as u :refer [concatv map+]])
+  (:import
+   [datalevin.db DB]
+   [datalevin.storage Store]
+   [java.util List]))
+
+(def ^:private add-pred qor/add-pred)
+
+(def ^:private range->inequalities qor/range->inequalities)
+
+(defn- activate-var-pred
+  [var clause]
+  (qor/activate-var-pred {:make-call qresolve/make-call
+                          :prepare-call qresolve/prepare-call
+                          :resolve-pred qresolve/resolve-pred}
+                         var clause))
+
+(defn- attr-var [{:keys [var]}] (or var '_))
+
+(defn- count-node-datoms
+  [^DB db {:keys [free bound] :as node}]
+  (reduce
+    (fn [{:keys [mcount] :as node} [k i clause]]
+      (let [c (fast-clause-count db nil clause (long mcount))
+            c (if (zero? c) (zero-count-clause-size db nil clause) c)]
+        (cond
+          (zero? c)          (reduced (assoc node :mcount 0))
+          (< c ^long mcount) (-> node
+                                 (assoc-in [k i :count] c)
+                                 (assoc :mcount c :mpath [k i]))
+          :else              (assoc-in node [k i :count] c))))
+    (assoc node :mcount Long/MAX_VALUE)
+    (let [flat (fn [k m] (map-indexed (fn [i clause] [k i clause]) m))]
+      (concat (flat :bound bound) (flat :free free)))))
+
+(defn- count-known-e-datoms
+  [db e {:keys [bound free] :as node}]
+  (reduce
+    (fn [{:keys [mcount] :as node} [k i clause]]
+      (let [c (fast-clause-count db e clause (long mcount))
+            c (if (zero? c) (zero-count-clause-size db e clause) c)]
+        (cond
+          (zero? c)          (reduced (assoc node :mcount 0))
+          (< c ^long mcount) (-> node
+                                 (assoc-in [k i :count] c)
+                                 (assoc :mcount c :mpath [k i]))
+          :else              (assoc-in node [k i :count] c))))
+    (assoc node :mcount Long/MAX_VALUE)
+    (let [flat (fn [k clauses]
+                 (map-indexed (fn [i clause] [k i clause]) clauses))]
+      (concat (flat :bound bound) (flat :free free)))))
+
+(defn- count-datoms
+  [db e node]
+  (unreduced (if (int? e)
+               (count-known-e-datoms db e node)
+               (count-node-datoms db node))))
+
+(defn- add-back-range
+  [v {:keys [pred range]}]
+  (if range
+    (let [range-pred
+          (reduce
+            (fn [p r]
+              (if r
+                (add-pred
+                  p
+                  (reduce (fn [p clause]
+                            (add-pred p (activate-var-pred v clause)))
+                          nil (range->inequalities v r))
+                  true)
+                p))
+            nil range)]
+      (add-pred pred range-pred))
+    pred))
+
+(defn- simple-range-pred?
+  "Whether add-back-range produces only one index-derived range predicate.
+  Keep residual predicates and disjoint ranges on the ordinary predicate cost
+  path: both can do materially more work per scanned entity."
+  [{:keys [pred range]}]
+  (and (nil? pred) (vector? range) (= 1 (count range))))
+
+(defn merge-pred-options
+  [v clause]
+  (let [pred (add-back-range v clause)]
+    (cond-> {:pred pred}
+      (and pred (simple-range-pred? clause)) (assoc :range-pred? true))))
+
+(defn- attrs-vec
+  [attrs pred-options skips fidxs]
+  (mapv (fn [a options skip? f]
+          [a (cond-> (assoc options :skip? false :fidx nil)
+               skip?     (assoc :skip? true)
+               f         (assoc :fidx f :skip? true))])
+        attrs pred-options skips fidxs))
+
+(defn aid [db] #(((db/-schema db) %) :db/aid))
+
+(defn- predicate-only-clause?
+  [materialized-vars {:keys [var pred range]}]
+  (and (some? materialized-vars)
+       (qu/binding-var? var)
+       (not (qu/placeholder? var))
+       (not (contains? materialized-vars var))
+       (or pred range)))
+
+(defn- init-steps
+  [db e node single? sample? materialized-vars]
+  (let [{:keys [bound free mpath mcount]}            node
+        {:keys [attr var val range pred] :as clause} (get-in node mpath)
+
+        know-e? (int? e)
+        no-var? (or (not var) (qu/placeholder? var))
+        pred    (if (and know-e? var)
+                  (add-back-range var clause)
+                  pred)
+
+        init (cond-> (qplan/map->InitStep
+                       {:attr attr :vars [e] :out [e]
+                        :mcount (:count clause)})
+               var     (assoc :pred pred
+                              :vars (cond-> [e]
+                                      (not no-var?) (conj var))
+                              :range range)
+               (predicate-only-clause? materialized-vars clause)
+               (assoc :predicate-only? true)
+               (some? val) (assoc :val val)
+               know-e? (assoc :know-e? true)
+               true    (#(let [vars (:vars %)]
+                           (assoc % :cols (if (= 1 (count vars))
+                                            [e]
+                                            [e #{attr var}])
+                                  :strata [(set vars)]
+                                  :seen-or-joins #{})))
+
+               (and (not single?) sample?)
+               (#(if (< ^long c/init-exec-size-threshold ^long mcount)
+                   (cond-> (assoc % :sample (-sample % db nil))
+                     (and pred (= 1 (+ (count bound) (count free))))
+                     ;; Init sampling already applies its predicate. Retain
+                     ;; the input count so that yield is not lost when the
+                     ;; node has only this one attribute.
+                     (assoc :sample-input-size
+                            (if (or range (some? val))
+                              (min (long mcount)
+                                   (long c/init-exec-size-threshold))
+                              (.size ^List (-sample (assoc % :pred nil) db nil)))))
+                   (assoc % :result (qplan/step-execute % db nil)))))]
+    (cond-> [init]
+      (< 1 (+ (count bound) (count free)))
+      (conj
+        (let [[k i]   mpath
+              bound1  (mapv (fn [{:keys [val] :as b}]
+                              (-> b
+                                  (update :pred add-pred
+                                          (qpred/shareable-predicate
+                                            #(= val %)))
+                                  ;; A constant is checked by the predicate;
+                                  ;; no later operator consumes its value.
+                                  (assoc :var '_)))
+                            (if (= k :bound) (u/vec-remove bound i) bound))
+              all     (->> (concatv bound1
+                                    (if (= k :free) (u/vec-remove free i) free))
+                           (sort-by (fn [{:keys [attr]}] ((aid db) attr))))
+              attrs   (mapv :attr all)
+              vars    (mapv attr-var all)
+              ;; A constant or placeholder in one clause must not suppress a
+              ;; variable from another clause on the same attribute.
+              skips   (mapv #(or (= % '_) (qu/placeholder? %)) vars)
+              pred-options
+              (mapv (fn [v clause]
+                      (cond-> (merge-pred-options v clause)
+                        (predicate-only-clause?
+                          materialized-vars clause)
+                        (assoc :predicate-only? true)))
+                    vars all)
+              attrs-v      (attrs-vec attrs pred-options skips (repeat nil))
+              cols         (into (:cols init)
+                                 (sequence
+                                   (comp
+                                     (map (fn [a v skip?]
+                                            (when-not skip? #{a v})))
+                                     (remove nil?))
+                                   attrs vars skips))
+              strata       (conj (:strata init) (set vars))
+              ires         (:result init)
+              isp          (:sample init)
+              step         (qplan/->MergeScanStep
+                             0 attrs-v vars [e] [e] cols strata #{} nil nil)]
+          (cond-> step
+            ires (assoc :result (qplan/step-execute step db ires))
+            isp  (assoc :sample (-sample step db isp))))))))
+
+(defn ^:no-doc initialization-step
+  "Emit the existing native initialization for one complete fixed attribute.
+  This is pure: no metadata refresh, statistics, cache, sampling or read is
+  needed to choose between a single pattern's physical alternatives. The
+  caller validates its schema and supplies nil for an unobserved value."
+  [entity attribute value-variable]
+  (first (init-steps nil entity
+                    {:free [{:attr attribute :var value-variable}]
+                     :bound [] :mpath [:free 0]}
+                    true false (if value-variable #{value-variable} #{}))))
+
+(defn ^:no-doc entity-lookup-step
+  "Emit the native merge scan for a single attribute over an entity-key spool.
+  Like initialization-step this is pure; schema and read ownership stay with
+  the caller. nil value-variable means each matching entry needs no payload."
+  [entity attribute value-variable]
+  (qplan/->MergeScanStep
+    0 [[attribute {:skip? (nil? value-variable)}]]
+    (if value-variable [value-variable] []) [entity] [entity]
+    (cond-> [entity] value-variable (conj #{attribute value-variable}))
+    [(cond-> #{entity} value-variable (conj value-variable))] #{} nil nil))
+
+(defn ^:no-doc value-lookup-step
+  "Emit the native equal-value link over a distinct value-key spool. The
+  caller admits keys, validates the pinned schema and owns read execution."
+  [entity attribute value-variable]
+  (qplan/->LinkStep
+    :val-eq 0 attribute entity nil [value-variable] [value-variable entity]
+    [#{attribute value-variable} entity] [#{value-variable} #{entity}] #{}))
+
+(defn base-plan
+  ([db nodes e]
+   (base-plan db nodes e false true))
+  ([db nodes e single?]
+   (base-plan db nodes e single? true))
+  ([db nodes e single? sample?]
+   (base-plan db nodes e single? sample? nil))
+  ([db nodes e single? sample? materialized-vars]
+   (let [node   (get nodes e)
+         mcount (:mcount node)]
+     (when (and (:mpath node) (not (zero? ^long mcount)))
+       (let [isteps (cond->> (init-steps db e node single? sample?
+                                        materialized-vars)
+                      (not sample?)
+                      (mapv #(assoc % :deferred-projection? true)))]
+         (if single?
+           (qplan/->Plan isteps nil nil 0)
+           (qplan/->Plan isteps
+                      (estimate-base-cost node isteps)
+                      (if sample?
+                        (estimate-base-size mcount isteps)
+                        mcount)
+                      0)))))))
+
+(defn writing? [db] (l/writing? (.-lmdb ^Store (.-store ^DB db))))
+
+(defn update-nodes
+  [db nodes]
+  (if (= (count nodes) 1)
+    (let [[e node] (first nodes)] {e (count-datoms db e node)})
+    (let [f (bound-fn [e] [e (count-datoms db e (get nodes e))])]
+      (into {} (if (writing? db)
+                 (map f (keys nodes))
+                 (map+ f (keys nodes)))))))
+
+(defn build-base-plans
+  [db nodes component deferred materialized-vars]
+  (let [f (bound-fn [e]
+            (when-let [plan (base-plan db nodes e false
+                                      (not (contains? deferred e))
+                                      materialized-vars)]
+              [[e] plan]))]
+    (into {} (if (writing? db)
+               (keep f component)
+               (keep identity (map+ f component))))))
+
+(defn- proven-eav-clause?
+  [step entity-idx attr value-idx]
+  (= value-idx (get-in step [:eav-provenance entity-idx attr])))
+
+(defn merge-scan-step
+  [db last-step index new-key new-steps]
+  (let [in               (:out last-step)
+        out              (if (set? in) (set new-key) new-key)
+        lcols            (:cols last-step)
+        lstrata          (:strata last-step)
+        ncols            (:cols (peek new-steps))
+        [s1 s2]          new-steps
+        val1             (:val s1)
+        [_ v1]           (:vars s1)
+        logical-emit-v1? (and v1 (some? (find-index v1 ncols)))
+        predicate-v1?    (and logical-emit-v1? (:predicate-only? s1))
+        emit-v1?         (and logical-emit-v1? (not predicate-v1?))
+        a1               (:attr s1)
+        ip-options       (merge-pred-options v1 s1)
+        ip               (cond-> (:pred ip-options)
+                           (some? val1)
+                           (add-pred
+                             (qpred/shareable-predicate #(= % val1))))
+        ip-options       (cond-> (assoc ip-options :pred ip)
+                           (some? val1) (dissoc :range-pred?)
+                           (and (some? val1)
+                                (nil? (:pred s1))
+                                (nil? (:range s1)))
+                           (assoc :constant-pred? true))
+        checks           (filterv (comp :skip? second) (:attrs-v s2))
+        attrs-v2         (remove (comp :skip? second) (:attrs-v s2))
+        get-a            (fn [coll] (some #(when (keyword? %) %) coll))
+        [raw-attrs-v vars cols elided predicate-vars]
+        (reduce
+          (fn [[attrs-v vars cols elided predicate-vars] col]
+            (let [v (some #(when (symbol? %) %) col)]
+              (if (and ip (= v v1))
+                [attrs-v vars cols elided predicate-vars]
+                (let [a          (get-a col)
+                      attr-options
+                      (or (some (fn [[attr options]]
+                                  (when (and (= a attr) (:pred options))
+                                    options))
+                                attrs-v2)
+                          (some (fn [[attr options]]
+                                  (when (= a attr) options))
+                                attrs-v2))
+                      options    (if attr-options
+                                   (select-keys
+                                     attr-options
+                                     [:pred :range-pred?
+                                      :predicate-only?])
+                                   {:pred nil})
+                      predicate? (boolean (:predicate-only? options))]
+                  (if-let [f (find-index v lcols)]
+                    (if (and (nil? (:pred options))
+                             (proven-eav-clause? last-step index a f))
+                      [attrs-v vars cols
+                       (conj elided
+                             [a (assoc options :skip? true :fidx f)])
+                       predicate-vars]
+                      [(conj attrs-v
+                             [a (assoc options :skip? true :fidx f)])
+                       vars cols elided predicate-vars])
+                    (if predicate?
+                      [(conj attrs-v
+                             [a (assoc options :skip? true :fidx nil)])
+                       vars cols elided (conj predicate-vars v)]
+                      [(conj attrs-v
+                             [a (assoc options
+                                       :skip? false
+                                       :fidx nil)])
+                       (conj vars v) (conj cols col) elided
+                       predicate-vars]))))))
+          (if (or ip (nil? v1))
+            [[[a1 (assoc ip-options
+                         :skip? (not emit-v1?)
+                         :fidx nil)]]
+             (if emit-v1? [v1] [])
+             (if emit-v1? [#{a1 v1}] [])
+             []
+             (if predicate-v1? [v1] [])]
+            [[] [] [] [] []])
+          (rest ncols))
+        ;; Constants and wildcards have no output column, but remain physical
+        ;; checks. Keep them separate from a projected value of the same
+        ;; attribute: on cardinality-many data those are independent clauses.
+        raw-attrs-v      (into raw-attrs-v checks)
+        ;; MergeScanStep requires at least one physical attribute. Retain one
+        ;; otherwise redundant check for degenerate duplicate-clause queries.
+        [scan-attrs-v remaining-elided]
+        (if (and (empty? raw-attrs-v) (seq elided))
+          [[(first elided)] (vec (rest elided))]
+          [raw-attrs-v elided])
+        elided-attrs     (mapv first remaining-elided)
+        cost-attrs-v     (when (seq remaining-elided)
+                           (into scan-attrs-v remaining-elided))
+        ;; The tuple-dependent equality check disabled the entity cache. Keep
+        ;; that allocation-free mode after provenance makes the check itself
+        ;; redundant; linked expansion inputs are normally unique by entity.
+        attrs-v          (if (seq remaining-elided)
+                           (mapv
+                             (fn [[attr options]]
+                               [attr (assoc options :cache-eids? false)])
+                             scan-attrs-v)
+                           scan-attrs-v)
+        fcols            (into lcols (sort-by (comp (aid db) get-a) cols))
+        strata           (conj lstrata (set vars))
+        lseen            (:seen-or-joins last-step)
+        step             (qplan/->MergeScanStep index attrs-v vars in out fcols
+                                             strata lseen nil nil)]
+    (cond-> step
+      (seq remaining-elided)
+      (assoc :elided-eav-attrs elided-attrs
+             :cost-attrs-v cost-attrs-v)
+
+      (seq predicate-vars)
+      (assoc :predicate-only-vars predicate-vars
+             :cost-var-count (+ (count vars) (count predicate-vars))))))
+
+(defn col-var
+  [col]
+  (if (set? col)
+    (some #(when (symbol? %) %) col)
+    col))
+
+(defn col-attr
+  [col]
+  (when (set? col)
+    (some #(when (keyword? %) %) col)))
+
+(defn merge-scan-cost
+  "Count the work of merge-scan-step without building its predicates, sorted
+  columns or operator. Elided EAV checks still contribute to the existing cost
+  model, and predicate-only variables still contribute to its logical width."
+  [input-cols new-steps size]
+  (let [[init merge]  new-steps
+        [_ first-var] (:vars init)
+        columns       (:cols (peek new-steps))
+        initial-pred? (or (:pred init) (some identity (:range init))
+                          (some? (:val init)))
+        initial?      (or initial-pred? (nil? first-var))
+        checks        (filter (comp :skip? second) (:attrs-v merge))
+        attrs-v       (remove (comp :skip? second) (:attrs-v merge))]
+    (loop [columns (next columns)
+           vars    (long
+                     (if (and initial? first-var
+                              (some? (find-index
+                                       first-var (:cols (peek new-steps)))))
+                       1
+                       0))
+           preds   (long
+                     (+ (count (filter
+                                 (fn [[_ {:keys [pred range-pred?]}]]
+                                   (and pred (not range-pred?)))
+                                 checks))
+                        (if (and initial-pred?
+                                 (or (some? (:val init))
+                                     (not (simple-range-pred? init))))
+                          1
+                          0)))
+           fidxs   (long 0)]
+      (if-let [col (first columns)]
+        (let [v (col-var col)]
+          (if (and initial-pred? (= v first-var))
+            (recur (next columns) vars preds fidxs)
+            (let [a       (col-attr col)
+                  options (or (some (fn [[attr options]]
+                                      (when (and (= a attr)
+                                                 (:pred options))
+                                        options)) attrs-v)
+                              (some (fn [[attr options]]
+                                      (when (= a attr) options))
+                                    attrs-v))
+                  bound?  (some? (find-index v input-cols))]
+              (recur (next columns)
+                     (if bound? vars (inc vars))
+                     (if (and (:pred options)
+                              (not (:range-pred? options)))
+                       (inc preds) preds)
+                     (if bound? (inc fidxs) fidxs)))))
+        (estimate-scan-v-cost (long size) vars preds fidxs)))))
+
+(defn attribute-group-plan
+  [{:keys [steps cost size recency]} new-key
+   {:keys [id owner role clauses selectivity]}]
+  (let [last-step (peek steps)
+        index     (find-index owner (:cols last-step))]
+    (when (some? index)
+      (let [in     (:out last-step)
+            out    (if (set? in) (set new-key) new-key)
+            lcols  (:cols last-step)
+            [attrs-v vars cols]
+            (reduce
+              (fn [[attrs-v vars cols] {:keys [attr var] :as clause}]
+                (let [options (merge-pred-options var clause)]
+                  (if-let [fidx (find-index var lcols)]
+                    [(conj attrs-v
+                           [attr (assoc options :skip? true :fidx fidx)])
+                     vars cols]
+                    [(conj attrs-v
+                           [attr (assoc options :skip? false :fidx nil)])
+                     (conj vars var)
+                     (conj cols #{attr var})])))
+              [[] [] []] clauses)
+            step   (assoc
+                     (qplan/->MergeScanStep
+                       index attrs-v vars in out (into lcols cols)
+                       (conj (:strata last-step) (set vars))
+                       (:seen-or-joins last-step) nil nil)
+                     :attribute-group id
+                     :attribute-group-owner owner
+                     :attribute-group-role role)
+            result-size
+            (cond
+              (zero? (long size)) 0
+              (zero? (double selectivity)) 0
+              :else (max 1 (estimate-round
+                             (* (double size) (double selectivity)))))]
+        (qplan/->Plan [step]
+                   (+ ^long cost ^long (estimate-scan-v-cost step size))
+                   result-size recency)))))

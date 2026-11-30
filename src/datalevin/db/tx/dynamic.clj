@@ -1822,7 +1822,7 @@
          (and (identical? clojure.lang.PersistentVector (class initial-es))
               (not (::runtime/value-tempids initial-report)))
          ordinary
-         (when preflight?
+         (when (and preflight? (not (:ordinary-preflight-declined? program)))
            (bind-ordinary-operands
              initial-es (empty? (:tx-data initial-report)) ctx true))]
      (if ordinary

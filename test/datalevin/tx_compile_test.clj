@@ -47,7 +47,7 @@
         mutable (doto (FastList.) (.add [:db/add 1 :value 7]))]
     (is (= :scalar-operations (compile/stable-request-shape forms)))
     (is (= :dynamic (compile/stable-request-shape lazy-input)))
-    (is (= :dynamic (compile/stable-request-shape [[:db.fn/call host]])))
+    (is (= :dynamic-non-ordinary (compile/stable-request-shape [[:db.fn/call host]])))
     (is (nil? (compile/stable-request-shape mutable)))
     (is (empty? @effects))))
 

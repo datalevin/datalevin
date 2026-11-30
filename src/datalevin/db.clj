@@ -1700,7 +1700,7 @@
      (let [forms (txcompile/snapshot-request forms)]
        (when-let [shape (or (:request-shape options)
                             (txcompile/literal-request-shape forms))]
-         (when-not (identical? :dynamic shape)
+         (when-not (txcompile/dynamic-request-shape? shape)
            (capture-compiled-request db forms shape options)))))))
 
 (defn ^:no-doc prepare-writer-request
@@ -1734,7 +1734,8 @@
      (let [forms (txcompile/snapshot-request forms)]
        (when-let [shape (or request-shape
                             (txcompile/literal-request-shape forms))]
-         (when (and (not (#{:ordered :dynamic} shape))
+         (when (and (not (identical? :ordered shape))
+                    (not (txcompile/dynamic-request-shape? shape))
                     (or (nil? (l/explicit-transaction-timeout))
                         (#{:scalar :scalar-operations :scalar-aliases
                            :explicit-additions} shape)))
@@ -2021,7 +2022,7 @@
                                      txcommon/*batch-prepare*))
                 (txcommon/materialize-scalar-pending! txcommon/*batch-prepare* db))
               (let [forms   (txplan/request-forms forms)
-                    program (txcompile/compile-program ctx forms)
+                    program (txcompile/compile-program ctx forms (:request-shape options))
                     report  (txdynamic/execute-dynamic-region
                               (request-execution-report initial) program tx-time)]
                 (when *tx-compiler-observer*

@@ -658,6 +658,11 @@
                  (not (:db.attr/preds props)))
         (if (:db/unique props) 1 0)))))
 
+(defn- ordinary-map-field-flags [schema attr value]
+  (when-some [flags (ordinary-value-flags schema attr value)]
+    (when-not (= :db.cardinality/many (:db/cardinality (schema attr)))
+      flags)))
+
 (defn ordinary-addition-flags
   "Analyze one already-demanded plain form without correction or store reads.
   Bit zero marks uniqueness, bit one an implicit ID. The runtime may supply a
@@ -684,11 +689,8 @@
                (fn [flags attr value]
                  (if (identical? :db/id attr)
                    flags
-                   (if-some [attr-flags (ordinary-value-flags schema attr value)]
-                     (if (not= :db.cardinality/many
-                               (:db/cardinality (schema attr)))
-                       (bit-or (long flags) (long attr-flags))
-                       (reduced nil))
+                   (if-some [attr-flags (ordinary-map-field-flags schema attr value)]
+                     (bit-or (long flags) (long attr-flags))
                      (reduced nil))))
                (if implicit? 2 0) entity)))
          (let [[op e attr value tx] entity]
@@ -696,6 +698,20 @@
                       (ordinary-nonnegative-id? e)
                       (or (nil? tx) (and (inert-scalar-value? tx) (integer? tx))))
              (ordinary-value-flags schema attr value))))))))
+
+(defn- classify-ordinary-form
+  "Classify an already inspected form for raw-vector preflight. An opaque
+  form's metadata and a private map tempid belong to the runtime."
+  [ctx form]
+  (if (some? (ordinary-addition-flags ctx form true false))
+    :ordinary
+    (when (or (identical? clojure.lang.PersistentVector (class form))
+              (identical? Datom (class form))
+              (not (instance? clojure.lang.IMeta form))
+              (and (plain-map? form)
+                   (let [e (:db/id form)]
+                     (or (nil? e) (inert-scalar-value? e) (vector? e)))))
+      :dynamic-non-ordinary)))
 
 (defn ordinary-addition-proof
   "Attach compiler eligibility flags to demanded input and its resolver-staging
@@ -1667,42 +1683,60 @@
                  (or (nil? (nth form 3)) (sequential? (nth form 3))))
         form))))
 
-(defn literal-request-shape
-  "Recognize a materialized independent family or declarative operation program.
-  Full value/schema eligibility remains in the compiler; no sequences are forced."
-  [forms]
+(defn- declarative-form-shape [form]
+  (cond
+    (identical? Datom (class form)) :ordered
+    (plain-map? form) (when (declarative-map-syntax? form) :ordered)
+    (identical? clojure.lang.PersistentVector (class form))
+    (let [op (nth form 0 nil) n (count form)]
+      (if (and (keyword? op)
+               (case op
+                 :db/add                                  (<= 4 n 5)
+                 :db/retract                              (<= 3 n 4)
+                 (:db.fn/cas :db/cas)                     (= n 5)
+                 :db.fn/retractAttribute                  (= n 3)
+                 (:db.fn/retractEntity :db/retractEntity) (= n 2)
+                 false))
+        (when (and (or (nil? (meta form)) (application-add-metadata? (meta form)))
+                   (declarative-entity-syntax? (nth form 1 nil)))
+          :ordered)
+        ;; Ordinary operations are four- or five-operand :db/add vectors.
+        :dynamic-non-ordinary))
+    ;; Preserve the runtime metadata checkpoint of an opaque IMeta form.
+    (not (instance? clojure.lang.IMeta form)) :dynamic-non-ordinary))
+
+(defn- classify-request [forms]
   (or (independent-request-shape forms)
       (when (literal-patch-form forms) :patch)
-      (when (and
-              (identical? clojure.lang.PersistentVector (class forms))
-              (nil? (meta forms)) (seq forms)
-              (every?
-                (fn [form]
-                  (or
-                    (identical? Datom (class form))
-                    (declarative-map-syntax? form)
-                    (and
-                      (identical? clojure.lang.PersistentVector (class form))
-                      (or (nil? (meta form))
-                          (application-add-metadata? (meta form)))
-                      (declarative-entity-syntax? (nth form 1 nil))
-                      (let [n (count form)]
-                        (case (nth form 0 nil)
-                          :db/add                                  (<= 4 n 5)
-                          :db/retract                              (<= 3 n 4)
-                          (:db.fn/cas :db/cas)                     (= n 5)
-                          :db.fn/retractAttribute                  (= n 3)
-                          (:db.fn/retractEntity :db/retractEntity) (= n 2)
-                          false)))))
-                forms))
-        :ordered)))
+      (when (and (identical? clojure.lang.PersistentVector (class forms))
+                 (nil? (meta forms)) (seq forms))
+        (reduce (fn [_ form]
+                  (let [shape (declarative-form-shape form)]
+                    (if (identical? :ordered shape) shape (reduced shape))))
+                :ordered forms))))
+
+(defn dynamic-request-shape?
+  "Whether admission ruled out the independently compiled request families."
+  [shape]
+  (or (identical? :dynamic shape) (identical? :dynamic-non-ordinary shape)))
+
+(defn- non-ordinary-shape? [shape]
+  ;; The scalar-aliases classifier saw a lookup ref or ident entity operand.
+  (or (identical? :dynamic-non-ordinary shape) (identical? :scalar-aliases shape)))
+
+(defn literal-request-shape
+  "Recognize an independent family or declarative program without demanding input."
+  [forms]
+  (let [shape (classify-request forms)]
+    (when-not (identical? :dynamic-non-ordinary shape) shape)))
 
 (defn stable-request-shape
-  "Carry an immutable request's structural decision across admission. :dynamic
-  records an ordinary decline. Mutable FastLists need a fresh writer snapshot."
+  "Carry a structural decision for immutable input. :dynamic-non-ordinary
+  distinguishes a proven ordinary decline from an unclassified :dynamic input.
+  Mutable FastLists need a writer snapshot."
   [forms]
   (when-not (identical? FastList (class forms))
-    (or (literal-request-shape forms) :dynamic)))
+    (or (classify-request forms) :dynamic)))
 
 (defn- canonical-scalar-alias?
   [ctx e]
@@ -2083,17 +2117,20 @@
   Reference preprocessing can discard vector stamps/annotations; Datoms retain
   theirs. Correction still follows complete eligibility and distinctness."
   [ctx forms infos]
-  (let [rebuild-reference-vectors?
-        (not (and (ordinary-analysis-enabled? ctx)
-                  (every?
-                    #(some? (ordinary-addition-flags ctx % true false))
-                    forms)))
+  (let [ordinary
+        (when (ordinary-analysis-enabled? ctx)
+          (reduce (fn [_ form]
+                    (let [result (classify-ordinary-form ctx form)]
+                      (if (identical? :ordinary result) result (reduced result))))
+                  :ordinary forms))
+        rebuild-reference-vectors? (not (identical? :ordinary ordinary))
         prepared
         (compile-scalar-plan
           ctx forms :scalar-aliases true true true
           rebuild-reference-vectors? infos)]
-    (when (instance? datalevin.db.tx.plan.TxPlan prepared)
-      (assoc prepared :explicit-tx? true))))
+    (if (instance? datalevin.db.tx.plan.TxPlan prepared)
+      (assoc prepared :explicit-tx? true)
+      (when (identical? :dynamic-non-ordinary ordinary) ordinary))))
 
 (defn prepared-write-attribute
   "Bind reusable addition metadata without consulting parameter values.
@@ -2499,10 +2536,14 @@
     [:db/retract (.-e form) (.-a form) (.-v form)]))
 
 (defn compile-program
-  "Retain original input for demanded execution by its realization driver.
-  No input methods, metadata, schema values or callbacks are consulted."
-  [ctx forms]
-  (plan/->TxPlan ctx :dynamic forms nil))
+  "Retain original input for demanded execution. The optional shape must
+  describe these same forms under this context."
+  ([ctx forms] (plan/->TxPlan ctx :dynamic forms nil))
+  ([ctx forms shape]
+   (cond-> (compile-program ctx forms)
+     (and (non-ordinary-shape? shape)
+          (identical? clojure.lang.PersistentVector (class forms)))
+     (assoc :ordinary-preflight-declined? true))))
 
 (defn- ordered-bound-props
   [ctx infos attr]
@@ -2618,17 +2659,19 @@
            (or (canonical-scalar-value? (:validate-data? (:opts ctx)) vt value)
                (pure-scalar-coercion? vt value))))))
 
-(declare ordered-map?)
+(declare check-ordered-map)
 
 (defn- ordered-map-field?
   [ctx infos props value depth]
   (if (and (identical? :db.type/ref (:db/valueType props))
            (plain-map? value))
-    (ordered-map? ctx infos value (inc (long depth)))
+    (check-ordered-map ctx infos value (inc (long depth)) false)
     (ordered-value? ctx infos props value)))
 
-(defn- ordered-map?
-  [ctx infos form depth]
+(defn- check-ordered-map
+  "With retain-decline?, the rejected field can also disqualify ordinary
+  preflight. Nested maps use boolean eligibility at their parent field."
+  [ctx infos form depth retain-decline?]
   (and (< (long depth) 64) (plain-map? form)
        (or (nil? (meta form))
            (and (application-add-metadata? (meta form))
@@ -2662,8 +2705,12 @@
                             (every? #(ordered-map-field? ctx infos props % depth)
                                     value)
                             (ordered-map-field? ctx infos props value depth)))
-                   true (reduced false)))
-               (reduced false))))
+                   true
+                   (reduced
+                     (when (and retain-decline?
+                                (nil? (ordinary-map-field-flags (:schema ctx) attr value)))
+                       :dynamic-non-ordinary))))
+               (reduced (when retain-decline? :dynamic-non-ordinary)))))
          true form)))
 
 (defn- ordered-form?
@@ -2780,7 +2827,7 @@
   entity expansion retains ordinary preprocessing and private-ID assignment."
   [ctx infos entity]
   (and
-    (ordered-map? ctx infos entity 0)
+    (check-ordered-map ctx infos entity 0 false)
     (every?
       (fn [[a value]]
         (or (identical? :db/id a)
@@ -2819,21 +2866,47 @@
         (when (instance? datalevin.db.tx.plan.TxPlan prepared)
           {:prefix-plan prepared :prefix-count (count prefix)})))))
 
+(defn- ordered-form-shape [ctx infos form retain-decline?]
+  (if (plain-map? form)
+    (let [result (check-ordered-map ctx infos form 0 retain-decline?)]
+      (cond
+        (true? result) :ordered
+        (identical? :dynamic-non-ordinary result) result
+        (and retain-decline?
+             (or (some? (meta form)) (keyword? (:db/id form)) (vector? (:db/id form))))
+        :dynamic-non-ordinary))
+    (if (ordered-form? ctx infos form)
+      :ordered
+      (when (and retain-decline? (identical? :dynamic-non-ordinary
+                                             (classify-ordinary-form ctx form)))
+        :dynamic-non-ordinary))))
+
 (defn- compile-ordered-region
-  "Retain original declarative forms and an optional independent prefix proof.
-  Preparation owns expansion, reference stamps, pending state and retries."
-  [ctx forms infos]
+  "Retain original forms and an optional independent prefix proof. A form that
+  rules out both ordered and ordinary execution can go directly to the driver."
+  [ctx forms infos dynamic-fallback?]
   (when (and (identical? clojure.lang.PersistentVector (class forms))
              (nil? (meta forms)) (seq forms)
              (not (:auto-entity-time? (:opts ctx))))
-    (let [infos (or infos (HashMap.))]
-      (when (every?
-              #(if (plain-map? %)
-                 (ordered-map? ctx infos % 0)
-                 (ordered-form? ctx infos %))
-              forms)
-        (merge (plan/->TxPlan ctx :ordered forms nil)
-               (ordered-independent-prefix ctx infos forms))))))
+    (let [infos (or infos (HashMap.))
+          shape (reduce (fn [_ form]
+                          (let [shape (ordered-form-shape ctx infos form dynamic-fallback?)]
+                            (if (identical? :ordered shape) shape (reduced shape))))
+                        :ordered forms)]
+      (case shape
+        :ordered (merge (plan/->TxPlan ctx :ordered forms nil)
+                        (ordered-independent-prefix ctx infos forms))
+        :dynamic-non-ordinary (compile-program ctx forms shape)
+        nil))))
+
+(defn- compile-fallback
+  [ctx forms original infos ordered? dynamic? fallback-shape]
+  (or (when ordered?
+        (compile-ordered-region ctx forms infos
+                                (and dynamic? (identical? forms original)
+                                     (not (non-ordinary-shape? fallback-shape)))))
+      ;; A declined snapshot must not freeze the live dynamic cursor.
+      (when dynamic? (compile-program ctx original fallback-shape))))
 
 (defn snapshot-request
   "Snapshot an exact FastList for planning without inspecting its elements.
@@ -2842,7 +2915,7 @@
   (if (identical? FastList (class forms)) (vec forms) forms))
 
 (defn- compile-scalar-family
-  [ctx forms shape infos literal? admission?]
+  [ctx forms original shape infos literal? admission?]
   (let [aliases? (identical? shape :scalar-aliases)
         full?    (or aliases? (not literal?))
         binding  (when admission? (volatile! :source))
@@ -2856,9 +2929,9 @@
                                        (identical? :duplicate @binding))))
           (compile-mixed-region* ctx forms infos))
         (if admission?
-          (let [ordered  (when-not scalar (compile-ordered-region ctx forms infos))
-                decline  {:outcome :scalar-decline :ctx ctx
-                          :fallback (or scalar ordered (compile-program ctx forms))}]
+          (let [decline {:outcome :scalar-decline :ctx ctx
+                         :fallback (or scalar (compile-fallback ctx forms original infos
+                                                               true true shape))}]
             (if (or (:auto-entity-time? (:opts ctx))
                     (identical? :ineligible @binding)
                     (identical? :duplicate @binding))
@@ -2876,7 +2949,7 @@
    (let [original forms
          forms    (snapshot-request forms)
          shape    (or literal-shape request-shape
-                      (literal-request-shape forms))
+                      (classify-request forms))
          ;; Reuse each multi-form independent rule's existing metadata table if
          ;; selection proceeds to mixed/ordered rules. Singletons keep direct
          ;; attribute binding; each table belongs to this captured context.
@@ -2897,7 +2970,7 @@
              (compile-patch-region
                ctx form (long (nth form 1)) (nth form 2) (nth form 3)))
            (:scalar :scalar-operations :scalar-aliases)
-           (compile-scalar-family ctx forms shape infos (some? literal-shape)
+           (compile-scalar-family ctx forms original shape infos (some? literal-shape)
                                   (:scalar-admission? options))
            :blind
            (or (when-not (:skip-blind? options)
@@ -2907,11 +2980,13 @@
            :mixed
            (compile-mixed-region* ctx forms infos)
            nil)]
-     (or (when-not (identical? ::small-unique-decline selected) selected)
-         (when (and (nil? literal-shape) (not (identical? :dynamic shape))
-                    (not= false (:ordered? options))
-                    (not (identical? ::small-unique-decline selected)))
-           (compile-ordered-region ctx forms infos))
-         (when (and (nil? literal-shape) (:dynamic? options))
-           ;; A declined snapshot must not freeze the live dynamic cursor.
-           (compile-program ctx original))))))
+     (if (and selected (not (identical? ::small-unique-decline selected))
+              (not (identical? :dynamic-non-ordinary selected)))
+       selected
+       (when-not literal-shape
+         (compile-fallback
+           ctx forms original infos
+           (and (not (dynamic-request-shape? shape)) (not= false (:ordered? options))
+                (not (identical? ::small-unique-decline selected)))
+           (:dynamic? options)
+           (if (identical? :dynamic-non-ordinary selected) selected shape)))))))
