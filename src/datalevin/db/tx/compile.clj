@@ -1535,6 +1535,21 @@
         (let [form (nth forms index)
               kind
               (cond
+                (identical? clojure.lang.PersistentVector (class form))
+                (let [n (count form) annotations (meta form)]
+                  (when (and (or (= n 4) (= n 5))
+                             (identical? :db/add (nth form 0))
+                             (or (nil? annotations) (application-add-metadata? annotations)))
+                    (let [e (nth form 1)
+                          kind (cond (positive-literal-id? e) 4
+                                     (literal-scalar-alias? e) 8)]
+                      (when kind
+                        (cond
+                          (and (= n 4) (nil? annotations)) kind
+                          (or (= n 4) (nil? (nth form 4))
+                              (positive-literal-id? (nth form 4)))
+                          (bit-or (long kind) 16))))))
+
                 (identical? Datom (class form))
                 (when (and (pos? (.-e ^Datom form)) (d/datom-added form)) 20)
 
@@ -1556,21 +1571,7 @@
                       (= kind 2)         kind
                       (nil? (meta form)) kind
                       (application-add-metadata? (meta form))
-                      (bit-or (long kind) 16))))
-                (identical? clojure.lang.PersistentVector (class form))
-                (let [n (count form) annotations (meta form)]
-                  (when (and (or (= n 4) (= n 5))
-                             (identical? :db/add (nth form 0))
-                             (or (nil? annotations) (application-add-metadata? annotations)))
-                    (let [e (nth form 1)
-                          kind (cond (positive-literal-id? e) 4
-                                     (literal-scalar-alias? e) 8)]
-                      (when kind
-                        (cond
-                          (and (= n 4) (nil? annotations)) kind
-                          (or (= n 4) (nil? (nth form 4))
-                              (positive-literal-id? (nth form 4)))
-                          (bit-or (long kind) 16)))))))]
+                      (bit-or (long kind) 16)))))]
           (when kind
             (let [kinds (bit-or kinds (long kind))]
               ;; New entities mixed with aliases or supplied transaction IDs
@@ -1803,20 +1804,46 @@
           (vreset! binding (singleton-candidates e attr value (.-value-type info)))
           nil)))))
 
-(defn correct-scalar-candidates!
-  "Lower saved conversion instructions once in owned scratch. Nil instructions
-  preserve values; the explicit decline marker distinguishes rejection from a
-  legitimate nil or false correction at a runtime binding checkpoint."
-  [^FastList candidates correct-value]
+(defn- correct-scalar-prefix!
+  "Return the offset of the first declined conversion, or the end of the buffer."
+  ^long [^FastList candidates correct-value]
   (loop [index 0]
     (if (< index (.size candidates))
       (if-let [vt (.get candidates (+ index 3))]
         (let [value (correct-value vt (.get candidates (+ index 2)))]
-          (when-not (identical? operand-decline value)
-            (.set candidates (+ index 2) value)
-            (recur (+ index 4))))
+          (if (identical? operand-decline value)
+            index
+            (do (.set candidates (+ index 2) value)
+                (recur (+ index 4)))))
         (recur (+ index 4)))
-      true)))
+      index)))
+
+(defn correct-scalar-candidates!
+  "Lower saved conversion instructions in owned scratch. Nil instructions
+  preserve values. The explicit decline marker is distinct from nil and false."
+  [^FastList candidates correct-value]
+  (when (= (.size candidates) (correct-scalar-prefix! candidates correct-value))
+    true))
+
+(defn- correct-literal-candidates!
+  [^FastList candidates validate? binding]
+  (let [end (correct-scalar-prefix!
+              candidates
+              (fn [vt value]
+                (if-some [corrected (try (prepare/correct-scalar-value validate? vt value)
+                                         (catch Exception _ nil))]
+                  corrected operand-decline)))]
+    (if (= end (.size candidates))
+      true
+      (when binding
+        ;; The prefix is already corrected. Resume from the failed instruction
+        ;; after checking the allocation floor at the binding checkpoint.
+        (loop [i 3]
+          (when (< i end)
+            (.set candidates i nil)
+            (recur (+ i 4))))
+        (vreset! binding candidates)
+        nil))))
 
 (defn- materialize-scalar-prefix!
   "Copy a proven canonical prefix only when later operands need lowering.
@@ -1892,7 +1919,8 @@
       (persistent! entries))))
 
 (defn- compile-scalar-plan
-  "Bind each source operand once. Correct only the fully eligible owned buffer."
+  "Bind each source operand once. When admission supplies a binding cell, record
+  either a structural decline or the operands that still need runtime correction."
   ([ctx forms shape allow-references? allow-coercion? aliases?]
    (compile-scalar-plan
      ctx forms shape allow-references? allow-coercion? aliases? nil))
@@ -2015,15 +2043,8 @@
                  nil)
                :else
                (when (or @canonical?
-                         (correct-scalar-candidates!
-                           candidates
-                           (fn [vt value]
-                             (if-some [corrected
-                                       (try
-                                         (prepare/correct-scalar-value
-                                           validate? vt value)
-                                         (catch Exception _ nil))]
-                               corrected operand-decline))))
+                         (correct-literal-candidates!
+                           candidates validate? (when-not aliases? binding)))
                  (if (and @canonical? @raw-operations?)
                    (plan/->TxPlan
                      ctx :scalar-operations forms
@@ -2821,11 +2842,12 @@
   (if (identical? FastList (class forms)) (vec forms) forms))
 
 (defn- compile-scalar-family
-  [ctx forms shape infos literal? admission]
+  [ctx forms shape infos literal? admission?]
   (let [aliases? (identical? shape :scalar-aliases)
-        binding  (when admission (volatile! :source))
-        scalar   (compile-scalar-plan ctx forms shape (not literal?)
-                                      (not literal?) aliases? nil infos binding)]
+        full?    (or aliases? (not literal?))
+        binding  (when admission? (volatile! :source))
+        scalar   (compile-scalar-plan ctx forms shape full? full? aliases?
+                                      nil infos binding)]
     (or (when (instance? datalevin.db.tx.plan.TxPlan scalar) scalar)
         ;; A mixed update-only region requires a tuple. A completed scalar
         ;; operand buffer excludes tuples, and a repeated E/A also excludes mixed.
@@ -2833,12 +2855,11 @@
                       (and binding (or (instance? FastList @binding)
                                        (identical? :duplicate @binding))))
           (compile-mixed-region* ctx forms infos))
-        (if admission
+        (if admission?
           (let [ordered  (when-not scalar (compile-ordered-region ctx forms infos))
                 decline  {:outcome :scalar-decline :ctx ctx
                           :fallback (or scalar ordered (compile-program ctx forms))}]
-            (if (or (and ordered (identical? admission :owned))
-                    (:auto-entity-time? (:opts ctx))
+            (if (or (:auto-entity-time? (:opts ctx))
                     (identical? :ineligible @binding)
                     (identical? :duplicate @binding))
               decline
@@ -2847,7 +2868,9 @@
 
 (defn compile-tx
   "Select an independent or ordered rule from a pure structural decision.
-  With :dynamic? true, retain all remaining input for demanded execution."
+  With :dynamic? true, retain remaining input for demanded execution.
+  :scalar-admission? also retains a scalar decline's fallback
+  and pending binding work for this request and metadata snapshot."
   ([ctx forms] (compile-tx ctx forms {}))
   ([ctx forms {:keys [literal-shape request-shape] :as options}]
    (let [original forms
@@ -2875,7 +2898,7 @@
                ctx form (long (nth form 1)) (nth form 2) (nth form 3)))
            (:scalar :scalar-operations :scalar-aliases)
            (compile-scalar-family ctx forms shape infos (some? literal-shape)
-                                  (:scalar-admission options))
+                                  (:scalar-admission? options))
            :blind
            (or (when-not (:skip-blind? options)
                  (compile-blind-plan ctx forms options))

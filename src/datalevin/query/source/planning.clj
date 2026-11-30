@@ -219,8 +219,8 @@
                     (let [candidates
                           (into [] (mapcat (fn [{:keys [request group response]}]
                                             (let [method (cursor/method runtime group ids)]
-                                              (mapv #(access/candidate! runtime request % (:consumption group) method)
-                                                    (envelope/alternatives runtime response))))) responses)]
+                                              (access/candidates! runtime request (envelope/alternatives runtime response)
+                                                                  (:consumption group) method)))) responses)]
                       (vswap! all-candidates into candidates)
                       {:region region :inputs inputs :requests requests :candidates candidates
                        :operators operators :provider-planning-ns provider-planning-ns})) responses)

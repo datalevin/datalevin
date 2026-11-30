@@ -399,19 +399,9 @@
             (if (identical? kind :blind)
               (prepare-classified-blind-tx
                 db tx-data true (not fuse-unique?))
-              (db/prepare-compiled-request
-                db tx-data {:request-shape request-shape
-                            :scalar-admission (when request-shape :owned)}))
-            ;; Bind operands at their admitted checkpoint,
-            ;; then use the same compiler hook. Implicit-ID and
-            ;; correction timing belong to binding, not a second
-            ;; execution route.
-            (case kind
-              :patch
-              (when patch-idoc?
-                (db/prepare-admitted-request db tx-data {:strategy :patch}))
-              nil))
-        outcome (db/finish-scalar-admission db tx-data outcome false)]
+              (db/prepare-writer-request
+                db tx-data request-shape (and patch-idoc? (identical? kind :patch)))))
+        outcome (db/finish-scalar-admission db tx-data outcome :owned)]
     (db/seed-request-storage-attributes! db outcome)
     (execute-local-request!
       db tx-data tx-meta outcome fuse-unique? request-shape

@@ -462,7 +462,7 @@
          direct?       (local/direct-transact-eligible? conn)
          wal?          (and (not direct?) (local/wal-transact-eligible? conn))
          outcome       (if (or direct? wal?)
-                         (db/finish-scalar-admission @conn tx-data outcome false)
+                         (db/finish-scalar-admission @conn tx-data outcome :direct)
                          outcome)]
      (cond
        (and (or direct? wal?)
@@ -716,10 +716,10 @@
              outcome       (or submitted
                                (when-not owned?
                                  (db/prepare-local-compiled-request
-                                   @conn tx-data request-shape :caller)))
+                                   @conn tx-data request-shape true)))
              control       (datalog/control conn)
              outcome       (if control
-                             (db/finish-scalar-admission @conn tx-data outcome true)
+                             (db/finish-scalar-admission @conn tx-data outcome :collected)
                              outcome)
              kind
              (when-not (or outcome

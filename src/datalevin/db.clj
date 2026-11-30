@@ -1573,15 +1573,19 @@
 (defn ^:no-doc finish-scalar-admission
   "Apply deferred correction at the caller's binding checkpoint. A changed
   epoch leaves the captured fallback for the authoritative writer to recompile."
-  [db forms decision defer-entities?]
+  [db forms decision checkpoint]
   (if (:binding decision)
     (let [ctx (:ctx decision) store (:store db)]
-      (or (when (and (identical? (:schema ctx) (schema store))
+      (or (when (and ;; Inside an owned writer the ordered rule precedes runtime
+                     ;; binding. Standalone caller binding has the opposite priority.
+                     (not (and (identical? checkpoint :owned)
+                               (identical? :ordered (:strategy (:fallback decision)))))
+                     (identical? (:schema ctx) (schema store))
                      (identical? (:opts ctx) (opts store)))
             (prepare-admitted-request db forms {:strategy :scalar
                                                 :scalar-decision decision
                                                 :defer-entity-resolution?
-                                                defer-entities?}))
+                                                (identical? checkpoint :collected)}))
           (dissoc decision :binding)))
     decision))
 
@@ -1617,8 +1621,8 @@
     nil))
 
 (defn ^:no-doc prepare-local-request
-  "Capture isolated scalar outcomes at standalone admission. A rejection keeps
-  original input and failure isolation; other forms compile at their checkpoint."
+  "Probe the narrow standalone literal subset for callers requesting isolated
+  outcomes. Normal transaction admission uses prepare-local-compiled-request."
   [db tx-data origin]
   (when (and (identical? clojure.lang.PersistentVector (class tx-data))
              (pos? (count tx-data))
@@ -1660,7 +1664,7 @@
 
 (defn- capture-compiled-request
   [db forms shape
-   {:keys [allow-small-unique? check-unique-avs? ordered? scalar-admission]
+   {:keys [allow-small-unique? check-unique-avs? ordered? scalar-admission?]
     :or   {allow-small-unique? true check-unique-avs? true ordered? true}}]
   (let [outcome (txcompile/compile-tx
                   (prepare/make-prepare-ctx db)
@@ -1669,7 +1673,7 @@
                    :allow-small-unique? allow-small-unique?
                    :check-unique-avs?   check-unique-avs?
                    :ordered?            ordered?
-                   :scalar-admission    scalar-admission})]
+                   :scalar-admission?   scalar-admission?})]
     (if (identical? :scalar-decline (:outcome outcome))
       outcome
       (when (and (instance? TxPlan outcome)
@@ -1699,12 +1703,30 @@
          (when-not (identical? :dynamic shape)
            (capture-compiled-request db forms shape options)))))))
 
+(defn ^:no-doc prepare-writer-request
+  "Select once under the writer, including the dynamic program on a decline.
+  Mutable input is snapshotted here and retains its live cursor on fallback."
+  [db forms request-shape bind-patch?]
+  (let [plan (txcompile/compile-tx
+               (prepare/make-prepare-ctx db) forms
+               {:request-shape request-shape
+                :allow-small-unique? true
+                :scalar-admission? (some? request-shape)
+                :dynamic? true})]
+    (or (when (and bind-patch? (identical? :dynamic (:strategy plan)))
+          (prepare-admitted-request db forms {:strategy :patch}))
+        (do
+          (when (and *tx-compiler-observer*
+                     (not (identical? :scalar-decline (:outcome plan))))
+            (*tx-compiler-observer* :prepared plan))
+          plan))))
+
 (defn ^:no-doc prepare-local-compiled-request
-  "Capture inert plans before caller binding. Timed scalar requests retain their
-  pre-writer preparation phase; provisional rejections retain caller correction."
+  "Capture inert plans before caller binding. Requesting scalar admission also captures
+  scalar declines so correction can run at the existing binding checkpoint."
   ([db forms] (prepare-local-compiled-request db forms nil))
   ([db forms request-shape] (prepare-local-compiled-request db forms request-shape nil))
-  ([db forms request-shape scalar-admission]
+  ([db forms request-shape scalar-admission?]
    (when (and (instance? Store (:store db))
               (let [lmdb (.-lmdb ^Store (:store db))]
                 (and (not (l/writing? lmdb))
@@ -1720,7 +1742,7 @@
              db forms shape {:ordered? false
                              ;; A mutable snapshot cannot carry a decline to
                              ;; another owner; the writer takes its own snapshot.
-                             :scalar-admission (when request-shape scalar-admission)})))))))
+                             :scalar-admission? (and request-shape scalar-admission?)})))))))
 
 (defn ^:no-doc prepare-classified-blind-request
   "Prepare an admitted blind request without a failed literal probe followed by
@@ -1973,18 +1995,18 @@
                 fallback)
               outcome)
             (let [forms (txplan/request-forms forms)]
-                (when (and outcome *tx-compiler-observer*)
-                  (*tx-compiler-observer* :recompile forms))
-                (let [selected (txcompile/compile-tx
-                                 ctx forms
-                                 (cond-> {:allow-small-unique? true
-                                          :dynamic? true}
-                                   (:request-shape options)
-                                   (assoc :request-shape
-                                          (:request-shape options))))]
-                  (when (and selected (nil? outcome) *tx-compiler-observer*)
-                    (*tx-compiler-observer* :prepared selected))
-                  selected))))
+              (when (and outcome *tx-compiler-observer*)
+                (*tx-compiler-observer* :recompile forms))
+              (let [selected (txcompile/compile-tx
+                               ctx forms
+                               (cond-> {:allow-small-unique? true
+                                        :dynamic? true}
+                                 (:request-shape options)
+                                 (assoc :request-shape
+                                        (:request-shape options))))]
+                (when (and selected (nil? outcome) *tx-compiler-observer*)
+                  (*tx-compiler-observer* :prepared selected))
+                selected))))
         prepared
         (when (instance? TxPlan selected)
           (let [options (assoc options :tx-time tx-time)]
