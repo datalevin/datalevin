@@ -2,6 +2,7 @@
   (:require [clojure.test :refer [deftest is testing]]
             [datalevin.client :as client]
             [datalevin.core :as d]
+            [datalevin.ha.client-cache :as ha-client]
             [datalevin.server :as server]
             [datalevin.server.auth :as auth]
             [datalevin.server.handlers :as handlers]
@@ -94,3 +95,36 @@
           (is (not (some #{"stale"} (d/list-dbis kv))))
           (finally (d/close-kv kv))))
       (finally (u/delete-files root)))))
+
+(deftest ha-peer-open-requires-a-provisioned-database
+  (server-fixture
+    (fn []
+      (let [name "joining"
+            uri (str "dtlv://datalevin:datalevin@localhost/" name)
+            error (try
+                    (ha-client/close-ha-client! (ha-client/open-ha-client uri name nil))
+                    nil
+                    (catch clojure.lang.ExceptionInfo e e))]
+        (is (= :ha/peer-database-not-found (:error (ex-data error))))
+        (let [admin (client/new-client uri)]
+          (try
+            (is (not (some #{name} (client/list-databases admin))))
+            (finally (client/disconnect admin))))
+        (with-open [^java.io.Closeable conn
+                    (d/create-conn uri {:book/title {:db/valueType :db.type/string}})]
+          (let [peer (ha-client/open-ha-client uri name nil)]
+            (try
+              (d/transact! conn [{:book/title "Example"}])
+              (is (= #{["Example"]} (d/q '[:find ?title :where [_ :book/title ?title]]
+                                           (d/db conn))))
+              (finally (ha-client/close-ha-client! peer)))))))))
+
+(deftest datalog-open-rejects-an-existing-key-value-database
+  (server-fixture
+    (fn []
+      (let [uri "dtlv://datalevin:datalevin@localhost/existing-kv"
+            kv (d/open-kv uri)]
+        (try
+          (is (thrown-with-msg? Exception #"Datalog open requires a Datalog database"
+                (d/close (d/create-conn uri))))
+          (finally (d/close-kv kv)))))))

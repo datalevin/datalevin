@@ -1383,6 +1383,9 @@
    (open-database client db-name db-type schema opts return-db-info? nil))
   ([client db-name db-type schema opts return-db-info? maintenance]
    (let [state (client-state client)
+         maintenance (cond-> maintenance
+                       (true? (:ha-peer-open? opts))
+                       (assoc :ha-peer-open? true))
          cache-options (merge (.get ^AtomicReference (.-read-cache-options state))
                               (:client-opts opts))
 
@@ -1393,7 +1396,7 @@
          ;; Runtime handles belong to the caller and must never cross the wire.
          opts (dissoc (or opts (get (.get index-open-options client)
                                     [db-name db-type]))
-                      :runtime-opts :client-opts)
+                      :runtime-opts :client-opts :ha-peer-open?)
          result (session/open-database!
                   request client db-name db-type schema opts return-db-info?
                   maintenance)]

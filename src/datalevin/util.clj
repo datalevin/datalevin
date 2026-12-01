@@ -15,6 +15,7 @@
    [clojure.string :as s]
    [clojure.java.io :as io])
   (:import
+   [datalevin.io PosixFsync]
    [datalevin.utl LRUCache]
    [clojure.lang IEditableCollection IPersistentSet ITransientSet
     IFn$OOL]
@@ -25,8 +26,10 @@
     ThreadPoolExecutor ThreadPoolExecutor$CallerRunsPolicy ArrayBlockingQueue
     ThreadFactory]
    [java.io File]
-   [java.nio.file Files Paths LinkOption AccessDeniedException
-    StandardCopyOption StandardOpenOption]
+   [java.nio ByteBuffer]
+   [java.nio.channels FileChannel]
+   [java.nio.file Files Path Paths LinkOption AccessDeniedException
+    CopyOption OpenOption StandardCopyOption StandardOpenOption]
    [java.nio.file.attribute PosixFilePermissions FileAttribute]))
 
 ;; for when we need to use datalevin specific print method
@@ -281,6 +284,40 @@
                (into-array java.nio.file.OpenOption
                            [StandardOpenOption/CREATE
                             StandardOpenOption/WRITE])))
+
+(defn force-parent-directory!
+  "Sync the directory entry for path on platforms that support directory channels."
+  [path]
+  ;; Windows FileChannel rejects directory paths with AccessDeniedException.
+  (when (and path (not (windows?)))
+    (when-let [^File parent (.getParentFile (io/file path))]
+      (with-open [^FileChannel ch (FileChannel/open
+                                   (.toPath parent)
+                                   (into-array OpenOption [StandardOpenOption/READ]))]
+        (PosixFsync/fsync ch)))))
+
+(defn atomic-replace-path!
+  [^Path from ^Path to]
+  (Files/move from to (into-array CopyOption
+                        [StandardCopyOption/ATOMIC_MOVE
+                         StandardCopyOption/REPLACE_EXISTING])))
+
+(defn durably-replace-file!
+  "Force the new file before atomic replacement and sync the containing directory."
+  ([target data] (durably-replace-file! target data atomic-replace-path!))
+  ([target ^bytes data move!]
+   (let [^Path target (.toPath (.getAbsoluteFile ^File (io/file target)))
+         tmp (Files/createTempFile (.getParent target) "datalevin-" ".tmp"
+                                   (make-array FileAttribute 0))]
+     (try
+       (with-open [^FileChannel ch (FileChannel/open tmp
+                                    (into-array OpenOption [StandardOpenOption/WRITE]))]
+         (let [buffer (ByteBuffer/wrap data)]
+           (while (.hasRemaining buffer) (.write ch buffer)))
+         (.force ch true))
+       (move! tmp target)
+       (force-parent-directory! (str target))
+       (finally (Files/deleteIfExists tmp))))))
 
 (defn graal? [] (System/getProperty "org.graalvm.nativeimage.kind"))
 

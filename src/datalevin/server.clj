@@ -22,6 +22,7 @@
    [datalevin.interpret]
    [datalevin.lmdb :as l]
    [datalevin.binding.cpp :as cpp]
+   [datalevin.binding.cpp.lifecycle :as kv-lifecycle]
    [datalevin.protocol :as p]
    [datalevin.storage :as st]
    [datalevin.storage.options :as store-opts]
@@ -329,6 +330,7 @@
           (.set running true)
           (reset! lifecycle :running)
           (try
+            (kv-lifecycle/register-shutdown-root! root server #(stop server))
             (doseq [db-name (keys dbs)]
               (ensure-ha-renew-loop server db-name)
               (ensure-ha-follower-sync-loop server db-name))
@@ -458,6 +460,7 @@
         (cleanup! #(remove-store server db-name)))
       (cleanup! #(sess/flush-sessions! session-deps server))
       (cleanup! #(d/close (.-sys-conn server)))
+      (cleanup! #(kv-lifecycle/unregister-shutdown-root! (.-root server) server))
       (if-let [t @failure]
         (throw t)
         (log/info "Datalevin server shuts down."))
@@ -1652,7 +1655,8 @@
 (defn- open-server-store
   "Open a store. NB. stores are left open"
   [^Server server ^SelectionKey skey
-   {:keys [db-name schema opts return-db-info? respond? existing-only?] :as message
+   {:keys [db-name schema opts return-db-info? respond? existing-only?
+           ha-peer-open?] :as message
     :or   {respond? true}} requested-db-type]
   (wrap-error
     (let [{:keys [client-id]}       @(.attachment skey)
@@ -1666,7 +1670,7 @@
           sys-conn                  (.-sys-conn server)]
       (log/debug "open" db-name "that exist?" existing-db?)
       (wrap-permission
-          (if (or existing-db? existing-only?) ::view ::create)
+          (if (or existing-db? existing-only? ha-peer-open?) ::view ::create)
           ::database
           (when existing-db? (db-eid sys-conn db-name))
           "Don't have permission to open database"
@@ -1678,7 +1682,13 @@
             server
             db-name
             (fn []
-              (let [_ (when existing-only?
+              (let [existing-db-now? (db-exists? server db-name)
+                    _ (when (and ha-peer-open?
+                                 (not (and existing-db-now? (db-eid sys-conn db-name))))
+                        (raise "HA peer database has not been provisioned"
+                               {:error :ha/peer-database-not-found
+                                :db-name db-name}))
+                    _ (when existing-only?
                         (when-not (auth/has-permission? ::view ::database
                                                        (db-eid sys-conn db-name)
                                                        (:permissions (get-client server client-id)))
@@ -1689,7 +1699,6 @@
                     dir              (db-dir (.-root server) db-name)
                     open-opts        opts
                     opts             (replica/local-open-opts open-opts)
-                    existing-db-now? (db-exists? server db-name)
                     check-schema?    (and existing-db-now? (some? schema)
                                           (not (has-permission?
                                                  ::alter ::database (db-eid sys-conn db-name)
@@ -1705,6 +1714,11 @@
                       (assoc :replica/bootstrap-meta bootstrap-meta))
                     db-type          (effective-db-type
                                        server db-name requested-db-type)
+                    _ (when (and (= requested-db-type c/dl-type)
+                                 (not= db-type c/dl-type))
+                        (raise "Datalog open requires a Datalog database"
+                               {:error :db/type-mismatch :db-name db-name
+                                :expected c/dl-type :actual db-type}))
                     activate-runtime? (activate-runtime-on-open?
                                         requested-db-type db-type)
                     store            (or (some-> (get-store server db-name)

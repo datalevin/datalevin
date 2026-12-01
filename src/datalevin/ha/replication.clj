@@ -195,6 +195,7 @@
 (defn- ha-snapshot-remote-open-opts
   [timeout-ms]
   {:wal? true
+   :ha-peer-open? true
    :client-opts {:pool-size 1
                  :time-out timeout-ms}})
 

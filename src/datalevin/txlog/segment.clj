@@ -49,9 +49,6 @@
   (into-array StandardOpenOption
               [StandardOpenOption/CREATE
                StandardOpenOption/WRITE]))
-(def ^:private ^"[Ljava.nio.file.StandardOpenOption;"
-  open-directory-read-options
-  (into-array StandardOpenOption [StandardOpenOption/READ]))
 
 (def ^:private sync-mode-values #{:fsync :fdatasync :extra :none})
 
@@ -253,17 +250,7 @@
      :extra     (PosixFsync/fullsync ch))
    sync-mode))
 
-(defn force-parent-directory!
-  "Force the parent directory entry for path to stable storage when the
-  platform supports opening directories as file channels."
-  [^String path]
-  ;; Windows FileChannel rejects directory paths with AccessDeniedException.
-  (when (and path (not (u/windows?)))
-    (when-let [^File parent (.getParentFile (io/file path))]
-      (with-open [^FileChannel ch (FileChannel/open
-                                   (.toPath parent)
-                                   open-directory-read-options)]
-        (PosixFsync/fsync ch)))))
+(def force-parent-directory! u/force-parent-directory!)
 
 (defn read-fully-at!
   ^ByteBuffer [^FileChannel ch ^long pos ^ByteBuffer bf]

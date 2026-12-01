@@ -64,23 +64,15 @@ directory is unsupported. HA nodes use separate local WAL directories.
 
 ### LMDB flags
 
-Persistent WAL environments default to `:writemap` when opening without an
-explicit `:flags` option. This applies to KV and Datalog, embedded and remote,
-including reopening a database whose persisted settings enable WAL. WAL also
-enables LMDB's `:nosync`; durability follows the selected WAL profile, and
-checkpoints explicitly sync LMDB.
+Persistent WAL environments use `:nosync` with a read-only memory map by default.
+This applies to KV and Datalog, embedded and remote, including databases reopened
+with persisted WAL settings. The WAL profile controls when the log is synced,
+and checkpoints explicitly sync LMDB.
 
-To override the writable-map default, supply the complete flag set on open:
-
-```clojure
-(d/open-kv "/tmp/my-kv-db"
-  {:wal? true :flags #{:nordahead :notls}})
-
-(d/create-conn "/tmp/my-datalog-db" {}
-  {:wal? true :kv-opts {:flags #{:nordahead :notls}}})
-```
-
-Stores without WAL keep the ordinary LMDB defaults.
+Leave `:writemap` out of explicit WAL flags. The combination can persist the
+applied LSN ahead of the data it covers. With `:nosync` alone, LMDB crash
+consistency still depends on the storage stack preserving write order.
+[LMDB flag semantics](https://github.com/openldap/openldap/blob/master/libraries/liblmdb/lmdb.h#L3322-L3347)
 
 ## Durability Profiles
 
@@ -260,9 +252,8 @@ When reading `txlog-watermarks`, these fields are especially important:
 
 At a high level:
 
-1. A write transaction is encoded as a WAL record with a new LSN. Meanwhile, the
-   transaction data is also write in LMDB (the DB) in `:nosync` mode to avoid
-   expensive `msync`, and the DB serves queries as usual.
+1. A write transaction is encoded as a WAL record with a new LSN. LMDB applies
+   the transaction in `:nosync` mode and serves queries as usual.
 2. The WAL record is appended to the active WAL segment file.
 3. Durability acknowledgment depends on profile:
    * `:strict`: transaction waits until required sync makes that LSN durable.
@@ -270,8 +261,9 @@ At a high level:
    * `:extra`: transaction waits for stricter sync semantics than `:strict`.
 4. Periodically, the DB is synced to disk, and the snapshots of DB are also taken.
 5. Periodic WAL segment GC is performed to bound resource usage.
-6. On restart/recovery, Datalevin scans WAL segments, validates records, ignores/truncates
-   incomplete tail, and replays committed records from the recovered position.
+6. On recovery, Datalevin scans WAL segments, validates records, and truncates
+   any incomplete tail. The recovered LMDB snapshot determines the replay
+   position when it contains an applied watermark.
 
 WAL files are segmented and rolled by size/age limits; snapshot and floor metadata
 determine which older segments are safe to delete.

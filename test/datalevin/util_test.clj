@@ -1,7 +1,10 @@
 (ns datalevin.util-test
   (:require
    [clojure.test :refer [deftest is]]
-   [datalevin.util :as u]))
+   [datalevin.util :as u])
+  (:import [java.io File]
+           [java.nio.charset StandardCharsets]
+           [java.nio.file Path]))
 
 (deftest lisp-case-preserves-name-normalization-test
   (doseq [[input expected]
@@ -18,3 +21,24 @@
     (doseq [input [nil [] '()]]
       (is (= [] (u/map+ (fn [_] (throw (AssertionError. "Empty map invoked its function"))) input)))
       (is (identical? pool @u/worker-thread-pool-atom)))))
+
+(deftest durable-file-replacement-keeps-the-old-file-on-move-failure
+  (let [^File dir (u/file (u/tmp-dir (str "durable-file-" (random-uuid))))
+        target (File. dir "target")
+        data (.getBytes "new" StandardCharsets/UTF_8)]
+    (try
+      (.mkdirs dir)
+      (spit target "old")
+      (is (thrown-with-msg? Exception #"move failed"
+            (u/durably-replace-file!
+              target data
+              (fn [^Path staged ^Path dest]
+                (is (= "new" (slurp (.toFile staged))))
+                (is (= "old" (slurp (.toFile dest))))
+                (throw (ex-info "move failed" {}))))))
+      (is (= ["target"] (vec (.list dir))))
+      (is (= "old" (slurp target)))
+      (u/durably-replace-file! target data)
+      (is (= "new" (slurp target)))
+      (is (= ["target"] (vec (.list dir))))
+      (finally (u/delete-files dir)))))

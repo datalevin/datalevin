@@ -16,8 +16,7 @@
    [datalevin.util :as u :refer [raise]])
   (:import
    [com.alipay.sofa.jraft.storage.snapshot SnapshotReader SnapshotWriter]
-   [java.nio.file AtomicMoveNotSupportedException Files Paths
-    StandardCopyOption]))
+   [java.nio.file AtomicMoveNotSupportedException Files Paths]))
 
 (def ^:private fsm-snapshot-file
   "Serialized FSM state filename inside a JRaft snapshot directory."
@@ -68,14 +67,7 @@
        :membership-hash membership-hash
        :voters          (vec (sort peer-ids))})))
 
-(defn atomic-move-replace-existing-paths!
-  [from-path to-path]
-  (Files/move from-path
-              to-path
-              ^"[Ljava.nio.file.CopyOption;"
-              (into-array java.nio.file.CopyOption
-                          [StandardCopyOption/REPLACE_EXISTING
-                           StandardCopyOption/ATOMIC_MOVE])))
+(def atomic-move-replace-existing-paths! u/atomic-replace-path!)
 
 (defn move-replace-existing!
   [^String from ^String to move-paths!]
@@ -99,12 +91,12 @@
   [state-atom ^SnapshotWriter writer move-paths!]
   (let [snapshot-root (.getPath writer)
         snapshot-path (snapshot-state-file snapshot-root)
-        tmp-path      (str snapshot-path ".tmp")
         state         (normalize-snapshot-state!
                         (merge (state/blank-state) @state-atom))]
     (u/create-dirs snapshot-root)
-    (u/dump-bytes tmp-path ^bytes (b/serialize state))
-    (move-replace-existing! tmp-path snapshot-path move-paths!)
+    (u/durably-replace-file!
+      snapshot-path (b/serialize state)
+      (fn [from to] (move-replace-existing! (str from) (str to) move-paths!)))
     (when-not (.addFile writer fsm-snapshot-file)
       (raise "Failed to add HA control FSM snapshot file"
                {:error :ha/control-snapshot-save-failed

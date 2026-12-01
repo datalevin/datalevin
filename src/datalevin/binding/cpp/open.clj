@@ -27,13 +27,12 @@
    [datalevin.util :as u :refer [raise]]
    [datalevin.validate :as vld])
   (:import
-   [datalevin.cpp BufVal Env Txn Util]
-   [datalevin.dtlvnative DTLV]
+   [datalevin.cpp Env]
    [java.io File]
    [java.nio ByteBuffer]
+   [java.nio.charset StandardCharsets]
    [java.util UUID]
-   [java.util.concurrent ConcurrentHashMap]
-   [org.bytedeco.javacpp IntPointer]))
+   [java.util.concurrent ConcurrentHashMap]))
 
 (defn- raw-header-type
   "Like `b/header->type`, but returns nil for unrecognized headers so the
@@ -75,33 +74,6 @@
                        {:key k
                         :key-type key-type
                         :raw-val-type val-type}))))))))
-
-(defn persisted-wal?
-  "Read WAL enablement before selecting the environment's immutable flags.
-   The caller owns the probe environment and the local-open reservation."
-  [^Env env]
-  (with-open [^Txn txn (Txn/createReadOnly env)
-              dbi (IntPointer. 1)
-              key (BufVal. c/+max-key-size+)
-              value (BufVal. 0)]
-    (let [rc (DTLV/mdb_dbi_open (.get txn) c/kv-info 0 dbi)]
-      (Util/checkRc rc)
-      (when-not (= rc DTLV/MDB_NOTFOUND)
-        (letfn [(lookup [key-type]
-                  (let [bf (.inBuf key)]
-                    (b/put-buffer (.clear bf) :wal? key-type)
-                    (.flip bf)
-                    (.reset key)
-                    (let [rc (DTLV/mdb_get (.get txn) (.get dbi)
-                                           (.ptr key) (.ptr value))]
-                      (Util/checkRc rc)
-                      (when-not (= rc DTLV/MDB_NOTFOUND)
-                        (let [bf (.outBuf value)]
-                          (decode-kv-info-buffer
-                            bf (raw-header-type (.get bf 0))))))))]
-          ;; Typed keyword rows sort after legacy :data keys in kv-info, so
-          ;; prefer them just as load-info-from-kv does. Preserve false.
-          (true? (if-some [wal? (lookup :keyword)] wal? (lookup :data))))))))
 
 (defn load-info-from-kv
   [lmdb]
@@ -156,7 +128,8 @@
 (defn- write-version-file
   [^File dir version]
   (when (and version (not (s/blank? ^String version)))
-    (spit (version-file dir) version)
+    (u/durably-replace-file! (version-file dir)
+                            (.getBytes ^String version StandardCharsets/UTF_8))
     version))
 
 (defn- read-version-file
@@ -276,25 +249,13 @@
                              1024 1024)
             flags         (cond-> flags
                             inmemory? (conj :nosync))
-            ;; WRITEMAP cannot be enabled after mdb_env_open. For an implicit
-            ;; reopen, inspect only uncompressed kv-info through a read-only
-            ;; environment, before allocating DBIs, buffers, or WAL runtime state.
-            ;; The local-open reservation above also covers this short probe.
-            wal-default?  (and (not temp?) (not inmemory?)
-                               (not (contains? opts :flags))
-                               (if (contains? opts :wal?)
-                                 (true? (:wal? opts))
-                                 (when (.exists ^File db-file)
-                                   (with-open [probe (Env/create
-                                                       env-path mapsize
-                                                       max-readers max-dbs
-                                                       (buffer/kv-flags
-                                                         (conj flags :rdonly-env)))]
-                                     (persisted-wal? probe)))))
-            ;; Windows WRITEMAP environments do not open a synchronous metadata
-            ;; handle. Enable WAL's NOSYNC flag before the first DBI commit so
-            ;; those writes use the data handle, then flush initialization below.
-            flags         (cond-> flags wal-default? (conj :writemap :nosync))
+            new-env?      (and (not inmemory?) (not (.exists db-file)))
+            ;; A persistent native database must never be created ahead of
+            ;; the version marker required to open it again.
+            _             (when new-env?
+                            (if temp?
+                              (spit (version-file dir-file) c/version)
+                              (write-version-file dir-file c/version)))
             ^Env env      (Env/create env-path mapsize max-readers max-dbs
                                       (buffer/kv-flags flags))
             info          (cond-> (merge opts {:dir dir
@@ -348,17 +309,18 @@
               dir (Thread. #(lifecycle/run-shutdown-close! dir lmdb)))
             (lifecycle/start-scheduled-sync scheduled-sync dir lmdb
                                             (l/write-txn lmdb))))
-        ;; Initialization precedes WAL recovery and logging. Persist its
-        ;; metadata even when snapshot bootstrapping is disabled.
-        (when wal-default? (.sync env 1))
         ;; Runtime state is installed after persistence/loading and before the
         ;; handle is published. It is shared by marked-write views and omitted
         ;; from env-opts and stored metadata.
         (vswap! info-ref assoc :custom-type-cache (atom {})
                 :write-groups (ConcurrentHashMap.)
                 :runtime-opts runtime-opts)
-        (lifecycle/register-local-kv-handle! local-handle-key
-                                             (l/wrap-open-kv lmdb)))
+        (when new-env?
+          (vswap! info-ref assoc :defer-snapshot-bootstrap? true))
+        (let [wrapped (l/wrap-open-kv lmdb)]
+          (when new-env?
+            (vswap! info-ref dissoc :defer-snapshot-bootstrap?))
+          (lifecycle/register-local-kv-handle! local-handle-key wrapped)))
       (catch Exception e
         (when-let [lmdb @opened]
           (try (close-kv lmdb) (catch Throwable _)))
@@ -398,9 +360,7 @@
             version   (read-version-file dir-file)]
         (cond
           (not exist-db?)
-          (let [lmdb (open-kv* new-lmdb dir dir-file db-file opts)]
-            (write-version-file dir-file c/version)
-            lmdb)
+          (open-kv* new-lmdb dir dir-file db-file opts)
           version
           (do
             (when (not= version c/version)

@@ -39,6 +39,7 @@
          txlog-clear-replica-floor-state! txlog-pin-backup-floor-state!
          txlog-unpin-backup-floor-state! reset-txlog-runtime-for-snapshot!
          txlog-mark-recovery-source! persisted-payload-floor-lsn
+         persisted-local-payload-lsn
          persisted-runtime-floor-lsn start-snapshot-scheduler-hook!
          stop-snapshot-scheduler-hook! create-snapshot-now! txlog-watermarks
          close-failed-open! recover-from-snapshot-open! txlog-vector-floor-state
@@ -1298,24 +1299,26 @@
   (let [marker-state (read-commit-marker-state lmdb)
         marker-applied-lsn
         (long (or (some-> marker-state :current :applied-lsn) 0))
-        payload-floor-lsn (long (persisted-payload-floor-lsn lmdb))
-        recovery-floor-lsn (if (and (:commit-marker? state)
-                                    (pos? marker-applied-lsn))
+        local-marker? (and (:commit-marker? state) (pos? marker-applied-lsn))
+        payload-floor-lsn (long (if local-marker?
+                                  (persisted-local-payload-lsn lmdb)
+                                  (persisted-payload-floor-lsn lmdb)))
+        recovery-floor-lsn (if local-marker?
                              marker-applied-lsn
                              (max marker-applied-lsn payload-floor-lsn))
         records (txlog-records-for-recovery state recovery-floor-lsn)
-        meta-applied-lsn
-        (long (or (some-> (:meta-last-applied-lsn state) deref) 0))
-        meta-last-applied-lsn
-        (if (and (:commit-marker? state)
-                 (pos? marker-applied-lsn))
-          meta-applied-lsn
-          (max payload-floor-lsn meta-applied-lsn))
+        ;; WAL metadata can reach disk ahead of LMDB. Use the watermarks in
+        ;; the recovered LMDB snapshot to determine what was materialized.
+        fallback-applied-lsn
+        (if (or (:commit-marker? state) (pos? payload-floor-lsn))
+          payload-floor-lsn
+          ;; Older stores with commit markers disabled may have no local floor.
+          (long (or (some-> (:meta-last-applied-lsn state) deref) 0)))
         recovery (txlog/recovery-state
                   {:commit-marker? (:commit-marker? state)
                    :marker-state marker-state
                    :records records
-                   :meta-last-applied-lsn meta-last-applied-lsn
+                   :meta-last-applied-lsn fallback-applied-lsn
                    :next-lsn @(:next-lsn state)})]
     (assoc recovery
            :records records
@@ -1967,7 +1970,10 @@
 
 (defn- ensure-snapshot-bootstrap!
   [lmdb state]
-  (when (and (snapshot-bootstrap-force? lmdb)
+  ;; VERSION is published before creating a new environment. Defer bootstrap
+  ;; until a subsequent open, as when VERSION was published after startup.
+  (when (and (not (:defer-snapshot-bootstrap? (l/read-env-opts lmdb)))
+             (snapshot-bootstrap-force? lmdb)
              (not (rdonly-env? lmdb))
              (snapshot-source-ready? lmdb))
     (let [snapshots             (list-snapshot-entries lmdb)

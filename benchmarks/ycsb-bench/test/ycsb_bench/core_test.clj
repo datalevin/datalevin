@@ -219,8 +219,9 @@
       (store/with-store
         (assoc small-options :api api :mode mode)
         (fn [db]
-          (is (every? (:env-flags (store/storage-info db)) [:writemap :nosync])
-              "The standard WAL adapter must inherit the effective native defaults")
+          (let [flags (:env-flags (store/storage-info db))]
+            (is (contains? flags :nosync))
+            (is (not (contains? flags :writemap))))
           (is (= :client-read-update (:rmw-execution (store/storage-info db))))
           (is (false? (:atomic-rmw? (store/storage-info db))))
           (when (= api :datalog)

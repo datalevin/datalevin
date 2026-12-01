@@ -57,7 +57,7 @@
                 (is (= 15 (d/get-value db "counts" 1 :long :long)))
                 (is (= [1 3] (d/get-list db "lists" 1 :long :long)))
                 (when wal?
-                  (is (contains? (d/get-env-flags db) :writemap))
+                  (is (not (contains? (d/get-env-flags db) :writemap)))
                   (is (contains? (d/get-env-flags db) :nosync)))
                 (finally (d/close-kv db)))))
           (finally (u/delete-files dir)))))))

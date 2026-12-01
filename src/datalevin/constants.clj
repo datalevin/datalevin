@@ -118,7 +118,6 @@
   "Default LMDB env flags are `#{:nordahead :notls}`. See
   [[datalevin.core/set-env-flags]] for a full list of flags.
 
-  Persistent WAL environments add `:writemap` when `:flags` is omitted.
   Passing `:flags` explicitly to `open-kv` overrides the defaults.
   Environments opened on virtual threads always include `:notls`."
   #{:nordahead :notls})

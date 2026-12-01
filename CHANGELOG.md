@@ -6,6 +6,7 @@
 - [Server] disallow view only users to alter DB.
 - [Storge] ensure `:notls` flag for virtual thread callers.
 - [Datalog] fix sampler wrong fencing behavior.
+- [HA] some robustness issues due to power loss or shutdown.
 
 ## 1.2.11 (2026-11-20)
 

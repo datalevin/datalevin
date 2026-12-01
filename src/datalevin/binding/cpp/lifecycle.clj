@@ -57,6 +57,7 @@ for more details.")
 
 (defonce shutdown-hooks (atom {}))
 (defonce ^:private shutdown-close-actions (atom {}))
+(defonce ^:private shutdown-root-actions (atom {}))
 (defonce ^:private active-local-kv-handles (atom #{}))
 (defonce ^:private open-local-kv-handles (atom {}))
 
@@ -114,17 +115,43 @@ for more details.")
 
 (defn register-shutdown-close!
   "Register a higher-level close action for an open LMDB environment.
-   The raw JVM shutdown hook uses this action when present and otherwise
-   falls back to closing LMDB directly."
+   The JVM shutdown hook uses this action for environments outside a
+   registered server root."
   [lmdb close-fn]
   (swap! shutdown-close-actions assoc (env-dir lmdb) close-fn)
   nil)
 
+(defn register-shutdown-root!
+  "Drain a server's requests before JVM hooks close environments under its root."
+  [root owner stop!]
+  (swap! shutdown-root-actions assoc (canonical-dir-key (io/file root))
+         {:owner owner :stop! stop!})
+  nil)
+
+(defn unregister-shutdown-root!
+  [root owner]
+  (let [path (canonical-dir-key (io/file root))]
+    (swap! shutdown-root-actions
+           #(if (identical? owner (:owner (get % path))) (dissoc % path) %)))
+  nil)
+
+(defn- shutdown-root-action
+  [dir]
+  (let [actions @shutdown-root-actions]
+    (when (seq actions)
+      (loop [path (.getCanonicalFile (io/file dir))]
+        (when path
+          (or (:stop! (get actions (.getPath ^File path)))
+              (recur (.getParentFile ^File path))))))))
+
 (defn run-shutdown-close!
   [dir lmdb]
-  (if-let [close-fn (get @shutdown-close-actions dir)]
-    (close-fn)
-    (close-kv lmdb)))
+  (when-let [stop! (shutdown-root-action dir)]
+    (stop!))
+  (when-not (i/closed-kv? lmdb)
+    (if-let [close-fn (get @shutdown-close-actions dir)]
+      (close-fn)
+      (close-kv lmdb))))
 
 (defn unregister-shutdown-hook!
   [dir]
