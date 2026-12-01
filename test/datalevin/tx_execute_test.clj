@@ -50,6 +50,27 @@
                                   {:db/unique :db.unique/identity})
         (is (nil? (common/av-first-e database :unique value)))))))
 
+(deftest blind-owner-scan-reuses-the-pending-view
+  (let [pending (org.eclipse.collections.impl.map.mutable.primitive.LongObjectHashMap.)
+        unique  (java.util.HashMap.)
+        reads   (java.util.concurrent.atomic.AtomicInteger.)
+        preparation (reify common/ScalarPendingIndex
+                      (pending-scalar-index [_] (.incrementAndGet reads) pending)
+                      (pending-unique-index [_] unique))
+        database {:store (reify i/IStore
+                           (av-first-e [_ _ _]
+                             (throw (AssertionError. "Missed pending owner"))))}
+        props    {:db/unique :db.unique/identity}]
+    (common/stage-batch-datom! database (datom/datom 1 :unique "gone" 7 false)
+                              props preparation)
+    (common/stage-batch-datom! database (datom/datom 2 :unique "kept" 7)
+                              props preparation)
+    (binding [common/*batch-prepare* preparation]
+      (.set reads 0)
+      (is (some? (execute/first-blind-owner
+                   database [[:unique "gone"] [:unique "kept"]])))
+      (is (= 1 (.get reads))))))
+
 (deftest scalar-region-reads-the-pending-view-once
   (let [pending (org.eclipse.collections.impl.map.mutable.primitive.LongObjectHashMap.)
         reads   (java.util.concurrent.atomic.AtomicInteger.)

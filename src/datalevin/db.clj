@@ -1448,8 +1448,8 @@
                           identity-avs (:schema (:ctx prepared))
                           (:identity-upsert-reads prepared) (::txcompile/unique-av-proof prepared)
                           first-owner)]
-        (when *tx-compiler-observer*
-          (*tx-compiler-observer* :execute-blind-upsert prepared))
+        (when-let [observe *tx-compiler-observer*]
+          (observe :execute-blind-upsert prepared))
         report))))
 
 (defn ^:no-doc stamp-blind-local-upsert-tx
@@ -1481,8 +1481,8 @@
                        (->TxReport db db [] {} tx-meta)
                        (.get ^FastList (:entries prepared) 0)
                        identity-attr eid (:identity-upsert-read prepared))]
-          (when *tx-compiler-observer*
-            (*tx-compiler-observer* :execute-blind-upsert prepared))
+          (when-let [observe *tx-compiler-observer*]
+            (observe :execute-blind-upsert prepared))
           [report true])
         [(stamp-prepared-request db prepared tx-meta) false]))))
 
@@ -1591,8 +1591,8 @@
   (let [report (txexec/execute-blind-inserts
                  (->TxReport db db [] {} tx-meta) (:entries prepared)
                  (:auto-entity-time? prepared))]
-    (when *tx-compiler-observer*
-      (*tx-compiler-observer* :execute-blind prepared))
+    (when-let [observe *tx-compiler-observer*]
+      (observe :execute-blind prepared))
     report))
 
 (defn ^:no-doc stamp-direct-blind-insert
@@ -1667,8 +1667,8 @@
             (let [outcome (if (instance? TxPlan outcome)
                             outcome
                             (assoc outcome :origin origin :isolated? true))]
-              (when *tx-compiler-observer*
-                (*tx-compiler-observer* :prepared outcome))
+              (when-let [observe *tx-compiler-observer*]
+                (observe :prepared outcome))
               outcome)))))))
 
 (defn- capture-compiled-request
@@ -1697,7 +1697,8 @@
                          (or (not (instance? Long e))
                              (<= (long e) (long (:max-eid db)))))
                        (:entries outcome))))
-        (when *tx-compiler-observer* (*tx-compiler-observer* :prepared outcome))
+        (when-let [observe *tx-compiler-observer*]
+          (observe :prepared outcome))
         outcome))))
 
 (defn ^:no-doc prepare-compiled-request
@@ -1727,9 +1728,9 @@
     (or (when (and bind-patch? (identical? :dynamic (:strategy plan)))
           (prepare-admitted-request db forms {:strategy :patch}))
         (do
-          (when (and *tx-compiler-observer*
-                     (not (identical? :scalar-decline (:outcome plan))))
-            (*tx-compiler-observer* :prepared plan))
+          (when-let [observe *tx-compiler-observer*]
+            (when-not (identical? :scalar-decline (:outcome plan))
+              (observe :prepared plan)))
           plan))))
 
 (defn ^:no-doc prepare-local-compiled-request
@@ -1777,7 +1778,8 @@
           ;; A structural attribute rejection applies to both blind adapters.
           ;; Deferred runtime references may still succeed at caller binding.
           (if (identical? :ordered (:strategy fallback))
-            (do (when *tx-compiler-observer* (*tx-compiler-observer* :prepared fallback))
+            (do (when-let [observe *tx-compiler-observer*]
+                  (observe :prepared fallback))
                 fallback)
             (or (when-not (:blind-attribute-declined? decision)
                   (prepare-admitted-request db forms {:strategy :blind
@@ -1808,8 +1810,8 @@
                        forms (assoc options :request-shape :blind)))]
     (cond
       (instance? TxPlan candidate)
-      (do (when *tx-compiler-observer*
-            (*tx-compiler-observer* :prepared candidate))
+      (do (when-let [observe *tx-compiler-observer*]
+            (observe :prepared candidate))
           candidate)
       (instance? BlindTemplate candidate)
       (when-let [prepared (txbind/bind-blind-operands
@@ -1893,8 +1895,8 @@
   (if (identical? :dynamic (:strategy plan))
     (let [report (txdynamic/execute-dynamic-region
                    (request-execution-report initial) plan tx-time)]
-      (when *tx-compiler-observer*
-        (*tx-compiler-observer* :execute-dynamic plan))
+      (when-let [observe *tx-compiler-observer*]
+        (observe :execute-dynamic plan))
       (assoc report ::compiled-route :compiled-dynamic))
     (let [db      (:db-after initial)
           before  (max (long (:max-eid db))
@@ -1924,8 +1926,8 @@
                            initial (:entries bound) (:entity-reads bound) tx-id
                            (and *specialize-scalar-stamping?*
                                 (not (:explicit-tx? plan))) offset))))]
-          (when *tx-compiler-observer*
-            (*tx-compiler-observer* :execute-scalar plan))
+          (when-let [observe *tx-compiler-observer*]
+            (observe :execute-scalar plan))
           (compiled-report
             initial report :compiled-scalar
             (and txcommon/*batch-prepare*
@@ -1933,16 +1935,16 @@
 
         :scalar-map-sequence
         (when-let [report (txexec/execute-scalar-map-report initial (:entries plan) tx-id)]
-          (when *tx-compiler-observer*
-            (*tx-compiler-observer* :execute-scalar-sequence plan))
+          (when-let [observe *tx-compiler-observer*]
+            (observe :execute-scalar-sequence plan))
           (compiled-report initial report :compiled-ordered false (:ctx plan)))
 
         :scalar-sequence
         (let [operands (:entries plan)]
           (when (txexec/scalar-plan-within-bound? plan before)
             (let [report (txexec/execute-scalar-sequence initial operands tx-id)]
-              (when *tx-compiler-observer*
-                (*tx-compiler-observer* :execute-scalar-sequence plan))
+              (when-let [observe *tx-compiler-observer*]
+                (observe :execute-scalar-sequence plan))
               (compiled-report
                 initial report :compiled-ordered false (:ctx plan)))))
 
@@ -1954,8 +1956,8 @@
             (when (txexec/scalar-plan-within-bound? bound before)
               (let [report (txexec/execute-scalar-program
                              initial operands tx-id)]
-                (when *tx-compiler-observer*
-                  (*tx-compiler-observer* :execute-scalar-program bound))
+                (when-let [observe *tx-compiler-observer*]
+                  (observe :execute-scalar-program bound))
                 (compiled-report
                   initial report :compiled-ordered false (:ctx plan))))))
 
@@ -1971,27 +1973,27 @@
         :ordered
         (let [report (txdynamic/execute-ordered-region
                        (request-execution-report initial) plan tx-time)]
-          (when *tx-compiler-observer*
-            (*tx-compiler-observer* :execute-ordered plan))
+          (when-let [observe *tx-compiler-observer*]
+            (observe :execute-ordered plan))
           (compiled-report initial report :compiled-ordered false (:ctx plan)))
 
         :ordered-program
         (let [report (txdynamic/execute-bound-program
                        (request-execution-report initial) plan tx-time)]
-          (when *tx-compiler-observer*
-            (*tx-compiler-observer* :execute-ordered-program plan))
+          (when-let [observe *tx-compiler-observer*]
+            (observe :execute-ordered-program plan))
           (compiled-report initial report :compiled-ordered false (:ctx plan)))
 
         :patch
         (when-let [report (txexec/execute-patch-region initial plan)]
-          (when *tx-compiler-observer*
-            (*tx-compiler-observer* :execute-patch plan))
+          (when-let [observe *tx-compiler-observer*]
+            (observe :execute-patch plan))
           (compiled-report initial report :patch-idoc false (:ctx plan)))
 
         :mixed
         (when-let [report (txadd/execute-additions initial plan before)]
-          (when *tx-compiler-observer*
-            (*tx-compiler-observer* :execute-mixed plan))
+          (when-let [observe *tx-compiler-observer*]
+            (observe :execute-mixed plan))
           (compiled-report initial report :mixed-add true (:ctx plan)))
         nil))))
 
@@ -2039,18 +2041,20 @@
             (cond
               (identical? :scalar-decline (:outcome outcome))
               (let [fallback (:fallback outcome)]
-                (when *tx-compiler-observer* (*tx-compiler-observer* :prepared fallback))
+                (when-let [observe *tx-compiler-observer*]
+                  (observe :prepared fallback))
                 fallback)
 
               (txcompile/family-decline? outcome)
               (let [fallback (txcompile/continue-declined-family outcome forms)]
-                (when *tx-compiler-observer* (*tx-compiler-observer* :prepared fallback))
+                (when-let [observe *tx-compiler-observer*]
+                  (observe :prepared fallback))
                 fallback)
 
               :else outcome)
             (let [forms (txplan/request-forms forms)]
-              (when (and outcome *tx-compiler-observer*)
-                (*tx-compiler-observer* :recompile forms))
+              (when-let [observe (when outcome *tx-compiler-observer*)]
+                (observe :recompile forms))
               (let [selected (txcompile/compile-tx
                                ctx forms
                                (cond-> {:allow-small-unique? true
@@ -2058,8 +2062,9 @@
                                  (:request-shape options)
                                  (assoc :request-shape
                                         (:request-shape options))))]
-                (when (and selected (nil? outcome) *tx-compiler-observer*)
-                  (*tx-compiler-observer* :prepared selected))
+                (when-let [observe (when (and selected (nil? outcome))
+                                     *tx-compiler-observer*)]
+                  (observe :prepared selected))
                 selected))))
         prepared
         (when (instance? TxPlan selected)
@@ -2080,8 +2085,8 @@
                                                          (:request-shape options)))
                     report  (txdynamic/execute-dynamic-region
                               (request-execution-report initial) program tx-time)]
-                (when *tx-compiler-observer*
-                  (*tx-compiler-observer* :execute-dynamic program))
+                (when-let [observe *tx-compiler-observer*]
+                  (observe :execute-dynamic program))
                 (cond-> report
                   route? (assoc ::compiled-route :compiled-dynamic)))))]
     (cond

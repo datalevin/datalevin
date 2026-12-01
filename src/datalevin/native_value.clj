@@ -56,16 +56,15 @@
         ;; Runtime codec IDs have meaning only inside the sending process.
         (.writeUTF out "")
         (nippy/freeze-to-out! out [(.typeName value) payload]))
-      (do
-        (when-not (and *spill-bindings* (not-empty id))
+      (let [^HashMap bindings *spill-bindings*]
+        (when-not (and bindings (not-empty id))
           (raise
             "Cannot serialize a native value outside its spill store"
             {:type-name (.typeName value)}))
-        (let [bindings ^HashMap *spill-bindings*]
-          (when-not (.containsKey bindings id)
-            (.put bindings id (.withPayload value (byte-array 0))))
-          (.writeUTF out id)
-          (nippy/freeze-to-out! out payload))))))
+        (when-not (.containsKey bindings id)
+          (.put bindings id (.withPayload value (byte-array 0))))
+        (.writeUTF out id)
+        (nippy/freeze-to-out! out payload)))))
 
 (nippy/extend-thaw
   :datalevin/native-spill
@@ -78,17 +77,18 @@
           (raise "Malformed native wire value or wrong decoding context"
                  {:codec-id id}))
         (try
-          (when-not *wire-reader*
+          (if-let [read-value *wire-reader*]
+            (read-value (first data) (second data))
             (raise "Missing receiver native type binding"
                    {:type-name (first data)}))
-          (*wire-reader* (first data) (second data))
           (catch Exception e
             (throw (ex-info (str "Native value decoding failed: " (ex-message e))
                             {:error :native-value/decode :type-name (first data)}
                             e)))))
       (if-let [^NativeValue binding
-               (when (and (not *wire-native-value*) *spill-bindings*)
-                 (.get ^HashMap *spill-bindings* id))]
+               (when-not *wire-native-value*
+                 (when-let [^HashMap bindings *spill-bindings*]
+                   (.get bindings id)))]
         (if (bytes? data)
           (.withPayload binding data)
           (raise "Malformed native value payload in spill binding mode"

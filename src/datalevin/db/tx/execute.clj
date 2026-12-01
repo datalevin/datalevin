@@ -478,12 +478,14 @@
   in this view. Consume the result before any writes or changes to pending state."
   [db ^List avs]
   (when avs
-    (loop [i 0]
-      (when (< i (.size avs))
-        (let [[a v] (.get avs i)]
-          (if-some [eid (txcommon/av-first-e db a v)]
-            (BlindOwnerHit. db avs i (long eid))
-            (recur (unchecked-inc i))))))))
+    (let [n          (.size avs)
+          read-owner (if (< 1 n) (txcommon/av-owner-reader db) txcommon/av-first-e)]
+      (loop [i 0]
+        (when (< i n)
+          (let [[a v] (.get avs i)]
+            (if-some [eid (read-owner db a v)]
+              (BlindOwnerHit. db avs i (long eid))
+              (recur (unchecked-inc i)))))))))
 
 (defn blind-unique-values-absent?
   "Require distinct normalized unique AVs before probing the current view."
@@ -582,6 +584,9 @@
                                    (.-row first-owner) -1)
            seen-eids             (HashSet.)
            ^FastList resolutions (FastList. (.size entities))
+           read-owner            (if (and identity-avs (< 1 (.size entities)))
+                                   (txcommon/av-owner-reader db)
+                                   txcommon/av-first-e)
            max-eid
            (loop [i 0 max-eid (long (:max-eid db))]
              (if (< i (.size entities))
@@ -592,7 +597,7 @@
                               store-schema (.get entities i)))]
                  (when (or (nil? seen-avs) (.add seen-avs (plan/unique-av-key av)))
                    (let [stored-eid (cond
-                                      (> i hit-row) (txcommon/av-first-e db a v)
+                                      (> i hit-row) (read-owner db a v)
                                       (= i hit-row) (.-eid first-owner))
                          eid        (if stored-eid
                                       (long stored-eid)

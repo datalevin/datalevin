@@ -43,10 +43,9 @@
     (max 0 (- ^long *deadline* ^long (System/currentTimeMillis)))))
 
 (defn assert-time-left
-  "Throws if timeout exceeded"
-  []
-  (when (some-> *deadline*
-                (#(<= ^long % ^long (System/currentTimeMillis))))
-    (raise "Query and/or pull expression took too long to run."
-               {:type :query/timeout
-                :deadline *deadline*})))
+  "Throw when the active or supplied deadline has passed."
+  ([] (assert-time-left *deadline*))
+  ([deadline]
+   (when (and deadline (<= (long deadline) (System/currentTimeMillis)))
+     (raise "Query and/or pull expression took too long to run."
+            {:type :query/timeout :deadline deadline}))))

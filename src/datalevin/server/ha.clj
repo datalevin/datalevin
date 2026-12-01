@@ -469,33 +469,31 @@
     false))
 
 (defn ha-follower-apply-record-with-guard
-  [deps server db-name expected-state record]
-  (let [^Semaphore lock ((:get-lock-fn deps) server db-name)]
-    (.acquire lock)
-    (try
-      (locking ((:db-write-admission-lock-fn deps) server db-name)
-        (let [current-state (get ((:dbs-fn deps) server) db-name)]
-          (if (and current-state
-                   (= :follower (:ha-role current-state))
-                   (same-ha-runtime-state?
-                    current-state
-                    expected-state
-                    :ha-follower-loop-running?))
-            (if-let [with-store-swap (:with-db-runtime-store-swap-fn deps)]
-              (with-store-swap
-                server
-                db-name
-                #(drep/apply-ha-follower-txlog-record! expected-state record))
-              (drep/apply-ha-follower-txlog-record! expected-state record))
-            (raise "HA follower replay aborted because follower state changed"
-                     {:error :ha/follower-stale-state
-                      :db-name db-name
-                      :record-lsn (:lsn record)
-                      :state current-state
-                      :current-role (:ha-role current-state)
-                      :expected-role (:ha-role expected-state)}))))
-      (finally
-        (.release lock)))))
+  ([deps server db-name expected-state record]
+   (ha-follower-apply-record-with-guard
+     deps server db-name expected-state record #'drep/apply-ha-follower-txlog-record!))
+  ([deps server db-name expected-state record apply-record!]
+   (let [^Semaphore lock ((:get-lock-fn deps) server db-name)]
+     (.acquire lock)
+     (try
+       (locking ((:db-write-admission-lock-fn deps) server db-name)
+         (let [current-state (get ((:dbs-fn deps) server) db-name)]
+           (if (and current-state
+                    (= :follower (:ha-role current-state))
+                    (same-ha-runtime-state?
+                      current-state expected-state :ha-follower-loop-running?))
+             (if-let [with-store-swap (:with-db-runtime-store-swap-fn deps)]
+               (with-store-swap server db-name #(apply-record! expected-state record))
+               (apply-record! expected-state record))
+             (raise "HA follower replay aborted because follower state changed"
+                    {:error :ha/follower-stale-state
+                     :db-name db-name
+                     :record-lsn (:lsn record)
+                     :state current-state
+                     :current-role (:ha-role current-state)
+                     :expected-role (:ha-role expected-state)}))))
+       (finally
+         (.release lock))))))
 
 (defn ha-follower-store-swap-with-guard
   [deps server db-name expected-state f]
@@ -688,13 +686,18 @@
 
 (defn- sync-and-publish-follower!
   [deps server db-name m running?]
-  (let [next-state
-        (binding [drep/*ha-current-state-fn* #(get ((:dbs-fn deps) server) db-name)
+  (let [current-state #(get ((:dbs-fn deps) server) db-name)
+        store-swap #(ha-follower-store-swap-with-guard deps server db-name m %)
+        apply-record! (fn [state record]
+                        (drep/apply-ha-follower-txlog-record!
+                          state record current-state store-swap))
+        next-state
+        (binding [drep/*ha-current-state-fn* current-state
                   drep/*ha-follower-apply-record-fn*
                   (fn [state record]
-                    (ha-follower-apply-record-with-guard deps server db-name state record))
-                  drep/*ha-with-local-store-swap-fn*
-                  #(ha-follower-store-swap-with-guard deps server db-name m %)
+                    (ha-follower-apply-record-with-guard
+                      deps server db-name state record apply-record!))
+                  drep/*ha-with-local-store-swap-fn* store-swap
                   drep/*ha-with-local-store-read-fn*
                   #((:with-db-runtime-store-read-access-fn deps) server db-name %)]
           ((:ha-follower-sync-step-fn deps) db-name m))]

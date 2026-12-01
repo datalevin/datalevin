@@ -248,9 +248,9 @@
         targets)))))
 
 (defn apply-ha-follower-txlog-record!
-  [m record reopen-store]
+  [m record reopen-store current-state with-store-swap]
   (let [store       (:store m)
-        kv-store    (store/raw-local-kv-store m)
+        kv-store    (store/raw-local-kv-store m current-state)
         rows        (:rows record)
         ops         (:ops record)
         replay-rows (cond
@@ -300,8 +300,8 @@
                 (st/sync-max-gt-floor! store replayed-max-gt))
               (if (and (instance? IStore store)
                        (seq schema-overrides))
-                (let [reopen-info (store/ha-local-store-reopen-info m)]
-                  (store/with-ha-local-store-swap
+                (let [reopen-info (store/ha-local-store-reopen-info m current-state)]
+                  (with-store-swap
                     (fn []
                       (snap/close-ha-local-store! m)
                       (try
@@ -323,7 +323,7 @@
                 m))
             debug?            (ha-replay-debug-enabled?)
             readback-kv-store (when debug?
-                                (store/raw-local-kv-store next-state))
+                                (store/raw-local-kv-store next-state current-state))
             probe-eid         (when debug?
                                 (some->> replay-rows
                                          (keep (fn [[op dbi k]]

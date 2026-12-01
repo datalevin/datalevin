@@ -62,19 +62,16 @@
   (*ha-with-local-store-read-fn* f))
 
 (defn- current-ha-state
-  [m]
+  [m current-state]
   (let [current-m (try
-                    (*ha-current-state-fn*)
+                    (current-state)
                     (catch Throwable _
                       nil))]
-    (if (map? current-m)
-      current-m
-      m)))
+    (if (map? current-m) current-m m)))
 
 (defn- kv-store-candidates
-  [m]
-  (let [current-m (current-ha-state m)
-        current-dt-db (:dt-db current-m)
+  [m current-m]
+  (let [current-dt-db (:dt-db current-m)
         stale-dt-db   (:dt-db m)]
     (distinct
      (remove nil?
@@ -95,14 +92,18 @@
     (instance? ILMDB store) store
     :else nil))
 
-(defn local-kv-store
-  [m]
+(defn- live-local-kv-store
+  [m current-state]
   (some
    (fn [store]
      (let [kv-store (store->kv-store store)]
        (when-not (closed-kv-store? kv-store)
          kv-store)))
-   (kv-store-candidates m)))
+   (kv-store-candidates m (current-ha-state m current-state))))
+
+(defn local-kv-store
+  [m]
+  (live-local-kv-store m *ha-current-state-fn*))
 
 (defn explicit-local-kv-store
   [m]
@@ -116,11 +117,9 @@
       (.-store ^DB (:dt-db m)))]))
 
 (defn raw-local-kv-store
-  [m]
-  (when-let [kv-store (local-kv-store m)]
-    (if (instance? datalevin.kv.KVLMDB kv-store)
-      (.-db ^datalevin.kv.KVLMDB kv-store)
-      kv-store)))
+  ([m] (kv/raw-lmdb (local-kv-store m)))
+  ([m current-state]
+   (kv/raw-lmdb (live-local-kv-store m current-state))))
 
 (defn explicit-raw-local-kv-store
   [m]
@@ -631,21 +630,20 @@
         m))))
 
 (defn ha-local-store-reopen-info
-  [m]
-  (let [current-m (current-ha-state m)
-        candidates (if (identical? current-m m)
-                     [m]
-                     [current-m m])]
-    (or (some #(get % ha-local-store-reopen-info-key) candidates)
-        (some (fn [state]
-                (let [store (:store state)]
-                  (when (instance? IStore store)
-                    (try
-                      {:env-dir (i/dir store)
-                       :store-opts (ha-local-store-open-opts state store)}
-                      (catch Throwable _
-                        nil)))))
-              candidates))))
+  ([m] (ha-local-store-reopen-info m *ha-current-state-fn*))
+  ([m current-state]
+   (let [current-m (current-ha-state m current-state)
+         candidates (if (identical? current-m m) [m] [current-m m])]
+     (or (some #(get % ha-local-store-reopen-info-key) candidates)
+         (some (fn [state]
+                 (let [store (:store state)]
+                   (when (instance? IStore store)
+                     (try
+                       {:env-dir (i/dir store)
+                        :store-opts (ha-local-store-open-opts state store)}
+                       (catch Throwable _
+                         nil)))))
+               candidates)))))
 
 (defn reopen-ha-local-store-from-info
   [m {:keys [env-dir store-opts]}]

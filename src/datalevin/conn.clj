@@ -290,8 +290,8 @@
 
 (defn- observe-local-wal-tx-path!
   [path]
-  (when (fn? *local-wal-tx-path-observer*)
-    (*local-wal-tx-path-observer* path)))
+  (let [observe *local-wal-tx-path-observer*]
+    (when (fn? observe) (observe path))))
 
 (defn- try-direct-local-identity-transact!
   [conn prepared tx-meta]
@@ -566,8 +566,8 @@
 
 (defn- observe-txlog-sync-path!
   [path]
-  (when (fn? *txlog-sync-path-observer*)
-    (*txlog-sync-path-observer* path)))
+  (let [observe *txlog-sync-path-observer*]
+    (when (fn? observe) (observe path))))
 
 (defn- embedded-write-group
   [conn]
@@ -580,13 +580,13 @@
         (kv/write-group (.-lmdb ^Store store) [:datalog (conn-state conn)])))))
 
 (defn- observe-embedded-path!
-  [profile batched?]
-  (observe-txlog-sync-path!
-   (case profile
-     :strict (if batched? :queued-strict :direct-wal-idle-strict)
-     :relaxed (if batched? :queued-relaxed :direct-wal-idle-relaxed)
-     :extra (if batched? :queued-extra :direct-wal-idle-extra)
-     (if batched? :queued-no-wal :direct-no-wal))))
+  [observe profile batched?]
+  (observe
+    (case profile
+      :strict (if batched? :queued-strict :direct-wal-idle-strict)
+      :relaxed (if batched? :queued-relaxed :direct-wal-idle-relaxed)
+      :extra (if batched? :queued-extra :direct-wal-idle-extra)
+      (if batched? :queued-no-wal :direct-no-wal))))
 
 (defn- ensure-group-secondary-safe!
   [store]
@@ -601,7 +601,8 @@
   [g conn tx-data tx-meta kind outcome request-shape]
   (let [lmdb (.-lmdb ^Store (.-store ^DB @conn))
         op   (fn [[tx batched?]]
-               (observe-embedded-path! nil batched?)
+               (observe-txlog-sync-path!
+                 (if batched? :queued-no-wal :direct-no-wal))
                (-transact! tx tx-data tx-meta kind outcome request-shape))
         report
         (group/submit!
@@ -644,10 +645,11 @@
 
 (defn- stamp-compiled-local!
   [control before outcome tx-data tx-meta]
-  (when *txlog-sync-path-observer*
-    (let [opts (l/read-env-opts (.-lmdb ^Store (:store before)))]
-      (observe-embedded-path!
-        (:wal-durability-profile opts) (datalog/batched? control))))
+  (let [observe *txlog-sync-path-observer*]
+    (when (fn? observe)
+      (let [opts (l/read-env-opts (.-lmdb ^Store (:store before)))]
+        (observe-embedded-path!
+          observe (:wal-durability-profile opts) (datalog/batched? control)))))
   (let [report
         (db/prepare-local-tx-data
           before tx-data tx-meta (System/currentTimeMillis) outcome nil
@@ -706,8 +708,8 @@
         (when-let [outcome (txtemplate/automatic-plan
                              (automatic-write-registry conn)
                              (prepare/make-prepare-ctx database) forms key)]
-          (when db/*tx-compiler-observer*
-            (db/*tx-compiler-observer* :prepared outcome))
+          (when-let [observe db/*tx-compiler-observer*]
+            (observe :prepared outcome))
           outcome)))))
 
 (defn- transact-request!
@@ -748,12 +750,13 @@
            (if control
              (let [observe!
                    (fn [database]
-                     (when *txlog-sync-path-observer*
-                       (let [opts (l/read-env-opts
-                                    (.-lmdb ^Store (:store database)))]
-                         (observe-embedded-path!
-                           (:wal-durability-profile opts)
-                           (datalog/batched? control)))))
+                     (let [observe *txlog-sync-path-observer*]
+                       (when (fn? observe)
+                         (let [opts (l/read-env-opts
+                                      (.-lmdb ^Store (:store database)))]
+                           (observe-embedded-path!
+                             observe (:wal-durability-profile opts)
+                             (datalog/batched? control))))))
                    opts {:context {:datalog-prepare? true :datalog-fast? true}}
                    report
                    (if (nil? (l/explicit-transaction-timeout))
@@ -781,17 +784,18 @@
                (transact-embedded-group!
                  g conn tx-data tx-meta kind outcome request-shape)
                (do
-                 (when (fn? *txlog-sync-path-observer*)
-                   (let [store (.-store ^DB @conn)
-                         opts
-                         (when (and (instance? Store store)
-                                    (not (l/writing? (.-lmdb ^Store store)))
-                                    (not (local/holds-store-write-lock? store)))
-                           (l/read-env-opts (.-lmdb ^Store store)))]
-                     (observe-embedded-path!
-                       (when (:wal? opts)
-                         (:wal-durability-profile opts))
-                       false)))
+                 (let [observe *txlog-sync-path-observer*]
+                   (when (fn? observe)
+                     (let [store (.-store ^DB @conn)
+                           opts
+                           (when (and (instance? Store store)
+                                      (not (l/writing? (.-lmdb ^Store store)))
+                                      (not (local/holds-store-write-lock? store)))
+                             (l/read-env-opts (.-lmdb ^Store store)))]
+                       (observe-embedded-path!
+                         observe
+                         (when (:wal? opts) (:wal-durability-profile opts))
+                         false))))
                  (run-transact-now!
                    conn tx-data tx-meta kind outcome request-shape))))))))))
 

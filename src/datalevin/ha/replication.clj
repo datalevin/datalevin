@@ -50,8 +50,7 @@
 
 (defn- raw-local-kv-store
   [m]
-  (with-store-runtime-bindings
-    #(store/raw-local-kv-store m)))
+  (store/raw-local-kv-store m *ha-current-state-fn*))
 
 (defn- explicit-raw-local-kv-store
   [m]
@@ -155,11 +154,8 @@
     #(store/ha-local-store-reopen-info m)))
 
 (defn- ^:redef reopen-ha-local-store-from-info
-  [m {:keys [env-dir store-opts]}]
-  (with-store-runtime-bindings
-    #(store/reopen-ha-local-store-from-info
-      m {:env-dir env-dir
-         :store-opts store-opts})))
+  [m reopen-info]
+  (store/reopen-ha-local-store-from-info m reopen-info))
 
 (defn- normalize-ha-bootstrap-retry-state
   [candidate-m fallback-m reopen-info]
@@ -344,10 +340,12 @@
     source-operations db-name m lease next-lsn upto-lsn))
 
 (defn ^:redef apply-ha-follower-txlog-record!
-  [m record]
-  (with-store-runtime-bindings
-    #(replay/apply-ha-follower-txlog-record!
-       m record #'reopen-ha-local-store-from-info)))
+  ([m record]
+   (apply-ha-follower-txlog-record!
+     m record *ha-current-state-fn* *ha-with-local-store-swap-fn*))
+  ([m record current-state with-store-swap]
+   (replay/apply-ha-follower-txlog-record!
+     m record #'reopen-ha-local-store-from-info current-state with-store-swap)))
 
 (defn ^:redef apply-ha-follower-txlog-records!
   "Replay consecutive data records together, refreshing schema between groups."
@@ -461,8 +459,8 @@
                :source-last-applied-lsn
                (some-> source-last-applied-lsn long)})
 
-          next-m (if *ha-follower-apply-record-fn*
-                   (reduce *ha-follower-apply-record-fn* m records)
+          next-m (if-let [apply-record! *ha-follower-apply-record-fn*]
+                   (reduce apply-record! m records)
                    (apply-ha-follower-txlog-records! m records))
 
           _ (when (and (seq records)

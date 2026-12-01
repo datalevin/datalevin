@@ -693,11 +693,6 @@
 (def ^:dynamic *after-txlog-append-fn*
   nil)
 
-(defn- run-after-txlog-append!
-  [context]
-  (when-let [f *after-txlog-append-fn*]
-    (f context)))
-
 (def ^:dynamic *wal-snapshot-copy-failpoint*
   nil)
 
@@ -2721,10 +2716,11 @@
                       (txlog-mark-fatal! state e)
                       (throw e)))]
               (when (= status :committed)
-                (run-after-txlog-append!
-                  {:operation  :close-transact-kv
-                   :txlog-lsn  (long (:lsn append-res))
-                   :append-res append-res}))
+                (when-let [after-append! *after-txlog-append-fn*]
+                  (after-append!
+                    {:operation  :close-transact-kv
+                     :txlog-lsn  (long (:lsn append-res))
+                     :append-res append-res})))
               status)
             (let [status (i/close-transact-kv lmdb)]
               (when-not (write-txn-open? lmdb)

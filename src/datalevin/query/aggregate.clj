@@ -439,9 +439,11 @@
         (let [accumulator  (GroupedAggregate.
                              (int-array (map first plans))
                              (int-array (map second plans)))
-              ^List tuples (:tuples rel)]
+              ^List tuples (:tuples rel)
+              deadline     timeout/*deadline*]
           (dotimes [i (.size tuples)]
-            (when (zero? (bit-and i 4095)) (timeout/assert-time-left))
+            (when (zero? (bit-and i 4095))
+              (timeout/assert-time-left deadline))
             (.add accumulator (.get tuples i)))
           ;; Reject groups before allocating their public result vectors.
           {:rows         (if keep-group?

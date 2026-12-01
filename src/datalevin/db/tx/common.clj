@@ -163,16 +163,21 @@
         (let [^Datom datom (.next iterator)]
           (if (d/datom-added datom) datom (recur)))))))
 
+(defn- unshadowed-stored
+  [db datoms]
+  (let [^TreeSortedSet eavt (:eavt db)]
+    (remove
+      (fn [^Datom d]
+        (not (.isEmpty (.subSet eavt
+                                (datom (.-e d) (.-a d) (.-v d) tx0)
+                                (datom (.-e d) (.-a d) (.-v d) txmax)))))
+      datoms)))
+
 (defn visible-stored
   "Let the resolver overlay's latest datom replace an older native value."
   [db datoms]
   (if (resolver-index-active? db)
-    (remove
-      (fn [^Datom d]
-        (not (.isEmpty (.subSet ^TreeSortedSet (:eavt db)
-                                (datom (.-e d) (.-a d) (.-v d) tx0)
-                                (datom (.-e d) (.-a d) (.-v d) txmax)))))
-      datoms)
+    (unshadowed-stored db datoms)
     datoms))
 
 (defn- cached-av-first-e
@@ -195,7 +200,7 @@
          (when stored? (i/ea-first-datom (:store db) e a))
          (or (first-added-datom cached)
              (when stored?
-               (first (visible-stored
+               (first (unshadowed-stored
                         db (i/slice (:store db) :eav
                                     (datom e a v0) (datom e a vmax))))))))
      (when stored? (i/ea-first-datom (:store db) e a)))))
@@ -239,7 +244,7 @@
            (if-let [^Datom pending (first-added-datom cached)]
              (.-v pending)
              (idx/datom-prepared-value
-               (first (visible-stored
+               (first (unshadowed-stored
                         db (i/slice (:store db) :eav
                                     (datom e a v0) (datom e a vmax))))))))
        (if read-stored (read-stored e a)
@@ -294,27 +299,45 @@
                                 (datom stored-eid a v txmax))))
     stored-eid))
 
+(defn- unique-pending-index
+  [preparation]
+  (when (scalar-pending-index preparation)
+    (pending-unique-index preparation)))
+
 (defmacro ^:private resolve-av-owner
   "Consult the active overlay before demanding the native owner."
-  [db a v stored-eid]
-  `(let [preparation# *batch-prepare*]
-     (if-let [^HashMap pending# (when (scalar-pending-index preparation#)
-                                 (pending-unique-index preparation#))]
-       (if-let [^Datom datom# (.get pending# (plan/unique-av-key [~a ~v]))]
-         (when (d/datom-added datom#) (.-e datom#))
-         ~stored-eid)
-       (if (resolver-index-active? ~db preparation#)
-         (or (cached-av-first-e ~db ~a ~v)
-             (visible-av-owner ~db ~a ~v ~stored-eid))
-         ~stored-eid))))
+  [db a v pending resolver? stored-eid]
+  `(if-let [^HashMap pending# ~pending]
+     (if-let [^Datom datom# (.get pending# (plan/unique-av-key [~a ~v]))]
+       (when (d/datom-added datom#) (.-e datom#))
+       ~stored-eid)
+     (if ~resolver?
+       (or (cached-av-first-e ~db ~a ~v)
+           (visible-av-owner ~db ~a ~v ~stored-eid))
+       ~stored-eid)))
 
 (defn av-first-e
   "Resolve the current owner of a unique indexed value during write preparation.
   The four-argument form carries a planned native result, including absence."
   ([db a v]
-   (resolve-av-owner db a v (i/av-first-e (:store db) a v)))
+   (let [preparation *batch-prepare*]
+     (resolve-av-owner db a v (unique-pending-index preparation)
+                       (resolver-index-active? db preparation)
+                       (i/av-first-e (:store db) a v))))
   ([db a v stored-eid]
-   (resolve-av-owner db a v stored-eid)))
+   (let [preparation *batch-prepare*]
+     (resolve-av-owner db a v (unique-pending-index preparation)
+                       (resolver-index-active? db preparation) stored-eid))))
+
+(defn av-owner-reader
+  "Capture the unique-owner view for a callback-free scan of normalized AVs."
+  [db]
+  (let [preparation *batch-prepare*
+        pending     (unique-pending-index preparation)
+        resolver?   (when-not pending (resolver-index-active? db preparation))
+        store       (:store db)]
+    (fn [_ a v]
+      (resolve-av-owner db a v pending resolver? (i/av-first-e store a v)))))
 
 (defn ea-datoms
   "Resolve current attribute datoms for CAS and retraction preparation."
@@ -325,7 +348,7 @@
         (filter d/datom-added
                 (.subSet ^TreeSortedSet (:eavt db)
                          (datom e a nil tx0) (datom e a nil txmax)))
-        (visible-stored db stored))
+        (unshadowed-stored db stored))
       stored)))
 
 (defn e-datoms
@@ -337,7 +360,7 @@
         (filter d/datom-added
                 (.subSet ^TreeSortedSet (:eavt db)
                          (datom e nil nil tx0) (datom e nil nil txmax)))
-        (visible-stored db stored))
+        (unshadowed-stored db stored))
       stored)))
 
 (defn v-datoms
@@ -354,7 +377,7 @@
                                    (datom e0 a e tx0)
                                    (datom emax a e txmax)))
                         (:db.type/ref (rschema (:store db)))))
-        (visible-stored db stored))
+        (unshadowed-stored db stored))
       stored)))
 
 (defn attrs-by [db property] ((rschema (:store db)) property))
@@ -410,11 +433,10 @@
       (and (vector? value) (every? immutable-lookup-value? value))))
 
 (defn- stored-lookup-ref-eid
-  [db attr value]
+  [db attr value preparation]
   (let [store (:store db)
-        ^LookupRefCache cache *lookup-ref-cache*]
-    (if (and (nil? *batch-prepare*)
-             cache
+        ^LookupRefCache cache (when-not preparation *lookup-ref-cache*)]
+    (if (and cache
              (identical? store (.-store cache))
              (identical? (Thread/currentThread) (.-owner cache))
              ;; Dates, byte arrays and custom values may change in user code.
@@ -434,7 +456,10 @@
   The ordinary attempt cache holds only native results; pending writes always
   override them. Callers retain lookup syntax and attribute validation."
   [db attr value]
-  (resolve-av-owner db attr value (stored-lookup-ref-eid db attr value)))
+  (let [preparation *batch-prepare*]
+    (resolve-av-owner db attr value (unique-pending-index preparation)
+                      (resolver-index-active? db preparation)
+                      (stored-lookup-ref-eid db attr value preparation))))
 
 (defn entid
   [db eid]

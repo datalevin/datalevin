@@ -83,10 +83,10 @@
   ([db kind] (write-group db kind false))
   ([db kind ha-guarded?]
    (when (and group/*enabled?*
+              (not (l/writing? db))
               (not *server-write-slot-held?*)
               (nil? cpp/*before-write-commit-fn*)
               (nil? kvtx/*after-txlog-append-fn*)
-              (not (l/writing? db))
               (not (Thread/holdsLock (l/write-txn db))))
      (let [info @(i/kv-info db)]
        (when (and (or (nil? (:ha-mode info)) ha-guarded?)
