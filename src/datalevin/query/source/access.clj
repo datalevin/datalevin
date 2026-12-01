@@ -18,6 +18,7 @@
    [datalevin.query.access.dependency :as dependency]
    [datalevin.query.plan :as plan]
    [datalevin.query.source.contract :as contract]
+   [datalevin.query.source.envelope :as envelope]
    [datalevin.query.source.join-cost :as join-cost]
    [datalevin.query.source.control :as control]
    [datalevin.query.source.permissions :as permissions]
@@ -140,114 +141,124 @@
               (fail! :query-source/invalid :planning)))
           #{} covers))
 
-(defn- indexed-candidate!
-  [runtime {:keys [request by-id available bound-vars check!]} alternative consumption implementation]
-  (let [metadata (rt/charge-metadata!
-                   runtime (dissoc alternative :plan) :planning 2048)]
-    (try
-      (let [{:keys [id covers prefilters requires columns
-                    properties scope-id completion]} alternative
+(defn- validate-candidate!
+  [{:keys [request by-id available bound-vars check!]} alternative]
+  (let [{:keys [id covers prefilters requires columns
+                properties scope-id completion]} alternative
 
-            {:keys [source-symbol region-id bindings required-vars]} request
-            access           (:access alternative)
-            anchor           (:anchor-clause access)
-            anchor-clause    (get by-id anchor)
-            covered-patterns (covered-patterns! by-id covers prefilters anchor)
-            required         (column-map (columns! requires check!))
-            output           (column-map (columns! columns check!))
-            provided         (into (into bound-vars (keys required)) (keys output))
-            covered-vars     (into #{}
-                                   (mapcat #(contract/variables (get by-id %)))
-                                   covers)]
-        (ensure!
-          (and (alternative-id? id)
-               (some? (:plan alternative))
-               (= (:scope-id request) scope-id)
-               (= :all-bindings completion)
-               (value/plain-map? access)
-               (every? #(contains? access %) [:kind :anchor-clause])
-               (every? #(or (#{:kind :anchor-clause} %) (qualified-keyword? %))
-                       (keys access))
-               (contains? kind-rank (:kind access))
-               (#{:identical :unstable} (:replay properties))
-               (= [] (:ordering properties))
-               (= :none (:blocking-state properties))))
-        (doseq [[variable column] required]
-          (check!)
-          (ensure! (supplies? (get available variable) column)))
-        (ensure! (set/subset? (set/intersection required-vars covered-vars)
-                              provided))
-        (doseq [id    (concat covers prefilters)
-                :let  [clause (by-id id)]
-                :when (= :predicate (:kind clause))]
-          (ensure! (set/subset? (contract/variables clause) provided)))
-        (let [position (case (:kind access)
-                         :entity-lookup 0
-                         :value-lookup  2
-                         nil)]
-          (when position
-            (let [[tag x] (nth (:terms anchor-clause) position)]
-              (ensure!
-                (or (= :const tag)
-                    (and (= :var tag)
-                         (or (contains? bindings x)
-                             (contains? required x))))))))
+        {:keys [bindings required-vars]} request
+        access           (:access alternative)
+        anchor           (:anchor-clause access)
+        anchor-clause    (get by-id anchor)
+        covered-patterns (covered-patterns! by-id covers prefilters anchor)
+        required         (column-map (columns! requires check!))
+        output           (column-map (columns! columns check!))
+        provided         (into (into bound-vars (keys required)) (keys output))
+        covered-vars     (into #{}
+                               (mapcat #(contract/variables (get by-id %)))
+                               covers)]
+    (ensure!
+      (and (alternative-id? id)
+           (some? (:plan alternative))
+           (= (:scope-id request) scope-id)
+           (= :all-bindings completion)
+           (value/plain-map? access)
+           (every? #(or (#{:kind :anchor-clause} %) (qualified-keyword? %))
+                   (keys access))
+           (contains? kind-rank (:kind access))
+           (#{:identical :unstable} (:replay properties))
+           (= [] (:ordering properties))
+           (= :none (:blocking-state properties))))
+    (doseq [[variable column] required]
+      (check!)
+      (ensure! (supplies? (get available variable) column)))
+    (ensure! (set/subset? (set/intersection required-vars covered-vars)
+                          provided))
+    (doseq [id    (concat covers prefilters)
+            :let  [clause (by-id id)]
+            :when (= :predicate (:kind clause))]
+      (ensure! (set/subset? (contract/variables clause) provided)))
+    (let [position (case (:kind access)
+                     :entity-lookup 0
+                     :value-lookup  2
+                     nil)]
+      (when position
+        (let [[tag x] (nth (:terms anchor-clause) position)]
+          (ensure!
+            (or (= :const tag)
+                (and (= :var tag)
+                     (or (contains? bindings x)
+                         (contains? required x))))))))
+    covered-patterns))
+
+(defn- build-candidate!
+  [runtime {:keys [request by-id check!]} alternative consumption implementation covered-patterns]
+  (let [{:keys [source-symbol region-id]} request
+        {:keys [id requires columns access scope-id]} alternative
         ;; These are structural identifiers/columns only. Do not retain provider
         ;; annotations, labels, handles, estimates, or request values in a key.
-        (let [options
-              {:source-symbol  source-symbol
-               :region-id      region-id
-               :alternative-id id
-               :access         (select-keys access [:kind :anchor-clause])
-               :covers         covered-patterns
-               :requires       (mapv
-                                 #(select-keys % [:variable :type :nullable?])
-                                 requires)
-               :columns        (mapv
-                                 #(select-keys % [:variable :type :nullable?])
-                                 columns)
-               :scope-id       scope-id
-               :work-keys      (into #{}
-                                     (map
-                                       (fn [id]
-                                         [(or (:source-symbol (by-id id))
-                                              source-symbol)
-                                          region-id id]))
-                                     covered-patterns)}
-              token
-              (rt/charge-metadata!
-                runtime options :planning
-                (+ 2048 (* 64 (+ (count requires) (count covered-patterns)))))]
-          (try
-            (let [options       (value/diagnostic-copy options check!)
-                  options
-                  (assoc options :canonical-key (canonical-key options)
-                         :permission (permissions/planning-permission
-                                       consumption alternative)
-                         :consumption consumption
-                         :capture {:request request :alternative alternative})
-                  required-vars (mapv :variable (:requires options))
-                  output-vars   (mapv :variable (:columns options))
-                  expr
-                  (access/->AccessExpr
-                    :query-source
-                    (:work-keys options)
-                    (set required-vars)
-                    (set/difference (set output-vars) (set required-vars))
-                    (set/intersection (set output-vars) (set required-vars))
-                    output-vars (:source-symbol options))
-                  path
-                  (access/->AccessPath
-                    :query-source implementation (:kind access) [] #{:complete}
-                    options (access/access-policy :none :execution))
-                  plan
-                  (assoc (access/->AccessPlan expr path (access/source-bounds)
-                                              (access/access-work) nil)
-                         :advisory-estimate (:estimate alternative)
-                         ::reservation token)]
-              (rt/own! runtime #(control/release! token))
-              plan)
-            (catch Throwable e (control/release! token) (throw e)))))
+        options
+        {:source-symbol  source-symbol
+         :region-id      region-id
+         :alternative-id id
+         :access         (select-keys access [:kind :anchor-clause])
+         :covers         covered-patterns
+         :requires       (mapv
+                           #(select-keys % [:variable :type :nullable?])
+                           requires)
+         :columns        (mapv
+                           #(select-keys % [:variable :type :nullable?])
+                           columns)
+         :scope-id       scope-id
+         :work-keys      (into #{}
+                               (map
+                                 (fn [id]
+                                   [(or (:source-symbol (by-id id))
+                                        source-symbol)
+                                    region-id id]))
+                               covered-patterns)}
+        token
+        (rt/charge-metadata!
+          runtime options :planning
+          (+ 2048 (* 64 (+ (count requires) (count covered-patterns)))))]
+    (try
+      (let [options       (value/diagnostic-copy options check!)
+            options
+            (assoc options :canonical-key (canonical-key options)
+                   :permission (permissions/planning-permission
+                                 consumption alternative)
+                   :consumption consumption
+                   :capture {:request request :alternative alternative})
+            required-vars (into #{} (map :variable) (:requires options))
+            output-vars   (mapv :variable (:columns options))
+            outputs       (set output-vars)
+            expr
+            (access/->AccessExpr
+              :query-source
+              (:work-keys options)
+              required-vars
+              (set/difference outputs required-vars)
+              (set/intersection outputs required-vars)
+              output-vars (:source-symbol options))
+            path
+            (access/->AccessPath
+              :query-source implementation (:kind access) [] #{:complete}
+              options (access/access-policy :none :execution))
+            plan
+            (assoc (access/->AccessPlan expr path (access/source-bounds)
+                                        (access/access-work) nil)
+                   :advisory-estimate (:estimate alternative)
+                   ::reservation token)]
+        (rt/own! runtime #(control/release! token))
+        plan)
+      (catch Throwable e (control/release! token) (throw e)))))
+
+(defn- indexed-candidate!
+  [runtime index alternative consumption implementation]
+  (let [metadata (rt/charge-metadata! runtime (dissoc alternative :plan) :planning 2048)]
+    (try
+      (build-candidate! runtime index alternative consumption implementation
+                        (validate-candidate! index alternative))
       (finally (control/release! metadata)))))
 
 (defn- request-index! [runtime request]
@@ -271,17 +282,40 @@
   [plan]
   (control/release! (::reservation plan)))
 
-(defn indexed-candidates!
-  "Build one batch using the request index from envelope validation."
-  [runtime index alternatives consumption implementation]
+(defn- candidate-batch! [implementation build alternatives]
   (ensure! (satisfies? access/IAccessMethod implementation))
   (reduce (fn [plans alternative]
             (try
-              (conj plans (indexed-candidate! runtime index alternative consumption implementation))
+              (conj plans (build alternative))
               (catch Throwable e
                 (run! release-discarded! plans)
                 (throw e))))
           [] alternatives))
+
+(defn indexed-candidates!
+  "Validate raw alternatives against an indexed request."
+  [runtime index alternatives consumption implementation]
+  (candidate-batch! implementation
+                    #(indexed-candidate! runtime index % consumption implementation)
+                    alternatives))
+
+(defn captured-candidates!
+  "Build plans from the response already admitted against this request index."
+  [runtime index response consumption implementation]
+  (let [alternatives (envelope/indexed-alternatives runtime index response)
+        by-id (:by-id index)]
+    (candidate-batch!
+      implementation
+      (fn [{:keys [covers] :as alternative}]
+        ;; The anchor is always a covered pattern. Only multi-clause covers
+        ;; can contain a predicate that should be omitted from the work keys.
+        (let [covers   (with-meta covers nil)
+              patterns (if (= 1 (count covers)) covers
+                         (reduce (fn [ids id]
+                                   (if (= :predicate (:kind (by-id id))) (disj ids id) ids))
+                                 covers covers))]
+          (build-candidate! runtime index alternative consumption implementation patterns)))
+      alternatives)))
 
 (defn candidates!
   "Validate a raw request once when building its alternatives."

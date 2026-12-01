@@ -322,7 +322,8 @@
      :source-watermarks source-watermarks}))
 
 (defn ha-source-advertised-last-applied-lsn
-  [fetch-watermark db-name m lease source-endpoint leader-watermark source-watermark]
+  [fetch-watermark db-name m lease source-endpoint leader-watermark
+   source-watermark]
   (let [leader-endpoint (ha-leader-endpoint m lease)
         authority-lsn   (long (or (:leader-last-applied-lsn lease) 0))
         leader-safe-lsn (ha-leader-safe-lsn lease leader-watermark)
@@ -380,7 +381,8 @@
             local-last-applied-lsn))))
 
 (defn fetch-ha-follower-records-with-gap-fallback
-  [{:keys [parallel-mapv fetch-watermark fetch-leader-watermark fetch-txlog-batch]}
+  [{:keys [parallel-mapv fetch-watermark fetch-leader-watermark
+           fetch-txlog-batch]}
    db-name m lease next-lsn upto-lsn]
   (let [sources              (ha-follower-source-endpoints m lease)
         leader-endpoint      (ha-leader-endpoint m lease)

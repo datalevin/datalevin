@@ -1054,12 +1054,12 @@
 (declare db-write-admission-lock)
 
 (defn- ha-write-commit-check-fn
-  [^Server server message]
-  (sha/ha-write-commit-check-fn ha-deps server message))
+  [^Server server message expected]
+  (sha/ha-write-commit-check-fn ha-deps server message expected))
 
 (defn- ha-write-commit-publish-fn
-  [^Server server message]
-  (sha/ha-write-commit-publish-fn ha-deps server message))
+  [^Server server message expected]
+  (sha/ha-write-commit-publish-fn ha-deps server message expected))
 
 (defn- with-ha-write-admission
   [^Server server message f]

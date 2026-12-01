@@ -289,7 +289,7 @@
           (when (.isLeader node)
             (locking leadership-transfer-state
               (let [previous-nanos (:attempt-nanos @leadership-transfer-state)
-                    now-nanos (when previous-nanos (System/nanoTime))
+                    now-nanos      (when previous-nanos (System/nanoTime))
                     cooldown-nanos
                     (.toNanos TimeUnit/MILLISECONDS
                               (max 1000 (* 3 (long election-timeout-ms))))]
@@ -305,7 +305,8 @@
                                (some #(= target %) (.listPeers node))
                                (some #(= target %) (.listAlivePeers node)))
                       (let [attempt {:attempt-ms     now-ms
-                                     :attempt-nanos  (or now-nanos (System/nanoTime))
+                                     :attempt-nanos  (or now-nanos
+                                                         (System/nanoTime))
                                      :target-peer-id (peer-id-string target)}
                             result
                             (try
@@ -333,7 +334,9 @@
   [^Node node]
   (try
     {:ha-control-node-leader? (when node (.isLeader node))
-     :ha-control-node-state   (when node (some-> (safe-node-value #(.getNodeState node)) str))}
+     :ha-control-node-state
+     (when node
+       (some-> (safe-node-value #(.getNodeState node)) str))}
     (catch Exception _
       {:ha-control-node-leader? nil :ha-control-node-state nil})))
 

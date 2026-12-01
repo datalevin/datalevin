@@ -115,7 +115,7 @@
                                              (.put seen provider info) info))]
                               (assoc entry :descriptor info))
                             (do (ensure! (some? (:native entry))) entry))))) entries)
-              prepared (session/prepare! child entries options)
+              prepared (session/prepare-captured! child entries options seen)
               compiled (region/annotate! child parsed entries rules bindings input-vars compiler-context)]
           (reset! state :captured)
           (->Compilation child entries compiled prepared state close))
@@ -221,7 +221,7 @@
                     (let [candidates
                           (into [] (mapcat (fn [{:keys [index group response]}]
                                             (let [method (cursor/method runtime group ids)]
-                                              (access/indexed-candidates! runtime index (envelope/alternatives runtime response)
+                                              (access/captured-candidates! runtime index response
                                                                   (:consumption group) method)))) responses)]
                       (vswap! all-candidates into candidates)
                       {:region region :inputs inputs :requests requests :request-indexes request-indexes :candidates candidates

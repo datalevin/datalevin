@@ -433,23 +433,24 @@
       (and (vector? value) (every? immutable-lookup-value? value))))
 
 (defn- stored-lookup-ref-eid
-  [db attr value preparation]
-  (let [store (:store db)
-        ^LookupRefCache cache (when-not preparation *lookup-ref-cache*)]
-    (if (and cache
-             (identical? store (.-store cache))
-             (identical? (Thread/currentThread) (.-owner cache))
-             ;; Dates, byte arrays and custom values may change in user code.
-             (immutable-lookup-value? value))
-      (let [^HashMap entries (.-entries cache)
-            key              [attr value]
-            cached           (.getOrDefault entries key ::uncached)]
-        (if-not (identical? cached ::uncached)
-          cached
-          (let [eid (i/av-first-e store attr value)]
-            (.put entries key eid)
-            eid)))
-      (i/av-first-e store attr value))))
+  [store attr value ^HashMap entries]
+  (if (and entries (immutable-lookup-value? value))
+    (let [key    [attr value]
+          cached (.getOrDefault entries key ::uncached)]
+      (if-not (identical? cached ::uncached)
+        cached
+        (let [eid (i/av-first-e store attr value)]
+          (.put entries key eid)
+          eid)))
+    (i/av-first-e store attr value)))
+
+(defn- lookup-ref-cache-entries
+  [store preparation]
+  (let [^LookupRefCache cache (when-not preparation *lookup-ref-cache*)]
+    (when (and cache
+               (identical? store (.-store cache))
+               (identical? (Thread/currentThread) (.-owner cache)))
+      (.-entries cache))))
 
 (defn lookup-ref-eid
   "Resolve a proven lookup against current pending ownership and native state.
@@ -459,7 +460,21 @@
   (let [preparation *batch-prepare*]
     (resolve-av-owner db attr value (unique-pending-index preparation)
                       (resolver-index-active? db preparation)
-                      (stored-lookup-ref-eid db attr value preparation))))
+                      (let [store (:store db)]
+                        (stored-lookup-ref-eid
+                          store attr value (lookup-ref-cache-entries store preparation))))))
+
+(defn lookup-ref-reader
+  "Capture lookup ownership for one callback-free scalar program under its writer."
+  [db]
+  (let [preparation *batch-prepare*
+        pending     (unique-pending-index preparation)
+        resolver?   (when-not pending (resolver-index-active? db preparation))
+        store       (:store db)
+        entries     (when-not preparation (HashMap.))]
+    (fn [attr value]
+      (resolve-av-owner db attr value pending resolver?
+                        (stored-lookup-ref-eid store attr value entries)))))
 
 (defn entid
   [db eid]

@@ -110,44 +110,42 @@
   operands decline before execution, preserving ordinary failure ordering.
   Resolved EIDs determine slots so different aliases share one current datom."
   [db prepared]
-  (txcommon/with-lookup-ref-cache db
-    (let [^ScalarSequence operands (:entries prepared)
-          refs                     (:reference-attrs prepared)
-          resolve-id
-          (fn [value]
-            (cond
-              (instance? Long value) value
-              (keyword? value)
-              (txcommon/lookup-ref-eid db :db/ident value)
-              :else
-              (txcommon/lookup-ref-eid db (nth value 0) (nth value 1))))
-          required-eid (long-array 1)
-          entries
-          (reduce
-            (fn [out [e attr opcode match value tx annotations raw-value]]
-              (let [eid      (resolve-id e) reference? (contains? refs attr)
-                    expected (if (and reference? (some? match))
-                               (resolve-id match)
-                               match)
-                    value'   (if (and reference? (some? value))
-                               (resolve-id value)
-                               value)]
-                (if (and eid
-                         (or (nil? match) (some? expected))
-                         (or (nil? value) (some? value')))
-                  (do (aset-long required-eid 0 (max (aget required-eid 0) (long eid)))
-                      (conj! out [eid attr opcode expected value' tx annotations
-                                  (if reference? value' raw-value)]))
-                  (reduced nil))))
-            (transient []) (.-entries operands))]
-      (when entries
-        (let [entries (persistent! entries)]
-          (plan/with-scalar-eid-bound
-            (assoc prepared :entries
-                   (if (:deferred-entity-resolution? prepared)
-                     (plan/scalar-sequence entries)
-                     (ScalarSequence. entries (.-slots operands) (.-slot-count operands))))
-            (aget required-eid 0)))))))
+  (let [^ScalarSequence operands (:entries prepared)
+        refs                     (:reference-attrs prepared)
+        lookup                   (txcommon/lookup-ref-reader db)
+        resolve-id
+        (fn [value]
+          (cond
+            (instance? Long value) value
+            (keyword? value)       (lookup :db/ident value)
+            :else                  (lookup (nth value 0) (nth value 1))))
+        required-eid (long-array 1)
+        entries
+        (reduce
+          (fn [out [e attr opcode match value tx annotations raw-value]]
+            (let [eid      (resolve-id e) reference? (contains? refs attr)
+                  expected (if (and reference? (some? match))
+                             (resolve-id match)
+                             match)
+                  value'   (if (and reference? (some? value))
+                             (resolve-id value)
+                             value)]
+              (if (and eid
+                       (or (nil? match) (some? expected))
+                       (or (nil? value) (some? value')))
+                (do (aset-long required-eid 0 (max (aget required-eid 0) (long eid)))
+                    (conj! out [eid attr opcode expected value' tx annotations
+                                (if reference? value' raw-value)]))
+                (reduced nil))))
+          (transient []) (.-entries operands))]
+    (when entries
+      (let [entries (persistent! entries)]
+        (plan/with-scalar-eid-bound
+          (assoc prepared :entries
+                 (if (:deferred-entity-resolution? prepared)
+                   (plan/scalar-sequence entries)
+                   (ScalarSequence. entries (.-slots operands) (.-slot-count operands))))
+          (aget required-eid 0))))))
 
 (defn bind-resolved-scalar-candidates
   "Finish compiler-collected numeric operands at the caller's allocation floor.

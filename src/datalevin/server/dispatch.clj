@@ -178,27 +178,27 @@
               (log/error response-e "Failed to send error response"))
             (close-conn-quietly deps skey)))))))
 
-(defn current-ha-txlog-term
-  [deps server db-name]
-  (when-let [db-state (and db-name (get ((:dbs-fn deps) server) db-name))]
-    (let [authority-term (:ha-authority-term db-state)]
-      (when (and (:ha-authority db-state)
-                 (= :leader (:ha-role db-state))
-                 (integer? authority-term)
-                 (pos? ^long authority-term))
-        (long authority-term)))))
+(defn- state-txlog-term [state]
+  (let [term (:ha-authority-term state)]
+    (when (and (:ha-authority state) (= :leader (:ha-role state))
+               (integer? term) (pos? (long term)))
+      (long term))))
+
+(defn current-ha-txlog-term [deps server db-name]
+  (when db-name
+    (state-txlog-term (get ((:dbs-fn deps) server) db-name))))
 
 (declare dispatch-message)
 
-(defn- call-with-write-guards
-  [deps server message f]
-  (binding [kvtx/*commit-payload-ha-term*
-            (current-ha-txlog-term deps server (first (:args message)))
-            cpp/*before-write-commit-fn*
-            ((:ha-write-commit-check-fn-fn deps) server message)
-            kvtx/*after-txlog-append-fn*
-            ((:ha-write-commit-publish-fn-fn deps) server message)]
-    (f)))
+(defn- call-with-write-guards [deps server message f]
+  (let [db-name (first (:args message))
+        expected (when db-name (get ((:dbs-fn deps) server) db-name))]
+    (binding [kvtx/*commit-payload-ha-term* (state-txlog-term expected)
+              cpp/*before-write-commit-fn*
+              ((:ha-write-commit-check-fn-fn deps) server message expected)
+              kvtx/*after-txlog-append-fn*
+              ((:ha-write-commit-publish-fn-fn deps) server message expected)]
+      (f))))
 
 (defn with-index-write-admission
   "Admit persistent index writes, including writes inside read-only transports.

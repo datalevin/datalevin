@@ -29,10 +29,6 @@
   [c]
   (.contains ^HashSet c/*en-punctuations-set* c))
 
-(defn- non-token-char?
-  [^Character c]
-  (or (Character/isWhitespace c) (en-punctuations? c)))
-
 (defn en-analyzer
   "English analyzer (tokenizer) does the following:
 
@@ -44,9 +40,11 @@
 
   This is the default analyzer of search engine when none is provided."
   [^String x]
-  (let [len   (.length x)
-        len-1 (dec len)
-        res   (FastList.)]
+  (let [^HashSet punctuations c/*en-punctuations-set*
+        ^HashSet stop-words   c/*en-stop-words-set*
+        len                  (.length x)
+        len-1                (dec len)
+        res                  (FastList.)]
     (loop [i     0
            pos   0
            in?   false
@@ -54,20 +52,20 @@
            sb    (StringBuilder.)]
       (if (< i len)
         (let [c (.charAt x i)]
-          (if (non-token-char? c)
+          (if (or (Character/isWhitespace c) (.contains punctuations c))
             (if in?
               (let [word (.toString sb)]
-                (when-not (en-stop-words? word)
+                (when-not (.contains stop-words word)
                   (.add res [word pos start]))
                 (recur (inc i) (inc pos) false i (StringBuilder.)))
               (recur (inc i) pos false i sb))
             (recur (inc i) pos true (if in? start i)
                    (.append sb (Character/toLowerCase c)))))
         (let [c (.charAt x len-1)]
-          (if (non-token-char? c)
+          (if (or (Character/isWhitespace c) (.contains punctuations c))
             res
             (let [word (.toString sb)]
-              (when-not (en-stop-words? word)
+              (when-not (.contains stop-words word)
                 (.add res [word pos start]))
               res)))))))
 

@@ -57,13 +57,14 @@
                        (:db/tupleTypes props)
                        [(:db/tupleType props)])))))
 
+(defn- forward-data-attr? [attr props]
+  (and props (keyword? attr) (not= "db" (namespace attr))
+       (not (plan/reverse-ref-attr? attr)) (not (:db.attr/preds props))))
+
 (defn- ordinary-attr?
-  [a props]
-  (and props (keyword? a) (not= "db" (namespace a))
-       (not (plan/reverse-ref-attr? a))
-       (not= :db.cardinality/many (:db/cardinality props))
+  [props]
+  (and (not= :db.cardinality/many (:db/cardinality props))
        (not= :db.unique/identity (:db/unique props))
-       (not (:db.attr/preds props))
        (or (contains? ordinary-scalar-types (:db/valueType props))
            (#{:db.type/ref :db.type/tuple} (:db/valueType props)))))
 
@@ -77,16 +78,11 @@
 
 (defn- blind-attr-supported?
   [attr props tuple-source-attrs]
-  (and props
-       (keyword? attr)
-       (not= "db" (namespace attr))
-       (not (plan/reverse-ref-attr? attr))
-       (case (:db/unique props)
+  (and (case (:db/unique props)
          nil true
          (:db.unique/value :db.unique/identity)
          (contains? blind-unique-types (:db/valueType props))
          false)
-       (not (:db.attr/preds props))
        (not (identical? :db.type/tuple (:db/valueType props)))
        (not (contains? props :db/tupleAttrs))
        (not (contains? props :db/tupleType))
@@ -98,7 +94,8 @@
 (defn- make-attribute-info
   [infos schema sources attr props]
   (let [vt            (:db/valueType props)
-        ordinary?     (and (ordinary-attr? attr props)
+        forward?      (forward-data-attr? attr props)
+        ordinary?     (and forward? (ordinary-attr? props)
                            (ordinary-unique? schema props))
         source-tuples (get sources attr)
         ;; Composite tuples cannot themselves be tuple sources.
@@ -118,7 +115,7 @@
                     (nil? (:db/unique props)) (not (:db/tupleAttrs props))
                     (not source-tuples)))
       (some? vt)
-      (when (blind-attr-supported? attr props sources)
+      (when (and forward? (blind-attr-supported? attr props sources))
         (bit-or (if (:db/unique props) 1 0)
                 (if (identical? :db.cardinality/many (:db/cardinality props))
                   2

@@ -1106,22 +1106,23 @@
 (defn udf
   "Resolve and invoke a runtime UDF descriptor in query context."
   [descriptor & args]
-  (when-not (instance? DB *udf-db*)
-    (raise "Query UDF requires a database input"
-           {:error :udf/query-context}))
-  (let [registry    (db/udf-registry *udf-db*)
-        descriptor  (or (db/installed-udf-descriptor
-                          *udf-db* #{:query-fn :predicate} descriptor)
-                        (udf-reg/descriptor-or-registered
-                          registry #{:query-fn :predicate} descriptor))
-        callable   (udf-reg/materialize
-                     registry
-                     {:db        *udf-db*
-                      :kind      (:udf/kind descriptor)
-                      :embedded? true
-                      :store     (.-store ^DB *udf-db*)}
-                     descriptor)]
-    (apply callable args)))
+  (let [^DB database *udf-db*]
+    (when-not (instance? DB database)
+      (raise "Query UDF requires a database input"
+             {:error :udf/query-context}))
+    (let [registry   (db/udf-registry database)
+          descriptor (or (db/installed-udf-descriptor
+                           database #{:query-fn :predicate} descriptor)
+                         (udf-reg/descriptor-or-registered
+                           registry #{:query-fn :predicate} descriptor))
+          callable   (udf-reg/materialize
+                       registry
+                       {:db        database
+                        :kind      (:udf/kind descriptor)
+                        :embedded? true
+                        :store     (.-store database)}
+                       descriptor)]
+      (apply callable args))))
 
 (def query-fns
   {'=             =,

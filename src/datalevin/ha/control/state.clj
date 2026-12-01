@@ -508,7 +508,8 @@
       (apply-renew-transition
         state (:req cmd) authority-now-ms clock-skew-budget-ms))
     :release-lease
-    (attach-state-snapshot-to-result (apply-release-transition state (:req cmd)))
+    (attach-state-snapshot-to-result
+      (apply-release-transition state (:req cmd)))
     :init-membership-hash
     (apply-init-membership-hash-transition state (:membership-hash cmd))
     :update-membership-hash

@@ -38,6 +38,10 @@
     {:source  (get (:sources context) (first clause))
      :pattern (subvec clause 1)}))
 
+(defn- join-pattern? [source [entity attr value]]
+  (and (keyword? attr) (qu/binding-var? entity) (qu/binding-var? value)
+       (not= entity value) (some? source) (db/-searchable? source)))
+
 (defn singleton-domain-candidate-values
   "Return value variables that occur in two indexed patterns with distinct
   entity variables and the same source. This structural prepass lets ordinary
@@ -48,15 +52,8 @@
           (fn [groups clause]
             (if-let [{:keys [source pattern]}
                      (indexed-clause-pattern context clause)]
-              (let [[entity attr value] pattern]
-                (if (and (some? source)
-                         (db/-searchable? source)
-                         (keyword? attr)
-                         (qu/binding-var? entity)
-                         (not (qu/placeholder? entity))
-                         (qu/binding-var? value)
-                         (not (qu/placeholder? value))
-                         (not= entity value))
+              (let [[entity _ value] pattern]
+                (if (join-pattern? source pattern)
                   (update groups [source value] (fnil conj #{}) entity)
                   groups))
               groups))
@@ -86,33 +83,14 @@
       (contains? candidate-values value))))
 
 (defn- bound-value-scan-pattern
-  [context idx clause]
-  (when-let [{:keys [source pattern] :as indexed}
-             (indexed-clause-pattern context clause)]
-    (let [[entity attr value] pattern
-          delta-bound         (:delta-bound-values context)
-          entity-rel          (when (qu/binding-var? entity)
-                                (rel-with-attr context entity))
-          value-rel           (when (qu/binding-var? value)
-                                (rel-with-attr context value))]
-      (when (and (some? source)
-                 (db/-searchable? source)
-                 (keyword? attr)
-                 (qu/binding-var? entity)
-                 (not (qu/placeholder? entity))
-                 (qu/binding-var? value)
-                 (not (qu/placeholder? value))
-                 (not= entity value)
-                 entity-rel
-                 (nil? value-rel)
-                 (not (contains? delta-bound value)))
-        (assoc indexed
-               :idx idx
-               :clause clause
-               :entity entity
-               :attr attr
-               :value value
-               :entity-rel entity-rel)))))
+  [context idx clause {:keys [source pattern] :as indexed}]
+  (let [[entity attr value] pattern]
+    (when (and (join-pattern? source pattern)
+               (not (contains? (:delta-bound-values context) value)))
+      (when-let [entity-rel (rel-with-attr context entity)]
+        (when-not (rel-with-attr context value)
+          (assoc indexed :idx idx :clause clause :entity entity
+                 :attr attr :value value :entity-rel entity-rel))))))
 
 (defn- relation-domain-shape
   "Classify one relation column as singleton or multiple without building its
@@ -135,100 +113,62 @@
   (when-let [[_ owner] (first (resolve-entity-pairs source entity-values))]
     (long (db/-count source [owner attr nil]))))
 
-(defn- singleton-domain-pair
-  [left right]
-  (when (and (identical? (:source left) (:source right))
-             (QueryKey/equiv (:value left) (:value right))
-             (not= (:entity left) (:entity right)))
-    (let [left-shape  (relation-domain-shape (:entity-rel left)
-                                              (:entity left))
-          right-shape (relation-domain-shape (:entity-rel right)
-                                              (:entity right))
-          [domain consumer]
-          (cond
-            (and (= :singleton (:kind left-shape))
-                 (= :multiple (:kind right-shape)))
-            [left right]
+(defn- cost-domain-pair [domain value consumer]
+  (let [domain (assoc domain :entity-count 1
+                      :entity-values (doto (QueryKey$KeySet.) (.add value)))]
+    (when-some [cost (singleton-domain-count domain)]
+      (let [cost (long cost)]
+        (when (<= cost (long c/sip-range-threshold))
+          (let [values (qu/relation-distinct-values (:entity-rel consumer)
+                                                    (:entity consumer))
+                n      (.size ^java.util.Set values)]
+            (when (and (<= singleton-domain-min-consumer-size n multi-lookup-safety-limit)
+                       (<= (* cost (long c/sip-ratio-threshold)) n))
+              {:domain domain
+               :consumer (assoc consumer :entity-values values :entity-count n)
+               :domain-cost cost})))))))
 
-            (and (= :singleton (:kind right-shape))
-                 (= :multiple (:kind left-shape)))
-            [right left])
-          domain-shape   (if (identical? domain left)
-                           left-shape right-shape)
-          consumer-values
-          (when consumer
-            (qu/relation-distinct-values (:entity-rel consumer)
-                                         (:entity consumer)))
-          domain-values
-          (when domain
-            (doto (QueryKey$KeySet.) (.add (:value domain-shape))))
-          domain          (when domain
-                            (assoc domain
-                                   :entity-values domain-values
-                                   :entity-count 1))
-          consumer        (when consumer
-                            (assoc consumer
-                                   :entity-values consumer-values
-                                   :entity-count
-                                   (.size ^java.util.Set consumer-values)))]
-      (when domain
-        (when-some [domain-count (singleton-domain-count domain)]
-          (let [domain-count   (long domain-count)
-                consumer-count (long (:entity-count consumer))]
-            (when (and (<= domain-count (long c/sip-range-threshold))
-                       (<= singleton-domain-min-consumer-size consumer-count)
-                       (or (zero? domain-count)
-                           (<= (* domain-count
-                                  (long c/sip-ratio-threshold))
-                               consumer-count))
-                       (<= consumer-count multi-lookup-safety-limit))
-              {:domain      domain
-               :consumer    consumer
-               :domain-cost domain-count})))))))
+(defn- singleton-domain-pair [selected selected-shape candidate]
+  (let [other (relation-domain-shape (:entity-rel candidate) (:entity candidate))]
+    (cond
+      (and (= :singleton (:kind selected-shape)) (= :multiple (:kind other)))
+      (cost-domain-pair selected (:value selected-shape) candidate)
+      (and (= :multiple (:kind selected-shape)) (= :singleton (:kind other)))
+      (cost-domain-pair candidate (:value other) selected))))
 
 (defn singleton-domain-plan
   [context pending ^long selected-idx]
-  (when-let [selected (bound-value-scan-pattern
-                        context selected-idx (nth pending selected-idx))]
-    (->> pending
-         (keep-indexed
-           (fn [idx clause]
-             (when (not= idx selected-idx)
-               (when-let [{candidate-source :source
-                           [candidate-entity _ candidate-value] :pattern}
-                          (indexed-clause-pattern context clause)]
-                 ;; Most bound property-enrichment clauses produce unrelated
-                 ;; values. Reject those before inspecting relation columns or
-                 ;; constructing a full candidate descriptor.
-                 (when (and (identical? (:source selected) candidate-source)
-                            (= (:value selected) candidate-value)
-                            (not= (:entity selected) candidate-entity))
-                   (when-let [candidate (bound-value-scan-pattern
-                                          context idx clause)]
-                     (singleton-domain-pair selected candidate)))))))
-         (sort-by :domain-cost)
-         first)))
+  (let [clause (nth pending selected-idx)]
+    (when-let [selected (bound-value-scan-pattern context selected-idx clause
+                                                  (indexed-clause-pattern context clause))]
+      (let [shape (delay (relation-domain-shape (:entity-rel selected) (:entity selected)))]
+        (loop [clauses (seq pending) idx 0 best nil]
+          (if-let [[clause & more] clauses]
+            (let [{:keys [source pattern] :as indexed}
+                  (when (not= idx selected-idx) (indexed-clause-pattern context clause))
+                  [entity _ value] pattern
+                  candidate (when (and (identical? (:source selected) source)
+                                       (= (:value selected) value)
+                                       (not= (:entity selected) entity))
+                              (bound-value-scan-pattern context idx clause indexed))
+                  pair      (when candidate (singleton-domain-pair selected @shape candidate))]
+              (recur more (inc idx)
+                     (if (and pair (or (nil? best)
+                                       (< (long (:domain-cost pair)) (long (:domain-cost best)))))
+                       pair best)))
+            best))))))
 
 (defn bound-value-expansion
   [context clause]
   (when-let [{:keys [source pattern] :as indexed}
              (indexed-clause-pattern context clause)]
-    (let [[entity attr value] pattern
-          bound               (bound-vars context)
-          delta-bound         (:delta-bound-values context)]
-      (when (and (some? source)
-                 (db/-searchable? source)
-                 (keyword? attr)
-                 (qu/binding-var? entity)
-                 (not (qu/placeholder? entity))
-                 (qu/binding-var? value)
-                 (not (qu/placeholder? value))
-                 (not= entity value)
-                 (not (or (contains? bound entity)
-                          (contains? delta-bound entity)))
-                 (or (contains? bound value)
-                     (contains? delta-bound value)))
-        (assoc indexed :entity entity)))))
+    (when (join-pattern? source pattern)
+      (let [[entity _ value] pattern
+            bound            (bound-vars context)
+            delta-bound      (:delta-bound-values context)]
+        (when (and (not (or (contains? bound entity) (contains? delta-bound entity)))
+                   (or (contains? bound value) (contains? delta-bound value)))
+          (assoc indexed :entity entity))))))
 
 (defn- entity-presence-clause
   [context {:keys [source entity]} clause]

@@ -19,8 +19,8 @@
   (:import [java.lang AutoCloseable]))
 
 (defn- projected-entity
-  [lmdb iter eid ^objects names ^longs aids id? decode]
-  (timeout/assert-time-left)
+  [lmdb iter eid ^objects names ^longs aids id? decode deadline]
+  (timeout/assert-time-left deadline)
   (when-some [eid eid]
     (let [n (alength names)
           result
@@ -41,7 +41,7 @@
                     index (if match? (inc index) index)]
                 (recur index (and (< index n) (l/has-next-val iter)) entity))
               (not-empty (persistent! entity))))]
-      (timeout/assert-time-left)
+      (timeout/assert-time-left deadline)
       result)))
 
 (defn select-entities
@@ -52,10 +52,12 @@
    (select-entities lmdb ids names aids id? idx/avg-buffer->v))
   ([lmdb ids names aids id? decode]
    (if (seq ids)
-     (cd/with-snapshot lmdb
-       (scan/scan lmdb c/eav
-         (with-open [^AutoCloseable iter
-                     (l/val-iterator (l/iterate-list-val-full dbi rtx cur))]
-           (mapv #(projected-entity lmdb iter % names aids id? decode) ids))
-         (throw e)))
+     (let [deadline timeout/*deadline*]
+       (cd/with-snapshot lmdb
+         (scan/scan lmdb c/eav
+           (with-open [^AutoCloseable iter
+                       (l/val-iterator (l/iterate-list-val-full dbi rtx cur))]
+             (mapv #(projected-entity lmdb iter % names aids id? decode deadline)
+                   ids))
+           (throw e))))
      [])))

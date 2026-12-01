@@ -3034,7 +3034,7 @@
 (defn- insert-datom
   "Append a datom's writes and return the next giant ID."
   [^Store store ^Datom d ^FastList txs ^objects state
-   ^objects ai embedding-plan embedding-work? candidate
+   ^objects ai enforce-unique? embedding-plan embedding-work? candidate
    ^ByteBuffer avg-bf max-gt utf8-context]
   (let [attr       (.-a d)
         e          (.-e d)
@@ -3075,9 +3075,7 @@
                     e
                     (or avg (b/indexable-bytes i avg-bf))
                     true
-                    (boolean
-                      (and *enforce-blind-unique-inserts?*
-                           (:db/unique props)))
+                    (boolean (and enforce-unique? (:db/unique props)))
                     noindex?))
         (let [next-gt (if giant? (.advance-max-gt store) max-gt)]
           (when giant?
@@ -3264,6 +3262,7 @@
    ;; Datom operations lead the batch so LMDB can select the primitive-EID
    ;; executor once; generic giant, job, and metadata operations follow.
    (let [^WriteGroup group (current-write-group (.-lmdb store))
+         enforce-unique? *enforce-blind-unique-inserts?*
          store-schema (schema store)
          ;; Custom descriptors also depend on the current UDF registry and
          ;; native transaction. Keep their existing per-request cache scope.
@@ -3327,9 +3326,9 @@
                   writer (.-e datom) (aget ai 2) type (.-v datom) noindex?)
                  max-gt)
                (if added?
-                 (insert-datom store datom datom-txs state ai embedding-plan
-                               embedding-work? candidate
-                               avg-bf max-gt utf8-context)
+                 (insert-datom store datom datom-txs state ai enforce-unique?
+                               embedding-plan embedding-work? candidate avg-bf
+                               max-gt utf8-context)
                  (do (delete-datom store datom datom-txs state ai
                                    embedding-work? candidate avg-bf utf8-context)
                      max-gt)))))
@@ -3362,7 +3361,7 @@
                                            changes)})
                            (group-by first ops)))
            tx-id (long (cond reserved-metadata (aget reserved-metadata 0)
-                             *enforce-blind-unique-inserts?* (inc (long (max-tx store)))
+                             enforce-unique? (inc (long (max-tx store)))
                              :else (.advance-max-tx store)))
            ;; Auto-created attributes can advance this store's schema version
            ;; while the datom plan is built. Never overwrite that newer version
@@ -3381,7 +3380,7 @@
                                        :created-ms modified-ms
                                        :updated-ms modified-ms)))))
        (if group
-         (when-not *enforce-blind-unique-inserts?*
+         (when-not enforce-unique?
            (let [^longs metadata (.-metadata group)]
              (aset metadata 0 tx-id)
              (aset metadata 1 modified-ms)))

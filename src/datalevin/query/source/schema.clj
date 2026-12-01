@@ -53,14 +53,14 @@
    (fields! info #{:spi-versions :source-instance-id :compute-context-id :definition-id
                    :definition-fingerprint :features :required-features :pattern-contract
                    :logical-schema :read-capabilities :scope :completion})
-   (ensure! (and (every? #(identifier? (get info %) check!)
-                         [:source-instance-id :compute-context-id :definition-id])
-                 (string? (:definition-fingerprint info)) (seq (:definition-fingerprint info))
-                 (set? (:features info)) (every? keyword? (:features info))
-                 (set? (:required-features info)) (every? keyword? (:required-features info))
-                 (set/subset? (:required-features info) (:features info))
-                 (set? (:read-capabilities info)) (seq (:read-capabilities info))
-                 (every? #{:best-effort :statement :snapshot} (:read-capabilities info))))
+   (let [{:keys [definition-fingerprint features required-features read-capabilities]} info]
+     (ensure! (and (some? (:source-instance-id info)) (some? (:compute-context-id info))
+                   (some? (:definition-id info))
+                   (string? definition-fingerprint) (seq definition-fingerprint)))
+     (ensure! (and (set? features) (every? keyword? features)
+                   (set? required-features) (set/subset? required-features features)))
+     (ensure! (and (set? read-capabilities) (seq read-capabilities)
+                   (every? #{:best-effort :statement :snapshot} read-capabilities))))
    (when-not (= :eav (get-in info [:pattern-contract :kind]))
      (fail! :query-source/unsupported :descriptor))
    (contract/pattern-contract! (:pattern-contract info) check!)

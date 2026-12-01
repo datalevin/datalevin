@@ -140,7 +140,8 @@
               result
               (l/with-transaction-kv [kv1 kv]
                 (let [store1 (s/transfer store kv1)
-                      db1    (db/refresh-writer-counters (db/transfer db store1))]
+                      db1    (db/refresh-writer-counters
+                               (db/transfer db store1))]
                   (when-let [[report upsert? :as result]
                              (or
                                (db/stamp-blind-local-identity-tx
@@ -231,23 +232,26 @@
   [db report ordered? path independent-scalar? fused? observe!]
   (let [proof       (::txexec/staged-resolver-trace report)
         staged?     (and proof (txexec/staged-resolver-trace? report))
-        report      (if proof (dissoc report ::txexec/staged-resolver-trace) report)
+        report      (if proof
+                      (dissoc report ::txexec/staged-resolver-trace)
+                      report)
         preparation txcommon/*batch-prepare*
         ;; Add-only native batches already select ordered index passes. Avoid
         ;; forcing eager encoding when the collector can freeze ordinary datoms.
-        ordered? (and ordered? (nil? preparation))]
+        ordered?    (and ordered? (nil? preparation))]
     (when (and preparation (not fused?) (not staged?))
       ;; Scalar preparers already established this for every emitted datom.
       (when-not independent-scalar?
         (let [schema (i/schema (:store db))]
           (when (some #(identical? :db.cardinality/many
-                                  (:db/cardinality (schema (:a %))))
+                                   (:db/cardinality (schema (:a %))))
                       (:tx-data report))
             (txcommon/materialize-scalar-pending! preparation db))))
       ;; Simple requests build the hash view at the next request boundary.
       ;; General bodies materialize before running and retain sorted indexes.
       (when (txcommon/retain-pending-index? preparation)
-        (txcommon/stage-batch-datoms! (:db-after report) (:tx-data report) preparation)))
+        (txcommon/stage-batch-datoms!
+          (:db-after report) (:tx-data report) preparation)))
     (if (and preparation
              (not fused?)
              (not s/*enforce-blind-unique-inserts?*)
@@ -255,13 +259,14 @@
       (db/commit-prepared-tx-data!
         (:db-after report) (:tx-data report) report independent-scalar?)
       (binding [s/*enforce-blind-unique-inserts?* fused?
-                c/*ordered-datom-writes?* ordered?]
+                c/*ordered-datom-writes?*         ordered?]
         (db/commit-prepared-tx-data!
           (:db-after report) (:tx-data report) report independent-scalar?)))
     ;; Publish resolver state only after conditional native inserts succeed.
     (when (and preparation fused?)
       (if (txcommon/retain-pending-index? preparation)
-        (txcommon/stage-batch-datoms! (:db-after report) (:tx-data report) preparation)
+        (txcommon/stage-batch-datoms!
+          (:db-after report) (:tx-data report) preparation)
         ;; The eager conditional put also drained preceding frozen writes.
         ;; Subsequent simple requests can read LMDB without rebuilding hashes.
         (txcommon/discard-scalar-pending! preparation)))

@@ -37,16 +37,22 @@
         ^Store final-store   (.-store final-db)
         ;; A raw import may have followed the last report, or the body may
         ;; have explicitly aborted and still returned normally.
-        committed-tx (s/transaction-max-tx kv)
-        writer-tx    (long (i/max-tx final-store))
-        same-state?  (and (== committed-tx writer-tx)
-                          (identical? (i/schema initial-store) (i/schema final-store)))
-        store        (if same-state?
-                       (s/transfer final-store kv)
-                       (s/transfer-after-schema-change
-                         (if (< committed-tx writer-tx) initial-store final-store) kv))]
+        committed-tx         (s/transaction-max-tx kv)
+        writer-tx            (long (i/max-tx final-store))
+        same-state?          (and (== committed-tx writer-tx)
+                                  (identical? (i/schema initial-store)
+                                              (i/schema final-store)))
+        store                (if same-state?
+                               (s/transfer final-store kv)
+                               (s/transfer-after-schema-change
+                                 (if (< committed-tx writer-tx)
+                                   initial-store
+                                   final-store)
+                                 kv))]
     (if (and wrote? same-state? (== committed-tx (.-max-tx final-db)))
-      (-> (db/transfer final-db store) (db/carry-runtime-opts before) db/adopt-current-db!)
+      (-> (db/transfer final-db store)
+          (db/carry-runtime-opts before)
+          db/adopt-current-db!)
       (do
         (s/sync-max-tx-floor! store committed-tx)
         (db/carry-runtime-opts (db/new-db store nil before) before)))))
@@ -59,37 +65,48 @@
     (do
       (cache/ensure-cache store (:last-modified info) (:max-tx info)
                           (:schema-revision info))
-      (-> (db/transfer final-db store) (db/carry-runtime-opts before) db/adopt-current-db!))
+      (-> (db/transfer final-db store)
+          (db/carry-runtime-opts before)
+          db/adopt-current-db!))
     (db/carry-runtime-opts (db/new-db store info before) before)))
 
 (defn- remote-transaction!
   [conn ^DB before timeout-ms body]
   (let [store (.-store before)]
     (locking (l/write-txn store)
-      (let [nested? (l/writing? store)
-            writer  (if nested? store (i/open-transact store))
+      (let [nested?  (l/writing? store)
+            writer   (if nested? store (i/open-transact store))
             final-db (volatile! nil)
-            run-body (fn []
-                       (let [initial (if nested? before (db/transfer before writer))
-                             tx      (if nested? conn (atom initial :meta (meta conn)))
-                             result  (body tx)
-                             after   ^DB @tx]
-                         (vreset! final-db (when (and (not (identical? after initial))
-                                                      (identical? (.-store after) writer))
-                                             after))
-                         result))
+            run-body
+            (fn []
+              (let [initial (if nested?
+                              before
+                              (db/transfer before writer))
+                    tx      (if nested?
+                              conn
+                              (atom initial :meta (meta conn)))
+                    result  (body tx)
+                    after   ^DB @tx]
+                (vreset! final-db
+                         (when (and (not (identical? after initial))
+                                    (identical? (.-store after) writer))
+                           after))
+                result))
             watchdog (volatile! nil)
             info     (volatile! nil)
             result
             (try
-              (vreset! watchdog (l/start-explicit-transaction-watchdog! timeout-ms))
-              (let [result (if nested? (run-body)
-                               (u/repeat-try-catch c/+in-tx-overflow-times+
-                                                   l/resized? (run-body)))]
+              (vreset! watchdog (l/start-explicit-transaction-watchdog!
+                                  timeout-ms))
+              (let [result (if nested?
+                             (run-body)
+                             (u/repeat-try-catch c/+in-tx-overflow-times+
+                                                 l/resized? (run-body)))]
                 (l/cancel-explicit-transaction-watchdog! @watchdog)
                 (l/assert-explicit-transaction-live! @watchdog)
                 (vreset! info (if nested?
-                                (when @final-db (remote/writing-db-info writer))
+                                (when @final-db
+                                  (remote/writing-db-info writer))
                                 (remote/close-transact-with-db-info! store)))
                 result)
               (catch Throwable t
@@ -103,26 +120,30 @@
 (defn- local-transaction!
   [conn ^DB before timeout-option body]
   (let [^Store store (.-store before)
-        kv (.-lmdb store)
-        owned? (and (l/writing? kv) (Thread/holdsLock (l/write-txn kv)))
+        kv           (.-lmdb store)
+        owned?       (and (l/writing? kv)
+                          (Thread/holdsLock (l/write-txn kv)))
         [result final-db wrote?]
         (l/with-transaction-kv [writer kv timeout-option]
           (let [writer-store (s/transfer store writer)
-                initial (cond-> (db/transfer before writer-store)
-                          (not owned?) db/refresh-writer-counters)
-                tx (atom initial :meta (meta conn))
-                result (body tx)
-                after ^DB @tx
-                after-store (.-store after)
-                writer-view? (and (instance? Store after-store)
-                                  (identical? writer (.-lmdb ^Store after-store)))
+                initial      (cond-> (db/transfer before writer-store)
+                               (not owned?) db/refresh-writer-counters)
+                tx           (atom initial :meta (meta conn))
+                result       (body tx)
+                after        ^DB @tx
+                after-store  (.-store after)
+                writer-view?
+                (and (instance? Store after-store)
+                     (identical? writer (.-lmdb ^Store after-store)))
                 ^DB final-db (if writer-view? after initial)]
             ;; Raw imports can advance the Store without producing a report.
             (when (and (not owned?)
-                       (> (long (i/max-tx (.-store final-db))) (.-max-tx final-db)))
+                       (> (long (i/max-tx (.-store final-db)))
+                          (.-max-tx final-db)))
               (cache/refresh-cache (.-store final-db)))
             [result final-db
-             (and writer-view? (> (.-max-tx after) (.-max-tx ^DB initial)))]))]
+             (and writer-view?
+                  (> (.-max-tx after) (.-max-tx ^DB initial)))]))]
     (reset! conn (publish-local-db before final-db wrote? kv))
     result))
 
@@ -131,11 +152,12 @@
   (let [timeout-option (l/explicit-transaction-timeout-option opts)]
     (locking conn
       (let [before ^DB @conn
-            store (.-store before)]
+            store  (.-store before)]
         (if (instance? DatalogStore store)
-          (remote-transaction! conn before
-                               (l/explicit-transaction-timeout-ms-from-option timeout-option)
-                               body)
+          (remote-transaction!
+            conn before
+            (l/explicit-transaction-timeout-ms-from-option timeout-option)
+            body)
           (local-transaction! conn before timeout-option body))))))
 
 (defmacro ^:no-doc with-compatibility-transaction

@@ -141,67 +141,51 @@
              (every? #{:number :string :instant} kinds)
              (apply = kinds)))))
 
-(defn- bindings-ready?
-  [vars clauses]
-  (loop [known (set vars) clauses (seq clauses)]
-    (if-let [clause (first clauses)]
-      (if (pattern? clause)
-        (recur (into known (qu/collect-vars clause)) (next clauses))
-        (and (set/subset? (qu/collect-vars clause) known)
-             (recur known (next clauses))))
-      true)))
+(defn- pattern-kind
+  [schema entity types [e attr term]]
+  (when (= entity e)
+    (let [props (schema attr)
+          vt    (:db/valueType props)
+          kind  (value-kind vt)]
+      (when (and kind (:db/aid props)
+                 (not= :db.cardinality/many (:db/cardinality props))
+                 (if (qu/binding-var? term)
+                   (= kind (get types term kind))
+                   (or (= term '_) (qu/placeholder? term)
+                       (compatible-constant? vt term))))
+        kind))))
 
 (defn- shape
   [database vars clauses]
-  (let [patterns   (filterv pattern? clauses)
-        predicates (filterv existence/simple-predicate? clauses)
-
-        [entity anchor-attr anchor-var :as anchor] (first patterns)
-
-        schema (db/-schema database)
-        props  (get schema anchor-attr)
-        types
-        (into {entity :number}
-              (keep
-                (fn [[_ attr value]]
-                  (when (qu/binding-var? value)
-                    [value (value-kind (:db/valueType (get schema attr)))])))
-              patterns)
-        known  (into (set vars) (mapcat qu/collect-vars) patterns)]
-    (when (and anchor
-               (= (count clauses) (+ (count patterns) (count predicates)))
-               (= :number (types entity))
-               (bindings-ready? vars clauses)
-               (not (contains? (set vars) entity))
-               (< 1 (count (distinct (map second patterns))))
-               (contains? (set vars) anchor-var)
-               (#{:db.type/long :db.type/ref} (:db/valueType props))
-               (not (:db/noindex props))
-               (every?
-                 (fn [[e attr term]]
-                   (let [p (get schema attr)]
-                     (and (= entity e) (:db/aid p)
-                          (not= :db.cardinality/many (:db/cardinality p))
-                          (value-kind (:db/valueType p))
-                          (or (not (qu/binding-var? term))
-                              (= (types term) (value-kind (:db/valueType p))))
-                          (or (qu/binding-var? term) (qu/placeholder? term)
-                              (= term '_)
-                              (compatible-constant? (:db/valueType p) term))))) patterns)
-               (every?
-                 #(and (set/subset? (qu/collect-vars %) known)
-                       (= 3 (count (first %)))
-                       (safe-comparison? types %)) predicates))
-      {:entity     entity
-       :anchor     anchor
-       :schema     schema
-       :patterns   patterns
-       :predicates predicates})))
+  (let [[entity anchor-attr anchor-var :as anchor] (some #(when (pattern? %) %) clauses)
+        bound (set vars)]
+    (when (and anchor (contains? bound anchor-var) (not (contains? bound entity)))
+      (let [schema (db/-schema database)
+            props  (schema anchor-attr)]
+        (when (and (#{:db.type/long :db.type/ref} (:db/valueType props))
+                   (not (:db/noindex props)))
+          (loop [remaining (seq clauses) known bound types {entity :number}
+                 patterns [] predicates [] multi-attr? false]
+            (if-let [[clause & more] remaining]
+              (if (pattern? clause)
+                (when-let [kind (pattern-kind schema entity types clause)]
+                  (let [[_ attr term] clause
+                        variable? (qu/binding-var? term)]
+                    (recur more (cond-> (conj known entity) variable? (conj term))
+                           (if variable? (assoc types term kind) types)
+                           (conj patterns clause) predicates
+                           (or multi-attr? (not= attr anchor-attr)))))
+                (when (and (existence/simple-predicate? clause)
+                           (= 3 (count (first clause)))
+                           (set/subset? (qu/collect-vars clause) known))
+                  (recur more known types patterns (conj predicates clause) multi-attr?)))
+              (when (and multi-attr? (every? #(safe-comparison? types %) predicates))
+                {:entity entity :anchor anchor :schema schema
+                 :patterns patterns :predicates predicates}))))))))
 
 (defn- prepare
-  [shape vars compile-predicate context]
-  (let [{:keys [entity anchor schema patterns predicates]} shape
-
+  [shape vars]
+  (let [{:keys [entity anchor schema patterns]} shape
         [_ anchor-attr anchor-var] anchor
 
         width      (count vars)
@@ -231,34 +215,26 @@
                 :else
                 (update state :checks conj [slot term :constant]))))
           {:attrs initial :checks []} patterns)
-        relation   (r/relation! (:attrs state) nil)
-        preds      (mapv #(compile-predicate
-                            context relation (ffirst %) (rest (first %)))
-                         predicates)
-        checks     (:checks state)]
-    (assoc shape
-           :attributes attributes
-           :width width
-           :slots (:attrs state)
-           :attrs-v (mapv #(vector % {:skip? false}) attributes)
-           :reader (when (seq attributes)
-                     (storage/prepare-eav-scan-v-list
-                       schema (mapv #(vector % {:skip? false}) attributes)))
-           :matches?
-           (fn [^objects row]
-             (and (every?
-                    (fn [[slot value constant?]]
-                      (QueryKey/equiv
-                        (aget row (int slot))
-                        (if constant?
-                          value
-                          (aget row (int value)))))
-                    checks)
-                  (every? #(% row) preds))))))
+        attrs-v    (mapv #(vector % {:skip? false}) attributes)]
+    (assoc shape :attributes attributes :attrs-v attrs-v :width width
+           :reader (storage/prepare-eav-scan-v-list schema attrs-v)
+           :relation (r/relation! (:attrs state) nil) :checks (:checks state))))
+
+(defn- partition-matcher
+  [{:keys [relation checks predicates]} compile-predicate context]
+  ;; Compiled predicates can reuse mutable argument arrays within a worker.
+  (let [preds (mapv #(compile-predicate context relation (ffirst %) (rest (first %)))
+                    predicates)]
+    (fn [^objects row]
+      (and (every? (fn [[slot value constant?]]
+                     (QueryKey/equiv (aget row (int slot))
+                                     (if constant? value (aget row (int value)))))
+                   checks)
+           (every? #(% row) preds)))))
 
 (defn- execute-partition
-  [database outer-keys plan]
-  (let [{:keys [anchor schema width attributes attrs-v reader matches?]} plan
+  [database outer-keys plan matches?]
+  (let [{:keys [anchor schema width attributes attrs-v reader]} plan
 
         [_ attr anchor-var] anchor
         width               (long width)
@@ -359,11 +335,11 @@
                        (.size ^List (:tuples outer-keys))
                        parallel-plan/*witness-keys-per-worker*)
         lmdb         (.-lmdb ^Store (:store database))
+        plan         (prepare shape vars)
         run          (fn [keys]
                        (binding [storage/*parallel-list-scan?* false]
                          (execute-partition
-                           database keys
-                           (prepare shape vars compile-predicate context))))
+                           database keys plan (partition-matcher plan compile-predicate context))))
         parts        (when (< 1 participants)
                        (partition-keys outer-keys anchor-var participants))
         results      (when (< 1 (count parts))

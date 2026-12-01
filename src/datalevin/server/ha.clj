@@ -1011,17 +1011,19 @@
      :ha-role (:ha-role state)}))
 
 (defn ha-write-commit-check-fn
-  [deps server message]
-  (let [db-name (nth (:args message) 0 nil)
-        expected-state (get ((:dbs-fn deps) server) db-name)]
-    (fn [_]
-      (ha-write-commit-admission! deps server message)
-      ;; Queueing or a long transaction must not carry a WAL term into a new
-      ;; lease/runtime, even if this node has become leader again in the interim.
-      (when-let [err (ha-write-context-error
-                      db-name expected-state
-                      (get ((:dbs-fn deps) server) db-name))]
-        (raise "HA write admission rejected" err)))))
+  ([deps server message]
+   (ha-write-commit-check-fn deps server message
+     (get ((:dbs-fn deps) server) (first (:args message)))))
+  ([deps server message expected-state]
+   (let [db-name (first (:args message))]
+     (fn [_]
+       (ha-write-commit-admission! deps server message)
+       ;; Queueing or a long transaction must not carry a WAL term into a new
+       ;; lease/runtime, even if this node has become leader again in the interim.
+       (when-let [err (ha-write-context-error
+                       db-name expected-state
+                       (get ((:dbs-fn deps) server) db-name))]
+         (raise "HA write admission rejected" err))))))
 
 (defn- ha-write-commit-confirmation-error
   [db-name commit-lsn state result]
@@ -1035,18 +1037,14 @@
    :authority-result (select-keys result [:ok? :reason :term :version
                                           :authority-now-ms])})
 
-(defn- ha-write-commit-confirmed?
-  [db-name expected-state state txlog-lsn]
+(defn- lease-confirms-commit?
+  [db-name state ^long txlog-lsn]
   (let [lease (:ha-authority-lease state)
         confirmed-lsn (:leader-last-applied-lsn lease)]
     ;; The local applied watermark is not proof of authority publication. Check
     ;; coverage first so a new LSN avoids the remaining cached-admission work.
-    (and (integer? txlog-lsn)
-         (pos? (long txlog-lsn))
-         (integer? confirmed-lsn)
+    (and (integer? confirmed-lsn)
          (>= (long confirmed-lsn) (long txlog-lsn))
-         (leader-authority-state? state)
-         (nil? (ha-write-context-error db-name expected-state state))
          (= (:db-identity lease) (:ha-db-identity state))
          (= (:leader-node-id lease) (:ha-node-id state))
          (= (:term lease) (:ha-leader-term state) (:ha-authority-term state))
@@ -1058,10 +1056,7 @@
    (publish-ha-write-commit-lsn! deps server db-name txlog-lsn
                                (get ((:dbs-fn deps) server) db-name)))
   ([deps server db-name txlog-lsn expected-state]
-   (when (and (satisfies? ctrl/ILeaseAuthority (:ha-authority expected-state))
-              (not (ha-write-commit-confirmed?
-                     db-name expected-state
-                     (get ((:dbs-fn deps) server) db-name) txlog-lsn)))
+   (when (satisfies? ctrl/ILeaseAuthority (:ha-authority expected-state))
      (let [state (get ((:dbs-fn deps) server) db-name)
            txlog-lsn (long (or txlog-lsn 0))
            err (or (when-not (pos? txlog-lsn)
@@ -1075,8 +1070,7 @@
                            :indeterminate? true :retryable? false
                            :db-name db-name
                            :leader-last-applied-lsn txlog-lsn)))
-       (when-not (ha-write-commit-confirmed?
-                   db-name expected-state state txlog-lsn)
+       (when-not (lease-confirms-commit? db-name state txlog-lsn)
          (let [commit-lsn (max txlog-lsn
                                (long (or (:ha-leader-last-applied-lsn state) 0))
                                (long (or (get-in state [:ha-authority-lease
@@ -1114,33 +1108,36 @@
                            (max commit-lsn
                                 (long (or (:ha-leader-last-applied-lsn current) 0))))))))
            (when-not (and (:ok? result)
-                          (ha-write-commit-confirmed?
-                            db-name expected-state
-                            (get ((:dbs-fn deps) server) db-name) txlog-lsn))
+                          (let [current (get ((:dbs-fn deps) server) db-name)]
+                            (and (leader-authority-state? current)
+                                 (nil? (ha-write-context-error db-name expected-state current))
+                                 (lease-confirms-commit? db-name current txlog-lsn))))
              (raise "HA write commit confirmation failed"
                     (ha-write-commit-confirmation-error
                       db-name commit-lsn state result)))))))))
 
 (defn ha-write-commit-publish-fn
-  [deps server message]
-  (let [db-name (nth (:args message) 0 nil)
-        expected-state (get ((:dbs-fn deps) server) db-name)]
-    (fn [{:keys [txlog-lsn]}]
-      (when db-name
-        ;; Record only locally applied progress here, under the commit locks.
-        ;; Confirmation can then coalesce later commits without mistaking this
-        ;; watermark for proof that the authority has confirmed them.
-        (when (and (satisfies? ctrl/ILeaseAuthority (:ha-authority expected-state))
-                   (integer? txlog-lsn) (pos? (long txlog-lsn)))
-          ((:transform-db-state-when-fn deps)
-           server db-name
-           #(and (leader-authority-state? %)
-                 (nil? (ha-write-context-error db-name expected-state %)))
-           #(update % :ha-leader-last-applied-lsn
-                    (fn [lsn] (max (long (or lsn 0)) (long txlog-lsn))))))
-        (group/confirm-after-commit!
-          #(publish-ha-write-commit-lsn! deps server db-name txlog-lsn
-                                         expected-state))))))
+  ([deps server message]
+   (ha-write-commit-publish-fn deps server message
+     (get ((:dbs-fn deps) server) (first (:args message)))))
+  ([deps server message expected-state]
+   (let [db-name (first (:args message))]
+     (fn [{:keys [txlog-lsn]}]
+       (when db-name
+         ;; Record only locally applied progress here, under the commit locks.
+         ;; Confirmation can then coalesce later commits without mistaking this
+         ;; watermark for proof that the authority has confirmed them.
+         (when (and (satisfies? ctrl/ILeaseAuthority (:ha-authority expected-state))
+                    (integer? txlog-lsn) (pos? (long txlog-lsn)))
+           ((:transform-db-state-when-fn deps)
+            server db-name
+            #(and (leader-authority-state? %)
+                  (nil? (ha-write-context-error db-name expected-state %)))
+            #(update % :ha-leader-last-applied-lsn
+                     (fn [lsn] (max (long (or lsn 0)) (long txlog-lsn))))))
+         (group/confirm-after-commit!
+           #(publish-ha-write-commit-lsn! deps server db-name txlog-lsn
+                                          expected-state)))))))
 
 (defn with-ha-write-admission
   [deps server message f]

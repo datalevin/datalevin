@@ -147,12 +147,8 @@
                     (assoc-in [:scopes (:id scope)] scope-view)))))
           {:definitions {} :scopes {}} entries))
 
-(defn prepare!
-  "Capture all alias minima and check every physical group before acquisition.
-  Captured descriptors pass full v2 schema/type validation here. Descriptor and
-  option metadata are admitted here; source/native objects are borrowed. The
-  shared authorization is preserved, and overrides accept consistency only."
-  [runtime entries options]
+(defn- prepare-entries!
+  [runtime entries options ^IdentityHashMap captured]
   (let [ctl (:control runtime) tokens (volatile! []) retained? (volatile! false)
         own-token! (fn [token] (vswap! tokens conj token) token)]
     (try
@@ -172,7 +168,7 @@
             _ (own-token! (rt/charge-copy! runtime normalized))
             {:keys [requirements authorization planning native-extrema ignore-nil-extrema]}
             (value/owned-copy normalized #(control/check-active! ctl))
-            descriptors (IdentityHashMap.)
+            descriptors (when-not captured (IdentityHashMap.))
             entries
             (mapv (fn [{:keys [symbol source descriptor native]}]
                     (control/check-active! ctl)
@@ -180,10 +176,12 @@
                       (if descriptor
                         (do
                           (ensure! (and (nil? native) (satisfies? source/IQuerySource source)) :inputs)
-                          (when-not (.containsKey descriptors descriptor)
-                            (own-token! (rt/charge-metadata! runtime descriptor :descriptor))
-                            (schema/admitted-source-info! descriptor #(control/check-active! ctl))
-                            (.put descriptors descriptor true))
+                          (if captured
+                            (ensure! (identical? descriptor (.get captured source)) :descriptor)
+                            (when-not (.containsKey ^IdentityHashMap descriptors descriptor)
+                              (own-token! (rt/charge-metadata! runtime descriptor :descriptor))
+                              (schema/admitted-source-info! descriptor #(control/check-active! ctl))
+                              (.put ^IdentityHashMap descriptors descriptor true)))
                           {:symbol symbol :source source :descriptor descriptor})
                         (do (ensure! (some? native) :inputs) {:symbol symbol :native native})))) entries)
             physical (group-by #(select-keys (:descriptor %) [:source-instance-id :compute-context-id])
@@ -220,6 +218,16 @@
         (vreset! retained? true)
         prepared)
       (finally (when-not @retained? (doseq [token @tokens] (control/release! token)))))))
+
+(defn prepare!
+  "Admit raw descriptors once per identity and prepare all groups before acquisition."
+  [runtime entries options]
+  (prepare-entries! runtime entries options nil))
+
+(defn prepare-captured!
+  "Borrow descriptors admitted and owned by this invocation's capture step."
+  [runtime entries options captured]
+  (prepare-entries! runtime entries options captured))
 
 (defn- session-info! [request info]
   (fields! info #{:spi-version :features :session-id :source-instance-id :compute-context-id

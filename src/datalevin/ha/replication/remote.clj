@@ -14,7 +14,8 @@
    [datalevin.constants :as c]
    [datalevin.ha.client-cache :as cache]
    [datalevin.ha.util :as hu
-    :refer [ha-request-timeout-ms ha-thread-label saturated-long-add shutdown-ha-executor!]]
+    :refer [ha-request-timeout-ms ha-thread-label saturated-long-add
+            shutdown-ha-executor!]]
    [datalevin.remote :as r]
    [datalevin.util :refer [raise]])
   (:import

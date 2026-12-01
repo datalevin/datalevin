@@ -300,7 +300,8 @@
                 (st/sync-max-gt-floor! store replayed-max-gt))
               (if (and (instance? IStore store)
                        (seq schema-overrides))
-                (let [reopen-info (store/ha-local-store-reopen-info m current-state)]
+                (let [reopen-info (store/ha-local-store-reopen-info
+                                    m current-state)]
                   (with-store-swap
                     (fn []
                       (snap/close-ha-local-store! m)
@@ -323,7 +324,8 @@
                 m))
             debug?            (ha-replay-debug-enabled?)
             readback-kv-store (when debug?
-                                (store/raw-local-kv-store next-state current-state))
+                                (store/raw-local-kv-store
+                                  next-state current-state))
             probe-eid         (when debug?
                                 (some->> replay-rows
                                          (keep (fn [[op dbi k]]
@@ -361,7 +363,8 @@
                                        :ha-follower-last-apply-readback readback)
                                 (dissoc next-state
                                         :ha-follower-last-apply-readback))]
-        (ha-replay-debug! debug?
+        (ha-replay-debug!
+          debug?
           :apply-ha-follower-record
           {:record-lsn        (long (:lsn record))
            :ha-node-id        (:ha-node-id next-state)
@@ -383,7 +386,8 @@
                                         (long v))))
                               last)]
             (st/sync-max-tx-floor! (:store next-state) (long target-max-tx))
-            (ha-replay-debug! debug?
+            (ha-replay-debug!
+              debug?
               :apply-ha-follower-record-max-tx
               {:record-lsn        (long (:lsn record))
                :ha-node-id        (:ha-node-id next-state)
@@ -415,7 +419,8 @@
           (kv/mirror-replayed-txlog-records!
             kv-store records
             (fn [writing record]
-              (ha-cardinality-one-eav-cleanup-rows store writing (:rows record))))
+              (ha-cardinality-one-eav-cleanup-rows
+                store writing (:rows record))))
           (when (instance? IStore store)
             (let [[max-gt max-tx]
                   (reduce
