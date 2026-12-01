@@ -76,7 +76,7 @@
   [^Random rng field-length]
   (let [chars (char-array field-length)]
     (dotimes [i field-length]
-      (aset-char chars i (char (+ 97 (.nextInt rng 26)))))
+      (aset chars i (char (+ 97 (.nextInt rng 26)))))
     (String. chars)))
 
 (defn record-values [^Random rng {:keys [field-count field-length]}]

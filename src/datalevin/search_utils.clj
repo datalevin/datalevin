@@ -28,7 +28,8 @@
   receives a [term, position, offset] and returns a transformed list of
   tokens to replace it with."
   [opts]
-  (inter-fn [s] ((a/create-analyzer opts) s)))
+  (let [opts (a/prepare-analyzer-opts opts)]
+    (inter-fn [s] ((a/create-analyzer opts) s))))
 
 (def lower-case-token-filter
   "This token filter converts tokens to lower case."

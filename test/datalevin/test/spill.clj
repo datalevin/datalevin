@@ -1,7 +1,7 @@
 (ns datalevin.test.spill
   (:require
    [clojure.test :refer [deftest is]]
-   [datalevin.binding.cpp]
+   [datalevin.binding.cpp :as cpp]
    [datalevin.bits :as b]
    [datalevin.interface :as i]
    [datalevin.lmdb :as l]
@@ -10,11 +10,13 @@
    [datalevin.util :as u]
    [taoensso.nippy :as nippy])
   (:import
+   [clojure.lang Var]
    [datalevin NativeValue]
    [datalevin.spill SpillableMap SpillableSet SpillableVector]
    [datalevin.utl UniqueVectorSet]
    [java.io File]
    [java.lang.reflect Method]
+   [java.util AbstractList]
    [java.util.function BiPredicate]
    [java.util.concurrent ExecutorService]
    [org.eclipse.collections.impl.list.mutable FastList]))
@@ -142,6 +144,38 @@
       (is (zero? (count v)))
       (.cons v b)
       (is (= [b] (vec v)))
+      (finally (.empty v)))))
+
+(deftest bulk-spill-vector-appends-reuse-codec-bindings
+  (let [caller (nv/spill-bindings)
+        a      (native-value "one" :a 1)
+        b      (native-value "two" :b 2)
+        frames (volatile! [])
+        ^SpillableVector v (sp/new-spillable-vector [:memory]
+                                                   {:spill-threshold Long/MAX_VALUE})]
+    (try
+      (sp/spill v)
+      (binding [nv/*spill-bindings* caller nv/*wire-native-value* true
+                cpp/*before-write-commit-fn*
+                (fn [_]
+                  (is (not nv/*wire-native-value*))
+                  (is (not (identical? caller nv/*spill-bindings*)))
+                  (vswap! frames conj (Var/getThreadBindingFrame)))]
+        (let [items [a nil b (Object.)]
+              source (proxy [AbstractList] []
+                       (size [] (count items))
+                       (get [index]
+                         (is (identical? caller nv/*spill-bindings*))
+                         (is nv/*wire-native-value*)
+                         (nth items index)))]
+          (is (thrown? Exception (.addAll v source))))
+        (is (= 3 (count @frames)))
+        (let [[frame & rest] @frames]
+          (is (every? #(identical? frame %) rest)))
+        (is (identical? caller nv/*spill-bindings*))
+        (is nv/*wire-native-value*)
+        (is (= [:memory a nil b] (into [] v)))
+        (is (= 3 (sp/disk-count v))))
       (finally (.empty v)))))
 
 (deftest spill-vector-reduction-preserves-order-and-caller-bindings

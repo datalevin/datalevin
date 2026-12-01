@@ -84,12 +84,13 @@
 (deftype BatchedQueue [^LinkedBlockingQueue queue
                        ^Semaphore permits
                        ^long batch-size
+                       deadline
                        ^:unsynchronized-mutable ^FastList producer
                        ^:unsynchronized-mutable ^TupleBatch consumer
                        ^:unsynchronized-mutable ^long consumer-idx]
   IBatchedQueue
   (-flush [_]
-    (timeout/assert-time-left)
+    (timeout/assert-time-left deadline)
     (when (pos? (.size producer))
       (enqueue-batches queue permits producer batch-size)
       (set! producer (FastList. (int batch-size)))))
@@ -107,7 +108,7 @@
     (-flush this)
     (enqueue queue :datalevin/end-scan))
   (-produce [_]
-    (timeout/assert-time-left)
+    (timeout/assert-time-left deadline)
     (loop []
       (if consumer
         (let [i      consumer-idx
@@ -121,7 +122,7 @@
                 (set! consumer-idx 0))
             (set! consumer-idx next-i))
           tuple)
-        (let [remaining (timeout/time-left)
+        (let [remaining (timeout/time-left deadline)
               wait-ms   (if remaining
                           (max 1 (min (long c/query-pipe-timeout)
                                       (long remaining)))
@@ -129,7 +130,7 @@
               o (.poll queue wait-ms
                        TimeUnit/MILLISECONDS)]
           (when (nil? o)
-            (timeout/assert-time-left)
+            (timeout/assert-time-left deadline)
             (raise "Pipe take timed out waiting for producer"
                      {:timeout wait-ms}))
           (when-not (identical? :datalevin/end-scan o)
@@ -148,13 +149,14 @@
         (recur)))))
 
 (defn- batched-queue
-  []
+  [deadline]
   (let [capacity   (long c/query-pipe-capacity)
         batch-size (Math/max 1 (Math/min capacity
                                          (long c/query-pipe-batch-size)))]
     (BatchedQueue. (LinkedBlockingQueue. capacity)
                    (Semaphore. (int capacity))
                    batch-size
+                   deadline
                    (FastList. (int batch-size))
                    nil 0)))
 
@@ -225,12 +227,14 @@
     (-add-all state (FastList. ^Collection o))))
 
 (defn tuple-pipe
-  []
-  (->TuplePipe (batched-queue)))
+  "Create a tuple pipe with a deadline fixed for its lifetime."
+  ([] (tuple-pipe timeout/*deadline*))
+  ([deadline] (->TuplePipe (batched-queue deadline))))
 
 (defn counted-tuple-pipe
-  []
-  (->CountedTuplePipe (batched-queue) 0))
+  "Create a tuple pipe that counts consumed tuples under a fixed deadline."
+  ([] (counted-tuple-pipe timeout/*deadline*))
+  ([deadline] (->CountedTuplePipe (batched-queue deadline) 0)))
 
 (deftype ListTuplePipe [^List tuples
                         ^:unsynchronized-mutable ^long i]

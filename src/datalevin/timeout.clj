@@ -37,10 +37,11 @@
 
 (defn time-left
   "Returns the remaining timeout in milliseconds, or nil when no deadline is
-  bound."
-  []
-  (when *deadline*
-    (max 0 (- ^long *deadline* ^long (System/currentTimeMillis)))))
+  active. Uses the bound deadline by default."
+  ([] (time-left *deadline*))
+  ([deadline]
+   (when deadline
+     (max 0 (- (long deadline) (System/currentTimeMillis))))))
 
 (defn assert-time-left
   "Throw when the active or supplied deadline has passed."

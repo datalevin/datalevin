@@ -15,6 +15,7 @@
    [datalevin.inline :refer [assoc]]
    [datalevin.lmdb :as l]
    [datalevin.pipe :as p]
+   [datalevin.timeout :as timeout]
    [datalevin.util :as u :refer [raise]])
   (:import
    [java.util Collection List]
@@ -65,19 +66,21 @@
 
 (defn- run-pipeline-into
   ^objects [db steps n input sink counting? step-execute-pipe]
-  (let [n-1    (dec ^long n)
+  (let [n-1      (dec ^long n)
+        deadline timeout/*deadline*
         pipes
-        (object-array (repeatedly n-1 #(if counting?
-                                         (p/counted-tuple-pipe)
-                                         (p/tuple-pipe))))
-        work   (fn [step ^long i]
-                 (if (zero? i)
-                   (step-execute-pipe step db input (aget pipes 0))
-                   (let [src (aget pipes (dec i))]
-                     (if (= i n-1)
-                       (step-execute-pipe step db src sink)
-                       (step-execute-pipe step db src (aget pipes i))))))
-        finish #(when (not= % n-1) (p/finish (aget pipes %)))]
+        (object-array
+          (repeatedly n-1 #(if counting?
+                            (p/counted-tuple-pipe deadline)
+                            (p/tuple-pipe deadline))))
+        work     (fn [step ^long i]
+                   (if (zero? i)
+                     (step-execute-pipe step db input (aget pipes 0))
+                     (let [src (aget pipes (dec i))]
+                       (if (= i n-1)
+                         (step-execute-pipe step db src sink)
+                         (step-execute-pipe step db src (aget pipes i))))))
+        finish   #(when (not= % n-1) (p/finish (aget pipes %)))]
     (if (writing? db)
       (dotimes [i n]
         (let [step (nth steps i)]
@@ -140,11 +143,12 @@
   tuples. This is intended for offline exact-cardinality measurements."
   [db steps step-execute-pipe]
   (let [n        (count steps)
+        deadline timeout/*deadline*
         pipes    (object-array
                    (mapv (fn [i]
                            (if (= i (dec n))
-                             (p/counted-tuple-pipe)
-                             (p/tuple-pipe)))
+                             (p/counted-tuple-pipe deadline)
+                             (p/tuple-pipe deadline)))
                          (range n)))
         bindings (get-thread-bindings)
         workers
@@ -184,7 +188,8 @@
   (let [steps      (vec steps)
         n          (count steps)
         batch-size (long batch-size)
-        pipes      (object-array (repeatedly n p/tuple-pipe))
+        deadline   timeout/*deadline*
+        pipes      (object-array (repeatedly n #(p/tuple-pipe deadline)))
         bindings   (get-thread-bindings)
         workers
         (mapv

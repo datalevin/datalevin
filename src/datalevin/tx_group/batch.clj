@@ -1349,6 +1349,18 @@
     (fence! (.collector batch) error)
     :fenced))
 
+(defn- pre-dispatch-rejection [t]
+  (if (pre-dispatch-cancel? t)
+    (ex-cause t)
+    (let [data (ex-data t)]
+      ;; A manually opened transaction can own the native writer between
+      ;; calls. A batch that couldn't acquire it has no native or WAL outcome.
+      (when (and (= :txlog/application-writer-in-use (:error data))
+                 (false? (:applied? data)))
+        (ex-info (ex-message t)
+                 (assoc data :outcome :not-committed :retryable? true)
+                 t)))))
+
 (defn- execute-batch!
   "Run one sealed batch to joint completion, applying the phase table's
   cancellation and pre-dispatch failure rows.
@@ -1370,10 +1382,11 @@
               :interrupted))
         (finally (.interrupt (Thread/currentThread)))))
     (catch Throwable t
-      (if (and (not (dispatched? batch)) (pre-dispatch-cancel? t))
+      (if-let [rejection (when-not (dispatched? batch)
+                           (pre-dispatch-rejection t))]
         ;; A clean pre-dispatch cancellation rejects the undispatched batch,
         ;; preserves its not-committed outcome and lets the runtime continue.
-        (do (reject-pending! batch [false (ex-cause t)])
+        (do (reject-pending! batch [false rejection])
             :cancelled)
         (fail-batch! batch t)))))
 

@@ -35,8 +35,7 @@
    [datalevin.db DB]
    [datalevin.storage Store]
    [datalevin.remote DatalogStore]
-   [datalevin.async IAsyncWork IBoundedAsyncWork ICoalescingAsyncWork]
-   [org.eclipse.collections.impl.list.mutable FastList]))
+   [datalevin.async IAsyncWork IBoundedAsyncWork ICoalescingAsyncWork]))
 
 (declare close closed? remove-conn shutdown-transact-async-executor!
          shutdown-transact-async-executor-if-idle!)
@@ -1101,28 +1100,18 @@
   ICoalescingAsyncWork
   (coalesce-window-ms [_] c/*datalog-async-coalesce-ms*))
 
-(defn- add-combined-tx-data!
-  [^FastList out tx-data]
-  (if (instance? java.util.Collection tx-data)
-    (.addAll out ^java.util.Collection tx-data)
-    (doseq [tx tx-data]
-      (.add out tx)))
-  out)
-
 (defn- dl-tx-combine
   [coll]
   (let [^AsyncDLTx fw (first coll)]
     (if (nil? (next coll))
       fw
-      (let [capacity (reduce (fn [^long n ^AsyncDLTx work]
-                               (+ n (tx-data-size (.-tx-data work))))
-                             0
-                             coll)
-            ^FastList out (FastList. (int capacity))]
-        (doseq [^AsyncDLTx work coll]
-          (add-combined-tx-data! out (.-tx-data work)))
+      ;; The compiler can carry admission forward for the owned vector.
+      (let [forms (reduce (fn [out ^AsyncDLTx work]
+                            (reduce conj! out (.-tx-data work)))
+                          (transient [])
+                          coll)]
         (->AsyncDLTx (.-conn fw)
-                     out
+                     (persistent! forms)
                      (.-tx-meta fw)
                      (.-cb fw))))))
 

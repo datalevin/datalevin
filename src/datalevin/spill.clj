@@ -128,13 +128,36 @@
 
 (declare ->SVecSeq ->RSVecSeq reduce-spill-vector)
 
+(defn- spill-codec-frame [bindings]
+  (binding [nv/*spill-bindings* bindings nv/*wire-native-value* false]
+    (Var/getThreadBindingFrame)))
+
 (defn- spill-tx [db bindings txs]
   (binding [nv/*spill-bindings* bindings nv/*wire-native-value* false]
     (i/transact-kv db txs)))
 
+(deftype ^:private SpillWriteScope [bindings
+                                   ^:unsynchronized-mutable caller-frame
+                                   ^:unsynchronized-mutable codec-frame]
+  IFn
+  (invoke [_ db txs]
+    (let [frame (Var/getThreadBindingFrame)]
+      ;; Use the current caller's other bindings even if an append runs under
+      ;; a nested binding. Only serialization uses the spill codec frame.
+      (when (or (nil? codec-frame) (not (identical? frame caller-frame)))
+        (set! codec-frame (spill-codec-frame bindings))
+        (set! caller-frame frame))
+      (Var/resetThreadBindingFrame codec-frame)
+      (try
+        (i/transact-kv db txs)
+        (finally (Var/resetThreadBindingFrame frame))))))
+
 (defn- spill-value [db bindings k kt]
   (binding [nv/*spill-bindings* bindings nv/*wire-native-value* false]
     (i/get-value db c/tmp-dbi k kt)))
+
+(definterface ISpillVectorAppend
+  (appendItem [item write-scope]))
 
 (deftype SpillableVector [^long spill-threshold
                           ^String spill-root
@@ -162,6 +185,21 @@
         (i/open-dbi db c/tmp-dbi {:key-size Long/BYTES})))
     this)
 
+  ISpillVectorAppend
+
+  (appendItem [this v write-scope]
+    (let [mem? (nil? @disk)]
+      (if (and mem? (< ^long @memory-pressure spill-threshold))
+        (.add memory v)
+        (do
+          (when mem? (.spill this))
+          (let [txs [(l/kv-tx :put c/tmp-dbi @total [v] :id)]]
+            (if write-scope
+              (write-scope @disk txs)
+              (spill-tx @disk native-bindings txs))))))
+    (vswap! total u/long-inc)
+    this)
+
   List
 
   (get [this i]
@@ -176,9 +214,11 @@
 
   (addAll [this other]
     (let [n (.size ^List other)]
-      (dotimes [i n]
-        (.cons this (.get ^List other i)))
-      (< 0 n)))
+      (when (pos? n)
+        (let [write-scope (SpillWriteScope. native-bindings nil nil)]
+          (dotimes [i n]
+            (.appendItem this (.get ^List other i) write-scope))))
+      (pos? n)))
 
   IPersistentVector
 
@@ -194,14 +234,7 @@
     this)
 
   (cons [this v]
-    (let [mem? (nil? @disk)]
-      (if (and (< ^long @memory-pressure spill-threshold) mem?)
-        (.add memory v)
-        (do (when mem? (.spill this))
-            (spill-tx @disk native-bindings
-                      [(l/kv-tx :put c/tmp-dbi @total [v] :id)]))))
-    (vswap! total u/long-inc)
-    this)
+    (.appendItem this v nil))
 
   (length [_] @total)
 
@@ -315,9 +348,12 @@
 
   (toString [this] (str (into [] this))))
 
-(defn- spill-read-frame [bindings]
-  (binding [nv/*spill-bindings* bindings nv/*wire-native-value* false]
-    (Var/getThreadBindingFrame)))
+(defn spill-vector-appender
+  "Return a single-threaded append function for one bulk operation.
+   It enters the owning codec scope only while writing a disk-backed item."
+  [^SpillableVector v]
+  (let [write-scope (SpillWriteScope. (.-native-bindings v) nil nil)]
+    (fn [item] (.appendItem v item write-scope))))
 
 (defn- read-spilled-index [db index caller-frame codec-frame]
   (Var/resetThreadBindingFrame codec-frame)
@@ -340,7 +376,7 @@
             (throw (IndexOutOfBoundsException.)))
           (let [in-memory? (< index (.size memory))
                 db         (when-not in-memory? @disk)
-                codec-frame (or codec-frame (when db (spill-read-frame (.-native-bindings v))))
+                codec-frame (or codec-frame (when db (spill-codec-frame (.-native-bindings v))))
                 item       (if in-memory?
                              (.get memory (int index))
                              (when db (read-spilled-index db index caller-frame codec-frame)))
@@ -436,15 +472,16 @@
                                                  (nv/spill-bindings)
                                                  (volatile! 0)
                                                  nil)]
-     (doseq [v vs] (.cons svec v))
+     (when vs
+       (let [write-scope (SpillWriteScope. (.-native-bindings svec) nil nil)]
+         (doseq [v vs] (.appendItem svec v write-scope))))
      svec)))
 
 (defn map-sv
   [f sv]
-  (reduce
-    (fn [^SpillableVector acc r] (.cons acc (f r)))
-    (new-spillable-vector)
-    sv))
+  (let [out     (new-spillable-vector)
+        append! (spill-vector-appender out)]
+    (reduce (fn [_ r] (append! (f r))) out sv)))
 
 (nippy/extend-freeze
     SpillableVector :spillable-vec
@@ -468,9 +505,10 @@
 (nippy/extend-thaw
   :spillable-vec
   [^DataInput in]
-  (let [n                   (.readLong in)
-        ^SpillableVector vs (new-spillable-vector)]
-    (dotimes [_ n] (.cons vs (nippy/thaw-from-in! in)))
+  (let [n       (.readLong in)
+        vs      (new-spillable-vector)
+        append! (spill-vector-appender vs)]
+    (dotimes [_ n] (append! (nippy/thaw-from-in! in)))
     vs))
 
 (defn- map-bucket [db bindings k]

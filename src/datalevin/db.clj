@@ -1864,16 +1864,21 @@
       (.-infos ^MixedOperands (:entries plan)))))
 
 (defn- compiled-report
-  "Preserve executor extensions and caller context, clearing attempt-local state."
-  [initial report route independent? ctx]
-  (when report
-    (cond-> (-> (merge initial report)
-                (dissoc ::txexec/max-eid-before ::independent-scalar?)
-                (assoc :db-before (:db-before initial)
-                       :tx-meta (:tx-meta initial)
-                       ::compiled-route route))
-      independent? (assoc ::independent-scalar?
-                          [(:schema ctx) (:tx-data report)]))))
+  "Finalize an executor report. Executors that start their own report also
+  need the original caller context restored."
+  ([report route independent? ctx]
+   (when report
+     (cond-> (-> report
+                 (dissoc ::txexec/max-eid-before ::independent-scalar?)
+                 (assoc ::compiled-route route))
+       independent? (assoc ::independent-scalar?
+                           [(:schema ctx) (:tx-data report)]))))
+  ([initial report route independent? ctx]
+   (when report
+     (compiled-report (assoc (merge initial report)
+                             :db-before (:db-before initial)
+                             :tx-meta (:tx-meta initial))
+                      route independent? ctx))))
 
 (defn- request-execution-report
   "Give ordered work its own resolver overlays. Collected preparation owns its
@@ -1929,7 +1934,7 @@
           (when-let [observe *tx-compiler-observer*]
             (observe :execute-scalar plan))
           (compiled-report
-            initial report :compiled-scalar
+            report :compiled-scalar
             (and txcommon/*batch-prepare*
                  (> (count (:tx-data report)) 2)) (:ctx plan)))
 
@@ -1937,7 +1942,7 @@
         (when-let [report (txexec/execute-scalar-map-report initial (:entries plan) tx-id)]
           (when-let [observe *tx-compiler-observer*]
             (observe :execute-scalar-sequence plan))
-          (compiled-report initial report :compiled-ordered false (:ctx plan)))
+          (compiled-report report :compiled-ordered false (:ctx plan)))
 
         :scalar-sequence
         (let [operands (:entries plan)]
@@ -1946,7 +1951,7 @@
               (when-let [observe *tx-compiler-observer*]
                 (observe :execute-scalar-sequence plan))
               (compiled-report
-                initial report :compiled-ordered false (:ctx plan)))))
+                report :compiled-ordered false (:ctx plan)))))
 
         :scalar-program
         (when-let [bound (if (:resolve-ids? plan)
@@ -1959,7 +1964,7 @@
                 (when-let [observe *tx-compiler-observer*]
                   (observe :execute-scalar-program bound))
                 (compiled-report
-                  initial report :compiled-ordered false (:ctx plan))))))
+                  report :compiled-ordered false (:ctx plan))))))
 
         :blind
         (when-let [[report upsert?]
@@ -1988,13 +1993,13 @@
         (when-let [report (txexec/execute-patch-region initial plan)]
           (when-let [observe *tx-compiler-observer*]
             (observe :execute-patch plan))
-          (compiled-report initial report :patch-idoc false (:ctx plan)))
+          (compiled-report report :patch-idoc false (:ctx plan)))
 
         :mixed
         (when-let [report (txadd/execute-additions initial plan before)]
           (when-let [observe *tx-compiler-observer*]
             (observe :execute-mixed plan))
-          (compiled-report initial report :mixed-add true (:ctx plan)))
+          (compiled-report report :mixed-add true (:ctx plan)))
         nil))))
 
 (defn- execute-bound-request

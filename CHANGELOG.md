@@ -3,7 +3,9 @@
 ## WIP
 
 ### Fixed
-- [Server] Disallow view only users to alter DB.
+- [Server] disallow view only users to alter DB.
+- [Storge] ensure `:notls` flag for virtual thread callers.
+- [Datalog] fix sampler wrong fencing behavior.
 
 ## 1.2.11 (2026-11-20)
 

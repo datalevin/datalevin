@@ -302,7 +302,8 @@ Only usable for debug output.
 
    * `:idoc-opts`, default idoc options applied to idoc domains when `:idoc-domains` does not override them.
 
-   * `:kv-opts`, an option map that will be passed to the underlying kV store
+   * `:kv-opts`, options passed to the underlying KV store. See [[open-kv]]
+   for LMDB flags and virtual-thread reads.
 
    * `:wal?`, a boolean, enabling WAL mode for the underlying KV store.
 
@@ -412,7 +413,8 @@ Only usable for debug output.
 
    * `:idoc-opts`, default idoc options applied to idoc domains when `:idoc-domains` does not override them.
 
-   * `:kv-opts`, an option map that will be passed to the underlying kV store
+   * `:kv-opts`, options passed to the underlying KV store. See [[open-kv]]
+   for LMDB flags and virtual-thread reads.
 
    * `:wal?`, a boolean, enabling WAL mode for the underlying KV store.
 
@@ -1424,8 +1426,9 @@ Only usable for debug output.
    number of DBIs are created, as a linear scan is used to look up a DBI.
   * `:flags` is a set of keywords corresponding to LMDB environment flags,
    e.g. `:rdonly-env`, `:nosubdir`, and so on. See [[set-env-flags]].
-   Datalevin includes `:notls` in the default flags so read-only transactions
-   remain safe when used from virtual threads.
+   Datalevin includes `:notls` in the default flags and adds it when opening
+   on a virtual thread. Include `:notls` in custom flags when opening on a
+   platform thread for later reads from virtual threads.
   * `:temp?` a boolean, indicating if this db is temporary, if so, the file
    will be deleted on JVM exit.
   * `:inmemory?` a boolean, indicating if this db is in-memory only, with no

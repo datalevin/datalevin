@@ -217,6 +217,7 @@
                           :resolver-store (volatile! nil)
                           :resolver-indexes (volatile! nil)
                           :resolver-bindings (volatile! nil)
+                          :scalar-resolver-frames (object-array 2)
                           :validate-secondary-indexing!
                           (fn [lmdb]
                             (check-secondary-index-isolation!
@@ -485,10 +486,22 @@
   [control conn prepared tx-data tx-meta stamp! fallback! native]
   (let [context @(:datalog-context control)
         request (l/request-context native)
-        tx-db (writing-db! context conn (native-kv-view! context native) native request)]
-    (Var/pushThreadBindings (resolver-bindings! context native request))
+        tx-db (writing-db! context conn (native-kv-view! context native) native request)
+        bindings (resolver-bindings! context native request)
+        preparation (get bindings #'txcommon/*batch-prepare*)
+        ^objects frames (:scalar-resolver-frames context)
+        caller-frame (Var/getThreadBindingFrame)]
     (try
-      (when-let [preparation txcommon/*batch-prepare*]
+      ;; A child frame also retains its caller's other bindings. Reuse it
+      ;; only for adjacent stamps with the same caller frame.
+      (if-let [frame (when (identical? caller-frame (aget frames 0))
+                       (aget frames 1))]
+        (Var/resetThreadBindingFrame frame)
+        (do
+          (Var/pushThreadBindings bindings)
+          (aset frames 0 caller-frame)
+          (aset frames 1 (Var/getThreadBindingFrame))))
+      (when preparation
         (txcommon/prepare-pending-index! preparation tx-db))
       (if-let [report (stamp! control tx-db prepared tx-meta)]
         (do (record-connection! context conn nil)
@@ -498,7 +511,16 @@
         ;; No caller body is resubmitted or evaluated twice.
         (execute-bound-body! context conn tx-db request
                              #(fallback! % tx-data tx-meta) nil nil))
-      (finally (Var/popThreadBindings)))))
+      (finally
+        ;; Each request owns any assignments made by a callback to the
+        ;; resolver bindings. Retire the cached frame if those values changed.
+        (when-not (and (identical? txcommon/*batch-prepare* preparation)
+                       (identical? s/*write-group* (get bindings #'s/*write-group*))
+                       (identical? s/*validate-secondary-indexing!*
+                                   (get bindings #'s/*validate-secondary-indexing!*)))
+          (aset frames 0 nil)
+          (aset frames 1 nil))
+        (Var/resetThreadBindingFrame caller-frame)))))
 
 (defn run-scalar!
   "Stamp a prepared scalar request against the current native batch DB.

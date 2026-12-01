@@ -70,31 +70,40 @@
             (discard-thread-reader! tl-reader reader-registry thread rtx)))))))
 
 (defn- fresh-reader-rtx
-  [lmdb ^Env env ^ThreadLocal tl-reader
+  [lmdb ^Env env env-info ^ThreadLocal tl-reader
    ^ConcurrentHashMap reader-registry new-reader]
   (let [thread (Thread/currentThread)
-        rtx    (new-reader lmdb env)]
-    (.set tl-reader rtx)
-    (when-not (.isVirtual thread)
-      (when-let [old (.put reader-registry thread rtx)]
-        (when-not (identical? old rtx)
-          (close-rtx-quiet! old))))
-    rtx))
+        virtual? (.isVirtual thread)]
+    ;; NOTLS and NOLOCK are fixed when the native environment is opened.
+    (when (and virtual? (not (some #{:notls :nolock} (:flags env-info))))
+      (throw (ex-info
+               "Virtual-thread reads require :notls. Close and reopen the database with :notls in its LMDB flags."
+               {:reason :virtual-thread-requires-notls})))
+    (sweep-dead-reader-rtxs! reader-registry)
+    (let [rtx (new-reader lmdb env)]
+      (.set tl-reader rtx)
+      (when-not virtual?
+        (when-let [old (.put reader-registry thread rtx)]
+          (when-not (identical? old rtx)
+            (close-rtx-quiet! old))))
+      rtx)))
 
 (defn read-transaction-acquisition-error
   [dir ^Exception e]
   (ex-info
     (str "Failed to acquire LMDB read transaction: " (ex-message e))
-    {:type      :lmdb/read-transaction
-     :operation :acquire
-     :dir       dir
-     :cause     (ex-message e)}
+    (merge {:type      :lmdb/read-transaction
+            :operation :acquire
+            :dir       dir
+            :cause     (ex-message e)}
+           (select-keys (ex-data e) [:reason]))
     e))
 
 (defn borrow!
   [lmdb env info tl-reader reader-registry new-reader retain-lease!]
   (loop []
-    (let [lease (when-let [guard (:native-lifetime @info)]
+    (let [env-info @info
+          lease (when-let [guard (:native-lifetime env-info)]
                   (when-not (lifetime/teardown-owner? guard)
                     (lifetime/borrow! guard)))
           rtx
@@ -103,10 +112,8 @@
               (do (when lease (.close ^AutoCloseable lease)) nil)
               (let [rtx
                     (or (reusable-reader-rtx tl-reader reader-registry)
-                        (do
-                          (sweep-dead-reader-rtxs! reader-registry)
-                          (fresh-reader-rtx
-                            lmdb env tl-reader reader-registry new-reader)))]
+                        (fresh-reader-rtx
+                          lmdb env env-info tl-reader reader-registry new-reader))]
                 (when lease (retain-lease! rtx lease))
                 rtx))
             (catch Throwable e

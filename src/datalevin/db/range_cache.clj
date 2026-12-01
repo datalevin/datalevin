@@ -16,6 +16,7 @@
    [datalevin.datom :as d]
    [datalevin.index :as idx])
   (:import
+   [clojure.lang IPersistentVector]
    [java.util Arrays IdentityHashMap]
    [datalevin.bits Indexable]
    [datalevin.datom Datom]))
@@ -25,13 +26,25 @@
   (and (vector? k)
        (contains? #{:range-datoms :index-range :index-range-size} (first k))))
 
-(deftype Context [schema datoms ^IdentityHashMap encoded])
+(deftype Context [schema ^IPersistentVector datoms ^longs aids ^IdentityHashMap encoded])
 
 (defn context
   "Created lazily once per invalidation. A nil schema keeps remote invalidation
   conservative, without adding metadata RPCs to the commit path."
   [schema datoms]
-  (when schema (Context. schema datoms (IdentityHashMap.))))
+  (when schema
+    ;; A commit can supply an eduction over several transaction reports.
+    ;; Resolve its datoms and attribute IDs once for all candidate ranges.
+    (try
+      (let [^IPersistentVector rows (if (vector? datoms) datoms (into [] datoms))
+            aids (long-array (count rows))]
+        (dotimes [i (alength aids)]
+          (let [^Datom row (.nth rows i)
+                aid (:db/aid (get schema (.-a row)))]
+            (aset aids i (long (or aid Long/MIN_VALUE)))))
+        (Context. schema rows aids (IdentityHashMap.)))
+      ;; Failure to resolve the changed attributes must also evict conservatively.
+      (catch Exception _ nil))))
 
 (defn- custom-attr?
   [schema a]
@@ -72,8 +85,8 @@
 (defn- overlaps?
   [^Context context ^Datom low ^Datom high]
   (let [schema (.-schema context)
-        le     (long (or (.-e low) c/e0))
-        he     (long (or (.-e high) c/emax))
+        le     (.-e low)
+        he     (.-e high)
         la     (long (bound-aid schema low false))
         ha     (long (bound-aid schema high true))
         ;; Reuse bounds for all changed datoms in this range. Most invalidation
@@ -82,34 +95,29 @@
                         (idx/datom->indexable schema low false)))
         hi     (delay (b/indexable-bytes
                         (idx/datom->indexable schema high true)))
-        ;; Avoid per-datom seq allocation and captured-bound boxing while
-        ;; scanning changed datoms for each cached range.
-        datoms (clojure.lang.RT/iter (.-datoms context))]
-    (loop []
-      (if (.hasNext datoms)
-        (let [^Datom datom (.next datoms)
+        ^IPersistentVector datoms (.-datoms context)
+        ^longs aids (.-aids context)]
+    (loop [i 0]
+      (if (< i (alength aids))
+        (let [^Datom datom (.nth datoms i)
               e            (.-e datom)
               a            (.-a datom)
-              aid          (:db/aid (get schema a))]
-          (if (and (<= le e he)
-                   (or (nil? aid)
-                       (and (<= la (long aid) ha)
-                            (or (< la (long aid) ha)
-                                ;; Custom order functions can access a transaction
-                                ;; or throw. A commit must not call them again.
-                                (custom-attr? schema a)
-                                (custom-attr? schema (.-a low))
-                                (custom-attr? schema (.-a high))
-                                (let [[^bytes dl ^bytes dh]
-                                      (encoded-datom context datom)]
-                                  (and (or (< la (long aid))
-                                           (not (neg? (Arrays/compareUnsigned
-                                                        dh ^bytes @lo))))
-                                       (or (< (long aid) ha)
-                                           (not (pos? (Arrays/compareUnsigned
-                                                        dl ^bytes @hi))))))))))
-            true
-            (recur)))
+              aid          (aget aids i)]
+          (cond
+            (or (< e le) (> e he)) (recur (inc i))
+            (== aid Long/MIN_VALUE) true
+            (or (< aid la) (> aid ha)) (recur (inc i))
+            (and (< la aid) (< aid ha)) true
+            ;; A commit must not call a custom order function again.
+            (or (custom-attr? schema a)
+                (custom-attr? schema (.-a low))
+                (custom-attr? schema (.-a high))) true
+            :else
+            (let [[^bytes dl ^bytes dh] (encoded-datom context datom)]
+              (if (and (or (< la aid) (not (neg? (Arrays/compareUnsigned dh ^bytes @lo))))
+                       (or (< aid ha) (not (pos? (Arrays/compareUnsigned dl ^bytes @hi)))))
+                true
+                (recur (inc i))))))
         false))))
 
 (defn affected?

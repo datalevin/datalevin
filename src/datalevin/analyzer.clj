@@ -69,13 +69,53 @@
                 (.add res [word pos start]))
               res)))))))
 
+(defn en-stop-words-token-filter [t] (if (en-stop-words? (first t)) [] [t]))
+
+(defn- english-stop-word-filter?
+  [f]
+  (or (identical? en-stop-words-token-filter f)
+      ;; The public filter is an inter-fn and gets a new identity on thaw.
+      (let [m (meta f)]
+        (and (identical? :datalevin/inter-fn (:type m))
+             (= '(fn [t] (datalevin.analyzer/en-stop-words-token-filter t))
+                (:source m))))))
+
+(defn ^:no-doc prepare-analyzer-opts
+  "Record the positions of built-in English filters in a fixed filter list."
+  [opts]
+  (let [filters (:token-filters opts)]
+    (if (vector? filters)
+      (assoc opts ::english-filters
+             (into #{} (keep-indexed #(when (english-stop-word-filter? %2) %1))
+                   filters))
+      opts)))
+
+(defn- token-filters-xf
+  [token-filters english-filters]
+  (let [filters (vec token-filters)]
+    (fn [rf]
+      ;; Install downstream filters first so tokens retain the configured order.
+      (loop [i (dec (count filters)) rf rf english-xf nil]
+        (if (neg? i)
+          rf
+          (let [f (nth filters i)]
+            (if (if english-filters (contains? english-filters i)
+                    (english-stop-word-filter? f))
+              (let [xf (or english-xf
+                           (let [^HashSet stop-words c/*en-stop-words-set*]
+                             (remove #(.contains stop-words (first %)))))]
+                (recur (dec i) (xf rf) xf))
+              (recur (dec i) ((mapcat f) rf) english-xf))))))))
+
 (defn create-analyzer
-  [{:keys [tokenizer token-filters]
+  [{:keys [tokenizer token-filters ::english-filters]
     :or   {tokenizer     en-analyzer
            token-filters []}}]
   (fn [s]
     (let [tokens     (tokenizer s)
-          filters-tx (apply comp (map #(mapcat %) token-filters))]
+          filters-tx (if (and english-filters (empty? english-filters))
+                       (apply comp (map #(mapcat %) token-filters))
+                       (token-filters-xf token-filters english-filters))]
       (sequence filters-tx tokens))))
 
 (defn lower-case-token-filter [t] [(update t 0 (fn [s] (str/lower-case s)))])
@@ -89,8 +129,6 @@
 (defn create-stop-words-token-filter
   [stop-word-pred]
   (fn [t] (if (stop-word-pred (first t)) [] [t])))
-
-(defn en-stop-words-token-filter [t] (if (en-stop-words? (first t)) [] [t]))
 
 (defn prefix-token-filter
   [[^String word pos start]]

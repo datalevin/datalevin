@@ -241,6 +241,7 @@
         opts              (dissoc opts :runtime-opts :compression)
         opened            (volatile! nil)
         flags             (cond-> flags
+                            (.isVirtual (Thread/currentThread)) (conj :notls)
                             temp? (conj :nosync))
         _                 (when (and (or temp? (some #{:inmemory} flags))
                                      (or key-compress val-compress))
