@@ -34,3 +34,5 @@ script_path="$PWD/benchmarks/histogram-baseline/job.sql"
 ```
 
 On the paired fixture both histogram planners estimated the uniform range exactly and gave the same estimate of 2,296 at the A–B–C prefix. Swapping which B keys each binding reached changed the actual size from 65,536 to 256 and vice versa. All five Datalevin configurations chose the same starting attribute on this fixture. The real-data JOB prefix and the adjusted MCV budget test show where the estimators differ. [Measurements and raw paired trials](../../doc/measurements/histogram-baseline/README.md)
+
+The [full JOB comparison](../../doc/measurements/histogram-job/README.md) covers all 113 bindings and 33 families, with separate planning and replay times, two same-seed passes, a second sampling seed, and exact-cardinality interventions on individual join prefixes.

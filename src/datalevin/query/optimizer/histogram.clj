@@ -10,8 +10,10 @@
 (ns ^:no-doc datalevin.query.optimizer.histogram
   "Static-data cardinality baseline for single-valued relational attributes."
   (:require [datalevin.constants :as c]
+            [datalevin.datom :as datom]
             [datalevin.db :as db]
-            [datalevin.interface :as i])
+            [datalevin.interface :as i]
+            [datalevin.validate :as validate])
   (:import [datalevin.storage Store]
            [java.lang.ref WeakReference]))
 
@@ -51,6 +53,21 @@
       (throw (ex-info "Histogram collection requires a local store" {})))
     (i/kv-info (.-lmdb ^Store store))))
 
+(defn- column-frequencies [database attr]
+  ;; Stream the AVE slice. Materializing millions of datoms through the DB
+  ;; read cache would retain entire fact columns during synopsis collection.
+  (validate/validate-indexed-attr (db/-schema database) attr)
+  (if (db/pending-tx-cache? database)
+    (frequencies (map :v (db/-datoms database :ave attr)))
+    (let [counts (volatile! (transient {}))]
+      (i/size-filter (:store database) :ave
+                     (fn [d]
+                       (let [v (:v d)]
+                         (vreset! counts (assoc! @counts v (inc (long (get @counts v 0))))))
+                       true)
+                     (datom/datom c/e0 attr c/v0) (datom/datom c/emax attr c/vmax))
+      (persistent! @counts))))
+
 (defn analyze
   "Collect a fresh catalog on a quiescent database. Each relation declares
   a non-null, single-valued anchor, its columns, and optional FK destinations."
@@ -68,7 +85,7 @@
                                 (#{:db.type/long :db.type/double :db.type/string :db.type/ref
                                    :db.type/boolean :db.type/instant} (:db/valueType (schema a))))
                    (throw (ex-info "Unsupported histogram column" {:attribute a})))
-                 [a (assoc (summarize (frequencies (map :v (db/-datoms database :ave a))) target)
+                 [a (assoc (summarize (column-frequencies database a) target)
                            :relation rel :references (get references a))]))
         entries (vec cols)
         stats (into {} entries)

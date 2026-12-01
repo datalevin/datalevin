@@ -56,3 +56,22 @@
           ;; Use the old catalog on the same open store. An unknown value of
           ;; a formerly complete domain still has to execute its index scan.
           (is (= #{[5]} (d/q new-row (h/with-estimator @conn catalog :histogram :synopsis)))))))))
+
+(deftest collection-streams-the-complete-column
+  (let [long-text (apply str (repeat 700 "x"))
+        schema {:item/id {:db/valueType :db.type/long}
+                :item/text {:db/valueType :db.type/string}}]
+    (with-open [conn (d/create-conn nil schema {:background-sampling? false})]
+      (d/transact! conn [{:item/id 1 :item/text long-text}
+                         {:item/id 2 :item/text long-text}
+                         {:item/id 3 :item/text (str long-text "y")}
+                         {:item/id 4 :item/text "short"}
+                         {:item/id 5}])
+      (let [db @conn rel {:item {:anchor :item/id :columns [:item/text]}}
+            c (h/analyze db rel 2)
+            scan (frequencies (map :v (d/datoms db :ave :item/text)))]
+        (is (= 5 (get-in c [:rows :item])))
+        (let [pending (:db-after (d/with db [{:item/id 6 :item/text long-text}] {} true))]
+          (is (= 3 (get-in (h/analyze pending rel 2) [:columns :item/text :mcv long-text]))))
+        (is (= (h/summarize scan 2)
+               (dissoc (h/column c :item/text) :relation :references)))))))

@@ -1,0 +1,6 @@
+arm,trials,timeouts,median_planning_ms,median_execution_ms_lower,median_execution_ms_upper,execution_hit,execution_clear,execution_unknown,median_total_ms_lower,median_total_ms_upper,total_hit,total_clear,total_unknown
+native,226,0,29.038,86.534,86.534,2,107,4,154.671,154.671,4,105,4
+histogram,226,0,6.029,78.91,78.91,6,105,2,138.745,138.745,3,107,3
+exact-one-hop,226,0,27.871,89.329,89.329,1,107,5,159.607,159.607,1,106,6
+exact-synopsis,226,1,5.879,78.644,78.644,4,103,6,130.072,130.072,3,107,3
+histogram-one-hop,226,0,40.051,83.293,83.293,1,111,1,157.827,157.827,1,109,3
