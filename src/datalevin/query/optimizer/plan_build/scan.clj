@@ -13,6 +13,7 @@
    [datalevin.constants :as c]
    [datalevin.db :as db]
    [datalevin.lmdb :as l]
+   [datalevin.query.optimizer.histogram :as hist]
    [datalevin.query-util :as qu]
    [datalevin.query.optimizer.estimates :refer [estimate-round]]
    [datalevin.query.optimizer.plan-cost
@@ -43,44 +44,24 @@
 
 (defn- attr-var [{:keys [var]}] (or var '_))
 
-(defn- count-node-datoms
-  [^DB db {:keys [free bound] :as node}]
-  (reduce
-    (fn [{:keys [mcount] :as node} [k i clause]]
-      (let [c (fast-clause-count db nil clause (long mcount))
-            c (if (zero? c) (zero-count-clause-size db nil clause) c)]
-        (cond
-          (zero? c)          (reduced (assoc node :mcount 0))
-          (< c ^long mcount) (-> node
-                                 (assoc-in [k i :count] c)
-                                 (assoc :mcount c :mpath [k i]))
-          :else              (assoc-in node [k i :count] c))))
-    (assoc node :mcount Long/MAX_VALUE)
-    (let [flat (fn [k m] (map-indexed (fn [i clause] [k i clause]) m))]
-      (concat (flat :bound bound) (flat :free free)))))
-
-(defn- count-known-e-datoms
-  [db e {:keys [bound free] :as node}]
-  (reduce
-    (fn [{:keys [mcount] :as node} [k i clause]]
-      (let [c (fast-clause-count db e clause (long mcount))
-            c (if (zero? c) (zero-count-clause-size db e clause) c)]
-        (cond
-          (zero? c)          (reduced (assoc node :mcount 0))
-          (< c ^long mcount) (-> node
-                                 (assoc-in [k i :count] c)
-                                 (assoc :mcount c :mpath [k i]))
-          :else              (assoc-in node [k i :count] c))))
-    (assoc node :mcount Long/MAX_VALUE)
-    (let [flat (fn [k clauses]
-                 (map-indexed (fn [i clause] [k i clause]) clauses))]
-      (concat (flat :bound bound) (flat :free free)))))
-
 (defn- count-datoms
-  [db e node]
-  (unreduced (if (int? e)
-               (count-known-e-datoms db e node)
-               (count-node-datoms db node))))
+  [^DB db e {:keys [bound free] :as node}]
+  (let [e (when (int? e) e)
+        uncapped? (= :synopsis (:joins (hist/policy db)))]
+    (reduce
+      (fn [{:keys [mcount] :as node} [k i clause]]
+        (let [c (fast-clause-count db e clause (if uncapped? Long/MAX_VALUE (long mcount)))
+              c (if (zero? c) (zero-count-clause-size db e clause) c)]
+          (cond
+            (zero? c)          (reduced (assoc node :mcount 0))
+            (< c ^long mcount) (-> node
+                                   (assoc-in [k i :count] c)
+                                   (assoc :mcount c :mpath [k i]))
+            :else              (assoc-in node [k i :count] c))))
+      (assoc node :mcount Long/MAX_VALUE)
+      (let [flat (fn [k clauses]
+                   (map-indexed (fn [i clause] [k i clause]) clauses))]
+        (concat (flat :bound bound) (flat :free free))))))
 
 (defn- add-back-range
   [v {:keys [pred range]}]
@@ -259,7 +240,9 @@
    (let [node   (get nodes e)
          mcount (:mcount node)]
      (when (and (:mpath node) (not (zero? ^long mcount)))
-       (let [isteps (cond->> (init-steps db e node single? sample?
+       (let [{:keys [joins catalog]} (hist/policy db)
+             synopsis? (= joins :synopsis)
+             isteps (cond->> (init-steps db e node single? (and sample? (not synopsis?))
                                         materialized-vars)
                       (not sample?)
                       (mapv #(assoc % :deferred-projection? true)))]
@@ -267,9 +250,9 @@
            (qplan/->Plan isteps nil nil 0)
            (qplan/->Plan isteps
                       (estimate-base-cost node isteps)
-                      (if sample?
-                        (estimate-base-size mcount isteps)
-                        mcount)
+                      (cond synopsis? (hist/star-size catalog e node)
+                            sample? (estimate-base-size mcount isteps)
+                            :else mcount)
                       0)))))))
 
 (defn writing? [db] (l/writing? (.-lmdb ^Store (.-store ^DB db))))

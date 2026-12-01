@@ -17,6 +17,7 @@
    [datalevin.interface
     :refer [av-size populated?]]
    [datalevin.parser :as dp]
+   [datalevin.query.optimizer.histogram :as hist]
    [datalevin.query.optimizer.estimates
     :refer [estimate-link-cost estimate-round estimate-row-evaluation-cost
             n-costly-preds verified-non-empty-size]]
@@ -81,17 +82,20 @@
       0)))
 
 (defn ^:redef fast-clause-count
-  "Fast datom count for a clause, backed by the counted-index metadata.
+  "Estimate a base clause from counted-index metadata or the selected histogram.
   May be inaccurate; a zero result must be verified by
   `zero-count-clause-size` before it short-circuits planning (issue #371).
   ^:redef so tests can simulate counted-index metadata drift."
-  ^long [^DB db e {:keys [attr val range]} ^long mcount]
-  (let [store (.-store db)]
-    (cond
-      (int? e)    (db/-count db [e attr nil] mcount)
-      (some? val) (av-size store attr val)
-      range       (range-count db attr range mcount)
-      :else       (db/-count db [nil attr nil] mcount))))
+  ^long [^DB db e {:keys [attr val range] :as clause} ^long mcount]
+  (let [{:keys [base catalog]} (hist/policy db)
+        store (.-store db)]
+    (if (= base :histogram)
+      (hist/clause-count catalog e clause)
+      (cond
+        (int? e)    (db/-count db [e attr nil] mcount)
+        (some? val) (av-size store attr val)
+        range       (range-count db attr range mcount)
+        :else       (db/-count db [nil attr nil] mcount)))))
 
 (defn adjusted-scan-ratio
   ^double

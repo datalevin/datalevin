@@ -12,6 +12,7 @@
   (:require
    [datalevin.constants :as c]
    [datalevin.db :as db]
+   [datalevin.query.optimizer.histogram :as hist]
    [datalevin.query.optimizer.estimates
     :refer [count-init-follows count-init-follows-summary-cached
             count-or-join-follows estimate-hash-join-cost estimate-link-cost
@@ -81,7 +82,10 @@
                       (reduce
                         (fn ^double [^double d col]
                           (let [cardinality
-                                (long (db/-cardinality db (col-attr col)))]
+                                (let [{:keys [joins catalog]} (hist/policy db)]
+                                  (long (if (= joins :synopsis)
+                                          (:ndv (hist/column catalog (col-attr col)))
+                                          (db/-cardinality db (col-attr col)))))]
                             (* d (Math/sqrt
                                    (double (max 1 cardinality))))))
                         (double 1.0) extra-cols))]
@@ -295,6 +299,8 @@
 (defn- estimate-or-join-size
   [db sources rules ^ConcurrentHashMap ratios
    ^IdentityHashMap build-cache prev-plan link]
+  (when (= :synopsis (:joins (hist/policy db)))
+    (throw (ex-info "OR-join cardinality is outside the histogram baseline" {:link link})))
   (let [prev-size               (:size prev-plan)
         prev-steps              (:steps prev-plan)
         last-step               (peek prev-steps)
@@ -332,19 +338,23 @@
    new-base-plan]
   (let [prev-size (:size prev-plan)
         steps     (:steps new-base-plan)]
-    (case (:type link)
-      :ref     [nil (estimate-scan-v-size prev-size steps)]
-      :or-join (let [or-size (estimate-or-join-size db sources rules ratios
-                                                    build-cache prev-plan
-                                                    link)]
-                 ;; or-join doesn't have new-base-plan steps to merge
-                 [or-size or-size])
-      ;; :_ref and :val-eq
-      (let [e-size (estimate-link-size db link-e link ratios build-cache
-                                       prev-size prev-plan index)
-            result-size (estimate-scan-v-size e-size steps)]
-        [e-size (multi-key-result-size db link-e link prev-plan new-base-plan
-                                       result-size)]))))
+    (if (and (not= :or-join (:type link)) (= :synopsis (:joins (hist/policy db))))
+      (let [[raw n] (hist/join-sizes (:catalog (hist/policy db)) link-e link prev-size new-base-plan)]
+        [raw (if (= :ref (:type link)) n
+                 (multi-key-result-size db link-e link prev-plan new-base-plan n))])
+      (case (:type link)
+        :ref     [nil (estimate-scan-v-size prev-size steps)]
+        :or-join (let [or-size (estimate-or-join-size db sources rules ratios
+                                                      build-cache prev-plan
+                                                      link)]
+                   ;; or-join doesn't have new-base-plan steps to merge
+                   [or-size or-size])
+        ;; :_ref and :val-eq
+        (let [e-size (estimate-link-size db link-e link ratios build-cache
+                                         prev-size prev-plan index)
+              result-size (estimate-scan-v-size e-size steps)]
+          [e-size (multi-key-result-size db link-e link prev-plan new-base-plan
+                                         result-size)])))))
 
 (defn- estimate-e-plan-cost
   [prev-size e-size cur-steps]

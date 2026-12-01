@@ -1,0 +1,2 @@
+original PostgreSQL 18.6 (Homebrew) on aarch64-apple-darwin25.6.0, compiled by Apple clang version 21.0.0 (clang-2100.3.34.2), 64-bit b column stats (NDV, MCV count, hot key present, bounds) [['b', '3761', '100', 't', '101'], ['b', '-0.11149826', '256', 't', '1001']]
+swapped PostgreSQL 18.6 (Homebrew) on aarch64-apple-darwin25.6.0, compiled by Apple clang version 21.0.0 (clang-2100.3.34.2), 64-bit b column stats (NDV, MCV count, hot key present, bounds) [['b', '3761', '100', 't', '101'], ['b', '-0.11149826', '256', 't', '1001']]

@@ -1,0 +1,5 @@
+code,base,pg_base,base_actual,joined,pg_join,join_actual,root
+[de],9775,9721,9775,108531,107930,148132,:company-name/country-code
+[nl],2340,2279,2340,25981,25303,56410,:company-name/country-code
+[sm],8.31304347826087,23,1,100,255,2,:company-name/country-code
+[us],84843,84763,84843,941997,941108,1153798,:company-name/country-code
