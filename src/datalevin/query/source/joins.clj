@@ -59,13 +59,13 @@
                                                                      (mapcat contract/variables
                                                                              (filter #(= :pattern (:kind %)) (:clauses request)))))
                                                         (remove #(some #{(:source-symbol %)} (:aliases group)) requests))))
+                        index (envelope/captured-request-index! runtime request (:entries group))
                         token (rt/charge-copy! runtime (dissoc request :control))]
                     (rt/own! runtime #(control/release! token))
-                    (envelope/captured-request! runtime request (:entries group))
-                    [{:request request :group group
+                    [{:request request :index index :group group
                       :response (rt/with-context runtime {:source-symbol (:source-symbol leader) :region-id (:region-id leader)}
                                   (fn [runtime]
-                                    (envelope/capture-response! runtime request
+                                    (envelope/capture-indexed-response! runtime index
                                       (rt/invoke runtime :planning #(source/-plan-joins provider (:session group) request))
                                       (:consumption group))))}])
                   (finally (control/release! scratch)))) []))) groups))))

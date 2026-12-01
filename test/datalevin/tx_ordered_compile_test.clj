@@ -1,8 +1,11 @@
 (ns datalevin.tx-ordered-compile-test
   (:require [clojure.test :refer [deftest is]]
+            [datalevin.core :as d]
             [datalevin.db.tx.compile :as compile]
+            [datalevin.db.tx.template :as template]
             [datalevin.prepare :as prepare])
-  (:import [datalevin.db.tx.plan TxPlan]))
+  (:import [datalevin.db.tx.plan TxPlan]
+           [java.lang AutoCloseable]))
 
 (def context
   (prepare/->PrepareCtx
@@ -79,6 +82,60 @@
     (is (zero? (compile/flat-upsert-map-proof context (sorted-map :name "custom") false)))
     (is (zero? (compile/flat-upsert-map-proof context (array-map host "key") false)))
     (is (empty? @effects))))
+
+(deftest ordered-programs-capture-only-stable-late-identities
+  (let [ctx (assoc-in context [:rschema :db.unique/identity] #{:key})
+        input [[:db/add "holder" :friend "later"]
+               {:db/id "later" :key "one"}]
+        expected [["later" :key "one"]]]
+    (is (= expected (:late-upsert-candidates (compile/compile-tx ctx input))))
+    (let [p (template/parameter :key)
+          t (template/prepare-template ctx (assoc-in input [1 :key] p) nil)]
+      (is (= expected (:late-upsert-candidates
+                        (template/bind-template t [{:key "one"}])))))
+    (doseq [forms [(vec (reverse input))
+                   (conj input [:db/retract 1 :key "one"])
+                   (conj input [:db/add 1 :key "different"])
+                   (conj input [:db/add "another" :key "one"])
+                   (conj input [:db/add "later" :key "different"])]]
+      (is (nil? (:late-upsert-candidates (compile/compile-tx ctx forms)))))))
+
+(deftest preseeded-late-identities-match-the-ordered-retry-report
+  (let [schema {:key {:db/valueType :db.type/string :db/unique :db.unique/identity}
+                :alias {:db/valueType :db.type/string :db/unique :db.unique/identity}
+                :refs {:db/valueType :db.type/ref :db/cardinality :db.cardinality/many}}
+        prefix {:db/id "holder" :refs ["b" "new" "a"]}
+        forms [prefix {:db/id "a" :key "first"} {:db/id "b" :alias "first"}
+               {:db/id "new" :key "new"}]]
+    (doseq [wal? [false true]]
+      (let [opts {:wal? wal?}
+            seed [{:db/id 10 :key "first"} {:db/id 20 :alias "first"}]]
+        (with-open [^AutoCloseable baseline (d/create-conn nil schema opts)
+                    ^AutoCloseable compiled (d/create-conn nil schema opts)
+                    ^AutoCloseable prepared (d/create-conn nil schema opts)]
+          (doseq [conn [baseline compiled prepared]]
+            (d/transact! conn seed))
+          (let [select-report #(select-keys % [:tx-data :tempids])
+                retry-report (select-report (d/transact! baseline (seq forms)))
+                write (d/prepare-tx prepared forms)]
+            (is (= 10 (get-in retry-report [:tempids "a"])))
+            (is (= 20 (get-in retry-report [:tempids "b"])))
+            (is (= retry-report
+                   (select-report (d/transact! compiled forms))
+                   (select-report (write {}))))))))))
+
+(deftest late-upsert-preflight-sees-earlier-writes-in-the-same-transaction
+  (let [schema {:key {:db/valueType :db.type/string :db/unique :db.unique/identity}
+                :friend {:db/valueType :db.type/ref}}
+        forms [[:db/add "holder" :friend "later"]
+               [:db/add "later" :key "pending"]]]
+    (with-open [^AutoCloseable conn (d/create-conn nil schema {:wal? true})]
+      (d/with-transaction [tx conn]
+        (d/transact! tx [{:db/id 10 :key "pending"}])
+        (let [{:keys [tempids tx-data]} (d/transact! tx forms)]
+          (is (= 10 (get tempids "later")))
+          (is (= [[(get tempids "holder") :friend 10]]
+                 (mapv (juxt :e :a :v) tx-data))))))))
 
 (deftest ordered-source-updates-decline-derived-user-predicates-before-effects
   (let [calls (atom 0)

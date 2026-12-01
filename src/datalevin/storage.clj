@@ -2984,25 +2984,27 @@
         props  (if insert?
                  (or props (swap-attr store attr identity))
                  props)
-        vt     (idx/storage-type (.-lmdb store) props)]
+        vt     (idx/storage-type (.-lmdb store) props)
+        info   (object-array 7)]
     ;; Nonempty domain lists also serve as the enabled flags. They
     ;; share this cache's schema epoch; indexing modes remain live.
-    (object-array
-      [props
-       vt
-       (:db/aid props)
-       (when (:db/embedding props)
-         (embedding-attr-domains attr props))
-       (when (:db/fulltext props)
-         (vec
-           (distinct
-             (cond-> (or (seq (:db.fulltext/domains props))
-                         [c/default-domain])
-               (:db.fulltext/autoDomain props)
-               (conj (u/keyword->string attr))))))
-       (:db/noindex props)
-       (when (identical? vt :db.type/vec)
-         (conjv (:db.vec/domains props) (v/attr-domain attr)))])))
+    (aset info 0 props)
+    (aset info 1 vt)
+    (aset info 2 (:db/aid props))
+    (when (:db/embedding props)
+      (aset info 3 (embedding-attr-domains attr props)))
+    (when (:db/fulltext props)
+      (let [domains (seq (:db.fulltext/domains props))
+            auto?   (:db.fulltext/autoDomain props)]
+        (aset info 4
+              (if (or domains auto?)
+                (vec (distinct (cond-> (or domains [c/default-domain])
+                                 auto? (conj (u/keyword->string attr)))))
+                [c/default-domain]))))
+    (aset info 5 (:db/noindex props))
+    (when (identical? vt :db.type/vec)
+      (aset info 6 (conjv (:db.vec/domains props) (v/attr-domain attr))))
+    info))
 
 (defn- write-attr-info
   [^Store store ^objects cache attr value insert?]
@@ -3033,7 +3035,7 @@
   "Append a datom's writes and return the next giant ID."
   [^Store store ^Datom d ^FastList txs ^objects state
    ^objects ai embedding-plan embedding-work? candidate
-   ^ByteBuffer avg-bf max-gt utf8-context]
+   ^ByteBuffer avg-bf max-gt utf8-context enforce-unique?]
   (let [attr       (.-a d)
         e          (.-e d)
         v          (.-v d)
@@ -3074,7 +3076,7 @@
                     (or avg (b/indexable-bytes i avg-bf))
                     true
                     (boolean
-                      (and *enforce-blind-unique-inserts?*
+                      (and enforce-unique?
                            (:db/unique props)))
                     noindex?))
         (let [next-gt (if giant? (.advance-max-gt store) max-gt)]
@@ -3263,6 +3265,7 @@
    ;; executor once; generic giant, job, and metadata operations follow.
    (let [^WriteGroup group (current-write-group (.-lmdb store))
          store-schema (schema store)
+         enforce-unique? *enforce-blind-unique-inserts?*
          ;; Custom descriptors also depend on the current UDF registry and
          ;; native transaction. Keep their existing per-request cache scope.
          ^objects attr-cache (when (and group (not (cd/custom-schema? store-schema)))
@@ -3327,7 +3330,7 @@
                (if added?
                  (insert-datom store datom datom-txs state ai embedding-plan
                                embedding-work? candidate
-                               avg-bf max-gt utf8-context)
+                               avg-bf max-gt utf8-context enforce-unique?)
                  (do (delete-datom store datom datom-txs state ai
                                    embedding-work? candidate avg-bf utf8-context)
                      max-gt)))))
@@ -3360,7 +3363,7 @@
                                            changes)})
                            (group-by first ops)))
            tx-id (long (cond reserved-metadata (aget reserved-metadata 0)
-                             *enforce-blind-unique-inserts?* (inc (long (max-tx store)))
+                             enforce-unique? (inc (long (max-tx store)))
                              :else (.advance-max-tx store)))
            ;; Auto-created attributes can advance this store's schema version
            ;; while the datom plan is built. Never overwrite that newer version
@@ -3379,7 +3382,7 @@
                                        :created-ms modified-ms
                                        :updated-ms modified-ms)))))
        (if group
-         (when-not *enforce-blind-unique-inserts?*
+         (when-not enforce-unique?
            (let [^longs metadata (.-metadata group)]
              (aset metadata 0 tx-id)
              (aset metadata 1 modified-ms)))

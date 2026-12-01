@@ -181,14 +181,15 @@
                                                (concat (:requires operator)
                                                        (:columns operator)
                                                        (get-in operator [:step :scope-bindings :columns]))))) operators)
-                      requests (into []
+                      indexes (into []
                                      (keep (fn [entry]
                                              (when (and (:descriptor entry) (contains? sources (:symbol entry)))
                                                (let [context (:request (prepared-groups (:symbol entry)))
                                                      request (region/request! runtime (assoc r :required-vars needed) entry context available
                                                                 (get-in prepared [:planning :max-alternatives]))]
-                                                 (envelope/captured-request! runtime request entries))))) entries)]
-                  {:region r :inputs inputs :operators operators :requests requests})) live)
+                                                 (envelope/captured-request-index! runtime request entries))))) entries)]
+                  {:region r :inputs inputs :operators operators :requests (mapv :request indexes)
+                   :request-indexes (into {} (map (juxt (comp :source-symbol :request) identity)) indexes)})) live)
             ;; A deferred two-site placement can retain the ordinary plan after
             ;; inspecting real keys. Continue on the same authorized snapshots.
             groups (or (:acquired-groups compilation) (session/acquire! runtime prepared))
@@ -198,16 +199,17 @@
             ;; Capture every returned candidate before running any selection.
             responses
             (mapv
-              (fn [{:keys [requests] :as r}]
+              (fn [{:keys [requests request-indexes] :as r}]
                 (let [started (System/nanoTime)
                       regular
                       (mapv (fn [request]
                               (let [alias (:source-symbol request) group (by-alias alias)
+                                    index (request-indexes alias)
                                     entry (some #(when (= alias (:symbol %)) %) (:entries group))]
                                 (rt/with-context runtime {:source-symbol alias :region-id (:region-id request)}
                                   (fn [runtime]
-                                    {:request request :group group
-                                     :response (envelope/capture-response! runtime request
+                                    {:request request :index index :group group
+                                     :response (envelope/capture-indexed-response! runtime index
                                                  (rt/invoke runtime :planning
                                                    #(source/-plan-source (:source entry) (:session group) request))
                                                  (:consumption group))})))) requests)
@@ -215,14 +217,14 @@
                   (assoc r :responses responses :provider-planning-ns (- (System/nanoTime) started)))) regions)
             all-candidates (volatile! [])
             work
-            (mapv (fn [{:keys [region inputs operators requests responses provider-planning-ns]}]
+            (mapv (fn [{:keys [region inputs operators requests request-indexes responses provider-planning-ns]}]
                     (let [candidates
-                          (into [] (mapcat (fn [{:keys [request group response]}]
+                          (into [] (mapcat (fn [{:keys [index group response]}]
                                             (let [method (cursor/method runtime group ids)]
-                                              (access/candidates! runtime request (envelope/alternatives runtime response)
+                                              (access/indexed-candidates! runtime index (envelope/alternatives runtime response)
                                                                   (:consumption group) method)))) responses)]
                       (vswap! all-candidates into candidates)
-                      {:region region :inputs inputs :requests requests :candidates candidates
+                      {:region region :inputs inputs :requests requests :request-indexes request-indexes :candidates candidates
                        :operators operators :provider-planning-ns provider-planning-ns})) responses)
             schedules
             (mapv (fn [schedule w]
@@ -246,11 +248,12 @@
           (doseq [candidate @all-candidates :when (not (contains? selected (identity-key candidate)))]
             (access/release-discarded! candidate)))
         (doseq [{:keys [region responses]} responses
-                {:keys [request response]} responses]
+                {:keys [request index response]} responses]
           (envelope/select! runtime response
             (into [] (comp (filter #(identical? request (get-in % [:path :options :capture :request])))
                            (map #(get-in % [:path :options :alternative-id])) (distinct))
-                  (mapcat :plans (filter #(= (:region-id region) (:region-id %)) all-schedules)))))
+                  (mapcat :plans (filter #(= (:region-id region) (:region-id %)) all-schedules))))
+          (control/release! (:reservation index)))
         (reset! state :planned)
         (->Planned compilation groups schedules))
       (catch Throwable e (close-after-error! runtime close e)))))

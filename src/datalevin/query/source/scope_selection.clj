@@ -72,9 +72,7 @@
                             (when (empty? choices) (fail! :query-source/unsupported :planning))
                             (assoc (first choices) :scope-alternatives choices))
                           operator)) (:operators w))
-                    schedule (assoc (access/schedule! runtime id inputs (:requests w) (:candidates w) operators
-                                      (assoc planning :required-vars (get-in w [:region :required-vars])))
-                               :input-columns inputs)]
+                    schedule (access/schedule-work! runtime w inputs operators planning)]
                 (into [schedule]
                   (mapcat #(get-in % [:value :scope-plans])) (:operators schedule))))]
       (let [selected (if root (into {} (map (juxt :region-id identity))

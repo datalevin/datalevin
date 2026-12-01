@@ -89,10 +89,8 @@
               (let [chosen (into {} (map (juxt :id identity)) variants)
                     root-id (get-in root [:region :region-id])
                     bound-root (optional-schedule
-                                 #(assoc (access/schedule! runtime root-id [column] (:requests root) (:candidates root)
-                                           (mapv (fn [op] (get chosen (:id op) op)) (:operators root))
-                                           (assoc planning :required-vars (get-in root [:region :required-vars])))
-                                    :input-columns [column]))
+                                 #(access/schedule-work! runtime root [column]
+                                    (mapv (fn [op] (get chosen (:id op) op)) (:operators root)) planning))
                     schedules (when bound-root
                                 (let [selected (reduce (fn [m op]
                                                          (reduce #(assoc %1 (:region-id %2) %2) m (:scope-plans op)))

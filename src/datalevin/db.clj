@@ -1244,12 +1244,10 @@
 
 (defn- mark-simulated-tx-cache!
   [report]
-  (let [db (:db-after report) schema (schema (:store db))]
-    ;; Reuse the resolver's last-transition rules, including supplied stamps.
-    ;; A simulation never publishes into the enclosing writer's pending index.
-    (binding [txcommon/*batch-prepare* nil]
-      (doseq [^Datom datom (:tx-data report)]
-        (txcommon/stage-batch-datom! db datom (schema (.-a datom))))))
+  ;; Reuse the resolver's last-transition rules, including supplied stamps.
+  ;; Keep simulated writes in the report's own indexes.
+  (binding [txcommon/*batch-prepare* nil]
+    (txcommon/stage-batch-datoms! (:db-after report) (:tx-data report) nil))
   report)
 
 (defn- committed-client-op-response
@@ -1588,6 +1586,23 @@
           (dissoc decision :binding)))
     decision))
 
+(defn- stamp-blind-inserts
+  [db prepared tx-meta]
+  (let [report (txexec/execute-blind-inserts
+                 (->TxReport db db [] {} tx-meta) (:entries prepared)
+                 (:auto-entity-time? prepared))]
+    (when *tx-compiler-observer*
+      (*tx-compiler-observer* :execute-blind prepared))
+    report))
+
+(defn ^:no-doc stamp-direct-blind-insert
+  "Validate once on the active writer before probing for unique owners.
+  Fused inserts enforce ownership during the native write."
+  [db prepared tx-meta fused?]
+  (when (and (blind-local-tx-valid? db prepared)
+             (or fused? (nil? (txexec/first-blind-owner db (:unique-avs prepared)))))
+    (stamp-blind-inserts db prepared tx-meta)))
+
 (defn ^:no-doc stamp-prepared-request
   "Execute shared scalar/blind/patch operands against the current writer snapshot.
   Bound scalar operands retain epoch and entity-binding checks. Request adapters
@@ -1607,12 +1622,7 @@
 
     :blind
     (when (blind-local-tx-valid? db prepared)
-      (let [report (txexec/execute-blind-inserts
-                     (->TxReport db db [] {} tx-meta) (:entries prepared)
-                     (:auto-entity-time? prepared))]
-        (when *tx-compiler-observer*
-          (*tx-compiler-observer* :execute-blind prepared))
-        report))
+      (stamp-blind-inserts db prepared tx-meta))
     :patch
     (when (and (identical? (:schema (:ctx prepared)) (schema (:store db)))
                (identical? (:opts (:ctx prepared)) (opts (:store db))))

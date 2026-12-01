@@ -305,22 +305,38 @@
         (observe-local-wal-tx-path! :blind-insert)
         report)
       (when *local-wal-identity-upsert?*
-        (when-let [[report upsert?]
-                   (local/direct-identity-transact! conn prepared tx-meta)]
-          (observe-local-wal-tx-path! (if upsert?
-                                        :identity-upsert
-                                        :blind-insert))
-          report))))
+        (try-direct-local-identity-transact! conn prepared tx-meta))))
 
 (declare transact-local-in-native-txn!)
 
+(defn- single-identity-entity?
+  "Check whether one map names an identity attribute and warrants allowing a
+   small unique request into blind preparation."
+  [^DB db tx-data]
+  (let [entities (seq tx-data)
+        entity   (first entities)]
+    (and entities
+         (nil? (next entities))
+         (map? entity)
+         (boolean (some #(db/-is-attr? db % :db.unique/identity)
+                        (keys entity))))))
+
 (defn- maybe-direct-local-blind-transact!
   [conn tx-data tx-meta kind]
-  (when-let [prepared (local/prepare-classified-blind-tx
-                        @conn tx-data false false)]
-    (if (#{:mixed :ordered} (:strategy prepared))
-      (transact-local-in-native-txn! conn tx-data tx-meta kind prepared)
-      (try-direct-local-blind-transact! conn prepared tx-meta))))
+  (let [database            @conn
+        identity-candidate? (and *local-wal-identity-upsert?*
+                                 (single-identity-entity? database tx-data))]
+    (when-let [prepared (local/prepare-classified-blind-tx
+                          database tx-data identity-candidate? false)]
+      (cond
+        (#{:mixed :ordered} (:strategy prepared))
+        (transact-local-in-native-txn! conn tx-data tx-meta kind prepared)
+
+        (and identity-candidate? (:identity-upsert-av prepared))
+        (try-direct-local-identity-transact! conn prepared tx-meta)
+
+        :else
+        (try-direct-local-blind-transact! conn prepared tx-meta)))))
 
 (defn- maybe-direct-local-scalar-update!
   [conn tx-data tx-meta]
@@ -357,34 +373,6 @@
         (try-direct-local-blind-transact! conn prepared tx-meta)))
     nil))
 
-(defn- single-identity-entity?
-  "Cheap gate for the single-entity identity-upsert specialization: exactly one
-   map entity naming a unique-identity attribute. Avoids blind preparation on
-   the common write shapes that cannot use the specialization."
-  [^DB db tx-data]
-  (let [entities (seq tx-data)
-        entity   (first entities)]
-    (and entities
-         (nil? (next entities))
-         (map? entity)
-         (boolean (some #(db/-is-attr? db % :db.unique/identity)
-                        (keys entity))))))
-
-(defn- maybe-direct-local-identity-transact!
-  "Try the simple single-entity identity-upsert fast path for a store that is
-   not on the WAL direct path. Returns the transaction report, or nil so the
-   caller can continue with general resolution."
-  [conn tx-data tx-meta]
-  (when (and *local-wal-identity-upsert?*
-             (single-identity-entity? @conn tx-data))
-    (when-let [prepared (local/prepare-classified-blind-tx @conn tx-data true false)]
-      (when (:identity-upsert-av prepared)
-        (when-let [[report upsert?]
-                   (local/direct-identity-transact! conn prepared tx-meta)]
-          (observe-local-wal-tx-path!
-            (if upsert? :identity-upsert :blind-insert))
-          report)))))
-
 (defn- prepared-local-wal-transact!
   [conn tx-data tx-meta request-shape]
   (let [report (direct-local-transact! conn tx-data tx-meta request-shape)]
@@ -407,11 +395,8 @@
                 (transact-local-in-native-txn! conn tx-data tx-meta shape prepared))
 
               :blind
-              (cond
-                (and *local-wal-identity-upsert?* (:identity-upsert-av prepared))
+              (if (and *local-wal-identity-upsert?* (:identity-upsert-av prepared))
                 (try-direct-local-identity-transact! conn prepared tx-meta)
-
-                (not identity-only?)
                 (try-direct-local-blind-transact! conn prepared tx-meta))
               nil)
             (let [fallback (if (txcompile/family-decline? prepared) prepared decision)
@@ -527,11 +512,7 @@
        direct?
        (let [kind (or kind request-shape)]
          (or (case kind
-               :blind
-               (if (and *local-wal-identity-upsert?*
-                        (single-identity-entity? @conn tx-data))
-                 (maybe-direct-local-identity-transact! conn tx-data tx-meta)
-                 (maybe-direct-local-blind-transact! conn tx-data tx-meta kind))
+               :blind (maybe-direct-local-blind-transact! conn tx-data tx-meta kind)
                (:scalar :scalar-operations :scalar-aliases)
                (maybe-direct-local-scalar-update! conn tx-data tx-meta)
                (:mixed :explicit-additions)
@@ -800,17 +781,17 @@
                (transact-embedded-group!
                  g conn tx-data tx-meta kind outcome request-shape)
                (do
-                 (let [store (.-store ^DB @conn)
-                       opts
-                       (when (and (instance? Store store)
-                                  (not (l/writing? (.-lmdb ^Store store)))
-                                  (not (local/holds-store-write-lock?
-                                         store)))
-                         (l/read-env-opts (.-lmdb ^Store store)))]
-                   (observe-embedded-path!
-                     (when (:wal? opts)
-                       (:wal-durability-profile opts))
-                     false))
+                 (when (fn? *txlog-sync-path-observer*)
+                   (let [store (.-store ^DB @conn)
+                         opts
+                         (when (and (instance? Store store)
+                                    (not (l/writing? (.-lmdb ^Store store)))
+                                    (not (local/holds-store-write-lock? store)))
+                           (l/read-env-opts (.-lmdb ^Store store)))]
+                     (observe-embedded-path!
+                       (when (:wal? opts)
+                         (:wal-durability-profile opts))
+                       false)))
                  (run-transact-now!
                    conn tx-data tx-meta kind outcome request-shape))))))))))
 

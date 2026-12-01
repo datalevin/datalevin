@@ -9,12 +9,6 @@
             [datalevin.query.source.permissions :as permissions]
             [datalevin.query.source.runtime :as rt]))
 
-(defn- schedule! [runtime work inputs operators planning]
-  (assoc (access/schedule! runtime (get-in work [:region :region-id]) inputs
-           (:requests work) (:candidates work) operators
-           (assoc planning :required-vars (get-in work [:region :required-vars])))
-    :input-columns inputs))
-
 (defn- branch-model [runtime schedule planning]
   (when (= 1 (count (:plans schedule)))
     (access/repeatable-estimate runtime (first (:plans schedule)) planning)))
@@ -54,7 +48,7 @@
                             (fn []
                             (mapv (fn [{:keys [region-id inputs]}]
                                     (let [work (by-id region-id)]
-                                      (schedule! runtime work inputs (:operators work) planning))) (:branches interface))))
+                                      (access/schedule-work! runtime work inputs (:operators work) planning))) (:branches interface))))
                           models (when schedules (mapv #(branch-model runtime % planning) schedules))]
                       (when (and (seq models) (every? #(and % (:dependent? %)) models))
                         (let [variant (access/core-operator! runtime (:region-id operator) (:id operator)
@@ -134,7 +128,7 @@
   [runtime work planning context]
   (let [base (into {} (map (fn [w]
                             [(get-in w [:region :region-id])
-                             (schedule! runtime w (:inputs w) (:operators w) planning)])) work)
+                             (access/schedule-work! runtime w (:inputs w) (:operators w) planning)])) work)
         root (some #(when (empty? (get-in % [:region :path])) %) work)
         operators (:operators root)
         conditional (filterv #(or (get-in % [:step :conditional-union])
@@ -177,7 +171,7 @@
                           (every? modeled-operator? decorated))
             candidate (when (or original-cost recover?)
                         (optional-schedule!
-                          #(schedule! runtime root (:inputs root) comparison-operators
+                          #(access/schedule-work! runtime root (:inputs root) comparison-operators
                              (cond-> planning recover? (assoc :seed-unpriced-unions? true)))))
             candidate-cost (:join-cost candidate)
             rank (cost-key original-cost candidate-cost)

@@ -19,7 +19,7 @@
    [datalevin.prepare :as prepare])
   (:import
    [datalevin.datom Datom]
-   [datalevin.db.tx.plan AttrInfo BlindEntity BlindSource BlindTemplate
+   [datalevin.db.tx.plan AttrInfo BlindEntity BlindSource BlindTemplate BoundMap BoundOperation
     MixedInsert MixedOperands MixedUpdate ScalarEntityRead ScalarSequence]
    [datalevin.utl QueryKey$EquivSet QueryKey$KeySet]
    [clojure.lang MapEntry]
@@ -76,17 +76,16 @@
     :db.type/string :db.type/symbol :db.type/uuid})
 
 (defn- blind-attr-supported?
-  [attr props tuple-source-attrs allow-unique?]
+  [attr props tuple-source-attrs]
   (and props
        (keyword? attr)
-       (not (contains? #{:db/id :db/created-at :db/updated-at} attr))
        (not= "db" (namespace attr))
        (not (plan/reverse-ref-attr? attr))
-       (or (nil? (:db/unique props))
-           (and (or (identical? (:db/unique props) :db.unique/value)
-                    (and allow-unique?
-                         (identical? (:db/unique props) :db.unique/identity)))
-                (contains? blind-unique-types (:db/valueType props))))
+       (case (:db/unique props)
+         nil true
+         (:db.unique/value :db.unique/identity)
+         (contains? blind-unique-types (:db/valueType props))
+         false)
        (not (:db.attr/preds props))
        (not (identical? :db.type/tuple (:db/valueType props)))
        (not (contains? props :db/tupleAttrs))
@@ -119,7 +118,7 @@
                     (nil? (:db/unique props)) (not (:db/tupleAttrs props))
                     (not source-tuples)))
       (some? vt)
-      (when (blind-attr-supported? attr props sources true)
+      (when (blind-attr-supported? attr props sources)
         (bit-or (if (:db/unique props) 1 0)
                 (if (identical? :db.cardinality/many (:db/cardinality props))
                   2
@@ -2838,6 +2837,116 @@
                  (or (not (literal-many-values? value))
                      (not-any? map? value))))) entity)))
 
+(defn- upsert-prefix-id?
+  [value]
+  (or (string? value) (and (instance? Long value) (not (zero? (long value))))))
+
+(defn- note-upsert-reference!
+  [^HashSet used value]
+  (when (upsert-prefix-id? value)
+    (when-let [id (literal-tempid-key value)] (.add used id))
+    true))
+
+(defn- upsert-prefix-value?
+  [ctx infos ^HashSet used props value]
+  (let [vt (:db/valueType props)]
+    (cond
+      (identical? vt :db.type/ref)
+      (note-upsert-reference! used value)
+
+      (ordered-tuple-props? props)
+      (and (ordered-tuple-value? ctx infos props value)
+           (every? (fn [[type v]]
+                     (or (nil? v) (not= type :db.type/ref)
+                         (note-upsert-reference! used v)))
+                   (map vector (ordered-tuple-types ctx infos props (count value))
+                        value)))
+
+      :else
+      (and vt (inert-scalar-value? value)
+           (canonical-scalar-value? true vt value)))))
+
+(defn late-upsert-candidates
+  "Prove which tempids can reuse snapshot identity owners before execution.
+  Each tempid declares at most one identity and each identity value is
+  declared once. With no other identity writes, snapshot owners stay fixed
+  and no declaration can alias a provisional ID."
+  [ctx infos forms]
+  (let [rschema (:rschema ctx)
+        idents  (:db.unique/identity rschema)]
+    (when (and (not (:auto-entity-time? (:opts ctx)))
+               (some #(not= "db" (namespace %)) idents))
+      (let [used       (HashSet.)
+            declared   (HashSet.)
+            values     (HashSet.)
+            candidates (ArrayList.)
+            extended?  (volatile! (boolean (seq (:db.type/tuple rschema))))
+            field?
+            (fn [tempid a v entity-map? late?]
+              (when-let [props (when (keyword? a) ((:schema ctx) a))]
+                (when (and (not= "db" (namespace a))
+                           (not (plan/reverse-ref-attr? a))
+                           (not (:db.attr/preds props))
+                           (not (:db/tupleAttrs props))
+                           (not (get (:db/attrTuples rschema) a)))
+                  (case (:db/unique props)
+                    :db.unique/value false
+                    :db.unique/identity
+                    (when (and tempid
+                               (not= :db.cardinality/many (:db/cardinality props))
+                               (contains? #{:db.type/string :db.type/long
+                                            :db.type/keyword :db.type/uuid}
+                                          (:db/valueType props))
+                               (canonical-scalar-value? true (:db/valueType props) v)
+                               (.add declared tempid)
+                               (.add values [a v]))
+                      (when late?
+                        (.add candidates [tempid a v]))
+                      true)
+                    (if (and entity-map?
+                             (identical? clojure.lang.PersistentVector (class v))
+                             (= :db.cardinality/many (:db/cardinality props)))
+                      (do (vreset! extended? true)
+                          (every? #(upsert-prefix-value? ctx infos used props %) v))
+                      (upsert-prefix-value? ctx infos used props v))))))
+            form?
+            (fn [form]
+              (let [form (if (instance? BoundMap form) (.-data ^BoundMap form) form)]
+                (cond
+                  (plain-map? form)
+                  (let [e (:db/id form)
+                        tempid (when (upsert-prefix-id? e) (literal-tempid-key e))
+                        late? (and tempid (.contains used tempid))]
+                    (when (and (nil? (meta form))
+                               (or (not (contains? form :db/id))
+                                   (upsert-prefix-id? e))
+                               (reduce-kv (fn [_ a v]
+                                            (if (or (identical? a :db/id)
+                                                    (field? tempid a v true late?))
+                                              true (reduced false)))
+                                          true form))
+                      (when tempid (.add used tempid))
+                      true))
+
+                  (and (or (instance? BoundOperation form)
+                           (identical? clojure.lang.PersistentVector (class form)))
+                       (nil? (meta form)) (= 4 (count form))
+                       (identical? :db/add (nth form 0)))
+                  (let [e (nth form 1)]
+                    (when (upsert-prefix-id? e)
+                      (let [tempid (literal-tempid-key e)]
+                        (when (field? tempid (nth form 2) (nth form 3) false
+                                      (and tempid (.contains used tempid)))
+                          (vreset! extended? true)
+                          (when tempid (.add used tempid))
+                          true))))
+
+                  :else false)))]
+        ;; Keep the existing single-identity flat-map operator for its
+        ;; original workload. This proof extends it to ordered additions.
+        (when (and (every? form? forms) @extended? (not (.isEmpty candidates)))
+          (vec candidates))))))
+
 (defn- ordered-independent-prefix
   "Select a bounded, existing-EID scalar prefix. These operands cannot be a
   future value-tempid target, queue tuples or require redundant-add evidence."
@@ -2896,7 +3005,9 @@
                         :ordered forms)]
       (case shape
         :ordered (merge (plan/->TxPlan ctx :ordered forms nil)
-                        (ordered-independent-prefix ctx infos forms))
+                        (ordered-independent-prefix ctx infos forms)
+                        (when-let [candidates (late-upsert-candidates ctx infos forms)]
+                          {:late-upsert-candidates candidates}))
         :dynamic-non-ordinary (compile-program ctx forms shape)
         nil))))
 

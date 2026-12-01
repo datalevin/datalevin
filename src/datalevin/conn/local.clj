@@ -99,41 +99,35 @@
   (locking conn
     (let [db    ^DB (deref conn)
           store ^Store (.-store db)]
-      (when (db/blind-local-tx-valid? db prepared)
-        (try
-          (let [kv             (.-lmdb store)
-                prepared-store (volatile! nil)
-                result
-                (l/with-transaction-kv [kv1 kv]
-                  (let [store1 (s/transfer store kv1)
-                        db1    (db/refresh-writer-counters (db/transfer db store1))
-                        fused? (boolean (:fuse-unique-inserts? prepared))]
-                    (when (and (db/blind-local-tx-valid? db1 prepared)
-                               (or fused?
-                                   (db/blind-local-tx-unique-values-absent?
-                                     db1 prepared)))
-                      (vreset! prepared-store store1)
-                      (let [report (db/stamp-prepared-request
-                                     db1 prepared tx-meta)]
-                        (binding [s/*enforce-blind-unique-inserts?* fused?
-                                  c/*ordered-datom-writes?*         true]
-                          (db/commit-prepared-tx-data!
-                            db1 (:tx-data report) report))
-                        report))))]
-            (when result
-              (let [report    result
-                    new-store ^Store (s/transfer
-                                       ^Store @prepared-store kv)
-                    new-db    (-> (:db-after report)
-                                  (db/transfer new-store)
-                                  (db/carry-runtime-opts db)
-                                  (db/adopt-current-db!))]
-                (reset! conn new-db)
-                (assoc report :db-after @conn))))
-          (catch clojure.lang.ExceptionInfo e
-            (if (l/blind-unique-collision? e)
-              nil
-              (throw e))))))))
+      (try
+        (let [kv             (.-lmdb store)
+              prepared-store (volatile! nil)
+              result
+              (l/with-transaction-kv [kv1 kv]
+                (let [store1 (s/transfer store kv1)
+                      db1    (db/refresh-writer-counters (db/transfer db store1))
+                      fused? (boolean (:fuse-unique-inserts? prepared))]
+                  (when-let [report (db/stamp-direct-blind-insert
+                                      db1 prepared tx-meta fused?)]
+                    (vreset! prepared-store store1)
+                    (binding [s/*enforce-blind-unique-inserts?* fused?
+                              c/*ordered-datom-writes?*         true]
+                      (db/commit-prepared-tx-data!
+                        db1 (:tx-data report) report))
+                    report)))]
+          (when result
+            (let [report    result
+                  new-store ^Store (s/transfer ^Store @prepared-store kv)
+                  new-db    (-> (:db-after report)
+                                (db/transfer new-store)
+                                (db/carry-runtime-opts db)
+                                (db/adopt-current-db!))]
+              (reset! conn new-db)
+              (assoc report :db-after @conn))))
+        (catch clojure.lang.ExceptionInfo e
+          (if (l/blind-unique-collision? e)
+            nil
+            (throw e)))))))
 
 (defn direct-identity-transact!
   [conn prepared tx-meta]
@@ -253,8 +247,7 @@
       ;; Simple requests build the hash view at the next request boundary.
       ;; General bodies materialize before running and retain sorted indexes.
       (when (txcommon/retain-pending-index? preparation)
-        (doseq [datom (:tx-data report)]
-          (txcommon/stage-batch-datom! (:db-after report) datom))))
+        (txcommon/stage-batch-datoms! (:db-after report) (:tx-data report) preparation)))
     (if (and preparation
              (not fused?)
              (not s/*enforce-blind-unique-inserts?*)
@@ -268,8 +261,7 @@
     ;; Publish resolver state only after conditional native inserts succeed.
     (when (and preparation fused?)
       (if (txcommon/retain-pending-index? preparation)
-        (doseq [datom (:tx-data report)]
-          (txcommon/stage-batch-datom! (:db-after report) datom))
+        (txcommon/stage-batch-datoms! (:db-after report) (:tx-data report) preparation)
         ;; The eager conditional put also drained preceding frozen writes.
         ;; Subsequent simple requests can read LMDB without rebuilding hashes.
         (txcommon/discard-scalar-pending! preparation)))

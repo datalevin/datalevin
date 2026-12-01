@@ -1,6 +1,7 @@
 (ns datalevin.tx-compiler-route-test
   (:require [clojure.java.io :as io]
             [clojure.test :refer [deftest is use-fixtures]]
+            [datalevin.conn :as conn]
             [datalevin.core :as d]
             [datalevin.datom :as datom]
             [datalevin.db :as db]
@@ -36,6 +37,33 @@
           plan (db/prepare-classified-blind-request @cn forms {})]
       (is (= :blind (:strategy plan)))
       (is (not (::db/bound-operands? plan))))))
+
+(deftest direct-non-wal-reuses-blind-operands-with-multiple-identities
+  (let [schema {:key {:db/valueType :db.type/string :db/unique :db.unique/identity}
+                :other-key {:db/valueType :db.type/string :db/unique :db.unique/identity}
+                :value {:db/valueType :db.type/string}}]
+    (doseq [transact! [#'conn/-transact! d/transact!]]
+      (with-open [^java.lang.AutoCloseable cn
+                  (d/create-conn nil schema
+                    {:wal? false :validate-data? false
+                     :background-sampling? false :snapshot-scheduler? false})]
+        (let [corrections (atom 0)
+              value (proxy [Object] []
+                      (toString [] (swap! corrections inc) "inserted"))
+              forms [{:db/id "new" :key "key" :other-key "other" :value value}]
+              paths (atom [])
+              tx-meta {:source :direct-blind}
+              report (binding [conn/*local-wal-tx-path-observer* #(swap! paths conj %)]
+                       (transact! cn forms tx-meta))
+              eid (get (:tempids report) "new")]
+          (is (= [:blind-insert] @paths))
+          (is (= 1 @corrections))
+          (is (= tx-meta (:tx-meta report)))
+          (is (= #{eid} (set (map :e (:tx-data report)))))
+          (is (= "inserted" (:value (d/entity @cn [:key "key"]))))
+          (d/transact! cn [{:key "key" :other-key "other" :value "updated"}])
+          (is (= {:db/id eid :value "updated"}
+                 (d/pull @cn [:db/id :value] [:other-key "other"]))))))))
 
 (deftest automatic-scalar-maps-check-each-batch-against-the-current-writer-floor
   (with-open [cn (d/create-conn nil {:value {:db/valueType :db.type/long}}

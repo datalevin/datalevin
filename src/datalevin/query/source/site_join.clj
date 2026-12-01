@@ -28,17 +28,60 @@
       (when (and op v (= 2 (count args)) (every? some? args))
         {:variable v :operator op :args args}))))
 
-(defn- part [group patterns predicates calcs]
-  (let [aliases (set (:aliases group)) ps (filterv #(aliases (:source-symbol %)) patterns)
-        types (contract/variable-types (:entries group) ps)
-        vars (set (keys types))
-        derived (reduce (fn [xs calc]
-                          (if (every? (fn [[tag x]] (or (= tag :const) ((into vars (map :variable xs)) x))) (:args calc))
-                            (conj xs calc) xs)) [] calcs)]
-    (when (and (seq ps) (every? #(= 1 (count %)) (vals types)))
-      {:group group :vars (into vars (map :variable derived)) :patterns ps :calculations derived
-       :types (into (update-vals types first) (map #(vector (:variable %) :bigdec)) derived)
-       :filters (filterv #(set/subset? (contract/variables %) vars) predicates)})))
+(defn- part [group patterns]
+  (let [aliases (set (:aliases group))
+        ps (filterv #(aliases (:source-symbol %)) patterns)]
+    (when (seq ps)
+      (let [types (contract/variable-types (:entries group) ps)]
+        (when (every? #(= 1 (count %)) (vals types))
+          {:group group :patterns ps :types (update-vals types first)
+           :vars (set (keys types)) :filters [] :calculations []})))))
+
+(defn- join-key-type [a b k native]
+  (let [t (get (:types a) k)]
+    (when (= t (get (:types b) k))
+      (cond
+        (#{:long :string} t) t
+        (and (seq native) (= :custom (:kind t)) (= [:long] (get-in t [:parameters :key-types]))
+             (every? #(true? (get-in % [:descriptor :datalevin.query.source/integer-reference-key?]))
+                     (concat (get-in a [:group :entries]) (get-in b [:group :entries]))))
+        :long))))
+
+(defn- place-predicate [[a b] pred]
+  (let [vars (contract/variables pred)
+        left? (set/subset? vars (:vars a))
+        right? (set/subset? vars (:vars b))]
+    (if (or left? right?)
+      [(cond-> a left? (update :filters conj pred))
+       (cond-> b right? (update :filters conj pred))]
+      (reduced nil))))
+
+(defn- place-calculation [[a b :as parts] {:keys [variable] :as calc}]
+  ;; Every output must be fresh and belong to exactly one site. An output
+  ;; produced on both sides would introduce another join key.
+  (let [inputs (contract/variables calc)
+        left? (set/subset? inputs (:vars a))
+        right? (set/subset? inputs (:vars b))]
+    (if (or ((:vars a) variable) ((:vars b) variable) (= left? right?))
+      (reduced nil)
+      (let [i (if left? 0 1)]
+        (assoc parts i (-> (parts i)
+                           (update :vars conj variable)
+                           (assoc-in [:types variable] :bigdec)
+                           (update :calculations conj calc)))))))
+
+(defn- place-clauses [root [a b :as parts] allow-calcs?]
+  (if-let [nodes (seq (:core-clauses root))]
+    (let [preds (region/predicate-clauses root (set/union (:vars a) (:vars b)))
+          remaining (- (count nodes) (count preds))]
+      (when (or (zero? remaining) allow-calcs?)
+        (when-let [filtered (reduce place-predicate parts preds)]
+          (if (zero? remaining)
+            filtered
+            (let [calcs (into [] (keep #(calculation (:node %))) nodes)]
+              (when (= remaining (count calcs))
+                (reduce place-calculation filtered calcs)))))))
+    parts))
 
 (defn- connected-patterns? [patterns]
   (let [domains (map contract/variables patterns)]
@@ -48,64 +91,73 @@
             (and (seq linked)
                  (recur (reduce set/union known linked) (remove (set linked) remaining))))))))
 
-(defn- layout [compiled groups native]
-  (let [parsed (:parsed compiled) root (first (:regions compiled))
-        ps (mapv #(assoc (:clause %) :source-symbol (:source-symbol %)) (:patterns root))
-        nodes (mapv :node (:core-clauses root))
-        preds (region/predicate-clauses root (into #{} (mapcat contract/variables) ps))
-        calcs (into [] (keep calculation) nodes)
-        parts (mapv #(part % ps preds calcs) groups)
-        [a b] parts boundary (set/intersection (:vars a) (:vars b)) k (first boundary)
-        find (mapv relational/projection (parser/find-elements (:qfind parsed)))
-        vars (set (map :variable find)) with (set (map :symbol (:qwith parsed)))
-        aggregates (filter #(= :aggregate (:kind %)) find) agg (first aggregates)
+(defn- native-driver [[a b :as parts] k vars native]
+  (let [sources (map :source (vals native))
+        owns? (fn [{:keys [group] :as p}]
+                (and (set/subset? vars (:vars p)) (every? (set (:aliases group)) sources)))]
+    (when-some [i (cond (owns? a) 1 (owns? b) 0)]
+      (let [p (parts i)]
+        (when (and (< 1 (count (get-in p [:group :entries]))) (seq (:filters p))
+                   (not-any? #((contract/variables %) k) (mapcat :filters parts))
+                   (every? #(connected-patterns? (:patterns %)) parts))
+          i)))))
+
+(defn- sum-owner [parts k find with v]
+  (let [owner (some #(when (= :bigdec (get (:types %) v)) %) parts)
+        grouped (into #{} (comp (filter #(= :variable (:kind %))) (map :variable)) find)]
+    (when (and owner (grouped k) (not (grouped v)) (set/subset? with (:vars owner))
+               (not-any? #(and (not= % k) ((:vars owner) %)) grouped))
+      owner)))
+
+(defn- projected-part [p k wanted reference-key reduction with]
+  (let [exports (vec (sort (set/intersection wanted (:vars p))))
+        elements (mapv (fn [v] (if (= v (:variable reduction)) reduction
+                                   {:variable v :kind :variable})) exports)]
+    (assoc p :reference-key reference-key :exports exports :find elements
+           :with (if reduction (vec (sort with)) [])
+           :existence? (and (nil? reduction) (= [k] exports)))))
+
+(defn- project-layout [root parts k type find with native]
+  (let [vars (into #{} (map :variable) find)
+        aggregates (filter #(= :aggregate (:kind %)) find)
+        agg (first aggregates)
         sum? (= :sum (:operator agg))
-        grouped (into #{} (comp (filter #(= :variable (:kind %))) (map :variable)) find)
-        owner (some #(when (contains? (:vars %) (:variable agg)) %) parts)
-        native? (seq native)
-        key-type (get-in a [:types k])
-        reference? (and (= :custom (:kind key-type)) (= [:long] (get-in key-type [:parameters :key-types]))
-                        (every? #(true? (get-in % [:descriptor :datalevin.query.source/integer-reference-key?]))
-                                (mapcat :entries groups)))
-        native-owner (when native?
-                       (some (fn [p] (when (and (set/subset? vars (:vars p))
-                                                (every? (set (get-in p [:group :aliases])) (map :source (vals native)))) p)) parts))
-        all (set/union (:vars a) (:vars b))]
-    (when (and (every? some? parts) (= 1 (count boundary))
-               (or (#{:long :string} key-type) (and native? reference?)) (= ((:types a) k) ((:types b) k))
-               (= (+ (count preds) (count calcs)) (count nodes))
-               (= (set preds) (into #{} (mapcat :filters) parts))
-               (= (count calcs) (count (set (map :variable calcs))))
-               (empty? (set/intersection (set (map :variable calcs)) (into #{} (mapcat contract/variables) ps)))
-               (= (set calcs) (into #{} (mapcat :calculations) parts))
-               (every? some? find) (set/subset? (into vars with) all)
-               (if native?
-                 (and native-owner (= vars (set (keys native))) (empty? with)
-                      (every? #(connected-patterns? (:patterns %)) parts)
-                      (= (count find) (count aggregates)) (every? #(#{:min :max} (:operator %)) find)
-                      (not (vars k)) (empty? calcs)
-                      (every? #(not ((contract/variables %) k)) preds)
-                      (some #(and (not= % native-owner) (< 1 (count (get-in % [:group :entries])))
-                                  (seq (:filters %))) parts))
-                 (or (empty? aggregates)
-                   (and (= 1 (count aggregates))
-                        (or (= :count-distinct (:operator agg))
-                            (and sum? (not (grouped (:variable agg))) (grouped k) (not= k (:variable agg))
-                                 (= :bigdec (get-in owner [:types (:variable agg)]))
-                                 (set/subset? with (:vars owner))
-                                 (empty? (set/intersection grouped (disj (:vars owner) k))))))))
-               (or sum? (empty? calcs)))
-      (let [wanted (conj (if sum? vars (set/union vars with)) k)]
-        {:key k :type (if reference? :long key-type) :sum? sum? :native? (boolean native?)
-         :driver-index (when native? (if (= a native-owner) 1 0))
-         :next-id (inc (long (reduce max -1 (map :id (concat ps preds)))))
-         :parts (mapv (fn [p]
-                        (let [exports (vec (sort (set/intersection wanted (:vars p))))
-                              reduction? (and sum? (= p owner))
-                              elements (mapv (fn [v] (if (and reduction? (= v (:variable agg))) agg
-                                                       {:variable v :kind :variable})) exports)]
-                          (assoc p :reference-key (when reference? k) :exports exports :find elements :with (if reduction? (vec (sort with)) [])
-                                 :existence? (and (= [k] exports) (not reduction?))))) parts)}))))
+        native? (boolean (seq native))
+        eligible? (if native?
+                    (and (empty? with) (= vars (set (keys native))) (not (vars k))
+                         (every? #(#{:min :max} (:operator %)) find))
+                    (or (nil? agg)
+                        (and (nil? (next aggregates)) (or sum? (= :count-distinct (:operator agg))))))]
+    (when eligible?
+      (when-let [[a b :as parts] (place-clauses root parts sum?)]
+        (let [wanted (into vars with)
+              bound? #(or ((:vars a) %) ((:vars b) %))]
+          (when (every? bound? wanted)
+            (let [driver (when native? (native-driver parts k vars native))
+                  owner (when sum? (sum-owner parts k find with (:variable agg)))]
+              (when (and (or (not native?) (some? driver)) (or (not sum?) owner))
+                (let [exports (conj (if sum? vars wanted) k)
+                      reference-key (when (not= type (get (:types a) k)) k)
+                      ids (concat (map (comp :id :clause) (:patterns root))
+                                  (map :id (:filters a)) (map :id (:filters b)))]
+                  {:key k :type type :sum? sum? :native? native? :driver-index driver
+                   :next-id (inc (long (reduce max -1 ids)))
+                   :parts (mapv #(projected-part % k exports reference-key (when (= % owner) agg) with)
+                                parts)})))))))))
+
+(defn- layout [compiled [left right] native]
+  (let [root (first (:regions compiled))
+        patterns (mapv #(assoc (:clause %) :source-symbol (:source-symbol %)) (:patterns root))]
+    (when-let [a (part left patterns)]
+      (when-let [b (part right patterns)]
+        (let [boundary (set/intersection (:vars a) (:vars b))
+              k (when (= 1 (count boundary)) (first boundary))]
+          (when-let [type (and k (join-key-type a b k native))]
+            (let [parsed (:parsed compiled)
+                  find (mapv relational/projection (parser/find-elements (:qfind parsed)))]
+              (when (every? some? find)
+                (project-layout root [a b] k type find
+                                (into #{} (map :symbol) (:qwith parsed)) native)))))))))
 
 (defn- unrestricted-plan! [runtime p]
   (let [group (:group p) entries (:entries group)

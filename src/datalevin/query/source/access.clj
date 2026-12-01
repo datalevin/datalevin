@@ -110,32 +110,22 @@
   (let [{:keys [source-symbol region-id scope-id clauses bindings
                 available-inputs required-vars max-alternatives demand]}
         request]
-    (ensure!
-      (and (source-symbol? source-symbol)
-           (nonnegative-id? region-id)
-           (string? scope-id)
-           (seq scope-id)
-           (vector? clauses)
-           (value/plain-map? bindings)
-           (every? variable? (keys bindings))
-           (set? required-vars)
-           (every? variable? required-vars)
-           (integer? max-alternatives) (<= 1 max-alternatives Long/MAX_VALUE)
-           (= {:quality :exact :ordering [] :offset 0 :limit nil} demand)))
+    (ensure! (and (source-symbol? source-symbol) (nonnegative-id? region-id)
+                  (string? scope-id) (seq scope-id)
+                  (integer? max-alternatives) (<= 1 max-alternatives Long/MAX_VALUE)
+                  (= {:quality :exact :ordering [] :offset 0 :limit nil} demand)))
+    (ensure! (and (vector? clauses) (value/plain-map? bindings) (set? required-vars)
+                  (every? variable? (keys bindings)) (every? variable? required-vars)))
     (columns! available-inputs check!)
-    (let [by-id (reduce (fn [by-id clause]
-                          (check!)
-                          (ensure! (value/plain-map? clause))
-                          (let [{:keys [id kind terms]} clause]
-                            (ensure! (and (nonnegative-id? id) (#{:pattern :predicate} kind)))
-                            (when (= :pattern kind)
-                              (ensure! (and (= 3 (count terms))
-                                            (= :const (first (second terms)))
-                                            (keyword? (second (second terms))))))
-                            (assoc by-id id clause)))
-                        {} clauses)]
-      (ensure! (= (count clauses) (count by-id)))
-      by-id)))
+    (reduce (fn [by-id {:keys [id kind terms] :as clause}]
+              (check!)
+              (ensure! (and (value/plain-map? clause) (nonnegative-id? id)
+                            (not (contains? by-id id)) (#{:pattern :predicate} kind)))
+              (when (= :pattern kind)
+                (ensure! (and (= 3 (count terms)) (= :const (first (second terms)))
+                              (keyword? (second (second terms))))))
+              (assoc by-id id clause))
+            {} clauses)))
 
 (defn- covered-patterns! [by-id covers prefilters anchor]
   (ensure! (and (set? covers) (set? prefilters) (contains? covers anchor)
@@ -260,8 +250,7 @@
             (catch Throwable e (control/release! token) (throw e)))))
       (finally (control/release! metadata)))))
 
-(defn- request-index! [runtime request implementation]
-  (ensure! (satisfies? access/IAccessMethod implementation))
+(defn- request-index! [runtime request]
   (let [ctl (:control runtime)
         check! #(control/check-active! ctl)
         by-id (index-request-clauses! request check!)]
@@ -272,7 +261,8 @@
 (defn candidate!
   "Build one access plan from a captured request and alternative."
   [runtime request alternative consumption implementation]
-  (indexed-candidate! runtime (request-index! runtime request implementation)
+  (ensure! (satisfies? access/IAccessMethod implementation))
+  (indexed-candidate! runtime (request-index! runtime request)
                       alternative consumption implementation))
 
 (defn release-discarded!
@@ -281,18 +271,23 @@
   [plan]
   (control/release! (::reservation plan)))
 
+(defn indexed-candidates!
+  "Build one batch using the request index from envelope validation."
+  [runtime index alternatives consumption implementation]
+  (ensure! (satisfies? access/IAccessMethod implementation))
+  (reduce (fn [plans alternative]
+            (try
+              (conj plans (indexed-candidate! runtime index alternative consumption implementation))
+              (catch Throwable e
+                (run! release-discarded! plans)
+                (throw e))))
+          [] alternatives))
+
 (defn candidates!
-  "Build access plans in provider order, sharing the validated request indexes."
+  "Validate a raw request once when building its alternatives."
   [runtime request alternatives consumption implementation]
   (if (seq alternatives)
-    (let [index (request-index! runtime request implementation)]
-      (reduce (fn [plans alternative]
-                (try
-                  (conj plans (indexed-candidate! runtime index alternative consumption implementation))
-                  (catch Throwable e
-                    (run! release-discarded! plans)
-                    (throw e))))
-              [] alternatives))
+    (indexed-candidates! runtime (request-index! runtime request) alternatives consumption implementation)
     []))
 
 (defn- options [plan] (get-in plan [:path :options]))
@@ -546,22 +541,7 @@
         (into [seed] (remove #(identical? seed %) choices))
         choices))))
 
-(defn schedule!
-  "Validate complete region-local coverage and schedule typed AccessPlans.
-  Inputs are actual seeds from the enclosing engine operator. Optional captured
-  core operators contribute typed outputs only after their dependencies run.
-  Never infer an export from another region or inspect outer rows. Regions with
-  fused candidates use :eav-fusion-v1. Fresh provider cardinalities rank accesses
-  before structural tie breaks: first work item, lookup priority, wider coverage,
-  then canonical identity. Counts never prove completeness or emptiness.
-  Single-pattern regions retain :eav-structural-v1. Feasibility
-  search shares the invocation ledger and the existing 4096-state bound.
-  Caller-owned candidate/request reservations must live through execution."
-  ([runtime region-id input-columns requests plans]
-   (schedule! runtime region-id input-columns requests plans []))
-  ([runtime region-id input-columns requests plans operators]
-   (schedule! runtime region-id input-columns requests plans operators {}))
-  ([runtime region-id input-columns requests plans operators planning]
+(defn- schedule-region! [runtime region-id input-columns requests plans operators planning indexes]
    (let [started      (System/nanoTime)
          now          (System/currentTimeMillis)
          count-key    #(cardinality-key
@@ -593,8 +573,12 @@
              (reduce
                (fn [work request]
                  (vswap! charges conj (rt/charge-copy! runtime (request-metadata request)))
-                 (let [by-id (index-request-clauses! request check!)
-                       source (:source-symbol request)]
+                 (let [source (:source-symbol request)
+                       by-id (if indexes
+                               (let [index (get indexes source)]
+                                 (ensure! (identical? request (:request index)))
+                                 (:by-id index))
+                               (index-request-clauses! request check!))]
                    (ensure! (= region-id (:region-id request)))
                    (reduce-kv (fn [work id clause]
                                 (if (= :pattern (:kind clause))
@@ -901,7 +885,32 @@
              result)))
        (finally
          (when-let [token @output-token] (control/release! token))
-         (doseq [token @charges] (control/release! token)))))))
+         (doseq [token @charges] (control/release! token))))))
+
+(defn schedule!
+  "Validate complete region-local coverage and schedule typed AccessPlans.
+  Inputs are actual seeds from the enclosing engine operator. Optional captured
+  core operators contribute typed outputs only after their dependencies run.
+  Never infer an export from another region or inspect outer rows. Regions with
+  fused candidates use :eav-fusion-v1. Fresh provider cardinalities rank accesses
+  before structural tie breaks: first work item, lookup priority, wider coverage,
+  then canonical identity. Counts never prove completeness or emptiness.
+  Single-pattern regions retain :eav-structural-v1. Feasibility
+  search shares the invocation ledger and the existing 4096-state bound.
+  Caller-owned candidate/request reservations must live through execution."
+  ([runtime region-id input-columns requests plans]
+   (schedule! runtime region-id input-columns requests plans []))
+  ([runtime region-id input-columns requests plans operators]
+   (schedule! runtime region-id input-columns requests plans operators {}))
+  ([runtime region-id input-columns requests plans operators planning]
+   (schedule-region! runtime region-id input-columns requests plans operators planning nil)))
+
+(defn schedule-work!
+  "Reuse captured request indexes for every schedule of this region."
+  [runtime {:keys [region requests candidates request-indexes]} inputs operators planning]
+  (assoc (schedule-region! runtime (:region-id region) inputs requests candidates operators
+                           (assoc planning :required-vars (:required-vars region)) request-indexes)
+         :input-columns inputs))
 
 (defn validate-query!
   "Audit all selected regions together before execution. Region-local planning

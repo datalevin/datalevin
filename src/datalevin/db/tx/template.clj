@@ -754,8 +754,11 @@
                               opcode e (nth (:source operation) 2 nil)
                               value extra info arity annotations))
                     true)))))
-      (assoc (plan/->TxPlan ctx :ordered-program (persistent! @entries) nil)
-             :ordered-layout (:ordered-layout template)))))
+      (let [entries    (persistent! @entries)
+            candidates (compile/late-upsert-candidates ctx infos entries)]
+        (cond-> (assoc (plan/->TxPlan ctx :ordered-program entries nil)
+                       :ordered-layout (:ordered-layout template))
+          candidates (assoc :late-upsert-candidates candidates))))))
 
 (defn bind-template
   "Create an execution-owned plan using compiled metadata and fresh operands.

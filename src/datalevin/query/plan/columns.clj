@@ -10,15 +10,16 @@
 (ns ^:no-doc datalevin.query.plan.columns
   "Resolve variables and attribute aliases in plan tuple layouts.")
 
+(defn column-var
+  "Return the relation key used for a plan column."
+  [col]
+  (if (set? col) (some #(when (symbol? %) %) col) col))
+
 (defn cols->attrs
   [cols]
   (persistent!
     (reduce-kv
-      (fn [m i col]
-        (let [v (if (set? col)
-                  (some #(when (symbol? %) %) col)
-                  col)]
-          (assoc! m v i)))
+      (fn [m i col] (assoc! m (column-var col) i))
       (transient {}) cols)))
 
 (defn find-index

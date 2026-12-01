@@ -27,21 +27,23 @@
   ([group tx-db start] (replay-pending! group tx-db start nil))
   ([^WriteGroup group tx-db start unique-attrs]
    (let [^FastList batches (.-datom-batches group)
-         n (.size batches)]
+         n           (.size batches)
+         preparation txcommon/*batch-prepare*
+         schema      (when (and (nil? unique-attrs) (< (long start) n))
+                       (i/schema (:store tx-db)))]
      (loop [idx (long start)]
        (when (< idx n)
          (let [^IPersistentVector datoms (.get batches (int idx))
                m (.count datoms)]
            (loop [j 0]
              (when (< j m)
-               (let [^Datom datom (.nth datoms (int j))]
-                 (if unique-attrs
-                   ;; Scalar replay needs only uniqueness classification. Reuse
-                   ;; the existing staging entry point with its resolved props.
-                   (txcommon/stage-batch-datom!
-                     tx-db datom (when (contains? unique-attrs (.-a datom))
-                                   {:db/unique true}))
-                   (txcommon/stage-batch-datom! tx-db datom)))
+               (let [^Datom datom (.nth datoms (int j))
+                     attr (.-a datom)
+                     ;; Scalar replay needs only uniqueness classification.
+                     props (if unique-attrs
+                             (when (contains? unique-attrs attr) {:db/unique true})
+                             (schema attr))]
+                 (txcommon/stage-batch-datom! tx-db datom props preparation))
                (recur (unchecked-inc j)))))
          (recur (unchecked-inc idx))))
      n)))

@@ -68,15 +68,16 @@
 (defn resolver-index-active?
   "Whether this DB's indexes describe the active resolver attempt. Committed
    caches must not override native state when preparing a later request."
-  [db]
-  (or (boolean *batch-prepare*)
-      (and (some? *resolver-index*)
-           (identical? *resolver-index* (:eavt db)))
-      ;; A returned simulated DB remains a valid resolver view outside the
-      ;; invocation that produced it. Committed caches never pass this bound.
-      (let [^SortedSet index (:eavt db)]
-        (and index (not (.isEmpty index))
-             (> (long (:max-tx db)) (long (or (i/max-tx (:store db)) 0)))))))
+  ([db] (resolver-index-active? db *batch-prepare*))
+  ([db preparation]
+   (or (boolean preparation)
+       (let [resolver *resolver-index*]
+         (and (some? resolver) (identical? resolver (:eavt db))))
+       ;; A returned simulated DB remains a valid resolver view outside the
+       ;; invocation that produced it. Committed caches never pass this bound.
+       (let [^SortedSet index (:eavt db)]
+         (and index (not (.isEmpty index))
+              (> (long (:max-tx db)) (long (or (i/max-tx (:store db)) 0))))))))
 
 (defprotocol BatchPreparation
   (flush-preparation! [context])
@@ -98,10 +99,10 @@
 
 (defn scalar-pending-index
   "Return the owner's E/A index while preparation contains only scalar writes."
-  []
-  (let [context *batch-prepare*]
-    (when (instance? datalevin.db.tx.common.ScalarPendingIndex context)
-      (pending-scalar-index context))))
+  ([] (scalar-pending-index *batch-prepare*))
+  ([preparation]
+   (when (instance? datalevin.db.tx.common.ScalarPendingIndex preparation)
+     (pending-scalar-index preparation))))
 
 (defn flush-batch-prepare!
   "Make previously frozen writes visible to ordinary native reads in user code."
@@ -117,7 +118,9 @@
    (let [store (:store db)]
      (stage-batch-datom! db datom ((i/schema store) (.-a datom)))))
   ([db ^Datom datom props]
-   (if-let [^LongObjectHashMap pending (scalar-pending-index)]
+   (stage-batch-datom! db datom props *batch-prepare*))
+  ([db ^Datom datom props preparation]
+   (if-let [^LongObjectHashMap pending (scalar-pending-index preparation)]
      ;; Scalar preparation has cardinality-one E/A keys. The latest datom,
      ;; including a retraction, replaces its entire pending attribute state.
      (let [e              (.-e datom)
@@ -127,7 +130,7 @@
                                 attrs))]
        (.put attrs (.-a datom) datom)
        (when (:db/unique props)
-         (.put ^HashMap (pending-unique-index *batch-prepare*)
+         (.put ^HashMap (pending-unique-index preparation)
                (plan/unique-av-key [(.-a datom) (.-v datom)]) datom)))
      (let [^TreeSortedSet eavt (:eavt db)
            ^TreeSortedSet avet (:avet db)
@@ -142,6 +145,14 @@
        (.add eavt datom)
        (when-not (:db/noindex props)
          (.add avet datom))))))
+
+(defn stage-batch-datoms!
+  "Stage a resolved trace under its current preparation owner and schema."
+  [db datoms preparation]
+  (when (seq datoms)
+    (let [schema (i/schema (:store db))]
+      (doseq [^Datom datom datoms]
+        (stage-batch-datom! db datom (schema (.-a datom)) preparation)))))
 
 (defn first-added-datom
   "Return the first live datom in a resolver range, skipping tombstones."
@@ -175,7 +186,9 @@
   "Resolve the first current entity/attribute datom during write preparation."
   ([db e a] (ea-first-datom db e a true))
   ([db e a stored?]
-   (if (resolver-index-active? db)
+   (ea-first-datom db e a stored? (resolver-index-active? db)))
+  ([db e a stored? resolver?]
+   (if resolver?
      (let [^SortedSet cached (.subSet ^TreeSortedSet (:eavt db)
                                       (datom e a nil tx0) (datom e a nil txmax))]
        (if (.isEmpty cached)
@@ -206,12 +219,17 @@
   entry. Pending additions and retractions retain the ordinary resolver rules."
   ([db e a] (preparation-first-v db e a nil))
   ([db e a read-stored]
-   (if-let [^LongObjectHashMap pending (scalar-pending-index)]
+   (let [preparation *batch-prepare*
+         pending (scalar-pending-index preparation)]
+     (preparation-first-v db e a read-stored pending
+                          (when-not pending (resolver-index-active? db preparation)))))
+  ([db e a read-stored ^LongObjectHashMap pending resolver?]
+   (if pending
      (if-let [^Datom datom (some-> ^HashMap (.get pending (long e)) (.get a))]
        (when (d/datom-added datom) (.-v datom))
        (if read-stored (read-stored e a)
            (idx/preparation-first-v (:store db) e a)))
-     (if (resolver-index-active? db)
+     (if resolver?
        (let [^SortedSet cached (.subSet ^TreeSortedSet (:eavt db)
                                         (datom e a nil tx0)
                                         (datom e a nil txmax))]
@@ -227,15 +245,41 @@
        (if read-stored (read-stored e a)
            (idx/preparation-first-v (:store db) e a))))))
 
+(defn scalar-value-reader
+  "Capture the pending view for one callback-free scalar region."
+  ([db] (scalar-value-reader db *batch-prepare*))
+  ([db preparation]
+   (let [pending   (scalar-pending-index preparation)
+         resolver? (when-not pending (resolver-index-active? db preparation))]
+     (fn [db e a]
+       (preparation-first-v db e a nil pending resolver?)))))
+
+(defn- pending-scalar-datom
+  [^LongObjectHashMap pending e a]
+  (when pending
+    (when-let [^HashMap attrs (.get pending (long e))]
+      (.get attrs a))))
+
 (defn preparation-first-datom
   "Read a scalar slot with its original stamp and metadata for CAS diagnostics.
   Collected scalar writes are authoritative before their indexes materialize."
   [db e a]
-  (if-let [^Datom pending
-           (when-let [^LongObjectHashMap index (scalar-pending-index)]
-             (some-> ^HashMap (.get index (long e)) (.get a)))]
-    (when (d/datom-added pending) pending)
-    (ea-first-datom db e a)))
+  (let [preparation *batch-prepare*
+        pending     (scalar-pending-index preparation)]
+    (if-let [^Datom datom (pending-scalar-datom pending e a)]
+      (when (d/datom-added datom) datom)
+      (ea-first-datom db e a true (resolver-index-active? db preparation)))))
+
+(defn scalar-datom-reader
+  "Capture the pending view for scalar CAS and retraction reads."
+  [db]
+  (let [preparation *batch-prepare*
+        pending     (scalar-pending-index preparation)
+        resolver?   (resolver-index-active? db preparation)]
+    (fn [db e a]
+      (if-let [^Datom datom (pending-scalar-datom pending e a)]
+        (when (d/datom-added datom) datom)
+        (ea-first-datom db e a true resolver?)))))
 
 (defn ea-first-v
   "Resolve the logical entity/attribute value during write preparation."
@@ -253,15 +297,16 @@
 (defmacro ^:private resolve-av-owner
   "Consult the active overlay before demanding the native owner."
   [db a v stored-eid]
-  `(if-let [^HashMap pending# (when (scalar-pending-index)
-                                (pending-unique-index *batch-prepare*))]
-     (if-let [^Datom datom# (.get pending# (plan/unique-av-key [~a ~v]))]
-       (when (d/datom-added datom#) (.-e datom#))
-       ~stored-eid)
-     (if (resolver-index-active? ~db)
-       (or (cached-av-first-e ~db ~a ~v)
-           (visible-av-owner ~db ~a ~v ~stored-eid))
-       ~stored-eid)))
+  `(let [preparation# *batch-prepare*]
+     (if-let [^HashMap pending# (when (scalar-pending-index preparation#)
+                                 (pending-unique-index preparation#))]
+       (if-let [^Datom datom# (.get pending# (plan/unique-av-key [~a ~v]))]
+         (when (d/datom-added datom#) (.-e datom#))
+         ~stored-eid)
+       (if (resolver-index-active? ~db preparation#)
+         (or (cached-av-first-e ~db ~a ~v)
+             (visible-av-owner ~db ~a ~v ~stored-eid))
+         ~stored-eid))))
 
 (defn av-first-e
   "Resolve the current owner of a unique indexed value during write preparation.

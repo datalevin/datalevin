@@ -375,29 +375,31 @@
   ([report [_ e a v tx :as ent] props store-opts context]
    (vld/validate-attr a ent)
    (vld/validate-val v ent)
-   (let [db     (:db-after report)
-         e      (long (txcommon/entid-strict db e))
-         _      (validate-installed-callable-write report db e a v ent)
-         v      (if (identical? (:db/valueType props) :db.type/ref)
-                  (txcommon/entid-strict db v) v)
-         value  (coreprep/correct-value-with-props store-opts props a v)
-         before @context
-         report (after-value-callbacks report props v context)
-         props  (if (identical? before @context)
-                  props
-                  (get (:schema @context) a))]
-     (when (:db.attr/preds props)
-       (txcommon/flush-batch-prepare!)
-       (vld/validate-attr-preds
-         e a value props #(txprep/resolve-attr-pred-udf db %)))
-     (let [before    @context
-           report    (after-value-callbacks report props v context)
-           props     (if (identical? before @context)
-                       props (get (:schema @context) a))
-           meta*     (meta ent)
-           new-datom (cond-> (datom e a value (or tx (current-tx report)))
-                       meta* (with-meta meta*))]
-       (transact-resolved-add report new-datom props context)))))
+   (let [db        (:db-after report)
+         e         (long (txcommon/entid-strict db e))
+         _         (validate-installed-callable-write report db e a v ent)
+         v         (if (identical? (:db/valueType props) :db.type/ref)
+                     (txcommon/entid-strict db v) v)
+         value     (coreprep/correct-value-with-props store-opts props a v)
+         before    @context
+         report    (after-value-callbacks report props v context)
+         ctx       @context
+         props     (if (identical? before ctx) props (get (:schema ctx) a))
+         preds     (:db.attr/preds props)
+         report    (if preds
+                     (do
+                       (txcommon/flush-batch-prepare!)
+                       (vld/validate-attr-preds
+                         e a value props #(txprep/resolve-attr-pred-udf db %))
+                       (after-value-callbacks report props v context))
+                     report)
+         props     (if (and preds (not (identical? ctx @context)))
+                     (get (:schema @context) a)
+                     props)
+         meta*     (meta ent)
+         new-datom (cond-> (datom e a value (or tx (current-tx report)))
+                     meta* (with-meta meta*))]
+     (transact-resolved-add report new-datom props context))))
 
 (defn- transact-retract-datom [report ^Datom d context]
   (let [tx (current-tx report)]
@@ -420,11 +422,13 @@
         props     (if (identical? before @context)
                     props
                     (get (:schema @context) a))
-        _         (when (:db.attr/preds props)
-                    (txcommon/flush-batch-prepare!)
-                    (vld/validate-attr-preds
-                      e a nv' props #(txprep/resolve-attr-pred-udf db %)))
-        report    (after-value-callbacks report props nv context)
+        report    (if (:db.attr/preds props)
+                    (do
+                      (txcommon/flush-batch-prepare!)
+                      (vld/validate-attr-preds
+                        e a nv' props #(txprep/resolve-attr-pred-udf db %))
+                      (after-value-callbacks report props nv context))
+                    report)
         meta*     (meta entity)
         new-datom (cond-> (datom e a nv' tx)
                     meta* (with-meta meta*))]
@@ -1613,6 +1617,22 @@
           ;; identity map executes. Its live lookup may rebind once.
           (and repeated? (not safe?)) (assoc :provisional-tempids? true))))))
 
+(defn- resolve-late-upserts
+  [db candidates]
+  (persistent!
+    (reduce (fn [tempids [tempid attr value]]
+              (if-some [owner (txcommon/av-first-e db attr value)]
+                (assoc! tempids tempid owner)
+                tempids))
+            (transient {}) candidates)))
+
+(defn- request-late-upserts
+  [initial-report program]
+  (when-let [candidates (:late-upsert-candidates program)]
+    (when (and (empty? (:tx-data initial-report))
+               (empty? (:tempids initial-report)))
+      candidates)))
+
 (defn execute-tx-loop
   ([initial-report initial-es tx-time]
    (execute-tx-loop
@@ -1642,6 +1662,7 @@
                     (txcommon/resolver-index-active? (:db-after initial-report)))
            (:db-after initial-report))
          db             (or overlay-source (:db-before initial-report))
+         candidates     (request-late-upserts initial-report program)
          ordinary
          (if (some? ordinary-plan)
            (when ordinary-plan ordinary-plan)
@@ -1654,14 +1675,20 @@
                             overlay-source (assoc :stage-resolver? true)))
          plan
          (if (nil? supplied-plan)
-           (when-not ordinary
+           (when-not (or ordinary candidates)
              (when-let [analysis (bind-flat-upsert-forms initial-es ctx nil)]
                (resolve-flat-upsert-operands db analysis ctx)))
            supplied-plan)
          ctx            (if (and plan (not (:stable-schema? plan)))
                           (coreprep/make-prepare-ctx db) ctx)
          initial-es     (or (:entities ordinary) (:entities plan) initial-es)
-         upserts        (:tempids plan)
+         upserts        (if candidates
+                          (resolve-late-upserts
+                            (if (txcommon/resolver-index-active?
+                                  (:db-after initial-report))
+                              (:db-after initial-report) db)
+                            candidates)
+                          (:tempids plan))
          initial-report (if (seq upserts)
                           (cond-> (update initial-report :tempids merge upserts)
                             (not (:provisional-tempids? plan))
@@ -1719,7 +1746,8 @@
         entries (assign-implicit-ids (:entries plan) layout)
         ctx (:ctx plan)
         upserts
-        (when-let [identities (:flat-upsert-identities layout)]
+        (when-let [identities (when-not (request-late-upserts initial-report plan)
+                                (:flat-upsert-identities layout))]
           (when-let [analysis (bind-flat-upsert-forms
                                 (mapv #(.-data ^BoundMap %) entries) ctx identities)]
             (let [database

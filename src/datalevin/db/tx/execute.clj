@@ -168,47 +168,47 @@
             value     (nth entry value-offset)
             old-value (txcommon/preparation-first-v db e attr)]
         (txcommon/emit-transition conj [] e attr old-value value tx-id))
-      (if-let [^objects buffer
-               (when (and (<= n 16)
-                          (instance? datalevin.db.tx.common.ScalarDatomBuffer
-                                     txcommon/*batch-prepare*))
-                 (txcommon/acquire-scalar-datom-buffer!
-                   txcommon/*batch-prepare* (* 2 n)))]
-        (try
-          (let [append (fn [out datom]
-                         (let [out (long out)]
-                           (aset buffer out datom)
-                           (unchecked-inc out)))]
-            (loop [i 0 out 0]
-              (if (< i n)
-                (let [entry     (nth entries i)
-                      e         (nth entry entry-offset)
-                      attr      (nth entry attr-offset)
-                      value     (nth entry value-offset)
-                      old-value (txcommon/preparation-first-v db e attr)]
-                  (recur (unchecked-inc i)
-                         (long (txcommon/emit-transition
-                                 append out e attr old-value value tx-id))))
-                ;; The final tail is owned by this request. Never publish the
-                ;; scratch array: later stamps reuse it, including after abort.
-                (if (zero? out) []
-                    (LazilyPersistentVector/createOwning
-                      (Arrays/copyOf buffer (int out)))))))
-          (finally
-            (Arrays/fill buffer (int 0) (int (* 2 n)) nil)
-            (txcommon/release-scalar-datom-buffer!
-              txcommon/*batch-prepare* buffer)))
-        (loop [i 0 out (transient [])]
-          (if (< i n)
-            (let [entry     (nth entries i)
-                  e         (nth entry entry-offset)
-                  attr      (nth entry attr-offset)
-                  value     (nth entry value-offset)
-                  old-value (txcommon/preparation-first-v db e attr)]
-              (recur (unchecked-inc i)
-                     (txcommon/emit-transition
-                       conj! out e attr old-value value tx-id)))
-            (persistent! out)))))))
+      (let [preparation txcommon/*batch-prepare*
+            read-old    (txcommon/scalar-value-reader db preparation)]
+        (if-let [^objects buffer
+                 (when (and (<= n 16)
+                            (instance? datalevin.db.tx.common.ScalarDatomBuffer
+                                       preparation))
+                   (txcommon/acquire-scalar-datom-buffer! preparation (* 2 n)))]
+          (try
+            (let [append (fn [out datom]
+                           (let [out (long out)]
+                             (aset buffer out datom)
+                             (unchecked-inc out)))]
+              (loop [i 0 out 0]
+                (if (< i n)
+                  (let [entry     (nth entries i)
+                        e         (nth entry entry-offset)
+                        attr      (nth entry attr-offset)
+                        value     (nth entry value-offset)
+                        old-value (read-old db e attr)]
+                    (recur (unchecked-inc i)
+                           (long (txcommon/emit-transition
+                                   append out e attr old-value value tx-id))))
+                  ;; The final tail is owned by this request. Never publish the
+                  ;; scratch array: later stamps reuse it, including after abort.
+                  (if (zero? out) []
+                      (LazilyPersistentVector/createOwning
+                        (Arrays/copyOf buffer (int out)))))))
+            (finally
+              (Arrays/fill buffer (int 0) (int (* 2 n)) nil)
+              (txcommon/release-scalar-datom-buffer! preparation buffer)))
+          (loop [i 0 out (transient [])]
+            (if (< i n)
+              (let [entry     (nth entries i)
+                    e         (nth entry entry-offset)
+                    attr      (nth entry attr-offset)
+                    value     (nth entry value-offset)
+                    old-value (read-old db e attr)]
+                (recur (unchecked-inc i)
+                       (txcommon/emit-transition
+                         conj! out e attr old-value value tx-id)))
+              (persistent! out))))))))
 
 (defn scalar-entities-within-bound?
   "Check the current writer's allocation floor before scalar execution."
@@ -245,7 +245,10 @@
          value-offset (+ 2 entry-offset)]
      (if (and specialize? (nil? layouts))
        (scalar-update-datoms db entries tx-id entry-offset)
-       (let [^objects old-values (projected-operand-values db entries layouts attr-offset)]
+       (let [^objects old-values (projected-operand-values db entries layouts attr-offset)
+             read-old (if (and (< 1 n) (nil? old-values))
+                        (txcommon/scalar-value-reader db)
+                        txcommon/preparation-first-v)]
          (loop [i 0, out (transient [])]
            (if (< i n)
              (let [entry       (nth entries i)
@@ -259,7 +262,7 @@
                    annotations (nth entry (+ value-offset 2) nil)
                    old-value   (if-some [v (when old-values (aget old-values i))]
                                  (when-not (identical? v projected-absent) v)
-                                 (txcommon/preparation-first-v db e attr))]
+                                 (read-old db e attr))]
                (recur (unchecked-inc i)
                       (txcommon/emit-transition
                         conj! out e attr old-value value tx-id annotations)))
@@ -270,8 +273,12 @@
   value between dependent operations; the existing pending view seeds each slot.
   No callbacks, refs, uniqueness or tuple effects enter this region. Every
   logical transition is retained, and no shared pending state is mutated here."
-  ([report operands tx-id]
-   (execute-scalar-sequence report operands tx-id txcommon/preparation-first-v))
+  ([report ^ScalarSequence operands tx-id]
+   (execute-scalar-sequence
+     report operands tx-id
+     (if (< 1 (count (.-entries operands)))
+       (txcommon/scalar-value-reader (:db-after report))
+       txcommon/preparation-first-v)))
   ([report ^ScalarSequence operands tx-id read-old]
    (let [entries     (.-entries operands)
          ^ints slots (.-slots operands)
@@ -303,9 +310,12 @@
   "Execute typed add/CAS/retract instructions through owned E/A datom slots.
   Initial reads honor the writer's pending view. Forwarded datoms preserve CAS
   diagnostics, giant retraction references and redundant-addition semantics."
-  ([report operands tx-id]
+  ([report ^ScalarSequence operands tx-id]
    (execute-scalar-program
-     report operands tx-id txcommon/preparation-first-datom))
+     report operands tx-id
+     (if (< 1 (count (.-entries operands)))
+       (txcommon/scalar-datom-reader (:db-after report))
+       txcommon/preparation-first-datom)))
   ([report ^ScalarSequence operands tx-id read-old]
    (let [entries     (.-entries operands)
          ^ints slots (.-slots operands)
@@ -377,6 +387,9 @@
             forwarded   (when first-rows (object-array size))
             projected   (when layout
                           ((projection-reader db) (.-read-ids operands) layout))
+            read-old    (if (and (< 1 size) (nil? projected))
+                          (txcommon/scalar-value-reader db)
+                          txcommon/preparation-first-v)
             tx-data
             (loop [index 0 out (transient [])]
               (if (< index size)
@@ -394,7 +407,7 @@
                         (if (identical? :db/id attr)
                           out
                           (let [old (if old-values (get old-values attr)
-                                        (txcommon/preparation-first-v db e attr))
+                                        (read-old db e attr))
                                 before (when next-values (count out))
                                 out (txcommon/emit-transition
                                       conj! out e attr old value tx-id)]
@@ -700,5 +713,5 @@
    (when-not (staged-resolver-trace? report)
      (let [db (:db-after report)]
        (when-not preserve-overlays? (clear-tx-cache db))
-       (doseq [datom (:tx-data report)] (txcommon/stage-batch-datom! db datom))))
+       (txcommon/stage-batch-datoms! db (:tx-data report) txcommon/*batch-prepare*)))
    report))

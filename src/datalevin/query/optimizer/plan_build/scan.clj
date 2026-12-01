@@ -21,6 +21,7 @@
    [datalevin.query.optimizer.range :as qor]
    [datalevin.query.optimizer.sampling :refer [-sample]]
    [datalevin.query.plan :as qplan :refer [find-index]]
+   [datalevin.query.plan.columns :as cols]
    [datalevin.query.predicate :as qpred]
    [datalevin.query.resolve :as qresolve]
    [datalevin.util :as u :refer [concatv map+]])
@@ -415,9 +416,7 @@
 
 (defn col-var
   [col]
-  (if (set? col)
-    (some #(when (symbol? %) %) col)
-    col))
+  (cols/column-var col))
 
 (defn col-attr
   [col]

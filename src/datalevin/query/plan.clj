@@ -365,6 +365,30 @@
   [step]
   (hash-join/reusable-sip-bitmap step *sip-domains* *explain*))
 
+(defn- probe-init-key [init]
+  (when (and (instance? InitStep init) (not (:know-e? init))
+             (nil? (:val init)) (nil? (:range init))
+             (nil? (:pred init)) (nil? (:result init))
+             (pos? (long (or (:mcount init) 0))))
+    (let [[entity key :as vars] (:vars init)]
+      (when (and (= 2 (count vars)) (symbol? entity) (symbol? key) (not= entity key)
+                 (= (:cols init) [entity #{(:attr init) key}]))
+        key))))
+
+(defn- multi-key-probe-index [in-cols target-cols key]
+  (let [input-vars (cols->attrs in-cols)]
+    (when-let [index (get input-vars key)]
+      (loop [cols (seq target-cols) first-match nil]
+        (when cols
+          (let [match (get input-vars (cols/column-var (first cols)))]
+            (if (and match first-match (not= match first-match))
+              index
+              (recur (next cols) (or first-match match)))))))))
+
+(defn- indexed-probe-attr? [database attr]
+  (let [props (get (db/-schema database) attr)]
+    (and (not (:db/noindex props)) (#{:db.type/long :db.type/ref} (:db/valueType props)))))
+
 (defn batched-hash-target
   "Admit only native, unfiltered initializations with a bound integer key.
   Multi-key joins are the measured use case; existing SIP handles other cases."
@@ -372,33 +396,17 @@
   (when (and c/hash-join-batched-probes?
              (instance? DB database)
              (instance? Store (.-store ^DB database))
-             (>= (long tgt-size) (long c/hash-join-min-input-size)))
-    (let [init       (first tgt-steps)
-          attr       (:attr init)
-          props      (get (db/-schema database) attr)
-          input-vars (cols->attrs in-cols)
-          init-vars  (:vars init)
-          key-var    (second init-vars)
-          index      (get input-vars key-var)]
-      (when (and (instance? InitStep init)
-                 (= 2 (count init-vars))
-                 (every? symbol? init-vars)
-                 (= (:cols init) [(first init-vars) #{attr key-var}])
-                 (not= (first init-vars) key-var)
-                 (some? index)
-                 (not-any? #(some? (get init %)) [:val :range :pred :result])
-                 (not (:know-e? init))
-                 (pos? (long (or (:mcount init) 0)))
-                 (not (:db/noindex props))
-                 (#{:db.type/long :db.type/ref} (:db/valueType props))
-                 (every? #(and (instance? MergeScanStep %)
-                               (nil? (:result %)))
-                         (rest tgt-steps))
-                 (< 1 (count (set/intersection
-                               (set (keys input-vars))
-                               (set (keys (cols->attrs
-                                            (:cols (peek tgt-steps)))))))))
-        {:attr attr :index index :initial-rows (:mcount init)}))))
+             (>= (long tgt-size) (long c/hash-join-min-input-size))
+             (< 1 (count in-cols)))
+    (let [init (first tgt-steps)]
+      (when-let [key (probe-init-key init)]
+        (let [attr (:attr init) target-cols (:cols (peek tgt-steps))]
+          (when (and (< 1 (count target-cols))
+                     (every? #(and (instance? MergeScanStep %) (nil? (:result %)))
+                             (next tgt-steps))
+                     (indexed-probe-attr? database attr))
+            (when-some [index (multi-key-probe-index in-cols target-cols key)]
+              {:attr attr :index index :initial-rows (:mcount init)})))))))
 
 (defn batched-hash-join-execute-into
   "Restrict only the target initialization, then run the original projection

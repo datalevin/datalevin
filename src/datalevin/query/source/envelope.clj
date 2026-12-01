@@ -121,17 +121,17 @@
 (defn- request-clauses!
   [{:keys [clauses available-inputs required-vars bindings source-descriptor]} by-symbol check!]
   (columns! available-inputs check!)
-  (loop [i 0 ids #{} visible (into #{} (map :variable) available-inputs)
+  (loop [i 0 by-id {} visible (into #{} (map :variable) available-inputs)
          predicate-vars #{} pattern? false]
     (if (< i (count clauses))
       (let [clause (nth clauses i) id (:id clause)]
         (check!)
-        (ensure! (and (nonnegative? id) (not (contains? ids id))))
-        (let [ids (conj ids id)]
+        (ensure! (and (nonnegative? id) (not (contains? by-id id))))
+        (let [by-id (assoc by-id id clause)]
           (case (:kind clause)
-            :pattern (recur (inc i) ids (pattern-vars! visible clause source-descriptor by-symbol check!)
+            :pattern (recur (inc i) by-id (pattern-vars! visible clause source-descriptor by-symbol check!)
                             predicate-vars true)
-            :predicate (recur (inc i) ids visible (predicate-vars! predicate-vars clause source-descriptor check!)
+            :predicate (recur (inc i) by-id visible (predicate-vars! predicate-vars clause source-descriptor check!)
                               pattern?)
             (fail! :query-source/invalid :planning))))
       (do
@@ -140,7 +140,8 @@
                       (set/subset? predicate-vars visible)))
         (doseq [[variable x] bindings]
           (ensure! (contains? visible variable))
-          (value/value-charge x (fn [_] (check!))))))))
+          (value/value-charge x (fn [_] (check!))))
+        by-id))))
 
 (defn- request*!
   [runtime request descriptor!]
@@ -163,15 +164,17 @@
                   (set/subset? (:required-features source-descriptor) features)))
     (let [by-symbol (when-let [sources (:datalevin.query.source/region-sources request)]
                       (region-descriptors! sources source-symbol source-descriptor descriptor! check!))]
-      (request-clauses! request by-symbol check!))
-    request))
+      {:request request :check! check!
+       :by-id (request-clauses! request by-symbol check!)
+       :available (by-variable (:available-inputs request))
+       :bound-vars (set (keys bindings))})))
 
 (defn request!
   "Validate an admitted request and its descriptors at the public boundary."
   [runtime request]
-  (request*! runtime request descriptor/source-info!))
+  (:request (request*! runtime request descriptor/source-info!)))
 
-(defn captured-request!
+(defn- validate-captured-request!
   "Validate a core-built request using descriptors already owned and validated
   by capture!. The supplied entries must be the compilation/session entries;
   require object identity, so a replacement descriptor cannot bypass checks."
@@ -180,6 +183,18 @@
     (fn [info check!]
       (check!)
       (ensure! (some #(identical? info (:descriptor %)) entries)))))
+
+(defn captured-request-index!
+  "Retain a validated core request index until schedule selection finishes."
+  [runtime request entries]
+  (let [index (validate-captured-request! runtime request entries)
+        size (+ 256 (* 64 (+ (count (:by-id index)) (count (:available index)) (count (:bound-vars index)))))
+        token (control/reserve! (:control runtime) {:retained-bytes size})]
+    (rt/own! runtime #(control/release! token))
+    (assoc index :reservation token)))
+
+(defn captured-request! [runtime request entries]
+  (:request (validate-captured-request! runtime request entries)))
 
 (defn estimate!
   "Validate the two revised estimate shapes without replacing unknowns or
@@ -207,15 +222,14 @@
                             [(:observed-at-ms provenance) (:valid-for-ms provenance)]))))
     estimate))
 
-(defn- alternative! [request alternative consumption check!]
+(defn- alternative! [{:keys [request by-id available bound-vars check!]} alternative consumption]
   (fields! alternative #{:id :plan :covers :prefilters :requires :columns :properties :estimate :explain
                          :scope-id :completion :constraints :access} #{})
   (let [{:keys [covers prefilters requires columns properties constraints access]} alternative
-        clauses (into {} (map (juxt :id identity)) (:clauses request))
-        ids (set (keys clauses))]
+        clauses by-id]
     (ensure! (and (id? (:id alternative)) (some? (:plan alternative))
                   (= (:scope-id request) (:scope-id alternative)) (= :all-bindings (:completion alternative))
-                  (set? covers) (set? prefilters) (set/subset? covers ids) (set/subset? prefilters ids)
+                  (set? covers) (set? prefilters) (every? #(contains? clauses %) covers)
                   (empty? (set/intersection covers prefilters))
                   (every? #(= :predicate (:kind (clauses %))) prefilters)))
     (columns! requires check!)
@@ -229,10 +243,9 @@
     (let [patterns (filterv #(= :pattern (:kind %)) (map clauses covers))
           pattern-ids (set (map :id patterns))
           anchor (clauses (:anchor-clause access))
-          available (by-variable (:available-inputs request))
           required (by-variable requires) output (by-variable columns)
           types (pattern-types request patterns check!)
-          supplied (into (into (set (keys (:bindings request))) (keys required)) (keys output))
+          supplied (into (into bound-vars (keys required)) (keys output))
           covered-vars (into #{} (mapcat contract/variables) (map clauses covers))
           residual-vars (into #{} (mapcat contract/variables)
                               (remove #(contains? covers (:id %)) (:clauses request)))]
@@ -274,17 +287,18 @@
 
 (defrecord ^:private CapturedResponse [control query-id state])
 
-(defn capture-response!
+(defn capture-indexed-response!
   "Admit and validate every candidate, including discarded vector backing.
   Capture detached envelopes while leaving :plan handles opaque and borrowed.
   No cursor, request permit or one-shot consumption is acquired here."
-  [runtime request response consumption]
+  [runtime {:keys [request] :as index} response consumption]
   (let [ctl (:control runtime) check! #(control/check-active! ctl)
         transient (volatile! []) copies (volatile! []) container (volatile! nil) success? (volatile! false)
         admit! (fn [metadata overhead]
                  (vswap! transient conj (rt/charge-metadata! runtime metadata :planning overhead)))]
     (try
-      (request! runtime request)
+      (check!)
+      (ensure! (and (identical? ctl (:control request)) (= (:query-id runtime) (:query-id request))))
       (fields! response #{:alternatives} #{})
       (let [alternatives (:alternatives response)]
         (ensure! (and (vector? alternatives) (<= (count alternatives) (long (:max-alternatives request)))))
@@ -300,7 +314,7 @@
         (ensure! (= (count alternatives) (count (set (map :id alternatives)))))
         (doseq [alternative alternatives]
           (check!)
-          (alternative! request alternative consumption check!))
+          (alternative! index alternative consumption))
         (vreset! container (control/reserve! ctl {:retained-bytes (+ 1024 (* 128 (count alternatives)))}))
         (let [owned (mapv (fn [alternative]
                             (let [metadata (dissoc alternative :plan)
@@ -320,6 +334,12 @@
         (when-not @success?
           (when-let [token @container] (control/release! token))
           (doseq [token @copies] (control/release! token)))))))
+
+(defn capture-response!
+  "Validate a raw request and capture its provider response."
+  [runtime request response consumption]
+  (capture-indexed-response! runtime (request*! runtime request descriptor/source-info!)
+                             response consumption))
 
 (defn alternatives
   "Borrow captured envelopes until selection or runtime close."
