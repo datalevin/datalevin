@@ -19,7 +19,7 @@
    [datalevin.prepare :as prepare])
   (:import
    [datalevin.datom Datom]
-   [datalevin.db.tx.plan AttrInfo BlindEntity BlindSource BlindTemplate BoundMap BoundOperation
+   [datalevin.db.tx.plan AttrInfo BlindEntity BlindSource BlindTemplate
     MixedInsert MixedOperands MixedUpdate ScalarEntityRead ScalarSequence]
    [datalevin.utl QueryKey$EquivSet QueryKey$KeySet]
    [clojure.lang MapEntry]
@@ -856,6 +856,8 @@
   "A raw caller-bound operand. Its correction runs only during binding."
   ::runtime-blind-value)
 
+(def ^:private blind-attribute-decline ::blind-attribute-decline)
+
 (defn- blind-multiple-values?
   "Distinguish additive many values from a single identity lookup operand."
   [many? identity-attrs value]
@@ -912,8 +914,8 @@
 
 (defn compile-blind-template
   "Build raw operands and shared metadata once, without correcting values.
-  Literal probes prove inert IDs/values. Caller-bound forms already passed ID
-  admission; retain collections and host values for the binding checkpoint."
+  Literal probes prove inert IDs and values. Admission may retain annotated
+  maps and opaque values for the caller's binding checkpoint."
   [ctx forms {:keys [caller-bound? allow-small-unique? literal-proof]}]
   (let [n               (if (and (counted? forms)
                                  (instance? Collection forms))
@@ -930,7 +932,8 @@
           (fn [^FastList entries source]
             (if-not (if caller-bound?
                       (map? source)
-                      (and (plain-map? source) (nil? (meta source))))
+                      (and (plain-map? source)
+                           (or literal-proof (nil? (meta source)))))
               (reduced nil)
               (let [tempid (:db/id source)
                     id?    (or caller-bound?
@@ -943,6 +946,10 @@
                                                    (contains? source :db/id))
                                             1
                                             0)))))]
+                ;; The caller binder ignores map annotations. Retain its raw
+                ;; operands without inspecting the annotation keys or values.
+                (when (and literal-proof (some? (meta source)))
+                  (vreset! literal-proof false))
                 (if (and id?
                          (reduce-kv
                            (fn [_ attr raw]
@@ -965,7 +972,10 @@
                                          literal-proof)
                                      true
                                      (reduced false)))
-                                 (reduced false))))
+                                 (do
+                                   (when literal-proof
+                                     (vreset! literal-proof blind-attribute-decline))
+                                   (reduced false)))))
                            true source))
                   (doto entries (.add (BlindSource. source attrs)))
                   (reduced nil)))))
@@ -1162,9 +1172,8 @@
   (when (and (identical? clojure.lang.PersistentVector (class forms))
              (nil? (meta forms)) (pos? (count forms)))
     (let [literal-proof (when binding? (volatile! true))]
-      (when-let [^BlindTemplate template
-                 (compile-blind-template
-                   ctx forms {:literal-proof literal-proof})]
+      (if-let [^BlindTemplate template
+                (compile-blind-template ctx forms {:literal-proof literal-proof})]
         (cond
           (and (not allow-small-unique?)
                (= 1 (count forms))
@@ -1174,7 +1183,9 @@
                (not @literal-proof))
           template
           :else
-          (lower-literal-blind-template template check-unique-avs?))))))
+          (lower-literal-blind-template template check-unique-avs?))
+        (when (and literal-proof (identical? blind-attribute-decline @literal-proof))
+          blind-attribute-decline)))))
 
 (defn- compile-blind-plan
   [ctx forms options]
@@ -1184,14 +1195,14 @@
 
 (defn compile-blind-preparation
   "Select a literal plan or runtime-binding template in one operand walk.
-  Call only at an admitted binding checkpoint. Strict literal structure/ID
-  eligibility is retained; structural declines keep normal family selection.
+  Call only at an admitted binding checkpoint. Annotated maps retain raw
+  operands for binding; structural declines keep normal family selection.
   The pure compile-tx entry never returns a runtime-binding template."
   [ctx forms options]
   (let [candidate (compile-blind-candidate ctx forms options true)]
     (cond
       (identical? ::small-unique-decline candidate) nil
-      candidate candidate
+      (and candidate (not (identical? blind-attribute-decline candidate))) candidate
       ;; This same captured attempt has already declined the blind rule. Keep
       ;; normal mixed/ordered priority without rebuilding its blind operands.
       :else (compile-tx ctx forms (assoc options :skip-blind? true)))))
@@ -2580,7 +2591,7 @@
           vt    (:db/valueType props)]
       (and (#{:db.unique/identity :db.unique/value} (:db/unique props))
            (if (ordered-tuple-props? props)
-             (ordered-tuple-value? ctx infos props (nth value 1))
+             (ordered-tuple-value? ctx infos props (nth value 1) nil)
              (and (contains? ordinary-unique-types vt)
                   (canonical-scalar-value?
                     (:validate-data? (:opts ctx)) vt (nth value 1))))))))
@@ -2631,8 +2642,136 @@
           (.put infos attr (plan/with-ordered-proof info eligible?))
           (when eligible? props))))))
 
+(def ^:private ^:const upsert-eligible-slot 0)
+(def ^:private ^:const upsert-extended-slot 1)
+(def ^:private ^:const upsert-used-slot 2)
+(def ^:private ^:const upsert-declarations-slot 3)
+(def ^:private ^:const upsert-candidates-slot 4)
+(def ^:private ^:const upsert-subject-slot 5)
+(def ^:private ^:const upsert-late-slot 6)
+(def ^:private ^:const upsert-declared-slot 7)
+(def ^:private implicit-upsert-subject (Object.))
+
+(defn late-upsert-analysis
+  "Own the scratch state for one ordered walk. Materialize identity owners
+  only after writer admission."
+  [extended?]
+  (object-array [true (boolean extended?) nil nil nil nil false false]))
+
+(defn- active-upserts
+  [^objects upserts]
+  (when (and upserts (aget upserts upsert-eligible-slot)) upserts))
+
+(defn- decline-late-upserts!
+  [^objects upserts]
+  (when upserts (aset upserts upsert-eligible-slot false)))
+
+(defn- upsert-id?
+  [v]
+  (or (string? v) (and (instance? Long v) (not (zero? (long v))))))
+
+(defn- note-upsert-use!
+  [^objects upserts tempid]
+  (let [^HashSet used (or (aget upserts upsert-used-slot)
+                          (let [used (HashSet.)]
+                            (aset upserts upsert-used-slot used)
+                            used))]
+    (.add used tempid)))
+
+(defn- note-upsert-reference!
+  [^objects upserts v]
+  (if (upsert-id? v)
+    (when-let [tempid (literal-tempid-key v)]
+      (note-upsert-use! upserts tempid))
+    (decline-late-upserts! upserts)))
+
+(defn- begin-upsert-form!
+  [^objects upserts e implicit?]
+  (if (or implicit? (upsert-id? e))
+    (let [subject (if implicit? implicit-upsert-subject (literal-tempid-key e))
+          ^HashSet used (aget upserts upsert-used-slot)]
+      (aset upserts upsert-subject-slot subject)
+      (aset upserts upsert-declared-slot false)
+      (aset upserts upsert-late-slot (and used subject (.contains used subject))))
+    (decline-late-upserts! upserts)))
+
+(defn- end-upsert-form!
+  [^objects upserts]
+  (when-let [^objects upserts (active-upserts upserts)]
+    (when-some [subject (aget upserts upsert-subject-slot)]
+      (when (and (not (identical? subject implicit-upsert-subject))
+                 (not (aget upserts upsert-declared-slot)))
+        (note-upsert-use! upserts subject)))))
+
+(defn- note-upsert-identity!
+  [^objects upserts attr value]
+  (if-let [subject (when-not (aget upserts upsert-declared-slot)
+                     (aget upserts upsert-subject-slot))]
+    (let [^ArrayList declarations
+          (or (aget upserts upsert-declarations-slot)
+              (let [declarations (ArrayList.)]
+                (aset upserts upsert-declarations-slot declarations)
+                declarations))]
+      (aset upserts upsert-declared-slot true)
+      (.add declarations subject)
+      (.add declarations attr)
+      (.add declarations value)
+      (when (aget upserts upsert-late-slot)
+        (let [^ArrayList candidates (or (aget upserts upsert-candidates-slot)
+                                        (let [candidates (ArrayList.)]
+                                          (aset upserts upsert-candidates-slot candidates)
+                                          candidates))]
+          (.add candidates [subject attr value]))))
+    (decline-late-upserts! upserts)))
+
+(defn finish-late-upserts
+  "Verify uniqueness of the collected identity declarations only when there is
+  a late binding to use. Distinct AVs cannot alias a provisional entity, and
+  no other identity writes can move a snapshot owner."
+  [^objects upserts]
+  (when (and (active-upserts upserts) (aget upserts upsert-extended-slot))
+    (when-let [candidates (aget upserts upsert-candidates-slot)]
+      (let [^ArrayList declarations (aget upserts upsert-declarations-slot)
+            declared (HashSet.)
+            by-attr  (HashMap.)]
+        (loop [i 0]
+          (if (< i (.size declarations))
+            (let [subject (.get declarations i)
+                  attr (.get declarations (inc i))
+                  ^HashSet values (or (.get by-attr attr)
+                                      (let [values (HashSet.)]
+                                        (.put by-attr attr values)
+                                        values))]
+              (when (and (or (identical? implicit-upsert-subject subject)
+                             (.add declared subject))
+                         (.add values (.get declarations (+ i 2))))
+                (recur (+ i 3))))
+            (vec candidates)))))))
+
+(defn- upsert-field-kind
+  [ctx attr props reverse?]
+  (when (and (not reverse?)
+             (not (:db/tupleAttrs props))
+             (not (get (:db/attrTuples (:rschema ctx)) attr)))
+    (case (:db/unique props)
+      :db.unique/value nil
+      :db.unique/identity
+      (when (and (not= :db.cardinality/many (:db/cardinality props))
+                 (#{:db.type/string :db.type/long :db.type/keyword :db.type/uuid}
+                  (:db/valueType props)))
+        :identity)
+      (cond
+        (= :db.type/ref (:db/valueType props)) :ref
+        (ordered-tuple-props? props) :tuple
+        (:db/valueType props) :scalar))))
+
+(defn- upsert-field-state
+  [upserts kind]
+  (when-let [upserts (active-upserts upserts)]
+    (if kind upserts (do (decline-late-upserts! upserts) nil))))
+
 (defn- ordered-tuple-value?
-  [ctx infos props value]
+  [ctx infos props value upserts]
   (when (and (identical? clojure.lang.PersistentVector (class value))
              (nil? (meta value)) (<= 1 (count value) 8))
     (let [types (ordered-tuple-types ctx infos props (count value))]
@@ -2641,37 +2780,59 @@
              (fn [[type component]]
                (or (nil? component)
                    (if (identical? type :db.type/ref)
-                     (and (not (coll? component))
-                          (ordered-entity? ctx infos component))
+                     (when (and (not (coll? component))
+                                (ordered-entity? ctx infos component))
+                       (when (active-upserts upserts)
+                         (note-upsert-reference! upserts component))
+                       true)
                      (and (inert-scalar-value? component)
                           (canonical-scalar-value? true type component)))))
              (map vector types value))))))
 
 (defn- ordered-value?
-  [ctx infos props value]
-  (let [vt (:db/valueType props)]
-    (cond
-      (ordered-tuple-props? props) (ordered-tuple-value? ctx infos props value)
-      (identical? vt :db.type/ref) (ordered-entity? ctx infos value)
-      :else
-      (and (inert-scalar-value? value) (some? value)
+  ([ctx infos props value] (ordered-value? ctx infos props value nil nil nil))
+  ([ctx infos props value upserts kind attr]
+   (let [vt (:db/valueType props)]
+     (cond
+       (ordered-tuple-props? props)
+       (ordered-tuple-value? ctx infos props value upserts)
+
+       (identical? vt :db.type/ref)
+       (when (ordered-entity? ctx infos value)
+         (when (active-upserts upserts)
+           (note-upsert-reference! upserts value))
+         true)
+
+       :else
+       (when (and (inert-scalar-value? value) (some? value))
+         (let [upserts (active-upserts upserts)
+               validate? (:validate-data? (:opts ctx))
+               canonical? (canonical-scalar-value? (or (some? upserts) validate?) vt value)]
+           (when upserts
+             (if canonical?
+               (when (identical? :identity kind)
+                 (note-upsert-identity! upserts attr value))
+               (decline-late-upserts! upserts)))
            ;; Date formatting and effectful custom conversions stay ordered.
-           (or (canonical-scalar-value? (:validate-data? (:opts ctx)) vt value)
-               (pure-scalar-coercion? vt value))))))
+           (or canonical?
+               (and upserts (not validate?) (canonical-scalar-value? false vt value))
+               (pure-scalar-coercion? vt value))))))))
 
 (declare check-ordered-map)
 
 (defn- ordered-map-field?
-  [ctx infos props value depth]
+  [ctx infos props value depth flat? upserts kind attr]
   (if (and (identical? :db.type/ref (:db/valueType props))
            (plain-map? value))
-    (check-ordered-map ctx infos value (inc (long depth)) false)
-    (ordered-value? ctx infos props value)))
+    (do (decline-late-upserts! upserts)
+        (when-not flat?
+          (check-ordered-map ctx infos value (inc (long depth)) false false nil nil)))
+    (ordered-value? ctx infos props value upserts kind attr)))
 
 (defn- check-ordered-map
   "With retain-decline?, the rejected field can also disqualify ordinary
   preflight. Nested maps use boolean eligibility at their parent field."
-  [ctx infos form depth retain-decline?]
+  [ctx infos form depth retain-decline? flat? upserts layout]
   (and (< (long depth) 64) (plain-map? form)
        (or (nil? (meta form))
            (and (application-add-metadata? (meta form))
@@ -2680,48 +2841,73 @@
        (or (not (contains? form :db/id))
            (let [e (:db/id form)]
              (and (not (keyword? e)) (ordered-entity? ctx infos e))))
-       (reduce-kv
-         (fn [_ attr value]
-           (if (identical? attr :db/id)
-             true
-             (if (and (keyword? attr) (pos? (count (name attr))))
-               (let [reverse? (plan/reverse-ref-attr? attr)
-                     straight
-                     (if reverse?
-                       (some (fn [a]
-                               (when (and (= (namespace a) (namespace attr))
-                                          (= (name a) (subs (name attr) 1))) a))
-                             (keys (:schema ctx)))
-                       attr)
-                     props    (ordered-attribute-props ctx infos straight)
-                     lookup?  (ordered-lookup? ctx infos value)]
-                 (if (and props
-                          (or (not reverse?)
-                              (identical? :db.type/ref (:db/valueType props)))
-                          (if (and (or reverse?
-                                       (identical? :db.cardinality/many
-                                                   (:db/cardinality props)))
-                                   (literal-many-values? value) (not lookup?))
-                            (every? #(ordered-map-field? ctx infos props % depth)
-                                    value)
-                            (ordered-map-field? ctx infos props value depth)))
+       (let [upserts (active-upserts upserts)
+             _ (when upserts
+                 (if (nil? (meta form))
+                   (begin-upsert-form! upserts (:db/id form) (not (contains? form :db/id)))
+                   (decline-late-upserts! upserts)))
+             result
+             (reduce-kv
+               (fn [_ attr value]
+                 (if (identical? attr :db/id)
                    true
-                   (reduced
-                     (when (and retain-decline?
-                                (nil? (ordinary-map-field-flags (:schema ctx) attr value)))
-                       :dynamic-non-ordinary))))
-               (reduced (when retain-decline? :dynamic-non-ordinary)))))
-         true form)))
+                   (if (and (keyword? attr) (pos? (count (name attr))))
+                     (let [reverse? (plan/reverse-ref-attr? attr)
+                           straight
+                           (if reverse?
+                             (some (fn [a]
+                                     (when (and (= (namespace a) (namespace attr))
+                                                (= (name a) (subs (name attr) 1))) a))
+                                   (keys (:schema ctx)))
+                             attr)
+                           props    (ordered-attribute-props ctx infos straight)
+                           lookup?  (ordered-lookup? ctx infos value)
+                           multi?   (and (or reverse?
+                                             (identical? :db.cardinality/many
+                                                         (:db/cardinality props)))
+                                         (literal-many-values? value) (not lookup?))
+                           kind     (when (and props (active-upserts upserts))
+                                      (if flat? (get layout attr)
+                                          (upsert-field-kind ctx attr props reverse?)))
+                           upserts  (upsert-field-state upserts kind)]
+                       (if (and props
+                                (or (not reverse?)
+                                    (identical? :db.type/ref (:db/valueType props)))
+                                (if multi?
+                                  (do
+                                    (when upserts
+                                      (if (identical? clojure.lang.PersistentVector (class value))
+                                        (aset ^objects upserts upsert-extended-slot true)
+                                        (decline-late-upserts! upserts)))
+                                    (every? #(ordered-map-field?
+                                               ctx infos props % depth flat? upserts kind attr)
+                                            value))
+                                  (ordered-map-field?
+                                    ctx infos props value depth flat? upserts kind attr)))
+                         true
+                         (reduced
+                           (when (and retain-decline?
+                                      (nil? (ordinary-map-field-flags (:schema ctx) attr value)))
+                             :dynamic-non-ordinary))))
+                     (reduced (when retain-decline? :dynamic-non-ordinary)))))
+               true form)]
+         (when (true? result) (end-upsert-form! upserts))
+         result)))
 
 (defn- ordered-form?
-  [ctx infos form]
+  [ctx infos form upserts]
   (let [form (if (identical? Datom (class form))
-               (datom-operation-form form)
+               (do (decline-late-upserts! upserts) (datom-operation-form form))
                form)]
     (when (and (identical? clojure.lang.PersistentVector (class form))
                (or (nil? (meta form))
                    (application-add-metadata? (meta form))))
       (let [[op e attr value extra] form n (count form)]
+        (when-let [^objects upserts (active-upserts upserts)]
+          (if (and (identical? op :db/add) (= n 4) (nil? (meta form)))
+            (do (begin-upsert-form! upserts e false)
+                (aset upserts upsert-extended-slot true))
+            (decline-late-upserts! upserts)))
         (and (ordered-entity? ctx infos e)
              (case op
                (:db.fn/retractEntity :db/retractEntity)
@@ -2743,9 +2929,15 @@
                       (case op
                         :db/add
                         (and (<= 4 n 5)
-                             (ordered-value? ctx infos props value)
-                             (or (= n 4) (nil? extra)
-                                 (positive-literal-id? extra)))
+                             (let [kind (when (active-upserts upserts)
+                                          (upsert-field-kind ctx attr props false))]
+                               (when (and (ordered-value? ctx infos props value
+                                                          (upsert-field-state upserts kind)
+                                                          kind attr)
+                                          (or (= n 4) (nil? extra)
+                                              (positive-literal-id? extra)))
+                                 (end-upsert-form! upserts)
+                                 true)))
                         :db/retract
                         (and (<= 3 n 4)
                              (or (nil? value)
@@ -2786,13 +2978,15 @@
       (when (and (or entity? props)
                  (or (not (or entity? (:db/isComponent props)))
                      (ordered-schema-proof? ctx infos)))
-        {:opcode opcode
-         :info   (when-not entity? (.get ^HashMap infos attr))}))))
+        {:opcode opcode :attr attr
+         :info   (when-not entity? (.get ^HashMap infos attr))
+         :upsert-kind (when (identical? :db/add opcode)
+                        (upsert-field-kind ctx attr props false))}))))
 
 (defn prepared-ordered-operands?
   "Check inert bound operands with the existing ordered value rules. No
   correction, lookup, allocation, pending mutation or host methods occur."
-  [ctx infos {:keys [opcode info]} e value extra]
+  [ctx infos {:keys [opcode attr info upsert-kind]} e value extra upserts]
   (and (ordered-entity? ctx infos e)
        ;; Invalid tempid operations retain their original diagnostic form.
        (or (identical? opcode :db/add)
@@ -2802,8 +2996,14 @@
          (let [props (.-props ^AttrInfo info)]
            (case opcode
              :db/add
-             (and (ordered-value? ctx infos props value)
-                  (or (nil? extra) (positive-literal-id? extra)))
+             (do
+               (when-let [^objects upserts (upsert-field-state upserts upsert-kind)]
+                 (begin-upsert-form! upserts e false)
+                 (aset upserts upsert-extended-slot true))
+               (and (ordered-value? ctx infos props value (active-upserts upserts)
+                                    upsert-kind attr)
+                    (or (nil? extra) (positive-literal-id? extra))
+                    (do (end-upsert-form! upserts) true)))
              :db/retract
              (or (nil? value) (ordered-value? ctx infos props value))
              :db.fn/retractAttribute true
@@ -2820,132 +3020,30 @@
              (every? #(or (identical? :db/id %)
                           (ordered-attribute-props ctx infos %))
                      (keys source)))
-    {:implicit? (not (contains? source :db/id))}))
+    (let [implicit? (not (contains? source :db/id))
+          fields    (when (nil? (meta source))
+                      (into {}
+                            (keep (fn [a]
+                                    (when-not (identical? :db/id a)
+                                      [a (upsert-field-kind
+                                           ctx a (.-props ^AttrInfo (.get ^HashMap infos a))
+                                           false)])))
+                            (keys source)))]
+      (cond-> {:implicit? implicit?}
+        (and fields (every? some? (vals fields)))
+        (assoc :upsert-fields fields
+               :upsert-identity? (and (not implicit?) (some #{:identity} (vals fields)))
+               :upsert-many? (boolean
+                               (some (fn [a]
+                                       (= :db.cardinality/many
+                                          (:db/cardinality (get (:schema ctx) a))))
+                                     (keys fields))))))))
 
 (defn prepared-ordered-map-operands?
   "Check flat value containers with the shared ordered map rules. Nested
   entity expansion retains ordinary preprocessing and private-ID assignment."
-  [ctx infos entity]
-  (and
-    (check-ordered-map ctx infos entity 0 false)
-    (every?
-      (fn [[a value]]
-        (or (identical? :db/id a)
-            (not (identical? :db.type/ref
-                             (.-value-type ^AttrInfo (.get ^HashMap infos a))))
-            (and (not (map? value))
-                 (or (not (literal-many-values? value))
-                     (not-any? map? value))))) entity)))
-
-(defn- upsert-prefix-id?
-  [value]
-  (or (string? value) (and (instance? Long value) (not (zero? (long value))))))
-
-(defn- note-upsert-reference!
-  [^HashSet used value]
-  (when (upsert-prefix-id? value)
-    (when-let [id (literal-tempid-key value)] (.add used id))
-    true))
-
-(defn- upsert-prefix-value?
-  [ctx infos ^HashSet used props value]
-  (let [vt (:db/valueType props)]
-    (cond
-      (identical? vt :db.type/ref)
-      (note-upsert-reference! used value)
-
-      (ordered-tuple-props? props)
-      (and (ordered-tuple-value? ctx infos props value)
-           (every? (fn [[type v]]
-                     (or (nil? v) (not= type :db.type/ref)
-                         (note-upsert-reference! used v)))
-                   (map vector (ordered-tuple-types ctx infos props (count value))
-                        value)))
-
-      :else
-      (and vt (inert-scalar-value? value)
-           (canonical-scalar-value? true vt value)))))
-
-(defn late-upsert-candidates
-  "Prove which tempids can reuse snapshot identity owners before execution.
-  Each tempid declares at most one identity and each identity value is
-  declared once. With no other identity writes, snapshot owners stay fixed
-  and no declaration can alias a provisional ID."
-  [ctx infos forms]
-  (let [rschema (:rschema ctx)
-        idents  (:db.unique/identity rschema)]
-    (when (and (not (:auto-entity-time? (:opts ctx)))
-               (some #(not= "db" (namespace %)) idents))
-      (let [used       (HashSet.)
-            declared   (HashSet.)
-            values     (HashSet.)
-            candidates (ArrayList.)
-            extended?  (volatile! (boolean (seq (:db.type/tuple rschema))))
-            field?
-            (fn [tempid a v entity-map? late?]
-              (when-let [props (when (keyword? a) ((:schema ctx) a))]
-                (when (and (not= "db" (namespace a))
-                           (not (plan/reverse-ref-attr? a))
-                           (not (:db.attr/preds props))
-                           (not (:db/tupleAttrs props))
-                           (not (get (:db/attrTuples rschema) a)))
-                  (case (:db/unique props)
-                    :db.unique/value false
-                    :db.unique/identity
-                    (when (and tempid
-                               (not= :db.cardinality/many (:db/cardinality props))
-                               (contains? #{:db.type/string :db.type/long
-                                            :db.type/keyword :db.type/uuid}
-                                          (:db/valueType props))
-                               (canonical-scalar-value? true (:db/valueType props) v)
-                               (.add declared tempid)
-                               (.add values [a v]))
-                      (when late?
-                        (.add candidates [tempid a v]))
-                      true)
-                    (if (and entity-map?
-                             (identical? clojure.lang.PersistentVector (class v))
-                             (= :db.cardinality/many (:db/cardinality props)))
-                      (do (vreset! extended? true)
-                          (every? #(upsert-prefix-value? ctx infos used props %) v))
-                      (upsert-prefix-value? ctx infos used props v))))))
-            form?
-            (fn [form]
-              (let [form (if (instance? BoundMap form) (.-data ^BoundMap form) form)]
-                (cond
-                  (plain-map? form)
-                  (let [e (:db/id form)
-                        tempid (when (upsert-prefix-id? e) (literal-tempid-key e))
-                        late? (and tempid (.contains used tempid))]
-                    (when (and (nil? (meta form))
-                               (or (not (contains? form :db/id))
-                                   (upsert-prefix-id? e))
-                               (reduce-kv (fn [_ a v]
-                                            (if (or (identical? a :db/id)
-                                                    (field? tempid a v true late?))
-                                              true (reduced false)))
-                                          true form))
-                      (when tempid (.add used tempid))
-                      true))
-
-                  (and (or (instance? BoundOperation form)
-                           (identical? clojure.lang.PersistentVector (class form)))
-                       (nil? (meta form)) (= 4 (count form))
-                       (identical? :db/add (nth form 0)))
-                  (let [e (nth form 1)]
-                    (when (upsert-prefix-id? e)
-                      (let [tempid (literal-tempid-key e)]
-                        (when (field? tempid (nth form 2) (nth form 3) false
-                                      (and tempid (.contains used tempid)))
-                          (vreset! extended? true)
-                          (when tempid (.add used tempid))
-                          true))))
-
-                  :else false)))]
-        ;; Keep the existing single-identity flat-map operator for its
-        ;; original workload. This proof extends it to ordered additions.
-        (when (and (every? form? forms) @extended? (not (.isEmpty candidates)))
-          (vec candidates))))))
+  [ctx infos entity definition upserts]
+  (check-ordered-map ctx infos entity 0 false true upserts (:upsert-fields definition)))
 
 (defn- ordered-independent-prefix
   "Select a bounded, existing-EID scalar prefix. These operands cannot be a
@@ -2976,16 +3074,16 @@
         (when (instance? datalevin.db.tx.plan.TxPlan prepared)
           {:prefix-plan prepared :prefix-count (count prefix)})))))
 
-(defn- ordered-form-shape [ctx infos form retain-decline?]
+(defn- ordered-form-shape [ctx infos form retain-decline? upserts]
   (if (plain-map? form)
-    (let [result (check-ordered-map ctx infos form 0 retain-decline?)]
+    (let [result (check-ordered-map ctx infos form 0 retain-decline? false upserts nil)]
       (cond
         (true? result) :ordered
         (identical? :dynamic-non-ordinary result) result
         (and retain-decline?
              (or (some? (meta form)) (keyword? (:db/id form)) (vector? (:db/id form))))
         :dynamic-non-ordinary))
-    (if (ordered-form? ctx infos form)
+    (if (ordered-form? ctx infos form upserts)
       :ordered
       (when (and retain-decline? (identical? :dynamic-non-ordinary
                                              (classify-ordinary-form ctx form)))
@@ -2999,14 +3097,17 @@
              (nil? (meta forms)) (seq forms)
              (not (:auto-entity-time? (:opts ctx))))
     (let [infos (or infos (HashMap.))
+          rschema (:rschema ctx)
+          upserts (when (some #(not= "db" (namespace %)) (:db.unique/identity rschema))
+                    (late-upsert-analysis (seq (:db.type/tuple rschema))))
           shape (reduce (fn [_ form]
-                          (let [shape (ordered-form-shape ctx infos form dynamic-fallback?)]
+                          (let [shape (ordered-form-shape ctx infos form dynamic-fallback? upserts)]
                             (if (identical? :ordered shape) shape (reduced shape))))
                         :ordered forms)]
       (case shape
         :ordered (merge (plan/->TxPlan ctx :ordered forms nil)
                         (ordered-independent-prefix ctx infos forms)
-                        (when-let [candidates (late-upsert-candidates ctx infos forms)]
+                        (when-let [candidates (finish-late-upserts upserts)]
                           {:late-upsert-candidates candidates}))
         :dynamic-non-ordinary (compile-program ctx forms shape)
         nil))))
@@ -3102,14 +3203,21 @@
            :blind
            (let [candidate (when-not (:skip-blind? options)
                              (compile-blind-candidate ctx forms options capture-decline?))]
-             (if (instance? BlindTemplate candidate)
+             (cond
+               (instance? BlindTemplate candidate)
                ;; A complete template excludes tuples and unresolved refs,
                ;; which are the only blind shapes that can use the mixed rule.
                {:outcome :family-decline :ctx ctx :input forms :request-shape shape
                 :fallback-shape shape :blind-template candidate}
-               (or candidate
-                   (when (needs-ordinary-insert-plan? ctx forms)
-                     (compile-mixed-region ctx forms)))))
+
+               (and candidate (not (identical? blind-attribute-decline candidate))) candidate
+
+               :else
+               (or (when (needs-ordinary-insert-plan? ctx forms)
+                     (compile-mixed-region ctx forms))
+                   (when (identical? blind-attribute-decline candidate)
+                     {:outcome :family-decline :ctx ctx :input forms :request-shape shape
+                      :fallback-shape shape :blind-attribute-declined? true}))))
            :mixed
            (compile-mixed-region* ctx forms infos)
            nil)

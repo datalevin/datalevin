@@ -50,6 +50,28 @@
                                   {:db/unique :db.unique/identity})
         (is (nil? (common/av-first-e database :unique value)))))))
 
+(deftest scalar-region-reads-the-pending-view-once
+  (let [pending (org.eclipse.collections.impl.map.mutable.primitive.LongObjectHashMap.)
+        reads   (java.util.concurrent.atomic.AtomicInteger.)
+        preparation
+        (reify common/ScalarPendingIndex
+          (pending-scalar-index [_] (.incrementAndGet reads) pending))
+        database {:store (reify i/IStore
+                           (ea-first-datom [_ _ _]
+                             (throw (AssertionError. "Missed pending value"))))}
+        entries [[1 :value 11] [2 :value 21]]]
+    (.put pending 1 (doto (java.util.HashMap.)
+                      (.put :value (datom/datom 1 :value 10 7))))
+    (.put pending 2 (doto (java.util.HashMap.)
+                      (.put :value (datom/datom 2 :value 20 7 false))))
+    (binding [common/*batch-prepare* preparation]
+      (doseq [specialize? [false true]]
+        (.set reads 0)
+        (let [datoms (execute/execute-scalar-region database entries nil 8 specialize?)]
+          (is (= 1 (.get reads)))
+          (is (= [[1 10 false] [1 11 true] [2 21 true]]
+                 (mapv (juxt :e :v datom/datom-added) datoms))))))))
+
 (deftest generic-instant-index-values-preserve-nanoseconds-and-full-range
   (let [a (java.time.Instant/ofEpochSecond 1 1)
         b (java.time.Instant/ofEpochSecond 1 2)

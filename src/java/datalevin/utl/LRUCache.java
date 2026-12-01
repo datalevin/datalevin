@@ -106,6 +106,8 @@ public class LRUCache {
     volatile long generation;
 
     boolean disabled;
+    private boolean committing;
+    private final Object publicationLock = new Object();
 
     private final Function<Object, ? extends Iterable<?>> dependencies;
     private final Map<Object, List<Object>> keyDependencies;
@@ -244,19 +246,36 @@ public class LRUCache {
         generation++;
     }
 
+    /** Serialize cache replacement with commit without locking cache entries. */
+    public Object publicationLock() {
+        return publicationLock;
+    }
+
+    /** Block publication while the native transaction becomes visible. */
+    public synchronized void beginCommit() {
+        committing = true;
+    }
+
+    public synchronized void endCommit() {
+        // A reader may have captured the invalidation generation while the
+        // native transaction was still invisible.
+        generation++;
+        committing = false;
+    }
+
     public synchronized Object get(Object key) {
         if (disabled == true) return null;
         return map.get(key);
     }
 
     public synchronized void put(Object key, Object value) {
-        if (disabled == true) return;
+        if (disabled || committing) return;
         putEntry(key, value);
     }
 
     public synchronized boolean putIfGeneration(Object key, Object value,
                                                 long expectedGeneration) {
-        if (disabled == true || generation != expectedGeneration) return false;
+        if (disabled || committing || generation != expectedGeneration) return false;
         putEntry(key, value);
         return true;
     }

@@ -327,6 +327,11 @@ Only usable for debug output.
    * `:client-opts` is the option map passed to the client if `dir` is a
  remote URI string.
 
+   * On fresh local plans for eligible three-entity reverse-reference chains,
+   the planner tests one retained join order using at most eight sampling walks.
+   Plan-cache hits reuse the selected order. To disable this default, pass
+   `:runtime-opts {:terminal-join-probe? false}`.
+
   For Datalog stores opened through this API, the default for a new local
   store is `:wal? false`. When WAL is enabled explicitly, the default
   durability profile is `:strict`; specify `:relaxed` only when accepting its
@@ -1003,6 +1008,11 @@ Only usable for debug output.
 
    * `:ha-control-plane`, consensus control-plane configuration map required
    when `:ha-mode` is `:consensus-lease`.
+
+   * On fresh local plans for eligible three-entity reverse-reference chains,
+   the planner tests one retained join order using at most eight sampling walks.
+   Plan-cache hits reuse the selected order. To disable this default, pass
+   `:runtime-opts {:terminal-join-probe? false}`.
 
   For Datalog stores opened through this API, the default for a new local
   store is `:wal? false`. When WAL is enabled explicitly, the default

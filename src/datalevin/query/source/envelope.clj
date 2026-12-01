@@ -222,11 +222,10 @@
                             [(:observed-at-ms provenance) (:valid-for-ms provenance)]))))
     estimate))
 
-(defn- alternative! [{:keys [request by-id available bound-vars check!]} alternative consumption]
+(defn- alternative! [{:keys [request available bound-vars check!] clauses :by-id} alternative consumption]
   (fields! alternative #{:id :plan :covers :prefilters :requires :columns :properties :estimate :explain
                          :scope-id :completion :constraints :access} #{})
-  (let [{:keys [covers prefilters requires columns properties constraints access]} alternative
-        clauses by-id]
+  (let [{:keys [covers prefilters requires columns properties constraints access]} alternative]
     (ensure! (and (id? (:id alternative)) (some? (:plan alternative))
                   (= (:scope-id request) (:scope-id alternative)) (= :all-bindings (:completion alternative))
                   (set? covers) (set? prefilters) (every? #(contains? clauses %) covers)
@@ -247,8 +246,11 @@
           types (pattern-types request patterns check!)
           supplied (into (into bound-vars (keys required)) (keys output))
           covered-vars (into #{} (mapcat contract/variables) (map clauses covers))
-          residual-vars (into #{} (mapcat contract/variables)
-                              (remove #(contains? covers (:id %)) (:clauses request)))]
+          needed (if (= (count covers) (count clauses))
+                   (:required-vars request)
+                   (into (:required-vars request)
+                         (comp (remove #(contains? covers (:id %))) (mapcat contract/variables))
+                         (vals clauses)))]
       (ensure! (and (seq patterns) (contains? pattern-ids (:anchor-clause access))
                     (#{:entity-lookup :value-lookup :attribute-enumeration :join} (:kind access))))
       (when (= :join (:kind access))
@@ -272,7 +274,7 @@
         (let [expected (or (get types variable) (get required variable))]
           (ensure! (and expected (= (:type expected) (:type column))
                         (= (:nullable? expected) (:nullable? column))))))
-      (ensure! (set/subset? (set/intersection covered-vars (set/union (:required-vars request) residual-vars)) supplied))
+      (ensure! (set/subset? (set/intersection covered-vars needed) supplied))
       (doseq [id (set/union covers prefilters) :let [clause (clauses id)] :when (= :predicate (:kind clause))]
         (ensure! (set/subset? (contract/variables clause) supplied)))
       (when-let [position (case (:kind access) :entity-lookup 0 :value-lookup 2 nil)]

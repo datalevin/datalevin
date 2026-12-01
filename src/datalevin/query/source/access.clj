@@ -591,8 +591,9 @@
                                requests)
              _           (ensure! (= (count requests) (count request-map)))
              live-vars
-             (get planning :required-vars
-                  (into #{} (mapcat :required-vars) requests))
+             (if (contains? planning :required-vars)
+               (:required-vars planning)
+               (into #{} (mapcat :required-vars) requests))
 
              _ (doseq [plan plans]
                  (check!)
@@ -623,10 +624,12 @@
                                           (request-map symbol)))))
                          (doseq [clause (:clauses captured)
                                  :when  (= :pattern (:kind clause))]
-                           (ensure!
-                             (some #(= % (dissoc clause :source-symbol))
-                                   (:clauses
-                                    (request-map (:source-symbol clause)))))))
+                           (let [alias (:source-symbol clause)
+                                 original (dissoc clause :source-symbol)]
+                             (ensure!
+                               (if indexes
+                                 (= original (get-in indexes [alias :by-id (:id clause)]))
+                                 (some #(= % original) (:clauses (request-map alias))))))))
                        (ensure! (identical? request captured))))))
 
              _ (doseq [[source-symbol candidates]

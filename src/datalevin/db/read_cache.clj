@@ -60,11 +60,11 @@
 (declare stage-invalidation!)
 
 (defn- with-current-cache
-  "Coordinate replacement and native commit with the current cache monitor."
+  "Serialize replacement and native commit without taking the entry monitor."
   [cache-dir f]
   (loop []
     (if-let [^LRUCache cache (.get ^ConcurrentHashMap caches cache-dir)]
-      (let [result (locking cache
+      (let [result (locking (.publicationLock cache)
                      (if (identical? cache (.get ^ConcurrentHashMap caches cache-dir))
                        (f cache)
                        ::retry))]
@@ -140,11 +140,13 @@
          (fn [^LRUCache old]
            (let [target (long (or target 0))
                  cache  (LRUCache. (:cache-limit (opts store)) target cache-dependencies)]
-             (when old
-               (when (.isDisabled old) (.disable cache))
-               (.beginInvalidation old (.target old))
-               (.clear old))
-             (.put ^ConcurrentHashMap caches (dir store) cache)
+             (if old
+               (locking old
+                 (when (.isDisabled old) (.disable cache))
+                 (.beginInvalidation old (.target old))
+                 (.clear old)
+                 (.put ^ConcurrentHashMap caches (dir store) cache))
+               (.put ^ConcurrentHashMap caches (dir store) cache))
              (mark-remote-cache-max-tx! store remote-max-tx)
              (mark-remote-cache-check! store))))))))
 
@@ -336,9 +338,10 @@
     cache-dir
     (fn [^LRUCache cache]
       (when cache
-        (.remove ^ConcurrentHashMap caches cache-dir)
-        (.beginInvalidation cache (.target cache))
-        (.clear cache))))
+        (locking cache
+          (.remove ^ConcurrentHashMap caches cache-dir)
+          (.beginInvalidation cache (.target cache))
+          (.clear cache)))))
   (.remove ^ConcurrentHashMap remote-cache-max-tx cache-dir)
   (.remove ^ConcurrentHashMap remote-cache-schema-revision cache-dir)
   (.remove ^ConcurrentHashMap remote-cache-check-ms cache-dir))
@@ -537,12 +540,16 @@
     (with-current-cache
       (dir store)
       (fn [^LRUCache cache]
-        (when cache
-          (let [batches (aget pending 3)
-                datoms (if batches (eduction cat batches) (aget pending 0))]
-            (invalidate-local! store cache datoms
-                               (long (aget pending 1)) (long (aget pending 2)))))
-        (commit!)))))
+        (if cache
+          (do
+            (locking cache
+              (let [batches (aget pending 3)
+                    datoms (if batches (eduction cat batches) (aget pending 0))]
+                (invalidate-local! store cache datoms
+                                   (long (aget pending 1)) (long (aget pending 2))))
+              (.beginCommit cache))
+            (try (commit!) (finally (.endCommit cache))))
+          (commit!))))))
 
 (defn- stage-invalidation!
   [^Store store tx-data target n cache]
@@ -593,11 +600,12 @@
            (dir store)
            (fn [^LRUCache current]
              (when current
-               (if (remote-store? store)
-                 ;; Reports omit other clients' commits and in-flight reads.
-                 (do (.beginInvalidation current (long (or target 0)))
-                     (.clear current))
-                 (invalidate-local! store current tx-data (long (or target 0)) n)))
+               (locking current
+                 (if (remote-store? store)
+                   ;; Reports omit other clients' commits and in-flight reads.
+                   (do (.beginInvalidation current (long (or target 0)))
+                       (.clear current))
+                   (invalidate-local! store current tx-data (long (or target 0)) n))))
              (mark-remote-cache-max-tx! store remote-max-tx)))
          (refresh-cache store target remote-max-tx))))))
 

@@ -4,7 +4,8 @@
             [datalevin.db.tx.plan :as plan]
             [datalevin.datom :as datom]
             [datalevin.prepare :as prepare])
-  (:import [datalevin.db.tx.plan BlindEntity AttrInfo MixedInsert MixedOperands MixedUpdate TxPlan]
+  (:import [datalevin.db.tx.plan BlindEntity BlindSource BlindTemplate AttrInfo MixedInsert
+            MixedOperands MixedUpdate TxPlan]
            [java.util HashMap HashSet]
            [org.eclipse.collections.impl.list.mutable FastList]))
 
@@ -710,6 +711,27 @@
     ;; Caller options cannot opt a pure probe into runtime operand handling.
     (is (nil? (compile/compile-blind-region ctx [{:text host}]
                                           {:caller-bound? true :allow-small-unique? true})))
+    (is (empty? @calls))))
+
+(deftest blind-admission-distinguishes-annotations-from-attribute-declines
+  (let [calls (atom [])
+        host (proxy [Object] []
+               (toString [] (swap! calls conj :correct) "value"))
+        source (with-meta {:text host} {:annotation host})
+        options {:ordered? false :capture-decline? true}
+        forms [{:value 1} source]
+        decision (compile/compile-tx ctx forms options)
+        ^BlindTemplate template (:blind-template decision)]
+    (is (compile/family-decline? decision))
+    (is (instance? BlindTemplate template))
+    (is (identical? forms (:input decision)))
+    (is (identical? source (.-source ^BlindSource (last (.-entries template)))))
+    (let [forms (conj forms {:unregistered 3})
+          decision (compile/compile-tx ctx forms options)]
+      (is (compile/family-decline? decision))
+      (is (:blind-attribute-declined? decision))
+      (is (nil? (:blind-template decision)))
+      (is (= :dynamic (:strategy (compile/continue-declined-family decision forms)))))
     (is (empty? @calls))))
 
 (def ^:private many-ctx

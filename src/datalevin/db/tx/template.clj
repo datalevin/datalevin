@@ -316,10 +316,31 @@
               out (field operation)))
     {} operations))
 
+(defn- late-upsert-layout
+  [ctx operations]
+  (let [extended? (boolean (seq (:db.type/tuple (:rschema ctx))))]
+    (when (and (or extended?
+                   (some #(or (:ordered-definition %)
+                              (:upsert-many? (:ordered-map-definition %)))
+                         operations))
+               (every? (fn [{:keys [ordered-definition ordered-map-definition]}]
+                         (if ordered-map-definition
+                           (some? (:upsert-fields ordered-map-definition))
+                           (and (:upsert-kind ordered-definition)
+                                (= 4 (:arity ordered-definition))
+                                (nil? (:annotations ordered-definition)))))
+                       operations)
+               ;; Private implicit IDs cannot be referenced by an earlier form.
+               (some #(or (:upsert-identity? (:ordered-map-definition %))
+                          (= :identity (:upsert-kind (:ordered-definition %))))
+                     operations))
+      {:extended? extended?})))
+
 (defn- ordered-layout
   "Capture the instruction shape repeated by every bound row."
   [ctx operations]
   {:row-width (count operations)
+   :late-upserts (late-upsert-layout ctx operations)
    :implicit-offsets
    (into [] (keep-indexed (fn [i op]
                             (when (:implicit? (:ordered-map-definition op)) i)))
@@ -728,36 +749,39 @@
   [template rows]
   (let [ctx     (:ctx template)
         infos   (HashMap. ^java.util.Map (:ordered-infos template))
-        entries (volatile! (transient []))]
+        entries (volatile! (transient []))
+        layout  (:ordered-layout template)
+        upserts (when-let [late-upserts (:late-upserts layout)]
+                  (compile/late-upsert-analysis (:extended? late-upserts)))]
     (when (bindings
             template rows
             (fn [operation row]
-              (if (:ordered-map-definition operation)
+              (if-let [definition (:ordered-map-definition operation)]
                 (let [entity ((:expression operation) row)]
-                  (when (compile/prepared-ordered-map-operands? ctx infos entity)
+                  (when (compile/prepared-ordered-map-operands?
+                          ctx infos entity definition upserts)
                     (vswap! entries conj!
                             (BoundMap.
                               entity
                               (some? (compile/ordinary-addition-flags
                                        ctx entity true false))
                               nil false)) true))
-                (let [{:keys [opcode info arity annotations entity value extra]
+                (let [{:keys [opcode attr info arity annotations entity value extra]
                        :as   definition}
                       (:ordered-definition operation)
                       e     (entity row)
                       value (value row)
                       extra (extra row)]
                   (when (compile/prepared-ordered-operands?
-                          ctx infos definition e value extra)
+                          ctx infos definition e value extra upserts)
                     (vswap! entries conj!
                             (BoundOperation.
-                              opcode e (nth (:source operation) 2 nil)
+                              opcode e attr
                               value extra info arity annotations))
                     true)))))
-      (let [entries    (persistent! @entries)
-            candidates (compile/late-upsert-candidates ctx infos entries)]
-        (cond-> (assoc (plan/->TxPlan ctx :ordered-program entries nil)
-                       :ordered-layout (:ordered-layout template))
+      (let [candidates (compile/finish-late-upserts upserts)]
+        (cond-> (assoc (plan/->TxPlan ctx :ordered-program (persistent! @entries) nil)
+                       :ordered-layout layout)
           candidates (assoc :late-upsert-candidates candidates))))))
 
 (defn bind-template

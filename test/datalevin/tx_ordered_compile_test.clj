@@ -91,11 +91,19 @@
     (is (= expected (:late-upsert-candidates (compile/compile-tx ctx input))))
     (let [p (template/parameter :key)
           t (template/prepare-template ctx (assoc-in input [1 :key] p) nil)]
+      (is (= {:extended? false} (get-in t [:ordered-layout :late-upserts])))
+      (is (= {:key :identity}
+             (get-in t [:operations 1 :ordered-map-definition :upsert-fields])))
       (is (= expected (:late-upsert-candidates
                         (template/bind-template t [{:key "one"}])))))
+    (let [forms (into [{:key "anonymous"}] input)
+          t (template/prepare-template ctx forms nil)]
+      (is (= expected (:late-upsert-candidates (compile/compile-tx ctx forms))))
+      (is (= expected (:late-upsert-candidates (template/bind-template t [{}])))))
     (doseq [forms [(vec (reverse input))
                    (conj input [:db/retract 1 :key "one"])
                    (conj input [:db/add 1 :key "different"])
+                   (into [{:key "one"}] input)
                    (conj input [:db/add "another" :key "one"])
                    (conj input [:db/add "later" :key "different"])]]
       (is (nil? (:late-upsert-candidates (compile/compile-tx ctx forms)))))))
@@ -105,7 +113,7 @@
                 :alias {:db/valueType :db.type/string :db/unique :db.unique/identity}
                 :refs {:db/valueType :db.type/ref :db/cardinality :db.cardinality/many}}
         prefix {:db/id "holder" :refs ["b" "new" "a"]}
-        forms [prefix {:db/id "a" :key "first"} {:db/id "b" :alias "first"}
+        forms [{:key "implicit"} prefix {:db/id "a" :key "first"} {:db/id "b" :alias "first"}
                {:db/id "new" :key "new"}]]
     (doseq [wal? [false true]]
       (let [opts {:wal? wal?}

@@ -1774,17 +1774,18 @@
                 (assoc plan ::bound-operands? true)))
             (dissoc decision :blind-template))
         (let [fallback (txcompile/continue-declined-family decision forms)]
-          ;; Strict literal rejection can leave an ordered plan or input that
-          ;; only the legacy binder accepts (for example annotated new maps).
+          ;; A structural attribute rejection applies to both blind adapters.
+          ;; Deferred runtime references may still succeed at caller binding.
           (if (identical? :ordered (:strategy fallback))
             (do (when *tx-compiler-observer* (*tx-compiler-observer* :prepared fallback))
                 fallback)
-            (or (prepare-admitted-request db forms {:strategy :blind
-                                                    ;; The carried shape admits
-                                                    ;; implicit IDs and tempids.
-                                                    :entity-kinds 1
-                                                    :allow-small-unique? allow-small-unique?
-                                                    :check-unique-avs? check-unique-avs?})
+            (or (when-not (:blind-attribute-declined? decision)
+                  (prepare-admitted-request db forms {:strategy :blind
+                                                     ;; The carried shape admits
+                                                     ;; implicit IDs and tempids.
+                                                     :entity-kinds 1
+                                                     :allow-small-unique? allow-small-unique?
+                                                     :check-unique-avs? check-unique-avs?}))
                 (assoc decision :fallback fallback)))))
       decision)))
 

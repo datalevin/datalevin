@@ -19,6 +19,7 @@
     :refer [estimate-hash-join-cost incoming-link-counts]]
    [datalevin.query.optimizer.existence :as existence]
    [datalevin.query.optimizer.existence-placement :as placement]
+   [datalevin.query.optimizer.terminal-probe :as probe]
    [datalevin.query.optimizer.graph :as qog]
    [datalevin.query.optimizer.plan-build.deferred :as deferred]
    [datalevin.query.optimizer.plan-build.filters :as filters]
@@ -334,16 +335,19 @@
     (dp-key node-ids entities (.isOrdered ^DPKey (ffirst table)))
     entities))
 
+(defn- trace-finish
+  [^List tables ^long n-1 node-ids finish]
+  (reduce
+    (fn [plans i]
+      (let [table (.get tables i)
+            in    (:in (first (:steps (first plans))))]
+        (cons (table (dp-table-key table node-ids in)) plans)))
+    [finish]
+    (range (dec n-1) -1 -1)))
+
 (defn- trace-steps
   [^List tables ^long n-1 node-ids]
-  (let [final-plans (vals (.get tables n-1))]
-    (reduce
-      (fn [plans i]
-        (let [table (.get tables i)
-              in    (:in (first (:steps (first plans))))]
-          (cons (table (dp-table-key table node-ids in)) plans)))
-      [(apply min-key :cost final-plans)]
-      (range (dec n-1) -1 -1))))
+  (trace-finish tables n-1 node-ids (apply min-key :cost (vals (.get tables n-1)))))
 
 (defn- plan-component
   ([db sources rules nodes incoming-link-counts required-vars component deferred]
@@ -400,7 +404,13 @@
                                 (shrink-space plans node-ids) plans))))
              (if (empty? (.get tables n-1))
                [nil]
-               (trace-steps tables n-1 node-ids)))))))))
+               (let [incumbent (trace-steps tables n-1 node-ids)]
+                 (if-let [rival (when (and (= n 3) probe/*budget* (= 3 (count nodes))
+                                           (= 1 (count sources)) (empty? groups)
+                                           (nil? entity-order))
+                                  (probe/rival-finish db incumbent (vals (.get tables n-1))))]
+                   (trace-finish tables n-1 node-ids rival)
+                   incumbent))))))))))
 
 (def ^:private connected-components qog/connected-components)
 

@@ -4,7 +4,8 @@
             [datalevin.db :as db]
             [datalevin.db.cache-dependencies :as deps]
             [datalevin.db.read-cache :as cache]
-            [datalevin.interface :as i])
+            [datalevin.interface :as i]
+            [datalevin.lmdb :as l])
   (:import [datalevin.utl LRUCache]
            [java.util.function Function]))
 
@@ -271,4 +272,83 @@
           (finally
             (deliver release true)
             (future-cancel writer)))))))
+
+(deftest native-commit-allows-cache-hits-and-suspends-publication
+  (doseq [fail? [false true]]
+    (with-shared-cache
+      (fn [store]
+        (let [affected [:e-datoms 1]
+              retained [:e-datoms 2]
+              before (db/cache-token store)
+              entered (promise)
+              release (promise)
+              boundary (#'cache/->ReadCacheCommit
+                         store (object-array [[(d/datom 1 :a "new")] 2 1 nil]))
+              failure (ex-info "commit failed" {})]
+          (db/cache-put store affected :old)
+          (db/cache-put store retained :unchanged)
+          (let [writer (future
+                         (try
+                           (l/commit-with-publication!
+                             boundary
+                             (fn []
+                               (deliver entered true)
+                               (assert (deref release 10000 false))
+                               (if fail? (throw failure) :committed)))
+                           (catch Exception e e)))]
+            (try
+              (is (deref entered 5000 false))
+              (let [reader (future
+                             (let [token (db/cache-token store)]
+                               (db/cache-put store affected :old)
+                               {:token token
+                                :affected (db/cache-get store affected)
+                                :retained (db/cache-get store retained)
+                                :published? (db/cache-put-if-current
+                                              store token affected :old)}))
+                    during (deref reader 5000 nil)]
+                (is (= {:affected nil :retained :unchanged :published? false}
+                       (dissoc during :token)))
+                (deliver release true)
+                (is (identical? (if fail? failure :committed)
+                                (deref writer 5000 ::timeout)))
+                (is (false? (db/cache-put-if-current store before affected :old)))
+                (is (false? (db/cache-put-if-current store (:token during) affected :old)))
+                (is (db/cache-put-if-current store (db/cache-token store)
+                                             affected :current))
+                (is (= :current (db/cache-get store affected))))
+              (finally
+                (deliver release true)
+                (deref writer 5000 nil)))))))))
+
+(deftest cache-replacement-waits-for-native-commit
+  (with-shared-cache
+    (fn [store]
+      (let [^LRUCache old (cache/cache-for-store store)
+            boundary (#'cache/->ReadCacheCommit store (object-array [nil 2 0 nil]))
+            entered (promise)
+            release (promise)
+            writer (future
+                     (l/commit-with-publication!
+                       boundary
+                       (fn []
+                         (deliver entered true)
+                         (assert (deref release 10000 false)))))]
+        (try
+          (is (deref entered 5000 false))
+          (let [started (promise)
+                replacement (future
+                              (deliver started true)
+                              (db/refresh-cache store 3)
+                              (cache/cache-for-store store))]
+            (is (deref started 5000 false))
+            (is (= ::waiting (deref replacement 100 ::waiting)))
+            (deliver release true)
+            (let [^LRUCache current (deref replacement 5000 nil)]
+              (is (some? current))
+              (is (not (identical? old current)))
+              (is (= 3 (.target current)))))
+          (finally
+            (deliver release true)
+            (deref writer 5000 nil)))))))
 
