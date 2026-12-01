@@ -1920,26 +1920,18 @@
 
 (defn- clean-open-recovery-fast-path
   [lmdb state]
-  (let [last-record   (:last-record-summary state)
-        marker        (some-> (read-commit-marker-state lmdb) :current)
-        applied-lsn   (long (or (some-> (:meta-last-applied-lsn state) deref) 0))
-        committed-lsn (long (max 0 (dec (long @(:next-lsn state)))))]
-    (when (and (:commit-marker? state)
-               last-record
-               marker
-               (= applied-lsn committed-lsn)
-               (= committed-lsn (long (:lsn last-record)))
-               (= committed-lsn (long (:applied-lsn marker)))
-               (= (long (:segment-id last-record))
-                  (long (:txlog-segment-id marker)))
-               (= (long (:offset last-record))
-                  (long (:txlog-record-offset marker)))
-               (= (long (:checksum last-record))
-                  (long (:txlog-record-crc marker))))
-      (vreset! (:marker-revision state) (long (:revision marker)))
-      {:from-lsn committed-lsn
-       :last-record nil
-       :replayed 0})))
+  (when (:commit-marker? state)
+    (when-let [last-record (:last-record-summary state)]
+      (let [applied-lsn (long (or (some-> (:meta-last-applied-lsn state) deref) 0))
+            committed-lsn (max 0 (dec (long @(:next-lsn state))))]
+        (when (= applied-lsn committed-lsn (long (:lsn last-record)))
+          (when-let [marker (:current (read-commit-marker-state lmdb))]
+            (when (and (= committed-lsn (long (:applied-lsn marker)))
+                       (= (long (:segment-id last-record)) (long (:txlog-segment-id marker)))
+                       (= (long (:offset last-record)) (long (:txlog-record-offset marker)))
+                       (= (long (:checksum last-record)) (long (:txlog-record-crc marker))))
+              (vreset! (:marker-revision state) (long (:revision marker)))
+              {:from-lsn committed-lsn :last-record nil :replayed 0})))))))
 
 (defn txlog-recover-on-open!
   [lmdb]

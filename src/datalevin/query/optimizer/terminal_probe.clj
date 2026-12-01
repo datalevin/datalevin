@@ -79,39 +79,40 @@
   "Return the cheapest retained different finish only if all eight walks clear
   twice the raw match count needed to double its cost plus the probe allowance."
   [database [base prefix winner] finals]
-  (let [[root] (:steps base)
-        [middle] (:steps prefix)
-        [edge filter-step] (:steps winner)
-        store (:store database)]
-    (when (and (instance? Store store) (enabled? database)
-               (not (db/pending-tx-cache? database))
-               (> (count finals) 1)
-               (= 1 (count (:steps base))) (= :init (plan/step-type root))
-               (not (:know-e? root)) (= 1 (count (:steps prefix)))
-               (reverse-link? middle 0) (reverse-link? edge (count (:cols root))))
-      (let [rival (reduce (fn [best stage]
-                            (if (and (not= (set (:in edge)) (set (:in (first (:steps stage)))))
-                                     (or (nil? best) (< (:cost stage) (:cost best))))
-                              stage best))
-                          nil finals)
-            point (point-value root)]
-        ;; An indexed terminal expansion in the rival is exposed to the same
-        ;; uncertainty. Price only a rival whose last step follows a forward ref.
-        (when (and rival (#{:identity :merge} (plan/step-type (first (:steps rival))))
-                   (or (:result root)
-                       (and (some? point)
-                            (#{:db.type/long :db.type/ref :db.type/boolean}
-                             (:db/valueType ((i/schema store) (:attr root)))))))
-          (let [fixed (+ (double (:cost prefix)) (estimate-link-cost (:size prefix) 0))
-                unit (+ (double c/magic-cost-link-retrieval)
-                        (if filter-step (double (estimate-scan-v-cost filter-step 1)) 0.0))
-                budget ^AtomicBoolean *budget*]
-            (when (and (pos? unit) (> (double (:cost winner)) fixed)
-                       (.compareAndSet budget true false))
-              ;; Each walk needs at most four index operations. The one
-              ;; uncached point count brings the per-query maximum to 33.
-              ;; Require a twofold modeled advantage after a 160-unit allowance.
-              ;; Each independent draw must exceed twice that break-even workload.
-              (let [threshold (/ (* 2.0 (- (* 2.0 (+ 160.0 (:cost rival))) fixed)) unit)]
-                (when (all-walks-pass? store root middle edge point threshold)
-                  rival)))))))))
+  (when (and *budget* (.get ^AtomicBoolean *budget*) (> (count finals) 1)
+             (= 1 (count (:steps base))) (= 1 (count (:steps prefix))))
+    (let [[root] (:steps base)
+          [middle] (:steps prefix)
+          [edge filter-step] (:steps winner)
+          store (:store database)]
+      (when (and (= :init (plan/step-type root)) (not (:know-e? root))
+                 (reverse-link? middle 0) (reverse-link? edge (count (:cols root)))
+                 (instance? Store store) (enabled? database)
+                 (not (db/pending-tx-cache? database)))
+        (let [winner-inputs (set (:in edge))
+              rival (reduce (fn [best stage]
+                              (if (and (or (nil? best) (< (:cost stage) (:cost best)))
+                                       (not= winner-inputs (set (:in (first (:steps stage))))))
+                                stage best))
+                            nil finals)
+              point (point-value root)]
+          ;; An indexed terminal expansion in the rival is exposed to the same
+          ;; uncertainty. Price only a rival whose last step follows a forward ref.
+          (when (and rival (#{:identity :merge} (plan/step-type (first (:steps rival))))
+                     (or (:result root)
+                         (and (some? point)
+                              (#{:db.type/long :db.type/ref :db.type/boolean}
+                               (:db/valueType ((i/schema store) (:attr root)))))))
+            (let [fixed (+ (double (:cost prefix)) (estimate-link-cost (:size prefix) 0))
+                  unit (+ (double c/magic-cost-link-retrieval)
+                          (if filter-step (double (estimate-scan-v-cost filter-step 1)) 0.0))
+                  budget ^AtomicBoolean *budget*]
+              (when (and (pos? unit) (> (double (:cost winner)) fixed)
+                         (.compareAndSet budget true false))
+                ;; Each walk needs at most four index operations. The one
+                ;; uncached point count brings the per-query maximum to 33.
+                ;; Require a twofold modeled advantage after a 160-unit allowance.
+                ;; Each independent draw must exceed twice that break-even workload.
+                (let [threshold (/ (* 2.0 (- (* 2.0 (+ 160.0 (:cost rival))) fixed)) unit)]
+                  (when (all-walks-pass? store root middle edge point threshold)
+                    rival))))))))))

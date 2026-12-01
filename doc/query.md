@@ -1060,6 +1060,28 @@ dominating envelope: it uses at least the observed sample mean, the
 storage-derived default fanout, and the semantic fallback floor. The selected
 ratio is cached within the planning component and used to estimate later joins.
 
+A unique target attribute has at most one matching entity per value, so the
+fanout floor determines its guarded estimate without probing the source sample.
+For a local database, a caller that already knows a non-unique attribute's
+maximum degree can supply it in the connection's runtime options. For example,
+given a verified bound of four matches per value of `:credit/movie` at
+transaction 149 in the database being opened, pass:
+
+```clojure
+{:runtime-opts {:sample-fanout-bounds {:max-tx 149
+                                     :attributes {:credit/movie 4}}}}
+```
+
+Use a proven upper bound or an exact maximum from that database revision.
+A maximum seen in a sample can underestimate the true maximum. On fresh plans
+the planner uses supplied integer bounds from zero to four after checking the
+committed revision. If the entire degree range lies below or at the floor,
+the estimate is exact immediately. Otherwise, at 32 and 128 distinct sample
+positions it can stop when the finite-population confidence interval for the
+guarded mean fits within 10% of the current estimate (5% error budget per
+summary). The fallback counts all available positions. Writes expire supplied
+bounds, and fully materialized inputs retain their exact fanout counts.
+
 Empirical-Bayes shrinkage and optional tail corrections are alternative
 policies evaluated by the CIDR work; they are not the estimator used by this
 branch. See the

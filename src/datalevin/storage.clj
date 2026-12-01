@@ -1658,7 +1658,9 @@
                    {:attribute   attr
                     :target-type new-vt
                     :errors      @errors}))
-        (let [txs (FastList.)]
+        (let [txs       (FastList.)
+              threshold c/*giants-zstd-threshold*
+              level     c/*giants-zstd-level*]
           ;; 1) delete old datoms using old :data encoding
           (doseq [[^Datom datom _] coerced]
             (let [e  (.-e datom)
@@ -1693,7 +1695,8 @@
               (when giant?
                 (.advance-max-gt store)
                 (let [{:keys [value vtype]} (encode-giant-datom
-                                              (d/datom e attr new-v))]
+                                              (d/datom e attr new-v) nil
+                                              threshold level)]
                   (.add txs (lmdb/kv-tx :put c/giants cur-gt value
                                         :id vtype [:append]))))))
           ;; 3) single atomic write
@@ -1723,12 +1726,13 @@
 (def ^:private ^:const vi-deletes-slot 10)
 
 (deftype ^:private PendingTextOp [^Datom datom op])
+(deftype ^:private GiantWrites [^HashMap ids threshold level])
 
 (def ^:private ^:const recent-attr-slot 0)
 (def ^:private ^:const recent-info-slot 1)
 (def ^:private ^:const attr-infos-slot 2)
 (def ^:private ^:const work-slot 3)
-(def ^:private ^:const giants-slot 4)
+(def ^:private ^:const giant-writes-slot 4)
 
 (defn- index-work! ^objects [^objects state]
   (or (aget state work-slot)
@@ -3065,7 +3069,8 @@
                                 (Indexable. nil aid v (.-f i) (.-b i) max-gt)
                                 i)
         key        (when giant? (giant-datom-key e attr v))
-        ^HashMap giants (when giant? (aget state giants-slot))]
+        ^GiantWrites giant-writes (when giant? (aget state giant-writes-slot))
+        ^HashMap giants (when giant-writes (.-ids giant-writes))]
     ;; Reports can retain repeated adds after a retraction. Reuse their
     ;; logical identity instead of allocating another physical giant key.
     (if (and giants (not (.isEmpty giants)) (.containsKey giants key))
@@ -3079,14 +3084,19 @@
                     noindex?))
         (let [next-gt (if giant? (.advance-max-gt store) max-gt)]
           (when giant?
-            (let [{:keys [value vtype]}
+            (let [^GiantWrites writes
+                  (or giant-writes
+                      ;; Capture the policy only when this plan emits a giant.
+                      (let [writes (GiantWrites. (HashMap.)
+                                                 c/*giants-zstd-threshold*
+                                                 c/*giants-zstd-level*)]
+                        (aset state giant-writes-slot writes)
+                        writes))
+                  {:keys [value vtype]}
                   (encode-giant-datom (d/datom e attr v)
-                                      (when (zero? (.-f i)) vb))]
-              (let [^HashMap giants (or giants
-                                       (let [giants (HashMap.)]
-                                         (aset state giants-slot giants)
-                                         giants))]
-                (.put giants key max-gt))
+                                      (when (zero? (.-f i)) vb)
+                                      (.-threshold writes) (.-level writes))]
+              (.put ^HashMap (.-ids writes) key max-gt)
               (.add txs (lmdb/kv-tx :put c/giants max-gt value
                                     :id vtype (when-not noindex?
                                                 [:append])))))
@@ -3140,7 +3150,8 @@
         embedding-domains (when embedding-work? (aget ai 3))
         fulltext-domains (when embedding-work? (aget ai 4))
         noindex?   (aget ai 5)
-        ^HashMap giants (aget state giants-slot)
+        ^GiantWrites giant-writes (aget state giant-writes-slot)
+        ^HashMap giants (when giant-writes (.-ids giant-writes))
         planned? (and giants (not (.isEmpty giants)))
         candidate-key (when (d/storage-reference d)
                         (idx/take-giant-key! (.-lmdb store) d aid))
@@ -3271,7 +3282,7 @@
          ;; Encoding metadata is stable until preparation changes the schema.
          ;; Reuse it across the owned group instead of resolving each attribute
          ;; and allocating its cache again for every request.
-         state (object-array (inc giants-slot))
+         state (object-array (inc giant-writes-slot))
          ^objects attr-infos
          (if attr-cache
            (if (identical? (aget attr-cache 0) store-schema)

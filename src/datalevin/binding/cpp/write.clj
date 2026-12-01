@@ -380,14 +380,11 @@
                                 (int flags))]
       (when-not (= item-count written)
         (raise "LMDB wrote only part of an AVE MDB_MULTIPLE batch"
-               {:expected item-count :written written})))
-    (when-let [observer (write-observer)]
-      (observer item-count))
-    (when-let [observer (write-flags-observer)]
-      (observer item-count flags))))
+               {:expected item-count :written written})))))
 
 (defn- put-ave-multiple-run!
-  [^DBI ave ^Cursor cur ^objects datoms start end flags ^BufVal values]
+  [^DBI ave ^Cursor cur ^objects datoms start end flags ^BufVal values
+   observer flags-observer]
   (let [start (long start)
         end   (long end)
         flags (long flags)]
@@ -396,6 +393,8 @@
         (let [item-count (long
                            (min (long ave-multiple-max-items) (- end i)))]
           (put-ave-multiple-chunk! ave cur datoms i item-count flags values)
+          (when observer (observer item-count))
+          (when flags-observer (flags-observer item-count flags))
           (recur (+ i item-count)))))))
 
 (defn- put-ave-added-datom!
@@ -413,7 +412,8 @@
       (.put cur (int flags)))))
 
 (defn- put-ave-added-segment!
-  [^DBI ave ^Cursor cur ^objects datoms start end flags]
+  [^DBI ave ^Cursor cur ^objects datoms start end flags
+   observer flags-observer]
   (let [start      (long start)
         end        (long end)
         item-count (- end start)
@@ -426,7 +426,8 @@
                                ^IMultipleBuffer ave buffer-size)]
           ;; AVE values are fixed-width entity IDs, so one sorted
           ;; (attribute, value) segment crosses JNI in one MDB_MULTIPLE call.
-          (put-ave-multiple-run! ave cur datoms start end flags values))
+          (put-ave-multiple-run!
+            ave cur datoms start end flags values observer flags-observer))
         (loop [i start]
           (when (< i end)
             (put-ave-added-datom!
@@ -460,7 +461,7 @@
 
 (defn- put-ave-add-only-runs!
   [^DBI ave ^Cursor cur ^objects datoms n
-   ^Boolean all-new-entities?]
+   ^Boolean all-new-entities? observer flags-observer]
   (let [n (long n)]
     (loop [i 0]
       (when (< i n)
@@ -476,9 +477,11 @@
                                  (ave-appenddup-start
                                    ave cur datoms i end all-new-entities?)
                                  end)]
-              (put-ave-added-segment! ave cur datoms i append-start (int 0))
               (put-ave-added-segment!
-                ave cur datoms append-start end DTLV/MDB_APPENDDUP)
+                ave cur datoms i append-start (int 0) observer flags-observer)
+              (put-ave-added-segment!
+                ave cur datoms append-start end DTLV/MDB_APPENDDUP
+                observer flags-observer)
               (recur end))))))))
 
 (defn add-only-datom-batch?
@@ -651,12 +654,14 @@
                         (.put-val eav (.-avg tx) :raw)
                         (.put cur (int 0)))
                       (put-eav-datom-tx eav txn tx)))))
-              append?))]
+              append?))
+          observer       (write-observer)
+          flags-observer (write-flags-observer)]
       (when-not fused? (Arrays/parallelSort datoms 0 n datom-ave-comparator))
       (with-open [^Cursor cur (.multipleWriteCursor ^IMultipleBuffer ave txn)]
         (if add-only?
           (put-ave-add-only-runs!
-            ave cur datoms n all-new-entities?)
+            ave cur datoms n all-new-entities? observer flags-observer)
           (loop [i 0]
             (when (< i n)
               (let [^DatomKVTxData tx (aget datoms i)]
@@ -675,7 +680,8 @@
                             (put-ave-added-datom! ave cur (aget datoms j) (int 0))
                             (recur (unchecked-inc j))))
                         (put-ave-added-segment!
-                          ave cur datoms append-start end DTLV/MDB_APPENDDUP)))
+                          ave cur datoms append-start end DTLV/MDB_APPENDDUP
+                          observer flags-observer)))
                     (recur end))
                   (do
                     (if (.-added? tx)

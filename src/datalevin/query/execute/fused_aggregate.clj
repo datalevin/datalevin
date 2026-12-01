@@ -328,15 +328,18 @@
           (let [anchor (some #(first (:steps %)) (ffirst (vals (:plan context))))
                 size (:mcount anchor)
                 store (.-store ^DB database)
-                [source & inputs] (:qin parsed-q)]
+                inputs (:qin parsed-q)]
             (when (and (number? size) (<= (double *min-input*) (double size))
-                       (instance? Store store) (not (db/pending-tx-cache? database))
-                       (not (lmdb/writing? (.-lmdb ^Store store)))
-                       (instance? BindScalar source) (instance? SrcVar (:variable source))
-                       (= '$ (get-in source [:variable :symbol]))
-                       (every? #(and (instance? BindScalar %)
-                                     (instance? Variable (:variable %))) inputs))
-              (plan-scan context database store anchor size))))))))
+                       (instance? Store store))
+              (let [source (first inputs)
+                    variable (:variable source)]
+                (when (and (instance? BindScalar source) (instance? SrcVar variable)
+                           (= '$ (:symbol variable))
+                           (every? #(and (instance? BindScalar %)
+                                         (instance? Variable (:variable %))) (next inputs))
+                           (not (db/pending-tx-cache? database))
+                           (not (lmdb/writing? (.-lmdb ^Store store))))
+                  (plan-scan context database store anchor size))))))))))
 
 (defn- reduce-range
   [{:keys [database aids scan-columns columns input-columns input-values

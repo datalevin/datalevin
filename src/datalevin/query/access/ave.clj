@@ -16,7 +16,7 @@
    [datalevin.query.access :as access])
   (:import
    [datalevin.datom Datom]
-   [datalevin.parser Constant DefaultSrc FindRel Pattern Predicate Variable]
+   [datalevin.parser Constant FindRel Pattern Predicate Variable]
    [org.eclipse.collections.impl.list.mutable FastList]))
 
 (def ^:private ^:const ^long default-batch-size 1024)
@@ -192,21 +192,14 @@
   (first
     (keep-indexed
       (fn [i clause]
-        (when (and (instance? Pattern clause)
-                   (instance? DefaultSrc (:source ^Pattern clause)))
-          (let [pattern (:pattern ^Pattern clause)]
-            (when (and (= 3 (count pattern))
-                       (instance? Variable (nth pattern 0))
-                       (instance? Constant (nth pattern 1))
-                       (keyword? (:value ^Constant (nth pattern 1)))
-                       (instance? Variable (nth pattern 2))
-                       (= order-var (:symbol ^Variable (nth pattern 2))))
-              {:clause-idx i
-               :clause     clause
-               :orig-clause (nth (:qorig-where parsed-q) i)
-               :entity-var (:symbol ^Variable (nth pattern 0))
-               :order-var  order-var
-               :attr       (:value ^Constant (nth pattern 1))}))))
+        (when-let [[e a v] (dp/variable-attribute-pattern clause)]
+          (when (= order-var (:symbol ^Variable v))
+            {:clause-idx i
+             :clause clause
+             :orig-clause (nth (:qorig-where parsed-q) i)
+             :entity-var (:symbol ^Variable e)
+             :order-var order-var
+             :attr (:value ^Constant a)})))
       (:qwhere parsed-q))))
 
 (defn- term-value
@@ -256,14 +249,7 @@
         values        (delay (access/planning-input-values
                                {:parsed-q parsed-q :inputs inputs
                                 :input-values input-values}))]
-    (if (and (instance? FindRel find)
-             (finite-limit? limit)
-             (pos? (long limit))
-             (seq (:qorder parsed-q))
-             (nil? (:qwith parsed-q))
-             (empty? (:qhaving parsed-q))
-             (nil? (:qreturn-map parsed-q))
-             (ordered-projection? find-elements (:qorder parsed-q) values)
+    (if (and (ordered-projection? find-elements (:qorder parsed-q) values)
              (= 1 (count dbs))
              (not (db/pending-tx-cache? (first dbs))))
       (if-let [[order-var direction] (first-order-key (:qorder parsed-q))]
@@ -324,22 +310,17 @@
 
 (defn- limit-pattern
   [schema bound clause]
-  (when (and (instance? Pattern clause)
-             (instance? DefaultSrc (:source ^Pattern clause)))
-    (let [[e a v :as pattern] (:pattern ^Pattern clause)
-          attr (when (instance? Constant a) (:value ^Constant a))
-          evar (when (instance? Variable e) (:symbol ^Variable e))
-          vvar (when (instance? Variable v) (:symbol ^Variable v))
-          props (get schema attr)]
-      (when (and (= 3 (count pattern)) evar vvar (not= evar vvar)
-                 (not (bound evar)) (not (bound vvar))
-                 (keyword? attr) (not (:db/noindex props))
-                 ;; The cursor resumes by value/tie equality. Only offer new
-                 ;; candidates for scalars and tuples of scalars, not arrays
-                 ;; or untyped values whose equality is unknown here.
-                 (or (c/tuple-value-types (:db/valueType props))
-                     (= :db.type/tuple (:db/valueType props))))
-        {:attr attr :entity-var evar :value-var vvar}))))
+  (when-let [[e a v] (dp/variable-attribute-pattern clause)]
+    (let [evar (:symbol ^Variable e)
+          vvar (:symbol ^Variable v)]
+      (when (and evar vvar (not= evar vvar) (not (bound evar)) (not (bound vvar)))
+        (let [attr (:value ^Constant a)
+              props (get schema attr)
+              value-type (:db/valueType props)]
+          ;; Resuming by value/tie equality requires a scalar or tuple.
+          (when (and (not (:db/noindex props))
+                     (or (c/tuple-value-types value-type) (= :db.type/tuple value-type)))
+            {:attr attr :entity-var evar :value-var vvar}))))))
 
 (defn- limit-access-plan
   [source parsed-q demand i clause {:keys [attr entity-var value-var]}]
@@ -374,14 +355,7 @@
   [{:keys [parsed-q inputs demand] :as planning-context}]
   (let [find  (:qfind parsed-q)
         limit (:qlimit parsed-q)]
-    (if (and (instance? FindRel find)
-             (finite-limit? limit)
-             (pos? (long limit))
-             (empty? (:qorder parsed-q))
-             (nil? (:qwith parsed-q))
-             (empty? (:qhaving parsed-q))
-             (nil? (:qreturn-map parsed-q))
-             (every? #(instance? Variable %) (dp/find-elements find))
+    (if (and (every? #(instance? Variable %) (dp/find-elements find))
              ;; Function access, rules and disjunctions keep their existing
              ;; planning paths. This alternative covers patterns and filters.
              (every? #(or (instance? Pattern %) (instance? Predicate %))
@@ -408,7 +382,11 @@
       [])))
 
 (defn discover-plans
-  [planning-context]
-  (if (seq (get-in planning-context [:parsed-q :qorder]))
-    (discover-ordered-plans planning-context)
-    (discover-limit-plans planning-context)))
+  [{:keys [parsed-q] :as planning-context}]
+  (let [limit (:qlimit parsed-q)]
+    (if (and (instance? FindRel (:qfind parsed-q)) (finite-limit? limit) (pos? (long limit))
+             (nil? (:qwith parsed-q)) (empty? (:qhaving parsed-q)) (nil? (:qreturn-map parsed-q)))
+      (if (seq (:qorder parsed-q))
+        (discover-ordered-plans planning-context)
+        (discover-limit-plans planning-context))
+      [])))

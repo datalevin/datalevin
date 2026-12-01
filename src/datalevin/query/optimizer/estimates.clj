@@ -15,15 +15,20 @@
    [datalevin.constants :as c]
    [datalevin.util :as u]
    [datalevin.db :as db]
+   [datalevin.custom-datalog :as cd]
    [datalevin.interface :refer [av-size]]
+   [datalevin.lmdb :as lmdb]
+   [datalevin.storage :as storage]
    [datalevin.join :as j]
    [datalevin.parser :as dp]
    [datalevin.pipe :as p]
    [datalevin.query.resolve :as qresolve]
    [datalevin.query-util :as qu])
   (:import
-   [java.util HashMap IdentityHashMap List]
+   [java.util BitSet HashMap IdentityHashMap List Random]
+   [java.util.concurrent ThreadLocalRandom]
    [datalevin.db DB]
+   [datalevin.storage Store]
    [datalevin.parser Variable ]))
 
 (declare estimate-hash-join-cost estimate-link-cost)
@@ -326,33 +331,109 @@
               (p/remove-end-scan tuples)))))
 
 (defn- count-init-follows-summary
-  [^DB db tuples attr index]
-  (let [store    (.-store db)
-        ^List ts (p/remove-end-scan tuples)
-        n        (.size ts)]
+  [^DB db ^List rows attr index]
+  (let [store (.-store db)
+        n     (.size rows)]
     (loop [i   0
            sum 0.0]
       (if (< i n)
-        (let [^objects t (.get ts i)]
+        (let [^objects t (.get rows i)]
           (recur (u/long-inc i)
                  (+ sum
                     (double (av-size store attr (aget t index))))))
         {:n n
          :sum sum}))))
 
+(defn- stable-fanout?
+  [n population sum bound floor]
+  ;; Two-sided Hoeffding–Serfling interval, sharing 5% error across
+  ;; the interim looks. Compare the guarded estimate at 10% tolerance.
+  (let [mean   (/ (double sum) n)
+        radius (* bound (Math/sqrt (/ (* (- 1.0 (/ (double (dec n)) population))
+                                         (if (> population 128) (Math/log 80.0) (Math/log 40.0)))
+                                      (* 2.0 n))))
+        ratio  (max floor mean)]
+    (and (>= (max floor (- mean radius)) (* 0.90 ratio))
+         (<= (max floor (min bound (+ mean radius))) (* 1.10 ratio)))))
+
+(defn- bounded-fanout-summary
+  [^DB db ^List rows attr index bound floor]
+  (let [store (.-store db)
+        size  (.size rows)
+        last-look (if (> size 128) 128 32)
+        seen  (BitSet. size)
+        ;; Separate the target draws from the seeded source-row sampler.
+        ^Random rng (if-some [seed u/*reservoir-sampling-seed*]
+                      (Random. (bit-xor (long seed) 0x67cf529d))
+                      (ThreadLocalRandom/current))]
+    (loop [n 0 sum 0.0]
+      (let [rank (loop [i (.nextInt rng size)]
+                   (if (.get seen i) (recur (.nextInt rng size)) i))
+            ^objects row (.get rows rank)
+            d     (long (av-size store attr (aget row index)))
+            count' (inc n)
+            total (+ sum d)]
+        (.set seen rank)
+        (cond
+          (and (<= d bound) (or (= count' 32) (= count' 128))
+               (stable-fanout? count' size total bound floor))
+          {:n count' :sum total}
+
+          ;; Finish in source order after the last look or a contradicted bound.
+          (or (> d bound) (= count' last-look))
+          (loop [i (.nextClearBit seen 0) sum total]
+            (if (< i size)
+              (let [^objects t (.get rows i)]
+                (recur (.nextClearBit seen (inc i))
+                       (+ sum (double (av-size store attr (aget t index))))))
+              {:n size :sum sum}))
+
+          :else (recur count' total))))))
+
+(defn- sampled-fanout-summary
+  [^DB db ^List rows attr index floor]
+  (cond
+    (nil? floor) (count-init-follows-summary db rows attr index)
+
+    ;; For a unique AV, every possible mean is already at or below the floor.
+    (and (>= floor 1.0) (:db/unique ((db/-schema db) attr))) {:n 0 :sum 0.0}
+
+    :else
+    (let [snapshot (db/runtime-opt db :sample-fanout-bounds)
+          bound    (get (:attributes snapshot) attr)
+          store    (.-store db)]
+      (if (and (integer? bound) (<= 0 bound 4)
+               (or (<= bound floor) (> (.size rows) 32))
+               (= (:max-tx snapshot) (.-max-tx db))
+               (instance? Store store) (not (db/pending-tx-cache? db))
+               (not (lmdb/writing? (.-lmdb ^Store store))))
+        (let [kv (.-lmdb ^Store store)]
+          ;; A retained DB can share a live index with a newer DB. Read the
+          ;; durable revision and the degree lookups in one native snapshot.
+          (cd/with-snapshot kv
+            (cond
+              (not= (.-max-tx db) (storage/transaction-max-tx kv))
+              (count-init-follows-summary db rows attr index)
+              (<= bound floor) {:n 0 :sum 0.0}
+              :else (bounded-fanout-summary db rows attr index bound floor))))
+        (count-init-follows-summary db rows attr index)))))
+
 (defn count-init-follows-summary-cached
-  "Cache count and sum by sample identity, without hashing the sample list."
-  [^DB db ^IdentityHashMap cache tuples attr index]
-  (let [^HashMap entries (or (.get cache tuples)
-                             (let [m (HashMap.)]
-                               (.put cache tuples m)
-                               m))
-        k                [::link-follow-summary attr index]]
-    (if (.containsKey entries k)
-      (.get entries k)
-      (let [summary (count-init-follows-summary db tuples attr index)]
-        (.put entries k summary)
-        summary))))
+  "Cache the number and sum of sampled fanout probes by sample identity.
+  With a guarded floor, stop early only for a known small degree bound."
+  ([db cache tuples attr index]
+   (count-init-follows-summary-cached db cache tuples attr index nil))
+  ([^DB db ^IdentityHashMap cache tuples attr index floor]
+   (let [^HashMap entries (or (.get cache tuples)
+                              (let [m (HashMap.)]
+                                (.put cache tuples m)
+                                m))
+         k                [::link-follow-summary attr index floor]]
+     (or (.get entries k)
+         (let [summary (sampled-fanout-summary
+                         db (p/remove-end-scan tuples) attr index floor)]
+           (.put entries k summary)
+           summary)))))
 
 (defn count-or-join-follows
   "Count the linked output of an or-join sample."

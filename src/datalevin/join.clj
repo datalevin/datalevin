@@ -13,6 +13,7 @@
    [datalevin.relation :as r]
    [datalevin.db :as db]
    [datalevin.query-util :as qu]
+   [datalevin.timeout :as timeout]
    [datalevin.util :as u :refer [ concatv raise]])
   (:import
    [java.math BigInteger]
@@ -25,18 +26,19 @@
 ;; hash join
 
 (defn- resolve-eid
-  [eid]
+  [source eid]
   (cond
     (number? eid)     eid
-    (sequential? eid) (db/entid qu/*implicit-source* eid)
+    (sequential? eid) (db/entid source eid)
     :else             eid))
 
 (defn getter-fn
   [attrs attr]
   (let [idx (attrs attr)]
     (if (contains? qu/*lookup-attrs* attr)
-      (fn contained-int-getter-fn [^objects tuple]
-        (resolve-eid (aget tuple idx)))
+      (let [source qu/*implicit-source*]
+        (fn contained-int-getter-fn [^objects tuple]
+          (resolve-eid source (aget tuple idx))))
       (fn int-getter [^objects tuple] (aget tuple idx)))))
 
 (defn- tuple-key-fns
@@ -58,19 +60,20 @@
               (when r? (aset resolve i true))
               (recur (unchecked-inc i) (next common-attrs)))))
         (if resolve?
-          [(fn build-resolved-tuple-key [^objects tuple]
-             (let [^objects arr (object-array n)]
-               (dotimes [i n]
-                 (let [v (aget tuple (aget idxs i))]
-                   (aset arr i (if (aget resolve i) (resolve-eid v) v))))
-               (r/wrap-array arr)))
-           (let [^objects scratch (object-array n)
-                 lookup           (r/array-lookup)]
-             (fn lookup-resolved-tuple-key [^objects tuple]
-               (dotimes [i n]
-                 (let [v (aget tuple (aget idxs i))]
-                   (aset scratch i (if (aget resolve i) (resolve-eid v) v))))
-               (r/reset-array-lookup! lookup scratch)))]
+          (let [source qu/*implicit-source*]
+            [(fn build-resolved-tuple-key [^objects tuple]
+               (let [^objects arr (object-array n)]
+                 (dotimes [i n]
+                   (let [v (aget tuple (aget idxs i))]
+                     (aset arr i (if (aget resolve i) (resolve-eid source v) v))))
+                 (r/wrap-array arr)))
+             (let [^objects scratch (object-array n)
+                   lookup           (r/array-lookup)]
+               (fn lookup-resolved-tuple-key [^objects tuple]
+                 (dotimes [i n]
+                   (let [v (aget tuple (aget idxs i))]
+                     (aset scratch i (if (aget resolve i) (resolve-eid source v) v))))
+                 (r/reset-array-lookup! lookup scratch)))])
           [(fn build-tuple-key [^objects tuple]
              (let [^objects arr (object-array n)]
                (dotimes [i n]
@@ -149,8 +152,8 @@
           (conj! d e2)))
       (transient []) vec2)))
 
-(defn hash-join
-  [rel1 rel2]
+(defn- hash-join-with-deadline
+  [rel1 rel2 deadline]
   (let [tuples1      ^List (:tuples rel1)
         tuples2      ^List (:tuples rel2)
         attrs1       (:attrs rel1)
@@ -164,7 +167,7 @@
         [key-fn2 lookup-key-fn2] (tuple-key-fns attrs2 common-attrs)
         attrs        (zipmap (concatv keep-attrs1 keep-attrs2) (range))]
     (if (or (nil? tuples1) (nil? tuples2))
-      (r/relation! attrs (FastList.))
+      (r/relation! attrs (FastList.) deadline)
       (if (< (.size tuples1) (.size tuples2))
         (r/relation!
           attrs
@@ -186,7 +189,8 @@
                       (dotimes [j (.size tuples1)]
                         (.add acc (r/join-tuples (.get tuples1 j) keep-idxs1
                                                  tuple2 keep-idxs2))))))))
-            acc))
+            acc)
+          deadline)
         (r/relation!
           attrs
           (let [acc                     (FastList.)
@@ -208,7 +212,12 @@
                         (.add acc (r/join-tuples tuple1 keep-idxs1
                                                  (.get tuples2 j)
                                                  keep-idxs2))))))))
-            acc))))))
+            acc)
+          deadline)))))
+
+(defn hash-join
+  ([rel1 rel2] (hash-join-with-deadline rel1 rel2 timeout/*deadline*))
+  ([rel1 rel2 deadline] (hash-join-with-deadline rel1 rel2 deadline)))
 
 (defn- checked-relation [rel check!]
   (let [^List tuples (:tuples rel)]
@@ -819,8 +828,8 @@
 
         attrs    (qu/intersect-keys attrs-a attrs-b)
         key-fn-b (tuple-key-fn attrs-b attrs)
-        hash     ^Map (hash-tuples key-fn-b tuples-b)
-        key-fn-a (second (tuple-key-fns attrs-a attrs))]
+        key-fn-a (second (tuple-key-fns attrs-a attrs))
+        hash     ^Map (hash-tuples key-fn-b tuples-b)]
     (assoc a :tuples (let [res (FastList.)]
                        (dotimes [i (.size ^List tuples-a)]
                          (let [t (.get ^List tuples-a i)]

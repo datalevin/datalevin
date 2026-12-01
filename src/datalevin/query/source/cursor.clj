@@ -42,21 +42,23 @@
 
 (defn- nonnegative? [x] (and (integer? x) (<= 0 x Long/MAX_VALUE)))
 
+(defn- matching-column? [column supplied]
+  (when (and (value/plain-map? column) (= 3 (count column)))
+    (let [{:keys [variable type nullable?]} column]
+      (and variable type (some? nullable?)
+           (= variable (:variable supplied)) (= type (:type supplied))
+           (= nullable? (:nullable? supplied))))))
+
 (defn- matching-columns?
   "Compare the ordered layout, ignoring provider annotations on typed columns."
   [planned columns]
-  (and (vector? planned) (vector? columns) (= (count planned) (count columns))
-       (reduce-kv
-         (fn [_ i {:keys [variable type nullable?]}]
-           (let [column (nth planned i)]
-             (if (and (value/plain-map? column) variable type (some? nullable?)
-                      (= variable (:variable column))
-                      (= type (:type column))
-                      (= nullable? (:nullable? column))
-                      (= 3 (count column)))
-               true
-               (reduced false))))
-         true columns)))
+  (and (vector? planned) (vector? columns)
+       (let [n (count planned)]
+         (and (= n (count columns))
+              (loop [i 0]
+                (or (= i n)
+                    (and (matching-column? (nth planned i) (nth columns i))
+                         (recur (inc i)))))))))
 
 (defn- captured!
   "Bind the selected plan to this invocation and construct its open request."
@@ -74,16 +76,16 @@
                   (= context (select-keys request common-keys)))
              :open)
     (let [{:keys [source-symbol region-id scope-id alternative-id]} options
-          entry (some #(when (= source-symbol (:symbol %)) %) (:entries group))
-          descriptor (:descriptor entry)]
-      (ensure! (and entry (identical? descriptor (:source-descriptor request))
-                    (= source-symbol (:source-symbol request))
+          descriptor (:source-descriptor request)]
+      (ensure! (and (= source-symbol (:source-symbol request))
                     (= region-id (:region-id request)) (nonnegative? region-id)
                     (= scope-id (:scope-id request) (:scope-id alternative)
                        (get-in descriptor [:scope :id]))
                     (= alternative-id (:id alternative)) (some? (:plan alternative))
                     (= :all-bindings (:completion alternative)))
                :open)
+      (let [entry (some #(when (= source-symbol (:symbol %)) %) (:entries group))]
+        (ensure! (and entry (identical? descriptor (:descriptor entry))) :open))
       (ensure! (and (matching-columns? (:requires options) (:requires alternative))
                     (= dependent? (boolean (seq (:requires alternative))))
                     (matching-columns? (:columns options) (:columns alternative)))
@@ -91,7 +93,7 @@
       {:alternative alternative
        :request (cond-> (assoc context
                                :alternative-id (:id alternative) :plan (:plan alternative)
-                               :source-symbol (:symbol entry)
+                               :source-symbol source-symbol
                                :definition-fingerprint (:definition-fingerprint descriptor)
                                :scope-id scope-id :region-id region-id)
                   (contains? (:properties alternative) :consumption-group)

@@ -148,15 +148,7 @@
 
         {:keys [bindings required-vars]} request
         access           (:access alternative)
-        anchor           (:anchor-clause access)
-        anchor-clause    (get by-id anchor)
-        covered-patterns (covered-patterns! by-id covers prefilters anchor)
-        required         (column-map (columns! requires check!))
-        output           (column-map (columns! columns check!))
-        provided         (into (into bound-vars (keys required)) (keys output))
-        covered-vars     (into #{}
-                               (mapcat #(contract/variables (get by-id %)))
-                               covers)]
+        anchor           (:anchor-clause access)]
     (ensure!
       (and (alternative-id? id)
            (some? (:plan alternative))
@@ -165,31 +157,39 @@
            (value/plain-map? access)
            (every? #(or (#{:kind :anchor-clause} %) (qualified-keyword? %))
                    (keys access))
-           (contains? kind-rank (:kind access))
-           (#{:identical :unstable} (:replay properties))
-           (= [] (:ordering properties))
-           (= :none (:blocking-state properties))))
-    (doseq [[variable column] required]
-      (check!)
-      (ensure! (supplies? (get available variable) column)))
-    (ensure! (set/subset? (set/intersection required-vars covered-vars)
-                          provided))
-    (doseq [id    (concat covers prefilters)
-            :let  [clause (by-id id)]
-            :when (= :predicate (:kind clause))]
-      (ensure! (set/subset? (contract/variables clause) provided)))
-    (let [position (case (:kind access)
-                     :entity-lookup 0
-                     :value-lookup  2
-                     nil)]
-      (when position
-        (let [[tag x] (nth (:terms anchor-clause) position)]
-          (ensure!
-            (or (= :const tag)
-                (and (= :var tag)
-                     (or (contains? bindings x)
-                         (contains? required x))))))))
-    covered-patterns))
+           (contains? kind-rank (:kind access))))
+    (ensure! (and (#{:identical :unstable} (:replay properties))
+                  (= [] (:ordering properties))
+                  (= :none (:blocking-state properties))))
+    (let [anchor-clause    (get by-id anchor)
+          covered-patterns (covered-patterns! by-id covers prefilters anchor)
+          required         (column-map (columns! requires check!))
+          output           (column-map (columns! columns check!))
+          provided         (into (into bound-vars (keys required)) (keys output))
+          covered-vars     (into #{}
+                                 (mapcat #(contract/variables (get by-id %)))
+                                 covers)]
+      (doseq [[variable column] required]
+        (check!)
+        (ensure! (supplies? (get available variable) column)))
+      (ensure! (set/subset? (set/intersection required-vars covered-vars)
+                            provided))
+      (doseq [id    (concat covers prefilters)
+              :let  [clause (by-id id)]
+              :when (= :predicate (:kind clause))]
+        (ensure! (set/subset? (contract/variables clause) provided)))
+      (let [position (case (:kind access)
+                       :entity-lookup 0
+                       :value-lookup  2
+                       nil)]
+        (when position
+          (let [[tag x] (nth (:terms anchor-clause) position)]
+            (ensure!
+              (or (= :const tag)
+                  (and (= :var tag)
+                       (or (contains? bindings x)
+                           (contains? required x))))))))
+      covered-patterns)))
 
 (defn- build-candidate!
   [runtime {:keys [request by-id check!]} alternative consumption implementation covered-patterns]
@@ -335,59 +335,44 @@
       (if (neg? (compare-keys key best (constantly nil))) key best))
     (:work-keys (options plan))))
 
-(defn- cardinality-key
-  "Fresh provider counts rank alternatives, without becoming native costs or
-  proofs of emptiness. Unknown/expired counts retain canonical structural order."
+(defn- fresh-rows
+  "Return a usable advisory row count, including zero. Staleness never proves emptiness."
   [plan ^long now ^long max-age]
-  (let [estimate   (:advisory-estimate plan)
-        dependent? (seq (:requires (options plan)))
-        rows       (get estimate (if dependent? :rows-per-binding :rows))
-
+  (let [estimate (:advisory-estimate plan)
         {:keys [kind observed-at-ms valid-for-ms]} (:provenance estimate)]
-    (if (and (#{:low :medium :high} (:confidence estimate))
-             (#{:exact :statistics :heuristic} kind)
-             (number? rows) (not (neg? (compare rows 0)))
-             (integer? observed-at-ms) (<= 0 observed-at-ms now)
-             (<= (- now (long observed-at-ms)) max-age)
-             (or (nil? valid-for-ms)
-                 (< (- now (long observed-at-ms)) (long valid-for-ms))))
-      [0 rows] [1 0])))
+    (when (and (#{:low :medium :high} (:confidence estimate)) (#{:exact :statistics :heuristic} kind)
+               (integer? observed-at-ms) (<= 0 observed-at-ms now))
+      (let [age (- now (long observed-at-ms))
+            rows (get estimate (if (seq (:requires (options plan))) :rows-per-binding :rows))]
+        (when (and (number? rows) (not (neg? (compare rows 0))) (<= age max-age)
+                   (or (nil? valid-for-ms) (< age (long valid-for-ms))))
+          rows)))))
+
+(defn- cardinality-key [plan now max-age]
+  (if-some [rows (fresh-rows plan now max-age)] [0 rows] [1 0]))
 
 (defn- elapsed-cost
   [plan tuples limits now max-age]
-  (let [e          (:advisory-estimate plan)
-        o          (options plan)
-        dependent? (seq (:requires o))
-        batch      (min (long (:binding-rows limits))
-                        (long (get-in o [:capture :alternative :constraints
-                                         :max-binding-rows]
-                                      (:binding-rows limits))))]
-    (when (zero? (long (first (cardinality-key plan now max-age))))
-      (join-cost/access-time e tuples batch dependent?))))
+  (when (some? (fresh-rows plan now max-age))
+    (let [o (options plan)
+          batch (min (long (:binding-rows limits))
+                     (long (get-in o [:capture :alternative :constraints :max-binding-rows]
+                                   (:binding-rows limits))))]
+      (join-cost/access-time (:advisory-estimate plan) tuples batch (seq (:requires o))))))
 
 (defn repeatable-estimate
   "Borrow fresh advisory quantities for a repeatable, stable branch access.
   This does not grant an open or infer completeness from a row estimate."
   [runtime plan planning]
-  (let [o              (options plan)
-        p              (permissions/planning-permission
-                         (:consumption o) (get-in o [:capture :alternative]))
-        [unknown rows] (cardinality-key
-                         plan (System/currentTimeMillis)
-                         (get planning :estimate-max-age-ms 300000))]
-    (when (and (zero? (long unknown))
-               (= :many (:opens p))
-               (= :identical (get-in o [:capture :alternative :properties
-                                        :replay])))
-      {:rows       rows
-       :estimate   (:advisory-estimate plan)
-       :dependent? (boolean (seq (:requires o)))
-       :batch
-       (min (long (:binding-rows (control/limits (:control runtime))))
-            (long (get-in o [:capture :alternative :constraints
-                             :max-binding-rows]
-                          (:binding-rows (control/limits
-                                           (:control runtime))))))})))
+  (let [o (options plan)
+        alternative (get-in o [:capture :alternative])
+        p (permissions/planning-permission (:consumption o) alternative)]
+    (when (and (= :many (:opens p)) (= :identical (get-in alternative [:properties :replay])))
+      (when-some [rows (fresh-rows plan (System/currentTimeMillis)
+                                   (get planning :estimate-max-age-ms 300000))]
+        (let [limit (long (:binding-rows (control/limits (:control runtime))))]
+          {:rows rows :estimate (:advisory-estimate plan) :dependent? (boolean (seq (:requires o)))
+           :batch (min limit (long (get-in alternative [:constraints :max-binding-rows] limit)))})))))
 
 (defn price-schedule
   "Price a previously validated schedule without provider callbacks or rows."
@@ -402,10 +387,7 @@
           (:operators schedule))]
     (join-cost/price
       choices (:input-columns schedule)
-      (fn [plan]
-        (let [[unknown rows] (cardinality-key plan now max-age)]
-          (when (zero? (long unknown))
-            rows)))
+      #(fresh-rows % now max-age)
       (when (not= :cardinality (:cost-model planning))
         {:access-cost
          #(elapsed-cost %1 %2 (control/limits (:control runtime)) now max-age)

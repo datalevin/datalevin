@@ -1581,7 +1581,12 @@
   "Resolve an analyzed flat request under the writer. Native owners, live
   pending overlays and identity correction never enter the reusable proof."
   [db {:keys [entities repeated? safe? syntax-checked? identity?]} ctx]
-  (let [store (:store db) schema (:schema ctx)]
+  (let [store      (:store db)
+        schema     (:schema ctx)
+        ;; Only an active batch owns a pending prefix for the safe prepass.
+        read-owner (when safe?
+                     (when-let [preparation txcommon/*batch-prepare*]
+                       (txcommon/av-owner-reader db preparation)))]
     (loop [es (seq entities) tempids {} planned (transient [])]
       (if-let [entity (first es)]
         (if-let [a (first (filter identity? (keys entity)))]
@@ -1597,10 +1602,7 @@
               (let [stored     (when safe? (i/av-first-e store a v))
                     resolution (when safe? (IdentityResolution. a v stored))
                     eid        (if resolution
-                                 ;; Ordinary attempts clear these indexes on entry;
-                                 ;; only an active batch owns a pending prefix.
-                                 (if txcommon/*batch-prepare*
-                                   (txprep/identity-owner db resolution) stored)
+                                 (if read-owner (read-owner db a v stored) stored)
                                  (txcommon/av-first-e db a v))]
                 (recur (next es)
                        (cond-> tempids eid (assoc (:db/id entity) eid))

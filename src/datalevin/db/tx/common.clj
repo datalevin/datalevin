@@ -330,14 +330,18 @@
                        (resolver-index-active? db preparation) stored-eid))))
 
 (defn av-owner-reader
-  "Capture the unique-owner view for a callback-free scan of normalized AVs."
-  [db]
-  (let [preparation *batch-prepare*
-        pending     (unique-pending-index preparation)
-        resolver?   (when-not pending (resolver-index-active? db preparation))
-        store       (:store db)]
-    (fn [_ a v]
-      (resolve-av-owner db a v pending resolver? (i/av-first-e store a v)))))
+  "Capture the unique-owner view for a callback-free scan of normalized AVs.
+  The returned reader accepts a planned native result, including absence."
+  ([db] (av-owner-reader db *batch-prepare*))
+  ([db preparation]
+   (let [pending   (unique-pending-index preparation)
+         resolver? (when-not pending (resolver-index-active? db preparation))
+         store     (:store db)]
+     (fn
+       ([_ a v]
+        (resolve-av-owner db a v pending resolver? (i/av-first-e store a v)))
+       ([_ a v stored-eid]
+        (resolve-av-owner db a v pending resolver? stored-eid))))))
 
 (defn ea-datoms
   "Resolve current attribute datoms for CAS and retraction preparation."

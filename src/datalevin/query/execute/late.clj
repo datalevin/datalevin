@@ -541,59 +541,46 @@
         (some #(= sym (:symbol %))
               (concat qwith (dp/collect-vars-distinct qhaving))))))
 
+(defn- match-range-comparisons
+  [context pending idx source-db {:keys [value] :as producer}]
+  ;; Only the two comparisons may consume the value. Stop at the third
+  ;; other use before resolving any bound terms.
+  (let [uses (into [] (comp (keep-indexed
+                              (fn [i candidate]
+                                (when (and (not= i idx) (contains? (qu/collect-vars candidate) value))
+                                  i)))
+                            (take 3)) pending)]
+    (when (= 2 (count uses))
+      (let [[i j] uses
+            left (nth pending i)
+            right (nth pending j)]
+        (when-let [a (range-boundary context value left)]
+          (when-let [b (range-boundary context value right)]
+            (when (not= (:side a) (:side b))
+              (let [[lower upper] (if (= :lower (:side a)) [a b] [b a])
+                    clause (nth pending idx)]
+                (assoc producer
+                       :kind :indexed-range
+                       :source-db source-db
+                       :pattern-clause clause
+                       :predicate-clauses [left right]
+                       :selected-idxs [idx i j]
+                       :selected-clauses [clause left right]
+                       :range [(:endpoint lower) (:endpoint upper)])))))))))
+
 (defn- indexed-range-candidate
   [context pending current-entity idx clause]
-  (when-let [{:keys [source entity attr value] :as producer}
-             (data-pattern-parts clause '$)]
-    (let [bound       (qresolve/bound-vars context)
-          source-db   (get (:sources context) source)
-          schema      (when source-db (db/-schema source-db))
-          attr-schema (get schema attr)]
-      (when (and (= entity current-entity)
-                 source-db
-                 (db/-searchable? source-db)
-                 attr-schema
-                 (not (:db/noindex attr-schema))
-                 (not (contains? bound value))
-                 (qor/exact-inequality-range?
-                   (idx/value-type attr-schema))
-                 (not (identical? :db.cardinality/many
-                                  (:db/cardinality attr-schema)))
-                 (not (query-result-var? context value)))
-        (let [uses
-              (keep-indexed
-                (fn [i candidate]
-                  (when (contains? (qu/collect-vars candidate) value)
-                    i))
-                pending)
-              pred-idxs  (remove #{idx} uses)
-              boundaries (mapv
-                           (fn [i]
-                             (when-let [boundary
-                                        (range-boundary context value
-                                                        (nth pending i))]
-                               (assoc boundary :idx i)))
-                           pred-idxs)
-              lower      (filterv #(= :lower (:side %)) boundaries)
-              upper      (filterv #(= :upper (:side %)) boundaries)]
-          (when (and (= 3 (count uses))
-                     (= 2 (count pred-idxs))
-                     (every? some? boundaries)
-                     (= 1 (count lower))
-                     (= 1 (count upper)))
-            (let [predicate-idxs (sort (map :idx boundaries))
-                  selected-idxs  (into [idx] predicate-idxs)]
-              (assoc producer
-                     :kind              :indexed-range
-                     :source-db         source-db
-                     :pattern-clause    clause
-                     :predicate-clauses (mapv #(nth pending %)
-                                              predicate-idxs)
-                     :selected-idxs     selected-idxs
-                     :selected-clauses  (mapv #(nth pending %)
-                                              selected-idxs)
-                     :range             [(:endpoint (first lower))
-                                         (:endpoint (first upper))]))))))))
+  (when-let [{:keys [source entity attr value] :as producer} (data-pattern-parts clause '$)]
+    (when (= entity current-entity)
+      (let [source-db (get (:sources context) source)]
+        (when (and source-db (db/-searchable? source-db))
+          (let [field (get (db/-schema source-db) attr)]
+            (when (and field (not (:db/noindex field))
+                       (not (identical? :db.cardinality/many (:db/cardinality field)))
+                       (qor/exact-inequality-range? (idx/value-type field))
+                       (not (contains? (qresolve/bound-vars context) value))
+                       (not (query-result-var? context value)))
+              (match-range-comparisons context pending idx source-db producer))))))))
 
 (defn- indexed-range-fanout
   [source attr [[lower-kind lower] [upper-kind upper]]]

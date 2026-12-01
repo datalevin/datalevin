@@ -47,6 +47,7 @@
    [datalevin.rules :as rules]
    [datalevin.rules.clause :as rule-clause]
    [datalevin.storage :as storage]
+   [datalevin.timeout :as timeout]
    [datalevin.util :as u :refer [raise concatv]])
   (:import
    [java.util HashMap HashSet IdentityHashMap List Set]
@@ -127,64 +128,76 @@
 ;; binding
 
 (defprotocol IBinding
-  ^Relation (in->rel [binding value]))
+  ^Relation (in->rel [binding value] [binding value deadline]))
 
 (def tuple-producing-fns
   "Set of function symbols that produce tuples and can benefit from
   knowing which indices are needed."
   #{'fulltext 'idoc-match 'vec-neighbors 'embedding-neighbors})
 
+(defn- bind-collection-items [binding coll deadline]
+  (transduce (map #(in->rel binding % deadline))
+             (fn ([rel] rel) ([a b] (r/sum-rel a b deadline)))
+             (r/relation! {} (FastList.) deadline)
+             coll))
+
 (extend-protocol IBinding
   BindIgnore
-  (in->rel [_ _]
-    (r/prod-rel))
+  (in->rel
+    ([_ _] (r/prod-rel))
+    ([_ _ deadline] (r/relation! {} (r/prod-tuples) deadline)))
 
   BindScalar
-  (in->rel [binding value]
-    (r/relation! {(get-in binding [:variable :symbol]) 0}
-                 (doto (FastList.) (.add (into-array Object [value])))))
+  (in->rel
+    ([binding value] (in->rel binding value timeout/*deadline*))
+    ([binding value deadline]
+     (r/relation! {(get-in binding [:variable :symbol]) 0}
+                  (r/single-tuples (into-array Object [value])) deadline)))
 
   BindColl
-  (in->rel [binding coll]
-    (cond
-      (instance? Relation coll) coll
+  (in->rel
+    ([binding coll] (in->rel binding coll timeout/*deadline*))
+    ([binding coll deadline]
+     (let [item-binding (:binding binding)]
+       (cond
+         (instance? Relation coll) coll
 
-      (not (u/seqable? coll))
-      (raise "Cannot bind value " coll " to collection " (dp/source binding)
-             {:error :query/binding, :value coll, :binding (dp/source binding)})
+         (not (u/seqable? coll))
+         (raise "Cannot bind value " coll " to collection " (dp/source binding)
+                {:error :query/binding, :value coll, :binding (dp/source binding)})
 
-      (empty? coll)
-      (empty-rel binding)
+         (empty? coll)
+         (empty-rel binding deadline)
 
-      (instance? BindScalar (:binding binding))
-      (r/relation! {(get-in binding [:binding :variable :symbol]) 0}
-                   (r/vertical-tuples coll))
+         (instance? BindScalar item-binding)
+         (r/relation! {(get-in item-binding [:variable :symbol]) 0}
+                      (r/vertical-tuples coll) deadline)
 
-      (and (instance? java.util.List coll)
-           (instance? BindTuple (:binding binding)))
-      (if-let [projection
-               (qtuple/tuple-binding-projection (:binding binding))]
-        (tuple-list->rel binding coll projection)
-        (transduce (map #(in->rel (:binding binding) %)) r/sum-rel coll))
+         (and (instance? List coll) (instance? BindTuple item-binding))
+         (if-let [projection (qtuple/tuple-binding-projection item-binding)]
+           (tuple-list->rel binding coll projection deadline)
+           (bind-collection-items item-binding coll deadline))
 
-      :else
-      (transduce (map #(in->rel (:binding binding) %)) r/sum-rel coll)))
+         :else
+         (bind-collection-items item-binding coll deadline)))))
 
   BindTuple
-  (in->rel [binding coll]
-    (cond
-      (not (u/seqable? coll))
-      (raise "Cannot bind value " coll " to tuple " (dp/source binding)
-             {:error :query/binding, :value coll, :binding (dp/source binding)})
+  (in->rel
+    ([binding coll] (in->rel binding coll timeout/*deadline*))
+    ([binding coll deadline]
+     (cond
+       (not (u/seqable? coll))
+       (raise "Cannot bind value " coll " to tuple " (dp/source binding)
+              {:error :query/binding, :value coll, :binding (dp/source binding)})
 
-      (< (count coll) (count (:bindings binding)))
-      (raise "Not enough elements in a collection " coll " to bind tuple "
-             (dp/source binding)
-             {:error :query/binding, :value coll, :binding (dp/source binding)})
+       (< (count coll) (count (:bindings binding)))
+       (raise "Not enough elements in a collection " coll " to bind tuple "
+              (dp/source binding)
+              {:error :query/binding, :value coll, :binding (dp/source binding)})
 
-      :else
-      (reduce j/hash-join
-              (map #(in->rel %1 %2) (:bindings binding) coll)))))
+       :else
+       (reduce #(j/hash-join %1 %2 deadline)
+               (map #(in->rel %1 %2 deadline) (:bindings binding) coll))))))
 
 (defn- refresh-query-schemas
   [{:keys [sources] :as context}]
@@ -456,7 +469,8 @@
   [production binding projection needed tuple-fn]
   (let [^List tuples (:tuples production)
         size         (.size tuples)
-        initial-res  (FastList. size)]
+        initial-res  (FastList. size)
+        deadline     timeout/*deadline*]
     (loop [i 0, ^objects product-plan nil, ^List res initial-res]
       (if (< i size)
         (let [tuple ^objects (.get tuples i)
@@ -466,13 +480,13 @@
             (let [bound-rel
                   (cond
                     needed
-                    (r/relation! (:attrs projection) val)
+                    (r/relation! (:attrs projection) val deadline)
 
                     (and projection (instance? java.util.List val))
-                    (tuple-list->rel binding val projection)
+                    (tuple-list->rel binding val projection deadline)
 
                     :else
-                    (in->rel binding val))
+                    (in->rel binding val deadline))
                   bound-attrs (:attrs bound-rel)]
               (if (or (nil? product-plan)
                       (= (aget product-plan 0) bound-attrs))
@@ -483,16 +497,16 @@
                   (recur (unchecked-inc-int i) plan res))
                 (let [joined (j/hash-join
                                (r/relation! (:attrs production)
-                                            (r/single-tuples tuple))
-                               bound-rel)
+                                            (r/single-tuples tuple) deadline)
+                               bound-rel deadline)
                       merged (r/sum-rel
-                               (r/relation! (aget product-plan 1) res)
-                               joined)]
+                               (r/relation! (aget product-plan 1) res deadline)
+                               joined deadline)]
                   (recur (unchecked-inc-int i)
                          product-plan (:tuples merged)))))))
         (if product-plan
-          (r/relation! (aget product-plan 1) res)
-          (j/hash-join production (empty-rel binding)))))))
+          (r/relation! (aget product-plan 1) res deadline)
+          (j/hash-join production (empty-rel binding deadline) deadline))))))
 
 (defn bind-by-fn
   [context clause]

@@ -63,17 +63,18 @@
               (recur (long end))))
           (recur (u/long-inc idx)))))))
 
+(defn first-plan-segment
+  [context db steps step-type]
+  (when (and context c/query-partitioned-execution?
+             (pos? (long c/query-partition-target-size))
+             (pos? (long c/query-partition-min-input-size))
+             (pos? (long c/query-partition-min-step-count)))
+    (when (and (identical? :init (step-type (first steps))) (not (pipeline/writing? db)))
+      (next-partition-segment steps 1 step-type))))
+
 (defn partition-plan?
   [context db steps step-type]
-  (let [minimum (long c/query-partition-min-step-count)]
-    (and context
-         c/query-partitioned-execution?
-         (not (pipeline/writing? db))
-         (pos? (long c/query-partition-target-size))
-         (pos? (long c/query-partition-min-input-size))
-         (pos? minimum)
-         (identical? :init (step-type (first steps)))
-         (some? (next-partition-segment steps 1 step-type)))))
+  (boolean (first-plan-segment context db steps step-type)))
 
 (defn partition-participant-capacity
   ^long [^long n ^long cpu-count ^long pool-slots ^long target-size]
@@ -226,21 +227,17 @@
                        (conj counts (.size ^List result)))))))))))
 
 (defn execute
-  [db steps step-type step-execute pipeline-span explain]
-  (let [n (count steps)]
-    (loop [idx    0
-           tuples nil
-           counts []]
-      (if-let [[segment-start segment-end]
-               (next-partition-segment steps idx step-type)]
-        (let [prefix (pipeline-span (subvec steps idx segment-start) tuples)
-              segment
-              (execute-partition-segment
-                db steps segment-start segment-end (:tuples prefix)
-                step-type step-execute explain)]
-          (recur (long segment-end) (:tuples segment)
-                 (into (into counts (:counts prefix)) (:counts segment))))
-        (let [tail   (pipeline-span (subvec steps idx n) tuples)
-              tuples (:tuples tail)
-              counts (into counts (:counts tail))]
-          {:tuples tuples :counts counts})))))
+  ([db steps step-type step-execute pipeline-span explain]
+   (execute db steps step-type step-execute pipeline-span explain
+            (next-partition-segment steps 0 step-type)))
+  ([db steps step-type step-execute pipeline-span explain first-segment]
+   (loop [idx 0 tuples nil counts [] segment first-segment]
+     (if-let [[start end] segment]
+       (let [prefix (pipeline-span (subvec steps idx start) tuples)
+             result (execute-partition-segment
+                      db steps start end (:tuples prefix) step-type step-execute explain)]
+         (recur (long end) (:tuples result)
+                (into (into counts (:counts prefix)) (:counts result))
+                (next-partition-segment steps end step-type)))
+       (let [tail (pipeline-span (subvec steps idx) tuples)]
+         {:tuples (:tuples tail) :counts (into counts (:counts tail))})))))

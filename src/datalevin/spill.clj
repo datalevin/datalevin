@@ -33,7 +33,7 @@
    [org.eclipse.collections.impl.list.mutable FastList]
    [datalevin.utl UniqueVectorSet]
    [clojure.lang ISeq IPersistentVector MapEntry Util Sequential
-    IPersistentMap MapEquivalence IObj IFn IPersistentSet]))
+    IPersistentMap MapEquivalence IObj IFn IPersistentSet IReduce Var]))
 
 (defonce memory-pressure (volatile! 0))
 
@@ -124,7 +124,9 @@
       (.clean c))
     (close-spill-resources! disk spill-dir)))
 
-(declare ->SVecSeq ->RSVecSeq)
+(def ^:private no-reduce-init (Object.))
+
+(declare ->SVecSeq ->RSVecSeq reduce-spill-vector)
 
 (defn- spill-tx [db bindings txs]
   (binding [nv/*spill-bindings* bindings nv/*wire-native-value* false]
@@ -280,6 +282,11 @@
       (.nth this i)
       nf))
 
+  IReduce
+
+  (reduce [this rf] (reduce-spill-vector this rf no-reduce-init 0 false))
+  (reduce [this rf init] (reduce-spill-vector this rf init 0 false))
+
   Iterable
 
   (iterator [this]
@@ -308,6 +315,50 @@
 
   (toString [this] (str (into [] this))))
 
+(defn- spill-read-frame [bindings]
+  (binding [nv/*spill-bindings* bindings nv/*wire-native-value* false]
+    (Var/getThreadBindingFrame)))
+
+(defn- read-spilled-index [db index caller-frame codec-frame]
+  (Var/resetThreadBindingFrame codec-frame)
+  (try
+    (first (i/get-value db c/tmp-dbi index :id))
+    (finally (Var/resetThreadBindingFrame caller-frame))))
+
+(defn- reduce-spill-vector
+  [^SpillableVector v rf init start reverse?]
+  (let [^FastList memory (.-memory v)
+        total           (.-total v)
+        disk            (.-disk v)
+        caller-frame    (Var/getThreadBindingFrame)
+        no-init         no-reduce-init
+        step            (if reverse? -1 1)]
+    (loop [index (long start) acc init codec-frame nil]
+      (if (if reverse? (<= 0 index) (< index ^long @total))
+        (do
+          (when (and reverse? (>= index ^long @total))
+            (throw (IndexOutOfBoundsException.)))
+          (let [in-memory? (< index (.size memory))
+                db         (when-not in-memory? @disk)
+                codec-frame (or codec-frame (when db (spill-read-frame (.-native-bindings v))))
+                item       (if in-memory?
+                             (.get memory (int index))
+                             (when db (read-spilled-index db index caller-frame codec-frame)))
+                next-index (+ index step)]
+            ;; Keep reducer callbacks in the caller's binding frame and demand
+            ;; the next item only after the current callback has completed.
+            (if (identical? no-init acc)
+              (recur next-index item codec-frame)
+              (let [next-value (rf acc item)]
+                (if (reduced? next-value) @next-value
+                    (recur next-index next-value codec-frame))))))
+        (if (identical? no-init acc) (rf) acc)))))
+
+(defn- reduce-spill-seq [v rf init index reverse?]
+  (when (>= (long index) (count v))
+    (throw (IndexOutOfBoundsException.)))
+  (reduce-spill-vector v rf init index reverse?))
+
 (deftype SVecSeq [^SpillableVector v
                   ^long i]
   ISeq
@@ -333,7 +384,11 @@
       (if (not= (count this) (count other))
         false
         (every? true? (map #(Util/equiv %1 %2) this other)))
-      false)))
+      false))
+
+  IReduce
+  (reduce [_ rf] (reduce-spill-seq v rf no-reduce-init i false))
+  (reduce [_ rf init] (reduce-spill-seq v rf init i false)))
 
 (deftype RSVecSeq [^SpillableVector v
                    ^long i]
@@ -359,7 +414,11 @@
       (if (not= (count this) (count other))
         false
         (every? true? (map #(Util/equiv %1 %2) this other)))
-      false)))
+      false))
+
+  IReduce
+  (reduce [_ rf] (reduce-spill-seq v rf no-reduce-init i true))
+  (reduce [_ rf init] (reduce-spill-seq v rf init i true)))
 
 (defn new-spillable-vector
   ([] (new-spillable-vector nil nil))

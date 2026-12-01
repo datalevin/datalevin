@@ -101,24 +101,23 @@
   projection-only attributes. Keep their EAV existence tests before aggregation;
   ordinary bound lookups reconstruct the selected rows after the result window."
   [{:keys [parsed-q sources] :as context}]
-  (let [find     (:qfind parsed-q)
-        elements (dp/find-elements find)
-        limit    (:qlimit parsed-q)]
-    (if (and *aggregate-enrichment?*
-             (instance? FindRel find)
-             (some dp/aggregate? elements)
-             (every? #(or (instance? Variable %) (dp/aggregate? %)) elements)
-             (let [groups (keep #(when (instance? Variable %) (:symbol %))
-                                elements)]
-               (= (count groups) (count (distinct groups))))
-             (seq (:qorder parsed-q))
-             (some? limit) (pos? (long limit))
-             (not (:aggregate-enrichment context)))
-      (let [find-vars   (vec (dp/find-vars find))
-            groups
-            (into #{}
-                  (keep #(when (instance? Variable %) (:symbol %)))
-                  elements)
+  (let [find (:qfind parsed-q)
+        limit (:qlimit parsed-q)
+        elements (:elements find)
+        groups (when (and *aggregate-enrichment?* (instance? FindRel find)
+                          (seq (:qorder parsed-q)) (some? limit) (pos? (long limit))
+                          (not (:aggregate-enrichment context)))
+                 (reduce (fn [groups element]
+                           (cond
+                             (dp/aggregate? element) groups
+                             (and (instance? Variable element)
+                                  (not (contains? groups (:symbol element))))
+                             (conj groups (:symbol element))
+                             :else (reduced nil)))
+                         #{} elements))]
+    ;; Each non-aggregate element contributed one distinct grouping variable.
+    (if (and (seq groups) (< (count groups) (count elements)))
+      (let [find-vars (vec (dp/find-vars find))
             order-indices
             (mapv (fn [[v direction]]
                     [(if (integer? v) v
@@ -210,34 +209,20 @@
 
 (defn- post-top-k-enrichment-entry
   [clause]
-  (let [clause (strip-clause-source clause)
-        call   (when (and (vector? clause) (= 2 (count clause)))
-                 (first clause))
-        f      (when (sequential? call) (first call))
-
-        [_ source entity else-val & attrs] call
-
-        binding      (when call (dp/parse-binding (second clause)))
-        binding-vars (when call
-                       (filterv qu/binding-var?
-                                (qu/collect-vars (second clause))))]
-    (when (and (contains? built-ins/post-top-k-enrichment-fns f)
-               (qu/source? source)
-               (qu/binding-var? entity)
-               (not (qu/binding-var? else-val))
-               (seq attrs)
-               (every? keyword? attrs)
-               (instance? BindTuple binding)
-               (= (count binding-vars) (count (distinct binding-vars))))
-      (let [{:keys [requires provides]} (late-clause-deps clause)
-            entity-requires             (disj (set requires) entity)]
-        (when (and (empty? entity-requires) (seq provides))
-          {:clause   clause
-           :function f
-           :source   source
-           :entity   entity
-           :requires (set requires)
-           :provides (set provides)})))))
+  (let [clause (strip-clause-source clause)]
+    (when (and (vector? clause) (= 2 (count clause)))
+      (let [[call output] clause
+            f (when (sequential? call) (first call))]
+        (when (contains? built-ins/post-top-k-enrichment-fns f)
+          (let [[_ source entity else-val & attrs] call]
+            (when (and (qu/source? source) (qu/binding-var? entity)
+                       (not (qu/binding-var? else-val)) (seq attrs) (every? keyword? attrs)
+                       (instance? BindTuple (dp/parse-binding output)))
+              ;; late-clause-deps returns distinct sets of inputs and outputs.
+              (let [{:keys [requires provides]} (late-clause-deps clause)]
+                (when (and (every? #{entity} requires) (seq provides))
+                  {:clause clause :function f :source source :entity entity
+                   :requires requires :provides provides})))))))))
 
 (defn- exclusive-enrichment-outputs?
   [{:keys [qorig-where qin qwith qhaving]} provides ordering-vars]

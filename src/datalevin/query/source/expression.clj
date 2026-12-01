@@ -1,18 +1,30 @@
+;;
+;; Copyright (c) Huahai Yang. All rights reserved.
+;; The use and distribution terms for this software are covered by the
+;; Eclipse Public License 2.0 (https://opensource.org/license/epl-2-0)
+;; which can be found in the file LICENSE at the root of this distribution.
+;; By using this software in any fashion, you are agreeing to be bound by
+;; the terms of this license.
+;; You must not remove this notice, or any other, from this software.
+;;
 (ns ^:no-doc datalevin.query.source.expression
   "Bounded local scalar calls using the native resolver and query built-ins."
-  (:require [datalevin.query.resolve :as resolve]
-            [datalevin.query.source :as source]
-            [datalevin.query.source.arithmetic :as arithmetic]
-            [datalevin.query.source.runtime :as rt]
-            [datalevin.query.source.value :as value])
-  (:import [datalevin.parser Constant Variable]
-           [datalevin.utl LikeFSM]))
+  (:require
+   [datalevin.query.resolve :as resolve]
+   [datalevin.query.source :as source]
+   [datalevin.query.source.arithmetic :as arithmetic]
+   [datalevin.query.source.runtime :as rt]
+   [datalevin.query.source.value :as value])
+  (:import
+   [datalevin.parser Constant Variable]
+   [datalevin.utl LikeFSM]))
 
 (def arithmetic-functions '#{+ - * / quot rem mod inc dec})
+
 (def scalar-functions
   (into arithmetic-functions
-    '#{identity ground = not= < <= > >= nil? some? zero? pos? neg? even? odd?
-       like not-like in not-in}))
+        '#{identity ground = not= < <= > >= nil? some? zero? pos? neg? even?
+           odd? like not-like in not-in}))
 
 (defn flat-scalar?
   "Whether a parsed call uses the bounded scalar subset without nested calls."
@@ -22,12 +34,15 @@
                 (= 2 (count (:args node)))
                 (set? (:value (first (:args node))))
                 (<= (count (:value (first (:args node)))) 256)))
-       (every? #(or (instance? Variable %)
-                    ;; The native resolver evaluates list constants as calls.
-                    (and (instance? Constant %) (not (list? (:value %)))))
-               (:args node))))
+       (every?
+         #(or (instance? Variable %)
+              ;; The native resolver evaluates list constants as calls.
+              (and (instance? Constant %)
+                   (not (list? (:value %)))))
+         (:args node))))
 
-(defn- checked [control f]
+(defn- checked
+  [control f]
   (fn [args]
     (source/check-active! control)
     (let [result (f args)]

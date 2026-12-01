@@ -86,9 +86,12 @@
       (pp/pprint {:attrs attrs :tuples (mapv vec tuples)}))))
 
 (defn relation!
-  [attrs tuples]
-  (timeout/assert-time-left)
-  (Relation. attrs tuples))
+  ([attrs tuples]
+   (timeout/assert-time-left)
+   (Relation. attrs tuples))
+  ([attrs tuples deadline]
+   (timeout/assert-time-left deadline)
+   (Relation. attrs tuples)))
 
 (defn ^:no-doc with-unique-key
   "Record that `rel` contains at most one tuple for each value of `vars`."
@@ -189,7 +192,7 @@
         acc))))
 
 (defn- sum-rel*
-  [attrs-a ^List tuples-a attrs-b ^List tuples-b]
+  [attrs-a ^List tuples-a attrs-b ^List tuples-b deadline]
   (let [n            (count attrs-b)
         ^ints idxs-b (int-array n)
         ^ints idxs-a (int-array n)
@@ -213,13 +216,15 @@
               (dotimes [j n]
                 (aset tuple (aget idxs-a j) (aget tuple-b (aget idxs-b j))))
               (.add res tuple)))
-          res))
-      (relation! attrs-a tuples-a))))
+          res)
+        deadline)
+      (relation! attrs-a tuples-a deadline))))
 
 (defn sum-rel
   ([] (relation! {} (FastList.)))
   ([a] a)
-  ([a b]
+  ([a b] (sum-rel a b timeout/*deadline*))
+  ([a b deadline]
    (let [{attrs-a :attrs, tuples-a :tuples} a
          {attrs-b :attrs, tuples-b :tuples} b]
 
@@ -229,7 +234,7 @@
                                 size-b (.size ^List tuples-b)]
                             (doto (FastList. (+ size-a size-b))
                               (.addAll tuples-a)
-                              (.addAll tuples-b))))
+                              (.addAll tuples-b))) deadline)
 
        (empty? tuples-a) b
        (empty? tuples-b) a
@@ -240,15 +245,15 @@
          {:error :query/where})
 
        (attrs-numbered? attrs-a)
-       (sum-rel* attrs-a tuples-a attrs-b tuples-b)
+       (sum-rel* attrs-a tuples-a attrs-b tuples-b deadline)
 
        :else
        (let [number-attrs (renumber-attrs attrs-a)
              size-a       (.size ^List tuples-a)
              size-b       (.size ^List tuples-b)]
          (-> (sum-rel* number-attrs (FastList. (+ size-a size-b))
-                       attrs-a tuples-a)
-             (sum-rel b)))))))
+                       attrs-a tuples-a deadline)
+             (sum-rel b deadline)))))))
 
 (defn dedupe-rel
   [rel]

@@ -657,7 +657,7 @@
   (into [] (remove #(identical? :identity (-type %))) steps))
 
 (defn- segmented-execution
-  [context db attrs steps]
+  [context db attrs steps first-segment]
   (let [{:keys [tuples counts]}
         (partition/execute
           db steps -type step-execute
@@ -665,7 +665,7 @@
             (pipeline/execute-span
               db span source (and *explain* *intermediate-counts?*)
               step-execute step-execute-pipe))
-          *explain*)]
+          *explain* first-segment)]
     (pipeline/save-intermediate-counts
       (when (and *explain* *intermediate-counts?*) (:intermediates context))
       steps counts)
@@ -723,8 +723,8 @@
                           tuples (step-execute (peek steps) db src)]
                       (save-intermediates context steps (object-array [src]) tuples)
                       (r/relation! attrs tuples))
-                  (if (partition/partition-plan? context db steps -type)
-                    (segmented-execution context db attrs steps)
+                  (if-let [segment (partition/first-plan-segment context db steps -type)]
+                    (segmented-execution context db attrs steps segment)
                     (pipelining context db attrs steps n)))]
       (if key (r/with-unique-key rel key) rel))))
 

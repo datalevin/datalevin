@@ -1,0 +1,52 @@
+(ns datalevin.query.fanout-sampling-test
+  (:require [clojure.test :refer [deftest is testing]]
+            [datalevin.core :as d]
+            [datalevin.db :as db]
+            [datalevin.query.optimizer.estimates :as estimates]
+            [datalevin.util :as u])
+  (:import [java.util ArrayList IdentityHashMap]))
+
+(deftest bounded-one-hop-sampling
+  (with-open [conn (d/create-conn nil {:x/key {:db/valueType :db.type/long}
+                                      :x/id  {:db/unique :db.unique/value}}
+                                 {:background-sampling? false})]
+    ;; Target degrees for values 10, 20, and 30 are 1, 3, and 4.
+    (d/transact! conn (mapv (fn [id v] {:db/id id :x/id id :x/key v})
+                            (range 1 9) [10 20 20 20 30 30 30 30]))
+    (let [database @conn
+          opts     {:sample-fanout-bounds {:max-tx (:max-tx database) :attributes {:x/key 4}}}
+          bounded  (db/with-runtime-opts database opts)
+          rows     (fn [vs] (ArrayList. (mapv #(object-array [%]) vs)))
+          sample   (fn [view attr vs floor]
+                     (estimates/count-init-follows-summary-cached
+                       view (IdentityHashMap.) (rows vs) attr 0 floor))]
+      (binding [u/*reservoir-sampling-seed* 398]
+        (testing "known maxima, guard floor, and both interim checkpoints"
+          (is (= {:n 0 :sum 0.0} (sample database :x/id (repeat 1000 1) 1.0)))
+          (is (= {:n 32 :sum 0.0} (sample bounded :x/key (repeat 1000 99) 1.0)))
+          (is (= {:n 128 :sum 128.0} (sample bounded :x/key (repeat 1000 10) 1.5)))
+          (is (= {:n 32 :sum 32.0} (sample bounded :x/key (repeat 32 10) 1.5))))
+        (testing "exhaustion counts every row once, preserving repeated values"
+          (doseq [n [33 128 129 1000]]
+            (let [vs (take n (cycle [10 99 99]))]
+              (is (= (sample database :x/key vs 0.0) (sample bounded :x/key vs 0.0)))))
+          (let [cache (IdentityHashMap.) ts (rows (repeat 1000 10))]
+            (.add ts :datalevin/end-scan)
+            (is (= 128 (:n (estimates/count-init-follows-summary-cached bounded cache ts :x/key 0 1.5))))
+            (is (= {:n 1000 :sum 1000.0}
+                   (estimates/count-init-follows-summary-cached bounded cache ts :x/key 0)))))
+        (testing "an observed degree above a supplied maximum forces completion"
+          (let [bad (db/with-runtime-opts database (assoc-in opts [:sample-fanout-bounds :attributes :x/key] 2))]
+            (is (= {:n 100 :sum 400.0} (sample bad :x/key (repeat 100 30) 1.0)))))
+        (testing "an absent or high maximum preserves ordinary sampling"
+          (doseq [bounds [{} {:x/key 5}]]
+            (let [view (db/with-runtime-opts database (assoc-in opts [:sample-fanout-bounds :attributes] bounds))]
+              (is (= 1000 (:n (sample view :x/key (repeat 1000 99) 1.0)))))))
+        (testing "pending transaction views use full sampling"
+          (let [pending (:db-after (d/with database [[:db/add 10 :x/key 10]] nil true))
+                opts (assoc-in opts [:sample-fanout-bounds :max-tx] (:max-tx pending))]
+            (is (= 1000 (:n (sample (db/with-runtime-opts pending opts) :x/key (repeat 1000 99) 1.0))))))
+        (testing "transaction-scoped bounds expire, including on a previously retained view"
+          (d/transact! conn [{:db/id 9 :x/key 30}])
+          (doseq [view [bounded (db/with-runtime-opts @conn opts)]]
+            (is (= 1000 (:n (sample view :x/key (repeat 1000 99) 1.0))))))))))

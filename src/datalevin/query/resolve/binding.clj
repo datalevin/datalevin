@@ -14,6 +14,7 @@
    [datalevin.inline :refer [assoc]]
    [datalevin.parser :as dp]
    [datalevin.relation :as r]
+   [datalevin.timeout :as timeout]
    [datalevin.util :as u :refer [raise]])
   (:import
    [datalevin.utl QueryKey]
@@ -22,22 +23,23 @@
    [org.eclipse.collections.impl.list.mutable FastList]))
 
 (defn empty-rel
-  ^Relation [binding]
-  (let [vars (->> (dp/collect-vars-distinct binding)
-                  (map :symbol))]
-    (r/relation! (zipmap vars (range)) (FastList.))))
+  (^Relation [binding] (empty-rel binding timeout/*deadline*))
+  (^Relation [binding deadline]
+   (let [vars (->> (dp/collect-vars-distinct binding)
+                   (map :symbol))]
+     (r/relation! (zipmap vars (range)) (FastList.) deadline))))
 
 (defn tuple-list->rel
   "Convert function-result rows to a relation. Materialize sequential lists
   once before indexing; aggregate subqueries commonly return lazy sequences."
   [binding ^List tuples
-   {:keys [attrs source-attrs needed source-width output-width]}]
+   {:keys [attrs source-attrs needed source-width output-width]} deadline]
   (let [^List tuples (if (instance? RandomAccess tuples) tuples (vec tuples))
         size         (.size tuples)
         source-width (long source-width)
         output-width (long output-width)]
     (if (zero? size)
-      (empty-rel binding)
+      (empty-rel binding deadline)
       (let [t0 (.get tuples 0)]
         (if (u/array? t0)
           (let [^objects t0 t0]
@@ -47,7 +49,7 @@
                      {:error   :query/binding
                       :value   tuples
                       :binding (dp/source binding)}))
-            (r/relation! source-attrs tuples))
+            (r/relation! source-attrs tuples deadline))
           (let [^ints src-idxs
                 (or needed (int-array (range source-width)))
                 res (FastList. size)]
@@ -70,7 +72,7 @@
                   (dotimes [j output-width]
                     (aset tuple j (nth row (aget src-idxs j))))
                   (.add res tuple))))
-            (r/relation! attrs res)))))))
+            (r/relation! attrs res deadline)))))))
 
 (defn attach-needed-meta
   "Attach :tuple-needed metadata to resolved arguments, or append a metadata map.

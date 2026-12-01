@@ -54,14 +54,22 @@
   ^long [opts]
   (long (get opts :max-message-size WireCompression/DEFAULT_MAX_MESSAGE_SIZE)))
 
+(defmacro ^:private get-wire-option
+  [opts key default]
+  `(let [opts# ~opts
+         key# ~key]
+     (if-some [value# (get opts# key#)]
+       value#
+       (when-not (contains? opts# key#) ~default))))
+
 (defn ^:no-doc client-wire-opts
   "Validate and capture connection policy before opening any sockets."
   [opts]
   (let [compression (get opts :wire-compression :none)
         threshold
-        (get opts :wire-compression-threshold c/*wire-compression-threshold*)
+        (get-wire-option opts :wire-compression-threshold c/*wire-compression-threshold*)
         level
-        (get opts :wire-compression-level c/*wire-compression-level*)
+        (get-wire-option opts :wire-compression-level c/*wire-compression-level*)
         maximum
         (get opts :max-message-size WireCompression/DEFAULT_MAX_MESSAGE_SIZE)]
     (when-not (#{:none :zstd} compression)
@@ -254,17 +262,16 @@
            {:format fmt :format-code (fmt-code fmt)})))
 
 (defn- compressible?
-  [wire-opts size]
+  [wire-opts ^long size]
   (and (= (:compression wire-opts) :zstd)
-       (<= (long (get wire-opts :compression-threshold
-                      c/*wire-compression-threshold*)) (long size))))
+       (<= (long (get-wire-option wire-opts :compression-threshold
+                                  c/*wire-compression-threshold*)) size)))
 
 (defn- compress-payload
   ^ByteBuffer [^WireCompression codec ^ByteBuffer bf start size wire-opts]
-  (when (compressible? wire-opts size)
-    (.compress codec bf (int start) (int size)
-               (int (get wire-opts :compression-level
-                         c/*wire-compression-level*)))))
+  (.compress codec bf (int start) (int size)
+             (int (get-wire-option wire-opts :compression-level
+                                   c/*wire-compression-level*))))
 
 (defn- write-overflow-message-bf
   "A compressed frame can fit even when its raw encoding overflows. Grow a
@@ -280,8 +287,9 @@
                                 (catch BufferOverflowException _ false))]
               (if encoded? (doto raw (.flip))
                   (recur (* 2 (long (.capacity raw)))))))
-          packed
-          (compress-payload codec raw 0 (.remaining raw) wire-opts)
+          size (.remaining raw)
+          packed (when (compressible? wire-opts size)
+                   (compress-payload codec raw 0 size wire-opts))
           ^ByteBuffer body (or packed raw)]
       (.put bf (unchecked-byte (if packed
                                  (bit-or (fmt-int fmt) c/message-flag-zstd)

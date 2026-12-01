@@ -183,22 +183,20 @@
   (when observe! (observe! charge))
   charge)
 
-(defn- collection-overhead [x observe! backing? metadata-phase depth]
+(defn- collection-overhead [x observe! backing? metadata! depth]
   (add-charges
     (charge-part (+ 64 (* 48 (count x))) observe!)
-    (if-let [m (meta x)] (value-charge* m observe! backing? metadata-phase (inc (long depth))) 0)
+    (if-let [m (meta x)] (value-charge* m observe! backing? metadata! (inc (long depth))) 0)
     ;; A view pins the entire parent, including elements outside its range
     ;; and the parent's metadata. An owned copy detaches that parent.
     (if (and backing? (instance? APersistentVector$SubVector x))
-      (value-charge* (.-v ^APersistentVector$SubVector x) observe! true metadata-phase (inc (long depth))) 0)))
+      (value-charge* (.-v ^APersistentVector$SubVector x) observe! true metadata! (inc (long depth))) 0)))
 
-(defn- value-charge* [x observe! backing? metadata-phase depth]
+(defn- value-charge* [x observe! backing? metadata! depth]
   (when observe! (observe! 0))
-  (check-depth! depth (or metadata-phase :values))
-  (when (and metadata-phase (not (metadata-node? x)))
-    (fail! :query-source/invalid metadata-phase))
+  (if metadata! (metadata! x depth) (check-depth! depth :values))
   (cond
-    (and (nil? metadata-phase) (custom-value? x))
+    (and (nil? metadata!) (custom-value? x))
     (let [n (-retained-bytes x)]
       (when-not (and (integer? n) (<= 64 n Long/MAX_VALUE))
         (fail! :query-source/invalid :values))
@@ -211,9 +209,9 @@
     (or (keyword? x) (symbol? x))
     (add-charges
       (charge-part 96 observe!)
-      (value-charge* (namespace x) observe! backing? metadata-phase depth)
-      (value-charge* (name x) observe! backing? metadata-phase depth)
-      (if-let [m (meta x)] (value-charge* m observe! backing? metadata-phase (inc (long depth))) 0))
+      (value-charge* (namespace x) observe! backing? metadata! depth)
+      (value-charge* (name x) observe! backing? metadata! depth)
+      (if-let [m (meta x)] (value-charge* m observe! backing? metadata! (inc (long depth))) 0))
     (instance? UUID x) (charge-part 48 observe!)
     (= Date (class x)) (charge-part 64 observe!)
     (or (instance? Instant x) (instance? Duration x) (instance? Period x)
@@ -226,24 +224,24 @@
     (charge-part (+' 64 (quot (+ 7 (.bitLength ^BigInteger x)) 8)) observe!)
     (instance? clojure.lang.BigInt x)
     (add-charges (charge-part 32 observe!)
-                 (value-charge* (biginteger x) observe! backing? metadata-phase depth))
+                 (value-charge* (biginteger x) observe! backing? metadata! depth))
     (instance? BigDecimal x)
     (add-charges (charge-part 64 observe!)
-                 (value-charge* (.unscaledValue ^BigDecimal x) observe! backing? metadata-phase depth))
+                 (value-charge* (.unscaledValue ^BigDecimal x) observe! backing? metadata! depth))
     (ratio? x) (add-charges (charge-part 64 observe!)
-                            (value-charge* (.numerator ^Ratio x) observe! backing? metadata-phase depth)
-                            (value-charge* (.denominator ^Ratio x) observe! backing? metadata-phase depth))
+                            (value-charge* (.numerator ^Ratio x) observe! backing? metadata! depth)
+                            (value-charge* (.denominator ^Ratio x) observe! backing? metadata! depth))
     (custom-comparator? x) (fail! :query-source/unsupported :values)
     (plain-map? x)
     (add-charges
       (charge-part (+ 96 (* 64 (count x))) observe!)
-      (reduce (fn [n [k v]] (add-charges n (value-charge* k observe! backing? metadata-phase (inc (long depth)))
-                                          (value-charge* v observe! backing? metadata-phase (inc (long depth))))) 0 x)
-      (if-let [m (meta x)] (value-charge* m observe! backing? metadata-phase (inc (long depth))) 0))
+      (reduce (fn [n [k v]] (add-charges n (value-charge* k observe! backing? metadata! (inc (long depth)))
+                                          (value-charge* v observe! backing? metadata! (inc (long depth))))) 0 x)
+      (if-let [m (meta x)] (value-charge* m observe! backing? metadata! (inc (long depth))) 0))
     (or (vector? x) (set? x) (list? x))
     (add-charges
-      (collection-overhead x observe! backing? metadata-phase depth)
-      (reduce (fn [n child] (add-charges n (value-charge* child observe! backing? metadata-phase (inc (long depth))))) 0 x))
+      (collection-overhead x observe! backing? metadata! depth)
+      (reduce (fn [n child] (add-charges n (value-charge* child observe! backing? metadata! (inc (long depth))))) 0 x))
     :else (fail! :query-source/unsupported :values)))
 
 (defn value-charge
@@ -258,8 +256,15 @@
   "Validate immutable metadata while charging its retained storage. Reject
   custom values without invoking their hooks. Observe limits/cancellation
   before descending into children, including metadata and vector parents."
-  [x phase observe!]
-  (value-charge* x observe! true phase 0))
+  ([x phase observe!]
+   (metadata-charge x phase observe! nil))
+  ([x phase observe! visit!]
+   (value-charge* x observe! true
+                  (fn [node depth]
+                    (check-depth! depth phase)
+                    (when-not (metadata-node? node) (fail! :query-source/invalid phase))
+                    (when visit! (visit! node)))
+                  0)))
 
 (defn vector-parent
   "Return the retained parent of a vector view, or nil for an owned vector."
@@ -356,7 +361,8 @@
 
 (defn batch-charge-bytes
   ([columns rows] (batch-charge-bytes columns rows nil))
-  ([columns rows observe!]
+  ([columns rows observe!] (batch-charge-bytes columns rows observe! nil))
+  ([columns rows observe! admitted-column-bytes]
    (when-not (vector? rows) (fail! :query-source/invalid :batch))
    ;; Ordinary empty batches transfer no row state. Empty views or metadata
    ;; can still pin data, and need a charge and a reservation of their own.
@@ -364,26 +370,28 @@
             (not (instance? APersistentVector$SubVector rows))) 0
        (add-charges
          (charge-part 64 observe!)
-         (value-charge columns observe!)
+         (if (some? admitted-column-bytes)
+           (charge-part admitted-column-bytes observe!)
+           (value-charge columns observe!))
          (collection-overhead rows observe! true nil 0)
          (reduce
            (fn [n row]
              (when-not (and (vector? row) (= (count columns) (count row)))
                (fail! :query-source/invalid :batch))
-             (add-charges
-               n
-               (collection-overhead row observe! true nil 0)
-               (reduce
-                 (fn [n i]
-                   (let [x (nth row i)
-                         bytes (value-charge x observe!)
-                         column (nth columns i)]
-                     ;; The value walk already validated nested :data.
-                     (when-not (if (nil? x) (:nullable? column)
-                                   (matches-type*? (:type column) x true nil))
-                       (fail! :query-source/invalid :batch))
-                     (add-charges n bytes)))
-                 0 (range (count row)))))
+             (let [width (count row)
+                   row-bytes
+                   (loop [i 0 size (collection-overhead row observe! true nil 0)]
+                     (if (= i width)
+                       size
+                       (let [x (nth row i)
+                             bytes (value-charge x observe!)
+                             column (nth columns i)]
+                         ;; The value walk already validated nested :data.
+                         (when-not (if (nil? x) (:nullable? column)
+                                     (matches-type*? (:type column) x true nil))
+                           (fail! :query-source/invalid :batch))
+                         (recur (inc i) (add-charges size bytes)))))]
+               (add-charges n row-bytes)))
            0 rows)))))
 
 (defn- binding-id? [x]
@@ -395,10 +403,12 @@
   ([columns rows binding-ids]
    (dependent-batch-charge-bytes columns rows binding-ids nil))
   ([columns rows binding-ids observe!]
+   (dependent-batch-charge-bytes columns rows binding-ids observe! nil))
+  ([columns rows binding-ids observe! admitted-column-bytes]
    (when-not (and (vector? rows) (vector? binding-ids)
                   (= (count rows) (count binding-ids)))
      (fail! :query-source/invalid :batch))
-   (let [bytes (add-charges (batch-charge-bytes columns rows observe!)
+   (let [bytes (add-charges (batch-charge-bytes columns rows observe! admitted-column-bytes)
                             (charge-part 64 observe!)
                             (value-charge binding-ids observe!))]
      (doseq [id binding-ids]

@@ -13,6 +13,7 @@
   (:require
    [datalevin.db :as db]
    [datalevin.inline :refer [assoc]]
+   [datalevin.parser :as dp]
    [datalevin.query.execute.result
     :refer [query-result-size result-explain tuple->persistent-vector]]
    [datalevin.query.plan :as qplan]
@@ -26,7 +27,7 @@
    [datalevin.storage Store]
    [java.util List]
    [java.util.concurrent.atomic AtomicReference]
-   [datalevin.parser BindScalar Constant DefaultSrc FindRel FindTuple Pattern
+   [datalevin.parser BindScalar Constant FindRel FindTuple
     SrcVar Variable]
    [org.eclipse.collections.impl.list.mutable FastList]))
 
@@ -56,14 +57,12 @@
 (defn- projection-attributes [patterns entity]
   (reduce
     (fn [attrs clause]
-      (let [[e a v :as terms] (:pattern clause)]
-        (if (and (instance? Pattern clause) (instance? DefaultSrc (:source clause))
-                 (= 3 (count terms))
-                 (instance? Variable e) (= entity (:symbol e))
-                 (instance? Constant a) (keyword? (:value a))
-                 (instance? Variable v) (not= entity (:symbol v)))
-          (assoc attrs (:symbol v) (:value a))
-          (reduced nil))))
+      (if-let [[e a v] (dp/variable-attribute-pattern clause)]
+        (let [value (:symbol ^Variable v)]
+          (if (and (= entity (:symbol ^Variable e)) (not= entity value))
+            (assoc attrs value (:value ^Constant a))
+            (reduced nil)))
+        (reduced nil)))
     {} patterns))
 
 (defn- recognize-projection [parsed-q]

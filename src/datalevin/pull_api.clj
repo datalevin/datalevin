@@ -373,23 +373,25 @@
     (when-some [eid (db/entid (.-db context) id)]
       (if (and flat (nil? (.-visitor context)))
         (pull-flat context pattern flat eid)
-        (loop [stack (list (attrs-frame context #{} {} pattern eid))]
-          (timeout/assert-time-left)
-          (cond+
-            :let [last   (first-seq stack)
-                  stack' (next-seq stack)]
+        (let [initial-stack (list (attrs-frame context #{} {} pattern eid))
+              deadline      timeout/*deadline*]
+          (loop [stack initial-stack]
+            (timeout/assert-time-left deadline)
+            (cond+
+              :let [last   (first-seq stack)
+                    stack' (next-seq stack)]
 
-            (not (instance? ResultFrame last))
-            (recur (reduce conj-seq stack' (-run last context)))
+              (not (instance? ResultFrame last))
+              (recur (reduce conj-seq stack' (-run last context)))
 
-            (nil? stack')
-            (.-value ^ResultFrame last)
+              (nil? stack')
+              (.-value ^ResultFrame last)
 
-            :let [penultimate (first-seq stack')
-                  stack''     (next-seq stack')]
+              :let [penultimate (first-seq stack')
+                    stack''     (next-seq stack')]
 
-            :else
-            (recur (conj-seq stack'' (-merge penultimate last)))))))))
+              :else
+              (recur (conj-seq stack'' (-merge penultimate last))))))))))
 
 (defn- cached-pattern
   ^CachedPattern [^DB db pattern]

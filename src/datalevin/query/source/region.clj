@@ -134,13 +134,15 @@
           reserve-node! #(own! (control/reserve! ctl {:retained-bytes %}))]
       (try
         (ensure! (and (instance? datalevin.parser.Query parsed) (vector? entries) (vector? rules)
-                      (every? #(instance? Rule %) rules) (value/plain-map? bindings) (set? input-vars)
-                      (every? variable? input-vars)
-                      (every? input-vars (keys bindings))))
+                      (every? #(instance? Rule %) rules) (value/plain-map? bindings) (set? input-vars)))
+        (ensure! (and (every? variable? input-vars)
+                      (reduce-kv (fn [_ v _] (if (contains? input-vars v) true (reduced false)))
+                                 true bindings)))
         (own! (rt/charge-copy! runtime [bindings input-vars]))
         (reserve-node! (+ 4096 (* 1024 (count entries)) (* 1024 (count rules))))
-        (let [entries-by-source (into {} (map (juxt :symbol identity)) entries)
-              rules-by-name (into {} (map #(vector (get-in % [:name :symbol]) %)) rules)
+        (let [entries-by-source (reduce (fn [by-source entry] (assoc by-source (:symbol entry) entry)) {} entries)
+              rules-by-name (reduce (fn [by-name rule] (assoc by-name (get-in rule [:name :symbol]) rule))
+                                    {} rules)
               bindings (value/owned-copy bindings check!)
               node-vars #(vars % check! reserve-node!)]
           (ensure! (and (= (count entries-by-source) (count entries))
@@ -239,7 +241,7 @@
                       (if-let [descriptor (:descriptor entry)]
                         (let [terms (mapv term (:pattern node))
                               clause {:id (next-occurrence!) :kind :pattern :terms terms}
-                              lowered (lowering/lower! runtime descriptor clause bindings outside)
+                              lowered (lowering/lower-captured! runtime descriptor clause bindings outside)
                               _ (vswap! children conj (:close lowered))
                               branches (:branches lowered)
                               append! (fn [region branch]
@@ -440,59 +442,97 @@
                     {:id id :kind :predicate :operator operator :semantics-version 1 :args args})))))))
       (:core-clauses region))))
 
-(defn request!
-  "Build one source's flat planning envelope from a region annotation and
-  explicit typed exports supplied by the existing planner. Core nodes, rule
-  bodies, original attribute patterns and other sources never enter it."
-  [runtime region entry context available-inputs max-alternatives]
-  (let [ctl (:control runtime) descriptor (:descriptor entry)
-        owner (:owner region)
-        _ (ensure! (and (identical? ctl (:control owner)) (= (:query-id runtime) (:query-id owner))
-                        (not @(:closed? owner))
-                        (identical? descriptor (get-in owner [:descriptors (:symbol entry)]))))
-        scratch (control/reserve! ctl {:retained-bytes (+ 1024 (* 256 (count (:patterns region))))})]
+(defn- source-request!
+  [runtime region entry context available-inputs maximum
+   {:keys [clauses variables predicates needed inputs tokens]}]
+  (let [ctl (:control runtime)
+        check! #(control/check-active! ctl)
+        alias (:symbol entry)
+        descriptor (:descriptor entry)
+        patterns (clauses alias)
+        visible (variables alias)]
+    (ensure! (and descriptor (seq patterns)
+                  (identical? descriptor (get-in region [:owner :descriptors alias]))))
+    (ensure! (and (identical? ctl (:control context)) (= (:query-id runtime) (:query-id context))
+                  (every? #(contains? context %) [:spi-version :features :query-id :authorization
+                                                  :consistency :control :limits])
+                  (= (control/limits ctl) (:limits context)) (= 2 (:spi-version context))))
+    (let [exported (into patterns (keep (fn [[p used]] (when (set/subset? used visible) p))) predicates)
+          clauses (into exported
+                        (when (contains? (:datalevin.query.source/predicate-prefilters descriptor) :like-any)
+                          (filter #(set/subset? (contract/variables %) visible) (:source-prefilters region))))
+          output {:source-symbol alias :region-id (:region-id region)
+                  :scope-id (get-in descriptor [:scope :id])
+                  :clauses clauses :bindings (select-keys (:bindings region) (set/union visible inputs))
+                  :available-inputs available-inputs
+                  :required-vars (if needed (set/intersection visible needed) visible)
+                  :max-alternatives maximum
+                  :demand {:quality :exact :ordering [] :offset 0 :limit nil}}
+          token (rt/charge-copy! runtime output)]
+      (vswap! tokens conj token)
+      (merge (select-keys context [:spi-version :features :query-id :authorization :consistency :control :limits])
+             (value/owned-copy output check!) {:source-descriptor descriptor}))))
+
+(defn- available-input-vars! [runtime region available-inputs check!]
+  (let [token (rt/charge-metadata! runtime available-inputs :planning)]
     (try
-      (let [patterns (filterv #(= (:source-symbol %) (:symbol entry)) (:patterns region))
-            check! #(control/check-active! ctl)]
-        (ensure! (and descriptor (seq patterns) (:live? region)
-                      (identical? ctl (:control context)) (= (:query-id runtime) (:query-id context))
-                      (every? #(contains? context %) [:spi-version :features :query-id :authorization
-                                                      :consistency :control :limits])
-                      (= (control/limits ctl) (:limits context))
-                      (= 2 (:spi-version context)) (integer? max-alternatives) (<= 1 max-alternatives Long/MAX_VALUE)))
-        (let [token (rt/charge-metadata! runtime available-inputs :planning)]
-          (try
-            (when (seq available-inputs) (contract/binding-columns! available-inputs check!))
-            (ensure! (vector? available-inputs))
-            (let [visible (:available-vars region)]
-              (ensure! (every? #(contains? visible (:variable %)) available-inputs)))
-            (finally (control/release! token))))
-        (let [patterns (mapv :clause patterns)
-              variables (into #{} (mapcat contract/variables) patterns)
-              clauses (into (into patterns (predicate-clauses region variables))
-                          (when (contains? (:datalevin.query.source/predicate-prefilters descriptor) :like-any)
-                            (filter #(set/subset? (contract/variables %) variables) (:source-prefilters region))))
-              needed (if (seq (:path region)) variables
-                       (set/intersection variables
-                       (set/union (:required-vars region) (:input-vars region)
-                                  (vars (mapv :node (:core-clauses region)) check! (constantly nil))
-                                  (into #{} (mapcat (comp contract/variables :clause))
-                                        (remove #(= (:source-symbol %) (:symbol entry)) (:patterns region))))))
-              inputs (set (map :variable available-inputs))
-              bindings (select-keys (:bindings region) (set/union variables inputs))
-              output {:source-symbol (:symbol entry) :source-descriptor descriptor
-                      :region-id (:region-id region) :scope-id (get-in descriptor [:scope :id])
-                      :clauses clauses :bindings bindings :available-inputs available-inputs
-                      ;; Preserve actual live outputs, cross-source joins, and
-                      ;; every private operator input. Internal fused identities
-                      ;; need not cross the provider boundary.
-                      :required-vars needed :max-alternatives max-alternatives
-                      :demand {:quality :exact :ordering [] :offset 0 :limit nil}}
-              token (rt/charge-copy! runtime (dissoc output :source-descriptor))]
-          (try
-            (let [owned (value/owned-copy (dissoc output :source-descriptor) check!)]
-              (rt/own! runtime #(control/release! token))
-              (merge (select-keys context [:spi-version :features :query-id :authorization :consistency :control :limits])
-                     owned {:source-descriptor descriptor}))
-            (catch Throwable e (control/release! token) (throw e)))))
-      (finally (control/release! scratch)))))
+      (ensure! (vector? available-inputs))
+      (when (seq available-inputs) (contract/binding-columns! available-inputs check!))
+      (let [inputs (into #{} (map :variable) available-inputs)]
+        (ensure! (set/subset? inputs (:available-vars region)))
+        inputs)
+      (finally (control/release! token)))))
+
+(defn- request-exports [region variables check!]
+  (when (empty? (:path region))
+    ;; A variable used by two aliases must cross the provider boundary. A
+    ;; repeated variable within a single source can stay inside its fragment.
+    (let [shared (when (< 1 (count variables))
+                   (keep (fn [[v n]] (when (< 1 (long n)) v))
+                         (frequencies (mapcat identity (vals variables)))))]
+      (into (set/union (:required-vars region) (:input-vars region)
+                       (vars (mapv :node (:core-clauses region)) check! (constantly nil)))
+            shared))))
+
+(defn requests!
+  "Build all flat requests for a live region using one analysis of its source and shared variables."
+  [runtime region entries context-for available-inputs maximum]
+  (let [ctl (:control runtime)
+        check! #(control/check-active! ctl)
+        owner (:owner region)
+        patterns (:patterns region)]
+    (ensure! (and (identical? ctl (:control owner)) (= (:query-id runtime) (:query-id owner))
+                  (not @(:closed? owner)) (:live? region)
+                  (integer? maximum) (<= 1 maximum Long/MAX_VALUE)))
+    (if (empty? patterns)
+      []
+      (let [scratch (control/reserve! ctl {:retained-bytes (+ 1024 (* 512 (count patterns)))})
+            tokens (volatile! [])]
+        (try
+          (let [clauses (reduce (fn [groups {:keys [source-symbol clause]}]
+                                  (update groups source-symbol (fnil conj []) clause))
+                                {} patterns)
+                sources (filterv #(and (:descriptor %) (contains? clauses (:symbol %))) entries)]
+            (if (empty? sources)
+              []
+              (let [inputs (available-input-vars! runtime region available-inputs check!)
+                    variables (update-vals clauses #(into #{} (mapcat contract/variables) %))
+                    predicates (when (seq (:core-clauses region))
+                                 (let [visible (if (= 1 (count sources)) (variables (:symbol (first sources)))
+                                                 (into #{} cat (vals variables)))]
+                                   (mapv (juxt identity contract/variables) (predicate-clauses region visible))))
+                    index {:clauses clauses :variables variables :predicates predicates :inputs inputs
+                           :needed (request-exports region variables check!) :tokens tokens}
+                    requests (mapv #(source-request! runtime region % (context-for %) available-inputs maximum index)
+                                   sources)
+                    held @tokens]
+                (rt/own! runtime #(run! control/release! held))
+                requests)))
+          (catch Throwable e (run! control/release! @tokens) (throw e))
+          (finally (control/release! scratch)))))))
+
+(defn request!
+  "Build one source's flat planning envelope from its region annotation."
+  [runtime region entry context available-inputs maximum]
+  (or (first (requests! runtime region [entry] (constantly context) available-inputs maximum))
+      (fail! :query-source/invalid :planning)))

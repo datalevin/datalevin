@@ -306,11 +306,10 @@
            (some? (:plan alternative))
            (= (:scope-id request) (:scope-id alternative))
            (= :all-bindings (:completion alternative))
-           (set? covers)
-           (set? prefilters)
-           (every? #(contains? clauses %) covers)
-           (empty? (set/intersection covers prefilters))
-           (every? #(= :predicate (:kind (clauses %))) prefilters)))
+           (set? covers) (set? prefilters)))
+    (ensure! (every? #(contains? clauses %) covers))
+    (ensure! (every? #(and (not (contains? covers %)) (= :predicate (:kind (clauses %))))
+                     prefilters))
     (columns! requires check!)
     (columns! columns check!)
     (fields! properties #{:replay :ordering :blocking-state}
@@ -327,7 +326,6 @@
                                 :max-request-binding-rows])))
     (fields! access #{:kind :anchor-clause} #{})
     (let [patterns     (filterv #(= :pattern (:kind %)) (map clauses covers))
-          pattern-ids  (set (map :id patterns))
           anchor       (clauses (:anchor-clause access))
           required     (by-variable requires) output (by-variable columns)
           types        (pattern-types request patterns check!)
@@ -342,7 +340,7 @@
                                   (mapcat contract/variables))
                                (vals clauses)))]
       (ensure!
-        (and (seq patterns) (contains? pattern-ids (:anchor-clause access))
+        (and (contains? covers (:anchor-clause access)) (= :pattern (:kind anchor))
              (#{:entity-lookup :value-lookup :attribute-enumeration :join}
                (:kind access))))
       (when (= :join (:kind access))

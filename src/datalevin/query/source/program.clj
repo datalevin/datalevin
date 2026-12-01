@@ -1204,7 +1204,7 @@
                              #(parser/parse-query
                                 (normalize/normalize child % check!))
                              (value/owned-copy query check!))
-                    _ (session/validate-options! child options
+                    session-options (session/invocation-options! child options
                         (into #{} (keep #(when (instance? SrcVar (:variable %)) (get-in % [:variable :symbol]))) (:qin parsed)))
                     _ (when (some? explain-options)
                         (retain! child (rt/charge-metadata! child explain-options :explain))
@@ -1220,7 +1220,7 @@
                 (binding [rt/*runtime* child]
                   (let [input (input-program/prepare! child parsed arguments #(joined! child check! %1 %2))
                         compilation (planning/capture! child (:entries input) (:parsed input) (:rules input)
-                                      (:bindings input) (set (map :variable (:columns input))) options)]
+                                      (:bindings input) (set (map :variable (:columns input))) session-options)]
                     (if-let [delegation (relational/plan! child compilation input)]
                       (let [result (when execute? (relational/run! child delegation))]
                         (if (nil? explain-options) result

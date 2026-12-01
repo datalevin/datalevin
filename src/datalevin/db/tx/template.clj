@@ -825,6 +825,10 @@
         (and (instance? Long e) (pos? (long e))) :scalar
         (or (string? e) (and (instance? Long e) (neg? (long e)))) :blind))))
 
+(defn- automatic-add? [row]
+  (and (identical? clojure.lang.PersistentVector (class row))
+       (nil? (meta row)) (= 4 (count row)) (identical? :db/add (nth row 0))))
+
 (defn automatic-key
   "Describe only an eager first row's operation/attribute layout. Values are
   excluded from hashing, and the binder proves the remaining rows match."
@@ -837,19 +841,13 @@
         (when (> (count row) (if (contains? row :db/id) 1 0))
           [:map kind (vec (keys row))]))
 
-      (and (identical? clojure.lang.PersistentVector (class row))
-           (nil? (meta row)) (= 4 (count row))
-           (identical? :db/add (nth row 0)) (keyword? (nth row 2))
-           (instance? Long (nth row 1)) (pos? (long (nth row 1)))
-           ;; A different second instruction already disproves a repeated-row
-           ;; program; leave heterogeneous update/insert programs to selection.
-           (or (= 1 (count forms))
-               (let [next-row (nth forms 1)]
-                 (and (identical? clojure.lang.PersistentVector (class next-row))
-                      (nil? (meta next-row)) (= 4 (count next-row))
-                      (identical? :db/add (nth next-row 0))
-                      (= (nth row 2) (nth next-row 2))))))
-      [:add (nth row 2)])))
+      (automatic-add? row)
+      (let [attr (nth row 2) entity (nth row 1)]
+        (when (and (keyword? attr) (instance? Long entity) (pos? (long entity))
+                   (or (= 1 (count forms))
+                       (let [second-row (nth forms 1)]
+                         (and (automatic-add? second-row) (= attr (nth second-row 2))))))
+          [:add attr])))))
 
 (defn- automatic-map-key-matcher [names]
   (let [size (count names)

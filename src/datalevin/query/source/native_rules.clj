@@ -80,14 +80,16 @@
   "Borrow the current complete relation on the serial iteration's owning thread."
   [runtime key node input-cols tuples]
   (control/check-active! (:control runtime))
-  (when-not (and (identical? (:control runtime) (:control *iteration*))
-                 (= (:query-id runtime) (:query-id *iteration*))
-                 (or (contains? (:tables *iteration*) key) (:complete! *iteration*)))
-    (fail! :query-source/invalid :execution))
-  (if (contains? (:tables *iteration*) key)
-    (do (when-let [request! (:request! *iteration*)] (request! key node input-cols tuples))
-        (get (:tables *iteration*) key))
-    ((:complete! *iteration*) key node input-cols tuples)))
+  (let [iteration *iteration*
+        tables    (:tables iteration)]
+    (when-not (and (identical? (:control runtime) (:control iteration))
+                   (= (:query-id runtime) (:query-id iteration))
+                   (or (contains? tables key) (:complete! iteration)))
+      (fail! :query-source/invalid :execution))
+    (if (contains? tables key)
+      (do (when-let [request! (:request! iteration)] (request! key node input-cols tuples))
+          (get tables key))
+      ((:complete! iteration) key node input-cols tuples))))
 
 (defn call!
   "Apply constants, repeated arguments and wildcards to a complete head set.

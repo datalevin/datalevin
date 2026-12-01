@@ -14,12 +14,12 @@
            [org.eclipse.collections.impl.list.mutable FastList]))
 
 (defn- sum-union [{:keys [sites parsed rules]}]
-  (let [[site] sites]
-    (when (and (= 1 (count sites)) (= :union (:kind site))
-               (= 0 (:parent-region site)) (empty? (:required-inputs site))
-               (<= 2 (count (:branches site)) 8) (= 1 (count (:qwhere parsed)))
-               (empty? rules) (empty? (:qhaving parsed)) (seq (:qwith parsed)))
-      site)))
+  (when (and (= 1 (count sites)) (= 1 (count (:qwhere parsed)))
+             (seq (:qwith parsed)) (empty? (:qhaving parsed)) (empty? rules))
+    (let [site (first sites)]
+      (when (and (= :union (:kind site)) (= 0 (:parent-region site))
+                 (empty? (:required-inputs site)) (<= 2 (count (:branches site)) 8))
+        site))))
 
 (defn- grouped-sum-elements [parsed]
   (let [elements (mapv relational/projection (parser/find-elements (:qfind parsed)))
@@ -137,7 +137,7 @@
 (defn try-plan! [runtime {:keys [compiled prepared]} input execute? finish!]
   (when (< 1 (count (:groups prepared)))
     (when-let [site (sum-union compiled)]
-      (when (and (empty? (:columns input)) (= 1 (count (get-in input [:relation :tuples])))
+      (when (and (relational/independent-input? input)
                  (nil? *math-context*) (empty? (:native-extrema prepared))
                  (empty? (:ignore-nil-extrema prepared)))
         (when-let [elements (grouped-sum-elements (:parsed compiled))]

@@ -40,34 +40,54 @@
           (into #{} (map :symbol) (:qwith parsed))
           (parser/find-elements (:qfind parsed))))
 
+(defn- star-shape [fact others by-source predicates types terminal patterns]
+  (loop [remaining (seq others) seen #{} leaves [] keys []]
+    (if-let [entry (first remaining)]
+      (let [leaf (component [entry] by-source predicates)
+            vars (:vars leaf)
+            facts (:patterns leaf)]
+        ;; Overlapping dimensions are correlated, including two leaves
+        ;; joined on the same fact key. Neither can restrict the fact alone.
+        (when (and (seq facts) (not-any? seen vars))
+          (let [shared (set/intersection (:vars fact) vars)
+                key (first shared)]
+            (when (and (= 1 (count shared)) (= #{:long} (types key))
+                       (or (seq (:filters leaf)) (some #(= :const (first (last (:terms %)))) facts))
+                       (connected? facts))
+              (recur (next remaining) (into seen vars) (conj leaves leaf) (conj keys key))))))
+      (when (or (empty? predicates)
+                (= (set predicates) (into #{} (mapcat :filters) (cons fact leaves))))
+        {:fact fact :leaves leaves :keys keys :types (update-vals types first)
+         :terminal terminal :next-id (inc (long (reduce max -1 (map :id (concat patterns predicates)))))}))))
+
 (defn- shape [entries groups root terminal]
-  (let [patterns (mapv #(assoc (:clause %) :source-symbol (:source-symbol %)) (:patterns root))
-        by-source (group-by :source-symbol patterns)
-        predicates (region/predicate-clauses root (variables patterns))
-        types (contract/variable-types entries patterns)]
-    ;; In a single region without sites every clause must lower to a fact
-    ;; pattern or one of the represented predicates.
-    (when (and (= (count predicates) (count (:core-clauses root)))
-               (every? #(= 1 (count %)) (vals types))
-               (every? #(contains? types %) terminal))
-      (some (fn [group]
-              (let [fact (component (:entries group) by-source predicates)
-                    leaves (mapv #(component [%] by-source predicates)
-                                 (remove (set (:entries fact)) entries))
-                    shared (mapv #(set/intersection (:vars fact) (:vars %)) leaves)
-                    keys (mapv first shared)]
-                (when (and (seq (:patterns fact)) (connected? (:patterns fact)) (<= 2 (count leaves) 4)
-                           (every? #(= 1 (count %)) shared) (= (count keys) (count (set keys)))
-                           (every? #(= #{:long} (types %)) keys)
-                           (every? #(and (seq (:patterns %)) (connected? (:patterns %))
-                                         (or (seq (:filters %))
-                                             (some (fn [p] (= :const (first (last (:terms p))))) (:patterns %)))) leaves)
-                           ;; Distinct required keys do not imply independent predicates.
-                           ;; A variable shared by two dimensions makes their tuples correlated.
-                           (= (reduce + (map #(count (:vars %)) leaves)) (count (apply set/union (map :vars leaves))))
-                           (= (set predicates) (into #{} (mapcat :filters) (cons fact leaves))))
-                  {:fact fact :leaves leaves :keys keys :types (update-vals types first)
-                   :terminal terminal :next-id (inc (long (reduce max -1 (map :id (concat patterns predicates)))))}))) groups))))
+  ;; Groups partition captured external aliases. A fact group needs two to
+  ;; four other entries, one per dimension, before any clause work is useful.
+  (let [n (count entries)
+        candidates (if (= n (count groups))
+                     ;; One alias per site gives every candidate the same leaf count.
+                     (when (<= 2 (dec n) 4) groups)
+                     (filter #(<= 2 (- n (count (:entries %))) 4) groups))]
+    (when (seq candidates)
+      (let [patterns (mapv #(assoc (:clause %) :source-symbol (:source-symbol %)) (:patterns root))
+            by-source (group-by :source-symbol patterns)
+            core-clauses (:core-clauses root)
+            predicates (if (seq core-clauses)
+                         (region/predicate-clauses root (variables patterns))
+                         [])
+            types (contract/variable-types entries patterns)]
+        ;; In a single region without sites every clause must lower to a fact
+        ;; pattern or one of the represented predicates.
+        (when (and (= (count predicates) (count core-clauses))
+                   (every? #(= 1 (count %)) (vals types))
+                   (every? #(contains? types %) terminal))
+          (some (fn [group]
+                  (let [members (:entries group)
+                        fact (component members by-source predicates)]
+                    (when (and (seq (:patterns fact)) (connected? (:patterns fact)))
+                      (let [others (remove (set members) entries)]
+                        (star-shape fact others by-source predicates types terminal patterns)))))
+                candidates))))))
 
 (defn- local-plan! [runtime groups shape part]
   (let [entries (:entries part) leader (first entries) group (groups (:symbol leader))
@@ -138,7 +158,7 @@
   [runtime {:keys [entries compiled prepared]} input execute? join! finish!]
   (let [groups (:groups prepared) parsed (:parsed compiled)]
     (when (and (<= 2 (count groups) 5) (<= 3 (count entries) 8)
-               (empty? (:columns input)) (= 1 (count (get-in input [:relation :tuples])))
+               (relational/independent-input? input)
                (nil? *math-context*) (empty? (:native-extrema prepared)) (empty? (:ignore-nil-extrema prepared))
                (flat-query? compiled))
       (when-let [cap (domain-limit entries)]

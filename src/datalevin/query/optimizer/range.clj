@@ -563,15 +563,16 @@
   inputs and must not acquire a range that hides that exception."
   [form]
   (when (and (vector? form) (= 2 (count form)))
-    (let [[call output] form
-          [op input start end] (when (list? call) call)]
-      (when (and (= op 'subs) (= 4 (count call)) (= start 0)
-                 (qu/binding-var? input) (qu/binding-var? output)
-                 (list? end) (= 'min (first end)) (= 3 (count end)))
-        (let [[a b] (rest end)
-              [n length] (if (int? a) [a b] [b a])]
-          (when (and (int? n) (<= 0 (long n)) (= length (list 'count input)))
-            {:input input :output output :length n}))))))
+    (let [[call output] form]
+      (when (and (list? call) (= 'subs (first call)) (= 4 (count call))
+                 (qu/binding-var? output))
+        (let [[_ input start end] call]
+          (when (and (= start 0) (qu/binding-var? input)
+                     (list? end) (= 'min (first end)) (= 3 (count end)))
+            (let [[_ a b] end
+                  [n length] (if (int? a) [a b] [b a])]
+              (when (and (int? n) (<= 0 (long n)) (= length (list 'count input)))
+                {:input input :output output :length n}))))))))
 
 (def ^:private ^:const max-prefix-alternatives 64)
 

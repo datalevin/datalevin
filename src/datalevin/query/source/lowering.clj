@@ -79,12 +79,12 @@
        :guarantees (select-keys (get-in descriptor [:logical-schema :attributes attribute])
                                [:entity-domain :reference-domain :cardinality :absence])})))
 
-(defn lower!
+(defn- lower-pattern!
   "Own and lower one EAV pattern. A known attribute keeps its region; an
   unknown attribute yields canonical fixed-attribute children. Each child owns
   its type contract, restored attribute binding and no-fact guarantees. No
   type coercion, estimates, provider capabilities or outer rows narrow it."
-  [runtime descriptor clause bindings available-vars]
+  [runtime descriptor clause bindings available-vars captured?]
   (let [ctl (:control runtime) check! #(control/check-active! ctl)
         tokens (volatile! []) success? (volatile! false)
         keep! #(do (vswap! tokens conj %) %)]
@@ -92,21 +92,22 @@
       (keep! (rt/charge-copy! runtime [clause bindings available-vars]))
       (ensure! (and (value/plain-map? clause) (= :pattern (:kind clause))
                     (integer? (:id clause)) (<= 0 (:id clause) Long/MAX_VALUE)
-                    (vector? (:terms clause)) (= 3 (count (:terms clause)))
-                    (value/plain-map? bindings) (every? variable? (keys bindings))
+                    (vector? (:terms clause)) (= 3 (count (:terms clause)))))
+      (ensure! (and (value/plain-map? bindings) (every? variable? (keys bindings))
                     (set? available-vars) (every? variable? available-vars)))
       (doseq [term (:terms clause)] (term! term))
       (let [attributes (get-in descriptor [:pattern-contract :attributes])]
         (ensure! (and (= :eav (get-in descriptor [:pattern-contract :kind]))
                       (value/plain-map? attributes) (seq attributes)))
-        (keep! (control/reserve! ctl {:retained-bytes (+ 2048 (* 512 (count attributes)))}))
-        (doseq [attribute (keys attributes)] (check!) (ensure! (keyword? attribute)))
         (let [clause (value/owned-copy clause check!)
               bindings (value/owned-copy bindings check!)
               [tag x] (second (:terms clause))
               known? (or (= :const tag) (and (= :var tag) (contains? bindings x)))
               attribute (if (= :const tag) x (when known? (get bindings x)))
               _ (when known? (ensure! (keyword? attribute)))
+              _ (keep! (control/reserve! ctl {:retained-bytes (+ 2048 (* 512 (long (if known? 1 (count attributes)))))}))
+              _ (when-not captured?
+                  (doseq [a (keys attributes)] (check!) (ensure! (keyword? a))))
               mode (cond known? :fixed
                          (and (= :var tag) (contains? available-vars x)) :dispatch
                          :else :union)
@@ -131,3 +132,13 @@
           (vreset! success? true)
           (assoc output :close close)))
       (finally (when-not @success? (doseq [token @tokens] (control/release! token)))))))
+
+(defn lower!
+  "Validate a standalone pattern and lower its known or enumerated attribute."
+  [runtime descriptor clause bindings available-vars]
+  (lower-pattern! runtime descriptor clause bindings available-vars false))
+
+(defn lower-captured!
+  "Lower a compiler occurrence against its already validated source descriptor."
+  [runtime descriptor clause bindings available-vars]
+  (lower-pattern! runtime descriptor clause bindings available-vars true))

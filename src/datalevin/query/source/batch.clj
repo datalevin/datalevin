@@ -35,36 +35,34 @@
     (try
       (keep! (control/reserve! ctl {:retained-bytes 512}))
       (when (nil? batch) (fail! :query-source/incomplete :batch))
-      (ensure! (value/plain-map? batch))
-      (let [required (cond-> #{:columns :rows :row-count :byte-count
-                               :exhausted?}
-                       dependent? (conj :binding-ids))]
-        (ensure!
-          (and (every? #(contains? batch %) required)
-               (every?
-                 #(do (control/check-active! ctl)
-                      (or (required %)
-                          (= :reservation %)
-                          (qualified-keyword? %)))
-                 (keys batch))
-               (vector? (:columns batch))
-               (= columns (:columns batch))
-               (vector? (:rows batch))
-               (nonnegative? (:row-count batch))
-               (nonnegative? (:byte-count batch))
-               (boolean? (:exhausted? batch))
-               (= (:row-count batch) (count (:rows batch)))
-               (or (seq (:rows batch)) (:exhausted? batch))))
+      (ensure! (and (value/plain-map? batch) (or (not dependent?) (contains? batch :binding-ids))))
+      (let [annotated?
+            (reduce-kv
+              (fn [annotations k _]
+                (control/check-active! ctl)
+                (case k
+                  (:columns :rows :row-count :byte-count :exhausted? :reservation) annotations
+                  :binding-ids (do (ensure! dependent?) annotations)
+                  (do (ensure! (qualified-keyword? k)) true)))
+              false batch)
+            rows (:rows batch)
+            row-count (:row-count batch)]
+        (ensure! (and (vector? rows) (nonnegative? row-count) (= row-count (count rows))
+                      (boolean? (:exhausted? batch)) (or (pos? row-count) (:exhausted? batch))))
+        (ensure! (and (nonnegative? (:byte-count batch))
+                      (vector? (:columns batch)) (= columns (:columns batch))))
         ;; Reject oversized envelopes before walking any rows or annotations.
         (limit! :batch-rows (:row-count batch) (:max-rows request))
         (limit! :batch-bytes (:byte-count batch) (:max-bytes request))
         (keep! (rt/charge-metadata! runtime (meta batch) :batch))
-        ;; The empty input-free charge is zero; its columns can still carry
-        ;; metadata/backing, so admit those separately even for an empty final.
-        (keep! (rt/charge-metadata! runtime (:columns batch) :batch))
-        (doseq [[k x] batch :when (qualified-keyword? k)]
-          (keep! (rt/charge-metadata! runtime [k x] :batch)))
-        (let [charged  (volatile! 0)
+        ;; Empty input-free batches charge zero row bytes, but their columns
+        ;; still need independent admission for retained metadata and backing.
+        (let [[column-token column-bytes] (rt/charge-batch-columns! runtime (:columns batch))
+              _ (keep! column-token)
+              _ (when annotated?
+                  (doseq [[k x] batch :when (qualified-keyword? k)]
+                    (keep! (rt/charge-metadata! runtime [k x] :batch))))
+              charged  (volatile! 0)
               observe! (fn [n]
                          (control/check-active! ctl)
                          (limit!
@@ -73,9 +71,9 @@
               bytes
               (if dependent?
                 (value/dependent-batch-charge-bytes
-                  (:columns batch) (:rows batch) (:binding-ids batch) observe!)
+                  (:columns batch) (:rows batch) (:binding-ids batch) observe! column-bytes)
                 (value/batch-charge-bytes
-                  (:columns batch) (:rows batch) observe!))]
+                  (:columns batch) (:rows batch) observe! column-bytes))]
           (ensure! (= bytes (:byte-count batch)))
           (when (or (not (value/at-most? bytes 0)) (:reservation batch))
             (control/accept! ctl (:reservation batch) bytes)))

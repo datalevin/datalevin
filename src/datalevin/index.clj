@@ -167,22 +167,21 @@
     raw))
 
 (defn- maybe-compress-giant-datom-bytes
-  ^bytes [^bytes raw]
-  (let [threshold (long c/*giants-zstd-threshold*)]
-    (when (<= threshold (long (alength raw)))
-      (let [compressed (giant-zstd-compress raw (long c/*giants-zstd-level*))]
-        (when (< (alength compressed) (alength raw))
-          (let [compressed-len (alength compressed)
-                out            (byte-array
-                                 (unchecked-add-int
-                                   (int giant-zstd-header-size)
-                                   compressed-len))
-                bb             (ByteBuffer/wrap out)]
-            (.put bb ^bytes giant-zstd-magic)
-            (.put bb ^byte giant-zstd-version)
-            (.putInt bb (alength raw))
-            (.put bb ^bytes compressed)
-            out))))))
+  ^bytes [^bytes raw threshold level]
+  (when (<= (long threshold) (long (alength raw)))
+    (let [compressed (giant-zstd-compress raw (long level))]
+      (when (< (alength compressed) (alength raw))
+        (let [compressed-len (alength compressed)
+              out            (byte-array
+                               (unchecked-add-int
+                                 (int giant-zstd-header-size)
+                                 compressed-len))
+              bb             (ByteBuffer/wrap out)]
+          (.put bb ^bytes giant-zstd-magic)
+          (.put bb ^byte giant-zstd-version)
+          (.putInt bb (alength raw))
+          (.put bb ^bytes compressed)
+          out)))))
 
 (deftype ^:private EncodedGiantDatom [^Datom datom ^bytes value])
 
@@ -202,9 +201,13 @@
   "Encode a datom for `datalevin/giants`.
   Returns owned bytes as {:value bytes :vtype :raw}. An optional standalone
   Nippy value encoding avoids serializing an untyped index payload again.
-  The latter form takes a storage datom with a keyword attribute, no metadata."
+  The latter form takes a storage datom with a keyword attribute, no metadata.
+  Batch callers supply their captured Zstd threshold and level."
   ([datom] (encode-giant-datom datom nil))
-  ([^Datom datom encoded-value]
+  ([datom encoded-value]
+   (encode-giant-datom datom encoded-value
+                       c/*giants-zstd-threshold* c/*giants-zstd-level*))
+  ([^Datom datom encoded-value threshold level]
    (let [encoded (if encoded-value
                    (EncodedGiantDatom. datom encoded-value)
                    datom)
@@ -214,7 +217,8 @@
                    (binding [nippy/*shared-dict* nil]
                      (b/serialize encoded))
                    (b/serialize encoded))]
-     {:value (or (maybe-compress-giant-datom-bytes raw) raw) :vtype :raw})))
+     {:value (or (maybe-compress-giant-datom-bytes raw threshold level) raw)
+      :vtype :raw})))
 
 (defn decode-giant-datom
   "Decode `datalevin/giants` value bytes (supports both legacy :data encoding

@@ -546,6 +546,17 @@
 (deftrecord Or        [source rule-vars clauses])
 (deftrecord And       [clauses])
 
+(defn variable-attribute-pattern
+  "Return the existing terms of a default-source [?entity :attribute ?value] pattern."
+  [clause]
+  (when (and (instance? Pattern clause) (instance? DefaultSrc (:source ^Pattern clause)))
+    (let [terms (:pattern ^Pattern clause)]
+      (when (= 3 (count terms))
+        (let [[e a v] terms]
+          (when (and (instance? Variable e) (instance? Constant a)
+                     (keyword? (:value ^Constant a)) (instance? Variable v))
+            terms))))))
+
 (defn parse-pattern-el
   [form]
   (or (parse-placeholder form)

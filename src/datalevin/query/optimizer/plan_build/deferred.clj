@@ -137,7 +137,6 @@
 (defn- projection-only-clause?
   [db projected-vars connection-vars {:keys [attr var val range pred]}]
   (and (qu/binding-var? var)
-       (not (qu/placeholder? var))
        (contains? projected-vars var)
        (not (contains? connection-vars var))
        (nil? val)
@@ -396,30 +395,28 @@
                                       attrs)]))
                       provenance))))))
 
-(defn- single-column-merge?
+(defn- movable-attribute
   [step ^long width]
-  (and (= :merge (qplan/step-type step))
-       (= width (count (:cols step)))
-       (= 1 (count (:vars step)) (count (:attrs-v step)))
-       (not (:result step)) (not (:sample step))))
+  (when (and (= :merge (qplan/step-type step)) (= width (count (:cols step)))
+             (= 1 (count (:vars step)) (count (:attrs-v step)))
+             (not (:result step)) (not (:sample step)))
+    (let [[_ options :as entry] (first (:attrs-v step))]
+      (when (and (not (:skip? options)) (nil? (:fidx options)))
+        entry))))
 
 (defn- movable-range-filter?
-  [db projection filter-step]
-  (let [[pa po] (first (:attrs-v projection))
-        [fa fo] (first (:attrs-v filter-step))]
-    (and (nil? (:pred po)) (:range-pred? fo) (:pred fo) (not= pa fa)
-         (not (:skip? po)) (nil? (:fidx po))
-         (not (:skip? fo)) (nil? (:fidx fo))
-         ;; A residual predicate could throw on rows that previously lacked
-         ;; the projected value. Only native typed ranges are total here.
-         (let [schema (db/-schema db)
-               field  (get schema fa)]
-           (and (contains? #{:db.type/string :db.type/long :db.type/ref
-                             :db.type/float :db.type/double :db.type/bigint
-                             :db.type/bigdec :db.type/instant :db.type/uuid}
-                           (:db/valueType field))
-                (not= :db.cardinality/many (:db/cardinality field))
-                (not= :db.cardinality/many (:db/cardinality (get schema pa))))))))
+  [db [pa po] [fa fo]]
+  (and (nil? (:pred po)) (:range-pred? fo) (:pred fo) (not= pa fa)
+       ;; A residual predicate could throw on rows that previously lacked
+       ;; the projected value. Only native typed ranges are total here.
+       (let [schema (db/-schema db)
+             field  (get schema fa)]
+         (and (contains? #{:db.type/string :db.type/long :db.type/ref
+                           :db.type/float :db.type/double :db.type/bigint
+                           :db.type/bigdec :db.type/instant :db.type/uuid}
+                         (:db/valueType field))
+              (not= :db.cardinality/many (:db/cardinality field))
+              (not= :db.cardinality/many (:db/cardinality (get schema pa)))))))
 
 (defn- swappable-tail?
   [tail ^long b]
@@ -507,14 +504,14 @@
                 projection  (peek before)
                 filter-step (first steps)
                 a           (count (:cols input))]
-            (when (and (= :link (qplan/step-type input))
-                       (single-column-merge? projection (inc a))
-                       (single-column-merge? filter-step (+ a 2))
-                       (= (:index projection) (:index filter-step))
-                       (< (long (:index projection)) a)
-                       (movable-range-filter? db projection filter-step))
-              (reorder-profitable-filter trace idx input projection filter-step
-                                         n m))))))))
+            (when (= :link (qplan/step-type input))
+              (when-let [projected (movable-attribute projection (inc a))]
+                (when-let [filtered (movable-attribute filter-step (+ a 2))]
+                  (when (and (= (:index projection) (:index filter-step))
+                             (< (long (:index projection)) a)
+                             (movable-range-filter? db projected filtered))
+                    (reorder-profitable-filter trace idx input projection filter-step
+                                               n m)))))))))))
 
 (defn order-local-filters
   [db trace]

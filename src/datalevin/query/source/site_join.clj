@@ -444,13 +444,12 @@
   (let [{:keys [groups native-extrema planning]} prepared
         parsed (:parsed compiled)]
     (when (and (= 2 (count groups))
-               (empty? (:columns input)) (= 1 (count (get-in input [:relation :tuples])))
+               (relational/independent-input? input)
                (nil? *math-context*) (empty? (:ignore-nil-extrema prepared))
-               (site-join-query? compiled)
                (or (empty? native-extrema)
                    (and (= :elapsed (:cost-model planning)) (pos? (long (:estimate-max-requests planning)))
                         (pos? (long (:estimate-budget-ms planning)))))
-               (site-join-sources? groups input))
+               (site-join-query? compiled) (site-join-sources? groups input))
       (when-let [{:keys [type parts] :as shape} (layout compiled groups native-extrema)]
         (charge! runtime (+ 8192 (* 2048 (count (:qwhere parsed)))))
         (when-let [[plain bound] (negotiate-plans! runtime shape)]

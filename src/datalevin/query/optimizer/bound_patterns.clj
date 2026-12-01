@@ -245,33 +245,25 @@
 
 (defn- input-bound-eav-group
   [context candidates]
-  (let [candidates
-        (->> candidates
-             (filter
-               (fn [{:keys [source attr entity-sym value-sym
-                            entity-bound? value-bound?]}]
-                 (and entity-bound?
-                      (not (db/pending-tx-cache? source))
-                      (not value-bound?)
-                      (qu/binding-var? entity-sym)
-                      (qu/binding-var? value-sym)
-                      (not= entity-sym value-sym)
-                             (nil? (rel-for-var context value-sym))
-                      (some? (get-in (db/-schema source) [attr :db/aid])))))
-             vec)]
-    (some
-      (fn [{:keys [source-sym entity-sym]}]
-        (let [group (->> candidates
-                         (filter #(and (= source-sym (:source-sym %))
-                                       (= entity-sym (:entity-sym %))))
-                         distinct-value-candidates)]
-          ;; The shared EAV operator also extends a single projection without
-          ;; materializing distinct keys and hash-joining them back to the input.
-          (when (seq group)
-            (let [rel (rel-for-var context entity-sym)]
-              (when (integer-entity-relation? rel entity-sym)
-                group)))))
-      candidates)))
+  ;; A candidate has exactly one bound side, so an entity-bound candidate
+  ;; already has a binding variable distinct from its value.
+  (let [eligible? (fn [{:keys [source attr entity-bound? value-sym]}]
+                    (and entity-bound? (qu/binding-var? value-sym)
+                         (nil? (rel-for-var context value-sym))
+                         (not (db/pending-tx-cache? source))
+                         (some? (get-in (db/-schema source) [attr :db/aid]))))]
+    (loop [remaining (seq candidates) rejected #{}]
+      (when-let [{:keys [entity-sym source-sym] :as candidate} (first remaining)]
+        (if (or (contains? rejected entity-sym) (not (eligible? candidate)))
+          (recur (next remaining) rejected)
+          (if (integer-entity-relation? (rel-for-var context entity-sym) entity-sym)
+            (distinct-value-candidates
+              (cons candidate
+                    (filter #(and (= source-sym (:source-sym %)) (= entity-sym (:entity-sym %))
+                                  (eligible? %))
+                            (next remaining))))
+            ;; All aliases of this entity variable read the same input relation.
+            (recur (next remaining) (conj rejected entity-sym))))))))
 
 (defn- input-bound-scan-group
   [context]
@@ -287,7 +279,7 @@
                        (not (db/pending-tx-cache? source))
                        (db/ref? source attr)
                        (qu/binding-var? entity-sym)
-                       (not= entity-sym value-sym)
+                       ;; Exactly one side is bound, so the symbols already differ.
                        ;; The scan appends a new column. An entity in a larger
                        ;; relation still needs to be joined with the matches.
                        (nil? (rel-for-var context entity-sym))

@@ -172,7 +172,6 @@
                       _ (when-not (= paths (set (keys core))) (fail! :query-source/unsupported :planning))
                       _ (ensure! (every? (set (map :id operators)) (vals core)))
                       available (access/available-inputs! runtime r inputs operators)
-                      sources (set (map :source-symbol (:patterns r)))
                       ;; Shared operator outputs can be join keys for sibling
                       ;; accesses even when the final result omits them.
                       needed (into (:required-vars r)
@@ -181,14 +180,11 @@
                                                (concat (:requires operator)
                                                        (:columns operator)
                                                        (get-in operator [:step :scope-bindings :columns]))))) operators)
-                      indexes (into []
-                                     (keep (fn [entry]
-                                             (when (and (:descriptor entry) (contains? sources (:symbol entry)))
-                                               (let [context (:request (prepared-groups (:symbol entry)))
-                                                     request (region/request! runtime (assoc r :required-vars needed) entry context available
-                                                                (get-in prepared [:planning :max-alternatives]))]
-                                                 (envelope/captured-request-index! runtime request entries))))) entries)]
-                  {:region r :inputs inputs :operators operators :requests (mapv :request indexes)
+                      requests (region/requests! runtime (assoc r :required-vars needed) entries
+                                                 #(:request (prepared-groups (:symbol %))) available
+                                                 (get-in prepared [:planning :max-alternatives]))
+                      indexes (mapv #(envelope/captured-request-index! runtime % entries) requests)]
+                  {:region r :inputs inputs :operators operators :requests requests
                    :request-indexes (into {} (map (juxt (comp :source-symbol :request) identity)) indexes)})) live)
             ;; A deferred two-site placement can retain the ordinary plan after
             ;; inspecting real keys. Continue on the same authorized snapshots.

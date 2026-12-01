@@ -268,13 +268,11 @@
     (estimate-round
       (cond
         (< 0 ssize)
-        (let [{:keys [^long n ^double sum]}
-              (count-init-follows-summary-cached
-                db build-cache sample attr index)
-              mean       (if (pos? n) (/ sum (double n)) 0.0)
-              base-ratio (double (db/-default-ratio db attr))
-              ratio      (max mean base-ratio
-                              (double c/magic-link-ratio))]
+        (let [floor (max (double (db/-default-ratio db attr))
+                         (double c/magic-link-ratio))
+              {:keys [^long n ^double sum]}
+              (count-init-follows-summary-cached db build-cache sample attr index floor)
+              ratio (if (pos? n) (max floor (/ sum (double n))) floor)]
           (.put ratios ratio-key ratio)
           (* (double prev-size) ratio))
 
@@ -442,21 +440,18 @@
 
 (defn- reusable-domain-sip-candidate?
   [database or-step hash-step domain-var target-attr]
-  (and (identical? (get-in hash-step [:link :type]) :val-eq)
-       (= domain-var (first (:free-vars or-step)))
+  (and target-attr (= domain-var (first (:free-vars or-step)))
        (some? (find-index domain-var (:in-cols hash-step)))
-       target-attr
        (= :db.type/ref
           (get-in (db/-schema database) [target-attr :db/valueType]))
-       (<= (long c/hash-join-min-input-size)
-           (long (:in-size hash-step)))
-       (<= (long c/hash-join-min-input-size)
-           (long (:tgt-size hash-step)))
        (target-plan-scans-attr? (:tgt-steps hash-step) target-attr)))
 
 (defn- reusable-domain-sip-candidate
   [database sources used hash-step]
-  (when (identical? (get-in hash-step [:link :type]) :val-eq)
+  (when (and (identical? (get-in hash-step [:link :type]) :val-eq) (seq sources)
+             (some? (:in-size hash-step)) (some? (:tgt-size hash-step))
+             (<= (long c/hash-join-min-input-size) (long (:in-size hash-step)))
+             (<= (long c/hash-join-min-input-size) (long (:tgt-size hash-step))))
     (some
       (fn [col]
         (let [domain-var  (col-var col)

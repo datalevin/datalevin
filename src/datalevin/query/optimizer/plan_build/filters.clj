@@ -163,29 +163,31 @@
                                     (qu/collect-vars (:clause step)))))
           steps)))
 
+(defn- filtered-link-steps?
+  [steps]
+  ;; A link, an optional merge, and at least one scalar predicate.
+  (when (and (< 1 (count steps)) (= :link (qplan/step-type (first steps)))
+             (= :tuple-predicate (qplan/step-type (peek steps))))
+    (let [offset (if (= :merge (qplan/step-type (nth steps 1))) 2 1)]
+      (every? #(= :tuple-predicate (qplan/step-type %)) (drop offset steps)))))
+
 (defn- filtered-semi-join
   [required plans]
-  (let [tail     (peek plans)
-        steps    (:steps tail)
-        native   (vec (take-while #(not= :tuple-predicate (qplan/step-type %)) steps))
+  (let [tail (peek plans)
+        steps (:steps tail)
         previous (when (< 1 (count plans)) (nth plans (- (count plans) 2)))
-        input    (peek (:steps previous))
-        cols     (:cols input)
-        added    (set/difference (qu/collect-vars (:cols (peek steps)))
-                                 (qu/collect-vars cols))]
-    (if (and input
-             (= :link (qplan/step-type (first steps)))
-             (= :tuple-predicate (qplan/step-type (peek steps)))
-             (<= (count native) 2)
-             (every? #(= :merge (qplan/step-type %)) (rest native))
-             (every? #(= :tuple-predicate (qplan/step-type %)) (drop (count native) steps))
-             (> (long (:size tail)) (long (:size previous)))
-             (empty? (set/intersection required added)))
-      (let [step (assoc (qplan/->SemiJoinStep
-                          (:out input) (:out (peek steps)) cols cols
-                          (:strata input) (:seen-or-joins input) steps)
-                        :key-indices (semi-join-key-indices cols steps))]
-        (conj (pop plans) (assoc tail :size (:size previous) :steps [step])))
+        input (peek (:steps previous))]
+    (if (and input (filtered-link-steps? steps)
+             (> (long (:size tail)) (long (:size previous))))
+      (let [cols (:cols input)
+            added (set/difference (qu/collect-vars (:cols (peek steps))) (qu/collect-vars cols))]
+        (if (some required added)
+          plans
+          (let [step (assoc (qplan/->SemiJoinStep
+                              (:out input) (:out (peek steps)) cols cols
+                              (:strata input) (:seen-or-joins input) steps)
+                            :key-indices (semi-join-key-indices cols steps))]
+            (conj (pop plans) (assoc tail :size (:size previous) :steps [step])))))
       plans)))
 
 (defn- plan-filtered-semi-joins

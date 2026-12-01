@@ -204,6 +204,20 @@
   ([runtime x phase overhead]
    (charge-value! runtime x #(value/metadata-charge %1 phase %2) overhead 1 false)))
 
+(defn charge-batch-columns!
+  "Admit returned column metadata and report its batch byte count. A custom
+  value can have a separate transport charge, in which case the batch sizer
+  must use its ordinary value walk."
+  [runtime columns]
+  (let [custom? (volatile! false)
+        size (volatile! nil)
+        token (charge-value! runtime columns
+                (fn [x observe!]
+                  (vreset! size (value/metadata-charge x :batch observe!
+                                  #(when (value/custom-value? %) (vreset! custom? true)))))
+                256 1 false)]
+    [token (when-not @custom? @size)]))
+
 (defn charge-copy!
   "Reserve before owned-copy, which detaches vector views from their parents."
   [runtime x]

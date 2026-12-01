@@ -144,6 +144,34 @@
       (is (= [b] (vec v)))
       (finally (.empty v)))))
 
+(deftest spill-vector-reduction-preserves-order-and-caller-bindings
+  (let [a (native-value "one" :a 1)
+        b (native-value "two" :b 2)
+        ^SpillableVector v (sp/new-spillable-vector
+                            [:memory] {:spill-threshold Long/MAX_VALUE})
+        caller (nv/spill-bindings)]
+    (try
+      (sp/spill v)
+      (.cons v a)
+      (.cons v nil)
+      (binding [nv/*spill-bindings* caller nv/*wire-native-value* true]
+        (is (= [:memory a nil] (into [] (seq v))))
+        (is (= [nil a :memory] (into [] (rseq v))))
+        (is (= [:memory b nil]
+               (reduce (fn [out item]
+                         (is (identical? caller nv/*spill-bindings*))
+                         (is nv/*wire-native-value*)
+                         (when (= item :memory) (.assocN v 1 b))
+                         (conj out item))
+                       [] v)))
+        (is (= b (reduce (fn [_ item] (reduced item)) v)))
+        (is (thrown? ArithmeticException
+                     (reduce (fn [_ _] (throw (ArithmeticException.)))
+                             nil (next (seq v)))))
+        (is (identical? caller nv/*spill-bindings*))
+        (is nv/*wire-native-value*))
+      (finally (.empty v)))))
+
 (deftest spilled-native-map-and-set-use-logical-key-equality
   (let [a  (native-value "one" :a 1)
         a2 (native-value "two" :a 2)

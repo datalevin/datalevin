@@ -306,14 +306,14 @@
              nil store-schema tuple-source-attrs attr (store-schema attr)))
          props (.-props info)
          vt    (.-value-type info)]
-     (when (and (keyword? attr) props
+     (when (and (keyword? attr)
                 (not= "db" (namespace attr))
                 (some? (:db/aid props))
                 (some? value)
                 (not (contains? tuple-source-attrs attr))
                 ;; Exactly aid/type proves that all exclusion flags are absent.
                 ;; Rich schemas retain the same individual eligibility checks.
-                (or (and (= 2 (count props)) (contains? props :db/valueType))
+                (or (and (= 2 (count props)) (or (some? vt) (contains? props :db/valueType)))
                     (and (not (identical? (:db/cardinality props)
                                           :db.cardinality/many))
                          (nil? (:db/unique props))
@@ -2611,18 +2611,15 @@
       (if-some [eligible? (.-ordered? info)]
         (when eligible? (.-props info))
         (let [props  (.-props info) vt (.-value-type info)
-              tuple? (ordered-tuple-props? props)
               eligible?
-              (and props (not (:db.attr/preds props))
-                   ;; Untyped values retain demanded execution. Tuple metadata
-                   ;; must prove every component type before inspecting values.
-                   (or (some? vt) tuple?)
-                   (or (not tuple?)
-                       (ordered-tuple-types?
-                         (ordered-tuple-types ctx infos props 8)))
+              (and (not (:db.attr/preds props)) (not (:db/embedding props)) (not (:db/vector props))
                    (or (contains? ordinary-scalar-types vt)
                        (#{:db.type/ref :db.type/tuple} vt))
-                   (not (:db/embedding props)) (not (:db/vector props))
+                   ;; Tuple metadata can establish the type of an untyped
+                   ;; attribute. An ordinary scalar needs a declared type.
+                   (if (ordered-tuple-props? props)
+                     (ordered-tuple-types? (ordered-tuple-types ctx infos props 8))
+                     (some? vt))
                    (every?
                      (fn [[tuple _]]
                        (let [p (ordered-bound-props ctx infos tuple)]

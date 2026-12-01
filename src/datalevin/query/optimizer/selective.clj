@@ -327,36 +327,24 @@
             (splice-rule-expansion
               (:clause-idx candidate) (:expansion candidate))
             (planned-context-for-cost))
-        rule-planned   (-> planned
-                           (isolate-rule-expansion candidate)
-                           (planned-context-for-cost))
-        inline-size    (long (estimated-plan-size inline-planned))
-        inline-cost    (double (estimated-context-work inline-planned))
-        rule-plan-size (long (estimated-plan-size rule-planned))
-        rule-plan-cost (double (estimated-context-work rule-planned))
-        inline-late-expansion?
-        (some (comp late-expansion-operation? late-operation)
-              (:late-clauses inline-planned))
-        rule-late-expansion?
-        (some (comp late-expansion-operation? late-operation)
-              (:late-clauses rule-planned))]
-    (when (and (pos? inline-size)
-               (pos? rule-plan-size)
-               (<= inline-size selective-rule-anchor-max-inline-size)
-               (<= rule-plan-size selective-rule-anchor-max-rule-size)
-               (not inline-late-expansion?)
-               (not rule-late-expansion?)
-               (< (* selective-rule-anchor-dominance-margin
-                     (double inline-size))
+        inline-size (long (estimated-plan-size inline-planned))
+        expands? (fn [plan]
+                   (some (comp late-expansion-operation? late-operation) (:late-clauses plan)))]
+    (when (and (<= 1 inline-size selective-rule-anchor-max-inline-size)
+               (< (* selective-rule-anchor-dominance-margin (double inline-size))
                   (double baseline-size))
-               (< (* selective-rule-anchor-dominance-margin inline-cost)
-                  baseline-cost))
-      (assoc candidate
-             :inline-size inline-size
-             :inline-cost inline-cost
-             :rule-plan-size rule-plan-size
-             :rule-plan-cost rule-plan-cost
-             :saving (- baseline-cost (+ inline-cost rule-plan-cost))))))
+               (not (expands? inline-planned)))
+      (let [inline-cost (double (estimated-context-work inline-planned))]
+        (when (< (* selective-rule-anchor-dominance-margin inline-cost) baseline-cost)
+          (let [rule-planned (planned-context-for-cost (isolate-rule-expansion planned candidate))
+                rule-plan-size (long (estimated-plan-size rule-planned))]
+            (when (and (<= 1 rule-plan-size selective-rule-anchor-max-rule-size)
+                       (not (expands? rule-planned)))
+              (let [rule-plan-cost (double (estimated-context-work rule-planned))]
+                (assoc candidate
+                       :inline-size inline-size :inline-cost inline-cost
+                       :rule-plan-size rule-plan-size :rule-plan-cost rule-plan-cost
+                       :saving (- baseline-cost (+ inline-cost rule-plan-cost)))))))))))
 
 (defn- relation-covering-vars
   [rels vars]

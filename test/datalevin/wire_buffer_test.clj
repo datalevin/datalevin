@@ -149,6 +149,44 @@
           (is (pos? (bit-and (.get bf 0) c/message-flag-zstd)))
           (is (= value (first (p/receive-one-message bf opts)))))))))
 
+(deftest compression-options-fall-back-only-when-absent
+  (let [value (.repeat "wire" 512)
+        fmt c/message-format-nippy
+        opts {:compression :zstd}
+        explicit (assoc opts :compression-threshold 0 :compression-level 1)]
+    (doseq [capacity [128 4096]]
+      (let [bf (buffer true capacity)
+            expected (buffer true capacity)]
+        (binding [c/*wire-compression-threshold* 0
+                  c/*wire-compression-level* 1]
+          (p/write-message-bf bf value fmt opts))
+        (binding [c/*wire-compression-threshold* Integer/MAX_VALUE
+                  c/*wire-compression-level* 3]
+          (p/write-message-bf expected value fmt explicit))
+        (is (pos? (bit-and (.get bf 0) c/message-flag-zstd)))
+        (is (= (.flip expected) (.flip bf)))
+        (doseq [key [:compression-threshold :compression-level]]
+          (.clear bf)
+          (is (thrown? Exception
+                       (p/write-message-bf bf value fmt (assoc explicit key nil))))
+          (is (zero? (.position bf))))))))
+
+(deftest compressed-frames-check-the-threshold-once
+  (let [value (.repeat "wire" 512)
+        options {:compression :zstd :compression-threshold 0 :compression-level 1}]
+    (doseq [capacity [128 4096]]
+      (let [reads (volatile! 0)
+            opts (reify clojure.lang.ILookup
+                   (valAt [this k]
+                     (.valAt ^clojure.lang.ILookup this k nil))
+                   (valAt [_ k default]
+                     (when (= k :compression-threshold) (vswap! reads inc))
+                     (get options k default)))
+            bf (buffer true capacity)]
+        (p/write-message-bf bf value c/message-format-nippy opts)
+        (is (pos? (bit-and (.get bf 0) c/message-flag-zstd)))
+        (is (= 1 @reads))))))
+
 (deftest owned-buffer-retention-and-capacity-bounds
   (is (= Integer/MAX_VALUE (bf/grown-capacity 1500000000 1500000001)))
   (is (thrown? clojure.lang.ExceptionInfo

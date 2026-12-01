@@ -43,6 +43,13 @@
 (defn- strongest [requirements]
   (reduce #(if (at-least? %1 %2) %1 %2) :best-effort requirements))
 
+(def ^:private planning-defaults
+  {:max-alternatives 32 :estimate-max-age-ms 300000 :estimate-budget-ms 100
+   :estimate-max-requests 8 :local-row-ns 1000 :local-column-ns 250 :cost-model :elapsed})
+
+(def ^:private planning-keys
+  (into (set (keys planning-defaults)) [:link-rtt-ns :transfer-ns-per-byte :source-ns-per-cost-unit]))
+
 (defn- options! [ctl options aliases]
   (fields! options #{} #{:limits :authorization :consistency :sources :planning :native-extrema :ignore-nil-extrema} :context)
   (let [default (get options :consistency :snapshot)
@@ -53,18 +60,12 @@
     (doseq [[_ override] overrides]
       (fields! override #{:consistency} #{} :context)
       (ensure! (contains? rank (:consistency override)) :context))
-    (fields! planning #{} #{:max-alternatives :estimate-max-age-ms :estimate-budget-ms :estimate-max-requests
-                           :local-row-ns :local-column-ns :cost-model :link-rtt-ns :transfer-ns-per-byte :source-ns-per-cost-unit} :context)
-    (ensure! (and (positive? (get planning :max-alternatives 32))
-                  (nonnegative? (get planning :estimate-max-age-ms 300000))
-                  (nonnegative? (get planning :estimate-budget-ms 100))
-                  (nonnegative? (get planning :estimate-max-requests 8))
-                  (nonnegative? (get planning :local-row-ns 1000))
-                  (nonnegative? (get planning :local-column-ns 250))
-                  (nonnegative? (get planning :link-rtt-ns 0))
-                  (positive? (get planning :source-ns-per-cost-unit 1))
-                  (nonnegative? (get planning :transfer-ns-per-byte 0))
-                  (#{:elapsed :cardinality} (get planning :cost-model :elapsed))) :context)
+    (fields! planning #{} planning-keys :context)
+    (doseq [[k v] planning :when (planning-keys k)]
+      (ensure! (case k
+                 (:max-alternatives :source-ns-per-cost-unit) (positive? v)
+                 :cost-model (#{:elapsed :cardinality} v)
+                 (nonnegative? v)) :context))
     (let [specs (get options :native-extrema {})]
       (ensure! (value/plain-map? specs) :context)
       (doseq [[variable spec] specs]
@@ -88,20 +89,20 @@
      :ignore-nil-extrema (get options :ignore-nil-extrema #{})
      :requirements (into {} (map (fn [alias] [alias (get-in overrides [alias :consistency] default)])) aliases)
      :authorization (get options :authorization {:principal-id :application})
-     :planning (merge (select-keys planning [:link-rtt-ns :transfer-ns-per-byte :source-ns-per-cost-unit])
-                {:max-alternatives (get planning :max-alternatives 32)
-                :estimate-max-age-ms (get planning :estimate-max-age-ms 300000)
-                :estimate-budget-ms (get planning :estimate-budget-ms 100)
-                :estimate-max-requests (get planning :estimate-max-requests 8)
-                :local-row-ns (get planning :local-row-ns 1000)
-                :local-column-ns (get planning :local-column-ns 250)
-                :cost-model (get planning :cost-model :elapsed)})}))
+     :planning (merge planning-defaults (select-keys planning planning-keys))}))
 
-(defn validate-options!
-  "Check already admitted invocation options against declared source aliases
-  before consuming inputs or invoking descriptor callbacks. Acquisition repeats
-  this pure check against the actual captured entries."
+(deftype ^:private InvocationOptions [control normalized])
+
+(defn invocation-options!
+  "Normalize admitted options before input or provider callbacks and own the result."
   [runtime options aliases]
+  (let [ctl (:control runtime)
+        normalized (options! ctl options (into #{} (map #(with-meta % nil)) aliases))
+        token (rt/charge-copy! runtime normalized)]
+    (rt/own! runtime #(control/release! token))
+    (InvocationOptions. ctl (value/owned-copy normalized #(control/check-active! ctl)))))
+
+(defn validate-options! [runtime options aliases]
   (options! (:control runtime) options aliases)
   nil)
 
@@ -155,19 +156,24 @@
       (control/check-active! ctl)
       (ensure! (vector? entries) :inputs)
       (own-token! (control/reserve! ctl {:retained-bytes (+ 2048 (* 2048 (count entries)))}))
-      (let [options (if (nil? options) {} options)
-            transient (own-token! (rt/charge-metadata! runtime options :context 1024))
-            raw-aliases (mapv :symbol entries)
-            normalized (try
-                         (ensure! (and (every? source-symbol? raw-aliases)
-                                       (= (count raw-aliases) (count (set raw-aliases)))) :inputs)
-                         (doseq [alias raw-aliases]
-                           (own-token! (rt/charge-metadata! runtime alias :inputs)))
-                         (options! ctl options (into #{} (map #(with-meta % nil)) raw-aliases))
-                         (finally (control/release! transient)))
-            _ (own-token! (rt/charge-copy! runtime normalized))
+      (let [raw-aliases (mapv :symbol entries)
+            aliases (into #{} (map #(when (symbol? %) (with-meta % nil))) raw-aliases)
+            _ (ensure! (and (every? source-symbol? raw-aliases)
+                            (= (count aliases) (count raw-aliases))) :inputs)
+            _ (doseq [alias raw-aliases] (own-token! (rt/charge-metadata! runtime alias :inputs)))
             {:keys [requirements authorization planning native-extrema ignore-nil-extrema]}
-            (value/owned-copy normalized #(control/check-active! ctl))
+            (if (and captured (instance? InvocationOptions options))
+              (let [checked ^InvocationOptions options
+                    normalized (.-normalized checked)]
+                (ensure! (and (identical? ctl (.-control checked))
+                              (= aliases (set (keys (:requirements normalized))))) :context)
+                normalized)
+              (let [options (if (nil? options) {} options)
+                    token (rt/charge-metadata! runtime options :context 1024)
+                    normalized (try (options! ctl options aliases)
+                                    (finally (control/release! token)))]
+                (own-token! (rt/charge-copy! runtime normalized))
+                (value/owned-copy normalized #(control/check-active! ctl))))
             descriptors (when-not captured (IdentityHashMap.))
             entries
             (mapv (fn [{:keys [symbol source descriptor native]}]

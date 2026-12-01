@@ -200,16 +200,17 @@
 (defn- terminal-collection-symbols
   [{:keys [parsed-q rels late-clauses result-set]
     :as context}]
-  (let [find-elements (dp/find-elements (:qfind parsed-q))]
-    (when (and *terminal-result-collection?*
-               (nil? result-set)
-               (empty? rels)
-               (empty? late-clauses)
-               (nil? (:post-top-k-enrichment context))
-               (adaptive-limit-query? parsed-q)
-               (seq find-elements)
-               (every? #(instance? Variable %) find-elements))
-      (mapv :symbol find-elements))))
+  (when (and *terminal-result-collection?* (nil? result-set) (empty? rels)
+             (empty? late-clauses) (nil? (:post-top-k-enrichment context)))
+    (let [{:keys [qfind qwith qhaving qreturn-map]} parsed-q]
+      (when (and (instance? FindRel qfind) (nil? qwith) (empty? qhaving) (nil? qreturn-map)
+                 (seq (:elements qfind)))
+        ;; A variable-only projection satisfies the adaptive find restrictions.
+        (reduce (fn [vars element]
+                  (if (instance? Variable element)
+                    (conj vars (:symbol element))
+                    (reduced nil)))
+                [] (:elements qfind))))))
 
 (defn- root-access-demand
   [parsed-q]

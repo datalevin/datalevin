@@ -20,15 +20,16 @@
     (and (integer? limit) (<= 1 limit 512)
          (= 0 (or (:qoffset parsed) 0)) (empty? (:qorder parsed))
          (empty? (:qwith parsed)) (empty? (:qhaving parsed))
-         (nil? (:qreturn-map parsed)) (instance? FindRel (:qfind parsed)))))
+         (nil? (:qreturn-map parsed)))))
 
 (defn- result-vars [find]
-  (loop [elements (seq (parser/find-elements find)) seen #{} vars []]
-    (if elements
-      (let [element (first elements) v (:symbol element)]
-        (when (and (instance? Variable element) (not (contains? seen v)))
-          (recur (next elements) (conj seen v) (conj vars v))))
-      (when (seq vars) vars))))
+  (when (instance? FindRel find)
+    (loop [elements (seq (:elements find)) seen #{} vars []]
+      (if elements
+        (let [element (first elements) v (:symbol element)]
+          (when (and (instance? Variable element) (not (contains? seen v)))
+            (recur (next elements) (conj seen v) (conj vars v))))
+        (when (seq vars) vars)))))
 
 (defn- batch-scalar? [{:keys [node]}]
   ;; Scalar work must distribute over batches of outer rows.
@@ -114,40 +115,44 @@
                     (sort-by #(apply min (map :rows (get-in % [:union-estimate :scan]))) operators)))))))
         (sort keys)))))
 
-(defn- access-demand! [runtime normal root groups compiled planning limit]
-  (let [root-id (get-in root [:region :region-id])
-        schedule (some #(when (= root-id (:region-id %)) %) normal)
-        [head & tail] (:operators schedule)
-        anchor (:value head)
-        {:keys [source-symbol columns requires capture]} (get-in anchor [:path :options])
+(defn- anchor-window! [runtime schedule normal group planning limit]
+  (let [anchor (:value (first (:operators schedule)))
+        {:keys [source-symbol columns capture]} (get-in anchor [:path :options])
         {:keys [request alternative]} capture
-        group (some #(when (some #{source-symbol} (:aliases %)) %) groups)
-        bound-unions (filter #(seq (get-in % [:value :binding-inputs])) tail)]
-    ;; Keep the original schedule after its first access. Every remaining
-    ;; provider access must consume bindings and every scope must be a bound
-    ;; flat positive union. The complete anchor tuple fixes all downstream
-    ;; correlations, even when the unions need different keys.
-    (when (and (= :access (:kind head)) (seq columns) (empty? requires) group
-               (empty? (:bindings request)) (empty? (:prefilters alternative))
-               (seq bound-unions) (= (count bound-unions) (count (:sites compiled)))
-               (every? #(seq (get-in % [:path :options :requires]))
-                       (concat (rest (:plans schedule))
-                               (mapcat :plans (remove #(= root-id (:region-id %)) normal)))))
-      (let [size (min 256 (long (:binding-rows (control/limits (:control runtime)))))
-            scan-rows (:rows (access/repeatable-estimate runtime anchor planning))
-            clauses (into [] (comp (filter #(contains? (:covers alternative) (:id %)))
+        size (min 256 (long (:binding-rows (control/limits (:control runtime)))))
+        scan-rows (:rows (access/repeatable-estimate runtime anchor planning))]
+    (when (and scan-rows (< size (double scan-rows)))
+      (let [clauses (into [] (comp (filter #(contains? (:covers alternative) (:id %)))
                                    (map #(assoc % :source-symbol source-symbol))) (:clauses request))]
-        (when (and scan-rows (< size (double scan-rows))
-                   (seq clauses) (every? #(= :pattern (:kind %)) clauses))
-          (let [producer {:region-id root-id :group group :clauses clauses :scan-rows scan-rows}]
+        (when (and (seq clauses) (every? #(= :pattern (:kind %)) clauses))
+          (let [root-id (:region-id schedule)
+                producer {:region-id root-id :group group :clauses clauses :scan-rows scan-rows}]
             (when-let [plan (window-plan! runtime producer columns size)]
               (let [suffix (-> schedule
-                               (assoc :input-columns columns :operators (vec tail)
+                               (assoc :input-columns columns :operators (vec (rest (:operators schedule)))
                                       :plans (subvec (:plans schedule) 1))
                                (dissoc :join-cost :estimated-access-ns :cost-search :union-selection))]
                 (demand! runtime columns size limit
                          (mapv #(if (= root-id (:region-id %)) suffix %) normal)
                          [producer] [plan])))))))))
+
+(defn- access-demand! [runtime normal root groups compiled planning limit]
+  ;; Every scope must be a bound flat positive union. An access-only schedule
+  ;; cannot use this strategy, regardless of the cost of its first access.
+  (when (seq (:sites compiled))
+    (let [root-id (get-in root [:region :region-id])
+          schedule (some #(when (= root-id (:region-id %)) %) normal)
+          [head & tail] (:operators schedule)
+          {:keys [source-symbol columns requires capture]} (get-in head [:value :path :options])]
+      (when (and (= :access (:kind head)) (seq columns) (empty? requires)
+                 (empty? (get-in capture [:request :bindings]))
+                 (empty? (get-in capture [:alternative :prefilters]))
+                 (= (count (:sites compiled)) (count (filter #(seq (get-in % [:value :binding-inputs])) tail)))
+                 (every? #(seq (get-in % [:path :options :requires]))
+                         (concat (rest (:plans schedule))
+                                 (mapcat :plans (remove #(= root-id (:region-id %)) normal)))))
+        (when-let [group (some #(when (some #{source-symbol} (:aliases %)) %) groups)]
+          (anchor-window! runtime schedule normal group planning limit))))))
 
 (defn select!
   "Select bounded input windows with a complete captured fallback schedule."
