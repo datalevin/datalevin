@@ -14,6 +14,9 @@ The current benchmark suite includes:
 * [TPC-H](tpch-bench) compares Datalevin, PostgreSQL, and SQLite on 22
   analytical queries over the same generated data, with a SQLite correctness
   check and a complete warmup pass followed by a measurement pass.
+* [DSB](tpcds-bench) compares Datalevin, PostgreSQL, and SQLite on 15 join
+  queries from Microsoft's TPC-DS-derived workload with skewed and correlated
+  data. All three engines use the same generated query parameters.
 * [LDBC-SNB Benchmark](LDBC-SNB-bench) compares Datalevin and Neo4j on an
   industry-standard graph workload containing interactive short reads and
   complex graph queries over a synthetic social-network data set.

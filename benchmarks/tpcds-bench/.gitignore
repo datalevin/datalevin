@@ -1,0 +1,6 @@
+/.cpcache/
+/.tools/
+/data/
+/db/
+/target/
+/*.csv

@@ -8,6 +8,10 @@
 - [Datalog] fix sampler wrong fencing behavior.
 - [HA] some robustness issues due to power loss or shutdown.
 
+### Improved
+- [Planner] Jeffrey smoothing for samples and guard sampled fanout reuse by
+  provenance, improving query robustness.
+
 ## 1.2.11 (2026-11-20)
 
 ### Added
