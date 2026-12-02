@@ -1053,12 +1053,27 @@ predicates, and directional links being considered by the planner. Similar to
 counting, online sampling takes advantage of rank operations on the counted KV
 indexes.
 
-A sample of base entity IDs is collected first, then merge scans obtain base
-selectivity ratios. Two-way link selectivity is measured by counting linked
-entity IDs from these samples. The active mainline policy applies a conservative
-dominating envelope: it uses at least the observed sample mean, the
-storage-derived default fanout, and the semantic fallback floor. The selected
-ratio is cached within the planning component and used to estimate later joins.
+For a single predicate on a candidate root, let `N` be the index count before
+filtering and let `k` of the `n` sampled inputs survive. When the sample
+covers only part of the population, the planner estimates
+`ceil(N × (k + 0.5) / (n + 1))`. For example, zero survivors among 1,000
+inputs sampled from 200,000 yields an estimate of 100. This estimate prices
+the root scan. Query execution still evaluates the predicate for every
+candidate row.
+
+For a reverse-reference or equal-value link, the planner counts the target
+rows reached by each sampled input. The same lookups give both the mean
+fanout across all inputs and the fraction of inputs with a match. For an
+ordinary full pass over the sample, the planner takes the larger of the
+observed mean and the attribute-wide mean fanout per matching key multiplied
+by a one-sided 95% Wilson upper bound on the match fraction. This gives rare
+matches some weight even when the sample misses them.
+
+The planner can reuse this measurement when it prices another join candidate.
+If the measurement discounts the previous guard (the largest of the observed
+mean, the storage default and the fallback floor), reuse requires the same
+known producer for the join-key column. A different or unknown producer gets
+the guarded ratio. This check runs during plan enumeration.
 
 A unique target attribute has at most one matching entity per value, so the
 fanout floor determines its guarded estimate without probing the source sample.

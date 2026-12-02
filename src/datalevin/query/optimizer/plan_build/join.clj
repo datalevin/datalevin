@@ -14,7 +14,7 @@
    [datalevin.db :as db]
    [datalevin.query.optimizer.estimates
     :refer [count-init-follows count-init-follows-summary-cached
-            count-or-join-follows estimate-hash-join-cost estimate-link-cost
+            count-or-join-follows sampled-link-ratio estimate-hash-join-cost estimate-link-cost
             estimate-round]]
    [datalevin.query.optimizer.plan-build.scan
     :refer [col-var col-attr merge-scan-cost merge-scan-step]]
@@ -245,6 +245,45 @@
         [or-step (merge-scan-step db or-step tgt-idx new-key new-steps)])
       [or-step])))
 
+(defn- append-key-sources [sources step]
+  ;; Tuple positions are append-only. A later join can add an equivalent
+  ;; attribute to an existing column without changing who supplied its keys.
+  (let [cols (:cols step)
+        kind (qplan/step-type step)
+        owner (case kind
+                :init (first (:vars step))
+                :merge (col-var (nth cols (:index step)))
+                nil)]
+    (reduce (fn [out i]
+              (conj out (case kind
+                          :init (when owner
+                                  (if (zero? i) [:entity owner] [:value owner (:attr step)]))
+                          :merge (when owner
+                                   (when-let [attr (col-attr (nth cols i))]
+                                     [:value owner attr]))
+                          :link (when (and (:var step) (:attr step))
+                                  [:reverse (:var step) (:attr step)])
+                          nil)))
+            sources (range (count sources) (count cols)))))
+
+(defn- key-sources [plan]
+  (or (::key-sources plan) (reduce append-key-sources [] (:steps plan))))
+
+(defn inherit-key-sources
+  "Carry the producer of each existing tuple slot into the next plan stage."
+  [previous candidate]
+  (assoc candidate ::key-sources
+         (reduce append-key-sources (key-sources previous) (:steps candidate))))
+
+(defrecord ^:private SampleDiscount [source ratio guarded])
+
+(defn- reusable-link-ratio [entry plan index]
+  (if (instance? SampleDiscount entry)
+    (if (and (:source entry) (= (:source entry) (get (key-sources plan) index)))
+      (:ratio entry)
+      (:guarded entry))
+    entry))
+
 (defn- link-ratio-key
   [link-e {:keys [type attr attrs tgt]}]
   (case type
@@ -268,12 +307,19 @@
     (estimate-round
       (cond
         (< 0 ssize)
-        (let [floor (max (double (db/-default-ratio db attr))
-                         (double c/magic-link-ratio))
-              {:keys [^long n ^double sum]}
+        (let [matching-degree (double (db/-default-ratio db attr))
+              floor (max matching-degree (double c/magic-link-ratio))
+              {:keys [^long n ^double sum hits]}
               (count-init-follows-summary-cached db build-cache sample attr index floor)
-              ratio (if (pos? n) (max floor (/ sum (double n))) floor)]
-          (.put ratios ratio-key ratio)
+              mean    (if (pos? n) (/ sum (double n)) 0.0)
+              guarded (max floor mean)
+              ratio   (if (and (some? hits) (pos? n))
+                        (sampled-link-ratio n hits mean matching-degree)
+                        guarded)]
+          (.put ratios ratio-key
+                (if (< ratio guarded)
+                  (->SampleDiscount (get (key-sources prev-plan) index) ratio guarded)
+                  ratio))
           (* (double prev-size) ratio))
 
         (< 0 rsize)
@@ -282,13 +328,12 @@
           (.put ratios ratio-key ratio)
           size)
 
-        (.containsKey ratios ratio-key)
-        (* ^long prev-size ^double (.get ratios ratio-key))
-
         :else
-        (let [ratio (db/-default-ratio db attr)]
-          (.put ratios ratio-key ratio)
-          (* ^long prev-size ^double ratio))))))
+        (if-some [entry (.get ratios ratio-key)]
+          (* ^long prev-size (double (reusable-link-ratio entry prev-plan index)))
+          (let [ratio (db/-default-ratio db attr)]
+            (.put ratios ratio-key ratio)
+            (* ^long prev-size ^double ratio)))))))
 
 (defn- estimate-or-join-size
   [db sources rules ^ConcurrentHashMap ratios

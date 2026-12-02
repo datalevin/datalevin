@@ -264,12 +264,14 @@
                                  new-plan
                                  (compare-plans cur-plan new-plan))))
                     (assoc! plans plan-key
-                            (materialize-join-choice
-                              db prev-plan link-e
-                              (if node-ids
-                                (conj (:out (peek (:steps prev-plan))) new-e)
-                                plan-key)
-                              new-plan))
+                            (join/inherit-key-sources
+                              prev-plan
+                              (materialize-join-choice
+                                db prev-plan link-e
+                                (if node-ids
+                                  (conj (:out (peek (:steps prev-plan))) new-e)
+                                  plan-key)
+                                new-plan)))
                     plans))
                 plans))
             plans pairs)))
@@ -341,8 +343,8 @@
     (fn [plans i]
       (let [table (.get tables i)
             in    (:in (first (:steps (first plans))))]
-        (cons (table (dp-table-key table node-ids in)) plans)))
-    [finish]
+        (cons (dissoc (table (dp-table-key table node-ids in)) ::join/key-sources) plans)))
+    [(dissoc finish ::join/key-sources)]
     (range (dec n-1) -1 -1)))
 
 (defn- trace-steps

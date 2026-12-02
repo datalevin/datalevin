@@ -131,20 +131,26 @@
                     :else c/magic-scan-ratio))))))
 
 (defn estimate-base-size
-  "Use a single initialization's observed yield against its input population.
-  A sample with no matches supplies no positive selectivity evidence. This
-  fixes the no-merge root case; existing merge and incoming-reference
-  estimates retain their own selectivity model."
+  "Estimate a single predicate root from its observed yield. A partial
+  sample receives Jeffreys smoothing, including when no sampled row matched."
   [^long size steps]
   (let [{:keys [know-e? pred mcount sample-input-size]} (first steps)
         {:keys [result sample]}                         (peek steps)
-
         input-size  (if result mcount sample-input-size)
         output-size (cond result (.size ^List result)
                           sample (.size ^List sample))]
     (if (and (= 1 (count steps)) (not know-e?) pred input-size output-size
-             (pos? (long input-size)) (pos? (long output-size)))
-      (estimate-round (* size (/ (double output-size) (double input-size))))
+             (pos? (long input-size)))
+      (cond
+        (and (nil? result) (< (long input-size) size)
+             (<= (long output-size) (long input-size)))
+        (estimate-round (* size (/ (+ (long output-size) 0.5)
+                                   (inc (long input-size)))))
+
+        (pos? (long output-size))
+        (estimate-round (* size (/ (double output-size) (double input-size))))
+
+        :else size)
       (estimate-scan-v-size size steps))))
 
 (defn- factor

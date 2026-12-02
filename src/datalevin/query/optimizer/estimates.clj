@@ -334,15 +334,25 @@
   [^DB db ^List rows attr index]
   (let [store (.-store db)
         n     (.size rows)]
-    (loop [i   0
-           sum 0.0]
+    (loop [i 0 hits 0 sum 0.0]
       (if (< i n)
-        (let [^objects t (.get rows i)]
-          (recur (u/long-inc i)
-                 (+ sum
-                    (double (av-size store attr (aget t index))))))
-        {:n n
-         :sum sum}))))
+        (let [^objects row (.get rows i)
+              degree (long (av-size store attr (aget row index)))]
+          (recur (u/long-inc i) (if (pos? degree) (inc hits) hits)
+                 (+ sum degree)))
+        {:n n :sum sum :hits hits}))))
+
+(defn sampled-link-ratio
+  "Floor the observed mean by the one-sided 95% Wilson upper match rate
+  times the attribute-wide mean degree of a matching key."
+  ^double [^long n ^long hits ^double mean ^double matching-degree]
+  (let [p (/ (double hits) n)
+        z 1.645
+        q (/ (* z z) n)
+        upper (/ (+ p (* 0.5 q)
+                    (* z (Math/sqrt (/ (+ (* p (- 1.0 p)) (* 0.25 q)) n))))
+                 (+ 1.0 q))]
+    (max mean (* upper matching-degree))))
 
 (defn- stable-fanout?
   [n population sum bound floor]
@@ -419,8 +429,9 @@
         (count-init-follows-summary db rows attr index)))))
 
 (defn count-init-follows-summary-cached
-  "Cache the number and sum of sampled fanout probes by sample identity.
-  With a guarded floor, stop early only for a known small degree bound."
+  "Cache fanout probes by sample identity. Ordinary samples also report the
+  number of matching keys. The bounded shortcut is certified for the
+  guarded ratio and omits hits so its caller retains that guard."
   ([db cache tuples attr index]
    (count-init-follows-summary-cached db cache tuples attr index nil))
   ([^DB db ^IdentityHashMap cache tuples attr index floor]
