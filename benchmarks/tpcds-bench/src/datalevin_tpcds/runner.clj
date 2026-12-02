@@ -36,52 +36,58 @@
     (throw (ex-info "Choose a fresh database path" {:path (str path)})))
   (io/make-parents path))
 
-(defn- load-datalog-table [db workload table columns base]
-  (let [last-id (volatile! base)
+(defn- load-datalog-table [db workload table columns]
+  (let [row-count (volatile! 0)
+        base (get-in workload [:bases table])
+        primary (first (keep-indexed #(when (:primary? %2) %1) (get-in workload [:tables table])))
         start (System/nanoTime)
         xf (comp
             (map-indexed
              (fn [i ^objects row]
-               (let [eid (+ base i 1)]
-                 (vreset! last-id eid)
+               (let [n (inc i)
+                     k (if primary (Long/parseLong (aget row primary)) n)
+                     eid (data/entity-id base k)]
+                 (vreset! row-count n)
                  (into []
                        (keep (fn [[index {:keys [attr] :as spec}]]
                                (when-some [value (data/parse-field spec (aget row index))]
-                                 (d/datom eid attr value))))
+                                 (d/datom eid attr (if (:reference spec)
+                                                     (data/entity-id (:base spec) value)
+                                                     value)))))
                        columns))))
             cat)
         db (data/with-rows workload table #(d/fill-db db (eduction xf %)))]
     (println (format "  %-24s %9d rows  %7.2fs"
-                     table (- @last-id base) (elapsed-seconds start)))
-    [db @last-id]))
+                     table @row-count (elapsed-seconds start)))
+    db))
 
 (defn- load-datalevin! [{:keys [db-dir workload queries source mapsize]
                          :or {mapsize 32768}}]
   (require-new-file! db-dir)
   (let [attrs (into #{} (mapcat :attrs) queries)
         tables (keep (fn [[table columns]]
-                       (let [used (filterv (comp attrs :attr second)
+                       (let [used (filterv (fn [[_ col]] (or (:primary? col) (attrs (:attr col))))
                                            (map-indexed vector columns))]
                          (when (seq used) [table used])))
                      (:tables workload))
         schema (into {}
                      (for [[_ columns] tables
-                           [_ {:keys [attr type]}] columns]
-                       [attr {:db/valueType (case type
-                                              (:long :date) :db.type/long
-                                              :double :db.type/double
-                                              :string :db.type/string)}]))
+                           [_ {:keys [attr type reference]}] columns]
+                       [attr {:db/valueType (if reference :db.type/ref
+                                              (case type
+                                                (:long :date) :db.type/long
+                                                :double :db.type/double
+                                                :string :db.type/string))}]))
         db (d/empty-db (str db-dir) schema {:closed-schema? true
                                            :kv-opts {:mapsize mapsize}})]
     (try
-      (let [[loaded _]
-            (reduce (fn [[current base] [table columns]]
-                      (load-datalog-table current workload table columns base))
-                    [db 0] tables)]
+      (let [loaded (reduce (fn [current [table columns]]
+                             (load-datalog-table current workload table columns))
+                           db tables)]
         (println "Analyzing Datalevin")
         (d/analyze loaded))
       (finally (d/close-db db))))
-  (spit (io/file db-dir "dsb-source.edn") (pr-str source)))
+  (spit (io/file db-dir "dsb-source.edn") (pr-str (assoc source :encoding :references-v1))))
 
 (defn- sql-connection ^Connection [engine {:keys [sqlite-file url user pass]}]
   (case engine
@@ -174,12 +180,16 @@
     (let [manifest (io/file db-dir "dsb-source.edn")]
       (when-not (.isFile manifest)
         (throw (ex-info "Load the Datalevin database first" {:db-dir db-dir})))
-      (check-source! engine source (edn/read-string (slurp manifest)))
+      (let [stored (edn/read-string (slurp manifest))]
+        (when-not (= :references-v1 (:encoding stored))
+          (throw (ex-info "Load a fresh DSB Datalevin database with reference keys"
+                          {:db-dir db-dir :stored stored})))
+        (check-source! engine source (dissoc stored :encoding)))
       (let [db (d/empty-db (str db-dir))]
         (try
           (binding [dq/*cache?* false cache/*cache?* false]
-            (f (fn [{:keys [datalog nullable]}]
-                 (query/minimum-row nullable (d/q datalog db)))))
+            (f (fn [{:keys [datalog nullable projection-bases]}]
+                 (query/minimum-row nullable projection-bases (d/q datalog db)))))
           (finally (d/close-db db)))))
 
     (:sqlite :postgres)

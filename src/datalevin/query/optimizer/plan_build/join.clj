@@ -385,6 +385,10 @@
       ;; :_ref and :val-eq
       (let [e-size (estimate-link-size db link-e link ratios build-cache
                                        prev-size prev-plan index)
+            e-size (if-let [floors (and (= :_ref (:type link))
+                                        (:fanout-count-floors prev-plan))]
+                     (max (long e-size) (long (get floors (:attr link) 0)))
+                     e-size)
             result-size (estimate-scan-v-size e-size steps)]
         [e-size (multi-key-result-size db link-e link prev-plan new-base-plan
                                        result-size)]))))

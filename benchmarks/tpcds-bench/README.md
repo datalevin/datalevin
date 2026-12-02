@@ -65,8 +65,7 @@ Change these with `:warmup` and `:runs`. Use `:queries '[18 72]'` with
 for each selected template. CSV query labels identify the template and
 zero-based stream.
 
-All three engines analyze the loaded data. Datalevin stores the columns used by
-the suite as typed attributes and joins on scalar keys. The SQL databases load
+All three engines analyze the loaded data. Datalevin maps dimension foreign keys to `:db.type/ref` attributes. Each dimension row has an entity ID derived from its table and SQL surrogate key. Fact rows have independent entity IDs, preserving multiplicity. The query translator uses the parent entity variable for a foreign-key join and returns the original SQL key for a projected minimum. A database loaded with the earlier scalar layout needs a fresh Datalevin load in a new directory. The existing SQL databases can be reused. The SQL databases load
 all 24 tables and index the filter and join columns. SQLite and Datalevin
 represent dates as epoch days. Datalog translation runs before measurement and
 Datalevin result caching is disabled. Timings cover each engine's query call

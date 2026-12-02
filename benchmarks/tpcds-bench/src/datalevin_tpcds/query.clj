@@ -3,7 +3,6 @@
   (:require [clojure.java.io :as io]
             [clojure.set :as set]
             [clojure.string :as str]
-            [clojure.walk :as walk]
             [datalevin-tpcds.data :as data])
   (:import [net.sf.jsqlparser.expression BinaryExpression DoubleValue Function LongValue
             Parenthesis SignedExpression StringValue]
@@ -198,6 +197,42 @@
     :double Double/POSITIVE_INFINITY
     :string "\uffff"))
 
+(defn- entity-var [col]
+  (symbol (str "?row_" (second col))))
+
+(defn- reference-groups [variables describe]
+  ;; A join on a dimension PK and any of its FKs shares the dimension entity
+  ;; variable. An FK-to-FK join can share its indexed value directly.
+  (into {}
+        (keep (fn [[v cols]]
+                (let [specs (map describe cols)
+                      primaries (filter #(:primary? (describe %)) cols)
+                      bases (set (map :base specs))]
+                  (when (and (some :reference specs) (= 1 (count bases))
+                             (every? #(or (:primary? %) (:reference %)) specs)
+                             (<= (count primaries) 1))
+                    [v {:var (if-let [p (first primaries)] (entity-var p) v)
+                        :base (first bases)}]))))
+        (group-by variables (keys variables))))
+
+(defn- lower-predicate [form value-var key-base]
+  (letfn [(lower [x]
+            (cond
+              (column? x) (if-let [base (key-base x)]
+                            (list 'datalevin-tpcds.data/sql-key (value-var x) base)
+                            (value-var x))
+              (seq? x)
+              (let [[op a b] x
+                    base (when (column? a) (key-base a))]
+                (cond
+                  (and base (#{'= 'not= '< '<= '> '>=} op) (number? b))
+                  (list op (value-var a) (+ base b))
+                  (and base (= op 'in) (vector? b) (every? number? b))
+                  (list op (value-var a) (mapv #(+ base %) b))
+                  :else (apply list (map lower x))))
+              :else x))]
+    (lower form)))
+
 (defn- datalog [{:keys [columns projections predicates]}]
   (let [descriptor #(get columns (subvec % 1))
         attr (comp :attr descriptor)
@@ -208,9 +243,26 @@
                               (update-vals vars #(if (= r %) l %))))
                           (zipmap (sort required) (map #(symbol (str "?v" %)) (range)))
                           eqs)
-        entity #(symbol (str "?row_" (second %)))
+        groups (reference-groups variables descriptor)
+        group-for #(groups (variables %))
+        value-var #(or (:var (group-for %)) (variables %))
+        key-base #(get (group-for %) :base)
+        other-required? (fn [col]
+                          (some #(and (not= % col) (= (second %) (second col))) required))
+        required-patterns
+        (fn [col]
+          (let [spec (descriptor col)
+                e (entity-var col) a (attr col) v (value-var col)]
+            (cond
+              (and (:primary? spec) (group-for col))
+              (if (other-required? col) [] [[e a]])
+              ;; Equality across incompatible key domains uses the SQL scalar.
+              (and (:reference spec) (nil? (group-for col)))
+              (let [ref-var (symbol (str "?fk_" (second col) "_" (last col)))]
+                [[e a ref-var] [(list 'datalevin-tpcds.data/sql-key ref-var (:base spec)) v]])
+              :else [[e a v]])))
         projection-vars (mapv (fn [i col]
-                                (get variables col (symbol (str "?min" i))))
+                                (or (value-var col) (symbol (str "?min" i))))
                               (range) projections)
         nullable (mapv (fn [col]
                          (when (and (not (required col)) (:nullable? (descriptor col)))
@@ -224,15 +276,18 @@
      (into (into [:find] (map #(list 'min %) projection-vars))
            (concat
             [:where]
-            (map (fn [col] [(entity col) (attr col) (variables col)]) (sort required))
-            (map (fn [pred] [(walk/prewalk #(get variables % %) pred)])
+            (mapcat required-patterns (sort required))
+            (map (fn [pred] [(lower-predicate pred value-var key-base)])
                  (remove join-equality? predicates))
             (keep (fn [[col v sentinel]]
                     (when-not (required col)
                       (if (some? sentinel)
-                        [(list 'get-else '$ (entity col) (attr col) sentinel) v]
-                        [(entity col) (attr col) v])))
+                        [(list 'get-else '$ (entity-var col) (attr col) sentinel) v]
+                        [(entity-var col) (attr col) v])))
                   (map vector projections projection-vars nullable))))
+     :projection-bases (mapv #(if (required %) (key-base %)
+                                  (when (:reference (descriptor %)) (:base (descriptor %))))
+                             projections)
      :nullable nullable
      :filter-attrs (into #{} (map attr) required)
      :attrs (into #{} (map attr) (into required projections))}))
@@ -257,6 +312,10 @@
                 (throw (ex-info "Cannot compile DSB query" {:query label} ex))))))
         (for [stream (range (:streams manifest)) id query-ids] [id stream])))
 
-(defn minimum-row [nullable rows]
-  (mapv (fn [sentinel value] (when-not (= sentinel value) value))
-        nullable (or (first rows) (repeat (count nullable) nil))))
+(defn minimum-row
+  ([nullable rows] (minimum-row nullable (repeat nil) rows))
+  ([nullable bases rows]
+   (mapv (fn [sentinel base value]
+           (when (and (some? value) (not= sentinel value))
+             (if base (data/sql-key value base) value)))
+         nullable bases (or (first rows) (repeat (count nullable) nil)))))

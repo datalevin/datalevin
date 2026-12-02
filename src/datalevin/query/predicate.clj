@@ -35,6 +35,14 @@
     (factory)
     pred))
 
+(defn fork-for-query
+  "Give a cached plan its own predicate state while retaining the factory
+  for its parallel scan workers."
+  [pred]
+  (if-let [factory (get (meta pred) fork-factory-key)]
+    (forkable-predicate (factory) factory)
+    pred))
+
 (defn fork-predicates
   ^objects [^objects preds]
   (let [n   (alength preds)

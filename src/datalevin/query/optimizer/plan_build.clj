@@ -20,6 +20,7 @@
    [datalevin.query.optimizer.existence :as existence]
    [datalevin.query.optimizer.existence-placement :as placement]
    [datalevin.query.optimizer.terminal-probe :as probe]
+   [datalevin.query.optimizer.fanout-probe :as fanout]
    [datalevin.query.optimizer.graph :as qog]
    [datalevin.query.optimizer.plan-build.deferred :as deferred]
    [datalevin.query.optimizer.plan-build.filters :as filters]
@@ -27,6 +28,7 @@
    [datalevin.query.optimizer.plan-build.scan :as scan]
    [datalevin.query.plan :as qplan]
    [datalevin.query.plan-cache :as pc]
+   [datalevin.query.predicate :as qpred]
    [datalevin.query.resolve :as qresolve]
    [datalevin.udf :as udf]
    [datalevin.util :as u :refer [map+]])
@@ -367,6 +369,7 @@
        [(scan/base-plan db nodes (first component) true true materialized-vars)]
        (let [base-plans (scan/build-base-plans
                           db nodes component deferred materialized-vars)
+             base-plans (fanout/guard-bases db nodes base-plans)
              node-ids   (dp-node-ids dp-component)]
          (if (empty? base-plans)
            [nil]
@@ -478,16 +481,26 @@
                 plan-vec))
         plans))
 
-(defn- source-bound-step?
+(defn- per-query-step?
   [step]
-  (or (#{:or-join :not-join} (qplan/step-type step))
-      (some source-bound-step? (:tgt-steps step))
-      (some source-bound-step? (:join-steps step))))
+  (or (:pred step) (some (comp :pred second) (:attrs-v step))
+      (#{:or-join :not-join} (qplan/step-type step))
+      (some per-query-step? (:tgt-steps step))
+      (some per-query-step? (:join-steps step))))
 
 (defn- bind-plan-sources
+  "Bind execution sources and fork the argument buffers of cached predicates."
   [plans sources rules]
   (letfn [(bind-step [step]
             (cond-> step
+              (:pred step) (update :pred qpred/fork-for-query)
+              (some (comp :pred second) (:attrs-v step))
+              (update :attrs-v
+                      (fn [attrs]
+                        (mapv (fn [[a opts :as entry]]
+                                (if (:pred opts)
+                                  [a (update opts :pred qpred/fork-for-query)]
+                                  entry)) attrs)))
               (#{:or-join :not-join} (qplan/step-type step))
               (assoc :sources sources :rules rules)
               (contains? step :tgt-steps)
@@ -549,10 +562,49 @@
 (defn- plan-runtime-key [parsed-q rules]
   (let [qualified (:qwhere-qualified-fns parsed-q)]
     (if (or rules (seq qualified))
-      [qresolve/*resolver-mode* rules
-       (when-not (qresolve/server-safe-resolver?)
-         (into #{} (map #(some-> % resolve deref)) qualified))]
+      [qresolve/*resolver-mode* rules qualified]
       qresolve/*resolver-mode*)))
+
+(defn- function-bindings [parsed-q]
+  (when-not (qresolve/server-safe-resolver?)
+    (when-let [names (seq (:qwhere-qualified-fns parsed-q))]
+      (into {} (map (fn [sym] [sym (qresolve/resolve-sym sym)])) names))))
+
+(defn- reusable-expression?
+  "Value-based scan filters. Other callables can observe object identity,
+  dynamic bindings or mutable captures and require a fresh plan."
+  [expr]
+  (cond
+    (list? expr)
+    (and (contains? '#{like not-like = == not= != < <= > >= and or not
+                       even? odd? pos? neg? zero?} (first expr))
+         (every? reusable-expression? (rest expr)))
+    (vector? expr)
+    (= :datalevin.query.optimizer.range/prefix-domain (first expr))
+    (map? expr) (and (every? #{:escape} (keys expr))
+                     (every? #(or (nil? %) (char? %) (false? %)) (vals expr)))
+    :else (or (nil? expr) (symbol? expr) (keyword? expr) (string? expr)
+              (boolean? expr) (char? expr) (number? expr))))
+
+(defn- clause-key [{:keys [pred] :as clause}]
+  (if-let [forms (:datalevin.query.optimizer.range/residuals (meta pred))]
+    (if (every? reusable-expression? forms)
+      (assoc clause :pred forms)
+      clause)
+    clause))
+
+(defn- node-key [node]
+  (reduce (fn [node k]
+            (if (some :pred (get node k))
+              (update node k #(mapv clause-key %))
+              node))
+          node [:bound :free]))
+
+(defn- cache-data? [x]
+  (cond
+    (coll? x) (every? cache-data? x)
+    (ifn? x) (or (symbol? x) (keyword? x))
+    :else true))
 
 (defn- assoc-source-plan
   [context src plans deferred attribute-group-planning]
@@ -589,18 +641,22 @@
   :result-set will be #{} if there is any clause that matches nothing."
   [{:keys [graph sources rules parsed-q] :as context}]
   (if graph
-    (let [runtime-key (plan-runtime-key parsed-q rules)]
+    (let [runtime-key (plan-runtime-key parsed-q rules)
+          bindings    (function-bindings parsed-q)]
       (unreduced
         (reduce-kv
           (fn [c src nodes]
             (let [^DB db         (sources src)
                   required-vars  (filters/required-plan-vars context src)
                   projected-vars (set (dp/find-vars (:qfind parsed-q)))
-                  k              [(pc/store-key (.-store db)) nodes required-vars
+                  k              [(pc/store-key (.-store db))
+                                  (update-vals nodes node-key) required-vars
                                   projected-vars runtime-key]
                   cache          (plan-cache)
-                  cached         (.get ^LRUCache cache k)]
-              (if (and cached (current-plan-sources? (:sources cached) sources))
+                  cacheable?     (cache-data? k)
+                  cached         (when cacheable? (.get ^LRUCache cache k))]
+              (if (and cached (= (:bindings cached) bindings)
+                       (current-plan-sources? (:sources cached) sources))
                 (assoc-source-plan
                   c src
                   (if (:bind-sources? cached)
@@ -629,21 +685,23 @@
                              :attribute-group-planning nil})]
                       (if (some #(some nil? %) plans)
                         (reduced (assoc c :result-set #{}))
-                        (do (pc/put!
-                              cache k
-                              {:sources    source-state
-                               :store-keys (into [] (keep :store-key)
-                                                 (vals source-state))
-                               :bind-sources?
-                               (boolean
-                                 (some source-bound-step?
-                                       (mapcat :steps
-                                               (mapcat identity plans))))
-                               :plans      (strip-result plans)
-                               :deferred   deferred
-                               :attribute-group-planning
-                               attribute-group-planning}
-                              #(current-plan-sources? source-state sources))
+                        (do (when cacheable?
+                              (pc/put!
+                                cache k
+                                {:bindings   bindings
+                                 :sources    source-state
+                                 :store-keys (into [] (keep :store-key)
+                                                   (vals source-state))
+                                 :bind-sources?
+                                 (boolean
+                                   (some per-query-step?
+                                         (mapcat :steps
+                                                 (mapcat identity plans))))
+                                 :plans      (strip-result plans)
+                                 :deferred   deferred
+                                 :attribute-group-planning
+                                 attribute-group-planning}
+                                #(current-plan-sources? source-state sources)))
                             (assoc-source-plan
                               c src plans deferred
                               attribute-group-planning)))))))))
@@ -682,18 +740,23 @@
                                 (mapv first (:attrs-v s))]) (:steps p))])
                plans)
              (plan-runtime-key parsed-q rules) (placement/settings)]
-            cached (.get ^LRUCache cache key)]
-        (if (and cached (current-plan-sources? (:sources cached) sources))
+            bindings (function-bindings parsed-q)
+            cacheable? (cache-data? key)
+            cached (when cacheable? (.get ^LRUCache cache key))]
+        (if (and cached (= (:bindings cached) bindings)
+                 (current-plan-sources? (:sources cached) sources))
           (assoc (:decision cached) :cache-hit? true)
           (let [state    (plan-sources sources)
                 decision (placement/select database plans clauses)]
-            (pc/put!
-              cache key
-              {:sources    state
-               :store-keys (into [] (keep :store-key) (vals state))
-               :decision   decision}
-              #(and (= tx (i/max-tx store))
-                    (current-plan-sources? state sources)))
+            (when cacheable?
+              (pc/put!
+                cache key
+                {:bindings   bindings
+                 :sources    state
+                 :store-keys (into [] (keep :store-key) (vals state))
+                 :decision   decision}
+                #(and (= tx (i/max-tx store))
+                      (current-plan-sources? state sources))))
             (assoc decision :cache-hit? false)))))))
 
 (defn plan-not-joins

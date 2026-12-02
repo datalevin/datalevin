@@ -302,6 +302,17 @@
   ([old-pred new-pred or?]
    (qpred/combine-predicates old-pred new-pred or?)))
 
+(defn- push-residual
+  "Describe the conjunction in evaluation order. Keep its form on the
+  callable so the executable graph still has just one predicate field."
+  [{old :pred :as clause} expression pred]
+  (let [combined (add-pred old pred)
+        forms    (::residuals (meta old))]
+    (assoc clause :pred
+           (if (or (nil? old) forms)
+             (vary-meta combined assoc ::residuals (conj (or forms []) expression))
+             combined))))
+
 (defn exact-inequality-range?
   "Whether AVE ordering exactly implements Datalog inequality ordering for a
   value type. BigDecimal values retain a residual predicate because their
@@ -321,7 +332,7 @@
   ;; never invoke the residual matcher that would otherwise reject them.
   (when (and (= input v) (string? pattern))
     (LikeFSM/isValid ^String pattern (char (or escape \!))))
-  (let [m' (update m :pred add-pred (activate-var-pred helpers v pred))]
+  (let [m' (push-residual m pred (activate-var-pred helpers v pred))]
     ;; A literal prefix is only a superset of LIKE matches. Complementing
     ;; it for NOT LIKE would discard valid rows before the predicate runs.
     ;; Keep negation as a residual filter, including alongside other ranges.
@@ -474,28 +485,28 @@
             (if (some list? pred)
               (or (when (= f 'or)
                     (equality-union-range helpers source m pred v))
-                  (update m :pred add-pred
-                          (nested-pred helpers f args v)))
+                  (push-residual m pred
+                                 (nested-pred helpers f args v)))
               (case f
                 (< <= > >=)
                 (if (inexact-inequality-range-attr?
                       helpers source (:attr m))
-                  (update m :pred add-pred
-                          (activate-var-pred helpers v pred))
+                  (push-residual m pred
+                                 (activate-var-pred helpers v pred))
                   (inequality->range m f args v))
                 =
                 (if (some #(QueryKey/containsBytes %) args)
                   ;; Serialized data bounds are not logical equality
                   ;; bounds. Keep content equality in the scan filter.
-                  (update m :pred add-pred
-                          (activate-var-pred helpers v pred))
+                  (push-residual m pred
+                                 (activate-var-pred helpers v pred))
                   (equality->range m args))
                 like     (optimize-like helpers m pred args v false)
                 not-like (optimize-like helpers m pred args v true)
                 in       (in-convert-range m args false)
                 not-in   (in-convert-range m args true)
-                (update m :pred add-pred
-                        (activate-var-pred helpers v pred))))))]
+                (push-residual m pred
+                               (activate-var-pred helpers v pred))))))]
     (w/postwalk
       (fn [m]
         (if (= (:var m) v)
@@ -781,9 +792,9 @@
                                                  (assoc m :range :empty-range)
                                                  (cond->
                                                      (apply add-range m ranges)
-                                                   guard (update
-                                                           :pred
-                                                           add-pred guard))))
+                                                   guard (push-residual
+                                                           [::prefix-domain length values]
+                                                           guard))))
                                              m))
                                          nodes)]))
                                   graph)))]

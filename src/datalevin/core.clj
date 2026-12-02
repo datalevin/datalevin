@@ -333,6 +333,11 @@ Only usable for debug output.
    Plan-cache hits reuse the selected order. To disable this default, pass
    `:runtime-opts {:terminal-join-probe? false}`.
 
+   * When two reverse-reference joins share a filtered parent and a second
+   join variable, the local planner checks child posting counts for costly
+   repeated lookups. Disable this check with
+   `:runtime-opts {:fanout-overlap-probe? false}`.
+
   For Datalog stores opened through this API, the default for a new local
   store is `:wal? false`. When WAL is enabled explicitly, the default
   durability profile is `:strict`; specify `:relaxed` only when accepting its
@@ -1015,6 +1020,11 @@ Only usable for debug output.
    the planner tests one retained join order using at most eight sampling walks.
    Plan-cache hits reuse the selected order. To disable this default, pass
    `:runtime-opts {:terminal-join-probe? false}`.
+
+   * When two reverse-reference joins share a filtered parent and a second
+   join variable, the local planner checks child posting counts for costly
+   repeated lookups. Disable this check with
+   `:runtime-opts {:fanout-overlap-probe? false}`.
 
   For Datalog stores opened through this API, the default for a new local
   store is `:wal? false`. When WAL is enabled explicitly, the default
