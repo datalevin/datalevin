@@ -13,26 +13,26 @@
    [datalevin.core :as d]
    [datalevin-tpch.common :as c]
    [datalevin-tpch.datalevin :as dt]
-   [datalevin-tpch.queries :as q]
-   [datalevin-tpch.sqlite :as sq])
+   [datalevin-tpch.queries :as q])
   (:import
    [java.sql DriverManager]))
 
 (defn- reference-sql
   "Keep the full ordered SQL result so LIMIT ties can be checked against real
   rows, including columns that are not part of the ordering key."
-  [n]
-  (let [sql (slurp (c/query-file :sqlite n))]
-    (if (q/limit n)
-      (str/replace sql #"(?i)\blimit\s+\d+\s*;?\s*$" ";")
-      sql)))
+  ([n] (reference-sql {:workload :tpch} n))
+  ([config n]
+   (let [sql (c/query-sql config :sqlite n)]
+     (if (q/limit n)
+       (str/replace sql #"(?i)\blimit\s+\d+\s*;?\s*$" ";")
+       sql))))
 
 (defn- sqlite-rows
-  [^String db-file n]
+  [^String db-file sql]
   (with-open [conn (DriverManager/getConnection (str "jdbc:sqlite:" db-file))
               stmt (.createStatement conn)]
     (.execute stmt "PRAGMA case_sensitive_like=ON")
-    (with-open [rs (.executeQuery stmt (reference-sql n))]
+    (with-open [rs (.executeQuery stmt sql)]
       (let [ncols (.getColumnCount (.getMetaData rs))]
         (loop [rows []]
           (if (.next rs)
@@ -42,9 +42,9 @@
             rows))))))
 
 (defn- datalevin-rows
-  ([db n] (datalevin-rows db n nil))
-  ([db n timeout-ms]
-   (let [query (cond-> (q/datalog n) timeout-ms (conj :timeout timeout-ms))
+  ([db n] (datalevin-rows db (q/datalog n) nil))
+  ([db query timeout-ms]
+   (let [query (cond-> query timeout-ms (conj :timeout timeout-ms))
          res (d/q query db)]
      (if (coll? res) (mapv vec res) [[res]]))))
 
@@ -226,14 +226,14 @@
                               :missing-targets dangling})))
            [ref actual])))}))
 
-(defn- verify-one [db db-file n dump? timeout-ms]
+(defn- verify-one [db db-file config query n dump? timeout-ms]
   (print (format "  q%-2d ... " n))
   (flush)
   (try
     (let [t0 (System/nanoTime)
-          expected (sqlite-rows db-file n)
+          expected (sqlite-rows db-file (reference-sql config n))
           t1 (System/nanoTime)
-          actual (datalevin-rows db n timeout-ms)
+          actual (datalevin-rows db query timeout-ms)
           t2 (System/nanoTime)
           ok? (results-match? n expected actual)
           result {:query n :ok? ok? :reference-rows (count expected)
@@ -258,33 +258,37 @@
   :out optionally writes a progressively updated EDN report. Diagnostic query
   timings include preparation and consumption; they are not benchmark passes.
   :timeout-ms optionally applies the native query deadline to each translation."
-  [{:keys [dir sqlite queries dump? out timeout-ms]
-    :or {dir "db" sqlite sq/default-db-name dump? false}}]
-  (let [db-file (.getPath (io/file c/base-dir sqlite))
-        db-dir (.getPath (io/file c/base-dir dir))
+  [{:keys [dir sqlite queries dump? out timeout-ms] :as opts}]
+  (let [config (c/workload opts)
+        db-file (.getPath (c/project-file (or sqlite (c/sqlite-name config))))
+        db-dir (.getPath (c/project-file (or dir (c/datalevin-dir config))))
         ids (if (or (nil? queries) (= queries :all)) (q/query-ids) (vec queries))
         _ (when-not (and (seq ids) (every? (set (q/query-ids)) ids)
                          (= (count ids) (count (set ids)))
                          (or (nil? timeout-ms) (pos-int? timeout-ms)))
             (throw (ex-info "Invalid verification query selection or timeout" {:queries queries :timeout-ms timeout-ms})))
         save! (fn [report]
-                (when out (spit (io/file c/base-dir out) (str (pr-str report) "\n")))
+                (when out (spit (c/project-file out) (str (pr-str report) "\n")))
                 report)]
-    (save! {:status :preflight :queries ids :results []})
+    (save! {:status :preflight :workload (:workload config) :queries ids :results []})
     (require-store! (io/file db-dir "data.mdb") :datalevin)
     (require-store! db-file :sqlite)
-    (let [conn (d/get-conn db-dir)]
+    (let [forms (q/workload-queries config)
+          conn (d/get-conn db-dir)]
       (try
         (let [db (d/db conn)
               _ (dt/require-reference-schema! conn)
               counts (table-counts! db db-file)
               model (model-checks! db counts)
-              report {:status :running :queries ids :table-counts counts
+              report {:status :running :workload (:workload config)
+                      :queries ids :table-counts counts
                       :model model
                       :java-version (System/getProperty "java.version")
                       :clojure-version (clojure-version) :results []}
               result (reduce (fn [report n]
-                               (save! (update report :results conj (verify-one db db-file n dump? timeout-ms))))
+                               (save! (update report :results conj
+                                              (verify-one db db-file config (get forms n)
+                                                          n dump? timeout-ms))))
                              (save! report) ids)
               passed (count (filter :ok? (:results result)))]
           (println (format "\n%d/%d queries passed" passed (count ids)))
@@ -292,7 +296,7 @@
         (finally (d/close conn))))))
 
 (defn verify
-  "CLI correctness gate. Options: :dir, :sqlite, :queries (:all by default),
+  "CLI correctness gate. Options: :workload, :data-dir, :dir, :sqlite, :queries,
   :dump?, :out (EDN report), and :timeout-ms (native per-query deadline)."
   [options]
   (let [result (run-verification options)]

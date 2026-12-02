@@ -1,7 +1,10 @@
 # Generated TPC-H data and tooling
 data/tbl/
+data/jcch/
 dbgen/
+dbgen-jcch/
 sqlite.db
+jcch.sqlite.db
 
 # Datalevin / SQLite working stores
 db/

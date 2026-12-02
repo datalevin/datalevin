@@ -249,6 +249,14 @@
           actual (#'v/datalevin-rows (f/reference-facts (q18-datoms orders)) 18)]
       (is (v/results-match? 18 expected actual)))))
 
+(deftest jcch-q18-ceiling-filters-eligibility-without-truncating-output-totals
+  (let [orders [[1 "1995-01-01" 100.0 [50.0 50.0 50.0 101.0]]
+                [2 "1995-01-02" 200.0 [50.0 50.0 101.0]]]
+        query (#'q/jcch-large-volume-query ["125" "100"])
+        actual (#'v/datalevin-rows (f/reference-facts (q18-datoms orders))
+                                   query nil)]
+    (is (= [["Customer" 1 1 "1995-01-01" 100.0 251.0]] actual))))
+
 (def ^:private q20-suppliers
   (mapv (fn [k]
           [k (str (char (+ 64 k))) (str "Address " k) (if (= k 4) 2 1)])

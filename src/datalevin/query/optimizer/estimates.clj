@@ -358,17 +358,22 @@
   [n population sum bound floor]
   ;; Two-sided Hoeffding–Serfling interval, sharing 5% error across
   ;; the interim looks. Compare the guarded estimate at 10% tolerance.
-  (let [mean   (/ (double sum) n)
-        radius (* bound (Math/sqrt (/ (* (- 1.0 (/ (double (dec n)) population))
-                                         (if (> population 128) (Math/log 80.0) (Math/log 40.0)))
-                                      (* 2.0 n))))
-        ratio  (max floor mean)]
+  (let [n          (long n)
+        population (long population)
+        bound      (double bound)
+        floor      (double floor)
+        mean       (/ (double sum) n)
+        radius     (* bound (Math/sqrt (/ (* (- 1.0 (/ (double (dec n)) population))
+                                             (if (> population 128) (Math/log 80.0) (Math/log 40.0)))
+                                          (* 2.0 n))))
+        ratio      (max floor mean)]
     (and (>= (max floor (- mean radius)) (* 0.90 ratio))
          (<= (max floor (min bound (+ mean radius))) (* 1.10 ratio)))))
 
 (defn- bounded-fanout-summary
   [^DB db ^List rows attr index bound floor]
   (let [store (.-store db)
+        bound (long bound)
         size  (.size rows)
         last-look (if (> size 128) 128 32)
         seen  (BitSet. size)
@@ -406,14 +411,14 @@
     (nil? floor) (count-init-follows-summary db rows attr index)
 
     ;; For a unique AV, every possible mean is already at or below the floor.
-    (and (>= floor 1.0) (:db/unique ((db/-schema db) attr))) {:n 0 :sum 0.0}
+    (and (>= (double floor) 1.0) (:db/unique ((db/-schema db) attr))) {:n 0 :sum 0.0}
 
     :else
     (let [snapshot (db/runtime-opt db :sample-fanout-bounds)
           bound    (get (:attributes snapshot) attr)
           store    (.-store db)]
       (if (and (integer? bound) (<= 0 bound 4)
-               (or (<= bound floor) (> (.size rows) 32))
+               (or (<= (long bound) (double floor)) (> (.size rows) 32))
                (= (:max-tx snapshot) (.-max-tx db))
                (instance? Store store) (not (db/pending-tx-cache? db))
                (not (lmdb/writing? (.-lmdb ^Store store))))
@@ -424,7 +429,7 @@
             (cond
               (not= (.-max-tx db) (storage/transaction-max-tx kv))
               (count-init-follows-summary db rows attr index)
-              (<= bound floor) {:n 0 :sum 0.0}
+              (<= (long bound) (double floor)) {:n 0 :sum 0.0}
               :else (bounded-fanout-summary db rows attr index bound floor))))
         (count-init-follows-summary db rows attr index)))))
 

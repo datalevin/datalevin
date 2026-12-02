@@ -91,7 +91,8 @@
                  (not (db/pending-tx-cache? database)))
         (let [winner-inputs (set (:in edge))
               rival (reduce (fn [best stage]
-                              (if (and (or (nil? best) (< (:cost stage) (:cost best)))
+                              (if (and (or (nil? best)
+                                           (< (long (:cost stage)) (long (:cost best))))
                                        (not= winner-inputs (set (:in (first (:steps stage))))))
                                 stage best))
                             nil finals)
@@ -103,7 +104,8 @@
                          (and (some? point)
                               (#{:db.type/long :db.type/ref :db.type/boolean}
                                (:db/valueType ((i/schema store) (:attr root)))))))
-            (let [fixed (+ (double (:cost prefix)) (estimate-link-cost (:size prefix) 0))
+            (let [fixed (+ (double (:cost prefix))
+                           (double (estimate-link-cost (:size prefix) 0)))
                   unit (+ (double c/magic-cost-link-retrieval)
                           (if filter-step (double (estimate-scan-v-cost filter-step 1)) 0.0))
                   budget ^AtomicBoolean *budget*]
@@ -113,6 +115,7 @@
                 ;; uncached point count brings the per-query maximum to 33.
                 ;; Require a twofold modeled advantage after a 160-unit allowance.
                 ;; Each independent draw must exceed twice that break-even workload.
-                (let [threshold (/ (* 2.0 (- (* 2.0 (+ 160.0 (:cost rival))) fixed)) unit)]
+                (let [rival-cost (double (:cost rival))
+                      threshold (/ (* 2.0 (- (* 2.0 (+ 160.0 rival-cost)) fixed)) unit)]
                   (when (all-walks-pass? store root middle edge point threshold)
                     rival))))))))))

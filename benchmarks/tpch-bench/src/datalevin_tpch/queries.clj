@@ -11,7 +11,9 @@
   Date literals are precomputed from the SQL date arithmetic, e.g. the default
   Q1 predicate `l_shipdate <= date '1998-12-01' - interval '90' day` becomes the
   bound `\"1998-09-02\"`. Dates are stored as ISO-8601 strings, which compare
-  correctly lexicographically.")
+  correctly lexicographically."
+  (:require [clojure.walk :as walk]
+            [datalevin-tpch.jcch :as jcch]))
 
 ;; Q1: Pricing Summary Report
 (def q-1
@@ -572,6 +574,90 @@
     (or (some-> (ns-resolve 'datalevin-tpch.queries sym) var-get)
         (throw (ex-info (str "No Datalog translation for query " n)
                         {:query n :available (query-ids)})))))
+
+(defn- quantity-bounds [lower upper quantity]
+  {(list '>= '?qty lower) (list '>= '?qty quantity)
+   (list '<= '?qty upper) (list '<= '?qty (+ quantity 10))})
+
+(defn- jcch-substitutions [n params]
+  (case n
+    1 {"1998-09-02" (jcch/shift-date "1998-12-01" "day" (- (parse-long (first params))))}
+    2 (let [[size suffix region] params]
+        {15 (parse-long size) "%BRASS" (str "%" suffix) "EUROPE" region})
+    3 (let [[segment date] params] {"BUILDING" segment "1995-03-15" date})
+    4 (let [[date] params] {"1993-07-01" date "1993-10-01" (jcch/shift-date date "month" 3)})
+    5 (let [[region date] params]
+        {"ASIA" region "1994-01-01" date "1995-01-01" (jcch/shift-date date "year" 1)})
+    6 (let [[date discount quantity] params
+            discount (bigdec discount)]
+        {"1994-01-01" date "1995-01-01" (jcch/shift-date date "year" 1)
+         0.05 (double (- discount 0.01M)) 0.07 (double (+ discount 0.01M))
+         24 (parse-long quantity)})
+    7 (zipmap ["FRANCE" "GERMANY" "1995-01-01" "1996-12-31"] params)
+    8 (zipmap ["BRAZIL" "AMERICA" "ECONOMY ANODIZED STEEL" "1995-01-01" "1996-12-31"] params)
+    9 {"%green%" (str "%" (first params) "%")}
+    10 (zipmap ["1993-10-01" "1994-01-01"] params)
+    11 (let [[nation fraction] params] {"GERMANY" nation 0.0001 (parse-double fraction)})
+    12 (let [[first-mode second-mode date] params]
+         {"MAIL" first-mode "SHIP" second-mode
+          "1994-01-01" date "1995-01-01" (jcch/shift-date date "year" 1)})
+    13 (let [[first-word second-word] params]
+         {"%special%requests%" (str "%" first-word "%" second-word "%")})
+    14 (let [[date] params] {"1995-09-01" date "1995-10-01" (jcch/shift-date date "month" 1)})
+    15 (let [[date] params] {"1996-01-01" date "1996-04-01" (jcch/shift-date date "month" 3)})
+    16 (let [[brand type-prefix & sizes] params
+             predicate #(list '= '?p-size %)]
+         (into {"Brand#45" brand "MEDIUM POLISHED%" (str type-prefix "%")}
+               (zipmap (map predicate [49 14 23 45 19 3 36 9])
+                       (map (comp predicate parse-long) sizes))))
+    17 (zipmap ["Brand#23" "MED BOX"] params)
+    19 (let [[small-brand medium-brand large-brand small-qty medium-qty large-qty] params]
+         (merge {"Brand#12" small-brand "Brand#23" medium-brand "Brand#34" large-brand}
+                (quantity-bounds 1 11 (parse-long small-qty))
+                (quantity-bounds 10 20 (parse-long medium-qty))
+                (quantity-bounds 20 30 (parse-long large-qty))))
+    20 (let [[prefix date nation] params]
+         {"forest%" (str prefix "%") "CANADA" nation
+          "1994-01-01" date "1995-01-01" (jcch/shift-date date "year" 1)})
+    21 {"SAUDI ARABIA" (first params)}
+    22 (zipmap ["13" "31" "23" "29" "30" "18" "17"] params)))
+
+(defn- jcch-large-volume-query [[threshold ceiling]]
+  ;; The quantity ceiling applies to eligibility. Returned totals include
+  ;; every line in a qualifying order, as in the upstream SQL.
+  (walk/postwalk-replace
+    {::threshold (parse-long threshold) ::ceiling (parse-long ceiling)}
+    '[:find ?c-name ?c-custkey ?ok ?o-orderdate ?o-totalprice ?qsum
+      :order-by [4 :desc 3 :asc]
+      :limit 100
+      :where
+      [(q [:find ?o (sum ?q) (sum ?eligible)
+           :with ?l
+           :having [(> (sum ?eligible) ::threshold)]
+           :where
+           [?l :lineitem/order ?o]
+           [?l :lineitem/quantity ?q]
+           [(or (and (<= ?q ::ceiling) ?q) 0) ?eligible]] $) [[?o ?qsum _]]]
+      [?o :orders/orderkey ?ok]
+      [?o :orders/customer ?c]
+      [?o :orders/orderdate ?o-orderdate]
+      [?o :orders/totalprice ?o-totalprice]
+      [?c :customer/custkey ?c-custkey]
+      [?c :customer/name ?c-name]]))
+
+(defn workload-queries
+  "Materialize the Datalog translations with the selected qgen inputs."
+  [{:keys [workload data-dir]}]
+  (let [params (when (= workload :jcch) (jcch/parameters data-dir))]
+    (into {}
+          (map (fn [n]
+                 (let [values (get params n)]
+                   [n (cond
+                        (nil? values) (datalog n)
+                        (= n 18) (jcch-large-volume-query values)
+                        :else (walk/postwalk-replace (jcch-substitutions n values)
+                                                     (datalog n)))])))
+          (query-ids))))
 
 (defn ordering
   "Output column index/direction pairs for query `n`, or nil if unordered."

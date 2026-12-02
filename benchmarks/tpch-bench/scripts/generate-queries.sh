@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 #
-# Regenerate the canonical TPC-H query substitutions used by this benchmark.
+# Generate the skewed JCC-H query stream and its parameter log.
 #
+# With TPCH_WORKLOAD=tpch, regenerate the canonical baseline instead.
 # The committed queries under queries/standard/ were produced from the TPC-H
 # reference query templates using qgen's default substitution values (`-d`).
 # Defaults are fixed, so the generated SQL is byte-for-byte reproducible and
@@ -14,12 +15,35 @@
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+case "${TPCH_WORKLOAD:-jcch}" in
+  jcch)
+    DBGEN_DIR="${DBGEN_DIR:-$HERE/dbgen-jcch}"
+    OUT_DIR="${TPCH_DATA_DIR:-$HERE/data/jcch}"
+    if [[ ! -x "$DBGEN_DIR/qgen" ]]; then
+      DBGEN_DIR="$DBGEN_DIR" "$HERE/scripts/fetch-dbgen.sh"
+    fi
+    mkdir -p "$OUT_DIR/queries"
+    params="$(mktemp "$OUT_DIR/parameters.XXXXXX")"
+    trap 'rm -f "$params"' EXIT
+    for n in $(seq 1 22); do
+      DSS_QUERY="$DBGEN_DIR/queries" "$DBGEN_DIR/qgen" -k -r "${JCCH_SEED:-42}" \
+        -s "${1:-1}" -b "$DBGEN_DIR/dists.dss" -l "$params" "$n" \
+        > "$OUT_DIR/queries/$n.sql"
+    done
+    mv "$params" "$OUT_DIR/parameters.tsv"
+    echo "Generated 22 skewed queries in $OUT_DIR/queries"
+    exit 0
+    ;;
+  tpch) ;;
+  *) echo "TPCH_WORKLOAD must be jcch or tpch" >&2; exit 1 ;;
+esac
+
 DBGEN_DIR="${DBGEN_DIR:-$HERE/dbgen}"
 STD_DIR="$HERE/queries/standard"
 PG_DIR="$HERE/queries/postgres"
 
 if [[ ! -x "$DBGEN_DIR/qgen" ]]; then
-  "$HERE/scripts/fetch-dbgen.sh"
+  DBGEN_DIR="$DBGEN_DIR" "$HERE/scripts/fetch-dbgen.sh"
 fi
 
 mkdir -p "$STD_DIR" "$PG_DIR"

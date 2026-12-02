@@ -257,7 +257,7 @@
     (reduce (fn [out i]
               (conj out (case kind
                           :init (when owner
-                                  (if (zero? i) [:entity owner] [:value owner (:attr step)]))
+                                  (if (zero? (long i)) [:entity owner] [:value owner (:attr step)]))
                           :merge (when owner
                                    (when-let [attr (col-attr (nth cols i))]
                                      [:value owner attr]))

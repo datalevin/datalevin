@@ -1,16 +1,22 @@
 #!/usr/bin/env bash
 #
-# Fetch and build the TPC-H dbgen/qgen tools used by this benchmark.
-#
-# The tools are the reference data and query generators published for the
-# TPC-H specification. We pin a specific source revision so generated data and
-# query substitutions are reproducible. Override DBGEN_DIR to reuse a build.
+# Fetch and build the pinned dbgen/qgen tools for the selected workload.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-DBGEN_DIR="${DBGEN_DIR:-$HERE/dbgen}"
-TPCH_DBGEN_SHA="32f1c1b92d1664dba542e927d23d86ffa57aa253"
-SRC_URL="https://github.com/electrum/tpch-dbgen/archive/${TPCH_DBGEN_SHA}.tar.gz"
+case "${TPCH_WORKLOAD:-jcch}" in
+  jcch)
+    repo="ldbc/dbgen.JCC-H"
+    revision="370e8b3d5d6b15e6c52f020d3bb0ca9d0856ddc3"
+    DBGEN_DIR="${DBGEN_DIR:-$HERE/dbgen-jcch}"
+    ;;
+  tpch)
+    repo="electrum/tpch-dbgen"
+    revision="32f1c1b92d1664dba542e927d23d86ffa57aa253"
+    DBGEN_DIR="${DBGEN_DIR:-$HERE/dbgen}"
+    ;;
+  *) echo "TPCH_WORKLOAD must be jcch or tpch" >&2; exit 1 ;;
+esac
 
 if [[ -x "$DBGEN_DIR/dbgen" && -x "$DBGEN_DIR/qgen" ]]; then
   echo "dbgen/qgen already built in $DBGEN_DIR"
@@ -21,15 +27,9 @@ mkdir -p "$DBGEN_DIR"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
-echo "Downloading TPC-H dbgen source ${TPCH_DBGEN_SHA}..."
-curl -sSL -o "$tmp/dbgen.tar.gz" "$SRC_URL"
-tar xzf "$tmp/dbgen.tar.gz" -C "$tmp"
-src="$(find "$tmp" -maxdepth 1 -type d -name 'tpch-dbgen-*' | head -1)"
-if [[ -z "$src" ]]; then
-  echo "Could not find extracted dbgen source in $tmp" >&2
-  exit 1
-fi
-cp -R "$src"/. "$DBGEN_DIR"/
+echo "Downloading $repo at $revision..."
+curl -fsSL -o "$tmp/dbgen.tar.gz" "https://codeload.github.com/$repo/tar.gz/$revision"
+tar xzf "$tmp/dbgen.tar.gz" -C "$DBGEN_DIR" --strip-components 1
 
 cd "$DBGEN_DIR"
 # DB2 is the most portable dialect: it avoids Oracle's rownum row-count

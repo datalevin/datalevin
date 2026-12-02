@@ -1,5 +1,5 @@
 (ns datalevin-tpch.postgres
-  "Load TPC-H data into PostgreSQL and run the query set.
+  "Load the benchmark tables into PostgreSQL and run the query set.
 
   PostgreSQL is optional: it requires a running server reachable through a JDBC
   URL. Connection settings come from JVM properties (`pg.url`, `pg.user`,
@@ -13,16 +13,13 @@
   (:import
    [java.io File PipedReader PipedWriter]
    [java.sql Connection DriverManager]
-   [java.util.concurrent Executors TimeUnit TimeoutException]
    [org.postgresql PGConnection]
    [org.postgresql.copy CopyManager]))
 
-(def default-url
-  (System/getProperty "pg.url" "jdbc:postgresql://localhost:5432/postgres"))
-
 (defn- conn-opts
-  [{:keys [url user pass] :or {url default-url}}]
-  [url
+  [{:keys [url user pass]} {:keys [workload]}]
+  [(or url (System/getProperty "pg.url")
+       (str "jdbc:postgresql://localhost:5432/" (if (= workload :jcch) "jcch" "postgres")))
    (or user (System/getProperty "pg.user" (System/getenv "USER")))
    (or pass (System/getProperty "pg.pass" ""))])
 
@@ -47,17 +44,17 @@
   "COPY a pipe-delimited .tbl file after removing the trailing delimiter that
   dbgen appends to every line. A pipe reader streams the rewrite so no
   intermediate file is created."
-  [^Connection conn table]
+  [^Connection conn data-dir table]
   (let [mgr (CopyManager. (.unwrap conn PGConnection))
-        ;; QUOTE is set to a byte that cannot appear in the data so CSV parsing
-        ;; never treats a value as quoted.
+        ;; Reserve distinct control bytes for CSV quoting and NULL, so an
+        ;; empty comment is stored as an empty string.
         sql (str "COPY " table " FROM STDIN WITH (FORMAT csv, DELIMITER '|',"
-                 " QUOTE E'\\x01', NULL '')")
+                 " QUOTE E'\\x01', NULL E'\\x02')")
         pr  (PipedReader.)
         pw  (PipedWriter. pr)
         producer (future
                    (try
-                     (with-open [rdr (io/reader (c/tbl-file table))]
+                     (with-open [rdr (io/reader (c/tbl-file data-dir table))]
                        (doseq [line (line-seq rdr)]
                          (.write pw (str (strip-trailing-pipe line) "\n"))))
                      (finally
@@ -66,15 +63,18 @@
     @producer))
 
 (defn db
-  "Load TPC-H .tbl files into PostgreSQL.
+  "Load the selected workload into PostgreSQL.
 
   Options:
-    :url  JDBC URL (default jdbc:postgresql://localhost:5432/postgres)
+    :workload :jcch or :tpch (default :jcch)
+    :data-dir directory containing generated tables
+    :url  JDBC URL (default jdbc:postgresql://localhost:5432/jcch for JCC-H)
     :user PostgreSQL user (default $USER)
     :pass PostgreSQL password"
   [opts]
-  (c/require-data!)
-  (let [c-opts (conn-opts opts)]
+  (let [{:keys [data-dir] :as config} (c/workload opts)
+        c-opts (conn-opts opts config)]
+    (c/require-data! config)
     (with-open [conn (get-connection c-opts)]
       (with-open [stmt (.createStatement conn)]
         (doseq [t (reverse c/table-order)]
@@ -85,7 +85,7 @@
       (let [t0 (System/nanoTime)]
         (doseq [table c/table-order]
           (println "  Loading" table "...")
-          (copy-tbl! conn table))
+          (copy-tbl! conn data-dir table))
         (println (format "Load time: %.2fs"
                          (/ (- (System/nanoTime) t0) 1.0e9))))
       (println "Creating indexes...")
@@ -108,23 +108,27 @@
     :else (throw (ex-info "Unsupported :queries value" {:queries queries}))))
 
 (defn bench
-  "Run the TPC-H PostgreSQL query set using EXPLAIN (ANALYZE, FORMAT JSON).
+  "Run the selected PostgreSQL workload using EXPLAIN (ANALYZE, FORMAT JSON).
 
   Options:
+    :workload :jcch or :tpch (default :jcch)
+    :data-dir directory containing generated query inputs
     :url      JDBC URL
     :user     PostgreSQL user
     :pass     PostgreSQL password
     :queries  vector of query numbers, or :all
-    :out      CSV output path (default \"postgres_pass.csv\")"
-  [{:keys [out queries] :or {out "postgres_pass.csv"} :as opts}]
-  (let [c-opts (conn-opts opts)]
+    :out      CSV output path (default \"jcch_postgres_pass.csv\" for JCC-H)"
+  [{:keys [out queries] :as opts}]
+  (let [config (c/workload opts)
+        out    (or out (c/timing-file config "postgres"))
+        c-opts (conn-opts opts config)]
     (host/with-paused-media
       (with-open [conn (get-connection c-opts)
-                  w    (io/writer (io/file c/base-dir out))]
+                  w    (io/writer (c/project-file out))]
       (d/write-csv w [["Query" "Planning (ms)" "Execution (ms)"]])
       (doseq [n (query-numbers queries)]
         (let [sql (str "EXPLAIN (ANALYZE, FORMAT JSON) "
-                       (s/replace (s/trim (slurp (c/query-file :postgres n)))
+                       (s/replace (s/trim (c/query-sql config :postgres n))
                                   #";\s*$" ""))
               stmt (.createStatement conn)]
           (print (format "  q%-2d ... " n)) (flush)
@@ -141,8 +145,8 @@
               (println "ERROR:" (.getMessage e))
               (d/write-csv w [[n "error" ""]]))
             (finally
-              (.close stmt))))))))
-  (println "Results written to" out)
+              (.close stmt)))))))
+    (println "Results written to" out))
   (shutdown-agents)
   (System/exit 0))
 

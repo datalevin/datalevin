@@ -48,7 +48,8 @@
     (.mkdirs (io/file root))
     (try
       (load-fixture! dir sqlite)
-      (let [report (v/run-verification {:dir dir :sqlite sqlite :queries [6] :out out :timeout-ms 10000})]
+      (let [report (v/run-verification {:workload :tpch :dir dir :sqlite sqlite
+                                        :queries [6] :out out :timeout-ms 10000})]
         (is (:ok? report))
         (is (= :complete (:status report)))
         (is (= 1 (:passed report)))
@@ -61,17 +62,18 @@
         ;; All row counts still match, but the supplier points at an order.
         (d/transact! conn [[:db/add 4 :supplier/nation 7]]))
       (is (thrown-with-msg? clojure.lang.ExceptionInfo #"reference integrity"
-                           (v/run-verification {:dir dir :sqlite sqlite :queries [6] :out out})))
+                           (v/run-verification {:workload :tpch :dir dir :sqlite sqlite :queries [6] :out out})))
       (with-open [conn (d/create-conn dir)]
         (d/transact! conn [[:db/add 4 :supplier/nation 2]]))
       (with-open [conn (DriverManager/getConnection (str "jdbc:sqlite:" sqlite))
                   stmt (.createStatement conn)]
         (.executeUpdate stmt "DELETE FROM supplier"))
       (is (thrown-with-msg? clojure.lang.ExceptionInfo #"table row counts do not match"
-                           (v/run-verification {:dir dir :sqlite sqlite :queries [6] :out out})))
+                           (v/run-verification {:workload :tpch :dir dir :sqlite sqlite :queries [6] :out out})))
       (is (= :preflight (:status (edn/read-string (slurp out))))
           "a failed preflight cannot leave a previous successful report in place")
       (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Missing datalevin database"
-                           (v/run-verification {:dir (str root "/missing") :sqlite sqlite :queries [6]})))
+                           (v/run-verification {:workload :tpch :dir (str root "/missing")
+                                                :sqlite sqlite :queries [6]})))
       (is (not (.exists (io/file root "missing"))) "verification cannot silently create an empty store")
       (finally (u/delete-files root)))))

@@ -1,14 +1,17 @@
-# TPC-H Benchmark
+# JCC-H Benchmark
 
 Runs 22 analytical queries against Datalevin, SQLite, and PostgreSQL using the
-same generated data and query parameters.
+same generated data and query parameters. JCC-H adds skew and correlations
+across joins, so filtering dimension tables can change the frequency and fanout
+seen later in a plan. The default workload uses both skewed data and the skewed
+query parameters. [JCC-H paper](https://ir.cwi.nl/pub/27429)
 
 This is a TPC-H-derived workload, not an audited TPC-H result. See the
 [TPC fair-use rules](https://www.tpc.org/information/other/policy_fair_use5.asp).
 
 ## Setup
 
-Run commands from this directory. Generate the data with the reference tools:
+Run commands from this directory:
 
 ```bash
 scripts/fetch-dbgen.sh
@@ -16,14 +19,22 @@ scripts/generate-data.sh 1
 ```
 
 Scale factor 1 generates about 1 GB of data, including six million lineitems.
-Use `0.01` for a quick check. All three databases load the same `.tbl` files
-from `data/tbl/`. Rebuild databases when the storage format or benchmark schema
-changes.
+Use `0.01` for a quick check. The script builds a pinned JCC-H generator in
+`dbgen-jcch/` and writes `.tbl` files, query SQL, and the matching parameter log
+to `data/jcch/`. Set `TPCH_DATA_DIR` to use a different directory. All three
+loaders read the same tables. [JCC-H generator](https://github.com/ldbc/dbgen.JCC-H)
 
-Queries use the default `qgen -d` parameters. SQL files are under
-`queries/postgres/` and `queries/sqlite/`; Datalog translations are in
-`src/datalevin_tpch/queries.clj`. Dates use ISO strings, and queries preserve
-the required ordering and row limits.
+The script passes `-k` to both `dbgen` and `qgen`, and passes the data scale
+factor to `qgen`. The query seed defaults to 42 and can be set with `JCCH_SEED`.
+To generate another stream, run `scripts/generate-queries.sh 1` with the same
+scale and data directory. The Datalog translations use the generated parameter
+log. SQL execution adapts the generated syntax for each dialect and computes
+Q17's average once per selected part. Dates use ISO strings and the queries
+keep their ordering and row limits.
+
+Use separate data and database paths when measuring multiple scales. The
+loaders accept `:data-dir` and the Datalevin and SQLite runners accept `:dir`
+and `:path`, respectively. Rebuild the databases after generating new tables.
 
 Datalevin uses normalized entities linked by references. Following the JOB
 loader, each table has a separate entity-ID range, and foreign keys become
@@ -43,32 +54,38 @@ calculate averages or medians.
 
 ```bash
 clj -X:datalevin-db
-clj -X:datalevin-bench '{:queries :all :out "datalevin_warmup.csv"}'
-clj -X:datalevin-bench '{:queries :all :out "datalevin_pass.csv"}'
+clj -X:datalevin-bench '{:queries :all :out "jcch_datalevin_warmup.csv"}'
+clj -X:datalevin-bench '{:queries :all :out "jcch_datalevin_pass.csv"}'
 ```
 
-The loader starts with a 100,000 MiB map, matching JOB, so SF1 loading needs
-no map growth. Override `:mapsize` in MiB for larger datasets.
+The default Datalevin store is `db-jcch/`. The loader starts with a
+100,000 MiB map. Override `:mapsize` in MiB for larger datasets.
 
 ### SQLite
 
 ```bash
 clj -X:sqlite-db
-clj -X:sqlite-bench '{:queries :all :out "sqlite_warmup.csv"}'
-clj -X:sqlite-bench '{:queries :all :out "sqlite_pass.csv"}'
+clj -X:sqlite-bench '{:queries :all :out "jcch_sqlite_warmup.csv"}'
+clj -X:sqlite-bench '{:queries :all :out "jcch_sqlite_pass.csv"}'
 ```
+
+The default SQLite store is `jcch.sqlite.db`.
 
 ### PostgreSQL
 
+Create a dedicated database. The loader replaces the benchmark tables in the
+database named by `:url`.
+
 ```bash
-clj -X:pg-db '{:url "jdbc:postgresql://localhost:5432/postgres"}'
+createdb jcch
+clj -X:pg-db '{:url "jdbc:postgresql://localhost:5432/jcch"}'
 
 # macOS with Homebrew PostgreSQL: reset caches before warmup.
 sudo /usr/sbin/purge
 brew services restart postgresql@18
 
-clj -X:pg-bench '{:url "jdbc:postgresql://localhost:5432/postgres" :out "postgres_warmup.csv"}'
-clj -X:pg-bench '{:url "jdbc:postgresql://localhost:5432/postgres" :out "postgres_pass.csv"}'
+clj -X:pg-bench '{:url "jdbc:postgresql://localhost:5432/jcch" :out "jcch_postgres_warmup.csv"}'
+clj -X:pg-bench '{:url "jdbc:postgresql://localhost:5432/jcch" :out "jcch_postgres_pass.csv"}'
 ```
 
 Use your server's service manager on other installations. Reset once before
@@ -81,7 +98,7 @@ JVM properties.
 After loading Datalevin and SQLite, compare all 22 query results:
 
 ```bash
-clj -X:verify '{:queries :all :out "verification.edn"}'
+clj -X:verify '{:queries :all :out "jcch_verification.edn"}'
 ```
 
 Verification checks table counts, disjoint entity-ID ranges, reference targets,
@@ -89,7 +106,8 @@ result values, ordering, and limits. Old scalar-key databases require a rebuild.
 Monetary aggregates use a relative tolerance of `1e-6`; identifiers, counts, and quantity
 sums must match exactly. SQLite uses case-sensitive `LIKE` to match the queries.
 The command exits nonzero on failure. Use `:dump? true` to print mismatches or
-`:timeout-ms 120000` to set a per-query deadline.
+`:timeout-ms 120000` to set a per-query deadline. If you override the database
+paths, give the verifier the same `:dir` and `:sqlite` paths.
 
 ## Measurement
 
@@ -105,7 +123,12 @@ The command exits nonzero on failure. Use `:dump? true` to print mismatches or
 - SQLite uses WAL and a 1 GiB read memory map. On macOS, the harness temporarily
   pauses the current user's media-analysis daemons during measurement.
 
-## Results
+## TPC-H control
+
+Set `TPCH_WORKLOAD=tpch` for generation and execution to use the original
+uniform workload, or pass `:workload :tpch` to each Clojure command. The
+control uses `data/tbl/`, `db/`, `sqlite.db`, and the checked-in SQL queries
+with fixed TPC-H parameters. The timings below are from that control.
 
 Scale factor 1 (6,001,215 lineitems), measured on a 12-core Apple M3 Pro with
 36 GiB RAM and macOS 26.6.2. All three engines were measured on 2026-11-05.

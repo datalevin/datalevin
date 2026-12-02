@@ -1,5 +1,5 @@
 (ns datalevin-tpch.sqlite
-  "Load TPC-H data into SQLite and run the SQLite-dialect query set.
+  "Load the benchmark tables into SQLite and run the SQLite-dialect query set.
 
   SQLite is the local reference implementation: its results are the oracle the
   Datalevin translations are checked against. It uses WAL and a memory map for
@@ -14,10 +14,6 @@
    [java.io File]
    [java.sql Connection DriverManager]
    [java.util.concurrent Executors TimeUnit TimeoutException]))
-
-(def default-db-name "sqlite.db")
-
-(defn db-path ^File ([] (db-path default-db-name)) ([p] (io/file c/base-dir p)))
 
 (defn- db-url [^File f] (str "jdbc:sqlite:" (.getPath f)))
 
@@ -41,7 +37,7 @@
     (.setString ps idx v)))
 
 (defn- load-table!
-  [^Connection conn table]
+  [^Connection conn data-dir table]
   (let [{:keys [columns types]} (c/table-specs table)
         n            (count columns)
         placeholders (s/join "," (repeat n "?"))
@@ -49,7 +45,7 @@
         t0           (System/nanoTime)
         cnt          (atom 0)]
     (c/tbl-rows
-     table
+     data-dir table
      (fn [rows]
        (with-open [ps (.prepareStatement conn sql)]
          (doseq [row rows]
@@ -63,13 +59,16 @@
                      (/ (- (System/nanoTime) t0) 1.0e9)))))
 
 (defn db
-  "Load TPC-H .tbl files into a fresh SQLite database.
+  "Load the selected workload into a fresh SQLite database.
 
   Options:
-    :path  database file (default \"sqlite.db\" under the project root)"
-  [{:keys [path] :or {path default-db-name}}]
-  (c/require-data!)
-  (let [f (db-path path)]
+    :workload :jcch or :tpch (default :jcch)
+    :data-dir directory containing generated tables
+    :path     database file (default \"jcch.sqlite.db\" for JCC-H)"
+  [{:keys [path] :as opts}]
+  (let [{:keys [data-dir] :as config} (c/workload opts)
+        f (c/project-file (or path (c/sqlite-name config)))]
+    (c/require-data! config)
     (when (.exists f)
       (println "Deleting existing" (.getPath f))
       (.delete f))
@@ -79,7 +78,7 @@
       (.setAutoCommit conn false)
       (let [t0 (System/nanoTime)]
         (doseq [table c/table-order]
-          (load-table! conn table))
+          (load-table! conn data-dir table))
         (.commit conn)
         (println (format "Load time: %.2fs"
                          (/ (- (System/nanoTime) t0) 1.0e9))))
@@ -88,8 +87,8 @@
       (exec-sql-file! conn (io/file (c/data-dir) "indexes-sqlite.sql"))
       (println "Running ANALYZE...")
       (with-open [stmt (.createStatement conn)]
-        (.executeUpdate stmt "ANALYZE"))))
-  (println "Done. SQLite database created at" (.getPath (db-path path)))
+        (.executeUpdate stmt "ANALYZE")))
+    (println "Done. SQLite database created at" (.getPath f)))
   (shutdown-agents)
   (System/exit 0))
 
@@ -104,19 +103,26 @@
     :else (throw (ex-info "Unsupported :queries value" {:queries queries}))))
 
 (defn bench
-  "Run the TPC-H SQLite query set and write a CSV timing report.
+  "Run the selected SQLite workload and write a CSV timing report.
 
   Options:
-    :path     database file (default \"sqlite.db\")
+    :workload :jcch or :tpch (default :jcch)
+    :data-dir directory containing generated query inputs
+    :path     database file (default \"jcch.sqlite.db\" for JCC-H)
     :queries  vector of query numbers, or :all
-    :out      CSV output path (default \"sqlite_pass.csv\")
+    :out      CSV output path (default \"jcch_sqlite_pass.csv\" for JCC-H)
     :timeout  per-query timeout in seconds (default 120)"
   [{:keys [path queries out timeout]
-    :or   {path default-db-name out "sqlite_pass.csv" timeout 120}}]
-  (let [f (db-path path)]
+    :or   {timeout 120} :as opts}]
+  (let [config (c/workload opts)
+        out (or out (c/timing-file config "sqlite"))
+        f (c/project-file (or path (c/sqlite-name config)))]
+    (when-not (.isFile f)
+      (throw (ex-info "Benchmark database missing. Run :sqlite-db."
+                      {:path (.getPath f) :workload (:workload config)})))
     (host/with-paused-media
       (with-open [conn (DriverManager/getConnection (db-url f))
-                w    (io/writer (io/file c/base-dir out))]
+                w    (io/writer (c/project-file out))]
       (with-open [stmt (.createStatement conn)]
         (.execute stmt "PRAGMA journal_mode=WAL")
         (.execute stmt "PRAGMA mmap_size=1073741824")
@@ -128,8 +134,7 @@
         (try
           (d/write-csv w [["Query" "Rows" "Wall (ms)"]])
           (doseq [n (query-numbers queries)]
-            (let [qfile (c/query-file :sqlite n)
-                  sql   (slurp qfile)
+            (let [sql   (c/query-sql config :sqlite n)
                   stmt  (.createStatement conn)
                   fut   (.submit pool
                                  ^Callable
@@ -155,8 +160,8 @@
                 (finally
                   (.close stmt)))))
           (finally
-            (.shutdown pool)))))))
-  (println "Results written to" out)
+            (.shutdown pool))))))
+    (println "Results written to" out))
   (shutdown-agents)
   (System/exit 0))
 

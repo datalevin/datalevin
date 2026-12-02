@@ -2,11 +2,12 @@
   "Shared paths, TPC-H table metadata, and value parsing.
 
   All three system loaders read the same pipe-delimited .tbl files produced by
-  the TPC-H dbgen tool so every comparison runs on identical tables."
+  the selected dbgen tool so every comparison runs on identical tables."
   (:require
    [clojure.java.io :as io]
    [clojure.string :as s]
-   [datalevin.core :as d])
+   [datalevin.core :as d]
+   [datalevin-tpch.jcch :as jcch])
   (:import
    [java.io File]))
 
@@ -19,24 +20,43 @@
 
 (defn data-dir ^File [] (io/file base-dir "data"))
 
+(defn project-file ^File [path]
+  (let [f (io/file path)]
+    (if (.isAbsolute f) f (io/file base-dir path))))
+
+(defn workload
+  [{:keys [workload data-dir]}]
+  (let [workload (or workload (some-> (System/getenv "TPCH_WORKLOAD") keyword) :jcch)]
+    (when-not (#{:jcch :tpch} workload)
+      (throw (ex-info "Expected :workload :jcch or :tpch" {:workload workload})))
+    {:workload workload
+     :data-dir (project-file (or data-dir (System/getenv "TPCH_DATA_DIR")
+                                 (if (= workload :jcch) "data/jcch" "data/tbl")))}))
+
+(defn datalevin-dir [{:keys [workload]}]
+  (if (= workload :jcch) "db-jcch" "db"))
+
+(defn sqlite-name [{:keys [workload]}]
+  (if (= workload :jcch) "jcch.sqlite.db" "sqlite.db"))
+
+(defn timing-file [{:keys [workload]} engine]
+  (str (when (= workload :jcch) "jcch_") engine "_pass.csv"))
+
 (defn tbl-dir ^File [] (io/file (data-dir) "tbl"))
 
-(defn tbl-file ^File [table] (io/file (tbl-dir) (str table ".tbl")))
+(defn tbl-file
+  (^File [table] (tbl-file (tbl-dir) table))
+  (^File [dir table] (io/file dir (str table ".tbl"))))
 
 (defn query-file
   "SQL file for `dialect` (:postgres or :sqlite) and query number."
   ^File [dialect n]
   (io/file base-dir "queries" (name dialect) (str n ".sql")))
 
-(defn require-data!
-  "Fail early with an actionable message when dbgen output is absent."
-  []
-  (when-not (.exists (tbl-dir))
-    (throw
-      (ex-info
-        (str "TPC-H data not found at " (.getPath (tbl-dir))
-             ". Run scripts/generate-data.sh [scale] first.")
-        {:tbl-dir (.getPath (tbl-dir))}))))
+(defn query-sql [{:keys [workload data-dir]} dialect n]
+  (if (= workload :jcch)
+    (jcch/query-sql data-dir dialect n)
+    (slurp (query-file dialect n))))
 
 ;; ---------------------------------------------------------------------------
 ;; Table metadata
@@ -50,6 +70,17 @@
 (def table-order
   ["region" "nation" "part" "supplier" "partsupp" "customer" "orders"
    "lineitem"])
+
+(defn require-data!
+  "Check that all generated inputs exist before replacing a benchmark store."
+  [{:keys [data-dir workload]}]
+  (let [files (map #(tbl-file data-dir %) table-order)
+        files (if (= workload :jcch)
+                (into [(io/file data-dir "parameters.tsv")] files)
+                files)]
+    (when-let [missing (seq (remove #(.isFile ^File %) files))]
+      (throw (ex-info "Benchmark data missing. Run scripts/generate-data.sh."
+                      {:files (mapv str missing) :workload workload})))))
 
 (def table-specs
   (array-map
@@ -140,9 +171,10 @@
   "Run `f` with a lazy sequence of trimmed field vectors for `table`. The file
   reader stays open for the dynamic extent of `f`, so `f` must realize what it
   needs before returning."
-  [table f]
-  (with-open [rdr (io/reader (tbl-file table))]
-    (f (map trim-row (d/read-csv rdr :separator \| :quote \")))))
+  ([table f] (tbl-rows (tbl-dir) table f))
+  ([dir table f]
+   (with-open [rdr (io/reader (tbl-file dir table))]
+     (f (map trim-row (d/read-csv rdr :separator \| :quote \"))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Result comparison helpers
