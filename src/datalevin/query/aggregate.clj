@@ -21,7 +21,8 @@
    [datalevin.utl GroupedAggregate NumberOps]
    [java.util Map Set List]
    [datalevin.utl QueryKey$KeyMap QueryKey$KeySet]
-   [org.eclipse.collections.impl.list.mutable FastList]))
+   [org.eclipse.collections.impl.list.mutable FastList]
+   [org.roaringbitmap RoaringBitmap]))
 
 (def ^:dynamic *keyed-group-reduction?*
   "Whether a terminal high-fanout fragment may feed an exact keyed aggregate
@@ -406,52 +407,86 @@
 
 (def ^:dynamic ^:no-doc *unique-group-aggregation?* true)
 
+(def ^:private ^:const ^long min-witness-check-rows 32768)
+
+(defn- distinct-witness?
+  [^List tuples ^long column deadline]
+  (let [first-value (aget ^objects (.get tuples 0) column)]
+    (when (int? first-value)
+      ;; Keep the proof within one bitmap, including for large entity IDs.
+      (let [high-bits (bit-shift-right (long first-value) 32)
+            seen      (RoaringBitmap.)
+            n         (.size tuples)]
+        (loop [i 0]
+          (if (< i n)
+            (let [value (aget ^objects (.get tuples i) column)]
+              (when (zero? (bit-and i 4095))
+                (timeout/assert-time-left deadline))
+              (when (and (int? value)
+                         (= high-bits (bit-shift-right (long value) 32))
+                         (.checkedAdd seen (unchecked-int (long value))))
+                (recur (unchecked-inc-int i))))
+            true))))))
+
 (defn aggregate-relation
   "Reduce a relation directly when a retained unique key proves the complete
-  find/with input distinct. Return nil for unsupported aggregate expressions;
-  custom functions and controlled callers keep their collection contracts."
+  find/with input distinct. Verify an explicit integer witness on large
+  relations when the plan could not prove a key. Unsupported aggregate
+  expressions and repeated witnesses use normal result collection."
   [find-elements context rel symbols keep-group?]
-  (when (and *unique-group-aggregation?* (r/unique-on? rel symbols))
-    (let [attrs (:attrs rel)
+  (when *unique-group-aggregation?*
+    (let [attrs           (:attrs rel)
+          ^List tuples    (:tuples rel)
+          known-distinct? (r/unique-on? rel symbols)
+          witness
+          (when (and (not known-distinct?) tuples
+                     (<= min-witness-check-rows (.size tuples)))
+            (let [var (get-in context [:parsed-q :qwith 0 :symbol])]
+              (when (and (some #{var} symbols) (contains? attrs var)) var)))
           plans
-          (mapv
-            (fn [element]
-              (cond
-                (instance? Variable element)
-                [(attrs (:symbol element)) GroupedAggregate/KEY]
+          (when (or known-distinct? witness)
+            (mapv
+              (fn [element]
+                (cond
+                  (instance? Variable element)
+                  [(attrs (:symbol element)) GroupedAggregate/KEY]
 
-                (and (dp/aggregate? element)
-                     (= 1 (count (:args element)))
-                     (instance? Variable (first (:args element))))
-                (let [f  (resolve-aggregate-fn element context)
-                      op (cond
-                           (identical? f (built-ins/aggregates 'sum))
-                           GroupedAggregate/SUM
-                           (identical? f (built-ins/aggregates 'avg))
-                           GroupedAggregate/AVG
-                           (identical? f (built-ins/aggregates 'count))
-                           GroupedAggregate/COUNT)]
-                  (when op
-                    [(attrs (:symbol (first (:args element)))) op]))))
-            find-elements)]
-      (when (and (every? #(and % (some? (first %))) plans)
+                  (and (dp/aggregate? element)
+                       (= 1 (count (:args element)))
+                       (instance? Variable (first (:args element)))
+                       (or known-distinct?
+                           (and (instance? PlainSymbol (:fn element))
+                                (#{'sum 'avg 'count} (get-in element [:fn :symbol])))))
+                  (let [f  (resolve-aggregate-fn element context)
+                        op (cond
+                             (identical? f (built-ins/aggregates 'sum))
+                             GroupedAggregate/SUM
+                             (identical? f (built-ins/aggregates 'avg))
+                             GroupedAggregate/AVG
+                             (identical? f (built-ins/aggregates 'count))
+                             GroupedAggregate/COUNT)]
+                    (when op
+                      [(attrs (:symbol (first (:args element)))) op]))))
+              find-elements))]
+      (when (and plans (every? #(and % (some? (first %))) plans)
                  (every? #(contains? attrs %) symbols))
-        (let [accumulator  (GroupedAggregate.
-                             (int-array (map first plans))
-                             (int-array (map second plans)))
-              ^List tuples (:tuples rel)
-              deadline     timeout/*deadline*]
-          (dotimes [i (.size tuples)]
-            (when (zero? (bit-and i 4095))
-              (timeout/assert-time-left deadline))
-            (.add accumulator (.get tuples i)))
-          ;; Reject groups before allocating their public result vectors.
-          {:rows         (if keep-group?
-                           (sequence (comp (filter keep-group?) (map vec))
-                                     (.results accumulator))
-                           (map vec (.results accumulator)))
-           :input-tuples (.size tuples)
-           :group-count  (.groupCount accumulator)})))))
+        (let [deadline timeout/*deadline*]
+          (when (or known-distinct?
+                    (distinct-witness? tuples (long (attrs witness)) deadline))
+            (let [accumulator (GroupedAggregate. (int-array (map first plans))
+                                                 (int-array (map second plans)))]
+              (dotimes [i (.size tuples)]
+                (when (zero? (bit-and i 4095))
+                  (timeout/assert-time-left deadline))
+                (.add accumulator (.get tuples i)))
+              ;; Reject groups before allocating their public result vectors.
+              (cond-> {:rows         (if keep-group?
+                                       (sequence (comp (filter keep-group?) (map vec))
+                                                 (.results accumulator))
+                                       (map vec (.results accumulator)))
+                       :input-tuples (.size tuples)
+                       :group-count  (.groupCount accumulator)}
+                witness (assoc :verified-witness witness)))))))))
 
 (defn- checked-map
   "Keep checks between individual operations, including over chunked inputs."

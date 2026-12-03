@@ -21,7 +21,7 @@
   (:import
    [datalevin.db DB]
    [datalevin.storage Store]
-   [datalevin.parser Aggregate Constant Pattern Variable]
+           [datalevin.parser Aggregate Constant Variable]
    [java.nio ByteBuffer]))
 
 (def ^:dynamic *enabled?* true)
@@ -56,13 +56,12 @@
 
 (defn plan
   "Sampling is an admission hint, never an ordering proof. The executor must
-  validate ascending keys and partition bounds on every qualifying row. Keep
-  the existing path for small domains, serial scans and expression programs."
+  validate ascending keys and partition bounds on every qualifying row. The
+  caller proves that the row program is total before planning this scan."
   [parsed fields ^DB database schema estimated-input]
   (when (and *enabled?* (seq (:qhaving parsed))
              (total-having? parsed)
              (= 1 (count (:qin parsed)))
-             (every? #(instance? Pattern %) (:qwhere parsed))
              (< 1 (parallel/participants
                     estimated-input parallel/*scan-rows-per-worker*)))
     (let [groups (filter #(instance? Variable %)

@@ -208,29 +208,30 @@
 
 ;; Q9: Product Type Profit Measure
 (def q-9
-  '[:find ?nation ?o-year (sum ?amount)
+  '[:find ?nation ?o-year ?profit
     :order-by [0 :asc 1 :desc]
-    :with ?l
     :where
-    [?p :part/name ?p-name]
-    [(like ?p-name "%green%")]
-    [?l :lineitem/part ?p]
-    [?l :lineitem/supplier ?s]
-    [?s :supplier/nation ?n]
-    [?n :nation/name ?nation]
-    [?l :lineitem/order ?o]
-    [?o :orders/orderdate ?o-orderdate]
-    [?ps :partsupp/part ?p]
-    [?ps :partsupp/supplier ?s]
-    [?ps :partsupp/supplycost ?ps-supplycost]
-    [?l :lineitem/quantity ?l-quantity]
-    [?l :lineitem/extendedprice ?ep]
-    [?l :lineitem/discount ?disc]
-    [(- 1 ?disc) ?x]
-    [(* ?ep ?x) ?a]
-    [(* ?ps-supplycost ?l-quantity) ?b]
-    [(- ?a ?b) ?amount]
-    [(subs ?o-orderdate 0 4) ?ys]
+    [(q [:find ?nation ?ys (sum ?amount)
+         :with ?l
+         :where
+         [?p :part/name ?p-name]
+         [(like ?p-name "%green%")]
+         [?l :lineitem/part ?p]
+         [?l :lineitem/supplier ?s]
+         [?s :supplier/nation ?n]
+         [?n :nation/name ?nation]
+         [?l :lineitem/order ?o]
+         [?o :orders/orderdate ?o-orderdate]
+         [?ps :partsupp/part ?p]
+         [?ps :partsupp/supplier ?s]
+         [?ps :partsupp/supplycost ?ps-supplycost]
+         [?l :lineitem/quantity ?l-quantity]
+         [?l :lineitem/extendedprice ?ep]
+         [?l :lineitem/discount ?disc]
+         [(subs ?o-orderdate 0 4) ?ys]
+         [(- (* ?ep (- 1 ?disc)) (* ?ps-supplycost ?l-quantity)) ?amount]] $)
+     [[?nation ?ys ?profit]]]
+    ;; ISO dates have a fixed-width year. Convert it once per result group.
     [(parse-long ?ys) ?o-year]])
 
 ;; Q10: Returned Item Reporting
@@ -384,7 +385,7 @@
          [(like ?sc "%Customer%Complaints%")])])
 
 ;; Q17: Small-Quantity-Order Revenue
-;; Group all quantities for the selected parts once, preserving lineitem rows.
+;; A part can contribute only when its minimum quantity is below its threshold.
 (def q-17
   '[:find (sum ?ep7) .
     :with ?l
@@ -393,14 +394,14 @@
     [?p :part/container "MED BOX"]
     [?l :lineitem/part ?p]
     [?l :lineitem/quantity ?q]
-    [(q [:find ?p2 (avg ?q2)
+    [(q [:find ?p2 (* 0.2 (avg ?q2)) (min ?q2)
          :with ?l2
+         :having [(< (min ?q2) (* 0.2 (avg ?q2)))]
          :where
          [?p2 :part/brand "Brand#23"]
          [?p2 :part/container "MED BOX"]
          [?l2 :lineitem/part ?p2]
-         [?l2 :lineitem/quantity ?q2]] $) [[?p ?avgq]]]
-    [(* 0.2 ?avgq) ?thr]
+         [?l2 :lineitem/quantity ?q2]] $) [[?p ?thr _]]]
     [(< ?q ?thr)]
     [?l :lineitem/extendedprice ?ep]
     [(/ ?ep 7.0) ?ep7]])

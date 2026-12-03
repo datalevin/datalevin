@@ -12,5 +12,6 @@
   :load {:exec-fn datalevin-tpcds.runner/load-db}
   :bench {:exec-fn datalevin-tpcds.runner/bench}
   :verify {:exec-fn datalevin-tpcds.runner/verify}
+  :verify-answers {:exec-fn datalevin-tpcds.runner/verify-answers}
   :test {:extra-paths ["test"]
          :main-opts ["-m" "datalevin-tpcds.query-test"]}}}

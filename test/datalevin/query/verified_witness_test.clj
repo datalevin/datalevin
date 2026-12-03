@@ -1,0 +1,27 @@
+(ns datalevin.query.verified-witness-test
+  (:require [clojure.test :refer [deftest is testing]]
+            [datalevin.core :as d]
+            [datalevin.query.aggregate :as agg]))
+
+(deftest retained-integer-witness-proves-aggregate-input-distinct
+  (let [q    '[:find ?group (sum ?value) (count ?value)
+               :with ?id
+               :in [[?id ?group ?value]]]
+        n    32768
+        rows (mapv (fn [id] [id :group 2]) (range n))]
+    (testing "a distinct witness preserves rows with equal group and value"
+      (let [plan (d/explain {:run? true} q rows)]
+        (is (= #{[:group (* 2 n) n]} (set (:result plan))))
+        (is (= '?id (get-in plan [:unique-group-aggregation :verified-witness])))))
+    (testing "duplicate witnesses keep normal find/with deduplication"
+      (let [rows (conj rows [0 :group 2] [0 :group 3])
+            plan (d/explain {:run? true} q rows)]
+        (is (= #{[:group (+ (* 2 n) 3) (inc n)]} (set (:result plan))))
+        (is (nil? (:unique-group-aggregation plan)))))
+    (testing "keys with equal low bits in separate blocks remain distinct"
+      (let [rows     (conj rows [(bit-shift-left 1 32) :group 2])
+            expected (binding [agg/*unique-group-aggregation?* false]
+                       (d/q q rows))
+            plan     (d/explain {:run? true} q rows)]
+        (is (= (set expected) (set (:result plan))))
+        (is (nil? (:unique-group-aggregation plan)))))))

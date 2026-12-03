@@ -12,12 +12,14 @@
   (:require
    [datalevin.constants :as c]
    [datalevin.db :as db]
+   [datalevin.interface :as i]
    [datalevin.lmdb :as l]
+   [datalevin.pipe :as pipe]
    [datalevin.query-util :as qu]
    [datalevin.query.optimizer.estimates :refer [estimate-round]]
    [datalevin.query.optimizer.plan-cost
     :refer [estimate-base-cost estimate-base-size estimate-scan-v-cost
-            fast-clause-count zero-count-clause-size]]
+            fast-clause-count point-scan-value zero-count-clause-size]]
    [datalevin.query.optimizer.range :as qor]
    [datalevin.query.optimizer.sampling :refer [-sample]]
    [datalevin.query.plan :as qplan :refer [find-index]]
@@ -140,6 +142,34 @@
 
 (def ^:private root-sample-batch 64)
 
+(defn- dimension-point-sample
+  "Within a single AVE value the index orders entities by ID. Draw one key
+  per rank interval so a narrow run of referenced IDs gets represented."
+  [^DB db {:keys [links bound free]} step]
+  (when-let [v (point-scan-value step)]
+    (when (and *root-sample-target* (seq links) (every? #(= :_ref (:type %)) links)
+               (empty? bound)
+               (every? #(or (= (:attr step) (:attr %)) (not (or (:range %) (:pred %)))) free))
+      (let [store (.-store db)
+            n     (long (i/av-size store (:attr step) v))
+            k     (min (long *root-sample-target*) (long c/init-exec-size-threshold))
+            ^Random rng (if-some [seed u/*reservoir-sampling-seed*]
+                          (Random. (long seed))
+                          (ThreadLocalRandom/current))]
+        (when (< 0 k n)
+          (let [ranks (long-array k)
+                width (quot n k)
+                extra (rem n k)
+                out   (FastList. (int k))]
+            (loop [j 0 lo 0]
+              (when (< j k)
+                (let [hi (+ lo width (if (< j extra) 1 0))]
+                  (aset-long ranks j (.nextLong rng lo hi))
+                  (recur (inc j) hi))))
+            (i/ave-tuples store out (:attr step) (:range step) nil
+                          (< 1 (count (:vars step))) ranks)
+            (when (= k (.size ^List (pipe/remove-end-scan out))) out)))))))
+
 (defn- merge-sample
   "Filter sampled roots in random order. With a survivor target, stop after
   the batch that reaches it and keep only the inspected prefix as input, so
@@ -199,7 +229,8 @@
 
                (and (not single?) sample?)
                (#(if (< ^long c/init-exec-size-threshold ^long mcount)
-                   (cond-> (assoc % :sample (-sample % db nil))
+                   (cond-> (assoc % :sample (or (dimension-point-sample db node %)
+                                                (-sample % db nil)))
                      (and pred (= 1 (+ (count bound) (count free))))
                      ;; Init sampling already applies its predicate. Retain
                      ;; the input count so that yield is not lost when the
@@ -382,7 +413,7 @@
                       options    (if attr-options
                                    (select-keys
                                      attr-options
-                                      [:pred :range-pred? :disjoint-range-pred?
+                                     [:pred :range-pred? :disjoint-range-pred?
                                       :predicate-only?])
                                    {:pred nil})
                       predicate? (boolean (:predicate-only? options))]

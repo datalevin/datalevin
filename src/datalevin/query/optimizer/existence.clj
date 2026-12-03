@@ -30,36 +30,41 @@
   For each group, a minimum or maximum suffices to test for a witness."
   [database vars clauses]
   (when (< 1 (count vars))
-    (let [pattern? #(and (vector? %) (= 3 (count %)) (keyword? (second %)))
+    (let [schema (db/-schema database)
+          pattern? (fn [clause]
+                     (and (vector? clause) (= 3 (count clause))
+                          (qu/binding-var? (first clause)) (keyword? (second clause))
+                          (let [{:db/keys [aid noindex]} (schema (second clause))]
+                            (and aid (not noindex)))))
           [before [comparison & after]] (split-with pattern? clauses)
-          [op left right :as call] (first comparison)
           outer-vars (set vars)]
-      (when (and (simple-predicate? comparison) (= 3 (count call))
-                 (#{'< '<= '> '>=} op)
-                 (qu/binding-var? left) (qu/binding-var? right)
-                 (not= (contains? outer-vars left) (contains? outer-vars right))
+      (when (and (simple-predicate? comparison) (= 3 (count (first comparison)))
+                 (#{'< '<= '> '>=} (ffirst comparison))
                  (every? pattern? after))
-        (let [left-local? (not (contains? outer-vars left))
-              witness     (if left-local? left right)
-              threshold   (if left-local? right left)
-              keys        (into [] (remove #{threshold}) vars)
-              body        (into (vec before) after)
-              [source]    (filter #(= witness (nth % 2)) before)
-              value-type  (get-in (db/-schema database) [(second source) :db/valueType])
-              body-vars   (qu/collect-vars body)]
-          (when (and (#{:db.type/long :db.type/double :db.type/float} value-type)
-                     (= 1 (count (filter #(some #{witness} %) body)))
-                     (not= witness (first source))
-                     (not (contains? body-vars threshold))
-                     (every? body-vars keys)
-                     (reduce (fn [known pattern]
-                               (let [vars (qu/collect-vars pattern)]
-                                 (if (some known vars) (into known vars)
-                                     (reduced nil))))
-                             (set keys) body))
-            {:keys keys :threshold threshold :witness witness :value-type value-type
-             :body body :comparison comparison
-             :minimum? (= left-local? (boolean (#{'< '<=} op)))}))))))
+        (let [[op left right] (first comparison)]
+          (when (and (qu/binding-var? left) (qu/binding-var? right)
+                     (not= (contains? outer-vars left) (contains? outer-vars right)))
+            (let [left-local? (not (contains? outer-vars left))
+                  witness     (if left-local? left right)
+                  threshold   (if left-local? right left)
+                  keys        (into [] (remove #{threshold}) vars)
+                  body        (into (vec before) after)
+                  [source]    (filter #(= witness (nth % 2)) before)
+                  value-type  (get-in schema [(second source) :db/valueType])
+                  body-vars   (qu/collect-vars body)]
+              (when (and (#{:db.type/long :db.type/double :db.type/float} value-type)
+                         (= 1 (count (filter #(some #{witness} %) body)))
+                         (not= witness (first source))
+                         (not (contains? body-vars threshold))
+                         (every? body-vars keys)
+                         (reduce (fn [known pattern]
+                                   (let [vars (qu/collect-vars pattern)]
+                                     (if (some known vars) (into known vars)
+                                         (reduced nil))))
+                                 (set keys) body))
+                {:keys keys :threshold threshold :witness witness :value-type value-type
+                 :body body :comparison comparison
+                 :minimum? (= left-local? (boolean (#{'< '<=} op)))}))))))))
 
 (defn- replace-where
   [context forms]

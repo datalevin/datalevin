@@ -32,7 +32,7 @@
    [datalevin.query.predicate :as qpred]
    [datalevin.query.resolve :as qresolve]
    [datalevin.udf :as udf]
-   [datalevin.util :as u :refer [map+]])
+   [datalevin.util :refer [map+]])
   (:import
    [java.lang.ref WeakReference]
    [java.util IdentityHashMap List]
@@ -127,7 +127,7 @@
       nodes)))
 
 (defrecord ^:private JoinChoice
-    [cost size recency kind link index base e-size result-size])
+    [cost size kind link index base e-size result-size])
 
 (defn- compare-plans
   "Compare two plans. Prefer lower cost, then lower size as tiebreaker."
@@ -137,6 +137,23 @@
     (if (= c1 c2)
       (if (< ^long (:size p2) ^long (:size p1)) p2 p1)
       (if (< ^long c2 ^long c1) p2 p1))))
+
+(defn- hash-join-work
+  "Merged width lies between the input width and the sum of both widths.
+  The estimated cost is monotone in width, so equal endpoint costs are exact."
+  ^long [prev-plan base result-size]
+  (let [left        (long (or (:size prev-plan) 0))
+        right       (long (or (:size base) 0))
+        result      (long result-size)
+        input-cols  (:cols (peek (:steps prev-plan)))
+        target-cols (:cols (peek (:steps base)))
+        width       (count input-cols)
+        narrow      (estimate-hash-join-cost left right result width)
+        wide        (estimate-hash-join-cost left right result (+ width (count target-cols)))]
+    (if (= narrow wide)
+      narrow
+      (estimate-hash-join-cost left right result
+                               (join/join-output-width input-cols target-cols)))))
 
 (defn- binary-plan*
   [db sources rules base-plans ratios build-cache prev-plan link-e new-e link
@@ -159,12 +176,7 @@
                                         ^long (:size prev-plan)))
                            (+ (long (:cost prev-plan))
                               (long (or (:cost new-base) 0))
-                              (long (estimate-hash-join-cost
-                                      (or (:size prev-plan) 0)
-                                      (or (:size new-base) 0) result-size
-                                      (join/join-output-width
-                                        (:cols last-step)
-                                        (:cols (peek (:steps new-base))))))))
+                              (hash-join-work prev-plan new-base result-size)))
             hash?        (and hash-cost
                               (< (long hash-cost) (long indexed-cost)))
             semi?        (and semi-join?
@@ -173,7 +185,6 @@
         ;; join has that same cost and a smaller size, so it wins the same tie.
         (->JoinChoice (if hash? hash-cost indexed-cost)
                       (if (and semi? (not hash?)) (:size prev-plan) result-size)
-                      (- ^long (find-index link-e (:strata last-step)))
                       (cond hash? :hash semi? :semi :else :indexed)
                       link index new-base e-size result-size)))))
 
@@ -191,85 +202,129 @@
                    result-size)))
     choice))
 
+(defrecord ^:private SearchEdge [source target source-id target-id links semi-vars])
+
+(defn- prepare-edges
+  "Retain pair and link traversal order. Only the target side of semi-join
+  eligibility is known here. Its required variables must still be bound by
+  the actual prefix."
+  [pairs node-ids nodes targets incoming-counts required-vars groups]
+  (into []
+        (keep (fn [[source target]]
+                (when (or (get groups target)
+                          (not (zero? (long (:mcount (nodes target))))))
+                  (->SearchEdge
+                    source target (get node-ids source) (get node-ids target)
+                    (filterv #(= target (:tgt %)) (:links (nodes source)))
+                    (join/semi-join-required-vars nodes incoming-counts required-vars
+                                                  source target (targets [target]))))))
+        pairs))
+
 (defn- binary-plan
-  [db sources rules nodes incoming-link-counts required-vars base-plans ratios
-   build-cache prev-plan link-e new-e new-key]
-  ;; A nil base plan can mean either a deliberately property-free link target
-  ;; or an unsatisfiable node. Only the former may use IdentityStep.
-  (when-not (zero? (long (get-in nodes [new-e :mcount])))
-    (let [last-step     (peek (:steps prev-plan))
-          seen-or-joins (or (:seen-or-joins last-step) #{})
-          links         (get-in nodes [link-e :links])
-          candidate-key (juxt :recency :cost :size)]
-      (reduce
-        (fn [best link]
-          (if (and (= new-e (:tgt link))
-                   (or (not= :or-join (:type link))
-                       (not (contains? seen-or-joins (:clause link)))))
-            (let [new-base  (base-plans [new-e])
-                  semi-join?
-                  (join/semi-join-eligible?
-                    nodes incoming-link-counts required-vars prev-plan
-                    link-e new-e link new-base)
-                  candidate (binary-plan* db sources rules base-plans ratios
-                                          build-cache prev-plan link-e new-e link
-                                          new-key semi-join?)]
-              (if best
-                (u/min-key-comp candidate-key best candidate)
-                candidate))
-            best))
-        nil links))))
+  [db sources rules base-plans ratios build-cache prev-plan ^SearchEdge edge new-key]
+  (let [last-step (peek (:steps prev-plan))
+        seen      (:seen-or-joins last-step)
+        semi-vars (.-semi-vars edge)]
+    (reduce
+      (fn [best link]
+        (if (and (= :or-join (:type link)) (contains? seen (:clause link)))
+          best
+          (let [semi? (and semi-vars (#{:ref :_ref :val-eq} (:type link))
+                           (join/prefix-supplies-vars? (:cols last-step) semi-vars))
+                choice (binary-plan* db sources rules base-plans ratios build-cache
+                                     prev-plan (.-source edge) (.-target edge) link new-key semi?)]
+            (if best
+              ;; All links on this edge have the same source in the same
+              ;; prefix. Recency is identical. On a full tie keep the later link.
+              (compare-plans choice best)
+              choice))))
+      nil (.-links edge))))
+
+(defn- frontier-mask
+  ^long [^long members ^longs outgoing ^longs incoming]
+  (loop [bits members, from 0, to 0]
+    (if (zero? bits)
+      (bit-and-not from to)
+      (let [id (Long/numberOfTrailingZeros bits)]
+        (recur (bit-and bits (unchecked-dec bits))
+               (bit-or from (aget outgoing id))
+               (bit-or to (aget incoming id)))))))
+
+(defn- frontier-reducer
+  "Visit edges whose source is in the prefix and whose target is outside,
+  in the original edge order. One bit per edge suffices for small graphs."
+  [edges node-ids]
+  (if (and node-ids (<= (count edges) Long/SIZE))
+    (let [outgoing (long-array (count node-ids))
+          incoming (long-array (count node-ids))]
+      (dotimes [i (count edges)]
+        (let [^SearchEdge edge (nth edges i)
+              s (int (.-source-id edge))
+              t (int (.-target-id edge))]
+          (aset-long outgoing s (bit-set (aget outgoing s) i))
+          (aset-long incoming t (bit-set (aget incoming t) i))))
+      (fn [f init ^DPKey key _]
+        (loop [acc init, bits (frontier-mask (.members key) outgoing incoming)]
+          (if (zero? bits)
+            acc
+            (recur (f acc (nth edges (Long/numberOfTrailingZeros bits)))
+                   (bit-and bits (unchecked-dec bits)))))))
+    (fn [f init key members]
+      (reduce (fn [acc ^SearchEdge edge]
+                (if (if node-ids
+                      (and (.contains ^DPKey key (int (.-source-id edge)))
+                           (not (.contains ^DPKey key (int (.-target-id edge)))))
+                      (and (members (.-source edge)) (not (members (.-target edge)))))
+                  (f acc edge)
+                  acc))
+              init edges))))
 
 (defrecord ^:private PendingExtension [cost size previous source output choice])
 
 (defn- plans
-  [db sources rules nodes node-ids incoming-link-counts required-vars pairs
+  [db sources rules node-ids visit-edges
    base-plans groups predecessors prev-plans ratios build-cache]
   (persistent!
     (reduce
       (fn [plans [prev-key prev-plan]]
         (let [prev-key-set (when-not node-ids (set prev-key))]
-          (reduce
-            (fn [plans [link-e new-e link-id new-id]]
-              (if (and
-                    (if node-ids
-                      (and (.contains ^DPKey prev-key (int link-id))
-                           (not (.contains ^DPKey prev-key (int new-id))))
-                      (and (prev-key-set link-e) (not (prev-key-set new-e))))
-                    (every?
+          (visit-edges
+            (fn [plans ^SearchEdge edge]
+              (let [link-e (.-source edge)
+                    new-e  (.-target edge)]
+                (if (every?
                       (fn [required-e]
-                        (if node-ids
-                          (.contains ^DPKey prev-key
-                                     (int (node-ids required-e)))
-                          (prev-key-set required-e)))
-                      (get predecessors new-e)))
-                (let [plan-key (if node-ids
-                                 (.append ^DPKey prev-key (int new-id))
-                                 (conj prev-key new-e))
-                      cur-plan (plans plan-key)
-                      ;; Extensions add nonnegative cost. Keep equal costs:
-                      ;; a zero-cost extension can still win on size.
-                      eligible? (or (nil? cur-plan)
-                                    (<= (long (:cost prev-plan)) (long (:cost cur-plan))))]
-                  (if eligible?
-                    (let [output (if node-ids
-                                   (conj (:out (peek (:steps prev-plan))) new-e)
-                                   plan-key)
-                          choice (if-let [group (get groups new-e)]
-                                   (scan/attribute-group-plan prev-plan output group)
-                                   (binary-plan
-                                     db sources rules nodes incoming-link-counts
-                                     required-vars base-plans ratios build-cache
-                                     prev-plan link-e new-e output))]
-                      (if (and choice (or (nil? cur-plan)
-                                          (identical? choice (compare-plans cur-plan choice))))
-                        (assoc! plans plan-key
-                                (->PendingExtension (:cost choice) (:size choice)
-                                                    prev-plan link-e output choice))
-                        plans))
-                    plans))
-                plans))
-            plans pairs)))
+                          (if node-ids
+                            (.contains ^DPKey prev-key
+                                       (int (node-ids required-e)))
+                            (prev-key-set required-e)))
+                      (get predecessors new-e))
+                  (let [plan-key (if node-ids
+                                   (.append ^DPKey prev-key (int (.-target-id edge)))
+                                   (conj prev-key new-e))
+                        cur-plan (plans plan-key)
+                        ;; Extensions add nonnegative cost. Keep equal costs:
+                        ;; a zero-cost extension can still win on size.
+                        eligible? (or (nil? cur-plan)
+                                      (<= (long (:cost prev-plan)) (long (:cost cur-plan))))]
+                    (if eligible?
+                      (let [output (if node-ids
+                                     (conj (:out (peek (:steps prev-plan))) new-e)
+                                     plan-key)
+                            choice (if-let [group (get groups new-e)]
+                                     (scan/attribute-group-plan prev-plan output group)
+                                     (binary-plan
+                                       db sources rules base-plans ratios build-cache
+                                       prev-plan edge output))]
+                        (if (and choice (or (nil? cur-plan)
+                                            (identical? choice (compare-plans cur-plan choice))))
+                          (assoc! plans plan-key
+                                  (->PendingExtension (:cost choice) (:size choice)
+                                                      prev-plan link-e output choice))
+                          plans))
+                      plans))
+                  plans)))
+            plans prev-key prev-key-set)))
       (transient {}) prev-plans)))
 
 (def ^:private connected-pairs qog/connected-pairs)
@@ -301,25 +356,21 @@
         (assoc! plans (DPKey/ordered (int (node-ids e))) plan))
       (transient {}) base-plans)))
 
-(defn- dp-pairs
-  [pairs node-ids]
-  (mapv (fn [[link-e new-e]]
-          [link-e new-e (node-ids link-e) (node-ids new-e)])
-        pairs))
-
 (defn- shrink-space
   [plans node-ids]
-  (persistent!
-    (reduce-kv
-      (fn [m k ps]
-        (assoc! m (if node-ids (DPKey/canonical (long k)) k)
-                (peek (apply min-key (fn [p] (:cost (peek p))) ps))))
-      (transient {})
-      (group-by (fn [p]
-                  (if node-ids
-                    (.members ^DPKey (nth p 0))
-                    (set (nth p 0))))
-                plans))))
+  (let [winners (persistent!
+                  (reduce (fn [m [k candidate]]
+                            (let [subset (if node-ids (.members ^DPKey k) (set k))
+                                  best   (get m subset)]
+                              ;; min-key keeps the last entry on a cost tie.
+                              (if (or (nil? best) (not (< (:cost best) (:cost candidate))))
+                                (assoc! m subset candidate)
+                                m)))
+                          (transient {}) plans))]
+    (persistent!
+      (reduce-kv (fn [m subset best]
+                   (assoc! m (if node-ids (DPKey/canonical (long subset)) subset) best))
+                 (transient {}) winners))))
 
 (defn- limit-wide-layer [plans]
   ;; Rank the layer after merging equivalent prefixes. Stable sorting preserves
@@ -375,8 +426,13 @@
   (reduce
     (fn [plans i]
       (let [table (.get tables i)
-            in    (:in (first (:steps (first plans))))]
-        (cons (dissoc (table (dp-table-key table node-ids in)) ::join/key-sources) plans)))
+            in    (:in (first (:steps (first plans))))
+            plan  (table (dp-table-key table node-ids in))]
+        (cons (if (zero? i)
+                (dissoc plan ::join/merge-layout ::join/value-columns ::join/filtered-keys
+                        ::join/key-sources)
+                (dissoc plan ::join/key-sources))
+              plans)))
     [(dissoc finish ::join/key-sources)]
     (range (dec n-1) -1 -1)))
 
@@ -445,10 +501,10 @@
                                      (map (fn [[id {:keys [owner]}]]
                                             [owner id]))
                                      groups)
-                 pairs         (if node-ids
-                                 (dp-pairs raw-pairs node-ids)
-                                 raw-pairs)
-                 targets       (join/prepare-join-targets base-plans)
+                 targets       (join/prepare-join-targets base-plans nodes)
+                 pairs         (prepare-edges raw-pairs node-ids nodes targets
+                                              incoming-link-counts required-vars groups)
+                 visit-edges   (frontier-reducer pairs node-ids)
                  predecessors  (when (seq entity-order)
                                  (into {}
                                        (map-indexed
@@ -457,12 +513,12 @@
                                        entity-order))
                  initial-bases (cond
                                  (seq entity-order)
-                                 (select-keys base-plans [[(first entity-order)]])
+                                 (select-keys targets [[(first entity-order)]])
 
                                  (and (= n 2) (empty? groups) (<= 2 (long c/plan-search-max)))
-                                 (reference-pair-roots nodes component base-plans)
+                                 (reference-pair-roots nodes component targets)
 
-                                 :else base-plans)
+                                 :else targets)
                  initial-plans (if node-ids
                                  (dp-initial-plans initial-bases node-ids)
                                  initial-bases)
@@ -472,8 +528,7 @@
                (let [ratios      (ConcurrentHashMap.)
                      build-cache (IdentityHashMap.)
                      next-layer  (fn [previous]
-                                   (let [layer (plans db sources rules nodes node-ids
-                                                      incoming-link-counts required-vars pairs
+                                   (let [layer (plans db sources rules node-ids visit-edges
                                                       targets groups predecessors previous
                                                       ratios build-cache)]
                                      (finish-layer db layer node-ids pn budget?)))

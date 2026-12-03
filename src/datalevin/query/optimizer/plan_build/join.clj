@@ -59,19 +59,30 @@
                      (when-let [v (col-var col)] [v a]))))
         (:cols (peek (:steps base)))))
 
+(defn- dimension-range-keys
+  "A ranged dimension can filter several referencing facts. Its own scan
+  must supply no join keys other than the dimension entity itself."
+  [base nodes]
+  (let [[init merge] (:steps base)
+        links (:links (get nodes (first (:vars init))))]
+    (when (and (seq links) (every? #(= :_ref (:type %)) links)
+               (:mcount init) (seq (:range init)) (nil? (:pred init))
+               (not (:know-e? init))
+               (every? #(not (:pred (second %))) (:attrs-v merge)))
+      (let [rows (or (:result init) (:sample init))]
+        (when (seq rows) rows)))))
+
 (defn prepare-join-targets
   "Describe each base scan once for repeated use during join enumeration."
-  [bases]
-  (update-vals bases
-               (fn [base]
-                 (let [[init merge] (:steps base)
-                       rows (or (:result init) (:sample init))]
-                   (cond-> (assoc base ::merge-layout (merge-cost-layout (:steps base))
-                                       ::value-columns (value-columns base))
-                     (and (:mcount init) (seq (:range init)) (nil? (:pred init))
-                          (not (:know-e? init)) (seq rows)
-                          (every? #(not (:pred (second %))) (:attrs-v merge)))
-                     (assoc ::filtered-keys rows))))))
+  ([bases] (prepare-join-targets bases nil))
+  ([bases nodes]
+   (update-vals bases
+                (fn [base]
+                  (let [layout (assoc base ::merge-layout (merge-cost-layout (:steps base))
+                                           ::value-columns (value-columns base))]
+                    (if-let [rows (dimension-range-keys base nodes)]
+                      (assoc layout ::filtered-keys rows)
+                      layout))))))
 
 (defn multi-key-result-size
   "Estimate selectivity contributed by additional equality keys.
@@ -135,17 +146,6 @@
                          (conj! new-vars v))))
               [(persistent! new-cols) (persistent! new-vars)]))]
       [(into merged-in new-cols) new-vars])))
-
-(defn- required-new-join-var?
-  [required-vars in-cols tgt-cols]
-  (let [^HashSet in-vars (HashSet.)]
-    (doseq [col in-cols]
-      (.add in-vars (col-var col)))
-    (boolean
-      (some (fn [col]
-              (let [v (col-var col)]
-                (and (required-vars v) (not (.contains in-vars v)))))
-            tgt-cols))))
 
 (defn- link-step
   [type last-step index attr tgt new-key]
@@ -213,17 +213,25 @@
                result-size
                (- ^long (find-index link-e (:strata last-step))))))
 
+(defn semi-join-required-vars
+  "For a single incoming link to a leaf, return the target variables that
+  must already be present. An empty vector admits every prefix."
+  [nodes incoming-counts required-vars source target base]
+  (let [links (:links (nodes target))]
+    (when (and base (= 1 (count links)) (= source (:tgt (get links 0)))
+               (= 1 (long (get incoming-counts target 0))))
+      (into [] (comp (map col-var) (filter required-vars))
+            (:cols (peek (:steps base)))))))
+
+(defn prefix-supplies-vars? [input-cols variables]
+  (every? (fn [v] (some #(= v (col-var %)) input-cols)) variables))
+
 (defn semi-join-eligible?
-  [nodes incoming-link-counts required-vars prev-plan link-e new-e link
-   new-base-plan]
-  (when (and new-base-plan
-             (#{:ref :_ref :val-eq} (:type link))
-             (= 1 (count (get-in nodes [new-e :links])))
-             (= link-e (get-in nodes [new-e :links 0 :tgt]))
-             (= 1 (long (get incoming-link-counts new-e 0))))
-    (let [in-cols  (:cols (peek (:steps prev-plan)))
-          tgt-cols (:cols (peek (:steps new-base-plan)))]
-      (not (required-new-join-var? required-vars in-cols tgt-cols)))))
+  [nodes incoming-link-counts required-vars prev-plan link-e new-e link new-base-plan]
+  (when (#{:ref :_ref :val-eq} (:type link))
+    (when-some [vars (semi-join-required-vars nodes incoming-link-counts required-vars
+                                              link-e new-e new-base-plan)]
+      (prefix-supplies-vars? (:cols (peek (:steps prev-plan))) vars))))
 
 (defn- or-join-plan*
   [db sources rules last-step
@@ -320,6 +328,8 @@
     :_ref   [type attr]
     [type attr]))
 
+(def ^:private min-dimension-hits 4)
+
 (defn- estimate-link-size
   [db link-e {:keys [type attr attrs tgt var]} ^ConcurrentHashMap ratios
    ^IdentityHashMap build-cache prev-size prev-plan index]
@@ -347,7 +357,14 @@
                         guarded)]
           (record-ratio! ratios ratio-key prev-plan index ratio
                          (when (< ratio guarded) guarded))
-          (* (double prev-size) ratio))
+          ;; This lookup starts with the sampled dimension itself. Use its
+          ;; observed match rate, retaining the degree guard for skew among
+          ;; matching keys. Later producers still use the guarded evidence.
+          (* (double prev-size)
+             (if (and (::filtered-keys prev-plan) (= :_ref type) (zero? index)
+                      hits (>= (long hits) min-dimension-hits))
+               (max mean (* (/ (double hits) n) matching-degree))
+               ratio)))
 
         (< 0 rsize)
         (let [^long size (count-init-follows db result attr index)
@@ -411,13 +428,26 @@
         (cond
           (zero? total) 1.0
           (:result init) (min 1.0 (/ (double sum) total))
-          (>= (long hits) 4) (min 1.0 (* (/ (double sum) n) (/ (double (:mcount init)) total)))
+          (>= (long hits) min-dimension-hits)
+          (min 1.0 (* (/ (double sum) n) (/ (double (:mcount init)) total)))
           :else 1.0)))))
 
-(defn- reference-filter-size [db link ^ConcurrentHashMap ratios build-cache base n]
+(defn- source-posting-prefix?
+  "The source rows come from its base scan or one reverse lookup from the
+  root. Later joins can multiply the same source row and bias its key mix."
+  [prev-plan source]
+  (when-let [step (first (:steps prev-plan))]
+    (case (qplan/step-type step)
+      :init (= source (first (:vars step)))
+      :link (and (= :_ref (:type step)) (= source (:var step))
+                 (= 1 (count (:in step))))
+      false)))
+
+(defn- reference-filter-size [db source link ^ConcurrentHashMap ratios build-cache base prev-plan]
   (let [steps (:steps base)
-        size  (estimate-scan-v-size n steps)]
-    (if-let [rows (::filtered-keys base)]
+        size  (estimate-scan-v-size (:size prev-plan) steps)
+        rows  (::filtered-keys base)]
+    (if (and rows (source-posting-prefix? prev-plan source))
       (let [attr (:attr link) k [::reference-filter attr (:tgt link)]
             fraction (or (.get ratios k)
                          (let [f (covered-reference-fraction db build-cache attr (first steps) rows)]
@@ -434,7 +464,7 @@
   (let [prev-size (:size prev-plan)
         steps     (:steps new-base-plan)]
     (case (:type link)
-      :ref     [nil (reference-filter-size db link ratios build-cache new-base-plan prev-size)]
+      :ref     [nil (reference-filter-size db link-e link ratios build-cache new-base-plan prev-plan)]
       :or-join (let [or-size (estimate-or-join-size db sources rules ratios
                                                     build-cache prev-plan
                                                     link)]

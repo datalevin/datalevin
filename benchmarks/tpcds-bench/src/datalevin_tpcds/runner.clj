@@ -244,6 +244,28 @@
             :else v))
         row))
 
+(defn verify-answers
+  "Check every generated Datalevin binding against an EDN map of SQL answers."
+  [{:keys [answers-file] :as opts}]
+  (let [{:keys [queries] :as opts} (config opts)
+        answers (edn/read-string (slurp answers-file))
+        labels (set (map :label queries))
+        expected-labels (set (keys answers))]
+    (when-not (and (seq queries) (= labels expected-labels) (= (count labels) (count queries)))
+      (throw (ex-info "DSB query bindings differ from the SQL answer fixture"
+                      {:queries (count queries)
+                       :missing-queries (sort (remove labels expected-labels))
+                       :missing-answers (sort (remove expected-labels labels))})))
+    (with-engine :datalevin opts
+      (fn [run-query]
+        (doseq [{:keys [label] :as q} queries]
+          (let [expected (comparable-row (get answers label))
+                actual   (comparable-row (run-query q))]
+            (when-not (= expected actual)
+              (throw (ex-info (str "DSB result mismatch for " label)
+                              {:query label :expected expected :actual actual})))))))
+    (println (count queries) "DSB query instances matched their SQL answers.")))
+
 (defn verify
   "Compare every selected result with the original PostgreSQL SQL."
   [{:keys [queries] :as opts}]

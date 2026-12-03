@@ -37,7 +37,7 @@
     (throw (ex-info "Unexpected JCC-H Q15 revenue view" {}))))
 
 (defn- group-part-quantities
-  "Evaluate Q17's correlated average once per selected part."
+  "Evaluate Q17's threshold per part and keep groups with qualifying lines."
   [sql]
   (if-let [[_ predicates]
            (re-find #"(?s)and (p_brand = '[^']+'\s+and p_container = '[^']+')\s+and l_quantity <" sql)]
@@ -47,6 +47,7 @@
   select l_partkey, 0.2 * avg(l_quantity) as threshold
   from lineitem join eligible_parts on l_partkey = p_partkey
   group by l_partkey
+  having min(l_quantity) < 0.2 * avg(l_quantity)
 )
 select sum(l.l_extendedprice) / 7.0 as avg_yearly
 from lineitem l join quantities q on l.l_partkey = q.l_partkey

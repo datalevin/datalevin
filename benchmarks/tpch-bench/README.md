@@ -109,6 +109,17 @@ The command exits nonzero on failure. Use `:dump? true` to print mismatches or
 `:timeout-ms 120000` to set a per-query deadline. If you override the database
 paths, give the verifier the same `:dir` and `:sqlite` paths.
 
+The release check builds temporary Datalevin and SQLite databases from the
+same scale-factor-1 skewed data and verifies all 22 queries with both normal
+and skewed parameters from seed 42. Run it from this directory after compiling
+the Datalevin Java classes.
+
+```bash
+scripts/verify-regression.sh
+```
+
+Pass `0.01` for a quick smoke run. The release check uses scale factor 1.
+
 ## Measurement
 
 - Use the same data, query order, machine, and database settings. Run without

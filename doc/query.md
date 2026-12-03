@@ -136,7 +136,21 @@ case folding.
 
 ## Query Optimizations
 
-Datalevin query engine employs multiple optimization strategies.
+A native query plan answers three questions. Which index supplies the first
+rows? In which order should the engine follow links and apply filters? Which
+rows or columns does the final result actually need?
+
+| To understand… | Start with |
+| --- | --- |
+| Why the same reference costs more to follow in one direction | [Directional join estimates](#directional-join-result-size-estimation-new) and [query-specific sampling](#query-specific-sampling-new) |
+| Why the planner sometimes spends more index reads on a candidate | [Selective fanout probes](#selective-fanout-probes) |
+| How the planner searches a wide join graph | [Join-order search budget](#join-order-search-budget) |
+| Why a hash join reads only part of its target | [Batched hash-target lookups](#batched-hash-target-lookups) |
+| How the engine can compute a minimum or count without producing every joined tuple | [Ordered minima](#ordered-minima) and [exact plan counts](#exact-plan-counts) |
+
+Use `(d/explain {} query db)` to inspect a plan. Use
+`(d/explain {:run? true} query db)` when you also want the result, actual
+row counts, and decisions that depend on values seen during execution.
 
 ### Predicates push-down
 
@@ -164,6 +178,15 @@ after materialization.
 
 These push-downs are implemented while building the query graph. Related input
 specialization and early materialization rewrites run before graph planning.
+
+A disjunction can imply a useful scan range even when its arms test different
+combinations of attributes. For example, if tag A requires a score in
+`[1, 3]` and tag B a score in `[7, 9]`, both arms require a score in
+`[1, 9]`. The index scan can use that outer bound. The original predicate
+still checks the tag and the gaps. A bounded string prefix such as
+`(subs ?name 0 (min 3 (count ?name)))` can likewise supply index ranges
+when constrained to a finite set of literal prefixes. The length guard
+matters because the expression must also be defined for short strings.
 
 ### Input and dead-binding specialization
 
@@ -587,6 +610,54 @@ handling used `:producer-unique`, `:producer-disjoint`,
 `:virtual-producer-feed?`, `:virtual-producer-count`, and the expanded
 `:stream-producer-domains` used for its disjointness proof.
 
+### Ordered minima
+
+Consider a query for the lowest indexed rank of a person with an active
+credit. For a local database with a cardinality-one long rank, a scalar
+reference from credit to person, and a scalar long active flag, the planner
+can try the following query in rank order.
+
+```clojure
+(def lowest-active-rank
+  '[:find (min ?rank) .
+    :where [?person :person/rank ?rank]
+           [?credit :credit/person ?person]
+           [?credit :credit/active 1]])
+
+(d/explain {:run? true} lowest-active-rank db)
+```
+
+An AVE entry supplies a candidate rank and person. The engine follows the
+reference backwards and checks the active flag. The first rank with a
+complete match answers the query. A person with a smaller rank and no active
+credit cannot set the minimum. If the query asks for two minima, each needs
+its own complete match and the two answers may come from different rows.
+
+This path covers eligible conjunctions of scalar patterns with indexed long
+or string minima. The engine bounds the index prefix, seeks and postings it
+will inspect. If it reaches a bound or cannot certify the value ordering, it
+runs the ordinary query. In `explain`, `:ordered-minimum` reports the
+outcome and, on execution, the probe work. A reason such as `:posting-limit`
+explains why execution continued with the ordinary plan.
+
+### Grouped aggregates over clustered data
+
+For an eligible fused aggregate with one long or reference group key and a
+numeric `:having` comparison, a sample of AVE positions can show that entity
+IDs increase with the group key. The planner can then try an entity-range
+scan that finishes each group as it goes. Each worker checks the order of
+qualifying rows and the key bounds of its partition. A violation triggers a
+fallback, so a sample that misses disorder cannot split a group and change
+its sum or count. A successful run reports `:aggregation :ordered` under
+`:fused-aggregation`.
+
+A separate optimization applies when a large aggregate input retains an
+integer identity in `:find` or `:with`. If the engine verifies that the
+identity is distinct, it can skip deduplicating the full aggregate-input
+tuples. Equal measures on different identities still contribute separately.
+Repeated identities require ordinary deduplication unless uniqueness is
+otherwise known. Look for `:verified-witness` under `:unique-group-aggregation`.
+
 ### Native EAV materialization
 
 Eligible fused aggregate scans automatically choose full or selective native
@@ -875,6 +946,22 @@ superset of its physical properties.
 For reverse reference type of hash join, we implement a form of sideway
 information passing (SIP) using a bitmap [15] to pre-filter target relation.
 
+##### Batched hash-target lookups
+
+Suppose the left input supplies a few movie IDs and the target selects cast
+rows with a particular role. Scanning all cast rows with that role can cost
+more than reading the postings for those movies and checking the role on the
+matching entities. For eligible shared scalar reference or long keys, the
+planner makes the posting lookup available. Execution examines the actual
+input keys and prices their posting lengths. A few keys with very long
+postings can still make the filtered target scan cheaper.
+
+Only the lookup keys are deduplicated. The hash join uses the original input
+rows and checks the shared columns, preserving duplicate matches and any
+additional equality conditions. For the batched target path, a running
+`explain` records `:used?`, input and target row counts, and fallback reasons
+such as `:dense-domain` or `:input-limit` under `:batched-hash-targets`.
+
 ##### Reusable-domain SIP
 
 The ordinary reverse-reference SIP bitmap is built from the hash join's full
@@ -936,9 +1023,22 @@ required outside each source graph are included in the plan-cache key, so a
 plan for an existence-only query cannot be reused for a query that projects the
 same target.
 
-This optimization intentionally does not cover general last-use nodes or dead
-subgraphs. Restricting it to a leaf keeps eligibility cheap and prevents the
-smaller semi-join cardinality from changing earlier join-order decisions.
+The leaf check is available during join enumeration. After ordering, the
+planner can also collapse a terminal indexed link and its scalar filters
+when the new bindings are private and expansion would multiply the input.
+
+For a scalar extrema query, a private chain can serve as an existence test.
+For example, a title contributes to a minimum only if it has a credit whose
+referenced person passes a filter. One such credit suffices. The planner can
+compare testing that chain late, testing it earlier once the correlation key
+is bound, or scanning the qualifying keys. The selected site and alternatives
+appear under `:witness-semijoin`.
+
+Another way to avoid repeated postings in a `min` or `max` query is to
+project and deduplicate the live columns before a reverse expansion. If the
+rest of the query uses both movie and owner, the distinct key must include
+both. A bounded sample estimates how much repeated posting work this would
+save. An admitted projection appears under `:live-projection`.
 
 #### Or-join `:or-join`
 
@@ -996,18 +1096,33 @@ least 16 distinct full outer keys per distinct anchor key; otherwise ordinary
 project and deduplicate the declared keys before subtracting them from the
 original outer relation.
 
+For a correlated inequality, many outer threshold values can share the same
+work. Suppose a `not-join` rejects an offer when a cheaper offer exists for
+the same part and market. Computing the minimum qualifying price once per
+(part, market) lets execution test each outer price against that minimum.
+The strictness of the inequality and the complete outer key are preserved.
+This requires the threshold to be used only in the recognized comparison.
+A running `explain` reports `:strategy :grouped-extremum` under
+`:existence-witness-plans` when this path is used.
+
 ### Directional join result size estimation (new)
 
-The traditional join result size estimation formula used in RDBMS like PostgreSQL
-is based on a very simplistic statistical assumption: the attributes are
-considered statistically independent from one another. Data in the real world
-almost never meet this idealized assumptions. One major consequence of such
-simplification is that the join size estimation formula is un-directional, the
-same outcome is predicted regardless the side of the joins. In Datalevin, the
-`:ref` and `:_ref` join methods described above are directional, hence the size
-estimation should also be directional. No attribute independence assumption is
-made in our size estimation, as it is based entirely on counting and sampling.
-Data correlations are encoded naturally by these methods.
+Consider `[?credit :credit/movie ?movie]`. Starting with a credit and a
+scalar reference gives at most one movie to check. Starting with a movie
+can expand to thousands of credits before a role filter removes any.
+The final matching pairs are the same, but the index work and intermediate
+row counts depend on direction. The planner prices the expansion and the
+filters separately.
+
+For a scalar reference into a range-filtered entity, the fraction of target
+entities in the range may differ from the fraction of incoming references
+that reach them. On eligible base or one-link prefixes, the planner counts
+postings for qualifying target IDs. A complete enumeration gives their
+posting mass directly. A partial sample is scaled only when several sampled
+IDs have hits. A bounded prefix sample can also justify moving a scalar
+filter earlier once all of its inputs are bound. For independent reverse
+expansions from the same parent, the planner can reprice moving a final
+point-filtered branch first, where it may reduce the work of its siblings.
 
 When two join inputs share more equality variables than the graph link chosen
 to connect them, estimating from that primary link alone can greatly
@@ -1069,11 +1184,19 @@ observed mean and the attribute-wide mean fanout per matching key multiplied
 by a one-sided 95% Wilson upper bound on the match fraction. This gives rare
 matches some weight even when the sample misses them.
 
-The planner can reuse this measurement when it prices another join candidate.
-If the measurement discounts the previous guard (the largest of the observed
-mean, the storage default and the fallback floor), reuse requires the same
-known producer for the join-key column. A different or unknown producer gets
-the guarded ratio. This check runs during plan enumeration.
+The same edge can see different key distributions in different join orders.
+The planner records which step supplied the key column and retains earlier
+measurements when a different producer supplies a new one. A known producer
+can recover its own ratio. When a new or unknown producer would inherit a
+discount based on someone else's sample, the planner uses the guarded ratio
+(the largest of the observed mean, storage default and fallback floor).
+Repeated keys in a sample retain their multiplicity, even when they share
+one posting lookup.
+
+A sampled root with a merge filter also has a work limit. The planner
+shuffles a large input sample, tests it in batches of 64, and stops after a
+batch brings the number of surviving rows to 256 or exhausts the input.
+The yield uses the number of rows actually inspected as its denominator.
 
 A unique target attribute has at most one matching entity per value, so the
 fanout floor determines its guarded estimate without probing the source sample.
@@ -1097,12 +1220,6 @@ guarded mean fits within 10% of the current estimate (5% error budget per
 summary). The fallback counts all available positions. Writes expire supplied
 bounds, and fully materialized inputs retain their exact fanout counts.
 
-Empirical-Bayes shrinkage and optional tail corrections are alternative
-policies evaluated by the CIDR work; they are not the estimator used by this
-branch. See the
-[CIDR 2027 estimator study](cidr2027.md#24-managing-sampling-uncertainty) for
-the distinction and experimental results.
-
 Sampling itself is also subject to dominance checks. If a connected component
 already contains an exact one-row anchor, an unbound, cardinality-one node whose
 attributes are used only for projection cannot provide a better root. Datalevin
@@ -1112,28 +1229,103 @@ by a predicate, join, or late clause is not eligible, because its sample can
 still change selectivity or ordering decisions. Deferred roots are listed by
 source under `:deferred-base-samples` in `explain`.
 
-### Recency based link choice (new)
+### Selective fanout probes
 
-During planning, when multiple links are possible to reach the same next node in
-the graph, we choose the link whose source node is most recently resolved. The
-reason is the following: as the query execution progresses, the data
-distribution shifts significantly. The source node with more recent resolution
-represents the data distribution more accurately, while the distribution of
-older nodes may be very different from current distribution. To do that, the
-optimizer tracks recency of each step and prefers the most recent linkage, and
-only use cost as a tie breaker.
+Most join candidates need only one-hop evidence. Two local checks address
+cases where that evidence can miss expensive work.
+
+* **A chain of three entities.** A selective root may reach children whose
+  own children are unusually numerous. If the leading plan ends in two
+  reverse-reference expansions and a retained order finishes with a forward
+  reference, the planner can compare them with up to eight two-hop walks.
+  Each walk selects a root and one of its children, then weights the final
+  posting count by the root population and the first fanout. All eight must
+  clear the cost threshold, including the probe allowance, to switch orders.
+  A missing match or a failed check keeps the incumbent. The query shares a
+  single probe budget across branches. The local runtime option
+  `:terminal-join-probe?` defaults to true.
+* **Two expansions from the same parent.** Two child relations can share a
+  parent and a second join key. A single popular parent can generate many
+  candidate pairs before the second equality filters them. For an eligible
+  sampled parent filter, the planner inspects evenly spaced posting ranks
+  from each child index. It checks distinct parent IDs against the filter
+  and counts both posting lists. If the observed pair work is expensive
+  enough to warrant more reads, the separate posting totals give lower
+  bounds for the first expansions. The pair count prices the work done
+  before the second equality is tested. The local runtime
+  option `:fanout-overlap-probe?` defaults to true.
+
+There is also a case where the planner can skip a probe entirely. In a
+two-entity component joined by a single reference, starting from the child
+gives a complete forward order. If even the cheapest possible reverse
+expansion and any eligible hash alternative cost strictly more, measuring
+reverse fanout cannot change the winner. A cost tie keeps both orders.
 
 ### Join-order search budget
 
-The planner extends connected join orders one node at a time. For a component
-with `n` nodes, once a layer exceeds `n × (n − 1)` candidates (or a lower
-`plan-search-max`), it keeps the cheapest order for each set of joined nodes.
-If more than 128 candidates remain, the next layer starts from the 32 with
-the lowest accumulated costs. This limits planning time on wide join graphs.
+The planner extends connected prefixes one node at a time. It prepares each
+target's scan costs, the links for each directed pair, and the target-side
+conditions for a leaf semi-join once per component. Whether the current prefix
+already supplies a required column is still checked for that prefix.
 
-A low-cost prefix can still lead to an expensive complete plan. If none of
-the retained prefixes can complete the join, the planner retries the component
-without the 128-to-32 reduction.
+For components with at most 64 nodes and 64 directed edges, each node has
+an incoming and an outgoing edge mask. The planner takes the union of the
+prefix's outgoing edges and removes all edges whose targets are already in
+the prefix. It visits the set bits in the original edge order. Larger graphs
+use explicit membership checks. Both paths enforce the same prerequisites.
+
+Parallel links from the same source in the same prefix have identical
+recency. The planner compares their costs, then estimated sizes, and keeps
+the later link on a full tie. It can also price a hash join without merging
+the column layouts when the cost at the narrowest possible output (the input
+width) equals the cost at the widest (the sum of both widths).
+
+For a component with `n` nodes, once the number of orders in a layer exceeds
+the smaller of `n × (n − 1)` and `plan-search-max`, the planner keeps the lowest-cost order per
+set of joined nodes. If more than 128 remain, the next layer starts from
+the 32 cheapest. Regular indexed, hash and semi-join choices get physical
+steps and key provenance after this selection. If a pruned search has no
+legal completion, the planner retries without the 128-to-32 reduction.
+
+### Reusing a physical plan
+
+For supported pushed predicates, the plan-cache key contains the expression
+and its literal values. Repeated uses of the same `like` pattern can share
+a plan, while a different pattern gets its own key. Callables whose behavior
+depends on mutable state or dynamic bindings require fresh planning.
+A cached plan retains the scan layout and sample sizes. Executable sample
+and result rows belong to the read view that produced them and are cleared
+before caching.
+
+### Exact plan counts
+
+`datalevin.query/count-plan` measures the actual number of tuples produced
+by an optimizable native where-clause plan for offline experiments. For
+example, if one person has two active credits, the following plan counts
+both tuples. Projecting only `?person` with `d/q` would return that person
+once. For a count in an application query, a Datalog `(count ?person)`
+aggregate follows the usual `:find` and `:with` semantics.
+
+```clojure
+(datalevin.query/count-plan
+  '[:find ?person ?credit
+    :where [?credit :credit/person ?person]
+           [?credit :credit/active 1]]
+  db)
+```
+
+For an eligible terminal posting lookup, the engine can add its number of
+qualifying matches to the count without emitting all the joined tuples.
+A terminal hash join can count matches on the full shared key. If several
+terminal branches depend only on keys already bound in the prefix, their
+match counts can be multiplied per prefix row and summed. A zero on any
+branch contributes zero, and repeated prefix rows keep their multiplicity.
+
+The count planner compares probing the bound keys with scanning the target
+and tabulating counts by key. For eligible branches the first execution
+batch supplies actual distinct keys and sampled posting lengths to refine
+that choice. These samples select the access method. The returned count
+comes from executing it. [Count planner](../src/datalevin/query/optimizer/count.clj)
 
 ### Terminal projected-distinct collection
 

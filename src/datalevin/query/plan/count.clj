@@ -47,25 +47,25 @@
       (.addToValue counts (long (aget ^objects (.get rows i) 1)) 1))
     counts))
 
-(defn- prepare-branch
-  [database {:keys [access attr attrs-v index key input-attrs target-steps]
-             :as branch} execute-steps]
-  (case access
-    :dense
+(defn- prepare-posting
+  [database {:keys [access attr attrs-v] :as branch}]
+  (if (= :dense access)
     (let [postings (db/-init-tuples-list
                      database attr [[[:closed c/v0] [:closed c/vmax]]] nil true)
           rows (when postings (db/-eav-scan-v-list database postings 0 attrs-v))]
-      (assoc branch :key-fn (tuple-key index) :counts (dense-counts rows)))
+      (assoc branch :prepared? true :counts (dense-counts rows)))
+    (assoc branch :prepared? true)))
 
-    :hash
+(defn- start-branch
+  [database {:keys [access index key input-attrs target-steps] :as branch} execute-steps]
+  (if (= :hash access)
     (let [{:keys [attrs tuples]} (execute-steps nil database target-steps)]
-      (assoc branch :key-fn (j/getter-fn input-attrs key)
+      (assoc branch :prepared? true :key-fn (j/getter-fn input-attrs key)
              :counts (key-counts tuples (j/getter-fn attrs key))))
-
     (assoc branch :key-fn (tuple-key index))))
 
-(defn- posting-frequencies
-  ^QueryKey$KeyMap [database {:keys [attr attrs-v key-fn]} ^List rows ^BitSet live]
+(defn- posting-keys
+  ^List [key-fn ^List rows ^BitSet live]
   (let [seen (QueryKey$KeyAccumulator.)
         keys (FastList.)]
     (loop [i (.nextSetBit live 0)]
@@ -73,9 +73,13 @@
         (let [key (key-fn (.get rows i))]
           (when (.add seen key) (.add keys (object-array [key]))))
         (recur (.nextSetBit live (inc i)))))
-    (let [postings (db/-val-eq-scan-e-list database keys 0 attr)
-          rows (when postings (db/-eav-scan-v-list database postings 1 attrs-v))]
-      (key-counts rows (tuple-key 0)))))
+    keys))
+
+(defn- posting-frequencies
+  ^QueryKey$KeyMap [database {:keys [attr attrs-v]} keys]
+  (let [postings (db/-val-eq-scan-e-list database keys 0 attr)
+        rows (when postings (db/-eav-scan-v-list database postings 1 attrs-v))]
+    (key-counts rows (tuple-key 0))))
 
 (defn- dense-keys?
   [^List rows ^BitSet live key-fn]
@@ -87,15 +91,33 @@
              (recur (.nextSetBit live (inc i)))))))
 
 (defn- branch-multiplicities
-  ^longs [database {:keys [access key-fn counts] :as branch} ^List rows ^BitSet live]
+  ^longs [database ^objects branches branch-index ^List rows ^BitSet live]
   (timeout/assert-time-left)
-  (let [dense? (= :dense access)
-        ^LongLongHashMap dense-counts (when (and dense? (dense-keys? rows live key-fn))
+  (let [branch-index (int branch-index)
+        initial (aget branches branch-index)
+        key-fn (:key-fn initial)
+        keys (when-not (:prepared? initial) (posting-keys key-fn rows live))
+        {:keys [access counts] :as branch}
+        (if keys
+          (let [choice (optimizer/refine-access
+                         database initial keys (.size rows) (.cardinality live))
+                choice (if (and (= :dense (:access choice))
+                                (not (dense-keys? rows live key-fn)))
+                         (assoc choice :access :indexed)
+                         choice)
+                prepared (prepare-posting database choice)]
+            (aset branches branch-index prepared)
+            prepared)
+          initial)
+        ^LongLongHashMap dense-counts (when (and (= :dense access)
+                                                (or keys (dense-keys? rows live key-fn)))
                                         counts)
         ^QueryKey$KeyMap indexed-counts (when-not dense-counts
                                          (if (= :hash access)
                                            counts
-                                           (posting-frequencies database branch rows live)))
+                                           (posting-frequencies
+                                             database branch
+                                             (or keys (posting-keys key-fn rows live)))))
         matches (long-array (.size rows))]
     (loop [i (.nextSetBit live 0)]
       (when (<= 0 i)
@@ -110,12 +132,12 @@
     matches))
 
 (defn- count-batch
-  ^long [database branches ^long total ^List rows]
+  ^long [database ^objects branches ^long total ^List rows]
   (let [live (doto (BitSet.) (.set 0 (.size rows)))
-        matches (object-array (count branches))]
+        matches (object-array (alength branches))]
     (dotimes [i (alength matches)]
       (when-not (.isEmpty live)
-        (aset matches i (branch-multiplicities database (nth branches i) rows live))))
+        (aset matches i (branch-multiplicities database branches i rows live))))
     (loop [i (.nextSetBit live 0) total total]
       (if (neg? i)
         total
@@ -124,20 +146,59 @@
                                                    (aget ^longs (aget matches j) i)))]
           (recur (.nextSetBit live (inc i)) (Math/addExact total (long product))))))))
 
-(defn execute
+(defn- count-hash-batch
+  ^long [^QueryKey$KeyMap counts ^long index ^long total ^List rows]
+  (loop [i 0 total total]
+    (if (< i (.size rows))
+      (let [key (aget ^objects (.get rows i) index)
+            n   (long (or (.get counts key) 0))]
+        (recur (inc i) (Math/addExact total n)))
+      total)))
+
+(defn- execute-hash-postings
+  [database prefix {:keys [index] :as branch} execute-steps step-execute-pipe]
+  (let [access (volatile! nil)]
+    (pipeline/reduce-step-batches
+      database prefix c/query-pipe-batch-size
+      (fn [total ^List rows]
+        (timeout/assert-time-left)
+        (let [choice @access]
+          (if (instance? QueryKey$KeyMap choice)
+            (count-hash-batch choice index total rows)
+            (let [[^List keys :as batch] (terminal/posting-batch-keys index rows)]
+              (if (and (every? #(int? (aget ^objects % 0)) keys)
+                       (or (= :indexed choice)
+                           (optimizer/hash-postings-cheaper? database branch keys (.size rows))))
+                (do (vreset! access :indexed)
+                    (terminal/count-posting-keys database branch total batch))
+                (let [counts (:counts (start-branch database (assoc branch :access :hash)
+                                                    execute-steps))]
+                  (vreset! access counts)
+                  (count-hash-batch counts index total rows)))))))
+      0 step-execute-pipe)))
+
+(defn- execute-factored
   [database {:keys [prefix branches]} execute-steps step-execute-pipe]
   (let [branches (sort-by #(if (= :hash (:access %)) 0 1) branches)
+        single? (= 1 (count branches))
         prepared (volatile! nil)]
     (pipeline/reduce-step-batches
       database prefix c/query-pipe-batch-size
       (fn [total rows]
-        (let [branches (or @prepared
-                           (vreset! prepared
-                                    (mapv #(prepare-branch
-                                             database (optimizer/refine-access % rows)
-                                             execute-steps)
-                                          branches)))]
-          (if (and (= 1 (count branches)) (= :indexed (:access (peek branches))))
-            (terminal/count-posting-batch database (peek branches) total rows)
+        (let [^objects branches (or @prepared
+                                    (vreset! prepared
+                                             (object-array
+                                               (map #(start-branch database % execute-steps)
+                                                    branches))))
+              first-branch (aget branches 0)]
+          (if (and single? (:prepared? first-branch) (= :indexed (:access first-branch)))
+            (terminal/count-posting-batch database first-branch total rows)
             (count-batch database branches total rows))))
       0 step-execute-pipe)))
+
+(defn execute
+  [database {:keys [prefix branches] :as plan} execute-steps step-execute-pipe]
+  (let [branch (first branches)]
+    (if (= :hash-postings (:access branch))
+      (execute-hash-postings database prefix branch execute-steps step-execute-pipe)
+      (execute-factored database plan execute-steps step-execute-pipe))))

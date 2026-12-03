@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 #
-# Generate the skewed JCC-H query stream and its parameter log.
+# Generate a JCC-H query stream and its parameter log. JCCH_QUERY_MODE=normal
+# selects normal query parameters. The default is skew.
 #
 # With TPCH_WORKLOAD=tpch, regenerate the canonical baseline instead.
 # The committed queries under queries/standard/ were produced from the TPC-H
@@ -25,13 +26,19 @@ case "${TPCH_WORKLOAD:-jcch}" in
     mkdir -p "$OUT_DIR/queries"
     params="$(mktemp "$OUT_DIR/parameters.XXXXXX")"
     trap 'rm -f "$params"' EXIT
+    mode="${JCCH_QUERY_MODE:-skew}"
+    qgen=("$DBGEN_DIR/qgen" -r "${JCCH_SEED:-42}" -s "${1:-1}"
+          -b "$DBGEN_DIR/dists.dss" -l "$params")
+    case "$mode" in
+      skew) qgen+=(-k) ;;
+      normal) ;;
+      *) echo "JCCH_QUERY_MODE must be skew or normal" >&2; exit 1 ;;
+    esac
     for n in $(seq 1 22); do
-      DSS_QUERY="$DBGEN_DIR/queries" "$DBGEN_DIR/qgen" -k -r "${JCCH_SEED:-42}" \
-        -s "${1:-1}" -b "$DBGEN_DIR/dists.dss" -l "$params" "$n" \
-        > "$OUT_DIR/queries/$n.sql"
+      DSS_QUERY="$DBGEN_DIR/queries" "${qgen[@]}" "$n" > "$OUT_DIR/queries/$n.sql"
     done
     mv "$params" "$OUT_DIR/parameters.tsv"
-    echo "Generated 22 skewed queries in $OUT_DIR/queries"
+    echo "Generated 22 $mode queries in $OUT_DIR/queries"
     exit 0
     ;;
   tpch) ;;

@@ -146,6 +146,11 @@
      :distinct-keys distinct-keys
      :join-var      join-var}))
 
+(defn independent-scan-predicate?
+  "Whether a scan predicate can be evaluated in an independent count branch."
+  [{:keys [pred range-pred? constant-pred?]}]
+  (or (nil? pred) range-pred? constant-pred?))
+
 (defn posting-count-plan
   "Find a final unconstrained posting expansion followed by checks that only
   depend on the matched entity. Its bag cardinality does not need joined rows."
@@ -169,9 +174,7 @@
                  (seq attrs-v)
                  (every? (fn [[_ opts]]
                            (and (nil? (:fidx opts))
-                                (or (nil? (:pred opts))
-                                    (:range-pred? opts)
-                                    (:constant-pred? opts))))
+                                (independent-scan-predicate? opts)))
                          attrs-v))
         (let [attrs (mapv first attrs-v)]
           {:prefix  (subvec steps 0 (- (count steps) 2))
@@ -186,12 +189,9 @@
                       (mapv (fn [[a opts]] [a (assoc opts :skip? true)]) attrs-v)
                       attrs-v)})))))
 
-(defn count-posting-batch
-  "Weight each qualifying posting by the number of input rows with its key."
-  ^long [db {:keys [index attr attrs-v]} ^long total ^List rows]
-  (timeout/assert-time-left)
-  (let [index (long index)
-        counts (QueryKey$KeyMap. (.size rows))
+(defn posting-batch-keys
+  [^long index ^List rows]
+  (let [counts (QueryKey$KeyMap. (.size rows))
         keys   (FastList.)]
     (dotimes [i (.size rows)]
       (let [key (aget ^objects (.get rows i) index)]
@@ -199,15 +199,25 @@
           (.put counts key (inc (long n)))
           (do (.put counts key 1)
               (.add keys (object-array [key]))))))
-    (let [matches (db/-val-eq-scan-e-list db keys 0 attr)
-          ^List qualifying (db/-eav-scan-v-list db matches 1 attrs-v)
-          n (if qualifying (.size qualifying) 0)]
-      (timeout/assert-time-left)
-      (loop [i 0 total total]
-        (if (< i n)
-          (let [key (aget ^objects (.get qualifying i) 0)]
-            (recur (inc i) (Math/addExact total (long (.get counts key)))))
-          total)))))
+    [keys counts]))
+
+(defn count-posting-keys
+  "Weight each qualifying posting by the number of input rows with its key."
+  ^long [db {:keys [attr attrs-v]} ^long total [keys ^QueryKey$KeyMap counts]]
+  (let [matches (db/-val-eq-scan-e-list db keys 0 attr)
+        ^List qualifying (db/-eav-scan-v-list db matches 1 attrs-v)
+        n (if qualifying (.size qualifying) 0)]
+    (timeout/assert-time-left)
+    (loop [i 0 total total]
+      (if (< i n)
+        (let [key (aget ^objects (.get qualifying i) 0)]
+          (recur (inc i) (Math/addExact total (long (.get counts key)))))
+        total))))
+
+(defn count-posting-batch
+  ^long [db {:keys [index] :as branch} ^long total ^List rows]
+  (timeout/assert-time-left)
+  (count-posting-keys db branch total (posting-batch-keys index rows)))
 
 (defn eav-composition
   [db steps ^List source terminal-symbols step-type]

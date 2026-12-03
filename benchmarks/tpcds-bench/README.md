@@ -51,6 +51,16 @@ against PostgreSQL running the original generated SQL.
 At SF1 with query seed 42, both tested streams agreed across all three engines
 for all 15 templates.
 
+The release check generates SF1 with seed 42 and 32 streams, loads a fresh
+Datalevin database, and checks all 480 bindings. The fixture records the
+complete result row from SQLite running each original SQL query, with
+`nil` for SQL NULL. The check removes its temporary data and database on exit.
+[SQL answer fixture](test/data/sf1-seed42-answers.edn)
+
+```sh
+scripts/verify-regression.sh
+```
+
 ## Measure
 
 ```sh

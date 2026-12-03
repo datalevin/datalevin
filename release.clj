@@ -128,9 +128,9 @@
       (throw (ex-info "Set POSTGRES_TEST_URL to a disposable PostgreSQL database for the release tests" {})))
     url))
 
-(defn- run-tpc-and-federation-tests [postgres-url]
+(defn- run-benchmark-and-federation-tests [postgres-url]
   ;; Each test alias loads its own Clojure dependencies.
-  (println "\n\n[ Preparing Java classes for TPC and federation tests ]\n")
+  (println "\n\n[ Preparing Java classes for benchmark and federation tests ]\n")
   (sh "clojure" "-T:build" "compile-java")
 
   (println "\n\n[ Running TPC-C benchmark tests ]\n")
@@ -140,6 +140,18 @@
 
   (println "\n\n[ Running TPC-H benchmark tests ]\n")
   (sh "clojure" "-M:test" :dir "benchmarks/tpch-bench")
+
+  (println "\n\n[ Verifying all JCC-H queries against SQLite ]\n")
+  (sh "./scripts/verify-regression.sh" :dir "benchmarks/tpch-bench")
+
+  (println "\n\n[ Running DSB query tests ]\n")
+  (sh "clojure" "-M:dev:test" :dir "benchmarks/tpcds-bench")
+
+  (println "\n\n[ Checking all 480 DSB SPJ bindings against SQL answers ]\n")
+  (sh "./scripts/verify-regression.sh" :dir "benchmarks/tpcds-bench")
+
+  (println "\n\n[ Checking all 146 STATS-CEB bindings against published SQL counts ]\n")
+  (sh "./scripts/verify-regression.sh" :dir "benchmarks/stats-ceb")
 
   (println "\n\n[ Running federation tests ]\n")
   (sh "clojure" "-M:test" :dir federation-dir))
@@ -175,7 +187,7 @@
   (println "\n\n[ Running write benchmark tests ]\n")
   (sh "clojure" "-M:test" :dir "benchmarks/write-bench")
 
-  (run-tpc-and-federation-tests postgres-url)
+  (run-benchmark-and-federation-tests postgres-url)
 
   (println "\n\n[ Testing jar ]\n")
   (sh "./jar" :dir "script")

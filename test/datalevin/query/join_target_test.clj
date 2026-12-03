@@ -1,6 +1,9 @@
 (ns datalevin.query.join-target-test
   (:require [clojure.test :refer [deftest is]]
+            [datalevin.constants :as c]
             [datalevin.core :as d]
+            [datalevin.query.optimizer.estimates :as estimates]
+            [datalevin.query.optimizer.plan-build :as build]
             [datalevin.query.optimizer.plan-build.join :as join]
             [datalevin.query.optimizer.plan-cost :as cost]))
 
@@ -28,3 +31,36 @@
       (doseq [[cols expected] [['[?source ?key] 400] ['[?source ?key #{:other ?a}] 100]]]
         (is (= expected (join/multi-key-result-size @conn '?source link
                                                    {:steps [{:cols cols}]} target 400)))))))
+
+(deftest bounded-hash-cost-matches-materialized-width
+  (doseq [input  ['[?a] '[#{:a ?a} ?b]]
+          target ['[] '[?a] '[?b ?c ?c] '[#{:a ?a} #{:b ?b} ?a]]
+          result [0 1 10000 Long/MAX_VALUE]
+          cell-cost [0.0 0.01 4.0]]
+    (binding [c/magic-cost-hash-join-output-cell cell-cost]
+      (let [prefix {:steps [{:cols input}] :size 100}
+            base   {:steps [{:cols target}] :size 40}
+            width  (count (first (join/merge-join-cols input target)))]
+        (is (= (estimates/estimate-hash-join-cost 100 40 result width)
+               (#'build/hash-join-work prefix base result))
+            (pr-str [input target result cell-cost]))))))
+
+(deftest prepared-edges-preserve-link-order-and-prefix-eligibility
+  (let [first-link  {:type :ref :attr :a :tgt '?t}
+        second-link {:type :val-eq :var '?v :tgt '?t}
+        nodes {'?s {:links [first-link {:type :ref :tgt '?empty} second-link]}
+               '?t {:mcount 4 :links [{:type :_ref :tgt '?s}]}
+               '?empty {:mcount 0}}
+        base  {:steps [{:cols '[?t #{:a ?v}]}]}
+        pairs '[[?s ?empty] [?s ?group] [?s ?t]]
+        [group edge :as edges]
+        (#'build/prepare-edges pairs nil nodes {['?t] base} {'?t 1} '#{?v}
+                               {'?group {:owner '?s}})]
+    (is (= '[?group ?t] (mapv :target edges)))
+    (is (nil? (:semi-vars group)))
+    (is (= [first-link second-link] (:links edge)))
+    (is (= '[?v] (:semi-vars edge)))
+    (is (join/prefix-supplies-vars? '[?s #{:other ?v}] (:semi-vars edge)))
+    (is (false? (join/prefix-supplies-vars? '[?s] (:semi-vars edge))))
+    (is (= [] (join/semi-join-required-vars nodes {'?t 1} #{} '?s '?t base)))
+    (is (nil? (join/semi-join-required-vars nodes {'?t 2} #{} '?s '?t base)))))

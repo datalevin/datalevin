@@ -20,17 +20,43 @@
                                   :cols [?target #{:group ?group}]
                                   :range [[[:closed 0] [:closed 0]]] :mcount 8})
           rows (vec (p/step-execute init @conn nil))
-          size (fn [step]
-                 (let [base (get (join/prepare-join-targets {'?target {:steps [step]}}) '?target)]
+          fact (p/map->InitStep '{:attr :edge :vars [?child ?target]})
+          dimension {:links [{:type :_ref} {:type :_ref}]}
+          size (fn [step node prefix]
+                 (let [base (get (join/prepare-join-targets {'?target {:steps [step]}}
+                                                            {'?target node}) '?target)]
                    (second (join/estimate-join-size
                              @conn nil nil '?child {:type :ref :attr :edge :tgt '?target}
-                             (ConcurrentHashMap.) (IdentityHashMap.) {:size 64} 0 base))))]
+                             (ConcurrentHashMap.) (IdentityHashMap.) {:size 64 :steps [prefix]} 0 base))))]
       (is (= 8 (count rows)))
       ;; Half the targets qualify, but they own just a quarter of the postings.
-      (is (= 16 (size (assoc init :result rows))))
-      (is (= 16 (size (assoc init :sample (subvec rows 0 4)))))
-      (is (= 64 (size (assoc init :sample (subvec rows 0 2)))))
-      (is (= 64 (size (assoc init :pred even? :result rows)))))))
+      (is (= 16 (size (assoc init :result rows) dimension fact)))
+      (is (= 16 (size (assoc init :sample (subvec rows 0 4)) dimension fact)))
+      (is (= 64 (size (assoc init :sample (subvec rows 0 2)) dimension fact)))
+      (is (= 64 (size (assoc init :pred even? :result rows) dimension fact)))
+      (is (= 64 (size (assoc init :result rows) {:links [{:type :_ref} {:type :ref}]} fact)))
+      (is (= 64 (size (assoc init :result rows) dimension
+                      (p/map->LinkStep '{:type :_ref :var ?child :in [?a ?b]}))))
+      (let [ratios (ConcurrentHashMap.)
+            cache  (IdentityHashMap.)
+            init   (assoc init :range [[[:closed 0] [:closed 1]]] :mcount 16)
+            all    (vec (p/step-execute init @conn nil))
+            sampled-root
+            (fn [n node]
+              (let [sample (into (subvec all 0 n) (subvec all 9 (+ 9 n)))
+                    base   {:size 16 :steps [(assoc init :sample sample)]}]
+                (get (join/prepare-join-targets {'?target base} {'?target node}) '?target)))
+            expand (fn [plan]
+                     (first (join/estimate-join-size
+                              @conn nil nil '?target {:type :_ref :attr :edge :tgt '?child}
+                              ratios cache plan 0 {:steps []})))]
+        ;; Half the sampled keys match. Retain the attribute-wide degree
+        ;; (64 postings / 9 matching keys) even though the sample missed
+        ;; the heavy ninth key. ceil(16 * 1/2 * 64/9) = 57.
+        (is (= 57 (expand (sampled-root 4 dimension))))
+        (is (< 57 (expand {:size 16 :steps [init]})))
+        (is (< 57 (expand (sampled-root 2 dimension))))
+        (is (< 57 (expand (sampled-root 4 {:links [{:type :ref}]}))))))))
 
 (deftest disjoint-range-filters-can-be-sampled
   (let [props {:db/valueType :db.type/long}
@@ -90,6 +116,10 @@
       (d/transact! conn (mapv (fn [[x tag]] {:x x :tag tag})
                               [[0 "a"] [1 "a"] [3 "a"] [5 "a"] [7 "a"]
                                [8 "b"] [9 "b"] [10 "b"] [15 "c"]]))
+      (let [graph (:query-graph (d/explain {} (query form) @conn))]
+        (is (some #(and (= :x (:attr %))
+                        (= [[[:closed 1] [:closed 9]]] (:range %)))
+                  (tree-seq coll? seq graph))))
       (is (= #{[1] [3] [8] [9]} (d/q (query form) @conn)))
       (is (= #{[1] [3] [15]}
              (d/q (query (list 'or (second form) '(= ?tag "c"))) @conn))))))

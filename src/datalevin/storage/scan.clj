@@ -958,33 +958,37 @@
                   (recur (lmdb/has-next-val iter)))))))))
     (throw e)))
 
+(defn- append-postings
+  [^Collection out tuple ^List entities]
+  (dotimes [i (.size entities)]
+    (.add out (r/conj-tuple tuple (.get entities i)))))
+
 (defn val-eq-scan-e*
   [lmdb iter ^Collection out tuple ^Map seen aid v vt]
-  (if-let [ts (.get seen v)]
-    (when-not (identical? ts :no-result)
-      (.addAll out (r/prod-tuples (r/single-tuples tuple) ts)))
-    (let [ts (FastList.)]
+  (if-let [entities (.get seen v)]
+    (when-not (identical? entities :no-result)
+      (append-postings out tuple entities))
+    (let [entities (FastList.)]
       (cond
         (content-scan? vt v)
         (doseq [e (content-entities lmdb aid v #(QueryKey/equals %1 %2))]
-          (.add ts (object-array [e])))
+          (.add entities e))
 
         (map? vt)
-        (doseq [e (cd/exact-entities lmdb aid vt v)] (.add ts (object-array [e])))
+        (doseq [e (cd/exact-entities lmdb aid vt v)] (.add entities e))
 
         :else
         (let [key (b/indexable nil aid v vt c/g0)]
           (if (b/giant? key)
             (doseq [e (scan-giant-av lmdb i/list-range-keep key)]
-              (.add ts (object-array [e])))
+              (.add entities e))
             (visit-list* iter
-                         (fn [^ByteBuffer vb]
-                           (.add ts (object-array [(.getLong vb 0)])))
+                         (fn [^ByteBuffer vb] (.add entities (.getLong vb 0)))
                          key :avg vt true))))
-      (if (.isEmpty ts)
+      (if (.isEmpty entities)
         (.put seen v :no-result)
-        (do (.put seen v ts)
-            (.addAll out (r/prod-tuples (r/single-tuples tuple) ts)))))))
+        (do (.put seen v entities)
+            (append-postings out tuple entities))))))
 
 (defn val-eq-scan-e-bound*
   [lmdb rtx cur ^Collection out tuple aid v vt bound]

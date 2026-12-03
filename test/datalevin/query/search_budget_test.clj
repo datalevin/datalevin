@@ -4,6 +4,24 @@
             [datalevin.query.optimizer.plan-build :as build]
             [datalevin.query.plan :as plan]))
 
+(deftest frontier-preserves-directed-edge-order
+  (let [ids (zipmap (range 64) (range 64))
+        ;; The last representable edge and node both exercise the sign bit.
+        pairs (vec (concat (for [i (range 63)] [i (mod (inc i) 64)])
+                           [[63 0] [63 12]]))]
+    (doseq [edge-count [0 1 63 64 65]
+            node-ids [ids nil]
+            members [#{} #{0} #{63} #{0 1 2 63} (set (range 64))]]
+      (let [edges (mapv (fn [[s t]] (#'build/->SearchEdge s t s t [] nil))
+                        (subvec pairs 0 edge-count))
+            visit (#'build/frontier-reducer edges node-ids)
+            key   (when node-ids
+                    (datalevin.utl.DPKey/canonical (reduce bit-set 0 members)))
+            expected (filterv #(and (members (:source %))
+                                    (not (members (:target %)))) edges)]
+        (is (= expected (visit conj [] key members))
+            (pr-str [edge-count (boolean node-ids) members]))))))
+
 (deftest wide-layer-budget
   (let [layer (into (sorted-map) (for [i (range 128)] [i {:cost (- 200 (long i))}]))
         wide  (assoc layer 128 {:cost 0})]
@@ -58,3 +76,21 @@
     (let [vars (mapv #(symbol (str "?v" %)) (range 21))
           path (mapv (fn [from to] [from :edge/to to]) vars (rest vars))]
       (is (= #{[1 21]} (d/q (into [:find (first vars) (peek vars) :where] path) @conn))))))
+
+(deftest equally-priced-parallel-links-keep-the-later-link
+  (let [prefix (plan/->Plan [(plan/map->InitStep
+                               {:cols '[?earlier ?source] :strata '[#{?earlier} #{?source}]
+                                :out '[?earlier ?source]})]
+                            1 5 -1)
+        target (plan/->Plan [(plan/map->InitStep {:cols '[?target]})] 1 2 0)
+        link   (fn [a] {:type :_ref :attr a :tgt '?target})
+        ratios (doto (java.util.concurrent.ConcurrentHashMap.)
+                 (.put [:_ref :a] 2.0)
+                 (.put [:_ref :b] 2.0))]
+    (doseq [attrs [[:a :b] [:b :a]]]
+      (let [links (mapv link attrs)
+            edge (#'build/->SearchEdge '?source '?target 0 1 links nil)
+            choice (#'build/binary-plan nil {} {} {['?target] target} ratios
+                                        (java.util.IdentityHashMap.) prefix edge
+                                        '[?earlier ?source ?target])]
+        (is (= (peek links) (:link choice)))))))

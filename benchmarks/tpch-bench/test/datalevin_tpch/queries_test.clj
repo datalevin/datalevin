@@ -47,6 +47,30 @@
                (str "Q" n ": expected " expected ", got " actual))
            actual))))))
 
+(deftest q9-groups-profit-by-year-and-retains-equal-profit-lines
+  (doseq [native? [false true]]
+    (let [rows (check-fixture 9
+                 [["nation" ["n_nationkey INTEGER" "n_name TEXT"]
+                   [:nation/nationkey :nation/name] [[1 "FRANCE"]]]
+                  ["supplier" ["s_suppkey INTEGER" "s_nationkey INTEGER"]
+                   [:supplier/suppkey :supplier/nationkey] [[1 1]]]
+                  ["part" ["p_partkey INTEGER" "p_name TEXT"]
+                   [:part/partkey :part/name] [[1 "green part"]]]
+                  ["partsupp" ["ps_partkey INTEGER" "ps_suppkey INTEGER" "ps_supplycost REAL"]
+                   [:partsupp/partkey :partsupp/suppkey :partsupp/supplycost]
+                   [[1 1 5.0]]]
+                  ["orders" ["o_orderkey INTEGER" "o_orderdate TEXT"]
+                   [:orders/orderkey :orders/orderdate]
+                   [[1 "1995-01-01"] [2 "1995-12-31"] [3 "1996-01-01"]]]
+                  ["lineitem" ["l_orderkey INTEGER" "l_partkey INTEGER" "l_suppkey INTEGER"
+                               "l_quantity REAL" "l_extendedprice REAL" "l_discount REAL"]
+                   [:lineitem/orderkey :lineitem/partkey :lineitem/suppkey
+                    :lineitem/quantity :lineitem/extendedprice :lineitem/discount]
+                   [[1 1 1 2.0 100.0 0.1] [2 1 1 2.0 100.0 0.1]
+                    [3 1 1 2.0 100.0 0.1]]]]
+                 native?)]
+      (is (= [["FRANCE" 1996 80.0] ["FRANCE" 1995 160.0]] rows)))))
+
 (deftest q10-enriches-selected-customers-with-primary-key-proofs
   (with-open [conn (d/create-conn nil dt/schema
                                 {:background-sampling? false})]
@@ -236,6 +260,19 @@
       (loop [rows []]
         (if (.next rs)
           (recur (conj rows (mapv #(.getObject rs (int %)) (range 1 7)))) rows)))))
+
+(deftest q17-quantity-groups-retain-only-strict-matches
+  (let [tables [["part" ["p_partkey INTEGER" "p_brand TEXT" "p_container TEXT"]
+                 [:part/partkey :part/brand :part/container]
+                 [[1 "Brand#23" "MED BOX"] [2 "Brand#23" "MED BOX"]
+                  [3 "Brand#33" "MED BOX"] [4 "Brand#23" "MED BOX"]]]
+                ["lineitem" ["l_partkey INTEGER" "l_quantity REAL" "l_extendedprice REAL"]
+                 [:lineitem/partkey :lineitem/quantity :lineitem/extendedprice]
+                 [[1 1.0 70.0] [1 10.0 200.0] [1 10.0 200.0]
+                  [2 2.0 700.0] [2 18.0 200.0]
+                  [3 1.0 700.0] [3 19.0 200.0]
+                  [4 1.0 35.0] [4 1.0 35.0] [4 48.0 200.0]]]]]
+    (is (= [[20.0]] (check-fixture 17 tables true)))))
 
 (deftest q18-quantity-witnesses-having-and-ordering
   (doseq [orders [[]

@@ -50,7 +50,9 @@
   256)
 
 (def ^:private pure-functions
-  '#{+ - * / inc dec = == not= < <= > >=})
+  '#{+ - * / inc dec = == not= < <= > >= and or})
+
+(def ^:private total-comparisons '#{= not= < <= > >=})
 
 (def ^:private value-types
   #{:db.type/long :db.type/double :db.type/float :db.type/string
@@ -76,6 +78,16 @@
   ;; Specialization changes parsed arguments while source metadata can retain
   ;; the original input symbols. Nested arithmetic remains inside Constants.
   (mapv #(if (instance? Constant %) (:value %) (:symbol %)) (:args clause)))
+
+(defn- total-row-program?
+  "The ordinary row-program check has already admitted the operands. Avoid
+  ordered speculation for calls that can fail while a group is incomplete."
+  [clauses]
+  (letfn [(total-call? [[f & args]]
+            (and (or (#{'and 'or} f) (and (total-comparisons f) (seq args)))
+                 (every? #(or (not (list? %)) (total-call? %)) args)))]
+    (every? #(total-call? (cons (get-in % [:fn :symbol]) (expression-arguments %)))
+            clauses)))
 
 (defn- row-program
   [clauses columns context]
@@ -260,7 +272,7 @@
                                    parsed-q (:columns program) entity)]
               (let [small?  (small-group-domain?
                               parsed-q fields database schema)
-                    ordered (when-not small?
+                    ordered (when (and (not small?) (total-row-program? clauses))
                               (ordered-plan/plan
                                 parsed-q fields database schema size))]
                 (when (or small? ordered)
@@ -341,6 +353,20 @@
                            (not (lmdb/writing? (.-lmdb ^Store store))))
                   (plan-scan context database store anchor size))))))))))
 
+(defn- project-row!
+  [^objects operations ^objects row]
+  (let [n (alength operations)]
+    (loop [i 0]
+      (if (= i n)
+        true
+        (let [[index call] (aget operations i)
+              value (call row)]
+          (if (nil? index)
+            (when value (recur (inc i)))
+            (when-not (nil? value)
+              (aset row (int index) value)
+              (recur (inc i)))))))))
+
 (defn- reduce-range
   [{:keys [database aids scan-columns columns input-columns input-values
            aggregate-columns aggregate-operations operations
@@ -350,8 +376,7 @@
   (let [accumulator (GroupedAggregate. aggregate-columns aggregate-operations)
         row         (object-array (count columns))
         input-count (long-array 1)
-        operations  (object-array operations)
-        n           (alength operations)]
+        operations  (object-array operations)]
     (dotimes [i (count input-values)]
       (aset row (aget ^ints input-columns i) (nth input-values i)))
     (when (binding [scan/*selective-materialization?*
@@ -359,18 +384,9 @@
             (scan/fold-entity-rows
               (.-lmdb ^Store (.-store ^DB database)) aids scan-columns row
               (fn [^objects row]
-                (loop [i 0]
-                  (if (= i n)
-                    (do (.add accumulator row)
-                        (aset input-count 0 (unchecked-inc (aget input-count 0)))
-                        nil)
-                    (let [[index call] (aget operations i)
-                          value        (call row)]
-                      (if (nil? index)
-                        (when value (recur (inc i)))
-                        (when-not (nil? value)
-                          (aset row (int index) value)
-                          (recur (inc i))))))))
+                (when (project-row! operations row)
+                  (.add accumulator row)
+                  (aset input-count 0 (unchecked-inc (aget input-count 0)))))
               parallel/check! schema-revision (boolean entity-value?)
               string-cache-capacities entity-range))
       {:accumulator accumulator :input-tuples (aget input-count 0)})))
@@ -378,7 +394,7 @@
 (defn- reduce-ordered-range
   [{:keys [database aids scan-columns columns aggregate-columns
            aggregate-operations schema-revision entity-value? materialization
-           string-cache-capacities]}
+           operations string-cache-capacities]}
    {:keys [entity-range lower upper]} keep-group?]
   (let [rows (FastList.)
         accumulator
@@ -387,12 +403,17 @@
           (reify Consumer
             (accept [_ row]
               (when (or (nil? keep-group?) (keep-group? row))
-                (.add rows (vec (aclone ^objects row)))))))]
+                          (.add rows (vec (aclone ^objects row)))))))
+        consume (if (seq operations)
+                  (let [program (object-array operations)]
+                    (fn [row]
+                      (when (project-row! program row) (.add accumulator row))))
+                  #(.add accumulator %))]
     (when (binding [scan/*selective-materialization?*
                     (= :selective (:mode materialization))]
             (scan/fold-entity-rows
               (.-lmdb ^Store (.-store ^DB database)) aids scan-columns
-              (object-array (count columns)) #(.add accumulator %)
+              (object-array (count columns)) consume
               parallel/check! schema-revision (boolean entity-value?)
               string-cache-capacities entity-range))
       (.finish accumulator)
@@ -400,7 +421,8 @@
        :group-count (.groupCount accumulator)})))
 
 (defn- execute-ordered
-  [context {:keys [database summary ordered-aggregation schema-revision]
+  [context {:keys [database summary ordered-aggregation schema-revision
+                   program-clauses program-columns]
             :as   plan}]
   (let [lmdb         (.-lmdb ^Store (.-store ^DB database))
         participants (parallel-plan/participants
@@ -409,6 +431,12 @@
         parsed       (:parsed-q context)
         keep-group?  (aggregate/compile-having
                        (:qhaving parsed) (parser/find-elements (:qfind parsed)))
+        run-range    (if (seq program-clauses)
+                       (fn [entity-range]
+                         (let [program (row-program program-clauses program-columns context)]
+                           (reduce-ordered-range (assoc plan :operations (:operations program))
+                                                 entity-range keep-group?)))
+                       #(reduce-ordered-range plan % keep-group?))
         rtx          (i/get-rtx lmdb)]
     (try
       ;; Check before decoding partition keys, not only before projecting rows.
@@ -418,7 +446,7 @@
                           lmdb ordered-aggregation participants)]
           (let [partials (parallel/map-read
                            lmdb (parallel/snapshot-id rtx)
-                           #(reduce-ordered-range plan % keep-group?) ranges)
+                           run-range ranges)
                 ;; A worker may see a newer commit. Discard every partial and
                 ;; retry serially under the coordinator's still-pinned snapshot.
                 partials (if (and (seq partials) (every? some? partials))
