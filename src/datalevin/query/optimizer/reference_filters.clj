@@ -26,23 +26,25 @@
     :db.type/float :db.type/double :db.type/bigint :db.type/bigdec
     :db.type/instant :db.type/uuid :db.type/keyword :db.type/symbol})
 
+(defn safe-check?
+  "Whether this native value and predicate can be evaluated during planning."
+  [props {:keys [pred range-pred? constant-pred?]}]
+  (let [t (:db/valueType props)]
+    (and (contains? native-types t)
+         (or (nil? pred) constant-pred?
+             (and range-pred? (contains? #{:db.type/string :db.type/long :db.type/ref
+                                           :db.type/float :db.type/double :db.type/bigint
+                                           :db.type/bigdec :db.type/instant :db.type/uuid} t))))))
+
 (defn- safe-merge?
   [schema step scalar?]
   (and (= :merge (p/step-type step))
-       (every?
-         (fn [[attr {:keys [pred range-pred? constant-pred?]}]]
-           (let [props (schema attr)]
-             (and (contains? native-types (:db/valueType props))
-                  (or (not scalar?)
-                      (not= :db.cardinality/many (:db/cardinality props)))
-                  (or (nil? pred) constant-pred?
-                      (and range-pred?
-                           (contains?
-                             #{:db.type/string :db.type/long :db.type/ref
-                               :db.type/float :db.type/double :db.type/bigint
-                               :db.type/bigdec :db.type/instant :db.type/uuid}
-                             (:db/valueType props)))))))
-         (:attrs-v step))))
+       (every? (fn [[attr opts]]
+                 (let [props (schema attr)]
+                   (and (safe-check? props opts)
+                        (or (not scalar?)
+                            (not= :db.cardinality/many (:db/cardinality props))))))
+               (:attrs-v step))))
 
 (defn- filter-only?
   [schema step]

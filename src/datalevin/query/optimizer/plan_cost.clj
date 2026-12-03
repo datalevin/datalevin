@@ -93,6 +93,15 @@
       range       (range-count db attr range mcount)
       :else       (db/-count db [nil attr nil] mcount))))
 
+(defn point-scan-value
+  "Return the single value imposed by an index scan, when known."
+  [{:keys [val range pred]}]
+  (if (some? val)
+    val
+    (when (and (nil? pred) (vector? range) (= 1 (count range)))
+      (let [[lo hi] (first range)]
+        (when (and (= lo hi) (= :closed (first lo))) (second lo))))))
+
 (defn adjusted-scan-ratio
   ^double
   [^long input-size ^long output-size]

@@ -275,13 +275,29 @@
   (assoc candidate ::key-sources
          (reduce append-key-sources (key-sources previous) (:steps candidate))))
 
-(defrecord ^:private SampleDiscount [source ratio guarded])
+(defrecord ^:private RatioEvidence [source ratio guarded previous])
+
+(defn- record-ratio!
+  "Keep observed fanouts for displaced producers of the same directional edge.
+  The latest observation still supplies the fallback for unfamiliar sources."
+  [^ConcurrentHashMap ratios k plan index ratio guarded]
+  (let [source (get (key-sources plan) index)
+        old    (.get ratios k)
+        prior  (when (instance? RatioEvidence old)
+                 (if (and (:source old) (not= source (:source old)))
+                   (assoc (:previous old) (:source old) (:ratio old))
+                   (:previous old)))]
+    (.put ratios k (->RatioEvidence source ratio guarded prior))))
 
 (defn- reusable-link-ratio [entry plan index]
-  (if (instance? SampleDiscount entry)
-    (if (and (:source entry) (= (:source entry) (get (key-sources plan) index)))
-      (:ratio entry)
-      (:guarded entry))
+  (if (instance? RatioEvidence entry)
+    (let [{:keys [source ratio guarded previous]} entry]
+      (if (or guarded previous)
+        (let [producer (get (key-sources plan) index)]
+          (if (and producer (= source producer))
+            ratio
+            (get previous producer (or guarded ratio))))
+        ratio))
     entry))
 
 (defn- link-ratio-key
@@ -316,16 +332,14 @@
               ratio   (if (and (some? hits) (pos? n))
                         (sampled-link-ratio n hits mean matching-degree)
                         guarded)]
-          (.put ratios ratio-key
-                (if (< ratio guarded)
-                  (->SampleDiscount (get (key-sources prev-plan) index) ratio guarded)
-                  ratio))
+          (record-ratio! ratios ratio-key prev-plan index ratio
+                         (when (< ratio guarded) guarded))
           (* (double prev-size) ratio))
 
         (< 0 rsize)
         (let [^long size (count-init-follows db result attr index)
               ratio      (/ size rsize)]
-          (.put ratios ratio-key ratio)
+          (record-ratio! ratios ratio-key prev-plan index ratio nil)
           size)
 
         :else
@@ -342,7 +356,8 @@
         prev-steps              (:steps prev-plan)
         last-step               (peek prev-steps)
         bound-idx               (find-index (:bound-var link) (:cols last-step))
-        ratio-key               [:or-join (:bound-var link) (:tgt link)]
+        ratio-key               [:or-join (:bound-var link) (:tgt link)
+                                 (:tgt-attr link) (:clause link)]
         {:keys [result sample]} last-step
         ^long ssize             (if sample (.size ^List sample) 0)
         ^long rsize             (if result (.size ^List result) 0)]
@@ -353,22 +368,21 @@
                                                 sample link bound-idx)
               ratio      (max (double (/ size ssize))
                               ^double c/magic-or-join-ratio)]
-          (.put ratios ratio-key ratio)
+          (record-ratio! ratios ratio-key prev-plan bound-idx ratio nil)
           (* ^long prev-size ratio))
 
         (< 0 rsize)
         (let [^long size (count-or-join-follows db sources rules build-cache
                                                 result link bound-idx)
               ratio      (/ size rsize)]
-          (.put ratios ratio-key ratio)
+          (record-ratio! ratios ratio-key prev-plan bound-idx ratio nil)
           size)
 
-        (.containsKey ratios ratio-key)
-        (* ^long prev-size ^double (.get ratios ratio-key))
-
         :else
-        (do (.put ratios ratio-key c/magic-or-join-ratio)
-            (* ^long prev-size ^double c/magic-or-join-ratio))))))
+        (if-some [entry (.get ratios ratio-key)]
+          (* ^long prev-size (double (reusable-link-ratio entry prev-plan bound-idx)))
+          (do (.put ratios ratio-key c/magic-or-join-ratio)
+              (* ^long prev-size ^double c/magic-or-join-ratio)))))))
 
 (defn estimate-join-size
   [db sources rules link-e link ratios build-cache prev-plan index

@@ -20,12 +20,14 @@
    [datalevin.query.optimizer.existence :as existence]
    [datalevin.query.optimizer.existence-placement :as placement]
    [datalevin.query.optimizer.terminal-probe :as probe]
+   [datalevin.query.optimizer.predicate-probe :as predicate-probe]
    [datalevin.query.optimizer.fanout-probe :as fanout]
    [datalevin.query.optimizer.graph :as qog]
    [datalevin.query.optimizer.plan-build.deferred :as deferred]
    [datalevin.query.optimizer.plan-build.filters :as filters]
    [datalevin.query.optimizer.plan-build.join :as join]
    [datalevin.query.optimizer.plan-build.scan :as scan]
+   [datalevin.query.optimizer.plan-build.siblings :as siblings]
    [datalevin.query.plan :as qplan]
    [datalevin.query.plan-cache :as pc]
    [datalevin.query.predicate :as qpred]
@@ -415,7 +417,10 @@
                                            (nil? entity-order))
                                   (probe/rival-finish db incumbent (vals (.get tables n-1))))]
                    (trace-finish tables n-1 node-ids rival)
-                   incumbent))))))))))
+                   (or (when (and (empty? groups) (nil? entity-order))
+                         (siblings/prefer-filtered-sibling
+                           db sources rules base-plans ratios build-cache incumbent))
+                       incumbent)))))))))))
 
 (def ^:private connected-components qog/connected-components)
 
@@ -447,8 +452,10 @@
         (mapv #(->> %
                     (deferred/order-local-filter-alternative db)
                     (deferred/order-reference-filter-alternative db)) alternatives)]
-    {:plans    (mapv #(join/annotate-reusable-sip-domains
-                        db (vec (:plan %))) alternatives)
+    {:plans    (mapv #(->> (vec (:plan %))
+                           (predicate-probe/select-target db)
+                           (join/annotate-reusable-sip-domains db))
+                     alternatives)
      :deferred deferred
      :attribute-group-planning
      (not-empty (mapv :attribute-group-planning

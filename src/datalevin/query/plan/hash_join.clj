@@ -288,6 +288,36 @@
                  (tgt-steps merge-index) bm join-attr))
         tgt-steps))))
 
+(defn- indexed-sip-init
+  "Fetch the original [entity value] initialization via a scalar reference.
+  Each entity belongs to at most one posting among the distinct bitmap keys."
+  [database init attr keys]
+  (let [key-rows (FastList.)]
+    (doseq [k keys] (.add key-rows (object-array [k])))
+    (let [matches (db/-val-eq-scan-e-list database key-rows 0 attr)
+          entities (FastList. (.size ^List matches))]
+      (doseq [^objects tuple matches]
+        (.add entities (object-array [(aget tuple 1)])))
+      (assoc init :result
+             (db/-eav-scan-v-list database entities 0 [[(:attr init) {:skip? false}]])))))
+
+(defn- sip-target-relation
+  [database steps bitmap attr ^List input step-type execute-steps]
+  (let [steps (apply-sip-to-tgt-steps steps bitmap attr step-type)
+        init (first steps)
+        steps (if (and (:predicate-probe init)
+                       (not (db/pending-tx-cache? database))
+                       (< (.size input) (long c/hash-join-min-input-size))
+                       (<= (b/bitmap64-cardinality bitmap) (long c/hash-join-max-probe-keys)))
+                (let [domain {:keys (b/bitmap64->longs bitmap)
+                              :domain-size (b/bitmap64-cardinality bitmap)}
+                      target {:attr attr :initial-rows (:mcount init)}]
+                  (if (:reason (hash-probe-cost database target domain))
+                    steps
+                    (assoc steps 0 (indexed-sip-init database init attr (:keys domain)))))
+                steps)]
+    (execute-steps nil database steps)))
+
 (defn sip-execute-pipe
   "Execute hash join with SIP (Sideways Information Passing) optimization.
    Called when SIP is determined to be beneficial."
@@ -298,8 +328,7 @@
         bm          (build-sip-bitmap input col-idx)
         cardinality (b/bitmap64-cardinality bm)]
     (when (pos? cardinality)
-      (let [modified-tgt-steps (apply-sip-to-tgt-steps tgt-steps bm join-attr step-type)
-            tgt-rel            (execute-steps nil db modified-tgt-steps)]
+      (let [tgt-rel (sip-target-relation db tgt-steps bm join-attr input step-type execute-steps)]
         (hash-join-execute-into in-cols tgt-rel input sink)))))
 
 (defn sip-hash-join-execute
@@ -311,9 +340,8 @@
           bm          (build-sip-bitmap input col-idx)
           cardinality (b/bitmap64-cardinality bm)]
       (if (pos? cardinality)
-        (let [modified-tgt-steps (apply-sip-to-tgt-steps tgt-steps bm join-attr step-type)
-              tgt-rel            (execute-steps nil db modified-tgt-steps)
-              out                (FastList. cardinality)]
+        (let [tgt-rel (sip-target-relation db tgt-steps bm join-attr input step-type execute-steps)
+              out     (FastList. cardinality)]
           (hash-join-execute-into in-cols tgt-rel input out)
           out)
         (FastList.)))))

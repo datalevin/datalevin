@@ -95,4 +95,16 @@
       (is (= 10000 (estimate (extension (base '?other :a/key)))))
       (is (= 10000 (estimate (extension (base '?a :other/key)))))
       (is (= 10000 (estimate (plan/map->Plan
-                               {:steps [(plan/map->IdentityStep {:cols ['?a '?k]})]})))))))
+                               {:steps [(plan/map->IdentityStep {:cols ['?a '?k]})]}))))
+      (testing "another alias cannot displace the first alias's observation"
+        (let [other (base '?other :a/key)
+              full (ArrayList. [(object-array [2 10])])
+              present (estimate (assoc-in other [:steps 0 :sample] full))]
+          (is (> present direct))
+          (is (= direct (estimate (extension sampled-base))))
+          (is (= present (estimate (extension other))))
+          ;; An exact zero fanout is also specific to the alias that produced it.
+          (let [missing (ArrayList. [(object-array [3 20])])]
+            (is (zero? (estimate (assoc-in other [:steps 0 :result] missing))))
+            (is (zero? (estimate (extension other))))
+            (is (= direct (estimate (extension sampled-base))))))))))

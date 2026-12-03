@@ -13,7 +13,7 @@
             [datalevin.db :as db]
             [datalevin.interface :as i]
             [datalevin.query.optimizer.estimates :refer [estimate-link-cost]]
-            [datalevin.query.optimizer.plan-cost :refer [estimate-scan-v-cost]]
+            [datalevin.query.optimizer.plan-cost :refer [estimate-scan-v-cost point-scan-value]]
             [datalevin.query.plan :as plan]
             [datalevin.timeout :as timeout]
             [datalevin.util :as u])
@@ -38,13 +38,6 @@
 (defn- reverse-link? [step index]
   (and (= :link (plan/step-type step)) (= :_ref (:type step))
        (= index (:index step)) (nil? (:fidx step)) (symbol? (:var step))))
-
-(defn- point-value [{:keys [val range pred]}]
-  (if (some? val)
-    val
-    (when (and (nil? pred) (vector? range) (= 1 (count range)))
-      (let [[lo hi] (first range)]
-        (when (and (= lo hi) (= :closed (first lo))) (second lo))))))
 
 (defn- ranked-entity
   "Read one (attribute, value) rank. A missing rank makes the walk abstain."
@@ -96,7 +89,7 @@
                                        (not= winner-inputs (set (:in (first (:steps stage))))))
                                 stage best))
                             nil finals)
-              point (point-value root)]
+              point (point-scan-value root)]
           ;; An indexed terminal expansion in the rival is exposed to the same
           ;; uncertainty. Price only a rival whose last step follows a forward ref.
           (when (and rival (#{:identity :merge} (plan/step-type (first (:steps rival))))

@@ -499,6 +499,7 @@
                                               "link")
          (cond
            (:sip-domain-id this) " with reusable-domain SIP"
+           (:predicate-probe (first tgt-steps)) " with SIP (indexed target eligible after predicate probing)"
            (hash-join/late-sip? link (long in-size) (long tgt-size)) " with SIP"
            :else nil)
          ".")))
