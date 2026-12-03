@@ -51,12 +51,14 @@
             tuple->persistent-vector]]
    [datalevin.query.execute.rewrite :as rewrite]
    [datalevin.query.optimizer.aggregate :as aggregate-plan]
+   [datalevin.query.optimizer.count-anchor :as count-anchor]
    [datalevin.query.optimizer.terminal-probe :as probe]
    [datalevin.query.optimizer.live-projection :as live-projection]
    [datalevin.query.optimizer.ordered-minimum :as minimum-plan]
    [datalevin.query.optimizer.or-branches :as or-branches]
    [datalevin.query.optimizer.existence :as existence]
    [datalevin.query.plan :as qplan]
+   [datalevin.query.plan.count :as plan-count]
    [datalevin.query.resolve :as qresolve]
    [datalevin.query.resolve.witness :as witness]
    [datalevin.relation :as r]
@@ -1475,14 +1477,14 @@
             timeout/*deadline* (timeout/effective-deadline (:qtimeout parsed-q))]
     (let [udf-db (first (filter db/-searchable? inputs))]
       (binding [built-ins/*udf-db* udf-db]
-        (let [{:keys [plan sources late-clauses rels result-set]
+        (let [{:keys [plan graph sources late-clauses rels result-set]
                :as   context}
               (plan-context* parsed-q inputs)
               component-plans
               (vec
                 (for [[src components] plan
                       plans            components]
-                  [(sources src) (vec (mapcat :steps plans)) plans]))]
+                  [(sources src) (vec (mapcat :steps plans)) plans (get graph src)]))]
           (cond
             (= result-set #{}) 0
 
@@ -1519,9 +1521,11 @@
               (fn [^long total ^long component-count]
                 (Math/multiplyExact total component-count))
               1
-              (for [[source steps stages] component-plans]
+              (for [[source steps stages nodes] component-plans]
                 (let [estimates (into {}
                                       (map (fn [{:keys [steps size cost]}]
                                              [(:out (peek steps)) {:size size :cost cost}]))
                                       stages)]
-                  (qplan/count-steps source steps estimates))))))))))
+                  (if-let [anchor (count-anchor/choose-plan source nodes steps estimates)]
+                    (plan-count/execute-anchored source anchor qplan/step-execute)
+                    (qplan/count-steps source steps estimates)))))))))))

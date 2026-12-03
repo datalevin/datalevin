@@ -30,7 +30,7 @@
   (:import
    [datalevin.db DB]
    [datalevin.storage Store]
-   [java.util Collections List Random]
+   [java.util Arrays Collections List Random]
    [java.util.concurrent ThreadLocalRandom]
    [org.eclipse.collections.impl.list.mutable FastList]))
 
@@ -136,49 +136,85 @@
        (not (contains? materialized-vars var))
        (or pred range)))
 
+(defn- scan-local-scalar?
+  [schema materialized-vars clause]
+  (when-let [props (get schema (:attr clause))]
+    (and (not= :db.cardinality/many (:db/cardinality props))
+         (predicate-only-clause? materialized-vars clause))))
+
 (def ^:dynamic *root-sample-target*
   "Stop filtering a sampled root once this many rows survive; nil reads all."
   256)
 
 (def ^:private root-sample-batch 64)
 
+(defn- stratified-ranks
+  "One random posting rank per interval. Rotate the intervals so every rank
+  has the same inclusion probability even when their lengths differ."
+  ^longs [^long n ^long k]
+  (let [^Random rng (if-some [seed u/*reservoir-sampling-seed*]
+                      (Random. (long seed))
+                      (ThreadLocalRandom/current))
+        ranks (long-array k)
+        width (quot n k)
+        extra (rem n k)]
+    (loop [j 0 lo (- (.nextLong rng n) n)]
+      (when (< j k)
+        (let [hi (+ lo width (if (< j extra) 1 0))
+              rank (.nextLong rng lo hi)]
+          (aset-long ranks j (if (neg? rank) (+ rank n) rank))
+          (recur (inc j) hi))))
+    (doto ranks Arrays/sort)))
+
+(defn- sample-point-rows
+  [store init value ^long k]
+  (let [n (long (or (:mcount init) 0))]
+    (when (< 0 k n)
+      (let [rows  (FastList. (int k))
+            bound [:closed value]]
+        (i/ave-tuples store rows (:attr init) [[bound bound]] nil
+                      (< 1 (count (:vars init))) (stratified-ranks n k))
+        (when (= k (.size ^List (pipe/remove-end-scan rows))) rows)))))
+
+(defn- sparse-reverse-links?
+  [db links ^long population]
+  ;; Even if every distinct reference lands inside this point restriction,
+  ;; the fact cannot cover all its dimension keys.
+  (every? (fn [{:keys [type attr]}]
+            (and (= :_ref type) (not (:db/noindex ((db/-schema db) attr)))
+                 (< 0 (long (db/-cardinality db attr)) population)))
+          links))
+
 (defn- dimension-point-sample
-  "Within a single AVE value the index orders entities by ID. Draw one key
-  per rank interval so a narrow run of referenced IDs gets represented."
-  [^DB db {:keys [links bound free]} step]
-  (when-let [v (point-scan-value step)]
-    (when (and *root-sample-target* (seq links) (every? #(= :_ref (:type %)) links)
-               (empty? bound)
-               (every? #(or (= (:attr step) (:attr %)) (not (or (:range %) (:pred %)))) free))
-      (let [store (.-store db)
-            n     (long (i/av-size store (:attr step) v))
-            k     (min (long *root-sample-target*) (long c/init-exec-size-threshold))
-            ^Random rng (if-some [seed u/*reservoir-sampling-seed*]
-                          (Random. (long seed))
-                          (ThreadLocalRandom/current))]
-        (when (< 0 k n)
-          (let [ranks (long-array k)
-                width (quot n k)
-                extra (rem n k)
-                out   (FastList. (int k))]
-            (loop [j 0 lo 0]
-              (when (< j k)
-                (let [hi (+ lo width (if (< j extra) 1 0))]
-                  (aset-long ranks j (.nextLong rng lo hi))
-                  (recur (inc j) hi))))
-            (i/ave-tuples store out (:attr step) (:range step) nil
-                          (< 1 (count (:vars step))) ranks)
-            (when (= k (.size ^List (pipe/remove-end-scan out))) out)))))))
+  "A single AVE value orders dimension entities by ID. Sample across that
+  order when the entity feeds reverse lookups and the merge only projects
+  scalar attributes. Missing projections use ordinary survivor sampling."
+  [^DB db links init step]
+  (when (and step *root-sample-target* (not (:know-e? init)) (seq links))
+    (let [value (point-scan-value init)
+          store (.-store db)]
+      (when (and (some? value) (instance? Store store)
+                 (every? (fn [[a opts]]
+                           (and (nil? (:pred opts))
+                                (not= :db.cardinality/many (:db/cardinality ((db/-schema db) a)))))
+                         (:attrs-v step))
+                 (sparse-reverse-links? db links (long (or (:mcount init) 0))))
+        (let [k (min (long *root-sample-target*) (long c/init-exec-size-threshold))]
+          (when-let [rows (sample-point-rows store init value k)]
+            (let [^List projected (-sample step db rows)]
+              (when (= k (.size projected))
+                [(assoc init :sample rows) (assoc step :sample projected)]))))))))
 
 (defn- merge-sample
   "Filter sampled roots in random order. With a survivor target, stop after
   the batch that reaches it and keep only the inspected prefix as input, so
   the observed yield stays an unbiased ratio over the rows actually read."
-  [step db ^List input]
-  (let [target *root-sample-target*
-        n      (.size input)]
+  [init step db]
+  (let [target      *root-sample-target*
+        ^List input (:sample init)
+        n           (.size input)]
     (if (or (nil? target) (<= n (long target)))
-      (assoc step :sample (-sample step db input))
+      [init (assoc step :sample (-sample step db input))]
       (let [rows (FastList. input)
             _    (Collections/shuffle
                    rows (if-some [seed u/*reservoir-sampling-seed*]
@@ -187,24 +223,43 @@
             out  (FastList.)]
         (loop [i 0]
           (if (or (>= i n) (>= (.size out) (long target)))
-            (assoc step :sample out ::inspected (FastList. (.subList rows 0 i)))
+            [(assoc init :sample (FastList. (.subList rows 0 i)))
+             (assoc step :sample out)]
             (let [j (min n (+ i (long root-sample-batch)))]
               (.addAll out ^List (-sample step db (FastList. (.subList rows i j))))
               (recur j))))))))
 
-(defn- finish-merge-sample
-  [[init step :as steps]]
-  (if-some [inspected (::inspected step)]
-    [(assoc init :sample inspected) (dissoc step ::inspected)]
-    steps))
+(defn- sample-base-steps
+  [[init step :as steps] db {:keys [links mcount]}]
+  (if (<= (long mcount) (long c/init-exec-size-threshold))
+    (let [rows (qplan/step-execute init db nil)]
+      (cond-> (assoc-in steps [0 :result] rows)
+        (and step rows) (assoc-in [1 :result] (qplan/step-execute step db rows))))
+    (or (dimension-point-sample db links init step)
+        (let [rows (-sample init db nil)
+              initial (cond-> (assoc init :sample rows)
+                        ;; The init predicate has already filtered its sample.
+                        (and (:pred init) (nil? step))
+                        (assoc :sample-input-size
+                               (if (or (:range init) (some? (:val init)))
+                                 (min (long mcount) (long c/init-exec-size-threshold))
+                                 (.size ^List (-sample (assoc init :pred nil) db nil)))))]
+          (if (and step rows)
+            (merge-sample initial step db)
+            (assoc steps 0 initial))))))
 
 (defn- init-steps
   [db e node single? sample? materialized-vars]
-  (let [{:keys [bound free mpath mcount]}            node
+  (let [{:keys [bound free mpath]}                   node
         {:keys [attr var val range pred] :as clause} (get-in node mpath)
 
+        ;; Multi-entity base plans still need their output columns for sampling.
+        scalar-schema (when (and single? db) (db/-schema db))
         know-e? (int? e)
-        no-var? (or (not var) (qu/placeholder? var))
+        no-var? (or (not var)
+                    (qu/placeholder? var)
+                    (and (not know-e?)
+                         (scan-local-scalar? scalar-schema materialized-vars clause)))
         pred    (if (and know-e? var)
                   (add-back-range var clause)
                   pred)
@@ -225,22 +280,7 @@
                                             [e]
                                             [e #{attr var}])
                                   :strata [(set vars)]
-                                  :seen-or-joins #{})))
-
-               (and (not single?) sample?)
-               (#(if (< ^long c/init-exec-size-threshold ^long mcount)
-                   (cond-> (assoc % :sample (or (dimension-point-sample db node %)
-                                                (-sample % db nil)))
-                     (and pred (= 1 (+ (count bound) (count free))))
-                     ;; Init sampling already applies its predicate. Retain
-                     ;; the input count so that yield is not lost when the
-                     ;; node has only this one attribute.
-                     (assoc :sample-input-size
-                            (if (or range (some? val))
-                              (min (long mcount)
-                                   (long c/init-exec-size-threshold))
-                              (.size ^List (-sample (assoc % :pred nil) db nil)))))
-                   (assoc % :result (qplan/step-execute % db nil)))))]
+                                  :seen-or-joins #{}))))]
     (cond-> [init]
       (< 1 (+ (count bound) (count free)))
       (conj
@@ -261,7 +301,11 @@
               vars    (mapv attr-var all)
               ;; A constant or placeholder in one clause must not suppress a
               ;; variable from another clause on the same attribute.
-              skips   (mapv #(or (= % '_) (qu/placeholder? %)) vars)
+              skips   (mapv (fn [v clause]
+                              (or (= v '_)
+                                  (qu/placeholder? v)
+                                  (scan-local-scalar? scalar-schema materialized-vars clause)))
+                            vars all)
               pred-options
               (mapv (fn [v clause]
                       (cond-> (merge-pred-options v clause)
@@ -277,15 +321,9 @@
                                             (when-not skip? #{a v})))
                                      (remove nil?))
                                    attrs vars skips))
-              strata       (conj (:strata init) (set vars))
-              ires         (:result init)
-              isp          (:sample init)
-              step         (qplan/->MergeScanStep
-                             0 attrs-v vars [e] [e] cols strata #{} nil nil)]
-          (cond-> step
-            ires (assoc :result (qplan/step-execute step db ires))
-            isp  (merge-sample db isp))))
-      true finish-merge-sample)))
+              strata       (conj (:strata init) (set vars))]
+          (qplan/->MergeScanStep 0 attrs-v vars [e] [e] cols strata #{} nil nil)))
+      (and (not single?) sample?) (sample-base-steps db node))))
 
 (defn ^:no-doc initialization-step
   "Emit the existing native initialization for one complete fixed attribute.

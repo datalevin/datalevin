@@ -422,22 +422,29 @@
   ([] (relation! {} (doto (FastList.) (.add (make-array Object 0)))))
   ([rel1] rel1)
   ([rel1 rel2]
-   (let [attrs1 (keys (:attrs rel1))
-         attrs2 (keys (:attrs rel2))
-         idxs1  (int-array (->Eduction (map (:attrs rel1)) attrs1))
-         idxs2  (int-array (->Eduction (map (:attrs rel2)) attrs2))]
-     (relation!
-       (zipmap (u/concatv attrs1 attrs2) (range))
-       (let [tuples1 ^List (:tuples rel1)
-             tuples2 ^List (:tuples rel2)
-             l1      (.size tuples1)
-             l2      (.size tuples2)
-             acc     (FastList. (* l1 l2))]
-         (dotimes [i l1]
-           (dotimes [j l2]
-             (.add acc (join-tuples (.get tuples1 i) idxs1
-                                    (.get tuples2 j) idxs2))))
-         acc)))))
+   (let [attrs1  (keys (:attrs rel1))
+         attrs2  (keys (:attrs rel2))
+         idxs1   (int-array (->Eduction (map (:attrs rel1)) attrs1))
+         idxs2   (int-array (->Eduction (map (:attrs rel2)) attrs2))
+         ^List tuples1 (:tuples rel1)
+         ^List tuples2 (:tuples rel2)
+         l1      (.size tuples1)
+         l2      (.size tuples2)
+         acc     (FastList. (* l1 l2))]
+     (dotimes [i l1]
+       (dotimes [j l2]
+         (.add acc (join-tuples (.get tuples1 i) idxs1
+                                (.get tuples2 j) idxs2))))
+     (let [result (relation! (zipmap (u/concatv attrs1 attrs2) (range)) acc)]
+       ;; A disjoint scalar binding adds one column set per row.
+       (cond-> result
+         (and (= 1 l2) (::unique-keys (meta rel1))
+              (not-any? (:attrs rel2) attrs1))
+         (with-unique-keys-from rel1)
+
+         (and (= 1 l1) (::unique-keys (meta rel2))
+              (not-any? (:attrs rel1) attrs2))
+         (with-unique-keys-from rel2))))))
 
 (defn vertical-tuples [coll] (u/map-fl #(object-array [%]) coll))
 

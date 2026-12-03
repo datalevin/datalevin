@@ -5,7 +5,8 @@
             [datalevin.query.optimizer.plan-build.scan :as scan]
             [datalevin.query.optimizer.range :as range]
             [datalevin.query.optimizer.reference-filters :as filters]
-            [datalevin.query.plan :as p])
+            [datalevin.query.plan :as p]
+            [datalevin.util :as u])
   (:import [java.util IdentityHashMap]
            [java.util.concurrent ConcurrentHashMap]))
 
@@ -57,6 +58,39 @@
         (is (< 57 (expand {:size 16 :steps [init]})))
         (is (< 57 (expand (sampled-root 2 dimension))))
         (is (< 57 (expand (sampled-root 4 {:links [{:type :ref}]}))))))))
+
+(deftest sample-point-dimension-across-posting-ranks
+  (with-open [conn (d/create-conn nil {:bucket {:db/valueType :db.type/boolean}
+                                       :dense  {:db/valueType :db.type/long}
+                                       :sparse {:db/valueType :db.type/long}
+                                       :edge   {:db/valueType :db.type/ref}
+                                       :self   {:db/valueType :db.type/ref}})]
+    (d/transact! conn (for [id (range 1 2049)]
+                        (cond-> {:db/id id :bucket false :dense id :self id :edge 1}
+                          (zero? (mod id 4)) (assoc :sparse id))))
+    (let [steps (fn [attr ref-attr]
+                  (:steps
+                    (scan/base-plan
+                      @conn {'?e {:links [{:type :_ref :attr ref-attr}]
+                                  :mpath [:bound 0] :mcount 2048
+                                  :bound [{:attr :bucket :val false :count 2048}]
+                                  :free [{:attr attr :var '?v}]}} '?e)))]
+      (doseq [seed [41 9733]]
+        (binding [u/*reservoir-sampling-seed* seed]
+          (let [[init projected] (steps :dense :edge)
+                ids (mapv #(aget ^objects % 0) (:sample init))]
+            (is (= 256 (count ids) (count (:sample projected))))
+            ;; An interval is eight ranks wide. Consecutive draws can be
+            ;; at most fifteen ranks apart, including across the wrap.
+            (is (every? #(<= 1 % 15)
+                        (map - (conj (subvec ids 1) (+ 2048 (first ids))) ids))))
+          ;; A reference covering the whole dimension keeps the shuffled sample.
+          (let [[init] (steps :dense :self)]
+            (is (not (apply < (map #(aget ^objects % 0) (:sample init))))))
+          (let [[init projected] (steps :sparse :edge)]
+            (is (> (count (:sample init)) 256))
+            (is (every? #(zero? (mod (aget ^objects % 0) 4)) (:sample projected)))
+            (is (pos? (count (:sample projected))))))))))
 
 (deftest disjoint-range-filters-can-be-sampled
   (let [props {:db/valueType :db.type/long}

@@ -20,6 +20,7 @@
   (:import
    [datalevin.utl QueryKey$KeyAccumulator QueryKey$KeyMap]
    [java.util BitSet List]
+   [java.util.concurrent Callable ExecutorService Future]
    [org.eclipse.collections.impl.list.mutable FastList]
    [org.eclipse.collections.impl.map.mutable.primitive LongLongHashMap]))
 
@@ -39,12 +40,12 @@
     counts))
 
 (defn- dense-counts
-  ^LongLongHashMap [^List rows]
+  ^LongLongHashMap [^List rows ^long index]
   (let [counts (LongLongHashMap.)
         n (if rows (.size rows) 0)]
     (dotimes [i n]
       (when (zero? (bit-and i 4095)) (timeout/assert-time-left))
-      (.addToValue counts (long (aget ^objects (.get rows i) 1)) 1))
+      (.addToValue counts (long (aget ^objects (.get rows i) index)) 1))
     counts))
 
 (defn- prepare-posting
@@ -53,7 +54,7 @@
     (let [postings (db/-init-tuples-list
                      database attr [[[:closed c/v0] [:closed c/vmax]]] nil true)
           rows (when postings (db/-eav-scan-v-list database postings 0 attrs-v))]
-      (assoc branch :prepared? true :counts (dense-counts rows)))
+      (assoc branch :prepared? true :counts (dense-counts rows 1)))
     (assoc branch :prepared? true)))
 
 (defn- start-branch
@@ -202,3 +203,39 @@
     (if (= :hash-postings (:access branch))
       (execute-hash-postings database prefix branch execute-steps step-execute-pipe)
       (execute-factored database plan execute-steps step-execute-pipe))))
+
+(defn- anchored-multiplicity
+  ^long [^objects row ^ints indexes ^objects counts ^longs matches]
+  (loop [i 0]
+    (if (< i (alength counts))
+      (let [key (long (aget row (aget indexes i)))
+            n (.get ^LongLongHashMap (aget counts i) key)]
+        (if (zero? n)
+          0
+          (do (aset matches i n)
+              (recur (inc i)))))
+      (areduce matches j product 1 (Math/multiplyExact (long product) (aget matches j))))))
+
+(defn execute-anchored
+  "Build independent branch counts and weight each anchor tuple by its matches."
+  ^long [database {:keys [steps branches]} step-execute]
+  (let [bindings (get-thread-bindings)
+        scan     (fn [steps] (reduce #(step-execute %2 database %1) nil steps))
+        jobs     (into [#(scan steps)]
+                       (map (fn [{:keys [steps index]}]
+                              #(dense-counts (scan steps) index)))
+                       branches)
+        results  (.invokeAll ^ExecutorService (pipeline/get-pipe-thread-pool)
+                            (mapv (fn [job] ^Callable #(with-bindings bindings (job))) jobs))
+        ^List rows (.get ^Future (first results))
+        counts   (object-array (map #(.get ^Future %) (rest results)))
+        indexes  (int-array (map :anchor-index branches))
+        matches  (long-array (alength counts))
+        n        (long (if rows (.size rows) 0))]
+    (loop [i 0 total 0]
+      (if (< i n)
+        (do
+          (when (zero? (bit-and i 4095)) (timeout/assert-time-left))
+          (recur (inc i) (Math/addExact total (anchored-multiplicity
+                                               (.get rows i) indexes counts matches))))
+        total))))

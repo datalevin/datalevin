@@ -901,21 +901,19 @@ consider the following cases.
 
 #### Forward references `:ref`
 
-If there is a reference attribute in the clauses that connects these two classes
-of entities e.g. `[?e :a/ref ?f]`, forward reference method will be considered.
-The forward `:ref` method takes the list of `f?` in the left relation, then
-merge scan values of `?f` entities.
+Given `[?e :a/ref ?f]`, a forward reference supplies the target entity ID
+`?f` directly. The engine can then merge scan the attributes needed from
+those entities.
 
 #### Reverse references `:_ref`
 
-Reverse reference method has an extra step, it starts with `?f` in left relation
-and scan `:ave` index to obtain corresponding list of `?e`.
+Starting from `?f`, the reverse reference looks up `(:a/ref, ?f)` in the
+AVE index to find each entity `?e` that points to it.
 
 #### Value equality join `:val-eq`
 
-The third case is the value equality case, where `e` and `f` are linked due to
-unification of attribute values, then `:ave` index is scanned to find the
-target's entity IDs.
+When `?e` and `?f` share an attribute value, the engine can look up that
+value under the target attribute in the AVE index to find matching entity IDs.
 
 The above two methods are essentially nested loop joins using `AVE` index. They
 scan for a list of entity IDs, and other attribute values then need to be merge
@@ -1136,14 +1134,13 @@ comparing an indexed link with its hash-join alternative.
 
 ### Direct counting for result size estimation (new)
 
-As mentioned, the main advantage of our system is having more accurate
-result size estimation. Instead of relying on statistics based estimations
-using histograms and the like, we count elements directly, because counts in our
-list based triple storage are cheap to obtain. As our B+tree KV storage maintains
-order statistics on the branch nodes, the range count operations have O(log n)
-time complexity. Compared with statistics based estimation, counting is simple,
-direct, and transactionally maintained. Because a zero count is also used as a
-correctness decision, it receives the additional verification described below.
+The same AVE index answers two planning questions. Counting the entries in
+an attribute range gives the number of rows available to a base scan before
+residual predicates. Counting the postings for one attribute and one bound
+value gives the exact fanout for that key. The B+tree maintains subtree
+counts during writes, so range counts take O(log n) time. During join
+planning, the individual posting counts are exact for the keys examined.
+The uncertainty comes from how well those keys represent the join input.
 
 For an `or-join` link sample, the planner resolves the `or-join` relation but
 does not materialize the final AVE join just to measure its size. It sums the
@@ -1242,8 +1239,8 @@ cases where that evidence can miss expensive work.
   posting count by the root population and the first fanout. All eight must
   clear the cost threshold, including the probe allowance, to switch orders.
   A missing match or a failed check keeps the incumbent. The query shares a
-  single probe budget across branches. The local runtime option
-  `:terminal-join-probe?` defaults to true.
+  single probe budget of at most 33 index operations across branches.
+  The local runtime option `:terminal-join-probe?` defaults to true.
 * **Two expansions from the same parent.** Two child relations can share a
   parent and a second join key. A single popular parent can generate many
   candidate pairs before the second equality filters them. For an eligible
@@ -1276,14 +1273,20 @@ use explicit membership checks. Both paths enforce the same prerequisites.
 
 Parallel links from the same source in the same prefix have identical
 recency. The planner compares their costs, then estimated sizes, and keeps
-the later link on a full tie. It can also price a hash join without merging
+the later link on a full tie. If a prefix already costs more than the best
+candidate for the same extended search key, the planner skips pricing its
+extension. Extending a prefix adds nonnegative cost. An equal-cost prefix
+still gets considered because it can produce a smaller result.
+
+The planner can also price a hash join without merging
 the column layouts when the cost at the narrowest possible output (the input
 width) equals the cost at the widest (the sum of both widths).
 
 For a component with `n` nodes, once the number of orders in a layer exceeds
-the smaller of `n × (n − 1)` and `plan-search-max`, the planner keeps the lowest-cost order per
-set of joined nodes. If more than 128 remain, the next layer starts from
-the 32 cheapest. Regular indexed, hash and semi-join choices get physical
+the smaller of `n × (n − 1)` and `plan-search-max`, the planner keeps the
+lowest-cost order per set of joined nodes. If more than 128 remain after
+this check, the next layer starts from the 32 cheapest.
+Regular indexed, hash and semi-join choices get physical
 steps and key provenance after this selection. If a pruned search has no
 legal completion, the planner retries without the 128-to-32 reduction.
 

@@ -1,7 +1,17 @@
 (ns datalevin.query.verified-witness-test
   (:require [clojure.test :refer [deftest is testing]]
             [datalevin.core :as d]
-            [datalevin.query.aggregate :as agg]))
+            [datalevin.query.aggregate :as agg]
+            [datalevin.relation :as r]))
+
+(deftest cartesian-product-preserves-keys-across-singleton-bindings
+  (let [rows (r/with-unique-key (r/relation! {'?id 0} (r/vertical-tuples [1 2])) ['?id])
+        relation #(r/relation! {%1 0} (r/vertical-tuples %2))
+        scalar (relation '?value [:value])]
+    (is (r/unique-on? (r/prod-rel rows scalar) ['?id]))
+    (is (r/unique-on? (r/prod-rel scalar rows) ['?id]))
+    (is (not (r/unique-on? (r/prod-rel rows (relation '?value [:a :b])) ['?id])))
+    (is (not (r/unique-on? (r/prod-rel rows (relation '?id [3])) ['?id])))))
 
 (deftest retained-integer-witness-proves-aggregate-input-distinct
   (let [q    '[:find ?group (sum ?value) (count ?value)
