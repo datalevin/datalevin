@@ -14,6 +14,7 @@
    [datalevin.constants :as c]
    [datalevin.db :as db]
    [datalevin.query.optimizer.estimates :refer [estimate-round]]
+   [datalevin.query.optimizer.posting-sample :as posting]
    [datalevin.query.optimizer.plan-cost :refer [estimate-scan-v-cost]]
    [datalevin.query.plan :as p]
    [datalevin.util :as u])
@@ -28,11 +29,11 @@
 
 (defn safe-check?
   "Whether this native value and predicate can be evaluated during planning."
-  [props {:keys [pred range-pred? constant-pred?]}]
+  [props {:keys [pred range-pred? disjoint-range-pred? constant-pred?]}]
   (let [t (:db/valueType props)]
     (and (contains? native-types t)
          (or (nil? pred) constant-pred?
-             (and range-pred? (contains? #{:db.type/string :db.type/long :db.type/ref
+             (and (or range-pred? disjoint-range-pred?) (contains? #{:db.type/string :db.type/long :db.type/ref
                                            :db.type/float :db.type/double :db.type/bigint
                                            :db.type/bigdec :db.type/instant :db.type/uuid} t))))))
 
@@ -70,8 +71,8 @@
       indices)))
 
 (defn- prefix-sample
-  "Reuse the initialization sample and follow only nonexpanding scalar lookups.
-  Duplicate rows retain their original weight. No joins or user code are run."
+  "Follow scalar lookups and sample reverse postings by rank. Bound each
+  expansion before materializing it and preserve the weight of repeated keys."
   [db schema trace end]
   (let [steps       (vec (mapcat :steps (subvec trace 0 end)))
         initial     (first steps)
@@ -79,12 +80,14 @@
     (when (and (= :init (p/step-type initial))
                input
                (pos? (.size input))
-               (every? #(safe-merge? schema % true) (next steps)))
+               (every? #(or (safe-merge? schema % true) (= :link (p/step-type %))) (next steps)))
       (let [n      (min 128 (.size input))
             cohort (FastList. (int n))]
         (doseq [index (u/reservoir-sampling (.size input) n)]
           (.add cohort (.get input (int index))))
-        (reduce #(p/step-sample %2 db %1) cohort (next steps))))))
+        (first (reduce (fn [sample step]
+                         (or (posting/sample-step db schema sample step 128) (reduced nil)))
+                       [cohort 1.0] (next steps)))))))
 
 (defn- add-entities
   [entities added]

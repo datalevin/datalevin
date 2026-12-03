@@ -101,3 +101,45 @@
       (is (= #{} (d/q '[:find ?source ?target :in $ [?target ...]
                          :where [?source :edge/to ?target]]
                        @conn [10N]))))))
+
+(deftest correlated-bound-postings-use-the-cheaper-key
+  (with-open [conn (d/create-conn nil {:stock/item {:db/valueType :db.type/ref}
+                                     :stock/warehouse {:db/valueType :db.type/ref}
+                                     :stock/period {:db/valueType :db.type/long}}
+                                  {:background-sampling? false})]
+    (d/transact! conn
+      (into [{:db/id 1 :stock/item 100 :stock/warehouse 200 :stock/period -1}
+             {:db/id 2 :stock/item 100 :stock/warehouse 200 :stock/period -1}
+             {:db/id 3 :stock/item 101 :stock/warehouse 200 :stock/period -1}
+             {:db/id 4 :stock/item 100 :stock/warehouse 200 :stock/period -2}]
+            (for [i (range 400)]
+              {:db/id (+ 1000 i) :stock/item 100 :stock/warehouse (+ 300 i)
+               :stock/period -2})))
+    (let [query '[:find ?label ?stock
+                  :in $ [[?item ?warehouse ?period ?label]]
+                  :where [?stock :stock/item ?item]
+                  [?stock :stock/warehouse ?warehouse]
+                  [?stock :stock/period ?period]]
+          inputs (mapv #(vector 100 200 -1 %) (range 256))
+          expected (set (for [label (range 256) stock [1 2]] [label stock]))]
+      (is (= expected (d/q query @conn inputs)))
+      (let [explain (d/explain {:run? true} query @conn inputs)
+            stage (first (:input-bound-eav-groups explain))]
+        (is (= expected (:result explain)))
+        (is (= {:strategy :bound-posting-hash :bound '?period
+                :distinct-keys 1 :postings 3 :input-tuples 256 :output-tuples 512}
+               (select-keys stage [:strategy :bound :distinct-keys :postings
+                                   :input-tuples :output-tuples]))))
+      (testing "small expansions retain the ordinary bound scan"
+        (let [explain (d/explain {:run? true} query @conn (subvec inputs 0 1))]
+          (is (= #{[0 1] [0 2]} (:result explain)))
+          (is (= :bound-ave (get-in explain [:input-bound-eav-groups 0 :strategy])))))
+      (testing "the chosen key may have no postings"
+        (let [missing (mapv #(assoc % 2 -3) inputs)
+              explain (d/explain {:run? true} query @conn missing)]
+          (is (empty? (:result explain)))
+          (is (= 0 (get-in explain [:input-bound-eav-groups 0 :postings])))))
+      (testing "pending writes retain their merged view"
+        (let [pending (d/db-with @conn [[:db/add 3 :stock/item 100]])]
+          (is (= (into expected (map #(vector % 3)) (range 256))
+                 (d/q query pending inputs))))))))

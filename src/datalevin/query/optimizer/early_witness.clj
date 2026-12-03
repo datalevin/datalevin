@@ -13,7 +13,6 @@
             [datalevin.db :as db]
             [datalevin.interface :as i]
             [datalevin.parser :as dp]
-            [datalevin.pipe :as pipe]
             [datalevin.query-util :as qu]
             [datalevin.query.optimizer.estimates
              :refer [estimate-hash-join-cost estimate-link-cost estimate-round]]
@@ -23,16 +22,13 @@
             [datalevin.query.plan.columns :refer [column-var]]
             [datalevin.query.plan.pipeline :as pipeline]
             [datalevin.storage :as storage]
-            [datalevin.timeout :as timeout]
-            [datalevin.util :as u])
+            [datalevin.query.optimizer.posting-sample :as sampling])
   (:import [datalevin.parser Pattern PlainSymbol Predicate Variable]
            [datalevin.storage Store]
-           [java.util Arrays List]
-           [org.eclipse.collections.impl.list.mutable FastList]))
+           [java.util List]))
 
 (def ^:dynamic *enabled?* true)
 
-(def ^:private ^:const sample-limit 256)
 (def ^:private ^:const min-sample-rows 16)
 (def ^:private ^:const min-cost-saving 0.15)
 
@@ -106,77 +102,6 @@
              (:seen-or-joins input) shifted)
            :key-indices [key-idx])))
 
-(defn- sample-postings [store attr value ranks]
-  (let [out (FastList.) bound [:closed value]]
-    (i/ave-tuples store out attr [[bound bound]] nil false ranks)
-    (pipe/remove-end-scan out)))
-
-(defn- initial-sample [store step]
-  (when (and (= :init (qplan/step-type step)) (not (:know-e? step))
-             (some? (:val step)) (= 1 (count (:cols step))))
-    (let [n (long (i/av-size store (:attr step) (:val step)))
-          k (min n sample-limit)]
-      (when (pos? k)
-        (let [^List rows (sample-postings store (:attr step) (:val step)
-                                         (u/reservoir-sampling n k))]
-          (when (= k (.size rows))
-            [rows (/ (double n) k)]))))))
-
-(defn- reverse-sample
-  "Sample uniformly from the postings of the current cohort. Count each
-  posting list first so a heavy key never expands the planning sample."
-  [store step ^List input ^double weight]
-  (let [{:keys [attr index]} step
-        index (int index)
-        n (.size input)
-        ends (long-array n)]
-    (loop [i 0 total 0]
-      (if (< i n)
-        (let [_ (timeout/assert-time-left)
-              key (aget ^objects (.get input i) index)
-              next-total (+ total (long (i/av-size store attr key)))]
-          (aset-long ends i next-total)
-          (recur (inc i) next-total))
-        (let [k (min total sample-limit)
-              ranks (u/reservoir-sampling total k)
-              out (FastList. (int k))]
-          (loop [i 0 from 0]
-            (when (< from k)
-              (let [lo (if (zero? i) 0 (aget ends (dec i)))
-                    hi (aget ends i)
-                    to (long (loop [j from]
-                               (if (and (< j k) (< (aget ranks j) hi))
-                                 (recur (inc j))
-                                 j)))]
-                (when (< from to)
-                  (let [^objects row (.get input i)
-                        local (long-array (map #(- (aget ranks (int %)) lo)
-                                               (range from to)))]
-                    (doseq [^objects match (sample-postings store attr (aget row index) local)]
-                      (let [width (alength row)
-                            joined (Arrays/copyOf row (inc width))]
-                        (aset joined width (aget match 0))
-                        (.add out joined)))))
-                (recur (inc i) to))))
-          (when (and (pos? k) (= k (.size out)))
-            [out (* weight (/ (double total) k))]))))))
-
-(defn- sample-step [database schema [rows weight] step]
-  (case (qplan/step-type step)
-    :link (when (and (#{:_ref :val-eq} (:type step)) (symbol? (:var step))
-                     (nil? (:fidx step))
-                     (#{:db.type/ref :db.type/long}
-                       (get-in schema [(:attr step) :db/valueType])))
-            (reverse-sample (:store database) step rows (double weight)))
-    :merge (when (every? (fn [[attr opts]]
-                           (or (:skip? opts)
-                               (not= :db.cardinality/many
-                                     (get-in schema [attr :db/cardinality]))))
-                         (:attrs-v step))
-             [(qplan/step-execute (assoc step :result nil) database rows) weight])
-    :identity [rows weight]
-    nil))
-
 (defn- indexed-work [store steps check-keys key-index [^List rows weight]]
   (when (and (some? key-index) (pos? (.size rows))
              (or (= 1.0 (double weight)) (<= min-sample-rows (.size rows))))
@@ -208,11 +133,11 @@
                      Long/MAX_VALUE
                      (* (long (.availableProcessors (Runtime/getRuntime)))
                         (long (i/cardinality store (ffirst (:attrs-v lookup))))))]
-    (loop [i 0 sample (initial-sample store root) work {}]
+    (loop [i 0 sample (sampling/initial-sample store root sampling/sample-limit) work {}]
       (if (and sample (< i (count prefix)))
         (let [physical (:steps (nth prefix i))
               sample (reduce (fn [sample step]
-                               (or (sample-step database schema sample step)
+                               (or (sampling/sample-step database schema sample step sampling/sample-limit)
                                    (reduced nil)))
                              sample (if (zero? i) (next physical) physical))]
           (if sample

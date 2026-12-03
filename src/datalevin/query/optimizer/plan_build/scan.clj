@@ -113,7 +113,8 @@
   [v clause]
   (let [pred (add-back-range v clause)]
     (cond-> {:pred pred}
-      (and pred (simple-range-pred? clause)) (assoc :range-pred? true))))
+      (and pred (simple-range-pred? clause)) (assoc :range-pred? true)
+      (and (nil? (:pred clause)) (next (:range clause))) (assoc :disjoint-range-pred? true))))
 
 (defn- attrs-vec
   [attrs pred-options skips fidxs]
@@ -135,7 +136,7 @@
 
 (def ^:dynamic *root-sample-target*
   "Stop filtering a sampled root once this many rows survive; nil reads all."
-  nil)
+  256)
 
 (def ^:private root-sample-batch 64)
 
@@ -381,7 +382,7 @@
                       options    (if attr-options
                                    (select-keys
                                      attr-options
-                                     [:pred :range-pred?
+                                      [:pred :range-pred? :disjoint-range-pred?
                                       :predicate-only?])
                                    {:pred nil})
                       predicate? (boolean (:predicate-only? options))]
@@ -460,57 +461,53 @@
   (when (set? col)
     (some #(when (keyword? %) %) col)))
 
-(defn merge-scan-cost
-  "Count the work of merge-scan-step without building its predicates, sorted
-  columns or operator. Elided EAV checks still contribute to the existing cost
-  model, and predicate-only variables still contribute to its logical width."
-  [input-cols new-steps size]
-  (let [[init merge]  new-steps
-        [_ first-var] (:vars init)
-        columns       (:cols (peek new-steps))
-        initial-pred? (or (:pred init) (some identity (:range init))
-                          (some? (:val init)))
-        initial?      (or initial-pred? (nil? first-var))
-        checks        (filter (comp :skip? second) (:attrs-v merge))
-        attrs-v       (remove (comp :skip? second) (:attrs-v merge))]
-    (loop [columns (next columns)
-           vars    (long
-                     (if (and initial? first-var
-                              (some? (find-index
-                                       first-var (:cols (peek new-steps)))))
-                       1
-                       0))
-           preds   (long
-                     (+ (count (filter
-                                 (fn [[_ {:keys [pred range-pred?]}]]
-                                   (and pred (not range-pred?)))
-                                 checks))
-                        (if (and initial-pred?
-                                 (or (some? (:val init))
-                                     (not (simple-range-pred? init))))
-                          1
-                          0)))
-           fidxs   (long 0)]
-      (if-let [col (first columns)]
+(defrecord ^:private MergeCostLayout [variables initial-vars predicates])
+
+(defn merge-cost-layout
+  "Describe the target-side work shared by all prefixes that can join this scan."
+  [steps]
+  (let [[init merge]    steps
+        [_ first-var]   (:vars init)
+        columns         (:cols (peek steps))
+        initial-pred?   (or (:pred init) (some identity (:range init))
+                            (some? (:val init)))
+        initial-vars    (if (and initial-pred? first-var
+                                 (some? (find-index first-var columns))) 1 0)
+        costly?         (fn [opts] (and (:pred opts) (not (:range-pred? opts))))
+        checks          (filter (comp :skip? second) (:attrs-v merge))
+        attrs-v         (remove (comp :skip? second) (:attrs-v merge))
+        initial-preds   (+ (count (filter (comp costly? second) checks))
+                           (if (and initial-pred?
+                                    (or (some? (:val init))
+                                        (not (simple-range-pred? init))))
+                             1 0))]
+    (loop [remaining (next columns) variables [] predicates (long initial-preds)]
+      (if-let [col (first remaining)]
         (let [v (col-var col)]
           (if (and initial-pred? (= v first-var))
-            (recur (next columns) vars preds fidxs)
+            (recur (next remaining) variables predicates)
             (let [a       (col-attr col)
-                  options (or (some (fn [[attr options]]
-                                      (when (and (= a attr)
-                                                 (:pred options))
-                                        options)) attrs-v)
-                              (some (fn [[attr options]]
-                                      (when (= a attr) options))
-                                    attrs-v))
-                  bound?  (some? (find-index v input-cols))]
-              (recur (next columns)
-                     (if bound? vars (inc vars))
-                     (if (and (:pred options)
-                              (not (:range-pred? options)))
-                       (inc preds) preds)
-                     (if bound? (inc fidxs) fidxs)))))
-        (estimate-scan-v-cost (long size) vars preds fidxs)))))
+                  ;; The first predicate on this attribute supplies its cost.
+                  options (some (fn [[attr opts]]
+                                  (when (and (= a attr) (:pred opts)) opts))
+                                attrs-v)]
+              (recur (next remaining) (conj variables v)
+                     (if (costly? options) (inc predicates) predicates)))))
+        (->MergeCostLayout variables initial-vars predicates)))))
+
+(defn prepared-merge-scan-cost
+  "Price a prepared scan using the columns already bound by this prefix."
+  [input-cols ^MergeCostLayout layout size]
+  (let [variables (.-variables layout)
+        bound     (long (reduce (fn [^long n v]
+                                  (if (some? (find-index v input-cols)) (inc n) n))
+                                0 variables))]
+    (estimate-scan-v-cost (long size)
+                          (- (+ (long (.-initial-vars layout)) (count variables)) bound)
+                          (long (.-predicates layout)) bound)))
+
+(defn merge-scan-cost [input-cols steps size]
+  (prepared-merge-scan-cost input-cols (merge-cost-layout steps) size))
 
 (defn attribute-group-plan
   [{:keys [steps cost size recency]} new-key

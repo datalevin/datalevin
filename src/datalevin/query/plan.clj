@@ -324,6 +324,17 @@
          (if (identical? type :_ref) "reverse reference" "equal values")
          " of " attr ".")))
 
+(defrecord ProjectDistinctStep [in out in-cols cols variables]
+  IStep
+  (-type [_] :project-distinct)
+  (-execute [_ _ input]
+    (:tuples (r/project-distinct (r/relation! (cols->attrs in-cols) input) variables)))
+  (-execute-pipe [this db source sink]
+    (let [rows (FastList.)]
+      (p/drain-to source rows)
+      (p/add-batch sink (-execute this db rows))))
+  (-explain [_ _] (str "Project distinct " variables " before indexed lookup.")))
+
 (defrecord IdentityStep [in out cols strata seen-or-joins]
 
   IStep
@@ -800,7 +811,25 @@
   "Execute a component plan and count its output without retaining the final
   tuples. This is intended for offline exact-cardinality measurements."
   [db steps]
-  (pipeline/count-steps db (executable-steps steps) step-execute-pipe))
+  (let [steps (executable-steps steps)
+        n     (count steps)
+        {:keys [prefix] :as posting-plan}
+        (terminal/posting-count-plan db steps -type)]
+    (cond
+      posting-plan
+      (pipeline/reduce-step-batches
+        db prefix c/query-pipe-batch-size
+        (fn [total rows] (terminal/count-posting-batch db posting-plan total rows))
+        0 step-execute-pipe)
+
+      (and (< 1 n) (instance? HashJoinStep (peek steps)) (not (pipeline/writing? db)))
+      (let [total (volatile! 0)]
+        (pipeline/execute-into
+          db steps n (hash-join/->HashJoinCountSink total) false step-execute-pipe)
+        @total)
+
+      :else
+      (pipeline/count-steps db steps step-execute-pipe))))
 
 (defn step-attrs
   "Return the relation attributes produced by the final step in `steps`."

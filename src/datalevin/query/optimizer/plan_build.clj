@@ -220,6 +220,8 @@
             best))
         nil links))))
 
+(defrecord ^:private PendingExtension [cost size previous source output choice])
+
 (defn- plans
   [db sources rules nodes node-ids incoming-link-counts required-vars pairs
    base-plans groups predecessors prev-plans ratios build-cache]
@@ -245,36 +247,26 @@
                                  (.append ^DPKey prev-key (int new-id))
                                  (conj prev-key new-e))
                       cur-plan (plans plan-key)
-                      new-plan
-                      ;; Extensions add nonnegative cost. Keep equal-cost
-                      ;; prefixes: a zero-cost extension can win on size.
-                      (when (or (nil? cur-plan)
-                                (<= (long (:cost prev-plan))
-                                    (long (:cost cur-plan))))
-                        (let [new-key (if node-ids
-                                        (conj (:out (peek (:steps prev-plan)))
-                                              new-e)
-                                        plan-key)]
-                          (if-let [group (get groups new-e)]
-                            (scan/attribute-group-plan prev-plan new-key group)
-                            (binary-plan
-                              db sources rules nodes incoming-link-counts
-                              required-vars base-plans ratios build-cache
-                              prev-plan link-e new-e new-key))))]
-                  (if (and new-plan
-                           (or (nil? cur-plan)
-                               (identical?
-                                 new-plan
-                                 (compare-plans cur-plan new-plan))))
-                    (assoc! plans plan-key
-                            (join/inherit-key-sources
-                              prev-plan
-                              (materialize-join-choice
-                                db prev-plan link-e
-                                (if node-ids
-                                  (conj (:out (peek (:steps prev-plan))) new-e)
-                                  plan-key)
-                                new-plan)))
+                      ;; Extensions add nonnegative cost. Keep equal costs:
+                      ;; a zero-cost extension can still win on size.
+                      eligible? (or (nil? cur-plan)
+                                    (<= (long (:cost prev-plan)) (long (:cost cur-plan))))]
+                  (if eligible?
+                    (let [output (if node-ids
+                                   (conj (:out (peek (:steps prev-plan))) new-e)
+                                   plan-key)
+                          choice (if-let [group (get groups new-e)]
+                                   (scan/attribute-group-plan prev-plan output group)
+                                   (binary-plan
+                                     db sources rules nodes incoming-link-counts
+                                     required-vars base-plans ratios build-cache
+                                     prev-plan link-e new-e output))]
+                      (if (and choice (or (nil? cur-plan)
+                                          (identical? choice (compare-plans cur-plan choice))))
+                        (assoc! plans plan-key
+                                (->PendingExtension (:cost choice) (:size choice)
+                                                    prev-plan link-e output choice))
+                        plans))
                     plans))
                 plans))
             plans pairs)))
@@ -321,12 +313,7 @@
     (reduce-kv
       (fn [m k ps]
         (assoc! m (if node-ids (DPKey/canonical (long k)) k)
-                (-> (peek (apply min-key (fn [p] (:cost (peek p))) ps))
-                    (update :steps (fn [ss]
-                                     (if (= 1 (count ss))
-                                       [(update (first ss) :out set)]
-                                       [(first ss)
-                                        (update (peek ss) :out set)]))))))
+                (peek (apply min-key (fn [p] (:cost (peek p))) ps))))
       (transient {})
       (group-by (fn [p]
                   (if node-ids
@@ -341,18 +328,41 @@
     (into (empty plans) (take 32 (sort-by (comp :cost val) plans)))
     plans))
 
+(defn- finish-layer
+  "Apply both existing reductions to costed extensions before building their
+  steps. The next layer needs layout and key provenance only for survivors."
+  [db layer node-ids order-limit budget?]
+  (let [shrink?  (< (long order-limit) (count layer))
+        reduced  (if shrink? (shrink-space layer node-ids) layer)
+        kept     (if budget? (limit-wide-layer reduced) reduced)
+        plans    (update-vals
+                   kept
+                   (fn [^PendingExtension entry]
+                     (let [prev (.-previous entry)
+                           plan (join/inherit-key-sources
+                                  prev (materialize-join-choice
+                                         db prev (.-source entry) (.-output entry)
+                                         (.-choice entry)))]
+                       (if shrink?
+                         (update plan :steps
+                                 (fn [ss]
+                                   (if (= 1 (count ss))
+                                     [(update (first ss) :out set)]
+                                     [(first ss) (update (peek ss) :out set)])))
+                         plan))))]
+    [plans (not (identical? kept reduced))]))
+
 (defn- plan-tables
   "Return nil when a previously pruned search runs out of prefixes."
-  [n initial-plans next-layer budget?]
+  [n initial-plans next-layer]
   (let [tables (doto (FastList. (int n)) (.add initial-plans))]
     (loop [depth 1 pruned? false]
       (if (= depth n)
         tables
-        (let [layer (next-layer (.getLast tables))]
+        (let [[layer cut?] (next-layer (.getLast tables))]
           (when-not (and pruned? (empty? layer))
-            (let [kept (if budget? (limit-wide-layer layer) layer)]
-              (.add tables kept)
-              (recur (inc depth) (or pruned? (not (identical? kept layer)))))))))))
+            (.add tables layer)
+            (recur (inc depth) (or pruned? cut?))))))))
 
 (defn- dp-table-key
   [table node-ids entities]
@@ -438,6 +448,7 @@
                  pairs         (if node-ids
                                  (dp-pairs raw-pairs node-ids)
                                  raw-pairs)
+                 targets       (join/prepare-join-targets base-plans)
                  predecessors  (when (seq entity-order)
                                  (into {}
                                        (map-indexed
@@ -463,11 +474,10 @@
                      next-layer  (fn [previous]
                                    (let [layer (plans db sources rules nodes node-ids
                                                       incoming-link-counts required-vars pairs
-                                                      base-plans groups predecessors previous
+                                                      targets groups predecessors previous
                                                       ratios build-cache)]
-                                     (if (< pn (count layer))
-                                       (shrink-space layer node-ids) layer)))
-                     tables      (plan-tables n initial-plans next-layer budget?)]
+                                     (finish-layer db layer node-ids pn budget?)))
+                     tables      (plan-tables n initial-plans next-layer)]
                  (cond
                    ;; Directed links and prerequisites can leave a cheap prefix
                    ;; without a legal completion. Retry with fresh search evidence.
@@ -523,6 +533,9 @@
                       (filter :attribute-group-planning alternatives)))}))
 
 (defn- strip-step-result
+  "Plan entries survive writes. An executable result belongs to its read view,
+   and each sampled step can hold a list of tuple arrays. Keep its cardinality
+   for costing. Consumers needing actual keys can sample the current DB."
   [step]
   (let [sample-size (when (instance? List (:sample step))
                       (.size ^List (:sample step)))

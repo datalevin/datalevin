@@ -11,6 +11,9 @@
 ### Improved
 - [Planner] Jeffrey smoothing for samples and guard sampled fanout reuse by
   provenance, improving query robustness.
+- [Planner] earlier stopping for base sampling.
+- [Planner] add count plans for counting queries.
+- [Planner] reduce plan enumeration cost.
 
 ## 1.2.11 (2026-11-20)
 

@@ -15,11 +15,14 @@
    [datalevin.constants :as c]
    [datalevin.db :as db]
    [datalevin.interface :refer [av-size]]
+   [datalevin.join :as j]
    [datalevin.query-util :as qu]
    [datalevin.query.optimizer.estimates
-    :refer [cap-output-count materialize-pattern-with-cost
+    :refer [cap-output-count estimate-hash-join-cost estimate-link-cost
+            materialize-pattern-with-cost
             materialized-output-cost projected-pattern-materialization-cost
             relation-size]]
+   [datalevin.query.optimizer.plan-cost :refer [estimate-scan-v-cost]]
    [datalevin.query.optimizer.rewrite
     :refer [clause-source-symbol collection-input-plugin-threshold
             find-var-symbols or-join-var? pattern-form pattern-var-symbol
@@ -27,12 +30,15 @@
    [datalevin.query.plan :as qplan]
    [datalevin.query.resolve :as qresolve]
    [datalevin.relation :as r]
+   [datalevin.timeout :as timeout]
    [datalevin.util :as u])
   (:import
    [java.util List]
    [datalevin.db DB]
    [datalevin.parser Constant Pattern]
-   [org.eclipse.collections.impl.list.mutable FastList]))
+   [datalevin.storage Store]
+   [org.eclipse.collections.impl.list.mutable FastList]
+   [org.eclipse.collections.impl.map.mutable.primitive LongIntHashMap]))
 
 (def ^:private ^:const ^long collection-input-materialize-threshold
   100000)
@@ -210,10 +216,6 @@
   [context bound?]
   (first (materializable-bound-patterns context bound?)))
 
-(defn- materializable-input-bound-pattern
-  [context]
-  (materializable-bound-pattern context small-bound-relation?))
-
 (defn- cost-materializable-bound-pattern
   [context]
   (materializable-bound-pattern context bound-relation?))
@@ -266,9 +268,10 @@
             (recur (next remaining) (conj rejected entity-sym))))))))
 
 (defn- input-bound-scan-group
-  [context]
-  (let [candidates (vec (materializable-bound-patterns
-                         context small-bound-relation?))]
+  ([context]
+   (input-bound-scan-group
+     context (vec (materializable-bound-patterns context small-bound-relation?))))
+  ([context candidates]
     (or (input-bound-eav-group context candidates)
         (some
           (fn [{:keys [source attr entity-sym value-sym value-bound?]
@@ -291,6 +294,14 @@
                                  (:tuples rel))))
               [candidate]))
           candidates))))
+
+(defn- replace-bound-patterns
+  [context input output candidates]
+  (let [clause-idxs (into #{} (map :clause-idx) candidates)]
+    (-> context
+        (update :rels (fn [rels] (mapv #(if (identical? % input) output %) rels)))
+        (update-in [:parsed-q :qwhere] #(u/remove-idxs clause-idxs %))
+        (update-in [:parsed-q :qorig-where] #(u/remove-idxs clause-idxs %)))))
 
 (defn- bound-scan-strategy
   [candidates]
@@ -332,7 +343,6 @@
                                  candidates))
         enriched     (cond-> (r/relation! attrs tuples)
                        single? (r/with-unique-keys-from rel))
-        clause-idxs  (into #{} (map :clause-idx) candidates)
         stage        {:strategy      (bound-scan-strategy candidates)
                       :source        source-sym
                       :entity        entity-sym
@@ -341,16 +351,130 @@
                       :patterns      (mapv :pattern candidates)
                       :input-tuples  (.size input)
                       :output-tuples (.size ^List tuples)}]
-    {:context
-     (-> context
-         (update :rels
-                 (fn [rels]
-                   (mapv #(if (identical? % rel) enriched %) rels)))
-         (update-in [:parsed-q :qwhere]
-                    #(u/remove-idxs clause-idxs %))
-         (update-in [:parsed-q :qorig-where]
-                    #(u/remove-idxs clause-idxs %)))
+    {:context (replace-bound-patterns context rel enriched candidates)
      :stage stage}))
+
+(def ^:private ^:const ^long bound-target-posting-limit
+  ;; The batched AVE and EAV readers each hold a list until the hash join.
+  1000000)
+
+(defn- posting-key-type?
+  [schema attr]
+  (let [{:db/keys [valueType cardinality aid]} (schema attr)]
+    (and aid (#{:db.type/ref :db.type/long} valueType)
+         (not= :db.cardinality/many cardinality))))
+
+(defn- bound-target-patterns
+  [context candidates anchor rel schema]
+  (reduce
+    (fn [patterns {:keys [source-sym entity-sym value-sym attr value-bound?]
+                   :as candidate}]
+      (if (and value-bound?
+               (= source-sym (:source-sym anchor))
+               (= entity-sym (:entity-sym anchor))
+               (posting-key-type? schema attr)
+               (identical? rel (rel-for-var context value-sym))
+               (not-any? #(or (= attr (:attr %)) (= value-sym (:value-sym %)))
+                         patterns))
+        (conj patterns candidate)
+        patterns))
+    [anchor] candidates))
+
+(defn- bound-posting-profile
+  [^DB source rel {:keys [attr value-sym]}]
+  (let [^List input (:tuples rel)
+        idx         (int (get (:attrs rel) value-sym))
+        keys        (FastList.)
+        frequencies (LongIntHashMap.)
+        ref?        (db/ref? source attr)
+        max-keys    (long c/hash-join-max-probe-keys)
+        deadline    timeout/*deadline*]
+    (when (loop [i 0]
+            (if (< i (.size input))
+              (let [v (aget ^objects (.get input i) idx)]
+                (when (and (int? v) (or (not ref?) (not (neg? (long v)))))
+                  (when (= 1 (.addToValue frequencies (long v) (int 1)))
+                    (.add keys (object-array [v])))
+                  (when (<= (.size keys) max-keys)
+                    (recur (unchecked-inc-int i)))))
+              true))
+      (let [store (.-store source)]
+        (loop [i 0 postings 0 expanded 0]
+          (if (< i (.size keys))
+            (let [_   (timeout/assert-time-left deadline)
+                  v   (aget ^objects (.get keys i) 0)
+                  n   (min (long (av-size store attr v))
+                           (inc (- bound-target-posting-limit postings)))
+                  p   (+ postings n)
+                  w   (+ expanded (* n (.get frequencies (long v))))]
+              (if (> p bound-target-posting-limit)
+                ;; Keep a lower bound for pricing the original expansion.
+                ;; A target with incomplete counts is not used for eager reads.
+                {:distinct-keys (.size keys) :postings p :expanded-rows w}
+                (recur (unchecked-inc-int i) p w)))
+            {:keys keys :distinct-keys (.size keys)
+             :postings postings :expanded-rows expanded}))))))
+
+(defn- price-bound-targets
+  [source input patterns original]
+  (let [{:keys [distinct-keys postings expanded-rows]} original
+        inputs   (relation-size input)
+        columns  (long (dec (count patterns)))
+        baseline (+ (double (estimate-link-cost distinct-keys postings))
+                    (materialized-output-cost expanded-rows
+                                              (inc (count (:attrs input)))))
+        profiles (into [original]
+                       (map #(bound-posting-profile source input %))
+                       (next patterns))]
+    ;; Every projected key must retain its equality semantics in native scans.
+    (when (every? some? profiles)
+      (->> (map vector patterns profiles)
+           (keep (fn [[anchor {:keys [keys distinct-keys postings] :as profile}]]
+                   (when keys
+                     (let [cost (+ (double (estimate-link-cost distinct-keys postings))
+                                   (double (estimate-scan-v-cost postings columns 0 0))
+                                   (double (estimate-hash-join-cost inputs postings)))]
+                       (when (< cost baseline)
+                         {:anchor anchor :profile profile :cost cost
+                          :patterns patterns :input input})))))
+           (sort-by :cost)
+           first))))
+
+(defn- bound-target-choice
+  [context candidates {:keys [source entity-sym value-sym attr value-bound?] :as anchor}]
+  (when (and c/hash-join-batched-probes? (< 1 (count candidates))
+             value-bound? (instance? DB source) (instance? Store (:store source))
+             (not (db/pending-tx-cache? source)) (not (rel-for-var context entity-sym)))
+    (let [schema (db/-schema source)
+          rel    (rel-for-var context value-sym)]
+      (when (and rel (posting-key-type? schema attr) (not (unique-attr? source attr)))
+        (let [patterns (bound-target-patterns context candidates anchor rel schema)
+              original (when (< 1 (count patterns))
+                         (bound-posting-profile source rel anchor))]
+          (when (and original (> (long (:expanded-rows original))
+                                 collection-input-materialize-threshold))
+            (price-bound-targets source rel patterns original)))))))
+
+(defn- materialize-bound-target
+  [context {:keys [anchor profile patterns input]}]
+  (let [{:keys [source source-sym entity-sym attr value-sym]} anchor
+        schema    (db/-schema source)
+        projected (sort-by #(get-in schema [(:attr %) :db/aid])
+                           (remove #(identical? anchor %) patterns))
+        attrs-v   (mapv #(vector (:attr %) {:skip? false}) projected)
+        attrs     (zipmap (into [value-sym entity-sym] (map :value-sym) projected) (range))
+        ^List entities (or (db/-val-eq-scan-e-list source (:keys profile) 0 attr)
+                           (FastList.))
+        tuples    (when-not (.isEmpty entities)
+                    (db/-eav-scan-v-list source entities 1 attrs-v))
+        output    (j/hash-join input (r/relation! attrs tuples))]
+    {:context (replace-bound-patterns context input output patterns)
+     :stage {:strategy :bound-posting-hash :source source-sym :entity entity-sym
+             :bound value-sym :attributes (into [attr] (map :attr) projected)
+             :patterns (mapv :pattern patterns)
+             :distinct-keys (:distinct-keys profile)
+             :postings (.size entities)
+             :input-tuples (relation-size input) :output-tuples (relation-size output)}}))
 
 (defn- record-input-bound-eav-group!
   [stage]
@@ -361,28 +485,31 @@
 (defn materialize-input-bound-patterns
   "Materialize patterns constrained by small input-bound relations before
    planning, extending their tuples with shared EAV and reverse-ref AVE scans
-   when eligible. When a query has multiple unique constant anchors whose entity
-   variables must remain bound, seed all anchors first so they constrain the
-   same join component instead of leaving one as a late filter."
+   when eligible. Price a posting-backed hash join when a large expansion can
+   apply several bound keys together. Seed connected protected unique anchors
+   so they constrain the same join component."
   [context]
   (loop [context (materialize-protected-unique-anchors context)]
-    (if-let [group (input-bound-scan-group context)]
-      (let [{:keys [context stage]}
-            (materialize-input-bound-scan-group context group)]
-        (record-input-bound-eav-group! stage)
-        (recur context))
-      (if-let [{:keys [^long clause-idx source pattern]}
-               (materializable-input-bound-pattern context)]
-        (let [rel (qresolve/lookup-pattern
-                    (assoc context :rels-bound-cache (volatile! {}))
-                    source pattern)]
-          (recur (-> context
-                     (update :rels qresolve/collapse-rels rel)
-                     (update-in [:parsed-q :qwhere]
-                                #(u/remove-idxs #{clause-idx} %))
-                     (update-in [:parsed-q :qorig-where]
-                                #(u/remove-idxs #{clause-idx} %)))))
-        context))))
+    (let [candidates (vec (materializable-bound-patterns context small-bound-relation?))
+          group      (input-bound-scan-group context candidates)
+          anchor     (or (first group) (first candidates))
+          choice     (bound-target-choice context candidates anchor)]
+      (if-let [{:keys [context stage]}
+               (if choice
+                 (materialize-bound-target context choice)
+                 (when group (materialize-input-bound-scan-group context group)))]
+        (do (record-input-bound-eav-group! stage) (recur context))
+        (if-let [{:keys [^long clause-idx source pattern]} anchor]
+          (let [rel (qresolve/lookup-pattern
+                      (assoc context :rels-bound-cache (volatile! {}))
+                      source pattern)]
+            (recur (-> context
+                       (update :rels qresolve/collapse-rels rel)
+                       (update-in [:parsed-q :qwhere]
+                                  #(u/remove-idxs #{clause-idx} %))
+                       (update-in [:parsed-q :qorig-where]
+                                  #(u/remove-idxs #{clause-idx} %)))))
+          context)))))
 
 (defn- bound-pattern-probe-count
   ^long [context pattern]

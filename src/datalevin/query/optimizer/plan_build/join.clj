@@ -17,7 +17,7 @@
             count-or-join-follows sampled-link-ratio estimate-hash-join-cost estimate-link-cost
             estimate-round]]
    [datalevin.query.optimizer.plan-build.scan
-    :refer [col-var col-attr merge-scan-cost merge-scan-step]]
+    :refer [col-var col-attr merge-cost-layout prepared-merge-scan-cost merge-scan-step]]
    [datalevin.query.optimizer.plan-cost
     :refer [estimate-scan-v-cost estimate-scan-v-size]]
    [datalevin.query.optimizer.predicate-probe :as predicate-probe]
@@ -53,23 +53,24 @@
               (if (.contains input-vars (col-var col)) n (inc n)))
             (long (count input-cols)) target-cols)))
 
-(defn- extra-join-cols
-  [link-e link prev-plan new-base-plan]
-  (let [in-cols     (:cols (peek (:steps prev-plan)))
-        tgt-cols    (some-> new-base-plan :steps peek :cols)
-        primary-var (case (:type link)
-                      :val-eq (:var link)
-                      :_ref   link-e
-                      :ref    (:tgt link)
-                      nil)
-        in-vars     (into #{} (keep col-var) in-cols)]
-    (filter (fn [col]
-              (let [v (col-var col)]
-                (and v
-                     (not= v primary-var)
-                     (contains? in-vars v)
-                     (col-attr col))))
-            tgt-cols)))
+(defn- value-columns [base]
+  (into [] (keep (fn [col]
+                   (when-let [a (col-attr col)]
+                     (when-let [v (col-var col)] [v a]))))
+        (:cols (peek (:steps base)))))
+
+(defn prepare-join-targets
+  "Describe each base scan once for repeated use during join enumeration."
+  [bases]
+  (update-vals bases
+               (fn [base]
+                 (let [[init merge] (:steps base)
+                       rows (or (:result init) (:sample init))]
+                   (cond-> (assoc base ::merge-layout (merge-cost-layout (:steps base))
+                                       ::value-columns (value-columns base))
+                     (and (seq (:range init)) (nil? (:pred init)) (seq rows)
+                          (every? #(not (:pred (second %))) (:attrs-v merge)))
+                     (assoc ::filtered-keys rows))))))
 
 (defn multi-key-result-size
   "Estimate selectivity contributed by additional equality keys.
@@ -77,15 +78,25 @@
   contributes the square root of its observed value-domain cardinality."
   [db link-e link prev-plan new-base-plan result-size]
   (let [result-size (long result-size)
-        extra-cols  (extra-join-cols link-e link prev-plan new-base-plan)
+        in-cols     (:cols (peek (:steps prev-plan)))
+        primary-var (case (:type link)
+                      :val-eq (:var link)
+                      :_ref   link-e
+                      :ref    (:tgt link)
+                      nil)
+        columns     (or (::value-columns new-base-plan) (value-columns new-base-plan))
+        ;; With several target columns, index the input once instead of
+        ;; resolving its column variables separately for each equality.
+        input-vars  (when (< 1 (count columns)) (into #{} (map col-var) in-cols))
         divisor     (double
                       (reduce
-                        (fn ^double [^double d col]
-                          (let [cardinality
-                                (long (db/-cardinality db (col-attr col)))]
-                            (* d (Math/sqrt
-                                   (double (max 1 cardinality))))))
-                        (double 1.0) extra-cols))]
+                        (fn [^double d [v a]]
+                          (if (and (not= v primary-var)
+                                   (if input-vars (contains? input-vars v)
+                                       (some #(= v (col-var %)) in-cols)))
+                            (* d (Math/sqrt (double (max 1 (long (db/-cardinality db a))))))
+                            d))
+                        1.0 columns))]
     (if (> divisor 1.0)
       (max 1 (estimate-round (/ (double result-size) divisor)))
       result-size)))
@@ -385,13 +396,31 @@
           (do (.put ratios ratio-key c/magic-or-join-ratio)
               (* ^long prev-size ^double c/magic-or-join-ratio)))))))
 
+(defn- reference-filter-size
+  [db link ^ConcurrentHashMap ratios build-cache base n]
+  (if-let [rows (::filtered-keys base)]
+    (let [attr (:attr link) k [::reference-filter attr (:tgt link)]
+          fraction (or (.get ratios k)
+                       (let [init (first (:steps base))
+                             total (long (db/-count db [nil attr nil]))
+                             {:keys [sum hits]} (count-init-follows-summary-cached db build-cache rows attr 0)
+                             fraction (if (and (pos? total) (or (:result init) (>= (long hits) 4))
+                                               (not= :db.cardinality/many
+                                                     (get-in (db/-schema db) [(:attr init) :db/cardinality])))
+                                        (min 1.0 (/ (* (double sum) (/ (double (:mcount init)) (count rows))) total))
+                                        1.0)]
+                         (.put ratios k fraction)
+                         fraction))]
+      (max 1 (estimate-round (* (double n) (double fraction)))))
+    (estimate-scan-v-size n (:steps base))))
+
 (defn estimate-join-size
   [db sources rules link-e link ratios build-cache prev-plan index
    new-base-plan]
   (let [prev-size (:size prev-plan)
         steps     (:steps new-base-plan)]
     (case (:type link)
-      :ref     [nil (estimate-scan-v-size prev-size steps)]
+      :ref     [nil (reference-filter-size db link ratios build-cache new-base-plan prev-size)]
       :or-join (let [or-size (estimate-or-join-size db sources rules ratios
                                                     build-cache prev-plan
                                                     link)]
@@ -440,12 +469,14 @@
   "Price the indexed extension before allocating its link and merge steps."
   [prev-plan link new-base-plan e-size]
   (let [steps      (:steps new-base-plan)
+        layout     (or (::merge-layout new-base-plan)
+                       (when (seq steps) (merge-cost-layout steps)))
         input-cols (:cols (peek (:steps prev-plan)))
         size       (:size prev-plan)
         work
         (if (= :ref (:type link))
           (if (seq steps)
-            (long (merge-scan-cost input-cols steps size))
+            (long (prepared-merge-scan-cost input-cols layout size))
             0)
           (+ (long (estimate-link-cost size e-size))
              (if (< 1 (count steps))
@@ -453,7 +484,7 @@
                      cols   (cond-> input-cols
                               (nil? (find-index target input-cols))
                               (conj target))]
-                 (long (merge-scan-cost cols steps e-size)))
+                 (long (prepared-merge-scan-cost cols layout e-size)))
                0)))]
     (+ (long (:cost prev-plan)) work)))
 

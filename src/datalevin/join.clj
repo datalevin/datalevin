@@ -227,9 +227,8 @@
                (size [] (check!) (.size tuples))
                (get [i] (check!) (.get tuples i)))))))
 
-(defn- hash-join-row-count
+(defn hash-join-row-count
   "Count exact output multiplicity using the join's key and bucket semantics.
-  The caller admits both counting and execution indexes before entering here.
   Two Java List sizes have a product that fits in a long."
   ^long [left right check!]
   (let [^List a (:tuples left) ^List b (:tuples right)

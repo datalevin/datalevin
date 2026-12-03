@@ -59,6 +59,8 @@
     (hash-join-execute-into db in-cols tgt-steps tuples out execute-steps)
     out))
 
+(defrecord HashJoinCountSink [total])
+
 (defn hash-join-execute-into
   ([db in-cols tgt-steps tuples sink execute-steps]
    (when (and tuples (pos? (.size ^List tuples)))
@@ -67,7 +69,10 @@
   ([in-cols tgt-rel tuples sink]
    (when (and tuples (pos? (.size ^List tuples)))
      (let [in-rel (r/relation! (cols/cols->attrs in-cols) tuples)]
-       (j/hash-join-into in-rel tgt-rel sink)))))
+       (if (instance? HashJoinCountSink sink)
+         (vreset! (:total sink)
+                  (j/hash-join-row-count in-rel tgt-rel timeout/assert-time-left))
+         (j/hash-join-into in-rel tgt-rel sink))))))
 
 (defn normal-hash-join-execute-pipe
   [db in-cols tgt-steps src sink execute-steps]

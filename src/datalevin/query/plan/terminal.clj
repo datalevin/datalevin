@@ -8,15 +8,18 @@
 ;; You must not remove this notice, or any other, from this software.
 ;;
 (ns ^:no-doc datalevin.query.plan.terminal
-  "Recognize and execute dense terminal EAV composition."
+  "Plan and execute terminal EAV and reverse-posting joins."
   (:require
    [datalevin.constants :as c]
    [datalevin.db :as db]
    [datalevin.join :as j]
    [datalevin.query.plan.columns :as cols]
-   [datalevin.relation :as r])
+   [datalevin.relation :as r]
+   [datalevin.timeout :as timeout])
   (:import
-   [datalevin.utl QueryKey$KeyAccumulator]
+   [datalevin.db DB]
+   [datalevin.storage Store]
+   [datalevin.utl QueryKey$KeyAccumulator QueryKey$KeyMap]
    [java.util List]
    [org.eclipse.collections.impl.list.mutable FastList]))
 
@@ -142,6 +145,69 @@
      :target-tuples (tuple-list-size tuples)
      :distinct-keys distinct-keys
      :join-var      join-var}))
+
+(defn posting-count-plan
+  "Find a final unconstrained posting expansion followed by checks that only
+  depend on the matched entity. Its bag cardinality does not need joined rows."
+  [db steps step-type]
+  (when (and (< 2 (count steps)) (instance? DB db)
+             (instance? Store (.-store ^DB db)))
+    (let [merge-step (peek steps)
+          link       (peek (pop steps))
+          attrs-v    (:attrs-v merge-step)
+          schema     (db/-schema db)
+          link-props (get schema (:attr link))]
+      (when (and (identical? :link (step-type link))
+                 (#{:_ref :val-eq} (:type link))
+                 (nil? (:fidx link))
+                 (symbol? (:var link))
+                 (#{:db.type/ref :db.type/long} (:db/valueType link-props))
+                 (not (:db/noindex link-props))
+                 (identical? :merge (step-type merge-step))
+                 (nil? (:result merge-step))
+                 (= (:index merge-step) (dec (count (:cols link))))
+                 (seq attrs-v)
+                 (every? (fn [[_ opts]]
+                           (and (nil? (:fidx opts))
+                                (or (nil? (:pred opts))
+                                    (:range-pred? opts)
+                                    (:constant-pred? opts))))
+                         attrs-v))
+        (let [attrs (mapv first attrs-v)]
+          {:prefix  (subvec steps 0 (- (count steps) 2))
+           :index   (:index link)
+           :attr    (:attr link)
+           ;; A scalar attribute contributes zero or one row regardless of
+           ;; projection. Keep the original scan for multivalued attributes.
+           :attrs-v (if (and (apply distinct? attrs)
+                             (every? #(not= :db.cardinality/many
+                                            (:db/cardinality (get schema %)))
+                                     attrs))
+                      (mapv (fn [[a opts]] [a (assoc opts :skip? true)]) attrs-v)
+                      attrs-v)})))))
+
+(defn count-posting-batch
+  "Weight each qualifying posting by the number of input rows with its key."
+  ^long [db {:keys [index attr attrs-v]} ^long total ^List rows]
+  (timeout/assert-time-left)
+  (let [index (long index)
+        counts (QueryKey$KeyMap. (.size rows))
+        keys   (FastList.)]
+    (dotimes [i (.size rows)]
+      (let [key (aget ^objects (.get rows i) index)]
+        (if-some [n (.get counts key)]
+          (.put counts key (inc (long n)))
+          (do (.put counts key 1)
+              (.add keys (object-array [key]))))))
+    (let [matches (db/-val-eq-scan-e-list db keys 0 attr)
+          ^List qualifying (db/-eav-scan-v-list db matches 1 attrs-v)
+          n (if qualifying (.size qualifying) 0)]
+      (timeout/assert-time-left)
+      (loop [i 0 total total]
+        (if (< i n)
+          (let [key (aget ^objects (.get qualifying i) 0)]
+            (recur (inc i) (Math/addExact total (long (.get counts key)))))
+          total)))))
 
 (defn eav-composition
   [db steps ^List source terminal-symbols step-type]

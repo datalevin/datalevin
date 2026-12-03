@@ -52,6 +52,7 @@
    [datalevin.query.execute.rewrite :as rewrite]
    [datalevin.query.optimizer.aggregate :as aggregate-plan]
    [datalevin.query.optimizer.terminal-probe :as probe]
+   [datalevin.query.optimizer.live-projection :as live-projection]
    [datalevin.query.optimizer.ordered-minimum :as minimum-plan]
    [datalevin.query.optimizer.or-branches :as or-branches]
    [datalevin.query.optimizer.existence :as existence]
@@ -501,15 +502,16 @@
             witness/*explain*    qplan/*explain*]
     (let [{:keys [result-set] :as context} (planning context)
 
-          fused-plan (when (and (not= result-set #{})
-                                qagg/*unique-group-aggregation?*
-                                (nil? (::result-policy context))
-                                (= *access-methods* default-access-methods))
+          ordinary?  (and (not= result-set #{}) (nil? (::result-policy context))
+                          (= *access-methods* default-access-methods))
+          fused-plan (when (and ordinary? qagg/*unique-group-aggregation?*)
                        (fused/plan context))
-          context    (cond-> context
+          context    (cond
                        fused-plan
-                       (assoc ::fused/plan fused-plan
-                              :fused-aggregation-plan (:summary fused-plan)))]
+                       (assoc context ::fused/plan fused-plan
+                              :fused-aggregation-plan (:summary fused-plan))
+                       (and ordinary? (nil? result-set)) (live-projection/plan context)
+                       :else context)]
       (if (= result-set #{})
         (do (plan-explain) context)
         (as-> context c
@@ -1468,7 +1470,8 @@
   its final output. Late clauses are applied to bounded batches so generated
   cardinality probes do not retain the complete intermediate relation."
   [parsed-q inputs]
-  (binding [probe/*budget*     (probe/query-budget inputs)
+  (binding [live-projection/*enabled?* false
+            probe/*budget*     (probe/query-budget inputs)
             timeout/*deadline* (timeout/effective-deadline (:qtimeout parsed-q))]
     (let [udf-db (first (filter db/-searchable? inputs))]
       (binding [built-ins/*udf-db* udf-db]
