@@ -40,6 +40,7 @@
     :refer [execute-point-lookup-projection
             explain-point-lookup-projection-plan! point-lookup-projection-db
             point-lookup-projection-shape]]
+   [datalevin.query.execute.ordered-minimum :as ordered-minimum]
    [datalevin.query.execute.ordered-range :as ordered-range]
    [datalevin.query.execute.result :as result
     :refer [*deferred-result-explain* adaptive-limit-query?
@@ -51,6 +52,7 @@
    [datalevin.query.execute.rewrite :as rewrite]
    [datalevin.query.optimizer.aggregate :as aggregate-plan]
    [datalevin.query.optimizer.terminal-probe :as probe]
+   [datalevin.query.optimizer.ordered-minimum :as minimum-plan]
    [datalevin.query.optimizer.or-branches :as or-branches]
    [datalevin.query.optimizer.existence :as existence]
    [datalevin.query.plan :as qplan]
@@ -69,7 +71,8 @@
          execute-query execute-planned-query)
 
 ;; Retain the existing entry points for query callers.
-(def prepare-query point-lookup/prepare-query)
+(defn prepare-query [parsed]
+  (-> parsed point-lookup/prepare-query minimum-plan/prepare-query))
 (def -collect-tuples result/-collect-tuples)
 (def -collect result/-collect)
 (def collect result/collect)
@@ -1330,6 +1333,22 @@
                :qoffset (resolve offset "offset" false)))
       parsed-q)))
 
+(defn- try-ordered-minimum [parsed inputs run?]
+  (when (= default-access-methods *access-methods*)
+    (let [explain qplan/*explain*
+          planned! (when explain #(do (vswap! explain assoc :building-time 0) (plan-explain)))]
+      (when-let [{:keys [row] :as trial} (ordered-minimum/probe parsed inputs run? planned!)]
+        (when explain (vswap! explain assoc :ordered-minimum (dissoc trial :row)))
+        (when (or row (not run?))
+          (let [result (when row (-post-process (:qfind parsed) nil [row]))]
+            (when explain
+              (result-explain {:run? run? :graph {} :explain-actual-result-size (if row 1 0)})
+              (let [selected {:kind :ordered-minimum}]
+                (vswap! explain assoc :selected-plan-alternative selected
+                        :recommended-plan-alternative selected)
+                (when run? (vswap! explain assoc :executed-plan-alternative selected :result result))))
+            (if run? result trial)))))))
+
 (defn q*
   ([parsed-q inputs] (q* parsed-q inputs nil))
   ([parsed-q inputs point-reader]
@@ -1387,7 +1406,8 @@
                  (execute-alternative
                    parsed-q inputs (:access-plans planned-context)
                    alternative)))
-             (execute-query parsed-q inputs plans))))))))
+             (or (try-ordered-minimum parsed-q inputs true)
+                 (execute-query parsed-q inputs plans)))))))))
 
 (defn query-runner
   "Retain result processing, point projections and simple ordered range plans.
@@ -1431,7 +1451,9 @@
         database (when shape (point-lookup-projection-db shape inputs))]
     (if database
       (explain-point-lookup-projection-plan! shape)
-      (result-explain (plan-context* parsed-q inputs)))))
+      (binding [timeout/*deadline* (timeout/effective-deadline (:qtimeout parsed-q))]
+        (or (try-ordered-minimum parsed-q inputs false)
+            (result-explain (plan-context* parsed-q inputs)))))))
 
 (defn- relation-product-count
   [rels]

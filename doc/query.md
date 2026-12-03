@@ -1222,23 +1222,24 @@ after it. The intervening nonlinear spans retain bounded pipeline execution and
 provide materialized inputs to the neighboring safe segments.
 
 Once an input within a safe segment reaches 8,000 tuples with at least three
-index steps remaining in that segment, its tuples are copied into independent
-partitions targeting roughly 2,000 tuples each. Each partition traverses the
-rest of the segment on one worker. The list operators still sort that partition
-for the index order needed by each step, retaining batched sequential cursor
-access without placing every stage in a separate pipeline task.
+index steps remaining in that segment, the executor chooses a participant count
+using a target of roughly 2,000 input tuples per participant, bounded by the
+processor count and fork-join pool capacity. With multiple participants it
+splits the input into 16 contiguous ranges per participant, up to the number of
+input tuples. The caller and pool workers each claim the next available range
+after finishing the previous one. This lets idle workers pick up more input
+when ranges produce different numbers of join matches.
 
-Storage-level chunking is disabled while such a partition is running. This
-prevents a query partition from recursively consuming another set of workers,
-and lets the common fork-join pool bound total CPU use. The caller processes
-one partition, other partitions use available pool slots, and the participant
-count is capped by the processor count and useful work. A single-core machine
-therefore takes the same serial path. Results are concatenated in partition
-order, and per-step row counts are summed for `explain`.
+Each range traverses the remaining steps on one worker. List operators still
+sort the range for the index order needed by each step. Storage-level chunking
+is disabled during range execution to prevent nested parallelism. Results are
+concatenated in input-range order, and per-step row counts are summed for
+`explain`. A single participant uses the serial path.
 
 Each selected boundary is reported under `:partitioned-execution` with the
-segment bounds and step types, the runtime split point and partitioned step
-types, input row count, partition count, and adjacent nonlinear step types.
+segment bounds and step types, the runtime split point, input row count,
+participant count (`:partitions`), range count (`:ranges`), and adjacent
+nonlinear step types.
 Non-forkable predicates and writes retain their existing serial or pipelined
 execution path.
 

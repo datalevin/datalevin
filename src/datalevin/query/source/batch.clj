@@ -48,7 +48,7 @@
             rows (:rows batch)
             row-count (:row-count batch)]
         (ensure! (and (vector? rows) (nonnegative? row-count) (= row-count (count rows))
-                      (boolean? (:exhausted? batch)) (or (pos? row-count) (:exhausted? batch))))
+                      (boolean? (:exhausted? batch)) (or (pos? (long row-count)) (:exhausted? batch))))
         (ensure! (and (nonnegative? (:byte-count batch))
                       (vector? (:columns batch)) (= columns (:columns batch))))
         ;; Reject oversized envelopes before walking any rows or annotations.

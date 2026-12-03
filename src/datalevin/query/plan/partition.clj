@@ -19,7 +19,8 @@
    [datalevin.util :as u])
   (:import
    [java.util ArrayList Collection List]
-   [java.util.concurrent Callable ForkJoinPool ForkJoinWorkerThread Future]
+   [java.util.concurrent Callable ForkJoinPool ForkJoinTask ForkJoinWorkerThread]
+   [java.util.concurrent.atomic AtomicInteger]
    [org.eclipse.collections.impl.list.mutable FastList]))
 
 (defn- partition-safe-step?
@@ -124,51 +125,54 @@
                    (conj counts (.size ^List result)))))
         {:tuples tuples :counts counts}))))
 
+(def ^:private ^:const ranges-per-participant 16)
+
 (defn- execute-partitioned-steps
   [db steps ^List tuples participants step-execute]
-  (let [participants       (long participants)
-        n                  (.size tuples)
-        bindings           (get-thread-bindings)
-        partitions
-        (mapv (fn [^long i]
-                (let [start (quot (* i n) participants)
-                      end   (quot (* (inc i) n) participants)]
-                  (copy-tuple-partition tuples start end)))
-              (range participants))
-        ^ForkJoinPool pool (ForkJoinPool/commonPool)
-        futures            (ArrayList. (int (dec participants)))]
-    (dotimes [offset (dec participants)]
-      (let [i (inc offset)]
-        (.add futures
-              (.submit
-                pool
-                ^Callable
-                (reify Callable
-                  (call [_]
-                    (with-bindings bindings
-                      (execute-step-partition
-                        db steps (nth partitions i) step-execute))))))))
+  (let [participants (long participants)
+        n            (.size tuples)
+        range-count  (min n (* ranges-per-participant participants))
+        partitions   (mapv (fn [^long i]
+                             (copy-tuple-partition
+                               tuples (quot (* i n) range-count)
+                               (quot (* (inc i) n) range-count)))
+                           (range range-count))
+        results      (object-array range-count)
+        next-range   (AtomicInteger.)
+        run-worker   (fn []
+                       (try
+                         (loop [i (.getAndIncrement next-range)]
+                           (when (< i range-count)
+                             (aset results i
+                                   (execute-step-partition
+                                     db steps (nth partitions i) step-execute))
+                             (recur (.getAndIncrement next-range))))
+                         (catch Throwable e
+                           (.set next-range (int range-count))
+                           (throw e))))
+        bindings     (get-thread-bindings)
+        pool         (ForkJoinPool/commonPool)
+        tasks        (ArrayList. (int (dec participants)))]
     (try
-      (let [results (ArrayList. (int participants))]
-        (.add results (execute-step-partition db steps (first partitions) step-execute))
-        (dotimes [i (.size futures)]
-          (.add results (.get ^Future (.get futures i))))
-        (let [total-count (reduce + 0
-                                  (map (fn [result]
-                                         (.size ^List (:tuples result)))
-                                       results))
-              out         (FastList. (int total-count))
-              counts      (long-array (count steps))]
-          (dotimes [i (.size results)]
-            (let [{part-tuples :tuples part-counts :counts} (.get results i)]
-              (.addAll out ^Collection part-tuples)
-              (doseq [[idx count] (map-indexed vector part-counts)]
-                (aset-long counts idx
-                           (+ (aget counts idx) (long count))))))
-          {:tuples out :counts (vec counts)}))
+      (dotimes [_ (dec participants)]
+        (.add tasks (.submit pool ^Callable
+                             (reify Callable
+                               (call [_] (with-bindings bindings (run-worker)))))))
+      (run-worker)
+      (doseq [^ForkJoinTask task tasks] (.get task))
+      ;; Each range owns a result slot, so completion order cannot reorder tuples.
+      (let [total-count (reduce + 0 (map #(.size ^List (:tuples %)) results))
+            out         (FastList. (int total-count))
+            counts      (long-array (count steps))]
+        (doseq [{part-tuples :tuples part-counts :counts} results]
+          (.addAll out ^Collection part-tuples)
+          (doseq [[idx count] (map-indexed vector part-counts)]
+            (aset-long counts idx (+ (aget counts idx) (long count)))))
+        {:tuples out :counts (vec counts) :range-count range-count})
       (catch Throwable e
-        (dotimes [i (.size futures)]
-          (.cancel ^Future (.get futures i) true))
+        ;; Finish in-flight reads before the caller can release the database.
+        (.set next-range (int range-count))
+        (doseq [^ForkJoinTask task tasks] (.quietlyJoin task))
         (throw e)))))
 
 (defn- execute-partition-segment
@@ -206,6 +210,7 @@
                            :segment-end-step-index segment-end
                            :input-rows tuple-count
                            :partitions participants
+                           :ranges (:range-count result)
                            :segment-step-count
                            (- segment-end segment-start)
                            :segment-step-types

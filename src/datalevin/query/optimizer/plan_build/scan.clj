@@ -28,7 +28,9 @@
   (:import
    [datalevin.db DB]
    [datalevin.storage Store]
-   [java.util List]))
+   [java.util Collections List Random]
+   [java.util.concurrent ThreadLocalRandom]
+   [org.eclipse.collections.impl.list.mutable FastList]))
 
 (def ^:private add-pred qor/add-pred)
 
@@ -131,6 +133,40 @@
        (not (contains? materialized-vars var))
        (or pred range)))
 
+(def ^:dynamic *root-sample-target*
+  "Stop filtering a sampled root once this many rows survive; nil reads all."
+  nil)
+
+(def ^:private root-sample-batch 64)
+
+(defn- merge-sample
+  "Filter sampled roots in random order. With a survivor target, stop after
+  the batch that reaches it and keep only the inspected prefix as input, so
+  the observed yield stays an unbiased ratio over the rows actually read."
+  [step db ^List input]
+  (let [target *root-sample-target*
+        n      (.size input)]
+    (if (or (nil? target) (<= n (long target)))
+      (assoc step :sample (-sample step db input))
+      (let [rows (FastList. input)
+            _    (Collections/shuffle
+                   rows (if-some [seed u/*reservoir-sampling-seed*]
+                          (Random. (long seed))
+                          (ThreadLocalRandom/current)))
+            out  (FastList.)]
+        (loop [i 0]
+          (if (or (>= i n) (>= (.size out) (long target)))
+            (assoc step :sample out ::inspected (FastList. (.subList rows 0 i)))
+            (let [j (min n (+ i (long root-sample-batch)))]
+              (.addAll out ^List (-sample step db (FastList. (.subList rows i j))))
+              (recur j))))))))
+
+(defn- finish-merge-sample
+  [[init step :as steps]]
+  (if-some [inspected (::inspected step)]
+    [(assoc init :sample inspected) (dissoc step ::inspected)]
+    steps))
+
 (defn- init-steps
   [db e node single? sample? materialized-vars]
   (let [{:keys [bound free mpath mcount]}            node
@@ -216,7 +252,8 @@
                              0 attrs-v vars [e] [e] cols strata #{} nil nil)]
           (cond-> step
             ires (assoc :result (qplan/step-execute step db ires))
-            isp  (assoc :sample (-sample step db isp))))))))
+            isp  (merge-sample db isp))))
+      true finish-merge-sample)))
 
 (defn ^:no-doc initialization-step
   "Emit the existing native initialization for one complete fixed attribute.
@@ -322,7 +359,7 @@
                            (and (some? val1)
                                 (nil? (:pred s1))
                                 (nil? (:range s1)))
-                           (assoc :constant-pred? true))
+                           (assoc :constant-pred? true :constant-value val1))
         checks           (filterv (comp :skip? second) (:attrs-v s2))
         attrs-v2         (remove (comp :skip? second) (:attrs-v s2))
         get-a            (fn [coll] (some #(when (keyword? %) %) coll))

@@ -514,22 +514,27 @@
   (-type [_] :semi-join)
 
   (-execute [this db src]
-    (index-semi-join-execute db (or (:key-indices this) (range (count in-cols)))
-                           join-steps src))
+    (if-let [target (:scan-key-index this)]
+      (semi-join/scan-semi-join-execute-into
+        db join-steps (first (:key-indices this)) target
+        (when src (p/list-tuple-pipe src)) (FastList.) step-execute-pipe)
+      (index-semi-join-execute db (or (:key-indices this) (range (count in-cols)))
+                              join-steps src)))
 
   (-execute-pipe [this db src sink]
-    (let [input (FastList.)]
-      (when src
-        (loop []
-          (when-let [tuple (p/produce src)]
-            (.add input tuple)
-            (recur))))
-      (index-semi-join-execute-into
-        db (or (:key-indices this) (range (count in-cols)))
-        join-steps input sink)))
+    (if-let [target (:scan-key-index this)]
+      (semi-join/scan-semi-join-execute-into
+        db join-steps (first (:key-indices this)) target src sink step-execute-pipe)
+      (let [input (FastList.)]
+        (when src (p/drain-to src input))
+        (index-semi-join-execute-into
+          db (or (:key-indices this) (range (count in-cols)))
+          join-steps input sink))))
 
-  (-explain [_ _]
-    "Semi-join by indexed link scan."))
+  (-explain [this _]
+    (if (:scan-key-index this)
+      "Semi-join by filtered scan and hash membership."
+      "Semi-join by indexed link scan.")))
 
 (defrecord OrJoinStep [clause bound-var bound-idx free-vars tgt tgt-attr
                        sources rules in out cols strata seen-or-joins]

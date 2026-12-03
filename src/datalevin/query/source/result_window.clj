@@ -31,7 +31,8 @@
    (when-let [spec (specification parsed)]
      (collector! runtime (count (parser/find-elements (:qfind parsed))) spec)))
   ([runtime width {:keys [limit offset order]}]
-    (let [ctl (:control runtime) check! #(control/check-active! ctl)
+    (let [width (long width)
+          ctl (:control runtime) check! #(control/check-active! ctl)
           capacity (+' (long limit) (long offset))
           cmp (result/order-comps get [] (mapcat (juxt :column :direction) order) check!)
           worst-first (reify Comparator (compare [_ a b] (.compare ^Comparator cmp (:key b) (:key a))))

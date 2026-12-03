@@ -112,7 +112,7 @@
   ;; Each part negotiates through its first alias, including a multi-alias fact.
   (when (every? #(satisfies? source/IRelationalQuerySource (get-in % [:entries 0 :source]))
                 (cons fact leaves))
-    (charge! runtime (+ 8192 (* 2048 clause-count)))
+    (charge! runtime (+ 8192 (* 2048 (long clause-count))))
     (let [by-alias (session/groups-by-alias groups)
           plan #(local-plan! runtime by-alias shape %)
           leaf-plans (reduce (fn [plans leaf]
@@ -144,7 +144,7 @@
 (defn- domain-limit [entries]
   (reduce (fn [cap entry]
             (let [n (get-in entry [:descriptor :datalevin.query.source/integer-domain-limit])]
-              (if (pos-int? n) (min cap n) (reduced nil))))
+              (if (pos-int? n) (min (long cap) (long n)) (reduced nil))))
           8192 entries))
 
 (defn- flat-query? [{:keys [parsed regions sites rules]}]
@@ -164,7 +164,8 @@
       (when-let [cap (domain-limit entries)]
         (when-let [shape (some->> (terminal-vars parsed) (shape entries groups (first (:regions compiled))))]
           (when-let [[leaves plain] (negotiate! runtime groups shape (count (:qwhere parsed)))]
-            (let [sessions (session/acquire! runtime prepared) acquired (session/groups-by-alias sessions)
+            (let [cap (long cap)
+                  sessions (session/acquire! runtime prepared) acquired (session/groups-by-alias sessions)
                   applied (volatile! nil)
                   result (when execute?
                            (let [dims (mapv #(rows! runtime acquired %) leaves)

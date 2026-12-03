@@ -50,7 +50,7 @@
 (defn- head-vars [branch]
   (mapv :symbol (concat (get-in branch [:vars :required]) (get-in branch [:vars :free]))))
 
-(defn- ordered-positions? [positions width required]
+(defn- ordered-positions? [positions width ^long required]
   ;; Required rule arguments occupy positions 0 through required - 1.
   (and (vector? positions) (<= required (count positions) width)
        (loop [i 0 previous -1]

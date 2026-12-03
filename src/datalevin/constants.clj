@@ -977,7 +977,7 @@ must be capable of saving before the planner expands their placement states."}
   query-partition-min-input-size 8000)
 
 (def ^{:dynamic true
-       :doc     "Target tuple count for each query execution partition."}
+       :doc     "Target input tuples per participant when sizing a partitioned query segment."}
   query-partition-target-size 2000)
 
 (def ^{:dynamic true

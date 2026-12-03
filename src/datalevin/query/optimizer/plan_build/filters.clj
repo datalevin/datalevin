@@ -194,7 +194,7 @@
 (defn- plan-filtered-semi-joins
   "Collapse a terminal indexed witness join after its scalar filters have been
   placed. Keep every column needed by projection, :with, inputs or late clauses."
-  [{:keys [plan] :as context}]
+  [{:keys [plan sources] :as context}]
   (if plan
     (assoc context :plan
            (into {}
@@ -203,7 +203,8 @@
                      (let [required (required-plan-vars context src)
                            single? (= 1 (count components))]
                        [src (mapv #(or (when single?
-                                         (early-witness/place % required (:parsed-q context)))
+                                         (early-witness/place (get sources src) % required
+                                                              (:parsed-q context)))
                                        (filtered-semi-join required %))
                                   components)])))
                  plan))

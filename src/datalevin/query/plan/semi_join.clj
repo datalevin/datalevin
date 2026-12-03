@@ -8,7 +8,7 @@
 ;; You must not remove this notice, or any other, from this software.
 ;;
 (ns ^:no-doc datalevin.query.plan.semi-join
-  "Execute indexed semi-joins and preserve matching input tuples."
+  "Build matching keys with an indexed join or an independent scan."
   (:require
    [datalevin.pipe :as p]
    [datalevin.query.plan.columns :as cols]
@@ -21,6 +21,13 @@
    [datalevin.utl QueryKey$KeyAccumulator]
    [java.util AbstractCollection Collection Collections List]
    [org.eclipse.collections.impl.list.mutable FastList]))
+
+(defn- key-sink
+  [^QueryKey$KeyAccumulator keys add-key!]
+  (proxy [AbstractCollection] []
+    (iterator [] (.iterator (Collections/emptyList)))
+    (size [] (.size keys))
+    (add [tuple] (boolean (add-key! tuple)))))
 
 (defn- key-set-sink
   [indices]
@@ -50,13 +57,8 @@
             (dotimes [i width]
               (aset scratch i (aget tuple (aget indices i))))
             (r/reset-array-lookup! lookup scratch)
-            (.contains keys lookup)))
-        sink
-        (proxy [AbstractCollection] []
-          (iterator [] (.iterator (Collections/emptyList)))
-          (size [] (.size keys))
-          (add [tuple] (boolean (add-key! tuple))))]
-    [sink contains-key?]))
+            (.contains keys lookup)))]
+    [(key-sink keys add-key!) contains-key?]))
 
 (defn- execute-join-steps-into
   [db join-steps ^List tuples sink
@@ -111,3 +113,18 @@
     db key-indices join-steps tuples
     (FastList. (int (if tuples (.size ^List tuples) 0)))
     step-type step-execute step-execute-pipe))
+
+(defn scan-semi-join-execute-into
+  [db steps input-index target-index src ^Collection sink step-execute-pipe]
+  (when-let [first-tuple (when src (p/produce src))]
+    (let [input-index (int input-index)
+          target-index (int target-index)
+          keys (QueryKey$KeyAccumulator.)
+          target (key-sink keys #(.add keys (aget ^objects % target-index)))]
+      (pipeline/execute-into db steps (count steps) target false step-execute-pipe)
+      (loop [^objects tuple first-tuple]
+        (when (.contains keys (aget tuple input-index))
+          (.add sink tuple))
+        (when-let [next-tuple (p/produce src)]
+          (recur next-tuple)))))
+  sink)
