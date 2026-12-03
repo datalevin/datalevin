@@ -20,6 +20,7 @@
     :refer [col-var col-attr merge-scan-cost merge-scan-step]]
    [datalevin.query.optimizer.plan-cost
     :refer [estimate-scan-v-cost estimate-scan-v-size]]
+   [datalevin.query.optimizer.predicate-probe :as predicate-probe]
    [datalevin.query.plan :as qplan :refer [find-index]]
    [datalevin.util :as u])
   (:import
@@ -533,9 +534,9 @@
              :source-id source-id})))
       (:cols (peek (:tgt-steps hash-step))))))
 
-(defn annotate-reusable-sip-domains
-  "Connect a fused or-join's pre-expansion value domain to a later val-eq
-   hash join. Runtime cardinality guards decide whether to use the bitmap."
+(defn annotate-sip-targets
+  "Annotate hash joins that can reuse an earlier domain or read the target
+   through reverse postings. Both decisions use the actual domain at runtime."
   [database plan-trace]
   (if (some nil? plan-trace)
     plan-trace
@@ -585,7 +586,8 @@
                                              hash-step))
                          :sources sources
                          :used (conj used source-id)})
-                      state)
+                      (assoc-in state [:plan plan-index :steps step-index]
+                                (predicate-probe/annotate-target database step)))
 
                     state))
                 {:plan plan-trace :sources {} :used #{}}

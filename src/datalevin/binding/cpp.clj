@@ -295,7 +295,8 @@
 
 
 
-(defn- list-count*
+(defn list-count-at
+  "Count one list on an already acquired cursor and transaction."
   [^Rtx rtx ^Cursor cur k kt]
   (.put-key rtx k kt)
   (iter/dtlv-c (DTLV/dtlv_list_val_count
@@ -1248,7 +1249,7 @@
     (.check-ready lmdb)
     (if k
       (scan/scan lmdb dbi-name
-                 (list-count* rtx cur k kt)
+                 (list-count-at rtx cur k kt)
                  (raise "Fail to count list: " e {:dbi dbi-name :k k}))
       0))
 

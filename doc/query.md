@@ -1123,17 +1123,17 @@ older nodes may be very different from current distribution. To do that, the
 optimizer tracks recency of each step and prefers the most recent linkage, and
 only use cost as a tie breaker.
 
-### Dynamic plan search policy (new)
+### Join-order search budget
 
-The plan search space initially include all possible join orders as our joins
-are directional.  When the number of plans considered reaches `P(n, 2)`, the
-planner turns the search policy from an exhaustive search to a greedy one. The
-reason is that size estimation of only the initial two joins are absolutely
-accurate, so a planning space larger than that afterwards does not need to be
-exhaustive to be useful. The shrinkage of plan search space in the later stages
-of planning has relatively little impact on quality of the final plan, while
-results in significant savings in memory consumption and planning time for
-complex queries.
+The planner extends connected join orders one node at a time. For a component
+with `n` nodes, once a layer exceeds `n × (n − 1)` candidates (or a lower
+`plan-search-max`), it keeps the cheapest order for each set of joined nodes.
+If more than 128 candidates remain, the next layer starts from the 32 with
+the lowest accumulated costs. This limits planning time on wide join graphs.
+
+A low-cost prefix can still lead to an expensive complete plan. If none of
+the retained prefixes can complete the join, the planner retries the component
+without the 128-to-32 reduction.
 
 ### Terminal projected-distinct collection
 

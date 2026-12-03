@@ -1,8 +1,10 @@
 (ns datalevin.query.fanout-sampling-test
   (:require [clojure.test :refer [deftest is testing]]
+            [datalevin.constants :as c]
             [datalevin.core :as d]
             [datalevin.db :as db]
             [datalevin.query.optimizer.estimates :as estimates]
+            [datalevin.query.optimizer.plan-build :as build]
             [datalevin.query.optimizer.plan-build.join :as join]
             [datalevin.query.optimizer.plan-cost :as cost]
             [datalevin.query.plan :as plan]
@@ -54,6 +56,53 @@
           (d/transact! conn [{:db/id 9 :x/key 30}])
           (doseq [view [bounded (db/with-runtime-opts @conn opts)]]
             (is (= 1000 (:n (sample view :x/key (repeat 1000 99) 1.0))))))))))
+
+(deftest private-leaf-requires-a-strictly-cheaper-complete-order
+  (let [forward {:type :ref :attr :child/owner :tgt '?p}
+        back    {:type :_ref :attr :child/owner :tgt '?c}
+        nodes   {'?c {:links [forward]} '?p {:links [back]}}
+        child   {:size 1 :cost 100
+                 :steps [{:vars '[?c ?p] :cols '[?c #{:child/owner ?p}]}]}
+        parent  {:size 1 :cost 0
+                 :steps [{:vars '[?p ?label] :cols '[?p #{:parent/label ?label}]
+                          :sample [(object-array [1 "label"])]}]}
+        ceiling (long (join/indexed-join-cost child forward parent nil))
+        tie     (assoc parent :cost (- ceiling (long (estimates/estimate-link-cost 1 0))))
+        roots   (fn [graph pair p]
+                  (#'build/reference-pair-roots graph pair {'[?c] child '[?p] p}))]
+    (doseq [pair ['[?c ?p] '[?p ?c] '#{?c ?p}]]
+      (is (= #{'[?c] '[?p]} (set (keys (roots nodes pair tie)))))
+      (is (= #{'[?c]} (set (keys (roots nodes pair (update tie :cost inc)))))))
+    (testing "a viable hash alternative still needs its output estimate"
+      (binding [c/hash-join-min-input-size 1
+                c/magic-cost-link-probe 1000.0
+                c/magic-cost-hash-join 0.0]
+        (is (= 2 (count (roots nodes '[?c ?p] parent))))))
+    (is (= 2 (count (roots (update-in nodes ['?p :links] conj back)
+                           '[?c ?p] (assoc parent :cost 1000)))))
+    (is (= 2 (count (roots nodes '[?c ?p]
+                           (-> parent (assoc :cost 1000)
+                               (update-in [:steps 0] dissoc :sample))))))))
+
+(deftest full-fanout-weights-repeated-present-and-absent-keys
+  (with-open [conn (d/create-conn nil {:x/key {:db/valueType :db.type/long}
+                                      :x/ref {:db/valueType :db.type/ref}
+                                      :x/tag {:db/valueType :db.type/string}}
+                                 {:background-sampling? false})]
+    (d/transact! conn [{:db/id 1 :x/key -5 :x/ref 1 :x/tag "a"}
+                       {:db/id 2 :x/key 20 :x/ref 2 :x/tag "b"}
+                       {:db/id 3 :x/key 20 :x/ref 2 :x/tag "b"}])
+    (doseq [[attr keys] [[:x/key [20 -5 99 20]]
+                         [:x/ref [2 1 99 2]]
+                         [:x/tag ["b" "a" "missing" "b"]]
+                         [:x/key [20 -5 99 (int 20)]]]]
+      (let [values (vec (take 64 (cycle keys)))
+            rows (ArrayList. (mapv #(object-array [:left %]) values))]
+        (.add rows :datalevin/end-scan)
+        (is (= {:n 64 :hits 48 :sum 80.0}
+               (estimates/count-init-follows-summary-cached
+                 @conn (IdentityHashMap.) rows attr 1 nil)))
+        (is (= values (mapv #(aget ^objects % 1) (take 64 rows))))))))
 
 (deftest partial-root-smoothing
   (let [rows #(java.util.Collections/nCopies % :row)

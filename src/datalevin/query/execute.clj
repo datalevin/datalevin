@@ -51,7 +51,6 @@
    [datalevin.query.execute.rewrite :as rewrite]
    [datalevin.query.optimizer.aggregate :as aggregate-plan]
    [datalevin.query.optimizer.terminal-probe :as probe]
-   [datalevin.query.optimizer.predicate-probe :as predicate-probe]
    [datalevin.query.optimizer.or-branches :as or-branches]
    [datalevin.query.optimizer.existence :as existence]
    [datalevin.query.plan :as qplan]
@@ -1334,9 +1333,8 @@
 (defn q*
   ([parsed-q inputs] (q* parsed-q inputs nil))
   ([parsed-q inputs point-reader]
-   (binding [probe/*budget*           (probe/query-budget inputs)
-             predicate-probe/*budget* (predicate-probe/query-budget)
-             timeout/*deadline*       (timeout/effective-deadline (:qtimeout parsed-q))]
+   (binding [probe/*budget*     (probe/query-budget inputs)
+             timeout/*deadline* (timeout/effective-deadline (:qtimeout parsed-q))]
      (let [parsed-q (resolve-window parsed-q inputs)
            point-result
            (if point-reader
@@ -1420,9 +1418,8 @@
 
 (defn plan-context*
   [parsed-q inputs]
-  (binding [probe/*budget*           (probe/query-budget inputs)
-            predicate-probe/*budget* (predicate-probe/query-budget)
-            timeout/*deadline*       (timeout/effective-deadline (:qtimeout parsed-q))]
+  (binding [probe/*budget*     (probe/query-budget inputs)
+            timeout/*deadline* (timeout/effective-deadline (:qtimeout parsed-q))]
     (let [parsed-q          (resolve-window parsed-q inputs)
           plans             (discover-access-plans parsed-q inputs)
           [parsed-q inputs] (plugin-inputs parsed-q inputs)]
@@ -1449,9 +1446,8 @@
   its final output. Late clauses are applied to bounded batches so generated
   cardinality probes do not retain the complete intermediate relation."
   [parsed-q inputs]
-  (binding [probe/*budget*           (probe/query-budget inputs)
-            predicate-probe/*budget* (predicate-probe/query-budget)
-            timeout/*deadline*       (timeout/effective-deadline (:qtimeout parsed-q))]
+  (binding [probe/*budget*     (probe/query-budget inputs)
+            timeout/*deadline* (timeout/effective-deadline (:qtimeout parsed-q))]
     (let [udf-db (first (filter db/-searchable? inputs))]
       (binding [built-ins/*udf-db* udf-db]
         (let [{:keys [plan sources late-clauses rels result-set]

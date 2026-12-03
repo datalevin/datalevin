@@ -20,7 +20,6 @@
   (:import
    [datalevin.utl QueryKey$KeyAccumulator]
    [java.util AbstractCollection Collection Collections List]
-   [java.util.concurrent Callable ExecutorService Future]
    [org.eclipse.collections.impl.list.mutable FastList]))
 
 (defn- key-set-sink
@@ -85,33 +84,14 @@
         join-steps
         (subvec (vec join-steps) 0 (- (count join-steps) (count filters)))]
     (case (count join-steps)
-      1
-      (step-execute-pipe (first join-steps) db (p/list-tuple-pipe tuples) sink)
-
-      2
-      (if (or (pipeline/writing? db) (not storage/*parallel-list-scan?*))
-        (let [middle (step-execute (first join-steps) db tuples)]
-          (step-execute-pipe (peek join-steps) db
-                             (p/list-tuple-pipe middle) sink))
-        (let [middle   (p/tuple-pipe)
-              bindings (get-thread-bindings)
-              tasks    [^Callable
-                        #(with-bindings bindings
-                           (try
-                             (step-execute-pipe
-                               (first join-steps) db
-                               (p/list-tuple-pipe tuples) middle)
-                             (finally (p/finish middle))))
-                        ^Callable
-                        #(with-bindings bindings
-                           (step-execute-pipe (peek join-steps) db middle
-                                              sink))]]
-          (doseq [^Future f (.invokeAll ^ExecutorService
-                                        (pipeline/get-pipe-thread-pool) tasks)]
-            (.get f))))
-
-      (raise "Unsupported indexed semi-join step count"
-             {:step-count (count join-steps)}))))
+      0 (raise "Indexed semi-join requires an index step" {:step-count 0})
+      1 (step-execute-pipe (first join-steps) db (p/list-tuple-pipe tuples) sink)
+      (if (or (not storage/*parallel-list-scan?*) (pipeline/writing? db))
+        (let [input (reduce #(step-execute %2 db %1) tuples (pop join-steps))]
+          (step-execute-pipe (peek join-steps) db (p/list-tuple-pipe input) sink))
+        (pipeline/run-pipeline-into
+          db join-steps (count join-steps) (p/list-tuple-pipe tuples) sink
+          false step-execute-pipe)))))
 
 (defn index-semi-join-execute-into
   [db key-indices join-steps tuples sink step-type step-execute step-execute-pipe]

@@ -18,6 +18,7 @@
    [datalevin.buffer :as bf]
    [datalevin.constants :as c]
    [datalevin.custom-datalog :as cd]
+   [datalevin.custom-kv :as custom-kv]
    [datalevin.datom :as d]
    [datalevin.db.tx.plan]
    [datalevin.embedding :as emb]
@@ -1487,6 +1488,36 @@
                               ts))
           (catch Exception _)))
       ts)))
+
+(defn long-key-fanout-summary
+  "Read a sample's posting-list degrees using one AVE cursor. Consecutive
+  occurrences of the same key share a lookup and each contribute a row.
+  Returns nil for keys that need the ordinary per-row lookup."
+  [^Store store attr ^List rows index]
+  (let [props ((schema store) attr)
+        vt    (:db/valueType props)
+        aid   (:db/aid props)
+        raw   (kv/raw-lmdb (.-lmdb store))
+        n     (.size rows)]
+    (when (and aid (or (identical? vt :db.type/ref) (identical? vt :db.type/long))
+               (instance? datalevin.binding.cpp.CppLMDB raw)
+               (not (custom-kv/custom-dbi? raw c/ave)))
+      #_{:clj-kondo/ignore [:unused-binding]} ; scan manages the DBI internally
+      (scan/scan raw c/ave
+        (loop [i 0 last-key 0 last-degree 0 hits 0 sum 0.0]
+          (if (< i n)
+            (let [v (aget ^objects (.get rows i) index)]
+              (when (instance? Long v)
+                (let [k      (long v)
+                      degree (if (and (pos? i) (= k last-key))
+                               last-degree
+                               (long (cpp/list-count-at
+                                       rtx cur (b/indexable c/e0 aid k vt c/g0)
+                                       :avg)))]
+                  (recur (inc i) k degree (if (pos? degree) (inc hits) hits)
+                         (+ sum degree)))))
+            {:n n :sum sum :hits hits}))
+        (throw e)))))
 
 (defn default-ratio*
   [^Store store a aid]

@@ -8,176 +8,95 @@
 ;; You must not remove this notice, or any other, from this software.
 ;;
 (ns ^:no-doc datalevin.query.optimizer.predicate-probe
-  "Test scalar prefix survival before choosing indexed access to a SIP target."
+  "Identify hash targets whose known join keys can restrict the initial scan."
   (:require [datalevin.constants :as c]
             [datalevin.db :as db]
-            [datalevin.interface :as i]
-            [datalevin.query.optimizer.reference-filters :as rf]
+            [datalevin.query.optimizer.reference-filters :as filters]
             [datalevin.query.plan :as plan]
             [datalevin.query.plan.hash-join :as hj]
-            [datalevin.timeout :as timeout]
-            [datalevin.util :as u])
+            [datalevin.query.predicate :as qpred])
   (:import [datalevin.db DB]
            [datalevin.storage Store]
-           [datalevin.utl QueryKey]
-           [java.util ArrayList Collections List Random]
-           [java.util.concurrent ThreadLocalRandom]))
+           [java.nio.charset StandardCharsets]))
 
-(def ^:private sample-size 512)
-(def ^:private log-threshold (Math/log (/ 2.0 0.05)))
-(def ^:dynamic *budget* nil)
+(defn- entity-merge-on? [step attr]
+  (and (= :merge (plan/step-type step)) (= 0 (:index step))
+       (nil? (:result step))
+       (some #(= attr (first %)) (:attrs-v step))))
 
-(defn query-budget []
-  (or *budget* (volatile! 2048)))
+(defn- point-values
+  "Prove the AVE scan visits each allowed value once and that membership of
+  the decoded EAV value implements the same equality as the index."
+  [value-type ranges]
+  (when (and (vector? ranges) (seq ranges))
+    (let [valid? (case value-type
+                   :db.type/string (let [encoder (.newEncoder StandardCharsets/UTF_8)]
+                                     #(and (string? %) (.canEncode encoder ^String %)))
+                   (:db.type/long :db.type/ref) int?
+                   nil)]
+      (when valid?
+        (reduce (fn [values [[edge value :as lo] hi]]
+                  (if (and (= :closed edge) (= lo hi) (valid? value)
+                           (not (contains? values value)))
+                    (conj values value)
+                    (reduced nil)))
+                #{} ranges)))))
 
-(defn- below-cutoff?
-  "Single fixed-look Bernoulli KL bound, with 0.025 in the lower tail."
-  [^long hits ^double cutoff]
-  (let [p (/ (double hits) (double sample-size))]
-    (and (< p cutoff)
-         (> (* (double sample-size)
-               (+ (if (zero? hits) 0.0 (* p (Math/log (/ p cutoff))))
-                  (* (- 1.0 p) (- (Math/log1p (- p)) (Math/log1p (- cutoff))))))
-            (double log-threshold)))))
+(defn- value-lookup [{:keys [attr range]} value-type]
+  (if (nil? range)
+    [[attr {:skip? false}]]
+    (when-let [values (point-values value-type range)]
+      [[attr {:skip? false :pred (qpred/shareable-predicate #(contains? values %))}]])))
 
-(defn- scalar? [schema attr]
-  (let [props (schema attr)]
-    (and (rf/safe-check? props {})
-         (not= :db.cardinality/many (:db/cardinality props)))))
+(defn- posting-lookup
+  [database tgt-steps attr]
+  (when (and (instance? DB database) (instance? Store (:store database))
+             (= 2 (count tgt-steps)))
+    (let [[init merge-step] tgt-steps]
+      (when (and (not= attr (:attr init)) (plan/projected-init-key init)
+                 (entity-merge-on? merge-step attr))
+        (let [schema (db/-schema database)
+              key    (schema attr)
+              value  (schema (:attr init))]
+          (when (and (#{:db.type/ref :db.type/long} (:db/valueType key))
+                     (not (:db/noindex key))
+                     (not= :db.cardinality/many (:db/cardinality key))
+                     (filters/safe-check? value {})
+                     (not= :db.cardinality/many (:db/cardinality value)))
+            (value-lookup init (:db/valueType value))))))))
 
-(defn- checks
-  "Negative slots name initialization columns. Other slots refer to earlier
-  reads. Keep the physical projection order even when checks execute early."
-  [schema init merges]
-  (loop [steps (seq merges) cols (mapv bit-not (range (count (:cols init)))) reads []]
-    (if-let [step (first steps)]
-      (when (and (= :merge (plan/step-type step)) (nil? (:result step)))
-        (let [eid (nth cols (:index step))
-              source-attr (if (neg? (long eid)) (:attr init) (:attr (nth reads eid)))
-              attrs (sort-by #(get-in schema [(first %) :db/aid]) (:attrs-v step))]
-          (when (and (or (= eid -1) (= :db.type/ref (:db/valueType (schema source-attr))))
-                     (every? #(scalar? schema (first %)) attrs))
-            (let [start (count reads)
-                  read-attr (fn [[a {:keys [pred fidx] :as opts}]]
-                              ;; Skipping an unclassified predicate gives an
-                              ;; upper bound on scalar prefix survivors.
-                              {:attr a :eid eid :equal (when fidx (nth cols fidx))
-                               :pred (when (rf/safe-check? (schema a) opts) pred)})]
-              (recur (next steps)
-                     (into cols (keep-indexed (fn [i [_ opts]]
-                                                (when-not (:skip? opts) (+ start (long i)))) attrs))
-                     (into reads (map read-attr) attrs))))))
-      reads)))
+(defn target-lookup
+  "Reproduce a late SIP target initialization by reading each matching entity."
+  [database {:keys [link in-size tgt-size tgt-steps]}]
+  (when (hj/late-sip? link in-size tgt-size)
+    (posting-lookup database tgt-steps (:attr link))))
 
-(def ^:private exhausted (Object.))
+(defn- filtered-posting-target
+  [database {:keys [link link-e in-cols tgt-steps]}]
+  (let [init (first tgt-steps)]
+    (when (and (:range init)
+               (>= (long (or (:mcount init) 0)) (long c/hash-join-min-input-size)))
+      (when-let [[attr key] (case (:type link)
+                              :_ref   [(:attr link) link-e]
+                              :val-eq [(get (:attrs link) (:tgt link)) (:var link)]
+                              nil)]
+        (let [cols (:cols (peek tgt-steps))
+              index (get (plan/cols->attrs in-cols) key)]
+          ;; The hash join and the posting list must refer to the same column.
+          (when-let [target-index (plan/find-index attr cols)]
+            (when (and index (= target-index (get (plan/cols->attrs cols) key)))
+              (when-let [lookup (posting-lookup database tgt-steps attr)]
+                {:attr attr :index index :initial-rows (:mcount init)
+                 :lookup lookup}))))))))
 
-(defn- check-row
-  [store reads order remaining ^objects row]
-  (let [values (object-array (count reads))
-        fetched (boolean-array (count reads))]
-    (letfn [(value-at [index]
-              (cond
-                (neg? (long index)) (aget row (bit-not (long index)))
-                (aget fetched index) (aget values index)
-                :else
-                (let [{:keys [eid attr]} (nth reads index)
-                      e (value-at eid)
-                      v (cond (or (nil? e) (identical? e exhausted)) e
-                              (zero? (long @remaining)) exhausted
-                              :else (do (vreset! remaining (dec (long @remaining)))
-                                        (i/ea-first-v store e attr)))]
-                  (aset-boolean fetched index true)
-                  (aset values index v)
-                  v)))]
-      (loop [[index & more] order]
-        (if (nil? index) true
-            (let [{:keys [pred equal]} (nth reads index)
-                  v (value-at index)]
-              (cond (identical? v exhausted) exhausted
-                    (or (nil? v) (and pred (not (pred v)))) false
-                    (some? equal) (let [w (value-at equal)]
-                                    (cond (identical? w exhausted) exhausted
-                                          (QueryKey/equiv v w) (recur more)
-                                          :else false))
-                    :else (recur more))))))))
-
-(defn- probe [store reads ^List sample cutoff]
-  (locking *budget*
-    ;; Even all misses must be able to certify the change at the final look.
-    (when (and (>= (long @*budget*) (long sample-size))
-               (below-cutoff? 0 cutoff)
-               (some #(or (:pred %) (:equal %)) reads))
-      (let [before (long @*budget*)
-            rows (ArrayList. sample)
-            ^Random rng (if-some [seed u/*reservoir-sampling-seed*]
-                  (Random. (long seed)) (ThreadLocalRandom/current))
-            order (sort-by #(let [check (nth reads %)]
-                              (if (or (:pred check) (:equal check)) 0 1))
-                           (range (count reads)))]
-        (Collections/shuffle rows rng)
-        (loop [n 0 hits 0]
-          (if (= n (long sample-size))
-            (when (below-cutoff? hits cutoff)
-              {:samples n :hits hits :lookups (- before (long @*budget*))
-               :cutoff cutoff})
-            (do (timeout/assert-time-left)
-                (let [hit (check-row store reads order *budget* (.get rows n))]
-                  (when-not (identical? hit exhausted)
-                    (recur (inc n) (if hit (inc hits) hits)))))))))))
-
-(defn- probe-target? [schema step]
-  (let [[init & merges] (:tgt-steps step)
-        attr (get-in step [:link :attr])]
-    (and (= :hash-join (plan/step-type step))
-         (hj/late-sip? (:link step) (:in-size step) (:tgt-size step))
-         (= :init (plan/step-type init))
-         (= 2 (count (:cols init)) (count (:vars init)))
-         (not (:know-e? init)) (every? #(nil? (get init %)) [:val :range :pred :result])
-         (pos? (long (or (:mcount init) 0)))
-         (not= attr (:attr init))
-         (scalar? schema (:attr init))
-         (scalar? schema attr)
-         (= :db.type/ref (get-in schema [attr :db/valueType]))
-         (not (get-in schema [attr :db/noindex]))
-         (= 1 (count merges))
-         (let [merge-step (first merges)]
-           (and (= :merge (plan/step-type merge-step)) (= 0 (:index merge-step))
-                (nil? (:result merge-step))
-                (some #(= attr (first %)) (:attrs-v merge-step)))))))
-
-(defn select-target
-  "Annotate a retained reverse-reference hash join after a scalar prefix and
-  one equal-value expansion. Expansion fanout sets a planning crossover.
-  Execution verifies the actual input and posting cost before taking it."
-  [database trace]
-  (let [init (get-in trace [0 :steps 0])
-        sample (:sample init)]
-    (if-not (and *budget* (instance? DB database)
-                 (instance? Store (:store database)) (not (db/pending-tx-cache? database))
-                 (= :init (some-> init plan/step-type))
-                 (<= (long sample-size) (count sample) (long c/init-exec-size-threshold))
-                 (pos? (long (or (:mcount init) 0))))
-      trace
-      (let [schema (db/-schema database)
-            index (first (keep-indexed
-                           (fn [i stage]
-                             (when (= :hash-join (some-> stage :steps first plan/step-type)) i))
-                           trace))]
-        (or
-          (when (and index (<= 2 (long index)))
-            (let [join (get-in trace [index :steps 0])
-                  expansion (nth trace (dec (long index)))
-                  link (first (:steps expansion))
-                  prefix (subvec trace 0 (dec (long index)))
-                  scalar-size (long (:size (peek prefix)))]
-              (when (and (= 1 (count (:steps expansion)))
-                         (= :link (some-> link plan/step-type)) (= :val-eq (:type link))
-                         (pos? scalar-size) (probe-target? schema join))
-                (let [fanout (max 1.0 (/ (double (:size expansion)) scalar-size))
-                      cutoff (/ (double c/hash-join-min-input-size)
-                                (* (double (:mcount init)) fanout))]
-                  (when (< 0.0 cutoff 1.0)
-                    (when-let [reads (checks schema init (next (mapcat :steps prefix)))]
-                      (when-let [decision (probe (:store database) reads sample cutoff)]
-                        (assoc-in trace [index :steps 0 :tgt-steps 0 :predicate-probe] decision))))))))
-          trace)))))
+(defn annotate-target
+  "After join ordering, offer a posting lookup on a shared scalar column.
+  Compare its actual domain with the filtered initialization at execution."
+  [database {:keys [link tgt-steps in-size tgt-size] :as step}]
+  (if (hj/late-sip? link in-size tgt-size)
+    (if-let [lookup (posting-lookup database tgt-steps (:attr link))]
+      (assoc-in step [:tgt-steps 0 :sip-lookup] lookup)
+      step)
+    (if-let [target (filtered-posting-target database step)]
+      (assoc step :posting-target target)
+      step)))

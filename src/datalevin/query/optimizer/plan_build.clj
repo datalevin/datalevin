@@ -16,11 +16,10 @@
    [datalevin.parser :as dp]
    [datalevin.query-util :as qu]
    [datalevin.query.optimizer.estimates
-    :refer [estimate-hash-join-cost incoming-link-counts]]
+    :refer [estimate-hash-join-cost estimate-link-cost incoming-link-counts]]
    [datalevin.query.optimizer.existence :as existence]
    [datalevin.query.optimizer.existence-placement :as placement]
    [datalevin.query.optimizer.terminal-probe :as probe]
-   [datalevin.query.optimizer.predicate-probe :as predicate-probe]
    [datalevin.query.optimizer.fanout-probe :as fanout]
    [datalevin.query.optimizer.graph :as qog]
    [datalevin.query.optimizer.plan-build.deferred :as deferred]
@@ -335,6 +334,26 @@
                     (set (nth p 0))))
                 plans))))
 
+(defn- limit-wide-layer [plans]
+  ;; Rank the layer after merging equivalent prefixes. Stable sorting preserves
+  ;; the existing traversal order for equal accumulated costs.
+  (if (> (count plans) 128)
+    (into (empty plans) (take 32 (sort-by (comp :cost val) plans)))
+    plans))
+
+(defn- plan-tables
+  "Return nil when a previously pruned search runs out of prefixes."
+  [n initial-plans next-layer budget?]
+  (let [tables (doto (FastList. (int n)) (.add initial-plans))]
+    (loop [depth 1 pruned? false]
+      (if (= depth n)
+        tables
+        (let [layer (next-layer (.getLast tables))]
+          (when-not (and pruned? (empty? layer))
+            (let [kept (if budget? (limit-wide-layer layer) layer)]
+              (.add tables kept)
+              (recur (inc depth) (or pruned? (not (identical? kept layer)))))))))))
+
 (defn- dp-table-key
   [table node-ids entities]
   (if node-ids
@@ -354,6 +373,43 @@
 (defn- trace-steps
   [^List tables ^long n-1 node-ids]
   (trace-finish tables n-1 node-ids (apply min-key :cost (vals (.get tables n-1)))))
+
+(defn- dominated-reverse-sample? [child-base parent-base forward-link]
+  (when (and child-base parent-base (seq (:sample (peek (:steps parent-base)))))
+    (let [ceiling   (long (join/indexed-join-cost child-base forward-link parent-base nil))
+          remaining (- ceiling (long (:cost parent-base)))
+          outer     (long (:size parent-base))]
+      ;; Even at zero expansion the indexed join pays per outer row. A hash
+      ;; join pays for the build-side base and both inputs. Preserve cost ties.
+      (or (neg? remaining)
+          (and (> (long (estimate-link-cost outer 0)) remaining)
+               (or (< outer (long c/hash-join-min-input-size))
+                   (> (long (estimate-hash-join-cost outer (long (:size child-base))))
+                      (- remaining (long (:cost child-base))))))))))
+
+(defn- reference-pair-roots
+  "With one reference between two entities the forward order is complete
+  and needs no reverse fanout. Only that reverse order can use its sample."
+  [nodes component bases]
+  (let [[a b]   (seq component)
+        a-links (:links (nodes a))
+        b-links (:links (nodes b))
+        a-link  (first a-links)
+        b-link  (first b-links)]
+    (if (and (= 1 (count a-links)) (= 1 (count b-links))
+             (= b (:tgt a-link)) (= a (:tgt b-link))
+             (= (:attr a-link) (:attr b-link)))
+      (cond
+        (and (= :ref (:type a-link)) (= :_ref (:type b-link))
+             (dominated-reverse-sample? (bases [a]) (bases [b]) a-link))
+        (select-keys bases [[a]])
+
+        (and (= :ref (:type b-link)) (= :_ref (:type a-link))
+             (dominated-reverse-sample? (bases [b]) (bases [a]) b-link))
+        (select-keys bases [[b]])
+
+        :else bases)
+      bases)))
 
 (defn- plan-component
   ([db sources rules nodes incoming-link-counts required-vars component deferred]
@@ -388,39 +444,46 @@
                                          (fn [i e]
                                            [e (set (take i entity-order))]))
                                        entity-order))
-                 initial-bases (if (seq entity-order)
-                                  (select-keys base-plans
-                                               [[(first entity-order)]])
-                                  base-plans)
+                 initial-bases (cond
+                                 (seq entity-order)
+                                 (select-keys base-plans [[(first entity-order)]])
+
+                                 (and (= n 2) (empty? groups) (<= 2 (long c/plan-search-max)))
+                                 (reference-pair-roots nodes component base-plans)
+
+                                 :else base-plans)
                  initial-plans (if node-ids
                                  (dp-initial-plans initial-bases node-ids)
                                  initial-bases)
-                 ratios        (ConcurrentHashMap.)
-                 build-cache   (IdentityHashMap.)
                  n-1           (dec n)
-                 pn            ^long (min (long c/plan-search-max)
-                                          (long (u/n-permutations n 2)))
-                 tables        (FastList. n)]
-             (.add tables initial-plans)
-             (dotimes [i n-1]
-               (let [plans (plans db sources rules nodes node-ids
-                                  incoming-link-counts required-vars pairs
-                                  base-plans groups predecessors
-                                  (.get tables i) ratios build-cache)]
-                 (.add tables (if (< pn (count plans))
-                                (shrink-space plans node-ids) plans))))
-             (if (empty? (.get tables n-1))
-               [nil]
-               (let [incumbent (trace-steps tables n-1 node-ids)]
-                 (if-let [rival (when (and (= n 3) probe/*budget* (= 3 (count nodes))
-                                           (= 1 (count sources)) (empty? groups)
-                                           (nil? entity-order))
-                                  (probe/rival-finish db incumbent (vals (.get tables n-1))))]
-                   (trace-finish tables n-1 node-ids rival)
-                   (or (when (and (empty? groups) (nil? entity-order))
-                         (siblings/prefer-filtered-sibling
-                           db sources rules base-plans ratios build-cache incumbent))
-                       incumbent)))))))))))
+                 pn            (min (long c/plan-search-max) (* n n-1))]
+             (loop [budget? true]
+               (let [ratios      (ConcurrentHashMap.)
+                     build-cache (IdentityHashMap.)
+                     next-layer  (fn [previous]
+                                   (let [layer (plans db sources rules nodes node-ids
+                                                      incoming-link-counts required-vars pairs
+                                                      base-plans groups predecessors previous
+                                                      ratios build-cache)]
+                                     (if (< pn (count layer))
+                                       (shrink-space layer node-ids) layer)))
+                     tables      (plan-tables n initial-plans next-layer budget?)]
+                 (cond
+                   ;; Directed links and prerequisites can leave a cheap prefix
+                   ;; without a legal completion. Retry with fresh search evidence.
+                   (nil? tables) (recur false)
+                   (empty? (.getLast ^FastList tables)) [nil]
+                   :else
+                   (let [incumbent (trace-steps tables n-1 node-ids)]
+                     (if-let [rival (when (and (= n 3) probe/*budget* (= 3 (count nodes))
+                                               (= 1 (count sources)) (empty? groups)
+                                               (nil? entity-order))
+                                      (probe/rival-finish db incumbent (vals (.getLast ^FastList tables))))]
+                       (trace-finish tables n-1 node-ids rival)
+                       (or (when (and (empty? groups) (nil? entity-order))
+                             (siblings/prefer-filtered-sibling
+                               db sources rules base-plans ratios build-cache incumbent))
+                           incumbent)))))))))))))
 
 (def ^:private connected-components qog/connected-components)
 
@@ -452,9 +515,7 @@
         (mapv #(->> %
                     (deferred/order-local-filter-alternative db)
                     (deferred/order-reference-filter-alternative db)) alternatives)]
-    {:plans    (mapv #(->> (vec (:plan %))
-                           (predicate-probe/select-target db)
-                           (join/annotate-reusable-sip-domains db))
+    {:plans    (mapv #(join/annotate-sip-targets db (vec (:plan %)))
                      alternatives)
      :deferred deferred
      :attribute-group-planning

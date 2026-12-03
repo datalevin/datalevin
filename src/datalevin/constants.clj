@@ -853,9 +853,9 @@ above which, the same number of items will be sampled instead"}
   init-exec-size-threshold 1000)
 
 (def ^{:dynamic true
-       :doc     "Upper bound on the plan search space. When the number of plans
-considered exceeds this cap, the planner switches from exhaustive to greedy. Default
-is Integer/MAX_VALUE, i.e. no cap."}
+       :doc     "Upper bound on access-plan search expansions and on the layer size
+at which join search merges orders covering the same nodes. Join search also
+retains the 32 cheapest prefixes when a reduced layer exceeds 128 entries."}
   plan-search-max Integer/MAX_VALUE)
 
 (def ^{:dynamic true
@@ -928,7 +928,7 @@ must be capable of saving before the planner expands their placement states."}
   hash-join-min-input-size 20000)
 
 (def ^{:dynamic true
-       :doc     "Restrict large native multi-key hash targets with batched index
+       :doc     "Restrict large native hash targets with batched index
                  probes when the runtime domain is sufficiently selective."}
   hash-join-batched-probes? true)
 

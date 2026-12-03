@@ -14,6 +14,7 @@
    [datalevin.parser :as dp]
    [datalevin.query-util :as qu]
    [datalevin.query.optimizer.existence :as existence]
+   [datalevin.query.optimizer.early-witness :as early-witness]
    [datalevin.query.optimizer.rewrite
     :refer [get-not-join-source get-not-join-vars]]
    [datalevin.query.plan :as qplan :refer [find-index]]))
@@ -199,10 +200,12 @@
            (into {}
                  (map
                    (fn [[src components]]
-                     (let [required (required-plan-vars context src)]
-                       [src
-                        (mapv #(filtered-semi-join required %)
-                              components)])))
+                     (let [required (required-plan-vars context src)
+                           single? (= 1 (count components))]
+                       [src (mapv #(or (when single?
+                                         (early-witness/place % required (:parsed-q context)))
+                                       (filtered-semi-join required %))
+                                  components)])))
                  plan))
     context))
 

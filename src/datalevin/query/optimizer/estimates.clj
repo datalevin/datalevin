@@ -334,13 +334,15 @@
   [^DB db ^List rows attr index]
   (let [store (.-store db)
         n     (.size rows)]
-    (loop [i 0 hits 0 sum 0.0]
-      (if (< i n)
-        (let [^objects row (.get rows i)
-              degree (long (av-size store attr (aget row index)))]
-          (recur (u/long-inc i) (if (pos? degree) (inc hits) hits)
-                 (+ sum degree)))
-        {:n n :sum sum :hits hits}))))
+    (or (when (and (>= n 32) (instance? Store store))
+          (storage/long-key-fanout-summary store attr rows index))
+        (loop [i 0 hits 0 sum 0.0]
+          (if (< i n)
+            (let [^objects row (.get rows i)
+                  degree (long (av-size store attr (aget row index)))]
+              (recur (u/long-inc i) (if (pos? degree) (inc hits) hits)
+                     (+ sum degree)))
+            {:n n :sum sum :hits hits})))))
 
 (defn sampled-link-ratio
   "Floor the observed mean by the one-sided 95% Wilson upper match rate

@@ -64,7 +64,8 @@
   [db]
   (l/writing? (.-lmdb ^Store (.-store ^DB db))))
 
-(defn- run-pipeline-into
+(defn run-pipeline-into
+  "Stream two or more steps between an optional input pipe and a sink."
   ^objects [db steps n input sink counting? step-execute-pipe]
   (let [n-1      (dec ^long n)
         deadline timeout/*deadline*

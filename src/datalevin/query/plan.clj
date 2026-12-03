@@ -365,15 +365,21 @@
   [step]
   (hash-join/reusable-sip-bitmap step *sip-domains* *explain*))
 
-(defn- probe-init-key [init]
+(defn projected-init-key
+  "Return the value variable of a native [entity value] scan with no residual predicate."
+  [init]
   (when (and (instance? InitStep init) (not (:know-e? init))
-             (nil? (:val init)) (nil? (:range init))
-             (nil? (:pred init)) (nil? (:result init))
+             (nil? (:val init)) (nil? (:pred init)) (nil? (:result init))
              (pos? (long (or (:mcount init) 0))))
     (let [[entity key :as vars] (:vars init)]
       (when (and (= 2 (count vars)) (symbol? entity) (symbol? key) (not= entity key)
                  (= (:cols init) [entity #{(:attr init) key}]))
         key))))
+
+(defn probe-init-key
+  "Return the bound value variable of a full [entity value] initialization."
+  [init]
+  (when-not (:range init) (projected-init-key init)))
 
 (defn- multi-key-probe-index [in-cols target-cols key]
   (let [input-vars (cols->attrs in-cols)]
@@ -390,31 +396,34 @@
     (and (not (:db/noindex props)) (#{:db.type/long :db.type/ref} (:db/valueType props)))))
 
 (defn batched-hash-target
-  "Admit only native, unfiltered initializations with a bound integer key.
-  Multi-key joins are the measured use case; existing SIP handles other cases."
-  [database {:keys [in-cols tgt-steps tgt-size]}]
+  "Choose an indexed initialization for an already selected hash join."
+  [database {:keys [in-cols tgt-steps tgt-size posting-target]}]
   (when (and c/hash-join-batched-probes?
              (instance? DB database)
-             (instance? Store (.-store ^DB database))
-             (>= (long tgt-size) (long c/hash-join-min-input-size))
-             (< 1 (count in-cols)))
-    (let [init (first tgt-steps)]
-      (when-let [key (probe-init-key init)]
-        (let [attr (:attr init) target-cols (:cols (peek tgt-steps))]
-          (when (and (< 1 (count target-cols))
-                     (every? #(and (instance? MergeScanStep %) (nil? (:result %)))
-                             (next tgt-steps))
-                     (indexed-probe-attr? database attr))
-            (when-some [index (multi-key-probe-index in-cols target-cols key)]
-              {:attr attr :index index :initial-rows (:mcount init)})))))))
+             (instance? Store (.-store ^DB database)))
+    (if posting-target
+      (when-not (db/pending-tx-cache? database) posting-target)
+      (when (and (>= (long tgt-size) (long c/hash-join-min-input-size))
+                 (< 1 (count in-cols)))
+        (let [init (first tgt-steps)]
+          (when-let [key (probe-init-key init)]
+            (let [attr (:attr init) target-cols (:cols (peek tgt-steps))]
+              (when (and (< 1 (count target-cols))
+                         (every? #(and (instance? MergeScanStep %) (nil? (:result %)))
+                                 (next tgt-steps))
+                         (indexed-probe-attr? database attr))
+                (when-some [index (multi-key-probe-index in-cols target-cols key)]
+                  {:attr attr :index index :initial-rows (:mcount init)})))))))))
 
 (defn batched-hash-join-execute-into
   "Restrict only the target initialization, then run the original projection
   and hash join with every shared key and its original multiplicity."
-  [database {:keys [in-cols tgt-steps]} target ^List input sink]
-  (hash-join/batched-hash-join-execute-into
-    database in-cols tgt-steps target input sink step-execute execute-steps
-    *explain*))
+  ([db step target input sink]
+   (batched-hash-join-execute-into db step target input nil sink))
+  ([db {:keys [in-cols tgt-steps]} target input src sink]
+   (hash-join/batched-hash-join-execute-into
+     db in-cols tgt-steps target input src sink step-execute execute-steps
+     *explain*)))
 
 (defn sip-execute-pipe
   "Execute hash join with SIP (Sideways Information Passing) optimization.
@@ -483,13 +492,7 @@
           (when (pos? (.size input))
             (sip-execute-pipe db link link-e in-cols tgt-steps input sink)))
         (if-let [target (batched-hash-target db this)]
-          (let [input (FastList.)]
-            (when src
-              (loop []
-                (when-let [tuple (p/produce src)]
-                  (.add input tuple)
-                  (recur))))
-            (batched-hash-join-execute-into db this target input sink))
+          (batched-hash-join-execute-into db this target (FastList.) src sink)
           (normal-hash-join-execute-pipe db in-cols tgt-steps src sink)))))
 
   (-explain [this _]
@@ -499,7 +502,8 @@
                                               "link")
          (cond
            (:sip-domain-id this) " with reusable-domain SIP"
-           (:predicate-probe (first tgt-steps)) " with SIP (indexed target eligible after predicate probing)"
+           (:sip-lookup (first tgt-steps)) " with SIP (costed reverse postings)"
+           (:posting-target this) (str " with costed postings on " (:attr (:posting-target this)))
            (hash-join/late-sip? link (long in-size) (long tgt-size)) " with SIP"
            :else nil)
          ".")))
