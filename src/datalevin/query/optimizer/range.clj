@@ -555,7 +555,70 @@
                (or (implied-equalities (first args)) {}) (next args)))
         nil))))
 
-(defn- pushdown-implied-equalities
+(defn- interval-arm
+  "Recognize a bounded numeric interval conjoined with literal tests."
+  [branch]
+  (when (and (list? branch) (= 'and (first branch)))
+    (let [bounds
+          (reduce
+            (fn [acc term]
+              (let [[op v x] (when (list? term) term)]
+                (if (and (qu/binding-var? v) (= 3 (count term)))
+                  (case op
+                    (>= <=) (if (or (int? x)
+                                    (and (double? x) (Double/isFinite x)))
+                              (update-in acc [v op] (fnil conj []) x)
+                              (reduced nil))
+                    = (if (or (string? x) (keyword? x) (number? x)) acc
+                          (reduced nil))
+                    in (if (and (vector? x) (every? string? x)) acc
+                           (reduced nil))
+                    (reduced nil))
+                  (reduced nil))))
+            {} (rest branch))]
+      (when (= 1 (count bounds))
+        (let [[v {lo '>= hi '<=}] (first bounds)]
+          (when (and (seq lo) (seq hi))
+            [v (apply max lo) (apply min hi)
+             (set (map class (concat lo hi)))]))))))
+
+(defn- inferred-interval
+  "Return a necessary scan bound shared by all arms of a correlated OR.
+  Keep the original predicate to check gaps and each arm's other tests."
+  [form]
+  (when (and (list? form) (= 'or (first form)) (next (next form)))
+    (let [arms (mapv interval-arm (rest form))]
+      (when (and (every? some? arms) (apply = (map first arms)))
+        (let [types (reduce into #{} (map peek arms))
+              lo    (apply min (map second arms))
+              hi    (apply max (map #(nth % 2) arms))
+              t     (cond (= types #{Long}) :db.type/long
+                          (= types #{Double}) :db.type/double)]
+          (when (and t (<= lo hi))
+            [(ffirst arms) t [[:closed (if (and (double? lo) (zero? lo)) -0.0 lo)]
+                              [:closed (if (and (double? hi) (zero? hi)) 0.0 hi)]]]))))))
+
+(defn- pushdown-implied-interval
+  [context helpers form]
+  (if-let [[v t bounds] (inferred-interval form)]
+    (if-let [value-type (:attr-value-type helpers)]
+      (update context :graph
+              (fn [graph]
+                (reduce-kv
+                  (fn [g source nodes]
+                    (assoc g source
+                           (w/postwalk
+                             (fn [m]
+                               (if (and (= v (:var m))
+                                        (= t (value-type source (:attr m))))
+                                 (add-range m bounds)
+                                 m))
+                             nodes)))
+                  {} graph)))
+      context)
+    context))
+
+(defn- pushdown-implied-restrictions
   [context helpers clause gseq]
   (reduce-kv
     (fn [context v pred]
@@ -567,7 +630,8 @@
               (update :opt-clauses conj inferred)
               (update :graph #(add-pred-clause helpers % inferred v))))
         context))
-    context (implied-equalities (first clause))))
+    (pushdown-implied-interval context helpers (first clause))
+    (implied-equalities (first clause))))
 
 (defn- total-prefix-expression
   "Recognize a prefix that is total on strings. Plain subs can throw on short
@@ -807,7 +871,7 @@
       context)))
 
 (defn pushdown-predicates
-  "Push unary predicates and implied equality restrictions into value scans.
+  "Push unary predicates and implied scalar restrictions into value scans.
   Multi-variable predicates remain late to enforce correlations between vars."
   [{:keys [parsed-q graph] :as context} helpers]
   (let [context (pushdown-prefix-expressions context helpers)
@@ -825,7 +889,7 @@
           (if (and (instance? Predicate where)
                    (< 1 (count (qu/collect-vars (:args where))))
                    (not (source-form? (:args where))))
-            (pushdown-implied-equalities
+            (pushdown-implied-restrictions
               c helpers (nth (:qorig-where parsed-q) i) gseq)
             c)))
       context (:qwhere parsed-q))))

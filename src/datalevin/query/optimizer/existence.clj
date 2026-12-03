@@ -25,6 +25,42 @@
                (rest (first clause)))
        (not-any? coll? (rest (first clause)))))
 
+(defn ordered-witness
+  "Recognize a connected pattern body with one outer-to-local inequality.
+  For each group, a minimum or maximum suffices to test for a witness."
+  [database vars clauses]
+  (when (< 1 (count vars))
+    (let [pattern? #(and (vector? %) (= 3 (count %)) (keyword? (second %)))
+          [before [comparison & after]] (split-with pattern? clauses)
+          [op left right :as call] (first comparison)
+          outer-vars (set vars)]
+      (when (and (simple-predicate? comparison) (= 3 (count call))
+                 (#{'< '<= '> '>=} op)
+                 (qu/binding-var? left) (qu/binding-var? right)
+                 (not= (contains? outer-vars left) (contains? outer-vars right))
+                 (every? pattern? after))
+        (let [left-local? (not (contains? outer-vars left))
+              witness     (if left-local? left right)
+              threshold   (if left-local? right left)
+              keys        (into [] (remove #{threshold}) vars)
+              body        (into (vec before) after)
+              [source]    (filter #(= witness (nth % 2)) before)
+              value-type  (get-in (db/-schema database) [(second source) :db/valueType])
+              body-vars   (qu/collect-vars body)]
+          (when (and (#{:db.type/long :db.type/double :db.type/float} value-type)
+                     (= 1 (count (filter #(some #{witness} %) body)))
+                     (not= witness (first source))
+                     (not (contains? body-vars threshold))
+                     (every? body-vars keys)
+                     (reduce (fn [known pattern]
+                               (let [vars (qu/collect-vars pattern)]
+                                 (if (some known vars) (into known vars)
+                                     (reduced nil))))
+                             (set keys) body))
+            {:keys keys :threshold threshold :witness witness :value-type value-type
+             :body body :comparison comparison
+             :minimum? (= left-local? (boolean (#{'< '<=} op)))}))))))
+
 (defn- replace-where
   [context forms]
   (-> context

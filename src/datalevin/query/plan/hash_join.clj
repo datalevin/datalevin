@@ -310,7 +310,7 @@
                 (if (= a join-attr)
                   [a (-> opts
                          (update :pred #(compose-pred % bm-pred))
-                         (dissoc :range-pred?))]
+                         (dissoc :range-pred? :disjoint-range-pred?))]
                   entry))
               attrs-v)]
     (assoc merge-step :attrs-v new-attrs-v)))

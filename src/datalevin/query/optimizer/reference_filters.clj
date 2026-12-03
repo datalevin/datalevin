@@ -33,9 +33,10 @@
   (let [t (:db/valueType props)]
     (and (contains? native-types t)
          (or (nil? pred) constant-pred?
-             (and (or range-pred? disjoint-range-pred?) (contains? #{:db.type/string :db.type/long :db.type/ref
-                                           :db.type/float :db.type/double :db.type/bigint
-                                           :db.type/bigdec :db.type/instant :db.type/uuid} t))))))
+             (and (or range-pred? disjoint-range-pred?)
+                  (contains? #{:db.type/string :db.type/long :db.type/ref
+                               :db.type/float :db.type/double :db.type/bigint
+                               :db.type/bigdec :db.type/instant :db.type/uuid} t))))))
 
 (defn- safe-merge?
   [schema step scalar?]
@@ -80,7 +81,8 @@
     (when (and (= :init (p/step-type initial))
                input
                (pos? (.size input))
-               (every? #(or (safe-merge? schema % true) (= :link (p/step-type %))) (next steps)))
+               (every? #(or (safe-merge? schema % true) (= :link (p/step-type %)))
+                       (next steps)))
       (let [n      (min 128 (.size input))
             cohort (FastList. (int n))]
         (doseq [index (u/reservoir-sampling (.size input) n)]

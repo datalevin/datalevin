@@ -8,15 +8,18 @@
 ;; You must not remove this notice, or any other, from this software.
 ;;
 (ns ^:no-doc datalevin.query.resolve.witness
-  "Bounded index probes and grouped reads for single-entity existence bodies."
+  "Index probes and grouped witnesses for existence bodies."
   (:require
    [clojure.set :as set]
+   [datalevin.built-ins :as built-ins]
    [datalevin.db :as db]
    [datalevin.interface :as i]
+   [datalevin.join :as join]
    [datalevin.lmdb :as lmdb]
    [datalevin.query.optimizer.existence :as existence]
    [datalevin.query.optimizer.parallel :as parallel-plan]
    [datalevin.query.parallel :as parallel]
+   [datalevin.query.resolve.context :refer [limit-context]]
    [datalevin.query-util :as qu]
    [datalevin.relation :as r]
    [datalevin.storage :as storage]
@@ -386,3 +389,75 @@
         (when (and *enabled?* (native-read? context database))
           (when-let [shape (shape database vars clauses)]
             (execute database outer vars shape compile-predicate context))))))
+
+(def ^:private ^:const ^long min-keys-per-group 16)
+
+(defn- ordered-number-predicate
+  [value-type]
+  (case value-type
+    :db.type/long int?
+    :db.type/double #(and (instance? Double %) (not (Double/isNaN (double %))))
+    :db.type/float #(and (instance? Float %) (not (Float/isNaN (float %))))))
+
+(defn- extremum-rows
+  [rel {:keys [keys witness minimum?]} ordered-number?]
+  (let [^List tuples (:tuples rel)
+        key-fn      (join/tuple-key-fn (:attrs rel) keys)
+        column      (int (get (:attrs rel) witness))
+        extrema     (QueryKey$KeyMap.)
+        better?     (if minimum? built-ins/< built-ins/>)
+        deadline    timeout/*deadline*]
+    (loop [i 0]
+      (if (< i (.size tuples))
+        (let [^objects row (.get tuples i)
+              value (aget row column)]
+          (when (zero? (bit-and i 4095)) (timeout/assert-time-left deadline))
+          ;; Restrict extrema to a consistent ordering, including on old data.
+          (when (ordered-number? value)
+            (let [key (key-fn row)
+                  ^objects previous (.get extrema key)]
+              (when (or (nil? previous) (better? value (aget previous column)))
+                (.put extrema key row)))
+            (recur (unchecked-inc-int i))))
+        (r/relation! (:attrs rel) (FastList. (.values extrema)))))))
+
+(defn resolve-ordered-witness
+  "Resolve the body on distinct group keys, then compare each outer
+  threshold with the group's extremum. Return matched correlation keys."
+  [context outer vars clauses resolve-clause filter-by-pred]
+  (let [database qu/*implicit-source*]
+    (when (and *enabled?* (<= min-keys-per-group (.size ^List (:tuples outer)))
+               (nil? (:prepare-call context))
+               (nil? (:datalevin.rules/distinct-projection-vars context))
+               (native-read? context database))
+      (when-let [{:keys [keys threshold witness value-type body comparison] :as plan}
+                 (existence/ordered-witness database vars clauses)]
+        (let [outer-keys (r/project-distinct outer vars)
+              groups     (r/project-distinct outer-keys keys)
+              nkeys      (.size ^List (:tuples outer-keys))
+              ngroups    (.size ^List (:tuples groups))
+              ordered?   (ordered-number-predicate value-type)
+              threshold-index (int (get (:attrs outer-keys) threshold))]
+          (when (and (<= (* min-keys-per-group (long ngroups)) nkeys)
+                     ;; Preserve the ordinary resolver's handling of lookup refs.
+                     (every? (fn [^objects row] (every? int? row)) (:tuples groups))
+                     (every? #(ordered? (aget ^objects % threshold-index)) (:tuples outer-keys)))
+            (let [resolved (reduce resolve-clause (assoc context :rels [groups]) body)
+                  rows     (reduce join/hash-join
+                                   (:rels (limit-context resolved (conj (set keys) witness))))
+                  extrema  (if (r/rel-empty rows) rows (extremum-rows rows plan ordered?))]
+              (when extrema
+                (let [matches (if (r/rel-empty extrema)
+                                (r/relation! (:attrs outer-keys) (FastList.))
+                                (let [joined (join/hash-join outer-keys extrema)
+                                      result (filter-by-pred (assoc context :rels [joined]) comparison)]
+                                  (r/project-distinct (first (:rels result)) vars)))]
+                  (when *explain*
+                    (vswap! *explain* update :existence-witness-plans (fnil conj [])
+                            {:strategy :grouped-extremum
+                             :correlation-vars vars :group-vars keys
+                             :input-keys nkeys :groups ngroups
+                             :witnesses (count (:tuples rows))
+                             :extrema (count (:tuples extrema))
+                             :matched-keys (count (:tuples matches))}))
+                  matches)))))))))

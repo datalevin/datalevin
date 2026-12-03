@@ -18,8 +18,10 @@
    [datalevin.join :as j]
    [datalevin.pipe :as p]
    [datalevin.query.access :as qaccess]
+   [datalevin.query.optimizer.count :as count-optimizer]
    [datalevin.query.optimizer.range :as qor]
    [datalevin.query.plan.columns :as cols]
+   [datalevin.query.plan.count :as plan-count]
    [datalevin.query.plan.hash-join :as hash-join]
    [datalevin.query.plan.partition :as partition]
    [datalevin.query.plan.pipeline :as pipeline]
@@ -810,26 +812,26 @@
 (defn count-steps
   "Execute a component plan and count its output without retaining the final
   tuples. This is intended for offline exact-cardinality measurements."
-  [db steps]
-  (let [steps (executable-steps steps)
-        n     (count steps)
-        {:keys [prefix] :as posting-plan}
-        (terminal/posting-count-plan db steps -type)]
-    (cond
-      posting-plan
-      (pipeline/reduce-step-batches
-        db prefix c/query-pipe-batch-size
-        (fn [total rows] (terminal/count-posting-batch db posting-plan total rows))
-        0 step-execute-pipe)
-
-      (and (< 1 n) (instance? HashJoinStep (peek steps)) (not (pipeline/writing? db)))
-      (let [total (volatile! 0)]
-        (pipeline/execute-into
-          db steps n (hash-join/->HashJoinCountSink total) false step-execute-pipe)
-        @total)
-
-      :else
-      (pipeline/count-steps db steps step-execute-pipe))))
+  ([db steps] (count-steps db steps nil))
+  ([db steps estimates]
+   (let [steps (executable-steps steps)
+         n     (count steps)]
+     (if-let [choice (when (and estimates (not (pipeline/writing? db)))
+                       (count-optimizer/choose-plan db steps estimates -type))]
+       (plan-count/execute db choice execute-steps step-execute-pipe)
+       (if-let [{:keys [prefix] :as posting-plan}
+                (terminal/posting-count-plan db steps -type)]
+         (pipeline/reduce-step-batches
+           db prefix c/query-pipe-batch-size
+           (fn [total rows] (terminal/count-posting-batch db posting-plan total rows))
+           0 step-execute-pipe)
+         (if (and (< 1 n) (instance? HashJoinStep (peek steps))
+                  (not (pipeline/writing? db)))
+           (let [total (volatile! 0)]
+             (pipeline/execute-into
+               db steps n (hash-join/->HashJoinCountSink total) false step-execute-pipe)
+             @total)
+           (pipeline/count-steps db steps step-execute-pipe)))))))
 
 (defn step-attrs
   "Return the relation attributes produced by the final step in `steps`."

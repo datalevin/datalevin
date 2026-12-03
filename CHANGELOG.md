@@ -11,9 +11,12 @@
 ### Improved
 - [Planner] Jeffrey smoothing for samples and guard sampled fanout reuse by
   provenance, improving query robustness.
-- [Planner] earlier stopping for base sampling.
+- [Planner] earlier stopping for base and fanout sampling.
+- [Planner] provenance key to fanout ratio cache.
 - [Planner] add count plans for counting queries.
 - [Planner] reduce plan enumeration cost.
+- [Bench] add skewed and correlated variety of TPC-H (JCC-H), TPC-DS (DSB) and
+  STATS-CEB benchmarks.
 
 ## 1.2.11 (2026-11-20)
 

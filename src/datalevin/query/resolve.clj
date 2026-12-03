@@ -985,6 +985,8 @@
            outer-rel          (single (:rels context1))
            neg-rel            (or (witness/resolve-existence
                                     context outer-rel vars clauses -call-fn)
+                                  (witness/resolve-ordered-witness
+                                    context outer-rel vars clauses resolve-clause filter-by-pred)
                                   (resolve-not-join-prefix
                                     context1 outer-rel vars clauses)
                                   (resolve-not-join-negation

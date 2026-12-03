@@ -110,11 +110,11 @@
   (and (nil? pred) (vector? range) (= 1 (count range))))
 
 (defn merge-pred-options
-  [v clause]
+  [v {:keys [range] :as clause}]
   (let [pred (add-back-range v clause)]
     (cond-> {:pred pred}
-      (and pred (simple-range-pred? clause)) (assoc :range-pred? true)
-      (and (nil? (:pred clause)) (next (:range clause))) (assoc :disjoint-range-pred? true))))
+      (and pred (nil? (:pred clause)) (vector? range) (seq range))
+      (assoc (if (next range) :disjoint-range-pred? :range-pred?) true))))
 
 (defn- attrs-vec
   [attrs pred-options skips fidxs]
@@ -356,7 +356,7 @@
                            (add-pred
                              (qpred/shareable-predicate #(= % val1))))
         ip-options       (cond-> (assoc ip-options :pred ip)
-                           (some? val1) (dissoc :range-pred?)
+                           (some? val1) (dissoc :range-pred? :disjoint-range-pred?)
                            (and (some? val1)
                                 (nil? (:pred s1))
                                 (nil? (:range s1)))

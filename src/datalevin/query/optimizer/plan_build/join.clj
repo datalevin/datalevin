@@ -68,7 +68,8 @@
                        rows (or (:result init) (:sample init))]
                    (cond-> (assoc base ::merge-layout (merge-cost-layout (:steps base))
                                        ::value-columns (value-columns base))
-                     (and (seq (:range init)) (nil? (:pred init)) (seq rows)
+                     (and (:mcount init) (seq (:range init)) (nil? (:pred init))
+                          (not (:know-e? init)) (seq rows)
                           (every? #(not (:pred (second %))) (:attrs-v merge)))
                      (assoc ::filtered-keys rows))))))
 
@@ -396,23 +397,36 @@
           (do (.put ratios ratio-key c/magic-or-join-ratio)
               (* ^long prev-size ^double c/magic-or-join-ratio)))))))
 
-(defn- reference-filter-size
-  [db link ^ConcurrentHashMap ratios build-cache base n]
-  (if-let [rows (::filtered-keys base)]
-    (let [attr (:attr link) k [::reference-filter attr (:tgt link)]
-          fraction (or (.get ratios k)
-                       (let [init (first (:steps base))
-                             total (long (db/-count db [nil attr nil]))
-                             {:keys [sum hits]} (count-init-follows-summary-cached db build-cache rows attr 0)
-                             fraction (if (and (pos? total) (or (:result init) (>= (long hits) 4))
-                                               (not= :db.cardinality/many
-                                                     (get-in (db/-schema db) [(:attr init) :db/cardinality])))
-                                        (min 1.0 (/ (* (double sum) (/ (double (:mcount init)) (count rows))) total))
-                                        1.0)]
-                         (.put ratios k fraction)
-                         fraction))]
-      (max 1 (estimate-round (* (double n) (double fraction)))))
-    (estimate-scan-v-size n (:steps base))))
+(defn- covered-reference-fraction
+  "Estimate the fraction of source postings pointing into a target range.
+  A complete target enumeration gives the posting total directly. Scale a
+  sample by its range population only when several sampled keys have hits."
+  [db build-cache attr init rows]
+  (let [schema (db/-schema db)]
+    (if (or (:db/noindex (schema attr))
+            (= :db.cardinality/many (:db/cardinality (schema (:attr init)))))
+      1.0
+      (let [total (long (db/-count db [nil attr nil]))
+            {:keys [n sum hits]} (count-init-follows-summary-cached db build-cache rows attr 0)]
+        (cond
+          (zero? total) 1.0
+          (:result init) (min 1.0 (/ (double sum) total))
+          (>= (long hits) 4) (min 1.0 (* (/ (double sum) n) (/ (double (:mcount init)) total)))
+          :else 1.0)))))
+
+(defn- reference-filter-size [db link ^ConcurrentHashMap ratios build-cache base n]
+  (let [steps (:steps base)
+        size  (estimate-scan-v-size n steps)]
+    (if-let [rows (::filtered-keys base)]
+      (let [attr (:attr link) k [::reference-filter attr (:tgt link)]
+            fraction (or (.get ratios k)
+                         (let [f (covered-reference-fraction db build-cache attr (first steps) rows)]
+                           (.put ratios k f)
+                           f))]
+        ;; The fraction prices the initial restriction. Scalar lookups later
+        ;; in the target still contribute their own measured yield.
+        (if (pos? size) (max 1 (estimate-round (* (double size) (double fraction)))) size))
+      size)))
 
 (defn estimate-join-size
   [db sources rules link-e link ratios build-cache prev-plan index

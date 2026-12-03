@@ -1,0 +1,95 @@
+(ns datalevin.query.reference-selectivity-test
+  (:require [clojure.test :refer [deftest is]]
+            [datalevin.core :as d]
+            [datalevin.query.optimizer.plan-build.join :as join]
+            [datalevin.query.optimizer.plan-build.scan :as scan]
+            [datalevin.query.optimizer.range :as range]
+            [datalevin.query.optimizer.reference-filters :as filters]
+            [datalevin.query.plan :as p])
+  (:import [java.util IdentityHashMap]
+           [java.util.concurrent ConcurrentHashMap]))
+
+(deftest price-incoming-references-by-posting-count
+  (with-open [conn (d/create-conn nil {:group {:db/valueType :db.type/long}
+                                       :edge {:db/valueType :db.type/ref}}
+                                  {:background-sampling? false})]
+    (d/transact! conn
+      (concat (for [i (range 16)] {:db/id (inc i) :group (quot i 8)})
+              (for [i (range 64)] {:db/id (+ 100 i) :edge (if (< i 16) (inc (mod i 8)) 9)})))
+    (let [init (p/map->InitStep '{:attr :group :vars [?target ?group]
+                                  :cols [?target #{:group ?group}]
+                                  :range [[[:closed 0] [:closed 0]]] :mcount 8})
+          rows (vec (p/step-execute init @conn nil))
+          size (fn [step]
+                 (let [base (get (join/prepare-join-targets {'?target {:steps [step]}}) '?target)]
+                   (second (join/estimate-join-size
+                             @conn nil nil '?child {:type :ref :attr :edge :tgt '?target}
+                             (ConcurrentHashMap.) (IdentityHashMap.) {:size 64} 0 base))))]
+      (is (= 8 (count rows)))
+      ;; Half the targets qualify, but they own just a quarter of the postings.
+      (is (= 16 (size (assoc init :result rows))))
+      (is (= 16 (size (assoc init :sample (subvec rows 0 4)))))
+      (is (= 64 (size (assoc init :sample (subvec rows 0 2)))))
+      (is (= 64 (size (assoc init :pred even? :result rows)))))))
+
+(deftest disjoint-range-filters-can-be-sampled
+  (let [props {:db/valueType :db.type/long}
+        clause {:range [[[:closed 1] [:closed 1]] [[:closed 3] [:closed 3]]]}
+        options (scan/merge-pred-options '?v clause)]
+    (is (filters/safe-check? props options))
+    (is (nil? (:range-pred? options)))
+    (is (= [true false true] (mapv (comp boolean (:pred options)) [1 2 3])))
+    (is (not (filters/safe-check? props (scan/merge-pred-options '?v (assoc clause :pred odd?)))))))
+
+(deftest move-a-filter-after-its-reference-is-bound
+  (with-open [conn (d/create-conn nil {:kind {:db/valueType :db.type/long}
+                                       :parent {:db/valueType :db.type/ref}
+                                       :address {:db/valueType :db.type/ref}
+                                       :customer {:db/valueType :db.type/ref}
+                                       :state {:db/valueType :db.type/long}}
+                                  {:background-sampling? false})]
+    (d/transact! conn
+      (concat [{:db/id 1 :kind 1} {:db/id 2 :state 1} {:db/id 3 :state 2}]
+              (for [i (range 100)]
+                {:db/id (+ 100 i) :parent 1 :address (if (< i 20) 2 3)})
+              (for [i (range 400)] {:db/id (+ 1000 i) :customer (+ 100 (mod i 100))})))
+    (let [init (p/map->InitStep '{:attr :kind :val 1 :vars [?p] :cols [?p] :out [?p]})
+          root (assoc init :result (p/step-execute init @conn nil))
+          child (p/map->LinkStep '{:type :_ref :index 0 :attr :parent :var ?c
+                                   :in [?p] :out [?p ?c] :cols [?p ?c]})
+          addr (p/map->MergeScanStep '{:index 1 :vars [?a] :attrs-v [[:address {:skip? false}]]
+                                       :in [?p ?c] :out [?p ?c] :cols [?p ?c ?a]})
+          sale (p/map->LinkStep '{:type :_ref :index 1 :attr :customer :var ?s
+                                  :in [?p ?c] :out [?p ?c ?s] :cols [?p ?c ?a ?s]})
+          opts (scan/merge-pred-options '?state {:range [[[:closed 1] [:closed 1]]
+                                                         [[:closed 3] [:closed 3]]]})
+          state (p/map->MergeScanStep {:index 2 :attrs-v [[:state (assoc opts :skip? true)]]
+                                       :in (:out sale) :out '[?p ?c ?s ?a] :cols (:cols sale)})
+          trace [(p/->Plan [root] 1 1 0) (p/->Plan [child addr] 10000 2000 0)
+                 (p/->Plan [sale] 500000 8000 0) (p/->Plan [state] 550000 8000 0)]
+          moved (filters/order-filters @conn trace)
+          run (fn [stages] (frequencies (map vec (:tuples (p/execute-steps nil @conn (mapcat :steps stages))))))]
+      (is (= [:state] (mapv first (get-in moved [2 :steps 0 :attrs-v]))))
+      (is (= 400 (:size (moved 2))))
+      (is (= (run trace) (run moved)))
+      (is (= 80 (count (run moved)))))))
+
+(deftest correlated-intervals-preserve-branch-conditions
+  (let [form '(or (and (= ?tag "a") (>= ?x 1) (<= ?x 3))
+                  (and (in ?tag ["b"]) (>= ?x 7) (<= ?x 9)))
+        infer #'range/inferred-interval
+        query (fn [pred] [:find '?x :where '[?e :tag ?tag] '[?e :x ?x] [pred]])]
+    (is (= '[?x :db.type/long [[:closed 1] [:closed 9]]] (infer form)))
+    (doseq [other '[(and (= ?tag "c") (>= ?x 15))
+                    (and (= ?tag "c") (>= ?y 15) (<= ?y 18))
+                    (and (= ?tag "c") (>= ?x 1.0) (<= ?x 3.0))
+                    (and (custom ?tag) (>= ?x 1) (<= ?x 3))]]
+      (is (nil? (infer (list 'or (second form) other)))))
+    (with-open [conn (d/create-conn nil {:x {:db/valueType :db.type/long}
+                                         :tag {:db/valueType :db.type/string}})]
+      (d/transact! conn (mapv (fn [[x tag]] {:x x :tag tag})
+                              [[0 "a"] [1 "a"] [3 "a"] [5 "a"] [7 "a"]
+                               [8 "b"] [9 "b"] [10 "b"] [15 "c"]]))
+      (is (= #{[1] [3] [8] [9]} (d/q (query form) @conn)))
+      (is (= #{[1] [3] [15]}
+             (d/q (query (list 'or (second form) '(= ?tag "c"))) @conn))))))

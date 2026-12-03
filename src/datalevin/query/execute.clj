@@ -1482,7 +1482,7 @@
               (vec
                 (for [[src components] plan
                       plans            components]
-                  [(sources src) (vec (mapcat :steps plans))]))]
+                  [(sources src) (vec (mapcat :steps plans)) plans]))]
           (cond
             (= result-set #{}) 0
 
@@ -1519,5 +1519,9 @@
               (fn [^long total ^long component-count]
                 (Math/multiplyExact total component-count))
               1
-              (for [[source steps] component-plans]
-                (qplan/count-steps source steps)))))))))
+              (for [[source steps stages] component-plans]
+                (let [estimates (into {}
+                                      (map (fn [{:keys [steps size cost]}]
+                                             [(:out (peek steps)) {:size size :cost cost}]))
+                                      stages)]
+                  (qplan/count-steps source steps estimates))))))))))
