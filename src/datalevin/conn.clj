@@ -117,14 +117,18 @@
   [conn f & args]
   (apply alter-meta! (conn-state conn) f args))
 
-(defn conn-from-db
+(defn- conn-from-current-db
   [db]
-  {:pre [(db/db? db)]}
   (datalog/attach! db)
   (wrap-conn
    (atom db :meta {:listeners (atom {})
                    :db-listeners (atom {})
                    :runtime-opts (db/runtime-opts db)})))
+
+(defn conn-from-db
+  [db]
+  {:pre [(db/db? db)]}
+  (conn-from-current-db db))
 
 (defn conn-from-datoms
   ([datoms] (conn-from-db (db/init-db datoms)))
@@ -134,10 +138,10 @@
    (conn-from-db (db/init-db datoms dir schema opts))))
 
 (defn create-conn
-  ([] (conn-from-db (db/empty-db)))
-  ([dir] (conn-from-db (lifecycle/open-db dir nil nil)))
-  ([dir schema] (conn-from-db (lifecycle/open-db dir schema nil)))
-  ([dir schema opts] (conn-from-db (lifecycle/open-db dir schema opts))))
+  ([] (conn-from-current-db (db/empty-db)))
+  ([dir] (create-conn dir nil nil))
+  ([dir schema] (create-conn dir schema nil))
+  ([dir schema opts] (conn-from-current-db (lifecycle/open-db dir schema opts))))
 
 (defn close
   [conn]

@@ -129,6 +129,8 @@
   ([store target]
    (refresh-cache store target nil))
   ([store target remote-max-tx]
+   (refresh-cache store target remote-max-tx nil))
+  ([store target remote-max-tx cache-limit]
    (if (writing-view? store)
      (when (instance? Store store)
        (stage-invalidation! store nil target 1 nil))
@@ -139,7 +141,8 @@
          (dir store)
          (fn [^LRUCache old]
            (let [target (long (or target 0))
-                 cache  (LRUCache. (:cache-limit (opts store)) target cache-dependencies)]
+                 limit  (or cache-limit (:cache-limit (opts store)))
+                 cache  (LRUCache. limit target cache-dependencies)]
              (if old
                (locking old
                  (when (.isDisabled old) (.disable cache))
@@ -156,6 +159,8 @@
   ([store target remote-max-tx]
    (ensure-cache store target remote-max-tx nil))
   ([store target remote-max-tx schema-revision]
+   (ensure-cache store target remote-max-tx schema-revision nil))
+  ([store target remote-max-tx schema-revision cache-limit]
    (when-not (writing-view? store)
      (let [target        (long (or target 0))
          cached-max-tx (cached-remote-cache-max-tx store)]
@@ -166,12 +171,12 @@
                       (some? cached-max-tx)
                       (< (long cached-max-tx)
                          (long remote-max-tx))))
-           (refresh-cache store target remote-max-tx)
+           (refresh-cache store target remote-max-tx cache-limit)
            (do
              (.setTarget cache target)
              (mark-remote-cache-max-tx! store remote-max-tx)
              (mark-remote-cache-check! store)))
-         (refresh-cache store target remote-max-tx))
+         (refresh-cache store target remote-max-tx cache-limit))
        (mark-remote-schema-revision! store schema-revision)))))
 
 (defn refresh-remote-cache!

@@ -952,7 +952,10 @@
      (cache/ensure-cache
        store (if info (:last-modified info) (last-modified store))
        (when info (:max-tx info))
-       (when info (:schema-revision info)))
+       (when info (:schema-revision info))
+       ;; A remote open already supplied the cache options with its counters.
+       ;; A follow-up read can require HA admission while peers are starting.
+       (get-in info [:opts :cache-limit]))
      (start-sampling store)
      db)))
 

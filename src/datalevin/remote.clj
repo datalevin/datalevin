@@ -265,12 +265,15 @@
       (#'cl/enable-ha-write-retry! active-client))))
 
 (defn- close-ha-transaction!
-  [routing-client request-type args]
-  ;; On failure, keep routing pinned so the with-transaction cleanup path can
-  ;; send abort to the session that still owns the transaction.
-  (let [result (#'cl/normal-request routing-client request-type args true)]
-    (enable-ha-transaction-retry! routing-client)
-    result))
+  ([routing-client request-type db-name]
+   (close-ha-transaction! routing-client request-type db-name false))
+  ([routing-client request-type db-name return-db-info?]
+   ;; On failure, keep routing pinned so the with-transaction cleanup path can
+   ;; send abort to the session that still owns the transaction.
+   (let [args   (cond-> [db-name] return-db-info? (conj true))
+         result (#'cl/normal-request routing-client request-type args true)]
+     (enable-ha-transaction-retry! routing-client)
+     result)))
 
 (defn- abort-ha-transaction!
   [routing-client request-type db-name]
@@ -932,7 +935,7 @@
 
   (close-transact [_]
     (let [result (metadata-write! metadata-cache
-                                  #(close-ha-transaction! tx-client :close-transact [db-name]))]
+                                  #(close-ha-transaction! tx-client :close-transact db-name))]
       ;; Raw imports can commit before the opening counters are consumed.
       ;; The next DB view must fetch committed metadata and advance its floor.
       (vreset! open-db-info (sampling-open-info @open-db-info))
@@ -967,7 +970,7 @@
         result  (metadata-write!
                   (.-metadata-cache store)
                   #(close-ha-transaction! (.-tx-client store) :close-transact
-                                          [(.-db-name store) true])
+                                          (.-db-name store) true)
                   (fn [state reply]
                     (if-let [info (:db-info reply)]
                       (with-db-info state info)
@@ -1403,7 +1406,7 @@
                  closed?)))
 
   (close-transact-kv [_]
-    (close-ha-transaction! tx-client :close-transact-kv [db-name]))
+    (close-ha-transaction! tx-client :close-transact-kv db-name))
 
   (abort-transact-kv [_]
     (abort-ha-transaction! tx-client :abort-transact-kv db-name))
