@@ -633,13 +633,20 @@
     (let [arms (mapv interval-arm (rest form))]
       (when (and (every? some? arms) (apply = (map first arms)))
         (let [types (reduce into #{} (map peek arms))
+              v     (ffirst arms)
               lo    (apply min (map second arms))
-              hi    (apply max (map #(nth % 2) arms))
-              t     (cond (= types #{Long}) :db.type/long
-                          (= types #{Double}) :db.type/double)]
-          (when (and t (<= lo hi))
-            [(ffirst arms) t [[:closed (if (and (double? lo) (zero? lo)) -0.0 lo)]
-                              [:closed (if (and (double? hi) (zero? hi)) 0.0 hi)]]]))))))
+              hi    (apply max (map #(nth % 2) arms))]
+          (cond
+            (= types #{Long})
+            (when (<= (long lo) (long hi))
+              [v :db.type/long [[:closed lo] [:closed hi]]])
+
+            (= types #{Double})
+            (let [lo (double lo)
+                  hi (double hi)]
+              (when (<= lo hi)
+                [v :db.type/double [[:closed (if (zero? lo) -0.0 lo)]
+                                    [:closed (if (zero? hi) 0.0 hi)]]]))))))))
 
 (defn- pushdown-implied-interval
   [context helpers form]

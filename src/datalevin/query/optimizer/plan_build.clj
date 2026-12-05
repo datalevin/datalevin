@@ -363,7 +363,8 @@
                             (let [subset (if node-ids (.members ^DPKey k) (set k))
                                   best   (get m subset)]
                               ;; min-key keeps the last entry on a cost tie.
-                              (if (or (nil? best) (not (< (:cost best) (:cost candidate))))
+                              (if (or (nil? best)
+                                      (>= (long (:cost best)) (long (:cost candidate))))
                                 (assoc! m subset candidate)
                                 m)))
                           (transient {}) plans))]
@@ -428,7 +429,7 @@
       (let [table (.get tables i)
             in    (:in (first (:steps (first plans))))
             plan  (table (dp-table-key table node-ids in))]
-        (cons (if (zero? i)
+        (cons (if (zero? (long i))
                 (dissoc plan ::join/merge-layout ::join/value-columns ::join/filtered-keys
                         ::join/key-sources)
                 (dissoc plan ::join/key-sources))

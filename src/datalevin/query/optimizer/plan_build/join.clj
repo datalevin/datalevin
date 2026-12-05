@@ -329,7 +329,7 @@
     :_ref   [type attr]
     [type attr]))
 
-(def ^:private min-dimension-hits 4)
+(def ^:private ^:const min-dimension-hits 4)
 
 (defn- estimate-link-size
   [db link-e {:keys [type attr attrs tgt var]} ^ConcurrentHashMap ratios
@@ -362,7 +362,7 @@
           ;; observed match rate, retaining the degree guard for skew among
           ;; matching keys. Later producers still use the guarded evidence.
           (* (double prev-size)
-             (if (and (::filtered-keys prev-plan) (= :_ref type) (zero? index)
+             (if (and (::filtered-keys prev-plan) (= :_ref type) (zero? (long index))
                       hits (>= (long hits) min-dimension-hits))
                (max mean (* (/ (double hits) n) matching-degree))
                ratio)))
@@ -430,7 +430,7 @@
           (zero? total) 1.0
           (:result init) (min 1.0 (/ (double sum) total))
           (>= (long hits) min-dimension-hits)
-          (min 1.0 (* (/ (double sum) n) (/ (double (:mcount init)) total)))
+          (min 1.0 (* (/ (double sum) (long n)) (/ (double (:mcount init)) total)))
           :else 1.0)))))
 
 (defn- source-posting-prefix?
@@ -471,7 +471,9 @@
                            f))]
         ;; The fraction prices the initial restriction. Scalar lookups later
         ;; in the target still contribute their own measured yield.
-        (if (pos? size) (max 1 (estimate-round (* (double size) (double fraction)))) size))
+        (if (pos? (long size))
+          (max 1 (estimate-round (* (double size) (double fraction))))
+          size))
       size)))
 
 (defn- reverse-range-size

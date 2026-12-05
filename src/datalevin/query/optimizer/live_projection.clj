@@ -114,9 +114,9 @@
                 after (storage/long-key-fanout-summary store attr compact projected-index)]
             (when (and before after)
               (let [postings (- (long (:sum before)) (long (:sum after)))
-                    saved (+ (est/estimate-link-cost (- n d) postings)
+                    saved (+ (long (est/estimate-link-cost (- n d) postings))
                              (est/materialized-output-cost postings (inc (count indices))))
-                    cost (+ (est/estimate-hash-join-cost n 0)
+                    cost (+ (long (est/estimate-hash-join-cost n 0))
                             (est/materialized-output-cost d (count indices)))]
                 {:rows n :distinct d :postings (:sum before) :avoided-postings postings
                  :net (- saved cost) :cost cost}))))))))
@@ -144,7 +144,10 @@
   ;; A thin cohort with repeated keys can miss a few very expensive posting
   ;; lists. Reprice once with a wider cohort near the decision boundary.
   ;; Both draws may use the same root pool, so never sum their evidence.
-  (and (< rows 64) (<= (* 2 distinct) rows) (<= (* -0.25 cost) net 0)))
+  (let [rows (long rows)]
+    (and (< rows 64)
+         (<= (* 2 (long distinct)) rows)
+         (<= (* -0.25 (double cost)) (double net) 0.0))))
 
 (defn- choose [database steps sites]
   (let [init (first steps)
@@ -159,24 +162,28 @@
         uncertain (select-keys sites (keep (fn [[i m]] (when (close-call? m) i)) first-pass))
         second-pass (when (seq uncertain)
                       (binding [u/*reservoir-sampling-seed*
-                                (some-> u/*reservoir-sampling-seed* long unchecked-inc)]
+                                (when-some [seed u/*reservoir-sampling-seed*]
+                                  (unchecked-inc (long seed)))]
                         (measurements database steps uncertain (* 4 sample/sample-limit))))]
     (reduce-kv
       (fn [best i first-work]
         (let [other (get second-pass i)
               work (or other first-work)
               site (sites i)
-              saving (* (:size site) (/ (double (:net work)) (:rows work)))]
+              saving (* (double (:size site)) (/ (double (:net work)) (long (:rows work))))]
           (if (> saving (double (or (:saving best) 0)))
             (assoc site :saving saving :samples (if other 2 1) :evidence work)
             best)))
       nil first-pass)))
 
 (defn- place [stages {:keys [site variables indices]} steps]
-  (let [input (steps site) width (count (:cols input)) offset (- width (count indices))
+  (let [site (long site)
+        input (steps site) width (count (:cols input)) offset (- width (count indices))
         layout (fn [cols] (into (mapv cols indices) (subvec cols width)))
         positions (zipmap indices (range))
-        idx (fn [i] (if (< i width) (positions i) (- i offset)))
+        idx (fn [i]
+              (let [i (long i)]
+                (if (< i width) (positions i) (- i offset))))
         remap (fn [step]
                 (cond-> (update step :cols layout)
                   (some? (:index step)) (update :index idx)

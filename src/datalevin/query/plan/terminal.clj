@@ -206,7 +206,7 @@
   ^long [db {:keys [attr attrs-v]} ^long total [keys ^QueryKey$KeyMap counts]]
   (let [matches (db/-val-eq-scan-e-list db keys 0 attr)
         ^List qualifying (db/-eav-scan-v-list db matches 1 attrs-v)
-        n (if qualifying (.size qualifying) 0)]
+        n (long (if qualifying (.size qualifying) 0))]
     (timeout/assert-time-left)
     (loop [i 0 total total]
       (if (< i n)

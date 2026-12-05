@@ -229,7 +229,7 @@
                     value-scan-keys (+ matches (* (long value-scan-keys) ^double c/magic-cost-pred))
                     pred            (* (long mcount) ^double c/magic-cost-pred)
                     :else           (double mcount))
-        init-cost (estimate-round (* ^double c/magic-cost-init-scan-e work))]
+        init-cost (estimate-round (* ^double c/magic-cost-init-scan-e (double work)))]
     (if (< 1 (count steps))
       (+ ^long init-cost (base-merge-cost init (peek steps) matches))
       init-cost)))

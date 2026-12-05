@@ -142,7 +142,7 @@
             result))))))
 
 (defn- sample-filter-ratio
-  [step ^List sample ^List output]
+  ^double [step ^List sample ^List output]
   (if (pos? (.size output))
     (/ (double (.size output)) (.size sample))
     (if (some (comp :fidx second) (:attrs-v step))
