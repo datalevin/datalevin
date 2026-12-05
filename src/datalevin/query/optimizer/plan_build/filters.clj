@@ -11,13 +11,19 @@
   "Place tuple predicates, semi joins, and existence checks in completed plans."
   (:require
    [clojure.set :as set]
+   [datalevin.bits :as b]
+   [datalevin.constants :as c]
+   [datalevin.db :as db]
+   [datalevin.interface :as i]
+   [datalevin.lmdb :as lmdb]
    [datalevin.parser :as dp]
    [datalevin.query-util :as qu]
    [datalevin.query.optimizer.existence :as existence]
    [datalevin.query.optimizer.early-witness :as early-witness]
    [datalevin.query.optimizer.rewrite
     :refer [get-not-join-source get-not-join-vars]]
-   [datalevin.query.plan :as qplan :refer [find-index]]))
+   [datalevin.query.plan :as qplan :refer [find-index]])
+  (:import [datalevin.storage Store]))
 
 (defn required-plan-vars
   [{:keys [parsed-q rels late-clauses optimizable-not-joins graph]} src]
@@ -210,6 +216,94 @@
                  plan))
     context))
 
+(def ^:dynamic *reference-membership?* true)
+
+(defn- reference-membership-step
+  [store snapshot stage previous]
+  (let [steps      (vec (:steps previous))
+        comparison (peek steps)
+        projection (when (< 1 (count steps)) (nth steps (- (count steps) 2)))
+        test-step  (first (:steps stage))
+        fields     (:attrs-v projection)
+        [[attr opts]] (:attrs-v test-step)
+        value      (:constant-value opts)
+        [[f x y :as call]] (:clause comparison)]
+    (when (and (number? (:size previous))
+               (<= (long c/hash-join-min-input-size) (long (:size previous)))
+               projection comparison test-step
+               (= :merge (qplan/step-type projection) (qplan/step-type test-step))
+               (= :tuple-predicate (qplan/step-type comparison))
+               (= (:cols comparison) (:cols projection) (:cols test-step))
+               (= (:index test-step) (dec (count (:cols projection))))
+               (not-any? :result [projection test-step])
+               (= 1 (count (:attrs-v test-step)))
+               (:constant-pred? opts) (:skip? opts) (nil? (:fidx opts))
+               (string? value)
+               (= 3 (count call))
+               (#{'< '<= '> '>=} f)
+               (< 1 (count fields))
+               (= (count fields) (count (distinct (map first fields))))
+               (every? (fn [[_ {:keys [skip? pred fidx]}]]
+                         (not (or skip? pred fidx)))
+                       fields)
+               (let [cols (:cols projection)]
+                 (when (<= (count fields) (count cols))
+                   (let [payload (subvec cols (- (count cols) (count fields))
+                                         (dec (count cols)))]
+                     (every? (fn [v] (some #(and (set? %) (contains? % v)) payload)) [x y])))))
+      (let [{:keys [schema revision]} @snapshot
+            props (mapv #(schema (first %)) fields)
+            target (schema attr)]
+        (when (and (= :db.type/string (:db/valueType target))
+                   (not (:db/noindex target))
+                   (= :db.type/ref (:db/valueType (peek props)))
+                   (every? #(not= :db.cardinality/many (:db/cardinality %)) props)
+                   (every? #(= :db.type/string (:db/valueType %)) (pop props)))
+          (let [key  (b/indexable nil (:db/aid target) value :db.type/string c/g0)
+                aids (mapv :db/aid props)]
+            (when (and (apply < aids) (not (b/giant? key))
+                       ;; Price one posting scan against per-candidate lookups.
+                       (< (long (i/av-size store attr value)) (long (:size previous))))
+              (qplan/->ReferenceMembershipStep
+                [projection comparison test-step]
+                {:key key :index (:index projection) :aids (int-array aids) :revision revision}
+                (:in projection) (:out test-step) (:cols test-step)
+                (:strata test-step) (:seen-or-joins test-step)))))))))
+
+(defn- plan-reference-membership [{:keys [plan sources] :as context}]
+  (if (and *reference-membership?* (seq plan))
+    (assoc context :plan
+           (reduce-kv
+             (fn [out src components]
+               (let [database (sources src)
+                     store (:store database)]
+                 (assoc out src
+                        (if (and (instance? Store store)
+                                 (not (lmdb/writing? (.-lmdb ^Store store)))
+                                 (not (db/pending-tx-cache? database)))
+                          (let [snapshot (delay (i/schema-snapshot store))]
+                            (mapv
+                              (fn [trace]
+                                (reduce
+                                  (fn [stages stage]
+                                    (if-let [step (when-let [previous (peek stages)]
+                                                    (reference-membership-step
+                                                      store snapshot stage previous))]
+                                      (let [previous (peek stages)
+                                            prefix (vec (:steps previous))
+                                            suffix (next (:steps stage))]
+                                        (cond-> (conj (pop stages)
+                                                      (assoc previous :steps
+                                                             (conj (subvec prefix 0 (- (count prefix) 2))
+                                                                   step)))
+                                          suffix (conj (assoc stage :steps suffix))))
+                                      (conj stages stage)))
+                                  [] trace))
+                              components))
+                          components))))
+             {} plan))
+    context))
+
 (defn plan-not-joins
   "Schedule scalar comparisons at their first bound site, then place keyed
   existence checks by estimated total work. Unlinked clauses stay late."
@@ -217,4 +311,5 @@
   (-> context
       plan-tuple-predicates
       plan-filtered-semi-joins
-      (attach-not-joins place-existence)))
+      (attach-not-joins place-existence)
+      plan-reference-membership))

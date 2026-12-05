@@ -24,13 +24,19 @@ Use `0.01` for a quick check. The script builds a pinned JCC-H generator in
 to `data/jcch/`. Set `TPCH_DATA_DIR` to use a different directory. All three
 loaders read the same tables. [JCC-H generator](https://github.com/ldbc/dbgen.JCC-H)
 
-The script passes `-k` to both `dbgen` and `qgen`, and passes the data scale
-factor to `qgen`. The query seed defaults to 42 and can be set with `JCCH_SEED`.
-To generate another stream, run `scripts/generate-queries.sh 1` with the same
-scale and data directory. The Datalog translations use the generated parameter
-log. SQL execution adapts the generated syntax for each dialect and computes
-Q17's average once per selected part. Dates use ISO strings and the queries
-keep their ordering and row limits.
+By default the scripts pass `-k` to both `dbgen` and `qgen`. The query seed
+defaults to 42 and can be set with `JCCH_SEED`. To run normal query parameters
+against the same skewed tables, generate a second query stream at the same scale
+and reuse the loaded databases.
+
+```bash
+JCCH_QUERY_MODE=normal TPCH_DATA_DIR="$PWD/data/jcch-normal" scripts/generate-queries.sh 1
+```
+
+Set `TPCH_DATA_DIR` to the directory for the stream you want to run. The Datalog
+translations use the generated parameter log. SQL execution adapts the generated
+syntax for each dialect and computes Q17's average once per selected part. Dates
+use ISO strings and the queries keep their ordering and row limits.
 
 Use separate data and database paths when measuring multiple scales. The
 loaders accept `:data-dir` and the Datalevin and SQLite runners accept `:dir`
@@ -133,6 +139,52 @@ Pass `0.01` for a quick smoke run. The release check uses scale factor 1.
   Preparation can include nested-query execution.
 - SQLite uses WAL and a 1 GiB read memory map. On macOS, the harness temporarily
   pauses the current user's media-analysis daemons during measurement.
+
+## JCC-H SF1 results
+
+Datalevin took 17.18 s across both parameter streams, compared with 21.90 s for
+PostgreSQL, a 22% reduction. Datalevin had the lower median on 12 of 22 normal
+bindings and 14 of 22 skewed bindings. Q6 had the largest relative gap at
+2.21× the PostgreSQL time on both streams. Skewed Q21 had the largest absolute
+gap at 369 ms.
+
+Measured on 2026-12-04 on a 12-core Apple M3 Pro with 36 GiB RAM and macOS
+26.6.2. Both streams used the same skewed SF1 tables and qgen seed 42. The
+Datalevin development checkout ran on Java 21.0.13.0.3 with a 10 GiB heap,
+fresh plan caches for each query, and result caching and background sampling
+disabled. PostgreSQL 18.6 used 128 MiB shared buffers, 4 MiB work memory, and up
+to two parallel workers per gather.
+
+Times in milliseconds are medians from three complete measured passes after
+one warmup pass. The totals sum those per-query medians. Datalevin times include
+result collection. PostgreSQL times include planning and server execution.
+All 44 Datalevin results matched the SQLite reference on every pass.
+
+| Query | Normal Datalevin | Normal PostgreSQL | Skewed Datalevin | Skewed PostgreSQL |
+|---|---:|---:|---:|---:|
+| Q1 | 895.3 | 836.5 | 849.2 | 840.4 |
+| Q2 | 19.3 | 148.1 | 360.3 | 538.6 |
+| Q3 | 330.8 | 197.9 | 270.6 | 157.7 |
+| Q4 | 27.2 | 58.5 | 80.1 | 104.4 |
+| Q5 | 218.0 | 315.3 | 190.0 | 328.8 |
+| Q6 | 262.0 | 118.7 | 285.4 | 129.3 |
+| Q7 | 25.0 | 49.6 | 1,039.9 | 1,339.1 |
+| Q8 | 28.1 | 160.4 | 1,284.9 | 1,432.8 |
+| Q9 | 333.5 | 583.6 | 2,780.4 | 2,834.9 |
+| Q10 | 37.8 | 96.9 | 469.0 | 428.0 |
+| Q11 | 8.4 | 6.7 | 72.4 | 176.8 |
+| Q12 | 242.2 | 216.1 | 398.5 | 317.1 |
+| Q13 | 474.7 | 407.8 | 465.7 | 242.9 |
+| Q14 | 198.3 | 132.5 | 53.4 | 120.8 |
+| Q15 | 107.2 | 136.4 | 200.2 | 152.0 |
+| Q16 | 94.8 | 88.0 | 128.5 | 235.1 |
+| Q17 | 23.6 | 279.4 | 1,544.3 | 2,123.6 |
+| Q18 | 630.0 | 1,263.8 | 722.6 | 1,838.7 |
+| Q19 | 36.9 | 32.2 | 360.4 | 1,156.7 |
+| Q20 | 16.6 | 116.1 | 498.3 | 1,365.7 |
+| Q21 | 99.1 | 180.7 | 922.5 | 553.0 |
+| Q22 | 62.4 | 32.4 | 27.9 | 29.8 |
+| **Total** | **4,171.2** | **5,457.6** | **13,004.5** | **16,446.2** |
 
 ## TPC-H control
 

@@ -52,6 +52,7 @@
    [datalevin.query.execute.rewrite :as rewrite]
    [datalevin.query.optimizer.aggregate :as aggregate-plan]
    [datalevin.query.optimizer.count-anchor :as count-anchor]
+   [datalevin.query.optimizer.count-bridge :as count-bridge]
    [datalevin.query.optimizer.terminal-probe :as probe]
    [datalevin.query.optimizer.live-projection :as live-projection]
    [datalevin.query.optimizer.ordered-minimum :as minimum-plan]
@@ -1525,7 +1526,10 @@
                 (let [estimates (into {}
                                       (map (fn [{:keys [steps size cost]}]
                                              [(:out (peek steps)) {:size size :cost cost}]))
-                                      stages)]
-                  (if-let [anchor (count-anchor/choose-plan source nodes steps estimates)]
-                    (plan-count/execute-anchored source anchor qplan/step-execute)
-                    (qplan/count-steps source steps estimates)))))))))))
+                                      stages)
+                      anchor (count-anchor/choose-plan source nodes steps estimates)
+                      bridge (count-bridge/choose-plan source nodes steps estimates anchor)]
+                  (cond
+                    bridge (plan-count/execute-bridge source bridge qplan/step-execute)
+                    anchor (plan-count/execute-anchored source anchor qplan/step-execute)
+                    :else (qplan/count-steps source steps estimates)))))))))))

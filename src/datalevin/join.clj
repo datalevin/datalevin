@@ -822,19 +822,21 @@
 
 (defn subtract-rel
   [a b]
-  (let [{attrs-a :attrs, tuples-a :tuples} a
-        {attrs-b :attrs, tuples-b :tuples} b
-
+  (let [{attrs-a :attrs, ^List tuples-a :tuples} a
+        {attrs-b :attrs, ^List tuples-b :tuples} b
         attrs    (qu/intersect-keys attrs-a attrs-b)
         key-fn-b (tuple-key-fn attrs-b attrs)
         key-fn-a (second (tuple-key-fns attrs-a attrs))
-        hash     ^Map (hash-tuples key-fn-b tuples-b)]
-    (assoc a :tuples (let [res (FastList.)]
-                       (dotimes [i (.size ^List tuples-a)]
-                         (let [t (.get ^List tuples-a i)]
-                           (when (nil? (.get hash (key-fn-a t)))
-                             (.add res t))))
-                       res))))
+        size-b   (if tuples-b (.size tuples-b) 0)
+        keys     (QueryKey$KeySet. (int size-b))
+        res      (FastList.)]
+    (dotimes [i size-b]
+      (.add keys (key-fn-b (.get tuples-b i))))
+    (dotimes [i (.size tuples-a)]
+      (let [tuple (.get tuples-a i)]
+        (when-not (.contains keys (key-fn-a tuple))
+          (.add res tuple))))
+    (assoc a :tuples res)))
 
 (defn subtract-rel-bounded
   "Run shared relation subtraction with admitted index/output containers.

@@ -35,3 +35,24 @@
             plan     (d/explain {:run? true} q rows)]
         (is (= (set expected) (set (:result plan))))
         (is (nil? (:unique-group-aggregation plan)))))))
+
+(deftest large-single-key-count-preserves-groups-through-mixed-types
+  (let [keys [0 -1 Long/MIN_VALUE Long/MAX_VALUE]
+        n    32768
+        rows (mapv (fn [id] [id (keys (mod id (count keys)))]) (range n))
+        mixed (into rows [[n (int -1)] [(inc n) nil]
+                          [(+ n 2) (byte-array [1 2])]
+                          [(+ n 3) (byte-array [1 2])]
+                          [(+ n 4) Long/MAX_VALUE]])
+        normalized (fn [xs]
+                     (into {} (map (fn [[k v]] [(if (bytes? k) (vec k) k) v])) xs))]
+    (doseq [[rows expected] [[rows (zipmap keys (repeat 8192))]
+                             [mixed {0 8192 -1 8193 Long/MIN_VALUE 8192
+                                     Long/MAX_VALUE 8193 nil 1 [1 2] 2}]]
+            find '[[?key (count ?value)] [(count ?value) ?key]]]
+      (let [q    (into [:find] (concat find '[:with ?id :in [[?id ?key ?value]]]))
+            plan (d/explain {:run? true} q (mapv #(conj % :value) rows))
+            result (:result plan)]
+        (is (= '?id (get-in plan [:unique-group-aggregation :verified-witness])))
+        (is (= expected (normalized (if (= '?key (first find))
+                                      result (map reverse result)))))))))

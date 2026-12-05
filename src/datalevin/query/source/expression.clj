@@ -49,12 +49,13 @@
       (source/check-active! control)
       result)))
 
-(defn- membership-index! [runtime coll]
+(defn- membership-index!
+  [runtime coll]
   ;; Native in uses Clojure sets, including their nil/false results and
   ;; scale-insensitive decimal equality. QueryKey sets differ here.
   (assert (and (coll? coll) (not (map? coll))) "function `in` expects a collection")
   (let [control (:control runtime)
-        token (rt/charge! runtime coll 1024 4)]
+        token   (rt/charge! runtime coll 1024 4)]
     (try
       [token (if (set? coll) coll
                  (persistent!
@@ -63,17 +64,21 @@
                              (conj! index x)) (transient #{}) coll)))]
       (catch Throwable e (source/release! token) (throw e)))))
 
-(defn- membership-call [runtime f ^objects args dynamic-positions]
+(defn- membership-call
+  [runtime f ^objects args dynamic-positions]
   (let [control (:control runtime)
         static? (not (contains? dynamic-positions 1))
-        index (delay (let [[token index] (membership-index! runtime (aget args 1))]
-                       (rt/own! runtime #(source/release! token)) index))
-        member (fn [^objects values index]
-                 (let [found (index (aget values 0))
-                       not? (or (= f 'not-in)
-                                (and (= 3 (alength values)) (aget values 2)))]
-                   (if not? (not found) found)))]
-    (checked control
+        index
+        (delay (let [[token index] (membership-index! runtime (aget args 1))]
+                 (rt/own! runtime #(source/release! token)) index))
+        member
+        (fn [^objects values index]
+          (let [found (index (aget values 0))
+                not?  (or (= f 'not-in)
+                          (and (= 3 (alength values)) (aget values 2)))]
+            (if not? (not found) found)))]
+    (checked
+      control
       (if static?
         #(member % @index)
         (fn [^objects values]
@@ -81,36 +86,46 @@
             (try (member values index)
                  (finally (source/release! token)))))))))
 
-(defn- like-matcher! [runtime ^objects args]
-  (let [pattern (aget args 1)
+(defn- like-matcher!
+  [runtime ^objects args]
+  (let [pattern          (aget args 1)
         {:keys [escape]} (when (<= 3 (alength args)) (aget args 2))
+
         ;; Tokens, literal segments, and compilation scratch are bounded by
         ;; UTF-16 pattern length. Use the native matcher without its global
         ;; cache, so each query owns the compiled pattern it retains.
-        token (source/reserve! (:control runtime)
-                {:retained-bytes (value/add-charge 4096
-                                   (value/multiply-charge 128 (count pattern)))})]
+        token (source/reserve!
+                (:control runtime)
+                {:retained-bytes
+                 (value/add-charge
+                   4096 (value/multiply-charge 128 (count pattern)))})]
     (try
-      [token (if escape (LikeFSM. ^String pattern ^char escape) (LikeFSM. ^String pattern))]
-      (catch Throwable e (source/release! token) (throw e)))))
+      [token (if escape
+               (LikeFSM. ^String pattern ^char escape)
+               (LikeFSM. ^String pattern))]
+      (catch Throwable e
+        (source/release! token) (throw e)))))
 
-(defn- like-call [runtime f ^objects args dynamic-positions]
+(defn- like-call
+  [runtime f ^objects args dynamic-positions]
   (let [control (:control runtime)
-        static? (not (or (contains? dynamic-positions 1) (contains? dynamic-positions 2)))
+        static? (not (or (contains? dynamic-positions 1)
+                         (contains? dynamic-positions 2)))
         matcher (delay (let [[token matcher] (like-matcher! runtime args)]
                          (rt/own! runtime #(source/release! token)) matcher))
-        match (fn [^objects values ^LikeFSM matcher]
-                (let [result (.match matcher ^String (aget values 0))
-                      not? (or (= f 'not-like)
-                               (and (= 4 (alength values)) (aget values 3)))]
-                  (if not? (not result) result)))]
+        match   (fn [^objects values ^LikeFSM matcher]
+                  (let [result (.match matcher ^String (aget values 0))
+                        not?   (or (= f 'not-like)
+                                   (and (= 4 (alength values))
+                                        (aget values 3)))]
+                    (if not? (not result) result)))]
     (checked control
-      (if static?
-        #(match % @matcher)
-        (fn [values]
-          (let [[token matcher] (like-matcher! runtime values)]
-            (try (match values matcher)
-                 (finally (source/release! token)))))))))
+             (if static?
+               #(match % @matcher)
+               (fn [values]
+                 (let [[token matcher] (like-matcher! runtime values)]
+                   (try (match values matcher)
+                        (finally (source/release! token)))))))))
 
 (defn prepare-call
   "Prepare only previously admitted flat scalar calls. The ordinary resolver

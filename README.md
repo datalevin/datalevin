@@ -341,20 +341,20 @@ Datalevin supports multiple database paradigms.
 
 #### Relational
 
-We compared Datalevin with PostgreSQL and SQLite in handling complex relational
-queries, using [Join Order Benchmark](benchmarks/JOB-bench). The chart below
-plots query latency for all 113 queries in the benchmark.
+Across the 113 IMDb queries in the Join Order Benchmark, Datalevin averaged
+**14.44 seconds** including planning, compared with **135.17 seconds** for
+PostgreSQL 18.6 on the same machine. Datalevin was **9.36× faster** over the
+full suite and faster on **109 of 113 queries**. The median per-query speedup
+was **4.40×**.
 
 <p align="center">
-<img src="benchmarks/JOB-bench/job_benchmark_log_bars.svg" alt="JOB benchmark" height="300"></img>
+<img src="benchmarks/JOB-bench/job_benchmark_log_bars.svg" alt="Datalevin and PostgreSQL total query times for each of the 33 JOB query families, on a logarithmic scale" width="100%">
 </p>
 
-In the November 4, 2026 snapshot, Datalevin completed the 113 queries
-in 28.9 seconds, including planning. PostgreSQL's retained 128.2-second total is
-4.44X Datalevin's, while SQLite's 281.8-second completed-query subtotal is 9.76X
-Datalevin's, with another nine queries reaching the one-minute timeout. The
-PostgreSQL and SQLite measurements are from August 23, 2026; the benchmark
-README records the dates, procedure, and raw timings for each system.
+The December 2026 comparison used two warm Datalevin passes with a fresh plan
+cache for every query and a separately measured warm PostgreSQL pass.
+The benchmark README includes per-query timings and the earlier SQLite results.
+[JOB benchmark and data](benchmarks/JOB-bench/README.md#results)
 
 #### Graph
 

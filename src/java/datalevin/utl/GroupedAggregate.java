@@ -10,10 +10,13 @@
 package datalevin.utl;
 
 import clojure.lang.Numbers;
+import org.eclipse.collections.api.iterator.LongIterator;
+import org.eclipse.collections.impl.map.mutable.primitive.LongIntHashMap;
 
-import java.util.Iterator;
-import java.util.Map;
 import java.util.Arrays;
+import java.util.Iterator;
+import java.util.List;
+import java.util.Map;
 
 /**
  * One-pass sum/avg/count over an input already proven distinct in the complete
@@ -25,6 +28,8 @@ public final class GroupedAggregate {
     public static final int SUM = 1;
     public static final int AVG = 2;
     public static final int COUNT = 3;
+
+    public record Result(Iterable<Object[]> rows, int groupCount) {}
 
     private final int[] columns;
     private final int[] operations;
@@ -42,6 +47,61 @@ public final class GroupedAggregate {
             if (operations[i] == KEY) groupColumns[j++] = columns[i];
         }
         lookup = new GroupKey(new Object[n]);
+    }
+
+    public Result addRows(List<Object[]> tuples, Runnable checkpoint) {
+        return addRows(tuples, 0, checkpoint);
+    }
+
+    private Result addRows(List<Object[]> tuples, int start, Runnable checkpoint) {
+        for (int i = start, n = tuples.size(); i < n; i++) {
+            if ((i & 4095) == 0) checkpoint.run();
+            add(tuples.get(i));
+        }
+        return new Result(results(), groupCount());
+    }
+
+    /**
+     * Count already-distinct rows by one key. If a different key type occurs,
+     * seed the ordinary key map with the counts so far and consume the suffix.
+     */
+    public static Result countLongKeys(List<Object[]> tuples, int keyColumn,
+                                       boolean keyFirst, Runnable checkpoint) {
+        LongIntHashMap counts = new LongIntHashMap();
+        for (int i = 0, n = tuples.size(); i < n; i++) {
+            if ((i & 4095) == 0) checkpoint.run();
+            Object[] tuple = tuples.get(i);
+            if (tuple[keyColumn] instanceof Long key) {
+                counts.addToValue(key.longValue(), 1);
+            } else {
+                int keyOutput = keyFirst ? 0 : 1;
+                GroupedAggregate fallback = new GroupedAggregate(
+                        new int[]{keyColumn, keyColumn},
+                        keyFirst ? new int[]{KEY, COUNT} : new int[]{COUNT, KEY});
+                LongIterator keys = counts.keySet().longIterator();
+                for (int groupIndex = 0; keys.hasNext(); groupIndex++) {
+                    if ((groupIndex & 4095) == 0) checkpoint.run();
+                    long key = keys.next();
+                    Group group = new Group(2);
+                    group.values[keyOutput] = key;
+                    group.count = counts.get(key);
+                    fallback.groups.put(key, group);
+                }
+                fallback.add(tuple);
+                return fallback.addRows(tuples, i + 1, checkpoint);
+            }
+        }
+        return new Result(() -> new Iterator<>() {
+            private final LongIterator keys = counts.keySet().longIterator();
+
+            @Override public boolean hasNext() { return keys.hasNext(); }
+
+            @Override public Object[] next() {
+                long key = keys.next();
+                int count = counts.get(key);
+                return keyFirst ? new Object[]{key, count} : new Object[]{count, key};
+            }
+        }, counts.size());
     }
 
     /** Consume a borrowed engine tuple, retaining only per-group state. */

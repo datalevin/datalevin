@@ -11,6 +11,9 @@ The current benchmark suite includes:
   on all 113 queries in the standard IMDB workload. Its complex multiway joins
   stress query optimization; the publication protocol uses one complete warmup
   pass followed by one retained measurement pass.
+* [STATS-CEB](stats-ceb) compares Datalevin and PostgreSQL on 146 join-count
+  queries over the `stats_simplified` dataset. The correctness check verifies
+  every count against the published answers.
 * [TPC-H](tpch-bench) compares Datalevin, PostgreSQL, and SQLite on 22
   analytical queries over the same generated data, with a SQLite correctness
   check and a complete warmup pass followed by a measurement pass.
@@ -38,9 +41,6 @@ The current benchmark suite includes:
 * [Datascript](datascript-bench) is the benchmark inherited from Datascript,
   that compares Datascript, Datomic and Datalevin on Datalog transaction and
   queries, as well as rule processing using a synthetic data set.
-* [Access Path](access-path-bench) compares identical fulltext and approximate
-  vector queries with access paths enabled and disabled, reporting latency and
-  residual candidate work.
 
 See each benchmark for setup, commands, methodology, and results. Run on an
 otherwise idle machine with consistent inputs and settings.

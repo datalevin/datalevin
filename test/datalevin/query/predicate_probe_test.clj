@@ -18,6 +18,7 @@
                   :target/keys {:db/valueType :db.type/ref :db/cardinality :db.cardinality/many}
                   :target/value {:db/valueType :db.type/long}
                   :target/category {:db/valueType :db.type/ref}
+                  :target/price {:db/valueType :db.type/double}
                   :target/label {:db/valueType :db.type/string}}
           data (concat (for [i (range 10 510)] (d/datom i :target/key (if (< (long i) 12) 1 2)))
                        ;; One target with the right reference lacks the init value.
@@ -25,7 +26,14 @@
                        (for [i (range 10 510)] (d/datom i :target/label "writer"))
                        (for [i (range 10 510)] (d/datom i :target/category (if (= i 10) 30 40)))
                        (for [i (range 600 605)] (d/datom i :target/key 3))
+                       (for [i (range 3)
+                             [attr value] [[:target/key 4] [:target/value (+ 9007199254740992 i)]]]
+                         (d/datom (+ 700 i) attr value))
                        [(d/datom 600 :target/value -7)
+                        (d/datom 600 :target/price -0.0)
+                        (d/datom 601 :target/price 1.5)
+                        (d/datom 602 :target/price 3.0)
+                        (d/datom 603 :target/price 4.0)
                         (d/datom 600 :target/label "writer")
                         (d/datom 601 :target/label "writer")
                         (d/datom 602 :target/label long-label)
@@ -153,6 +161,35 @@
         (is (indexed-init-used? *database* numeric [[1 7]]))
         (doseq [pipeline? [true false]]
           (is (empty? (execute *database* numeric [[1 7]] pipeline?))))))))
+
+(deftest numeric-interval-on-a-secondary-posting-target
+  (binding [c/hash-join-min-input-size 10]
+    (let [target (assoc (hash-step :target/key :target/price) :tgt-size 499
+                        :link {:type :val-eq :tgt '?t :attrs {'?t :target/key} :var '?k})
+          input  [[3 0.0] [3 1.5] [3 1.5] [3 3.0] [3 4.0]]]
+      (doseq [[lo hi n] [[:closed :closed 4] [:open :closed 3]
+                         [:closed :open 3] [:open :open 2]]
+              pipeline? [false true]]
+        (let [plain (assoc-in target [:tgt-steps 0 :range] [[[lo 0.0] [hi 3.0]]])
+              reference (execute *database* plain input pipeline?)]
+          (binding [p/*explain* (volatile! {})]
+            (is (= n (reduce + (vals reference))))
+            (is (= reference (execute *database* (planned plain) input pipeline?)))
+            (is (true? (:used? (first (:batched-hash-targets @p/*explain*))))))))
+      (doseq [ranges [(point-ranges [1.5 3.0]) [[[:closed 0] [:closed 3]]]]]
+        (is (nil? (:posting-target (planned (assoc-in target [:tgt-steps 0 :range] ranges)))))))
+    (testing "long bounds retain precision above the exact integer range of a double"
+      (let [lo 9007199254740992 hi (+ lo 2)
+            target (-> (hash-step :target/key)
+                       (assoc :tgt-size 499 :link {:type :val-eq :tgt '?t
+                                                   :attrs {'?t :target/key} :var '?k})
+                       (assoc-in [:tgt-steps 0 :range] [[[:open lo] [:open hi]]]))
+            rows (mapv #(vector 4 %) (range lo (inc hi)))]
+        (is (:posting-target (planned target)))
+        (doseq [pipeline? [false true]]
+          (let [reference (execute *database* target rows pipeline?)]
+            (is (= 1 (reduce + (vals reference))))
+            (is (= reference (execute *database* (planned target) rows pipeline?)))))))))
 
 (deftest non-sip-hash-target-with-known-keys
   (binding [c/hash-join-min-input-size 10]

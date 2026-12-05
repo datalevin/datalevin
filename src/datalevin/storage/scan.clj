@@ -176,6 +176,45 @@
             v (idx/avg-buffer->v lmdb (lmdb/k kv))]
         (.add out (object-array [e v]))))))
 
+(defn- posting-string
+  [lmdb rtx ^ByteBuffer key]
+  (let [id (b/avg->giant-id key)]
+    (if (= id c/normal)
+      (b/avg->inline-value (.duplicate key))
+      (let [giants (i/get-dbi lmdb c/giants false)]
+        (lmdb/put-read-key giants rtx id :id)
+        (if-let [buffer (lmdb/get-kv giants rtx)]
+          (d/datom-v (idx/decode-giant-datom (b/get-bytes buffer)))
+          (raise "Missing giant string" {:giant-id id}))))))
+
+(defn string-posting-scan
+  "Check each distinct string once. Both cursors and giant reads must see
+  the same transaction. Seek the original encoded key, including its giant ID."
+  [lmdb ^Collection out aid pred get-v?]
+  (let [bounds (ave-key-range aid :db.type/string [[:closed c/v0] [:closed c/vmax]])]
+    (scan/scan lmdb c/ave
+      (let [post-cur (lmdb/get-cursor dbi rtx)]
+        (try
+          (with-open [^AutoCloseable keys (.iterator ^Iterable (lmdb/iterate-key dbi rtx cur bounds :avg))
+                      ^AutoCloseable postings (lmdb/val-iterator (lmdb/iterate-list-val-full dbi rtx post-cur))]
+            (while (.hasNext ^Iterator keys)
+              (let [^ByteBuffer key (lmdb/k (.next ^Iterator keys))
+                    ;; Giant reads can reuse the transaction's decode buffer.
+                    giant-key (when (not= c/normal (b/avg->giant-id key))
+                                (b/get-bytes (.duplicate key)))
+                    value (posting-string lmdb rtx key)]
+                (when (pred value)
+                  (visit-list* postings
+                    (fn [^ByteBuffer row]
+                      (let [e (.getLong row 0)]
+                        (.add out (object-array (if get-v? [e value] [e])))))
+                    (or giant-key (b/get-bytes (.duplicate key))) :raw :id true)))))
+          (finally
+            (if (lmdb/read-only? rtx)
+              (lmdb/return-cursor dbi post-cur)
+              (lmdb/close-cursor dbi post-cur)))))
+      (raise "Failed to scan string postings" e {:aid aid}))))
+
 (defn- controlled-key! [policy key scan!]
   (if-let [with-key! (:with-key! policy)]
     (with-key! key (fn [key-policy]
@@ -812,6 +851,54 @@
         (when (== ^long ai ^long na)
           (if (zero? ^long nvs) :skip vs))))))
 
+(defn filter-projected-reference
+  "Read a scalar projection once, decoding its payload only for references
+  in the supplied domain. The reference attribute is last in aid order."
+  [lmdb ^List input entity-index ^ints aids contains-ref? keep-row? check!]
+  (let [entity-index (int entity-index)
+        ^List input  (sort-tuples-by-eid input entity-index)
+        n            (.size input)
+        out          (FastList.)
+        base-width   (alength ^objects (.get input 0))
+        payload-size (dec (alength aids))
+        row          (object-array (+ base-width (alength aids)))
+        ^objects buffers (object-array
+                           (repeatedly payload-size
+                             #(ByteBuffer/allocate c/+max-key-size+)))]
+    (scan/scan lmdb c/eav
+      (with-open [^AutoCloseable iter
+                  (lmdb/val-iterator (lmdb/iterate-list-val-full dbi rtx cur))]
+        (dotimes [i n]
+          (when (zero? (bit-and i 4095)) (check!))
+          (let [^objects tuple (.get input i)]
+            (loop [more? (lmdb/seek-key iter (aget tuple entity-index) :id)
+                   pos   0]
+              (when more?
+                (let [^ByteBuffer value (lmdb/next-val iter)
+                      aid (.getInt value 0)
+                      expected (aget aids pos)]
+                  (cond
+                    (< aid expected) (recur (lmdb/has-next-val iter) pos)
+                    (= aid expected)
+                    (if (< pos payload-size)
+                      (let [^ByteBuffer saved (aget buffers pos)]
+                        ;; The iterator reuses its value buffer on advance.
+                        (.clear saved)
+                        (.put saved value)
+                        (.flip saved)
+                        (recur (lmdb/has-next-val iter) (unchecked-inc-int pos)))
+                      (let [ref (idx/avg-buffer->v lmdb value)]
+                        (when (contains-ref? ref)
+                          (System/arraycopy tuple 0 row 0 base-width)
+                          (dotimes [j payload-size]
+                            (aset row (+ base-width j)
+                                  (idx/avg-buffer->v lmdb (aget buffers j))))
+                          (aset row (+ base-width payload-size) ref)
+                          (when (keep-row? row)
+                            (.add out (aclone row)))))))))))))
+      (throw e))
+    out))
+
 (defn read-entity-joined
   "Read one entity's scalar attributes directly into a new tuple prefixed by the
   input tuple. Returns the tuple, :skip when no values are requested, :reject on
@@ -1027,6 +1114,10 @@
         last-eid (when cache-eids? (long-array 1))
         last-val (when cache-eids? (object-array 1))
         cached?  (when cache-eids? (boolean-array 1))
+        ;; A scalar constant has the same answer for every occurrence of
+        ;; the entity in this snapshot, including a failed comparison.
+        constant-check? (and (= 1 (count attrs-v))
+                             (:constant-pred? (second (first attrs-v))))
         preds    (qpred/fork-predicates preds)
         dbi-name c/eav]
     (scan/scan lmdb dbi-name
@@ -1051,7 +1142,7 @@
                                       lmdb iter na nvs tuple eid-idx aids preds
                                       fidxs skips)]
                               (when (and cached?
-                                         (or (identical? x :skip)
+                                         (or constant-check? (identical? x :skip)
                                              (and (some? x)
                                                   (not (keyword? x)))))
                                 (aset ^longs last-eid 0 te)

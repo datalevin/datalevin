@@ -11,6 +11,8 @@
   "Identify hash targets whose known join keys can restrict the initial scan."
   (:require [datalevin.constants :as c]
             [datalevin.db :as db]
+            [datalevin.query.optimizer.plan-build.scan :as scan]
+            [datalevin.query.optimizer.range :as qr]
             [datalevin.query.optimizer.reference-filters :as filters]
             [datalevin.query.plan :as plan]
             [datalevin.query.plan.hash-join :as hj]
@@ -42,9 +44,12 @@
                     (reduced nil)))
                 #{} ranges)))))
 
-(defn- value-lookup [{:keys [attr range]} value-type]
-  (if (nil? range)
-    [[attr {:skip? false}]]
+(defn- value-lookup [{:keys [attr range vars] :as init} value-type]
+  (cond
+    (nil? range) [[attr {:skip? false}]]
+    (qr/numeric-interval? value-type range)
+    [[attr (assoc (scan/merge-pred-options (second vars) init) :skip? false)]]
+    :else
     (when-let [values (point-values value-type range)]
       [[attr {:skip? false :pred (qpred/shareable-predicate #(contains? values %))}]])))
 

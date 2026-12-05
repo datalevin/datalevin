@@ -43,7 +43,8 @@
     (assoc "k-type" (arg/require-string (get arguments "keyType") "keyType"))
 
     (contains? arguments "valueType")
-    (assoc "v-type" (arg/require-string (get arguments "valueType") "valueType"))))
+    (assoc "v-type" (arg/require-string (get arguments "valueType")
+                                        "valueType"))))
 
 (defn- kv-get
   [state arguments]
@@ -101,22 +102,23 @@
                      (arg/require-string (get arguments "dbi") "dbi"))
         _          (when dbi
                      (ensure-kv-dbi-open! state kv-handle* dbi))
-        args       (cond-> {"kv"  kv-handle*
-                            "txs" (normalize-kv-txs (get arguments "txs"))}
-                     dbi
-                     (assoc "dbi-name" dbi)
+        args
+        (cond-> {"kv"  kv-handle*
+                 "txs" (normalize-kv-txs (get arguments "txs"))}
+          dbi
+          (assoc "dbi-name" dbi)
 
-                     (contains? arguments "keyType")
-                     (assoc "k-type" (arg/require-string (get arguments "keyType")
-                                                     "keyType"))
+          (contains? arguments "keyType")
+          (assoc "k-type" (arg/require-string (get arguments "keyType")
+                                              "keyType"))
 
-                     (contains? arguments "valueType")
-                     (assoc "v-type" (arg/require-string (get arguments "valueType")
-                                                     "valueType")))
-        result     (get (shared/exec-request (:session-state @state)
-                                             {"op"   "transact-kv"
-                                              "args" args})
-                        "result")]
+          (contains? arguments "valueType")
+          (assoc "v-type" (arg/require-string (get arguments "valueType")
+                                              "valueType")))
+        result (get (shared/exec-request (:session-state @state)
+                                         {"op"   "transact-kv"
+                                          "args" args})
+                    "result")]
     {"kv"     kv-id
      "result" (or result ":transacted")}))
 

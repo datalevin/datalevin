@@ -261,25 +261,26 @@
 
 (defn- open-search-index
   [state arguments]
-  (let [kv-id            (arg/require-string (get arguments "kv") "kv")
-        kv-handle*       (kv-handle state kv-id)
-        args             (cond-> {"kv" kv-handle*}
-                           (contains? arguments "opts")
-                           (assoc "opts" (arg/decode-datavalue
-                                           (arg/require-map (get arguments "opts")
-                                                        "opts"))))
-        search-handle    (get (shared/exec-request (:session-state @state)
-                                                   {"op"   "new-search-engine"
-                                                    "args" args})
-                              "result")
-        search-index-id  (register-search-index! state search-handle kv-id)]
+  (let [kv-id           (arg/require-string (get arguments "kv") "kv")
+        kv-handle*      (kv-handle state kv-id)
+        args
+        (cond-> {"kv" kv-handle*}
+          (contains? arguments "opts")
+          (assoc "opts" (arg/decode-datavalue
+                          (arg/require-map (get arguments "opts")
+                                           "opts"))))
+        search-handle   (get (shared/exec-request (:session-state @state)
+                                                  {"op"   "new-search-engine"
+                                                   "args" args})
+                             "result")
+        search-index-id (register-search-index! state search-handle kv-id)]
     {"searchIndex" search-index-id
      "kv"          kv-id}))
 
 (defn- close-search-index
   [state arguments]
   (let [search-index-id (arg/require-string (get arguments "searchIndex")
-                                        "searchIndex")
+                                            "searchIndex")
         search-handle   (search-index-handle state search-index-id)]
     (shared/exec-request (:session-state @state)
                          {"op"   "release-handle"

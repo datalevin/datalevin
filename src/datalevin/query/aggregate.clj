@@ -18,7 +18,7 @@
    [datalevin.util :as u :refer [raise]])
   (:import
    [datalevin.parser Constant PlainSymbol SrcVar Variable]
-   [datalevin.utl GroupedAggregate NumberOps]
+   [datalevin.utl GroupedAggregate GroupedAggregate$Result NumberOps]
    [java.util Map Set List]
    [datalevin.utl QueryKey$KeyMap QueryKey$KeySet]
    [org.eclipse.collections.impl.list.mutable FastList]
@@ -428,6 +428,28 @@
                 (recur (unchecked-inc-int i))))
             true))))))
 
+(def ^:private ^:const ^long min-primitive-count-rows 32768)
+
+(defn- reduce-groups
+  ^GroupedAggregate$Result [^List tuples plans deadline]
+  (let [checkpoint #(timeout/assert-time-left deadline)
+        [col0 op0] (get plans 0)
+        [col1 op1] (get plans 1)
+        key-column (when (and (= 2 (count plans))
+                              (<= min-primitive-count-rows (.size tuples)))
+                     (cond
+                       (and (= op0 GroupedAggregate/KEY)
+                            (= op1 GroupedAggregate/COUNT)) col0
+                       (and (= op0 GroupedAggregate/COUNT)
+                            (= op1 GroupedAggregate/KEY)) col1))]
+    (if (and key-column (instance? Long (aget ^objects (.get tuples 0)
+                                              (int key-column))))
+      (GroupedAggregate/countLongKeys
+        tuples (int key-column) (= op0 GroupedAggregate/KEY) checkpoint)
+      (.addRows (GroupedAggregate. (int-array (map first plans))
+                                   (int-array (map second plans)))
+                tuples checkpoint))))
+
 (defn aggregate-relation
   "Reduce a relation directly when a retained unique key proves the complete
   find/with input distinct. Verify an explicit integer witness on large
@@ -473,19 +495,14 @@
         (let [deadline timeout/*deadline*]
           (when (or known-distinct?
                     (distinct-witness? tuples (long (attrs witness)) deadline))
-            (let [accumulator (GroupedAggregate. (int-array (map first plans))
-                                                 (int-array (map second plans)))]
-              (dotimes [i (.size tuples)]
-                (when (zero? (bit-and i 4095))
-                  (timeout/assert-time-left deadline))
-                (.add accumulator (.get tuples i)))
+            (let [result (reduce-groups tuples plans deadline)
+                  rows   (.rows result)]
               ;; Reject groups before allocating their public result vectors.
               (cond-> {:rows         (if keep-group?
-                                       (sequence (comp (filter keep-group?) (map vec))
-                                                 (.results accumulator))
-                                       (map vec (.results accumulator)))
+                                       (sequence (comp (filter keep-group?) (map vec)) rows)
+                                       (map vec rows))
                        :input-tuples (.size tuples)
-                       :group-count  (.groupCount accumulator)}
+                       :group-count  (.groupCount result)}
                 witness (assoc :verified-witness witness)))))))))
 
 (defn- checked-map

@@ -116,6 +116,24 @@
     (is (= 200000 (size (assoc base :know-e? true :sample (rows 0)))))
     (is (= 200000 (size (assoc base :sample-input-size 0 :sample (rows 0)))))))
 
+(deftest filtered-scalar-base-charges-for-rejected-lookups
+  (let [rows #(java.util.Collections/nCopies % :row)
+        size 20000
+        step {:vars '[?label] :attrs-v [[:label {:pred identity}]]}
+        price (fn [marked? n hits]
+                (cost/estimate-base-cost
+                  {:mcount size}
+                  [{:val :group :sample (rows n)}
+                   (assoc step :filtered-scalar-projection? marked? :sample (rows hits))]))
+        full (price false 100 0)
+        checks-only (+ (cost/estimate-base-cost {:mcount size} [{:val :group}])
+                       (cost/estimate-scan-v-cost size 0 1 0))]
+    (is (< checks-only (price true 100 0) (price true 100 10) full))
+    (is (= full (price true 100 100)))
+    (is (= full (price true 15 0)))
+    (binding [c/hash-join-min-input-size 2000]
+      (is (= full (price true 100 10))))))
+
 (deftest discounted-fanout-follows-the-key-producer
   (with-open [conn (d/create-conn nil {:item/key {:db/valueType :db.type/long}}
                                  {:background-sampling? false})]

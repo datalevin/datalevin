@@ -21,6 +21,7 @@
    [datalevin.utl QueryKey$KeyAccumulator QueryKey$KeyMap]
    [java.util BitSet List]
    [java.util.concurrent Callable ExecutorService Future]
+   [org.eclipse.collections.api.iterator LongIterator]
    [org.eclipse.collections.impl.list.mutable FastList]
    [org.eclipse.collections.impl.map.mutable.primitive LongLongHashMap]))
 
@@ -48,13 +49,20 @@
       (.addToValue counts (long (aget ^objects (.get rows i) index)) 1))
     counts))
 
+(defn- checked-postings
+  [database {:keys [attr attrs-v]} keys]
+  (let [postings (if keys
+                   (db/-val-eq-scan-e-list database keys 0 attr)
+                   (db/-init-tuples-list
+                     database attr [[[:closed c/v0] [:closed c/vmax]]] nil true))]
+    (if (and postings (seq attrs-v))
+      (db/-eav-scan-v-list database postings (if keys 1 0) attrs-v)
+      postings)))
+
 (defn- prepare-posting
-  [database {:keys [access attr attrs-v] :as branch}]
+  [database {:keys [access] :as branch}]
   (if (= :dense access)
-    (let [postings (db/-init-tuples-list
-                     database attr [[[:closed c/v0] [:closed c/vmax]]] nil true)
-          rows (when postings (db/-eav-scan-v-list database postings 0 attrs-v))]
-      (assoc branch :prepared? true :counts (dense-counts rows 1)))
+    (assoc branch :prepared? true :counts (dense-counts (checked-postings database branch nil) 1))
     (assoc branch :prepared? true)))
 
 (defn- start-branch
@@ -77,10 +85,8 @@
     keys))
 
 (defn- posting-frequencies
-  ^QueryKey$KeyMap [database {:keys [attr attrs-v]} keys]
-  (let [postings (db/-val-eq-scan-e-list database keys 0 attr)
-        rows (when postings (db/-eav-scan-v-list database postings 1 attrs-v))]
-    (key-counts rows (tuple-key 0))))
+  ^QueryKey$KeyMap [database branch keys]
+  (key-counts (checked-postings database branch keys) (tuple-key 0)))
 
 (defn- dense-keys?
   [^List rows ^BitSet live key-fn]
@@ -216,20 +222,48 @@
               (recur (inc i)))))
       (areduce matches j product 1 (Math/multiplyExact (long product) (aget matches j))))))
 
+(defn- anchor-keys
+  [^List rows indexes]
+  (let [n (int (if rows (.size rows) 0))
+        live (doto (BitSet.) (.set 0 n))]
+    (into {} (map (fn [index] [index (posting-keys (tuple-key index) rows live)])) indexes)))
+
+(defn- anchored-branch-counts
+  [database {:keys [access steps index] :as branch} ^List keys scan]
+  (if (and keys (.isEmpty keys))
+    (LongLongHashMap.)
+    (let [access (if keys (optimizer/refine-anchor-access database branch keys) access)]
+      (case access
+        :probe (dense-counts (checked-postings database branch keys) 0)
+        :key-scan (dense-counts (checked-postings database branch nil) 1)
+        (dense-counts (scan steps) index)))))
+
+(defn- run-builds
+  [jobs]
+  (let [bindings (get-thread-bindings)
+        results (.invokeAll ^ExecutorService (pipeline/get-pipe-thread-pool)
+                            (mapv (fn [job] ^Callable #(with-bindings bindings (job))) jobs))]
+    (mapv #(.get ^Future %) results)))
+
+(defn- anchored-inputs
+  [database {:keys [steps branches]} scan]
+  (let [probes   (into #{} (comp (filter #(= :probe (:access %))) (map :anchor-index)) branches)
+        anchor   (delay (scan steps))
+        keys     (delay (anchor-keys @anchor probes))
+        jobs     (into [#(deref anchor)]
+                       (map (fn [{:keys [access anchor-index] :as branch}]
+                              #(anchored-branch-counts database branch
+                                                       (when (= :probe access) (get @keys anchor-index))
+                                                       scan)))
+                       branches)
+        [rows & counts] (run-builds jobs)]
+    [rows (object-array counts) (int-array (map :anchor-index branches))]))
+
 (defn execute-anchored
   "Build independent branch counts and weight each anchor tuple by its matches."
-  ^long [database {:keys [steps branches]} step-execute]
-  (let [bindings (get-thread-bindings)
-        scan     (fn [steps] (reduce #(step-execute %2 database %1) nil steps))
-        jobs     (into [#(scan steps)]
-                       (map (fn [{:keys [steps index]}]
-                              #(dense-counts (scan steps) index)))
-                       branches)
-        results  (.invokeAll ^ExecutorService (pipeline/get-pipe-thread-pool)
-                            (mapv (fn [job] ^Callable #(with-bindings bindings (job))) jobs))
-        ^List rows (.get ^Future (first results))
-        counts   (object-array (map #(.get ^Future %) (rest results)))
-        indexes  (int-array (map :anchor-index branches))
+  ^long [database plan step-execute]
+  (let [scan     (fn [steps] (reduce #(step-execute %2 database %1) nil steps))
+        [^List rows ^objects counts ^ints indexes] (anchored-inputs database plan scan)
         matches  (long-array (alength counts))
         n        (long (if rows (.size rows) 0))]
     (loop [i 0 total 0]
@@ -239,3 +273,57 @@
           (recur (inc i) (Math/addExact total (anchored-multiplicity
                                                (.get rows i) indexes counts matches))))
         total))))
+
+(defn- side-counts
+  ^LongLongHashMap [database {:keys [steps branches key-index] :as side} scan]
+  (if (empty? branches)
+    (dense-counts (scan steps) key-index)
+    (let [[^List rows ^objects counts ^ints indexes] (anchored-inputs database side scan)
+          weights (LongLongHashMap.)
+          matches (long-array (alength counts))
+          n (long (if rows (.size rows) 0))
+          index (long key-index)]
+      (dotimes [i n]
+        (when (zero? (bit-and i 4095)) (timeout/assert-time-left))
+        (let [^objects row (.get rows i)
+              weight (anchored-multiplicity row indexes counts matches)]
+          (when (pos? weight)
+            (let [key (long (aget row index))]
+              (.put weights key (Math/addExact (.get weights key) weight))))))
+      weights)))
+
+(defn- count-keys
+  ^List [^LongLongHashMap counts]
+  (let [keys (FastList. (.size counts))
+        ^LongIterator iter (.longIterator (.keySet counts))]
+    (while (.hasNext iter)
+      (.add keys (object-array [(.next iter)])))
+    keys))
+
+(defn execute-bridge
+  "Count both sides and weight each qualifying connecting row by its matches."
+  ^long [database {:keys [sides directions]} step-execute]
+  (let [scan (fn [steps] (reduce #(step-execute %2 database %1) nil steps))
+        [^LongLongHashMap left ^LongLongHashMap right :as counts]
+        (run-builds (mapv (fn [side] #(side-counts database side scan)) sides))]
+    (if (or (.isEmpty left) (.isEmpty right))
+      0
+      (let [[left-keys right-keys :as domains] (mapv count-keys counts)
+            [left-access right-access] directions
+            index (if (<= (optimizer/probe-work database left-access left-keys)
+                          (optimizer/probe-work database right-access right-keys))
+                    0 1)
+            ^LongLongHashMap input (counts index)
+            ^LongLongHashMap output (counts (- 1 index))
+            ;; The posting supplies the probe key and entity ID. The EAV
+            ;; checks append the opposite key for each surviving entity.
+            ^List rows (checked-postings database (directions index) (domains index))
+            n (long (if rows (.size rows) 0))]
+        (loop [i 0 total 0]
+          (if (< i n)
+            (let [^objects row (.get rows i)
+                  a (.get input (long (aget row 0)))
+                  b (.get output (long (aget row 2)))]
+              (when (zero? (bit-and i 4095)) (timeout/assert-time-left))
+              (recur (inc i) (Math/addExact total (Math/multiplyExact a b))))
+            total))))))

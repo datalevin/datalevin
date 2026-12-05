@@ -12,11 +12,13 @@
 
 (deftest price-incoming-references-by-posting-count
   (with-open [conn (d/create-conn nil {:group {:db/valueType :db.type/long}
+                                       :amount {:db/valueType :db.type/long}
                                        :edge {:db/valueType :db.type/ref}}
                                   {:background-sampling? false})]
     (d/transact! conn
       (concat (for [i (range 16)] {:db/id (inc i) :group (quot i 8)})
-              (for [i (range 64)] {:db/id (+ 100 i) :edge (if (< i 16) (inc (mod i 8)) 9)})))
+              (for [i (range 64)] {:db/id (+ 100 i) :amount (mod i 4)
+                                   :edge (if (< i 16) (inc (mod i 8)) 9)})))
     (let [init (p/map->InitStep '{:attr :group :vars [?target ?group]
                                   :cols [?target #{:group ?group}]
                                   :range [[[:closed 0] [:closed 0]]] :mcount 8})
@@ -32,6 +34,21 @@
       (is (= 8 (count rows)))
       ;; Half the targets qualify, but they own just a quarter of the postings.
       (is (= 16 (size (assoc init :result rows) dimension fact)))
+      (let [amount (p/map->InitStep '{:attr :amount :vars [?child ?x]
+                                      :cols [?child #{:amount ?x}]
+                                      :range [[[:closed 1] [:closed 2]]] :mcount 32})
+            target (get (join/prepare-join-targets
+                          {'?target {:size 8 :steps [(assoc init :result rows)]}}
+                          {'?target dimension}) '?target)
+            expand (fn [dimension-plan step]
+                     (join/estimate-join-size
+                       @conn nil nil '?target {:type :_ref :attr :edge :tgt '?child}
+                       (ConcurrentHashMap.) (IdentityHashMap.) dimension-plan 0
+                       {:size 32 :steps [step]}))]
+        ;; Read all 16 postings. Only eight facts satisfy the amount range.
+        (is (= [16 8] (expand target amount)))
+        (is (= [16 8] (expand {:size 8 :steps [(assoc init :result rows)]} amount)))
+        (is (= [16 16] (expand target (dissoc amount :range)))))
       (is (= 16 (size (assoc init :sample (subvec rows 0 4)) dimension fact)))
       (is (= 64 (size (assoc init :sample (subvec rows 0 2)) dimension fact)))
       (is (= 64 (size (assoc init :pred even? :result rows) dimension fact)))
@@ -106,10 +123,11 @@
                                        :parent {:db/valueType :db.type/ref}
                                        :address {:db/valueType :db.type/ref}
                                        :customer {:db/valueType :db.type/ref}
+                                       :label {:db/valueType :db.type/long}
                                        :state {:db/valueType :db.type/long}}
                                   {:background-sampling? false})]
     (d/transact! conn
-      (concat [{:db/id 1 :kind 1} {:db/id 2 :state 1} {:db/id 3 :state 2}]
+      (concat [{:db/id 1 :kind 1} {:db/id 2 :state 1 :label 42} {:db/id 3 :state 2}]
               (for [i (range 100)]
                 {:db/id (+ 100 i) :parent 1 :address (if (< i 20) 2 3)})
               (for [i (range 400)] {:db/id (+ 1000 i) :customer (+ 100 (mod i 100))})))
@@ -132,7 +150,32 @@
       (is (= [:state] (mapv first (get-in moved [2 :steps 0 :attrs-v]))))
       (is (= 400 (:size (moved 2))))
       (is (= (run trace) (run moved)))
-      (is (= 80 (count (run moved)))))))
+      (is (= 80 (count (run moved))))
+      (let [lookup (-> state
+                       (update :attrs-v conj [:label {:skip? false}])
+                       (assoc :vars '[?label] :cols (conj (:cols state) '#{:label ?label})))
+            original (assoc-in trace [3 :steps] [lookup])
+            ordered  (filters/order-filters @conn original)
+            check    (peek (:steps (nth ordered 1)))
+            fetch    (peek (:steps (peek ordered)))]
+        (is (= (count original) (count ordered)))
+        (is (= [:state] (mapv first (:attrs-v check))))
+        (is (= (:cols addr) (:cols check)))
+        (is (= [:label] (mapv first (:attrs-v fetch))))
+        (is (= (:cols lookup) (:cols fetch)))
+        (is (= (run original) (run ordered)))
+        (is (= {42 80} (frequencies (map peek (keys (run ordered)))))))
+      (d/transact! conn [{:db/id 2 :state 2}])
+      ;; A hundred rows checked just two addresses.
+      (is (= trace (filters/order-filters @conn trace)))
+      (d/transact! conn (for [id (range 100 200)] {:db/id id :address id :state 2}))
+      (let [ordered (filters/order-filters @conn trace)]
+        (is (= [:state] (mapv first (get-in ordered [2 :steps 0 :attrs-v]))))
+        (is (= 60 (:size (ordered 2))))
+        ;; A zero-hit planning sample still emits matches at execution.
+        (d/transact! conn [{:db/id 199 :state 1}])
+        (is (= 4 (count (run ordered))))
+        (is (= (run trace) (run ordered)))))))
 
 (deftest correlated-intervals-preserve-branch-conditions
   (let [form '(or (and (= ?tag "a") (>= ?x 1) (<= ?x 3))

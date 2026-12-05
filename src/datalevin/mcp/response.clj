@@ -186,7 +186,8 @@
 
 (defn- fit-tool-envelope
   [structured is-error wrap-fn limits]
-  (let [full-response (tool-envelope structured (tool-text structured limits) is-error)]
+  (let [full-response (tool-envelope
+                        structured (tool-text structured limits) is-error)]
     (if (fits-byte-limit? (wrap-fn full-response) limits)
       full-response
       (let [compact-response
@@ -243,9 +244,10 @@
 (defn- public-tool-error-details
   [data]
   (into {}
-        (keep (fn [[k out-key]]
-                (when-let [value (public-tool-error-detail-value (get data k))]
-                  [out-key value])))
+        (keep
+          (fn [[k out-key]]
+            (when-let [value (public-tool-error-detail-value (get data k))]
+              [out-key value])))
         public-tool-error-detail-keys))
 
 (defn tool-error-structured

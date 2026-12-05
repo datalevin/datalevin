@@ -12,14 +12,23 @@
   (:refer-clojure :exclude [assoc])
   (:require
    [clojure.set :as set]
+   [datalevin.bits :as b]
    [datalevin.constants :as c]
    [datalevin.db :as db]
    [datalevin.inline :refer [assoc]]
+   [datalevin.interface :as i]
+   [datalevin.lmdb :as lmdb]
    [datalevin.pipe :as p]
    [datalevin.query.access :as qaccess]
+   [datalevin.query.parallel :as parallel]
+   [datalevin.query.plan.partition :as partition]
+   [datalevin.storage.metadata :as metadata]
+   [datalevin.storage.scan :as storage-scan]
    [datalevin.util :as u :refer [raise]])
   (:import
-   [java.util Collection]
+   [datalevin.storage Store]
+   [java.nio ByteBuffer]
+   [java.util Collection List]
    [org.eclipse.collections.impl.list.mutable FastList]))
 
 (defn read-access-prefix
@@ -177,6 +186,50 @@
               (not get-v?)
               (#(db/-eav-scan-v-list db % 0
                                      [[attr {:skip? true :pred pred}]]))))))
+
+(defn reference-membership
+  "Build the reference domain and project candidates under one read snapshot.
+  Return nil when the conventional joins should run."
+  [db ^List input {:keys [key aids index revision]} make-predicate]
+  (let [n (.size input)
+        ^Store store (:store db)
+        lmdb (.-lmdb store)]
+    (when (and (<= (long c/hash-join-min-input-size) n)
+               (not (lmdb/writing? lmdb))
+               (not (db/pending-tx-cache? db)))
+      (let [rtx (i/get-rtx lmdb)]
+        (try
+          (when (and (= (long revision) (metadata/schema-revision lmdb))
+                     (< (long (i/list-count lmdb c/ave key :avg)) n))
+            (let [domain  (b/bitmap64)
+                  visited (long-array 1)
+                  _       (i/visit-list-key-range
+                            lmdb c/ave
+                            (fn [entry]
+                              (let [n (aget visited 0)]
+                                (when (zero? (bit-and n 4095)) (parallel/check!))
+                                (aset visited 0 (unchecked-inc n)))
+                              (b/bitmap64-add domain (.getLong ^ByteBuffer (lmdb/v entry) 0)))
+                            [:closed key key] :avg :id true)
+                  member? #(b/bitmap64-contains? domain (long %))
+                  run     #(storage-scan/filter-projected-reference
+                             lmdb % index aids member? (make-predicate) parallel/check!)
+                  workers (partition/partition-participant-count n)
+                  ranges  (min n (* 8 workers))
+                  results (when (< 1 workers)
+                            (parallel/map-read
+                              lmdb (parallel/snapshot-id rtx) run
+                              (mapv (fn [i]
+                                      (.subList input
+                                                (int (quot (* (long i) n) ranges))
+                                                (int (quot (* (inc (long i)) n) ranges))))
+                                    (range ranges))))]
+              (if (and (seq results) (every? some? results))
+                (let [out (FastList.)]
+                  (doseq [^List rows results] (.addAll out rows))
+                  out)
+                (run input))))
+          (finally (i/return-rtx lmdb rtx)))))))
 
 (defn merge-execute-pipe
   [db source sink index attrs-v result]

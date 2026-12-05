@@ -147,13 +147,11 @@ These software were tested on a MacBook Pro 16 inch Nov 2023, Apple M3 Pro chip,
 * Datalevin latest in this repository
 * Clojure 1.12.6 for the current Datalevin benchmark
 
-All software were in default configuration without any tuning.
+The results below give the heap and cache settings for the reported comparison.
 
-For PostgreSQL, run `clj -Xpg-bench` once to warm up, then run again. The
-results of the second run were reported. The numbers were extracted from
-PostgreSQL's own `EXPLAIN ANALYZE` results, and written into a CSV file
-`postgres_onepass_time.csv`, in order to remove the impact of client/server
-communication and other unrelated factors.
+Run the PostgreSQL benchmark twice to warm the database and then measure a
+full pass. The runner saves server-reported planning and execution times to
+`postgres_onepass_time.csv`.
 
 ```bash
 clj -Xpg-bench
@@ -169,22 +167,16 @@ clj -Xsqlite-bench
 clj -Xsqlite-bench
 ```
 
-Same as the above, we run `clj -Xbench` once to warm up. Then run it again to report the
-results. The numbers were extracted from `explain` function results and written
-into a CSV file `datalevin_onepass_time.csv`. The benchmark disables
-intermediate cardinality counting in `explain` so per-tuple instrumentation does
-not distort execution time.
+For Datalevin, warm up with one pass and measure a second. The runner saves
+preparation and execution times from `d/explain` to
+`datalevin_onepass_time.csv`. It disables intermediate row counting during
+timing.
 
 ```bash
 lein run   # this runs tests to ensure this code base works
 clj -Xbench
 clj -Xbench
 ```
-
-We did not run the same query repeatedly and then compute the median or average
-for the query, because that would be mainly benchmarking caching behavior of the
-databases, as they all have various caches. In this test, we are mainly
-interested in the behavior of query optimizer.
 
 For the grid runner, use the same two separate invocations:
 
@@ -201,216 +193,170 @@ and execution separately and does not clear the plan cache between queries.
 
 ## Results
 
-The table below uses the latest Datalevin timing CSV, saved on 2026-11-04,
-and the PostgreSQL and SQLite second-pass measurements from 2026-08-23.
+In the December 4, 2026 comparison, Datalevin completed all 113 JOB queries in
+**14.44 seconds** on average. PostgreSQL 18.6 took **135.17 seconds** on the
+same host. The ratio of suite totals was **9.36×**. Giving each query equal
+weight, the median per-query speedup was **4.40×**, and Datalevin was faster
+on **109 of 113** queries.
 
-The benchmark procedure uses one complete warmup pass followed by one complete
-measurement pass in a separate runner/JVM process. The Datalevin benchmark
-enables direct linking and uses the JVM's default heap.
+| Engine | Preparation or planning (s) | Execution (s) | Total (s) |
+|---|---:|---:|---:|
+| Datalevin | 1.93 | 12.51 | 14.44 |
+| PostgreSQL 18.6 | 1.48 | 133.69 | 135.17 |
 
-Before the retained PostgreSQL pair, the macOS filesystem cache was purged and
-PostgreSQL was restarted to clear `shared_buffers`; its first pass therefore
-established the warm state used by the measurement pass. Before measurement,
-SQLite was rebuilt from the source CSV files and all 21 table row counts were
-verified to match PostgreSQL exactly.
+Both engines ran the full suite after warmup. Datalevin used a 6 GiB heap,
+disabled result caching and started each call with a fresh plan cache. Its
+two measured passes took 13.97 s and 14.92 s (sampling seeds 397 and 396).
+All answers matched the saved JOB fixtures. PostgreSQL ran the supplied SQL in
+a separate warm pass using `EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON)`.
+Times exclude client startup and connection overhead. [Raw timings by phase](job_warm_2026-12-04.csv)
 
-We look at the timing results. The total query time can be divided into two
-parts: query planning time and plan execution time. SQLite does not report
-any timing on its own, so the benchmark collects only total query time. Raw data
-files are the following:
+PostgreSQL was faster on 5c in both passes (76 ms versus 84 and 86 ms for
+Datalevin). Its other three wins on average, 12b, 27b and 32a, changed winner
+between passes. The largest absolute saving was on 16b, which took 0.91 s in
+Datalevin and 12.00 s in PostgreSQL.
 
-* [PostgreSQL](postgres_onepass_time.csv)
-* [SQLite](sqlite_onepass_time.csv)
-* [Datalevin](datalevin_onepass_time.csv)
+### Family 9
 
-### Total query time
+These are medians from a separate set of warm repetitions, including planning.
+Each query ran 12 times for Datalevin and eight for PostgreSQL after warmup. On 9b, starting
+with the filtered people reduced the number of rows reaching the title lookup
+from 650,505 to 367. [Plans and measurement details](../../doc/measurements/job-postgres-gaps/README.md)
 
-The table below sums the database-reported planning and execution times for all
-113 queries. It excludes client startup and shutdown overhead:
+| Query | Datalevin (ms) | PostgreSQL (ms) |
+|---|---:|---:|
+| 9a | 82.7 | 116.6 |
+| 9b | 77.2 | 110.1 |
+| 9c | 108.8 | 180.7 |
+| 9d | 421.6 | 2,053.5 |
 
-|DB|Total Query Time (seconds)|
-|---|---|
-|PostgreSQL|128.2|
-|SQLite|281.8 completed-query subtotal (9 timeouts)|
-|Datalevin|28.9|
+### All queries
 
-PostgreSQL's recorded total is 4.44X Datalevin's. SQLite's non-timeout subtotal
-alone is 9.76X Datalevin's. Counting each timed-out query at only its 60-second
-cutoff gives SQLite a lower bound of 821.8 seconds, or 28.45X Datalevin's; its
-actual total is higher.
+Datalevin times below are the mean of the two full-suite passes. PostgreSQL
+times come from its full-suite pass. The SQLite column comes from the August
+23, 2026 run. SQLite completed 104 queries in 281.8 s and reached the 60 s
+timeout on the other nine. [SQLite timing data](sqlite_onepass_time.csv)
 
-SQLite took extremely long to run some queries, so we had to put in a
-one-minute timeout for each query. In the end, 9 queries timed out, meaning the
-actual total time would be much higher.
+<details>
+<summary>Per-query times in milliseconds</summary>
 
-Numbers below are in milliseconds. The raw data of query time is the following
-table:
+| Query | Datalevin | PostgreSQL | SQLite (August 2026) |
+|---|---:|---:|---:|
+| 1a | 7.6 | 28.8 | 138.7 |
+| 1b | 5.8 | 25.1 | 134.5 |
+| 1c | 5.0 | 25.9 | 125.1 |
+| 1d | 7.5 | 25.3 | 141.2 |
+| 2a | 45.4 | 276.0 | 91.2 |
+| 2b | 41.6 | 267.3 | 89.1 |
+| 2c | 4.1 | 248.4 | 86.0 |
+| 2d | 53.7 | 376.0 | 113.2 |
+| 3a | 42.3 | 122.4 | 143.9 |
+| 3b | 11.6 | 73.5 | 116.2 |
+| 3c | 80.2 | 211.8 | 196.1 |
+| 4a | 25.7 | 78.4 | 232.2 |
+| 4b | 16.2 | 68.6 | 57.7 |
+| 4c | 27.8 | 76.7 | 392.0 |
+| 5a | 23.6 | 57.0 | 77.5 |
+| 5b | 22.0 | 52.0 | 76.6 |
+| 5c | 85.3 | 75.9 | 89.9 |
+| 6a | 10.2 | 16.2 | 277.4 |
+| 6b | 8.4 | 163.9 | 387.2 |
+| 6c | 5.9 | 7.9 | 274.5 |
+| 6d | 571.7 | 4,684.9 | 1,533.0 |
+| 6e | 9.3 | 13.4 | 280.2 |
+| 6f | 578.0 | 5,073.9 | 2,319.5 |
+| 7a | 25.9 | 701.5 | 460.9 |
+| 7b | 10.6 | 163.9 | 105.8 |
+| 7c | 666.3 | 2,158.7 | 4,482.2 |
+| 8a | 55.3 | 838.6 | 2,273.5 |
+| 8b | 8.2 | 70.2 | 350.1 |
+| 8c | 2.5 | 1,775.9 | timeout |
+| 8d | 216.3 | 675.4 | timeout |
+| 9a | 100.4 | 116.9 | 6,804.3 |
+| 9b | 68.6 | 110.5 | 2,759.1 |
+| 9c | 117.0 | 252.4 | 38,617.0 |
+| 9d | 450.0 | 2,054.8 | 38,763.4 |
+| 10a | 153.9 | 203.8 | 356.1 |
+| 10b | 56.9 | 100.6 | 119.6 |
+| 10c | 592.5 | 7,334.4 | timeout |
+| 11a | 11.8 | 39.8 | 58.3 |
+| 11b | 7.3 | 18.8 | 17.1 |
+| 11c | 74.3 | 518.2 | 114.7 |
+| 11d | 21.6 | 80.7 | 336.9 |
+| 12a | 61.3 | 125.5 | 1,444.0 |
+| 12b | 68.7 | 29.0 | 1,863.3 |
+| 12c | 206.7 | 336.2 | 1,994.0 |
+| 13a | 215.6 | 520.6 | 408.0 |
+| 13b | 87.4 | 229.3 | 1,246.4 |
+| 13c | 9.0 | 227.3 | 1,216.9 |
+| 13d | 605.3 | 826.2 | 2,822.2 |
+| 14a | 41.7 | 236.0 | 203.9 |
+| 14b | 19.9 | 87.4 | 122.1 |
+| 14c | 110.4 | 481.1 | 373.8 |
+| 15a | 34.6 | 134.6 | 2,616.3 |
+| 15b | 16.9 | 23.6 | 16.4 |
+| 15c | 62.2 | 247.5 | timeout |
+| 15d | 80.9 | 349.4 | timeout |
+| 16a | 28.4 | 151.3 | 47.8 |
+| 16b | 906.1 | 11,998.3 | 8,296.8 |
+| 16c | 130.4 | 963.5 | 525.4 |
+| 16d | 96.3 | 727.4 | 409.0 |
+| 17a | 467.8 | 7,177.2 | 2,392.3 |
+| 17b | 199.9 | 6,346.2 | 4,310.4 |
+| 17c | 20.4 | 6,962.8 | 4,287.6 |
+| 17d | 645.0 | 9,796.7 | 4,432.7 |
+| 17e | 3.5 | 7,886.5 | 4,304.8 |
+| 17f | 556.2 | 7,358.9 | 5,688.9 |
+| 18a | 228.2 | 2,536.4 | 16,852.7 |
+| 18b | 130.5 | 134.4 | 540.1 |
+| 18c | 295.2 | 3,387.0 | 17,992.1 |
+| 19a | 122.7 | 146.4 | 4,472.9 |
+| 19b | 45.5 | 65.6 | 745.5 |
+| 19c | 209.0 | 910.6 | 19,694.4 |
+| 19d | 359.9 | 1,620.3 | 20,813.3 |
+| 20a | 875.6 | 2,498.7 | 3,596.2 |
+| 20b | 833.1 | 1,795.0 | 935.9 |
+| 20c | 80.3 | 1,025.5 | 2,267.9 |
+| 21a | 16.8 | 136.8 | 102.0 |
+| 21b | 13.9 | 34.8 | 88.0 |
+| 21c | 18.9 | 37.0 | 121.5 |
+| 22a | 41.2 | 366.7 | 1,286.5 |
+| 22b | 32.3 | 450.0 | 1,172.3 |
+| 22c | 110.9 | 1,299.8 | 2,175.0 |
+| 22d | 165.4 | 782.5 | 3,077.4 |
+| 23a | 32.6 | 157.1 | timeout |
+| 23b | 19.4 | 57.9 | timeout |
+| 23c | 32.9 | 191.2 | timeout |
+| 24a | 40.6 | 338.8 | 6,360.2 |
+| 24b | 18.0 | 52.2 | 23.8 |
+| 25a | 188.0 | 1,802.6 | 1,791.8 |
+| 25b | 12.1 | 180.9 | 806.8 |
+| 25c | 226.3 | 6,383.5 | 6,082.1 |
+| 26a | 122.0 | 647.1 | 2,335.1 |
+| 26b | 54.9 | 170.1 | 1,300.0 |
+| 26c | 70.1 | 1,215.1 | 1,417.1 |
+| 27a | 24.9 | 43.1 | 318.4 |
+| 27b | 49.8 | 35.8 | 209.1 |
+| 27c | 29.0 | 47.6 | 252.8 |
+| 28a | 68.2 | 479.7 | 1,325.6 |
+| 28b | 41.0 | 284.9 | 552.5 |
+| 28c | 52.7 | 344.8 | timeout |
+| 29a | 40.8 | 64.2 | 9.3 |
+| 29b | 37.9 | 54.9 | 8.0 |
+| 29c | 46.7 | 123.8 | 422.2 |
+| 30a | 125.7 | 4,049.6 | 2,450.7 |
+| 30b | 35.6 | 820.8 | 2,396.3 |
+| 30c | 226.1 | 5,992.6 | 2,111.3 |
+| 31a | 65.1 | 695.7 | 1,082.2 |
+| 31b | 24.8 | 254.1 | 1,001.8 |
+| 31c | 66.0 | 696.2 | 1,430.0 |
+| 32a | 10.0 | 9.1 | 60.6 |
+| 32b | 12.1 | 67.1 | 62.8 |
+| 33a | 31.7 | 58.1 | 27.7 |
+| 33b | 23.1 | 58.1 | 23.7 |
+| 33c | 33.6 | 82.8 | 38.8 |
 
-|Query|PostgreSQL (ms)|SQLite (ms)|Datalevin (ms)|
-|---|---|---|---|
-|1a|36.8|138.7|16.1|
-|1b|30.6|134.5|10.2|
-|1c|30.2|125.1|11.4|
-|1d|28.3|141.2|10.6|
-|2a|279.1|91.2|54.6|
-|2b|267.9|89.1|56.0|
-|2c|252.9|86.0|9.8|
-|2d|380.5|113.2|48.8|
-|3a|111.4|143.9|71.0|
-|3b|63.6|116.2|14.0|
-|3c|197.2|196.1|220.7|
-|4a|67.9|232.2|237.0|
-|4b|62.5|57.7|14.1|
-|4c|66.6|392.0|421.9|
-|5a|52.8|77.5|67.7|
-|5b|48.7|76.6|281.9|
-|5c|71.6|89.9|356.2|
-|6a|12.1|277.4|13.6|
-|6b|157.1|387.2|23.7|
-|6c|3.8|274.5|9.9|
-|6d|4733.8|1533.0|263.4|
-|6e|8.2|280.2|12.6|
-|6f|5124.3|2319.5|484.3|
-|7a|646.1|460.9|92.0|
-|7b|157.7|105.8|39.2|
-|7c|2007.6|4482.2|629.2|
-|8a|822.4|2273.5|35.1|
-|8b|66.1|350.1|28.7|
-|8c|1796.0|timeout|2257.3|
-|8d|671.2|timeout|215.0|
-|9a|111.2|6804.3|475.8|
-|9b|106.8|2759.1|146.6|
-|9c|182.7|38617.0|194.0|
-|9d|2121.7|38763.4|849.9|
-|10a|240.9|356.1|309.3|
-|10b|104.3|119.6|85.8|
-|10c|6990.9|timeout|1385.2|
-|11a|33.1|58.3|74.6|
-|11b|12.3|17.1|40.8|
-|11c|588.4|114.7|281.2|
-|11d|85.3|336.9|85.5|
-|12a|117.0|1444.0|138.4|
-|12b|34.6|1863.3|347.8|
-|12c|324.7|1994.0|219.9|
-|13a|554.3|408.0|390.2|
-|13b|233.3|1246.4|98.6|
-|13c|225.9|1216.9|615.4|
-|13d|915.6|2822.2|1022.6|
-|14a|226.8|203.9|224.0|
-|14b|77.8|122.1|34.2|
-|14c|461.0|373.8|224.2|
-|15a|126.4|2616.3|358.6|
-|15b|18.9|16.4|34.6|
-|15c|236.0|timeout|382.8|
-|15d|286.7|timeout|537.7|
-|16a|123.9|47.8|66.2|
-|16b|10838.4|8296.8|1699.3|
-|16c|951.4|525.4|219.0|
-|16d|760.9|409.0|170.5|
-|17a|7460.0|2392.3|490.4|
-|17b|6352.3|4310.4|251.3|
-|17c|6188.4|4287.6|28.2|
-|17d|6176.2|4432.7|325.1|
-|17e|7847.0|4304.8|1355.3|
-|17f|7423.6|5688.9|610.9|
-|18a|2579.6|16852.7|315.9|
-|18b|130.7|540.1|412.6|
-|18c|3322.3|17992.1|347.2|
-|19a|119.2|4472.9|187.8|
-|19b|58.0|745.5|56.0|
-|19c|906.5|19694.4|243.2|
-|19d|2018.8|20813.3|1273.5|
-|20a|2231.1|3596.2|233.0|
-|20b|1794.5|935.9|107.6|
-|20c|965.7|2267.9|92.5|
-|21a|38.2|102.0|53.3|
-|21b|25.8|88.0|34.2|
-|21c|28.1|121.5|71.7|
-|22a|300.8|1286.5|276.4|
-|22b|271.0|1172.3|144.1|
-|22c|983.2|2175.0|138.5|
-|22d|696.2|3077.4|153.2|
-|23a|120.9|timeout|64.2|
-|23b|40.4|timeout|38.9|
-|23c|200.9|timeout|108.8|
-|24a|300.7|6360.2|84.7|
-|24b|43.6|23.8|53.4|
-|25a|1676.4|1791.8|362.9|
-|25b|185.3|806.8|28.4|
-|25c|5964.0|6082.1|293.6|
-|26a|647.1|2335.1|168.7|
-|26b|159.2|1300.0|74.8|
-|26c|1203.2|1417.1|99.0|
-|27a|38.7|318.4|65.3|
-|27b|32.2|209.1|62.5|
-|27c|43.3|252.8|65.9|
-|28a|468.7|1325.6|171.2|
-|28b|272.8|552.5|221.0|
-|28c|331.5|timeout|162.4|
-|29a|56.0|9.3|494.1|
-|29b|48.1|8.0|531.4|
-|29c|113.7|422.2|589.7|
-|30a|4041.8|2450.7|294.9|
-|30b|812.9|2396.3|67.8|
-|30c|6106.4|2111.3|290.2|
-|31a|803.3|1082.2|87.0|
-|31b|267.6|1001.8|49.1|
-|31c|733.6|1430.0|179.4|
-|32a|4.4|60.6|6.7|
-|32b|59.7|62.8|27.4|
-|33a|53.8|27.7|76.5|
-|33b|55.9|23.7|72.8|
-|33c|81.2|38.8|78.4|
-
-### Planning time
-
-|DB|Mean|Min|Median|Max|
-|---|---|---|---|---|
-|PostgreSQL|9.4 |0.3 |2.5 |49.3 |
-|Datalevin|53.1 |5.3 |30.0 |578.7 |
-
-Datalevin spent 5.996 seconds in planning, or 20.8% of its 28.892-second
-reported total. Planning remains smaller than execution, but is material in
-this run.
-
-SQLite doesn't report any internal timing.
-
-### Execution time
-
-|DB|Mean|Min|Median|Max|
-|---|---|---|---|---|
-|PostgreSQL|1125.4 |3.3 |224.8 |10836.2 |
-|SQLite|2710.1 |8.0 |493.1 |38763.4 |
-|Datalevin|202.6 |0.3 |78.0 |2241.4 |
-
-PostgreSQL's mean execution time is 5.6X Datalevin's, and SQLite's recorded
-mean is 13.4X Datalevin's. Their medians are 2.9X and 6.3X Datalevin's,
-respectively. The maximum Datalevin execution time is 2.241 seconds, versus
-10.836 seconds for PostgreSQL and 38.763 seconds among SQLite's completed
-queries.
-
-## Remarks
-
-For these complex queries, execution accounts for 79.2% of Datalevin's
-reported query time. The quality of the plans generated by the planner remains
-the main determinant of the overall query-time differences, while planning
-overhead is now large enough to report separately.
-
-PostgreSQL's planning algorithm is based on statistics collected by separate
-processes, so it is more expensive to maintain, at the same time, less
-effective, due to its strong statistical assumptions that are almost never true
-in real data.
-
-SQLite's planner is more limited in its ability to handle complex multiple table
-joins. It does exhaustive join order search only up to a limited number of
-tables, and its statistics model is even weaker than PostgreSQL.
-
-Datalevin's planning algorithm is based on a more realistic statistical
-model and follows empirical Bayesian principles. While it is more
-expensive to plan, the generated plans are of higher quality, resulting in
-better overall query performance in handling complex queries. For more details
-of Datalevin's planner, please see [documentation](../../doc/query.md).
-
+</details>
 
 ## Notes
 

@@ -21,6 +21,7 @@
    [datalevin.query.optimizer.plan-cost
     :refer [estimate-scan-v-cost estimate-scan-v-size]]
    [datalevin.query.optimizer.predicate-probe :as predicate-probe]
+   [datalevin.query.optimizer.range :as qr]
    [datalevin.query.plan :as qplan :refer [find-index]]
    [datalevin.util :as u])
   (:import
@@ -443,6 +444,21 @@
                  (= 1 (count (:in step))))
       false)))
 
+(defn- sampled-singleton-reference
+  "Price a forward check from the filtered root's own sampled foreign keys.
+  The target scan must have produced its complete, single-entity domain."
+  [prev-plan target index]
+  (when (and (:value-scan-keys (first (:steps prev-plan)))
+             (= 1 (count target)) (some? index))
+    (let [^List rows (:sample (peek (:steps prev-plan)))
+          ^List domain (:result (first target))]
+      (when (and rows (<= 16 (.size rows)) domain (= 1 (.size domain)))
+        (let [key (aget ^objects (.get domain 0) 0)
+              hits (reduce (fn [^long hits row]
+                             (if (= key (aget ^objects row (int index))) (inc hits) hits))
+                           0 rows)]
+          (sampled-link-ratio (.size rows) hits 0.0 1.0))))))
+
 (defn- reference-filter-size [db source link ^ConcurrentHashMap ratios build-cache base prev-plan]
   (let [steps (:steps base)
         size  (estimate-scan-v-size (:size prev-plan) steps)
@@ -458,13 +474,42 @@
         (if (pos? size) (max 1 (estimate-round (* (double size) (double fraction)))) size))
       size)))
 
+(defn- reverse-range-size
+  [db dimension link ^ConcurrentHashMap ratios build-cache prev-plan index fact size]
+  (let [root (first (:steps prev-plan))
+        init (first (:steps fact))]
+    (if (and (:range root) (:range init) (= :_ref (:type link)) (= 0 index)
+             (= :init (qplan/step-type root)) (qplan/projected-init-key init)
+             (let [props (get (db/-schema db) (:attr init))]
+               (and (not= :db.cardinality/many (:db/cardinality props))
+                    (qr/numeric-interval? (:db/valueType props) (:range init)))))
+      ;; The postings cost their full fanout to read. Price the surviving
+      ;; rows from the opposite orientation when we have key-coverage data.
+      (if (::filtered-keys prev-plan)
+        (min (long size)
+             (long (reference-filter-size db (:tgt link) (assoc link :tgt dimension)
+                                          ratios build-cache prev-plan fact)))
+        ;; Without coverage evidence, use the range's share of the fact
+        ;; column. This assumes the range is independent of the reference.
+        (let [attr (:attr init)
+              k    [::range-fraction attr (:range init)]
+              frac (or (.get ratios k)
+                       (let [total (max 1 (long (db/-count db [nil attr nil])))
+                             f     (min 1.0 (/ (double (:mcount init)) total))]
+                         (.put ratios k f)
+                         f))]
+          (estimate-round (* (double size) (double frac)))))
+      size)))
+
 (defn estimate-join-size
   [db sources rules link-e link ratios build-cache prev-plan index
    new-base-plan]
   (let [prev-size (:size prev-plan)
         steps     (:steps new-base-plan)]
     (case (:type link)
-      :ref     [nil (reference-filter-size db link-e link ratios build-cache new-base-plan prev-plan)]
+      :ref     [nil (if-let [fraction (sampled-singleton-reference prev-plan steps index)]
+                      (max 1 (estimate-round (* (double prev-size) (double fraction))))
+                      (reference-filter-size db link-e link ratios build-cache new-base-plan prev-plan))]
       :or-join (let [or-size (estimate-or-join-size db sources rules ratios
                                                     build-cache prev-plan
                                                     link)]
@@ -477,7 +522,8 @@
                                         (:fanout-count-floors prev-plan))]
                      (max (long e-size) (long (get floors (:attr link) 0)))
                      e-size)
-            result-size (estimate-scan-v-size e-size steps)]
+            result-size (reverse-range-size db link-e link ratios build-cache prev-plan
+                                            index new-base-plan (estimate-scan-v-size e-size steps))]
         [e-size (multi-key-result-size db link-e link prev-plan new-base-plan
                                        result-size)]))))
 

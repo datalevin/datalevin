@@ -19,7 +19,7 @@
    [datalevin.parser :as dp]
    [datalevin.query.optimizer.estimates
     :refer [estimate-link-cost estimate-round estimate-row-evaluation-cost
-            n-costly-preds verified-non-empty-size]]
+            n-costly-preds sampled-link-ratio verified-non-empty-size]]
    [datalevin.query.optimizer.sampling
     :refer [estimated-late-input-size sampled-access-cardinality]]
    [datalevin.util
@@ -139,11 +139,18 @@
                              (.size ^List sample))
                     :else c/magic-scan-ratio))))))
 
+(defn- value-scan-matches
+  ^long [init ^long size]
+  (let [n (long (or (:sample-input-size init) 0))]
+    (if (pos? n)
+      (estimate-round (* size (/ (+ 0.5 (long (:sample-hit-count init))) (inc n))))
+      size)))
+
 (defn estimate-base-size
   "Estimate a single predicate root from its observed yield. A partial
   sample receives Jeffreys smoothing, including when no sampled row matched."
   [^long size steps]
-  (let [{:keys [know-e? pred mcount sample-input-size]} (first steps)
+  (let [{:keys [know-e? pred mcount sample-input-size] :as init} (first steps)
         {:keys [result sample]}                         (peek steps)
         input-size  (if result mcount sample-input-size)
         output-size (cond result (.size ^List result)
@@ -160,7 +167,13 @@
         (estimate-round (* size (/ (double output-size) (double input-size))))
 
         :else size)
-      (estimate-scan-v-size size steps))))
+      (if (:value-scan-keys init)
+        (let [matches (value-scan-matches init size)]
+          ;; No input to the second check means no evidence about its yield.
+          (if (zero? (long (or (:sample-hit-count init) 0)))
+            matches
+            (estimate-scan-v-size matches steps)))
+        (estimate-scan-v-size size steps)))))
 
 (defn- factor
   [magic ^long n]
@@ -189,15 +202,36 @@
        ^long (factor c/magic-cost-pred pred-count)
        ^long (factor c/magic-cost-fidx fidx-count))))
 
+(defn- base-merge-cost
+  ^long [init step ^long inputs]
+  (let [^List sample (:sample init)
+        ^List hits   (:sample step)]
+    (if (and (:filtered-scalar-projection? step) sample hits (<= 16 (.size sample)))
+      ;; Every input pays the lookup and predicate cost. Only matches emit
+      ;; the projected value. Price their number at the Wilson upper rate.
+      (let [n        (.size sample)
+            rate     (sampled-link-ratio n (.size hits) 0.0 1.0)
+            accepted (min inputs (estimate-round (* inputs rate)))]
+        ;; Limit this discount to small indexed-join drivers. A broader
+        ;; cohort can start a hash join whose downstream expansion dominates
+        ;; the saving at the root.
+        (if (< accepted (long c/hash-join-min-input-size))
+          (+ (long (estimate-scan-v-cost step accepted))
+             (long (estimate-scan-v-cost (- inputs accepted) 0 1 0)))
+          (long (estimate-scan-v-cost step inputs))))
+      (long (estimate-scan-v-cost step inputs)))))
+
 (defn estimate-base-cost
   [{:keys [mcount]} steps]
-  (let [{:keys [pred]} (first steps)
-        init-cost      (estimate-round
-                         (cond-> (* ^double c/magic-cost-init-scan-e
-                                    ^long mcount)
-                           pred (* ^double c/magic-cost-pred)))]
+  (let [{:keys [pred value-scan-keys] :as init} (first steps)
+        matches   (if value-scan-keys (value-scan-matches init (long mcount)) (long mcount))
+        work      (cond
+                    value-scan-keys (+ matches (* (long value-scan-keys) ^double c/magic-cost-pred))
+                    pred            (* (long mcount) ^double c/magic-cost-pred)
+                    :else           (double mcount))
+        init-cost (estimate-round (* ^double c/magic-cost-init-scan-e work))]
     (if (< 1 (count steps))
-      (+ ^long init-cost ^long (estimate-scan-v-cost (peek steps) mcount))
+      (+ ^long init-cost (base-merge-cost init (peek steps) matches))
       init-cost)))
 
 (defn final-plan-cost ^double

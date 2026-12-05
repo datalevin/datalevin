@@ -24,7 +24,9 @@
                 [?u :owner/score ?score]
                 [(<= ?score 10)]
                 [?c :comment/post ?p]
-                [?c :comment/rank 1]
+                [?c :comment/rank ?rank]
+                [(> ?rank 0)]
+                [(<= ?rank 1)]
                 [?v :vote/post ?p]
                 [?v :vote/active 1]
                 [?b :badge/owner ?u]
@@ -67,6 +69,15 @@
         (is (= '[?p ?u] (:anchor choice)))
         (is (= 8 (count-plan/execute-anchored db choice plan/step-execute)))
         (is (= 8 (execute/count-plan* parsed [db]) (count (d/q query db))))
+        (testing "each branch access preserves its checks and multiplicity"
+          (is (every? :attr (:branches choice)))
+          (doseq [access [{:access :scan}
+                          {:access :key-scan}
+                          {:access :probe :scan-cost Double/MAX_VALUE}
+                          {:access :probe :scan-cost 0.0 :scan-access :key-scan}]]
+            (is (= 8 (count-plan/execute-anchored
+                       db (update choice :branches #(mapv (fn [branch] (merge branch access)) %))
+                       plan/step-execute)))))
         (testing "a branch depending on both keys retains both join equalities"
           (let [query (conj query '[?v :vote/owner ?u])
                 parsed (cache/parsed-q query)]

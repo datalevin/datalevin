@@ -236,10 +236,17 @@
       (cond-> (assoc-in steps [0 :result] rows)
         (and step rows) (assoc-in [1 :result] (qplan/step-execute step db rows))))
     (or (dimension-point-sample db links init step)
-        (let [rows (-sample init db nil)
+        (let [raw (when (:value-scan-keys init) (db/-e-sample db (:attr init)))
+              rows (if raw
+                     (db/-eav-scan-v-list db raw 0
+                       [[(:attr init) {:pred (:pred init) :skip? (= 1 (count (:vars init)))}]])
+                     (-sample init db nil))
               initial (cond-> (assoc init :sample rows)
+                        raw
+                        (assoc :sample-input-size (.size ^List raw)
+                               :sample-hit-count (.size ^List rows))
                         ;; The init predicate has already filtered its sample.
-                        (and (:pred init) (nil? step))
+                        (and (:pred init) (nil? step) (nil? (:value-scan-keys init)))
                         (assoc :sample-input-size
                                (if (or (:range init) (some? (:val init)))
                                  (min (long mcount) (long c/init-exec-size-threshold))
@@ -247,6 +254,51 @@
           (if (and step rows)
             (merge-sample initial step db)
             (assoc steps 0 initial))))))
+
+(defn- literal-like?
+  [var form]
+  (and (seq? form) (#{'like 'not-like} (first form)) (= var (second form))
+       (= 3 (count form)) (string? (nth form 2))))
+
+(defn- literal-string-filter?
+  [{:keys [pred var range]}]
+  (let [forms (::qor/residuals (meta pred))]
+    (and (nil? range) (seq forms)
+         (every? #(literal-like? var %) forms))))
+
+(defn- filtered-scalar-projection?
+  [db init clauses skips]
+  (when (and (some? (:val init)) (= 1 (count clauses)) (not (first skips)))
+    (let [clause (first clauses)]
+      (when (literal-string-filter? clause)
+        (let [props (get (db/-schema db) (:attr clause))]
+          (and (= :db.type/string (:db/valueType props))
+               (not= :db.cardinality/many (:db/cardinality props))))))))
+
+(defn- sampled-string-filters?
+  "Speculative root comparisons may evaluate each merge predicate on a new cohort."
+  [node]
+  (every? (fn [{:keys [pred var]}]
+            (or (nil? pred)
+                (let [forms (::qor/residuals (meta pred))]
+                  (and (seq forms)
+                       (every? #(or (literal-like? var %)
+                                    (and (= 'or (first %))
+                                         (every? (partial literal-like? var) (rest %))))
+                               forms)))))
+          (concat (:free node) (:bound node))))
+
+(defn- value-scan-keys
+  [db {:keys [attr] :as clause}]
+  (when (and (literal-string-filter? clause) (instance? DB db)
+             (instance? Store (:store db))
+             (>= (long (or (:count clause) 0)) 4096)
+             (let [props ((db/-schema db) attr)]
+               (and (= :db.type/string (:db/valueType props))
+                    (not (:db/noindex props))
+                    (not= :db.cardinality/many (:db/cardinality props)))))
+    (let [keys (long (db/-cardinality db attr))]
+      (when (and (pos? keys) (<= (* 8.0 keys) (double (:count clause)))) keys))))
 
 (defn- init-steps
   [db e node single? sample? materialized-vars]
@@ -260,9 +312,10 @@
                     (qu/placeholder? var)
                     (and (not know-e?)
                          (scan-local-scalar? scalar-schema materialized-vars clause)))
+        value-keys (when-not know-e? (or (:value-scan-keys clause) (value-scan-keys db clause)))
         pred    (if (and know-e? var)
                   (add-back-range var clause)
-                  pred)
+                  (cond-> pred value-keys (vary-meta assoc ::qpred/value-scan true)))
 
         init (cond-> (qplan/map->InitStep
                        {:attr attr :vars [e] :out [e]
@@ -271,6 +324,7 @@
                               :vars (cond-> [e]
                                       (not no-var?) (conj var))
                               :range range)
+               value-keys (assoc :value-scan-keys value-keys)
                (predicate-only-clause? materialized-vars clause)
                (assoc :predicate-only? true)
                (some? val) (assoc :val val)
@@ -322,7 +376,9 @@
                                      (remove nil?))
                                    attrs vars skips))
               strata       (conj (:strata init) (set vars))]
-          (qplan/->MergeScanStep 0 attrs-v vars [e] [e] cols strata #{} nil nil)))
+          (cond-> (qplan/->MergeScanStep 0 attrs-v vars [e] [e] cols strata #{} nil nil)
+            (and sample? (filtered-scalar-projection? db init all skips))
+            (assoc :filtered-scalar-projection? true))))
       (and (not single?) sample?) (sample-base-steps db node))))
 
 (defn ^:no-doc initialization-step
@@ -355,6 +411,30 @@
     :val-eq 0 attribute entity nil [value-variable] [value-variable entity]
     [#{attribute value-variable} entity] [#{value-variable} #{entity}] #{}))
 
+(defn- priced-base [node steps sample?]
+  (qplan/->Plan steps (estimate-base-cost node steps)
+                (if sample? (estimate-base-size (:mcount node) steps) (:mcount node))
+                0))
+
+(defn- cheaper-string-scan
+  "A range filter can visit more rows than testing another attribute's
+  distinct strings. Compare the complete base scans, including EAV checks."
+  [db e node materialized-vars base]
+  (reduce-kv
+    (fn [best i {:keys [attr] :as clause}]
+      (or (when (literal-string-filter? clause)
+            (let [n      (db/-count db [nil attr nil])
+                  clause (assoc clause :count n)
+                  keys   (value-scan-keys db clause)]
+              (when (and keys (< (long keys) (long (:mcount node))))
+                (let [path [:free i]
+                      alt  (-> node (assoc :mpath path :mcount n)
+                               (assoc-in path (assoc clause :value-scan-keys keys)))
+                      plan (priced-base alt (init-steps db e alt false true materialized-vars) true)]
+                  (when (< (long (:cost plan)) (long (:cost best))) plan)))))
+          best))
+    base (:free node)))
+
 (defn base-plan
   ([db nodes e]
    (base-plan db nodes e false true))
@@ -372,12 +452,14 @@
                       (mapv #(assoc % :deferred-projection? true)))]
          (if single?
            (qplan/->Plan isteps nil nil 0)
-           (qplan/->Plan isteps
-                      (estimate-base-cost node isteps)
-                      (if sample?
-                        (estimate-base-size mcount isteps)
-                        mcount)
-                      0)))))))
+           (let [base (priced-base node isteps sample?)
+                 init (first isteps)]
+             (if (and sample? (:range init) (:pred init)
+                      (<= 4096 (long mcount)) (not (int? e))
+                      (instance? DB db) (instance? Store (:store db))
+                      (sampled-string-filters? node))
+               (cheaper-string-scan db e node materialized-vars base)
+               base))))))))
 
 (defn writing? [db] (l/writing? (.-lmdb ^Store (.-store ^DB db))))
 

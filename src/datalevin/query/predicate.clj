@@ -40,7 +40,8 @@
   for its parallel scan workers."
   [pred]
   (if-let [factory (get (meta pred) fork-factory-key)]
-    (forkable-predicate (factory) factory)
+    (cond-> (forkable-predicate (factory) factory)
+      (::value-scan (meta pred)) (vary-meta assoc ::value-scan true))
     pred))
 
 (defn fork-predicates

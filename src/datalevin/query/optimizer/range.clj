@@ -313,6 +313,18 @@
              (vary-meta combined assoc ::residuals (conj (or forms []) expression))
              combined))))
 
+(defn numeric-interval?
+  "A bounded native range whose decoded values use the same numeric ordering."
+  [value-type ranges]
+  (when (and (vector? ranges) (= 1 (count ranges)) (= 2 (count (first ranges))))
+    (let [endpoint? (case value-type
+                      :db.type/long #(instance? Long %)
+                      :db.type/double #(and (instance? Double %) (Double/isFinite (double %)))
+                      nil)]
+      (and endpoint?
+           (every? (fn [[edge value]] (and (#{:open :closed} edge) (endpoint? value)))
+                   (first ranges))))))
+
 (defn exact-inequality-range?
   "Whether AVE ordering exactly implements Datalog inequality ordering for a
   value type. BigDecimal values retain a residual predicate because their
@@ -474,6 +486,34 @@
         (when (every? #(exact-equality-value? value-type %) values)
           (in-convert-range m [v values] false))))))
 
+(defn- guarded-prefix-range
+  [^String prefix]
+  ;; NUL suffixes can sort before the bare prefix in the AVE encoding.
+  ;; Widen the lower end and let the residual check the decoded string.
+  (let [last-index (dec (.length prefix))
+        lower (str (.substring prefix 0 last-index)
+                   (char (dec (int (.charAt prefix last-index)))))]
+    [[:open lower] [:open (prefix-successor prefix)]]))
+
+(defn- like-union-ranges
+  "An OR can restrict a string scan only if every arm supplies a bound."
+  [helpers source m arms v]
+  (when (and (seq arms) (:attr-value-type helpers)
+             (#{:string :db.type/string} ((:attr-value-type helpers) source (:attr m))))
+    (let [ranges
+          (mapv (fn [arm]
+                  (when (and (seq? arm) (= 3 (count arm))
+                             (= 'like (first arm)) (= v (second arm))
+                             (string? (nth arm 2)))
+                    (let [pattern (nth arm 2)
+                          prefix (re-find #"^[^%_!]+" pattern)]
+                      (when (and prefix (inline-string-bound? prefix)
+                                 (every? #(<= 32 (int %) 126) prefix))
+                        (LikeFSM/isValid ^String pattern \!)
+                        (guarded-prefix-range prefix)))))
+                arms)]
+      (when (every? some? ranges) (combine-ranges ranges)))))
+
 (defn- add-pred-clause-to-source
   [helpers source nodes clause v]
   (let [pred        (first clause)
@@ -485,8 +525,11 @@
             (if (some list? pred)
               (or (when (= f 'or)
                     (equality-union-range helpers source m pred v))
-                  (push-residual m pred
-                                 (nested-pred helpers f args v)))
+                  (let [m (push-residual m pred (nested-pred helpers f args v))]
+                    (if-let [ranges (when (= f 'or)
+                                      (like-union-ranges helpers source m args v))]
+                      (apply add-range m ranges)
+                      m)))
               (case f
                 (< <= > >=)
                 (if (inexact-inequality-range-attr?
@@ -729,15 +772,7 @@
         (fn [^String value]
           (if (< (.length value) length)
             [[:closed value] [:closed value]]
-            ;; Native string keys have trailing flags. NUL suffixes can
-            ;; sort before the bare prefix, including the upper prefix.
-            ;; Widen the lower bound; a native predicate or retained
-            ;; residual handles both edges. Bounds remain necessary when a
-            ;; lookup reconstructs logical inequality predicates.
-            (let [last-index (dec (.length value))
-                  lower      (str (.substring value 0 last-index)
-                                  (char (dec (int (.charAt value last-index)))))]
-              [[:open lower] [:open (prefix-successor value)]])))
+            (guarded-prefix-range value)))
         values))
     :empty-range))
 

@@ -1077,6 +1077,11 @@
       (let [aid (props :db/aid)
             vt  (idx/storage-type lmdb props)]
         (cond
+          (and vpred (nil? indices) (= vt :db.type/string)
+               (::qpred/value-scan (meta vpred))
+               (= val-ranges [[[:closed c/v0] [:closed c/vmax]]]))
+          (scans/string-posting-scan lmdb out aid vpred get-v?)
+
           (and get-v? vpred)
           (ave-tuples-scan-need-v-vpred lmdb out vpred aid vt val-ranges
                                         indices)

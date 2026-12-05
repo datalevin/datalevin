@@ -134,12 +134,13 @@
   [state arguments]
   (resources/require-write-enabled! state)
   (let [vector-index-id (arg/require-string (get arguments "vectorIndex")
-                                        "vectorIndex")
-        args            {"vec"      (resources/vector-index-handle state vector-index-id)
-                         "vec-ref"  (arg/decode-datavalue
-                                      (get arguments "vectorRef"))
-                         "vec-data" (arg/require-vector (get arguments "vectorData")
-                                                    "vectorData")}]
+                                            "vectorIndex")
+        args
+        {"vec"      (resources/vector-index-handle state vector-index-id)
+         "vec-ref"  (arg/decode-datavalue
+                      (get arguments "vectorRef"))
+         "vec-data" (arg/require-vector (get arguments "vectorData")
+                                        "vectorData")}]
     (shared/exec-request (:session-state @state)
                          {"op"   "add-vec"
                           "args" args})

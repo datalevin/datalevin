@@ -9,16 +9,18 @@
 ;;
 (ns ^:no-doc datalevin.query.optimizer.fanout-probe
   "Price two reverse expansions that can repeat work on the same parent key."
-  (:require [datalevin.constants :as c]
-            [datalevin.db :as db]
-            [datalevin.interface :as i]
-            [datalevin.query.optimizer.estimates :refer [estimate-hash-join-cost]]
-            [datalevin.query.plan :as plan]
-            [datalevin.query.plan.columns :as cols]
-            [datalevin.query-util :as qu]
-            [datalevin.timeout :as timeout])
-  (:import [datalevin.storage Store]
-           [java.util ArrayList HashSet]))
+  (:require
+   [datalevin.constants :as c]
+   [datalevin.db :as db]
+   [datalevin.interface :as i]
+   [datalevin.query.optimizer.estimates :refer [estimate-hash-join-cost]]
+   [datalevin.query.plan :as plan]
+   [datalevin.query.plan.columns :as cols]
+   [datalevin.query-util :as qu]
+   [datalevin.timeout :as timeout])
+  (:import
+   [datalevin.storage Store]
+   [java.util ArrayList HashSet]))
 
 (defn- add-parent-keys!
   [store attr population draws ^HashSet keys]

@@ -249,9 +249,11 @@
       (-execute this db nil)
       (scan/init-sample db attr pred val range vars mcount)))
 
-  (-explain [_ _]
+  (-explain [this _]
     (str "Initialize " vars " " (cond
                                   know-e? "by a known entity id."
+                                  (:value-scan-keys this)
+                                  (str "by filtering distinct values of " attr " before reading postings.")
 
                                   (nil? val)
                                   (if range
@@ -607,6 +609,23 @@
           (when (pred tuple) (.add ^Collection sink tuple))
           (recur)))))
   (-explain [_ _] (str "Filter by " (first clause) ".")))
+
+(defrecord ReferenceMembershipStep [steps access in out cols strata seen-or-joins]
+  IStep
+  (-type [_] :reference-membership)
+  (-execute [_ db source]
+    (if (and source (pos? (.size ^List source)))
+      (let [[[f & args]] (:clause (second steps))]
+        (or (scan/reference-membership
+              db source access
+              #(qresolve/-call-fn {} (r/relation! (cols->attrs cols) nil) f args))
+            (reduce (fn [tuples step] (step-execute step db tuples)) source steps)))
+      (FastList.)))
+  (-execute-pipe [this db source sink]
+    (let [input (FastList.)]
+      (when source (p/drain-to source input))
+      (p/add-batch sink (-execute this db input))))
+  (-explain [_ _] "Filter projected references by indexed value membership."))
 
 (defrecord NotJoinStep [clause vars sources rules in out cols strata
                         seen-or-joins]

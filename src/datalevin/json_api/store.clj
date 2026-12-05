@@ -376,13 +376,15 @@
   [args context]
   (reject-open-tx-log-offset args)
   (let [target (resolve-txlog-target args context)
-        from   (request/require-nonnegative-long (get args "from-lsn") "from-lsn")
-        rows   (if (contains? args "upto-lsn")
-                 (d/open-tx-log target
-                                from
-                                (request/require-nonnegative-long (get args "upto-lsn")
-                                                          "upto-lsn"))
-                 (d/open-tx-log target from))]
+        from
+        (request/require-nonnegative-long (get args "from-lsn") "from-lsn")
+        rows
+        (if (contains? args "upto-lsn")
+          (d/open-tx-log target
+                         from
+                         (request/require-nonnegative-long (get args "upto-lsn")
+                                                           "upto-lsn"))
+          (d/open-tx-log target from))]
     (->> rows
          (take (request/page-limit args))
          vec)))

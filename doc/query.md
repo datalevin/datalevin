@@ -134,6 +134,29 @@ matches only the empty string, while `%` (including repeated `%`) also matches
 the empty string. Matching uses Unicode code points, without normalization or
 case folding.
 
+When every arm of an `or` tests `like` on the same indexed string with
+a printable ASCII prefix and the default escape, Datalevin can scan the
+union of the prefix ranges. For example,
+`[(or (like ?title "Champion%") (like ?title "Loser%"))]` needs two
+small ranges on the title index. Overlapping ranges are merged, and the
+original predicate checks every candidate. An unbounded arm such as
+`(like ?title "%Champion%")` prevents this narrowing.
+
+A leading wildcard can still be cheap on a repeated string attribute.
+For a large local index with many entities per value, the planner can
+test literal `like` and `not-like` predicates once per distinct string,
+then read the entity IDs from matching posting lists. This preserves every
+matching entity and uses the current read transaction. A selected scan
+appears as `filtering distinct values` in the query plan.
+
+Another possible starting point is an indexed equality, such as a person's
+gender, followed by a substring check on their name. When that step reads
+and returns a single scalar string, the planner charges for checking every
+candidate. It uses the existing sample of that equality's rows to estimate
+how many names it will pass to the join. The planner reduces the projection
+cost only when an upper estimate of the survivor count falls below the
+threshold for considering a hash join.
+
 ## Query Optimizations
 
 A native query plan answers three questions. Which index supplies the first
