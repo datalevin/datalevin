@@ -126,6 +126,12 @@
   (close-resolution-cursor! [rtx]
     "Release EAV cursor before its native transaction is committed or aborted."))
 
+(defprotocol IWriterGiantId
+  (giant-id-floor [rtx]
+    "Return the next giant ID for the writer, or zero before its first use.")
+  (advance-giant-id-floor! [rtx next-id]
+    "Keep the writer's giant ID floor at or above next-id."))
+
 (declare restore-rollback-states!)
 
 (deftype Rtx [^:unsynchronized-mutable lmdb
@@ -144,7 +150,14 @@
               ^boolean owns-buffers?
               ^ArrayList native-leases
               ^:unsynchronized-mutable ^Cursor resolution-cursor
-              ^:unsynchronized-mutable ^IdentityHashMap rollback-states]
+              ^:unsynchronized-mutable ^IdentityHashMap rollback-states
+              ^:unsynchronized-mutable ^long next-giant-id]
+
+  IWriterGiantId
+  (giant-id-floor [_] next-giant-id)
+  (advance-giant-id-floor! [_ next-id]
+    (set! next-giant-id (max next-giant-id (long next-id)))
+    nil)
 
   l/ITransactionRollback
   (transaction-states [_] rollback-states)
@@ -344,7 +357,7 @@
         (buffer/new-bufval c/+max-key-size+)
         (buffer/new-bufval c/+max-key-size+)
         (bf/allocate-buffer c/+max-key-size+) nil (volatile! false)
-        (AtomicBoolean.) true (ArrayList. 1) nil nil))
+        (AtomicBoolean.) true (ArrayList. 1) nil nil 0))
 
 (defn- retain-reader-lease!
   [^Rtx rtx lease]
@@ -586,7 +599,7 @@
                      (AtomicBoolean.)
                      false (let [leases (ArrayList. 1)]
                              (when lease (.add leases lease))
-                             leases) nil nil))
+                             leases) nil nil 0))
           (catch Throwable e
             (when lease (.close ^AutoCloseable lease))
             (throw e))))))

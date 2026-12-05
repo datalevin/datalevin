@@ -440,10 +440,15 @@
     (set! max-gt (max (long max-gt) (long (init-max-gt lmdb)))))
 
   (giant-id-for-write! [this]
-    (let [writer (when (lmdb/writing? lmdb) @write-txn)]
-      (when (or (nil? writer) (not (identical? giant-id-writer writer)))
+    (let [writer (when (lmdb/writing? lmdb) @write-txn)
+          floor  (if writer (long (cpp/giant-id-floor writer)) 0)]
+      ;; Multiple Store views can allocate inside the same native writer.
+      (if (zero? floor)
         (sync-giant-id! this)
-        (set! giant-id-writer writer))
+        (set! max-gt (max (long max-gt) floor)))
+      (when writer
+        (cpp/advance-giant-id-floor! writer max-gt))
+      (set! giant-id-writer writer)
       max-gt))
 
   (ensure-current! [this]
@@ -524,7 +529,12 @@
 
   (max-gt [_] max-gt)
 
-  (advance-max-gt [_] (set! max-gt (inc ^long max-gt)))
+  (advance-max-gt [_]
+    (let [next-id (inc ^long max-gt)]
+      (set! max-gt next-id)
+      (when giant-id-writer
+        (cpp/advance-giant-id-floor! giant-id-writer next-id))
+      next-id))
 
   (max-tx [_] max-tx)
 
