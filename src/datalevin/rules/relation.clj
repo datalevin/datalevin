@@ -11,9 +11,9 @@
   "Rule-result projection, argument unification, delta bindings, and seed relations."
   (:require
    [datalevin.constants :as c]
-   [datalevin.query-util :as qu]
+   [datalevin.query.shape :as shape]
    [datalevin.relation :as r]
-   [datalevin.rules.clause :refer [rule-args rule-call? rule-head]]
+   [datalevin.rules.clause :refer [rule-call?]]
    [datalevin.util :as u :refer [raise]])
   (:import
    [datalevin.utl QueryKey]
@@ -78,7 +78,7 @@
   (let [checks (into []
                      (keep-indexed
                        (fn [idx arg]
-                         (when-not (qu/free-var? arg)
+                         (when-not (shape/free-var? arg)
                            [(aget head-idxs idx) arg])))
                      call-args)
         n      (count checks)
@@ -110,7 +110,7 @@
   [call-args]
   (u/reduce-indexed
     (fn [m arg idx]
-      (if (qu/free-var? arg)
+      (if (shape/free-var? arg)
         (update m arg (fnil conj []) idx)
         m))
     {} call-args))
@@ -138,7 +138,7 @@
 (defn- unique-vars
   [call-args]
   (into []
-        (comp (filter qu/free-var? )
+        (comp (filter shape/free-var? )
            (distinct))
         call-args))
 
@@ -251,16 +251,16 @@
         (reduce
           (fn [acc clause]
             (if (and (sequential? clause) (rule-call? context clause))
-              (let [rname     (rule-head clause)
+              (let [rname     (shape/clause-head clause)
                     rel       (get (:rule-rels context) rname)
                     branches  (get (:rules context) rname)
                     head-vars (when branches (rest (ffirst branches)))
-                    call-args (rule-args clause)
+                    call-args (shape/clause-args clause)
                     ^List tuples (:tuples rel)]
                 (if (and tuples (pos? (.size tuples)) (seq head-vars))
                   (reduce
                     (fn [acc [head-var arg]]
-                      (if (qu/binding-var? arg)
+                      (if (shape/binding-var? arg)
                         (if-let [idx ((:attrs rel) head-var)]
                           (if-let [values (delta-values-for-column
                                             tuples (long idx) limit)]

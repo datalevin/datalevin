@@ -9,19 +9,22 @@
 ;;
 (ns ^:no-doc datalevin.query.optimizer.predicate-probe
   "Identify hash targets whose known join keys can restrict the initial scan."
-  (:require [datalevin.constants :as c]
-            [datalevin.db :as db]
-            [datalevin.query.optimizer.plan-build.scan :as scan]
-            [datalevin.query.optimizer.range :as qr]
-            [datalevin.query.optimizer.reference-filters :as filters]
-            [datalevin.query.plan :as plan]
-            [datalevin.query.plan.hash-join :as hj]
-            [datalevin.query.predicate :as qpred])
-  (:import [datalevin.db DB]
-           [datalevin.storage Store]
-           [java.nio.charset StandardCharsets]))
+  (:require
+   [datalevin.constants :as c]
+   [datalevin.db :as db]
+   [datalevin.query.optimizer.plan-build.scan :as scan]
+   [datalevin.query.optimizer.range :as qr]
+   [datalevin.query.optimizer.reference-filters :as filters]
+   [datalevin.query.plan :as plan]
+   [datalevin.query.plan.hash-join :as hj]
+   [datalevin.query.predicate :as qpred])
+  (:import
+   [datalevin.db DB]
+   [datalevin.storage Store]
+   [java.nio.charset StandardCharsets]))
 
-(defn- entity-merge-on? [step attr]
+(defn- entity-merge-on?
+  [step attr]
   (and (= :merge (plan/step-type step)) (= 0 (:index step))
        (nil? (:result step))
        (some #(= attr (first %)) (:attrs-v step))))
@@ -32,8 +35,10 @@
   [value-type ranges]
   (when (and (vector? ranges) (seq ranges))
     (let [valid? (case value-type
-                   :db.type/string (let [encoder (.newEncoder StandardCharsets/UTF_8)]
-                                     #(and (string? %) (.canEncode encoder ^String %)))
+                   :db.type/string
+                   (let [encoder (.newEncoder StandardCharsets/UTF_8)]
+                     #(and (string? %)
+                           (.canEncode encoder ^String %)))
                    (:db.type/long :db.type/ref) int?
                    nil)]
       (when valid?
@@ -44,14 +49,16 @@
                     (reduced nil)))
                 #{} ranges)))))
 
-(defn- value-lookup [{:keys [attr range vars] :as init} value-type]
+(defn- value-lookup
+  [{:keys [attr range vars] :as init} value-type]
   (cond
     (nil? range) [[attr {:skip? false}]]
     (qr/numeric-interval? value-type range)
     [[attr (assoc (scan/merge-pred-options (second vars) init) :skip? false)]]
     :else
     (when-let [values (point-values value-type range)]
-      [[attr {:skip? false :pred (qpred/shareable-predicate #(contains? values %))}]])))
+      [[attr {:skip? false
+              :pred  (qpred/shareable-predicate #(contains? values %))}]])))
 
 (defn- posting-lookup
   [database tgt-steps attr]
@@ -80,19 +87,24 @@
   [database {:keys [link link-e in-cols tgt-steps]}]
   (let [init (first tgt-steps)]
     (when (and (:range init)
-               (>= (long (or (:mcount init) 0)) (long c/hash-join-min-input-size)))
-      (when-let [[attr key] (case (:type link)
-                              :_ref   [(:attr link) link-e]
-                              :val-eq [(get (:attrs link) (:tgt link)) (:var link)]
-                              nil)]
-        (let [cols (:cols (peek tgt-steps))
+               (>= (long (or (:mcount init) 0))
+                   (long c/hash-join-min-input-size)))
+      (when-let [[attr key]
+                 (case (:type link)
+                   :_ref   [(:attr link) link-e]
+                   :val-eq [(get (:attrs link) (:tgt link)) (:var link)]
+                   nil)]
+        (let [cols  (:cols (peek tgt-steps))
               index (get (plan/cols->attrs in-cols) key)]
           ;; The hash join and the posting list must refer to the same column.
           (when-let [target-index (plan/find-index attr cols)]
-            (when (and index (= target-index (get (plan/cols->attrs cols) key)))
+            (when (and index
+                       (= target-index (get (plan/cols->attrs cols) key)))
               (when-let [lookup (posting-lookup database tgt-steps attr)]
-                {:attr attr :index index :initial-rows (:mcount init)
-                 :lookup lookup}))))))))
+                {:attr         attr
+                 :index        index
+                 :initial-rows (:mcount init)
+                 :lookup       lookup}))))))))
 
 (defn annotate-target
   "After join ordering, offer a posting lookup on a shared scalar column.

@@ -13,7 +13,7 @@
    [clojure.set :as set]
    [datalevin.db :as db]
    [datalevin.parser :as dp]
-   [datalevin.query-util :as qu]
+   [datalevin.query.shape :as shape]
    [datalevin.query.plan :as plan])
   (:import
    [datalevin.db DB]
@@ -41,18 +41,17 @@
 
 (defn- pattern?
   [schema clause]
-  (and (vector? clause) (= 3 (count clause))
-       (qu/binding-var? (first clause)) (keyword? (second clause))
+  (and (shape/entity-var-eav-pattern? clause)
        (let [props (schema (second clause)) value (nth clause 2)]
          (and (native-types (:db/valueType props)) (not (:db/noindex props))
-              (or (qu/binding-var? value) (= '_ value) (scalar-type value))))))
+              (or (shape/binding-var? value) (= '_ value) (scalar-type value))))))
 
 (defn- variable-types
   [schema patterns]
   (reduce
     (fn [types [entity attr value]]
       (cond-> (update types entity (fnil conj #{}) :number)
-        (qu/binding-var? value)
+        (shape/binding-var? value)
         (update value (fnil conj #{})
                 (native-types (:db/valueType (schema attr))))))
     {} patterns))
@@ -66,7 +65,7 @@
         (and (seq args) (every? #(scalar-comparison? types %) args))
 
         (#{'= 'not= '< '<= '> '>=} op)
-        (let [arg-types (map #(if (qu/binding-var? %)
+        (let [arg-types (map #(if (shape/binding-var? %)
                                 (types %)
                                 #{(scalar-type %)})
                              args)]
@@ -102,8 +101,8 @@
   [clause]
   (cond
     (instance? Predicate clause) #{}
-    (instance? Function clause)  (qu/collect-vars (:binding clause))
-    :else                        (qu/collect-vars clause)))
+    (instance? Function clause)  (shape/collect-vars (:binding clause))
+    :else                        (shape/collect-vars clause)))
 
 (defn rewrite
   "Use existing nested-query execution and exact union for independent native
@@ -124,7 +123,7 @@
                     (fn [idx clause]
                       (when (and (seq? clause) (= 'or-join (first clause))
                                  (vector? (second clause)) (seq (second clause))
-                                 (every? qu/binding-var? (second clause)))
+                                 (every? shape/binding-var? (second clause)))
                         (let [[_ exports & branches] clause
                               outside
                               (into input-vars

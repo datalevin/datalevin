@@ -14,12 +14,10 @@
    [datalevin.constants :as c]
    [datalevin.db :as db]
    [datalevin.parser :as dp]
-   [datalevin.query-util :as qu]
+   [datalevin.query.shape :as shape]
    [datalevin.query.optimizer.estimates
     :refer [estimate-link-cost materialized-output-cost]]
    [datalevin.query.optimizer.plan-cost :refer [final-plan-cost]]
-   [datalevin.query.optimizer.rewrite
-    :refer [clause-source-symbol pattern-form]]
    [datalevin.query.plan :as qplan])
   (:import
    [datalevin.db DB]
@@ -48,20 +46,20 @@
         (keep
           (fn [[parsed form]]
             (when (and (instance? Pattern parsed) (vector? form))
-              (let [src (clause-source-symbol (:source parsed))
+              (let [src (dp/source-symbol (:source parsed))
                     source (get sources src)
-                    [e a v :as pattern] (pattern-form form)
+                    [e a v :as pattern] (shape/pattern-form form)
                     schema (when (and (instance? DB source)
                                       (instance? Store (:store source))
                                       (not (db/pending-tx-cache? source)))
                              (get (db/-schema source) a))]
                 (when (and (= 3 (count pattern))
-                           (qu/binding-var? e) (keyword? a)
+                           (shape/binding-var? e) (keyword? a)
                            (:db/aid schema) (not (:db/noindex schema))
                            (#{:db.type/long :db.type/ref :db.type/string
                               :db.type/keyword :db.type/boolean}
                              (:db/valueType schema))
-                           (or (qu/binding-var? v) (index-value? v)))
+                           (or (shape/binding-var? v) (index-value? v)))
                   {:source source :src src :entity e :attr a :value v
                    :value-type (:db/valueType schema)
                    :unique? (boolean (:db/unique schema))
@@ -74,7 +72,7 @@
   [patterns]
   (reduce
     (fn [classes group]
-      (let [vars (mapv :value (filter #(qu/binding-var? (:value %)) group))
+      (let [vars (mapv :value (filter #(shape/binding-var? (:value %)) group))
             members (into #{} (mapcat #(get classes % #{%})) vars)]
         (reduce #(assoc %1 %2 members) classes members)))
     {} (vals (group-by (juxt :src :entity :attr)
@@ -88,7 +86,7 @@
   (let [canon #(representative classes %)
         edges (mapcat
                 (fn [{:keys [source entity attr value unique?] :as pattern}]
-                  (when (qu/binding-var? value)
+                  (when (shape/binding-var? value)
                     (cond->
                         [(assoc pattern :from (canon entity) :to (canon value)
                                 :direction :eav)]
@@ -137,12 +135,12 @@
                :let       [classes (equality-classes ps)]
                trace      (get-in context [:plan src])
                anchor     ps
-               :when      (not (qu/binding-var? (:value anchor)))
+               :when      (not (shape/binding-var? (:value anchor)))
                :let       [anchor-idx (first-bound-index trace (:entity anchor))]
                :when      (and anchor-idx (< 1 (long anchor-idx)))
                [key path] (paths-from ps classes (:entity anchor))
                target     ps
-               :when      (and (qu/binding-var? (:value target))
+               :when      (and (shape/binding-var? (:value target))
                                (= key (representative classes (:value target)))
                                (= (:value-type target)
                                   (if (= :ave (:direction (peek path)))

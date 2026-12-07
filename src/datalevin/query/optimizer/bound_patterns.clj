@@ -16,6 +16,8 @@
    [datalevin.db :as db]
    [datalevin.interface :refer [av-size]]
    [datalevin.join :as j]
+   [datalevin.parser :as dp]
+   [datalevin.query.shape :as shape]
    [datalevin.query-util :as qu]
    [datalevin.query.optimizer.estimates
     :refer [cap-output-count estimate-hash-join-cost estimate-link-cost
@@ -24,8 +26,8 @@
             relation-size]]
    [datalevin.query.optimizer.plan-cost :refer [estimate-scan-v-cost]]
    [datalevin.query.optimizer.rewrite
-    :refer [clause-source-symbol collection-input-plugin-threshold
-            find-var-symbols or-join-var? pattern-form pattern-var-symbol
+    :refer [collection-input-plugin-threshold
+            find-var-symbols pattern-var-symbol
             with-var-symbols]]
    [datalevin.query.plan :as qplan]
    [datalevin.query.resolve :as qresolve]
@@ -45,7 +47,7 @@
 
 (defn- rel-for-var
   [context sym]
-  (when (qu/binding-var? sym)
+  (when (shape/binding-var? sym)
     (some #(when (contains? (:attrs %) sym) %)
           (:rels context))))
 
@@ -63,7 +65,7 @@
 
 (defn- relation-has-unresolved-ref?
   [context source attr entity? sym]
-  (when (and (qu/binding-var? sym)
+  (when (and (shape/binding-var? sym)
              (or entity? (db/ref? source attr)))
     (when-let [rel (rel-for-var context sym)]
       (let [^List tuples (:tuples rel)
@@ -73,7 +75,7 @@
             (when (< i (.size tuples))
               (let [^objects tuple (.get tuples i)
                     value          (aget tuple idx)]
-                (if (or (qu/lookup-ref? value) (keyword? value))
+                (if (or (shape/lookup-ref? value) (keyword? value))
                   true
                   (recur (unchecked-inc-int i)))))))))))
 
@@ -86,7 +88,7 @@
   [parsed-q sym]
   (or (contains? (find-var-symbols parsed-q) sym)
       (contains? (with-var-symbols parsed-q) sym)
-      (some #(or-join-var? % sym) (:qorig-where parsed-q))))
+      (some #(shape/or-join-var? % sym) (:qorig-where parsed-q))))
 
 (defn- protected-unique-constant-patterns
   [context]
@@ -105,13 +107,13 @@
                        (instance? Constant value)
                        (bound-unique-entity-var? parsed-q e-sym))
               (when-let [source (get sources
-                                     (clause-source-symbol
+                                     (dp/source-symbol
                                        (:source parsed-clause)))]
                 (when (and (db/-searchable? source)
                            (unique-attr? source (:value attr)))
                   {:clause-idx clause-idx
                    :source     source
-                   :pattern    (pattern-form orig-clause)
+                   :pattern    (shape/pattern-form orig-clause)
                    :entity-sym e-sym}))))))
       (map vector (:qwhere parsed-q)
            (:qorig-where parsed-q)))))
@@ -132,7 +134,7 @@
 
 (defn- connected-unique-anchors
   [parsed-q candidates]
-  (let [clause-vars (mapv qu/collect-vars (:qorig-where parsed-q))
+  (let [clause-vars (mapv shape/collect-vars (:qorig-where parsed-q))
         anchor-vars (into #{} (map :entity-sym) candidates)]
     (filterv
       (fn [{:keys [entity-sym]}]
@@ -180,7 +182,7 @@
                 attr      (second pattern)
                 e-bound?  (bound? context e-sym)
                 v-bound?  (bound? context v-sym)
-                source-sym (clause-source-symbol (:source parsed-clause))]
+                source-sym (dp/source-symbol (:source parsed-clause))]
             (when (and (instance? Constant attr)
                        (keyword? (:value attr)))
               (when-let [source (get sources source-sym)]
@@ -204,7 +206,7 @@
                     {:clause-idx   clause-idx
                      :source       source
                      :source-sym   source-sym
-                     :pattern      (pattern-form orig-clause)
+                     :pattern      (shape/pattern-form orig-clause)
                      :attr         attr-value
                      :entity-sym   e-sym
                      :value-sym    v-sym
@@ -250,7 +252,7 @@
   ;; A candidate has exactly one bound side, so an entity-bound candidate
   ;; already has a binding variable distinct from its value.
   (let [eligible? (fn [{:keys [source attr entity-bound? value-sym]}]
-                    (and entity-bound? (qu/binding-var? value-sym)
+                    (and entity-bound? (shape/binding-var? value-sym)
                          (nil? (rel-for-var context value-sym))
                          (not (db/pending-tx-cache? source))
                          (some? (get-in (db/-schema source) [attr :db/aid]))))]
@@ -281,7 +283,7 @@
             (when (and value-bound?
                        (not (db/pending-tx-cache? source))
                        (db/ref? source attr)
-                       (qu/binding-var? entity-sym)
+                       (shape/binding-var? entity-sym)
                        ;; Exactly one side is bound, so the symbols already differ.
                        ;; The scan appends a new column. An entity in a larger
                        ;; relation still needs to be joined with the matches.
@@ -525,13 +527,13 @@
   [source entity]
   (cond
     (integer? entity) entity
-    (or (qu/lookup-ref? entity) (keyword? entity)) (db/entid source entity)
+    (or (shape/lookup-ref? entity) (keyword? entity)) (db/entid source entity)
     :else nil))
 
 (defn resolved-bound-value
   [source attr value]
   (if (and (db/ref? source attr)
-           (or (qu/lookup-ref? value) (keyword? value)))
+           (or (shape/lookup-ref? value) (keyword? value)))
     (db/entid source value)
     value))
 
@@ -571,8 +573,8 @@
         v-rel   (rel-for-var context v)]
     (cond
       e-rel
-      (let [value-var? (qu/binding-var? v)
-            existence? (or (= v '_) (qu/placeholder? v))
+      (let [value-var? (shape/binding-var? v)
+            existence? (or (= v '_) (shape/placeholder? v))
             cardinality-many?
             (= :db.cardinality/many
                (get-in (db/-schema source) [attr :db/cardinality]))]
@@ -596,7 +598,7 @@
           values
           (fn [value]
             (let [value (resolved-bound-value source attr value)]
-              (if (qu/binding-var? e)
+              (if (shape/binding-var? e)
                 (av-size (.-store ^DB source) attr value)
                 (if-let [entity (resolved-bound-entity source e)]
                   (db/-count source [entity attr value])
@@ -638,7 +640,7 @@
 
 (defn- abstract-group-index
   [groups sym]
-  (when (qu/binding-var? sym)
+  (when (shape/binding-var? sym)
     (first
       (keep-indexed
         (fn [idx group]
@@ -665,7 +667,7 @@
                        (keyword? (:value attr))
                        (not= (some? e-group) (some? v-group)))
               (when-let [source (get sources
-                                     (clause-source-symbol
+                                     (dp/source-symbol
                                        (:source parsed-clause)))]
                 (when (and (db/-searchable? source)
                            (not (get-in (db/-schema source)
@@ -673,7 +675,7 @@
                   {:clause-idx clause-idx
                    :source     source
                    :pattern    (qresolve/resolve-pattern-lookup-refs
-                                 source (pattern-form orig-clause))
+                                 source (shape/pattern-form orig-clause))
                    :group-idx  (long (or e-group v-group))
                    :entity-bound? (some? e-group)}))))))
       (map vector (:qwhere parsed-q)
@@ -715,8 +717,8 @@
             cardinality-many?
             (= :db.cardinality/many
                (get-in (db/-schema source) [attr :db/cardinality]))
-            value-var? (qu/binding-var? value)
-            existence? (or (= value '_) (qu/placeholder? value))
+            value-var? (shape/binding-var? value)
+            existence? (or (= value '_) (shape/placeholder? value))
             estimated
             (if (and entity-bound? (or existence?
                                        (not value-var?)
@@ -767,7 +769,7 @@
                        :accumulated-cost cost
                        :budget budget}}
           (let [pattern-vars (into #{}
-                                   (filter qu/binding-var?)
+                                   (filter shape/binding-var?)
                                    [(first pattern) (nth pattern 2 nil)])
                 next-group  {:vars   (set/union (:vars group) pattern-vars)
                              :rows   output-count

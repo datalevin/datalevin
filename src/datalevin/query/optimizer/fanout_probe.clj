@@ -16,7 +16,7 @@
    [datalevin.query.optimizer.estimates :refer [estimate-hash-join-cost]]
    [datalevin.query.plan :as plan]
    [datalevin.query.plan.columns :as cols]
-   [datalevin.query-util :as qu]
+   [datalevin.query.shape :as shape]
    [datalevin.timeout :as timeout])
   (:import
    [datalevin.storage Store]
@@ -103,7 +103,7 @@
                        (some
                          (fn [col]
                            (let [v (cols/column-var col)]
-                             (and (qu/binding-var? v) (contains? vars v))))
+                             (and (shape/binding-var? v) (contains? vars v))))
                          (child-cols bases r)))
               (when-let [floors (expansion-floors store root a b)]
                 (assoc base :fanout-count-floors floors)))))))))

@@ -15,10 +15,9 @@
    [datalevin.constants :as c]
    [datalevin.db :as db]
    [datalevin.interface :as i]
-   [datalevin.query.optimizer.existence :as existence]
    [datalevin.query.plan :as plan]
    [datalevin.query.resolve :as resolve]
-   [datalevin.query-util :as qu]
+   [datalevin.query.shape :as shape]
    [datalevin.relation :as r]
    [datalevin.join :as join]
    [datalevin.storage.scan :as scan]
@@ -134,11 +133,11 @@
         keys        (subvec keys 0 n)
         ^List found (facts database attr keys entity? budget)
         produced    (if entity? value entity)
-        free?       (qu/binding-var? produced)
+        free?       (shape/binding-var? produced)
         fact-attrs  (if entity? {entity 0} {value 0})
         fact-attrs  (if free? (assoc fact-attrs produced 1) fact-attrs)
         ^List found
-        (if (or free? (= produced '_) (qu/placeholder? produced))
+        (if (or free? (= produced '_) (shape/placeholder? produced))
           found
           (FastList. ^Collection (filterv #(= produced (aget ^objects % 1))
                                           found)))
@@ -171,13 +170,11 @@
     (fn [{:keys [rel work]} clause]
       (let [result
             (cond
-              (and (vector? clause)
-                   (= 3 (count clause))
-                   (keyword? (second clause)))
+              (shape/eav-pattern? clause)
               (lookup
                 database rel (first clause) (second clause) (nth clause 2)
                 budget)
-              (existence/simple-predicate? clause)
+              (shape/scalar-comparison-predicate? clause)
               (predicate rel clause budget)
               :else
               (unsupported! :unsupported-body))]
@@ -308,9 +305,9 @@
 
 (defn select
   [database plans clauses]
-  (let [clauses   (mapv #(if (qu/source? (first %)) (next %) %) clauses)
+  (let [clauses   (mapv shape/strip-clause-source clauses)
         last-site (dec (count plans))
-        vars      (qu/collect-vars (map second clauses))
+        vars      (shape/collect-vars (map second clauses))
         sites
         (vec (keep-indexed
                #(when (set/subset?

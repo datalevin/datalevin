@@ -11,13 +11,13 @@
   "Recognition and execution of linear, transitive, and synchronized EAV rules."
   (:require
    [datalevin.db :as db]
-   [datalevin.query-util :as qu]
+   [datalevin.query.shape :as shape]
    [datalevin.relation :as r]
    [datalevin.rules.clause
-    :refer [rule-args rule-call? rule-head source values-for-var]]
+    :refer [rule-call? values-for-var]]
    [datalevin.rules.eav
     :refer [add-adjacency-value! build-eav-adjacency distinct-vars?
-            eav-link-plan simple-eav-clause?]]
+            eav-link-plan]]
    [datalevin.rules.relation :refer [map-rule-result]]
    [datalevin.util :refer [concatv]])
   (:import
@@ -36,10 +36,10 @@
   (let [[head & clauses] branch
         head-vars        (vec (rest head))]
     (when (and (= 2 (count head-vars))
-               (every? qu/binding-var? head-vars)
+               (every? shape/binding-var? head-vars)
                (distinct-vars? head-vars)
                (= 1 (count clauses))
-               (simple-eav-clause? (first clauses)))
+               (shape/variable-eav-pattern? (first clauses)))
       (let [[e attr v] (first clauses)]
         (cond
           (= [e v] head-vars) {:attr attr, :entity-pos 0}
@@ -54,21 +54,21 @@
   [context rule-name branch attr entity-pos]
   (let [[head & clauses] branch
         head-vars        (vec (rest head))
-        eavs             (filterv simple-eav-clause? clauses)
+        eavs             (filterv shape/variable-eav-pattern? clauses)
         calls            (filterv
                            #(and (sequential? %)
                                  (rule-call? context %)
-                                 (= rule-name (rule-head %)))
+                                 (= rule-name (shape/clause-head %)))
                            clauses)]
     (when (and (= 2 (count head-vars))
-               (every? qu/binding-var? head-vars)
+               (every? shape/binding-var? head-vars)
                (distinct-vars? head-vars)
                (= 2 (count clauses))
                (= 1 (count eavs))
                (= 1 (count calls))
-               (nil? (source (first calls))))
+               (nil? (shape/clause-source (first calls))))
       (let [eav       (first eavs)
-            call-args (vec (rule-args (first calls)))
+            call-args (vec (shape/clause-args (first calls)))
             [left right] head-vars
             [edge-left edge-right] (logical-eav-ends eav entity-pos)]
         (and (= attr (second eav))
@@ -79,14 +79,14 @@
                  (and (= edge-left left)
                       (= edge-right call-left)
                       (= call-right right)
-                      (qu/binding-var? edge-right)
+                      (shape/binding-var? edge-right)
                       (not= edge-right left)
                       (not= edge-right right))
                  ;; tc(left, mid), edge(mid, right)
                  (and (= call-left left)
                       (= call-right edge-left)
                       (= edge-right right)
-                      (qu/binding-var? edge-left)
+                      (shape/binding-var? edge-left)
                       (not= edge-left left)
                       (not= edge-left right)))))))))
 
@@ -115,7 +115,7 @@
 
 (defn singleton-bound-argument
   [context arg]
-  (if (qu/free-var? arg)
+  (if (shape/free-var? arg)
     (let [values (values-for-var context arg)]
       (when (= 1 (count values))
         {:value (first values)}))
@@ -139,16 +139,16 @@
        (when (= 1 (count branches))
          (let [branch    (first branches)
                head      (first branch)
-               head-vars (vec (rule-args head))
+               head-vars (vec (shape/clause-args head))
                seen      (conj seen rule-name)]
-           (when (and (= rule-name (rule-head head))
-                      (nil? (source head))
+           (when (and (= rule-name (shape/clause-head head))
+                      (nil? (shape/clause-source head))
                       (= 2 (count head-vars))
-                      (every? qu/binding-var? head-vars)
+                      (every? shape/binding-var? head-vars)
                       (distinct-vars? head-vars))
              (letfn [(clause-segment [clause]
                        (cond
-                         (simple-eav-clause? clause)
+                         (shape/variable-eav-pattern? clause)
                          (let [[from attr to] clause]
                            (when (not= from to)
                              {:from from
@@ -157,11 +157,11 @@
 
                          (and (sequential? clause)
                               (rule-call? context clause)
-                              (nil? (source clause)))
-                         (let [nested-name (rule-head clause)
-                               nested-args (vec (rule-args clause))]
+                              (nil? (shape/clause-source clause)))
+                         (let [nested-name (shape/clause-head clause)
+                               nested-args (vec (shape/clause-args clause))]
                            (when (and (= 2 (count nested-args))
-                                      (every? qu/binding-var? nested-args)
+                                      (every? shape/binding-var? nested-args)
                                       (distinct-vars? nested-args))
                              (when-let [links
                                         (linear-eav-rule-path
@@ -304,25 +304,25 @@
   [context rule-name branch]
   (let [[head & clauses] branch
         head-vars       (vec (rest head))
-        eavs            (filterv simple-eav-clause? clauses)
+        eavs            (filterv shape/variable-eav-pattern? clauses)
         calls           (filterv
                           #(and (sequential? %)
                                 (rule-call? context %)
-                                (= rule-name (rule-head %)))
+                                (= rule-name (shape/clause-head %)))
                           clauses)]
     (when (and (= 2 (count head-vars))
-               (every? qu/binding-var? head-vars)
+               (every? shape/binding-var? head-vars)
                (distinct-vars? head-vars)
                (= 3 (count clauses))
                (= 2 (count eavs))
                (= 1 (count calls))
-               (nil? (source (first calls))))
-      (let [call-args (vec (rule-args (first calls)))
+               (nil? (shape/clause-source (first calls))))
+      (let [call-args (vec (shape/clause-args (first calls)))
             head-pos  (zipmap head-vars (range))
             call-pos  (zipmap call-args (range))
             links     (mapv #(eav-link-plan head-pos call-pos %) eavs)]
         (when (and (= 2 (count call-args))
-                   (every? qu/binding-var? call-args)
+                   (every? shape/binding-var? call-args)
                    (distinct-vars? call-args)
                    (every? some? links)
                    (= #{0 1} (set (map :head-pos links)))

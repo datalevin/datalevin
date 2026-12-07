@@ -17,10 +17,8 @@
    [datalevin.inline
     :refer [assoc]]
    [datalevin.parser :as dp]
+   [datalevin.query.shape :as shape]
    [datalevin.query-util :as qu]
-   [datalevin.query.execute.late
-    :refer [clause-vars data-pattern-parts late-clause-deps
-            strip-clause-source]]
    [datalevin.query.execute.result
     :refer [adaptive-limit-query?]])
   (:import
@@ -36,7 +34,7 @@
         (keep-indexed
           (fn [idx form]
             (when-let [{:keys [source attr] :as pattern}
-                       (data-pattern-parts form '$)]
+                       (shape/variable-eav-pattern-parts form '$)]
               (let [database (get sources source)
                     props    (when (and (instance? DB database)
                                         (instance? Store (:store database))
@@ -91,9 +89,9 @@
 (defn- projection-only?
   [parsed-q ordering-vars value]
   (and (not (ordering-vars value))
-       (not-any? #(contains? (clause-vars %) value)
+       (not-any? #(contains? (shape/collect-vars %) value)
                  [(:qin parsed-q) (:qwith parsed-q) (:qhaving parsed-q)])
-       (= 1 (count (filter #(contains? (clause-vars %) value)
+       (= 1 (count (filter #(contains? (shape/collect-vars %) value)
                            (:qorig-where parsed-q))))))
 
 (defn plan-aggregate-enrichment
@@ -150,7 +148,7 @@
                 forms
                 (mapv
                   (fn [form]
-                    (if-let [{:keys [value]} (data-pattern-parts form '$)]
+                    (if-let [{:keys [value]} (shape/variable-eav-pattern-parts form '$)]
                       (if (deferred value)
                         (assoc form (dec (count form))
                                (qu/placeholder-sym value)) form)
@@ -195,7 +193,7 @@
                  :presence-clauses
                  (into []
                        (filter #(and (vector? %)
-                                     (qu/placeholder? (peek %))))
+                                     (shape/placeholder? (peek %))))
                        forms)
                  :proof         {:schema-functional-dependencies true
                                  :presence-before-aggregation    true
@@ -209,17 +207,17 @@
 
 (defn- post-top-k-enrichment-entry
   [clause]
-  (let [clause (strip-clause-source clause)]
+  (let [clause (shape/strip-clause-source clause)]
     (when (and (vector? clause) (= 2 (count clause)))
       (let [[call output] clause
             f (when (sequential? call) (first call))]
         (when (contains? built-ins/post-top-k-enrichment-fns f)
           (let [[_ source entity else-val & attrs] call]
-            (when (and (qu/source? source) (qu/binding-var? entity)
-                       (not (qu/binding-var? else-val)) (seq attrs) (every? keyword? attrs)
+            (when (and (shape/source? source) (shape/binding-var? entity)
+                       (not (shape/binding-var? else-val)) (seq attrs) (every? keyword? attrs)
                        (instance? BindTuple (dp/parse-binding output)))
-              ;; late-clause-deps returns distinct sets of inputs and outputs.
-              (let [{:keys [requires provides]} (late-clause-deps clause)]
+              ;; shape/clause-deps returns distinct sets of inputs and outputs.
+              (let [{:keys [requires provides]} (shape/clause-deps clause)]
                 (when (and (every? #{entity} requires) (seq provides))
                   {:clause clause :function f :source source :entity entity
                    :requires requires :provides provides})))))))))
@@ -230,11 +228,11 @@
     ;; Every output is introduced by exactly this one where clause.
     (every?
       (fn [v]
-        (= 1 (count (filter #(contains? (clause-vars %) v) qorig-where))))
+        (= 1 (count (filter #(contains? (shape/collect-vars %) v) qorig-where))))
       provides)
     ;; Find projection is the only legal consumer. In particular, ordering or
     ;; a later predicate would make enrichment part of row selection.
-    (not-any? #(some provides (clause-vars %))
+    (not-any? #(some provides (shape/collect-vars %))
               [qin qwith qhaving])
     (not-any? provides ordering-vars)))
 
@@ -255,7 +253,7 @@
           (fn [clause]
             (when-let [{:keys [source attr value]
                         pattern-entity :entity}
-                       (data-pattern-parts clause '$)]
+                       (shape/variable-eav-pattern-parts clause '$)]
               (when (and (= enrichment-source source)
                          (= entity pattern-entity)
                          (contains? retained-vars value))

@@ -15,6 +15,7 @@
    [clojure.walk :as w]
    [datalevin.db :as db]
    [datalevin.parser :as dp]
+   [datalevin.query.shape :as shape]
    [datalevin.query-util :as qu]
    [datalevin.query.optimizer.estimates
     :refer [variable-ref-count]]
@@ -25,17 +26,11 @@
    [datalevin.util :as u
     :refer [raise]])
   (:import
-   [datalevin.parser And BindColl BindScalar BindTuple Constant DefaultSrc
+   [datalevin.parser And BindColl BindScalar BindTuple Constant
     Function Or Variable Pattern Predicate Not RuleExpr]))
 
 (def ^:const ^long collection-input-plugin-threshold
   128)
-
-(defn or-join-var?
-  [clause s]
-  (and (list? clause)
-       (= 'or-join (first clause))
-       (some #(= % s) (tree-seq sequential? seq (second clause)))))
 
 (defn find-var-symbols
   [parsed-q]
@@ -63,13 +58,7 @@
 
 (defn- pattern-value-form-idx
   ^long [form]
-  (+ (if (and (seq form) (qu/source? (first form))) 1 0) 2))
-
-(defn pattern-form
-  [form]
-  (if (and (seq form) (qu/source? (first form)))
-    (subvec form 1)
-    form))
+  (+ (if (and (seq form) (shape/source? (first form))) 1 0) 2))
 
 (defn- value-pattern-for-var?
   [parsed-clause orig-clause sym]
@@ -100,8 +89,7 @@
                                  (:qin parsed-q) inputs))]
         (every?
           (fn [{:keys [source pattern]}]
-            (let [database (get sources (if (instance? DefaultSrc source)
-                                         '$ (:symbol source)))
+            (let [database (get sources (dp/source-symbol source))
                   attr     (:value (nth pattern 1 nil))]
               (every?
                 (fn [[idx term]]
@@ -125,7 +113,7 @@
                    (substitutable-input? parsed-q inputs sym (first values))
                    (not (contains? (find-var-symbols parsed-q) sym))
                    (not (contains? (with-var-symbols parsed-q) sym))
-                   (not (some #(or-join-var? % sym) (:qorig-where parsed-q)))
+                   (not (some #(shape/or-join-var? % sym) (:qorig-where parsed-q)))
                    (= 1 (variable-ref-count (:qwhere parsed-q) sym)))
           (let [matches (keep-indexed
                           (fn [clause-idx [parsed-clause orig-clause]]
@@ -147,20 +135,6 @@
       (first branches)
       (apply list 'or branches))))
 
-(defn get-not-join-vars
-  [clause]
-  (let [clause (if (qu/source? (first clause)) (next clause) clause)
-        [_ vars & _] clause]
-    (into [] (filter qu/binding-var?) vars)))
-
-(defn get-not-join-source
-  [clause]
-  (if (qu/source? (first clause)) (first clause) '$))
-
-(defn clause-source-symbol
-  [source]
-  (if (instance? DefaultSrc source) '$ (:symbol source)))
-
 (defn- plugin-scalar-inputs
   [parsed-q inputs]
   (let [qins    (:qin parsed-q)
@@ -177,7 +151,7 @@
                                  (not (sequential? val))
                                  (substitutable-input? parsed-q inputs s val)
                                  (not (some #(= s %) finds))
-                                 (not (some #(or-join-var? % s) owheres)))
+                                 (not (some #(shape/or-join-var? % s) owheres)))
                         [i s])))
                   qins)
         rm-idxs (into #{} (map first) to-rm)
@@ -248,46 +222,42 @@
       (fn [x]
         (cond
           (instance? Variable x) (vswap! vars conj (:symbol x))
-          (qu/binding-var? x)     (vswap! vars conj x))
+          (shape/binding-var? x)     (vswap! vars conj x))
         x)
       form)
     @vars))
 
 (defn- or-join-form-parts
   [form]
-  (when (and (sequential? form) (not (vector? form)))
-    (let [source? (qu/source? (first form))
-          body    (if source? (next form) form)]
-      (when (and (u/sym-name-eqs (first body) "or-join")
-                 (vector? (second body))
-                 (every? qu/binding-var? (second body)))
-        {:source   (when source? (first form))
+  (when (shape/or-join-form? form)
+    (let [body (shape/strip-clause-source form)]
+      (when (and (vector? (second body))
+                 (every? shape/binding-var? (second body)))
+        {:source   (shape/clause-source form)
          :vars     (second body)
          :branches (nnext body)}))))
 
 (defn- equality-target
   [value-sym clause]
-  (when (and (vector? clause) (= 1 (count clause)))
+  (when (shape/predicate-clause? clause)
     (let [call (first clause)]
-      (when (and (sequential? call)
-                 (= 3 (count call))
+      (when (and (= 3 (count call))
                  (u/sym-name-eqs (first call) "="))
         (let [[_ left right] call]
           (cond
             (and (= value-sym left)
-                 (qu/binding-var? right)
+                 (shape/binding-var? right)
                  (not= value-sym right))
             right
 
             (and (= value-sym right)
-                 (qu/binding-var? left)
+                 (shape/binding-var? left)
                  (not= value-sym left))
             left))))))
 
 (defn- rewrite-equality-branch
   [pattern ^long value-idx value-sym branch]
-  (let [and?    (and (sequential? branch)
-                     (u/sym-name-eqs (first branch) "and"))
+  (let [and?    (shape/and-branch? branch)
         clauses (if and? (vec (next branch)) [branch])
         matches (keep-indexed
                   (fn [idx clause]
@@ -297,7 +267,7 @@
     (when (= 1 (count matches))
       (let [[idx target] (first matches)
             remaining    (u/remove-idxs #{idx} clauses)]
-        (when (not-any? #(contains? (qu/collect-vars %) value-sym) remaining)
+        (when (not-any? #(contains? (shape/collect-vars %) value-sym) remaining)
           (let [rewritten (assoc clauses idx (assoc pattern value-idx target))]
             {:target target
              :branch (if and?
@@ -349,7 +319,7 @@
         (let [targets (map :target rewrites)]
           (when (and (every? var-set targets)
                      (every? anchored targets)
-                     (not-any? #(contains? (qu/collect-vars %) value-sym)
+                     (not-any? #(contains? (shape/collect-vars %) value-sym)
                                (u/remove-idxs #{pattern-idx idx} qorig-where)))
             (let [new-vars     (mapv #(if (= value-sym %) e-sym %) vars)
                   new-branches (mapv :branch rewrites)]
@@ -373,7 +343,7 @@
                      (not (anchored e-sym))
                      (not (protected value-sym))
                      (db/-searchable?
-                       (get sources (clause-source-symbol (:source parsed-pattern)))))
+                       (get sources (dp/source-symbol (:source parsed-pattern)))))
             (let [value-idx (pattern-value-form-idx orig-pattern)]
               (some
                 (fn [{:keys [idx] :as join}]
@@ -431,11 +401,11 @@
         kinds     (volatile! {})
         protected (volatile! #{})]
     (letfn [(note-var! [sym kind]
-              (when (qu/binding-var? sym)
+              (when (shape/binding-var? sym)
                 (vswap! counts update sym (fnil inc 0))
                 (vswap! kinds update sym (fnil conj #{}) kind)))
             (protect-var! [sym]
-              (when (qu/free-var? sym)
+              (when (shape/free-var? sym)
                 (vswap! protected conj sym)))
             (note-var [v kind]
               (when-let [sym (var-symbol v)]
@@ -444,7 +414,7 @@
               (when-let [sym (var-symbol v)]
                 (protect-var! sym)))
             (protect-vars-in-form [form]
-              (doseq [sym (qu/collect-vars form)]
+              (doseq [sym (shape/collect-vars form)]
                 (protect-var! sym)))
             (protect-arg-vars [arg]
               (when (instance? Constant arg)
@@ -530,7 +500,7 @@
   [form replacements]
   (letfn [(walk [form]
             (cond
-              (qu/quoted-form? form) form
+              (shape/quoted-form? form) form
               (symbol? form)         (get replacements form form)
               (map? form)            (into (empty form)
                                            (map (fn [[k v]]

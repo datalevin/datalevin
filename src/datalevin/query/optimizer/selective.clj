@@ -16,6 +16,7 @@
    [datalevin.interface
     :refer [av-size]]
    [datalevin.parser :as dp]
+   [datalevin.query.shape :as shape]
    [datalevin.query-util :as qu]
    [datalevin.query.optimizer.domains :as domains]
    [datalevin.query.optimizer.bound-patterns
@@ -35,7 +36,7 @@
     :refer [estimated-late-cost estimated-plan-cost final-plan-cost
             late-expansion-operation? late-operation]]
    [datalevin.query.optimizer.rewrite
-    :refer [build-graph clause-source-symbol pattern-form pattern-var-symbol
+    :refer [build-graph pattern-var-symbol
             rel-bound-var?]]
    [datalevin.query.plan :as qplan]
    [datalevin.query.resolve :as qresolve]
@@ -79,7 +80,7 @@
                              (instance? Constant value)
                              (not (rel-bound-var? context e-sym))
                              (< 1 (long (get @refs e-sym 0))))
-                    (let [source-sym (clause-source-symbol
+                    (let [source-sym (dp/source-symbol
                                        (:source parsed-clause))]
                       (when-let [source (get sources source-sym)]
                         (when (and (db/-searchable? source)
@@ -87,7 +88,7 @@
                                                 [(:value attr) :db/noindex])))
                           (let [pattern (qresolve/resolve-pattern-lookup-refs
                                           source
-                                          (pattern-form orig-clause))]
+                                          (shape/pattern-form orig-clause))]
                             {:key         [source-sym pattern]
                              :clause-idx  clause-idx
                              :source-sym  source-sym
@@ -305,7 +306,7 @@
               (let [rule-var-set (set rule-vars)
                     outside-vars
                     (into #{}
-                          (mapcat qu/collect-vars)
+                          (mapcat shape/collect-vars)
                           (u/remove-idxs #{clause-idx} clauses))]
                 (when (and (not-any? bound-vars rule-vars)
                            (<= 2 (count (set/intersection

@@ -14,11 +14,10 @@
    [datalevin.constants :as c]
    [datalevin.db :as db]
    [datalevin.parser :as dp]
-   [datalevin.query-util :as qu]
+   [datalevin.query.shape :as shape]
    [datalevin.rules.clause
-    :refer [clause->pattern clause-bound-vars clause-free-vars clause-pattern
-            clause-required-vars clause-source context-bound-vars rule-call?
-            rule-head values-for-var]]
+    :refer [clause->pattern clause-bound-vars clause-free-vars clause-required-vars
+            clause-source context-bound-vars rule-call? values-for-var]]
    [datalevin.util :refer [concatv]])
   (:import
    [datalevin.db DB]
@@ -36,15 +35,15 @@
    iteration."
   [context clause]
   (when (rule-call? context clause)
-    (when-let [rel (or (get-in context [:rule-totals (rule-head clause)])
-                       (get-in context [:magic-seeds (rule-head clause)]))]
+    (when-let [rel (or (get-in context [:rule-totals (shape/clause-head clause)])
+                       (get-in context [:magic-seeds (shape/clause-head clause)]))]
       (rel-size rel))))
 
 (defn- unbound-eav-pattern?
   [clause bound]
-  (let [[e _ v] (clause-pattern clause)]
-    (and (or (qu/free-var? e) (= e '_))
-         (or (qu/free-var? v) (= v '_))
+  (let [[e _ v] (shape/pattern-form clause)]
+    (and (or (shape/free-var? e) (= e '_))
+         (or (shape/free-var? v) (= v '_))
          (not (contains? bound e))
          (not (contains? bound v)))))
 
@@ -82,7 +81,7 @@
 
 (defn- context-values-for-term
   [context term]
-  (when (and (qu/binding-var? term)
+  (when (and (shape/binding-var? term)
              (contains? (context-bound-vars context) term))
     (values-for-var context term)))
 
@@ -90,12 +89,12 @@
   "Estimate an EAV clause from small value domains already materialized in
    the rule context. Returns nil when the domains are too large to probe."
   [^DB source clause context]
-  (let [[e a v]   (clause-pattern clause)
-        a          (if (or (qu/free-var? a) (= a '_)) nil a)
+  (let [[e a v]   (shape/pattern-form clause)
+        a          (if (or (shape/free-var? a) (= a '_)) nil a)
         e-values   (context-values-for-term context e)
         v-values   (context-values-for-term context v)
-        fixed-e    (when-not (or (qu/free-var? e) (= e '_)) e)
-        fixed-v    (when-not (or (qu/free-var? v) (= v '_)) v)
+        fixed-e    (when-not (or (shape/free-var? e) (= e '_)) e)
+        fixed-v    (when-not (or (shape/free-var? v) (= v '_)) v)
         from-e     (when (some? e-values)
                      (bounded-pattern-count-sum
                        source e-values #(vector % a fixed-v)))

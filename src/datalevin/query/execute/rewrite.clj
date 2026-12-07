@@ -15,6 +15,7 @@
    [datalevin.inline :refer [update]]
    [datalevin.join :as j]
    [datalevin.parser :as dp]
+   [datalevin.query.shape :as shape]
    [datalevin.query-util :as qu]
    [datalevin.query.plan :as qplan]
    [datalevin.query.resolve :as qresolve]
@@ -42,7 +43,7 @@
   (let [outputs (into #{}
                       (keep (fn [[element binding]]
                               (when (and (instance? Variable element)
-                                         (qu/binding-var? binding))
+                                         (shape/binding-var? binding))
                                 binding)))
                       (map vector elements bindings))]
     (some
@@ -61,7 +62,7 @@
 
 (defn- grouped-subquery?
   [context query output]
-  (when (native-subquery-output? context (qu/collect-vars output))
+  (when (native-subquery-output? context (shape/collect-vars output))
     (let [query    (dp/parse-query query)
           elements (dp/find-elements (:qfind query))]
       (and (seq (dp/collect dp/aggregate? elements))
@@ -82,15 +83,15 @@
 (defn- guarded-extremum
   [relation-var [_ guard extreme expansion equality]]
   (when (and (= guard [(list 'not-empty relation-var)])
-             (qresolve/looks-like?
+             (shape/looks-like?
                [(list 'apply '#{min max} (list 'map '#{first second last} relation-var))
-                qu/binding-var?]
+                shape/binding-var?]
                extreme)
-             (qresolve/looks-like? [(list 'identity relation-var) '[[*]]] expansion))
+             (shape/looks-like? [(list 'identity relation-var) '[[*]]] expansion))
     (let [[[_ operator [_ selector]] extreme-var] extreme
           bindings (first (second expansion))]
       (when (and (vector? bindings)
-                 (every? qu/binding-var? bindings)
+                 (every? shape/binding-var? bindings)
                  (apply distinct? relation-var extreme-var bindings))
         {:operator    operator
          :selector    selector
@@ -105,7 +106,7 @@
     (and (not-any? private-vars (qresolve/bound-vars context))
          (not-any? private-vars (dp/find-vars qfind))
          (not-any? private-vars
-                   (qu/collect-vars [qwith qorder qhaving
+                   (shape/collect-vars [qwith qorder qhaving
                                      (u/remove-idxs idxs qorig-where)])))))
 
 (defn- independent-extremum-subquery
@@ -150,12 +151,12 @@
     ;; and scoped uses on the ordinary execution path.
     (when (and (not (contains? (qresolve/bound-vars context) output))
                (every? #(or (= parsed %) (instance? Predicate %)
-                            (not (contains? (qu/collect-vars %) output)))
+                            (not (contains? (shape/collect-vars %) output)))
                        clauses)
                (some (fn [pred]
                        (and (scalar-comparison? pred output)
                             (native-subquery-output?
-                              context (disj (qu/collect-vars (:args pred)) output))))
+                              context (disj (shape/collect-vars (:args pred)) output))))
                      clauses))
       (let [find (:qfind (dp/parse-query query))]
         (and (instance? FindScalar find)
@@ -168,7 +169,7 @@
     (when (and (or (vector? query) (map? query))
                ;; The literal query has its own scope. Only the call's
                ;; arguments can depend on outer tuple bindings.
-               (every? #(if (qu/source? %)
+               (every? #(if (shape/source? %)
                           (contains? (:sources context) %)
                           (and (not (symbol? %)) (not (list? %))))
                        inputs))
@@ -178,7 +179,7 @@
           {:idxs #{idx} :clauses [clause] :parsed parsed})
 
         (instance? BindScalar binding)
-        (when (qu/binding-var? output)
+        (when (shape/binding-var? output)
           (if (scalar-subquery? context parsed query output)
             {:idxs #{idx} :clauses [clause] :parsed parsed}
             (independent-extremum-subquery context idx parsed query output)))))))
@@ -197,7 +198,7 @@
 
 (defn- compatible-scalar-bound?
   [context pred output value]
-  (let [vars (disj (qu/collect-vars (:args pred)) output)]
+  (let [vars (disj (shape/collect-vars (:args pred)) output)]
     (every?
       (fn [pattern]
         (let [[_ attr term] (:pattern pattern)
@@ -236,7 +237,7 @@
                   (get-in context [:parsed-q :qwhere])
                   (get-in context [:parsed-q :qorig-where]))
                 needed?
-                (or (contains? (qu/collect-vars forms) output)
+                (or (contains? (shape/collect-vars forms) output)
                     (some #{output}
                           (dp/find-vars (get-in context [:parsed-q :qfind])))
                     (some #(= output (:symbol %))

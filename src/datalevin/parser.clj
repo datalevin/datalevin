@@ -12,7 +12,7 @@
   (:refer-clojure :exclude [distinct?])
   (:require
    [clojure.set :as set]
-   [datalevin.query-util :as qu]
+   [datalevin.query.shape :as shape]
    [datalevin.util :as u :refer [raise conjv]]))
 
 ;; utils
@@ -125,9 +125,14 @@
 (deftrecord Constant    [value])
 (deftrecord PlainSymbol [symbol])
 
+(defn source-symbol
+  "Return the source symbol of a parsed source marker."
+  [source]
+  (if (instance? DefaultSrc source) '$ (:symbol source)))
+
 (defn parse-placeholder [form] (when (u/sym-name-eqs form "_") (Placeholder.)))
 
-(defn parse-variable [form] (when (qu/free-var? form) (Variable. form)))
+(defn parse-variable [form] (when (shape/free-var? form) (Variable. form)))
 
 (defn parse-var-required
   [form]
@@ -136,11 +141,11 @@
         "Cannot parse var, expected symbol starting with ?, got: " form
         {:error :parser/rule-var, :form form})))
 
-(defn parse-src-var [form] (when (qu/source? form) (SrcVar. form)))
+(defn parse-src-var [form] (when (shape/source? form) (SrcVar. form)))
 
 (defn parse-rules-var [form] (when (u/sym-name-eqs form "%") (RulesVar.)))
 
-(defn parse-constant [form] (when-not (qu/free-var? form) (Constant. form)))
+(defn parse-constant [form] (when-not (shape/free-var? form) (Constant. form)))
 
 (defn parse-plain-symbol
   [form]

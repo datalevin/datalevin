@@ -20,6 +20,7 @@
    [datalevin.join :as j]
    [datalevin.parser :as dp]
    [datalevin.pipe :as p]
+   [datalevin.query.shape :as shape]
    [datalevin.query-util :as qu]
    [datalevin.query.resolve.binding :as binding
     :refer [append-tuple-product! attach-needed-meta bind-flat-tuple-tuples
@@ -457,7 +458,7 @@
 (defn filter-by-pred
   [context clause]
   (let [[[f & args]]         clause
-        attrs                (qu/collect-fn-arg-vars args)
+        attrs                (shape/collect-fn-arg-vars args)
         [context production] (rel-prod-by-attrs context attrs)
         new-rel
         (let [tuple-pred (-call-fn context production f args)]
@@ -523,7 +524,7 @@
         needed               (when (and projection
                                         (contains? tuple-producing-fns f))
                                (:needed projection))
-        attrs                (qu/collect-fn-arg-vars args)
+        attrs                (shape/collect-fn-arg-vars args)
         [context production] (rel-prod-by-attrs context attrs)
         out-var              (when (instance? BindScalar binding)
                                (get-in binding [:variable :symbol]))
@@ -549,12 +550,6 @@
                   production binding projection needed tuple-fn)))))]
     (update context :rels collapse-rels new-rel)))
 
-(defn- indexed-data-pattern?
-  [clause]
-  (and (vector? clause)
-       (= 3 (count clause))
-       (keyword? (second clause))))
-
 (defn- not-join-prefix-plan
   "Find a conservative decorrelation boundary for a not-join. The reusable
   prefix must consist of connected indexed patterns, start from a strict
@@ -563,9 +558,9 @@
   [vars clauses]
   (when (and *not-join-prefix-specialization?*
              (< 1 (count vars))
-             (indexed-data-pattern? (first clauses)))
+             (shape/eav-pattern? (first clauses)))
     (let [var-set     (set vars)
-          first-vars  (qu/collect-vars (first clauses))
+          first-vars  (shape/collect-vars (first clauses))
           anchor-vars (into [] (filter first-vars) vars)
           anchor-set  (set anchor-vars)]
       (when (and (seq anchor-vars)
@@ -575,8 +570,8 @@
                      pending clauses
                      prefix  []]
                 (if-let [clause (first pending)]
-                  (let [pattern-vars (qu/collect-vars clause)]
-                    (if (and (indexed-data-pattern? clause)
+                  (let [pattern-vars (shape/collect-vars clause)]
+                    (if (and (shape/eav-pattern? clause)
                              (seq (set/intersection known pattern-vars)))
                       (recur (into known pattern-vars)
                              (next pending)
@@ -634,65 +629,19 @@
               (#(reduce j/hash-join %))
               (r/project-distinct vars)))))))
 
-(defn looks-like?
-  [pattern form]
-  (cond
-    (= '_ pattern)    true
-    (= '[*] pattern)  (sequential? form)
-    (symbol? pattern) (= form pattern)
-
-    (sequential? pattern)
-    (if (= (last pattern) '*)
-      (and (sequential? form)
-           (every? (fn [[pattern-el form-el]] (looks-like? pattern-el form-el))
-                   (mapv vector (butlast pattern) form)))
-      (and (sequential? form)
-           (= (count form) (count pattern))
-           (every? (fn [[pattern-el form-el]] (looks-like? pattern-el form-el))
-                   (mapv vector pattern form))))
-    :else
-    (pattern form)))
-
 (defn- clause-vars [clause]
-  (into #{} (filter qu/binding-var?) (nfirst clause)))
-
-(defn- clause-binding-requirements
-  [clause]
-  (let [clause (if (and (sequential? clause)
-                        (qu/source? (first clause)))
-                 (next clause)
-                 clause)
-        head   (when (sequential? clause) (first clause))]
-    (cond
-      ;; Predicate and function expressions need their call arguments. The
-      ;; function binding, if present, is an output and is not required.
-      (and (vector? clause) (sequential? head))
-      {:required (qu/call-vars head)}
-
-      ;; Plain not joins on whichever variables it shares with the surrounding
-      ;; context. Its existing validation requires at least one such variable.
-      (= 'not head)
-      {:required-any (qu/collect-vars (next clause))}
-
-      (= 'not-join head)
-      {:required (qu/collect-vars (second clause))}
-
-      (= 'or-join head)
-      (let [vars-form (second clause)
-            req-form  (when (and (sequential? vars-form)
-                                 (sequential? (first vars-form)))
-                        (first vars-form))]
-        {:required (qu/collect-vars req-form)})
-
-      :else {})))
+  (into #{} (filter shape/binding-var?) (nfirst clause)))
 
 (defn- clause-bindings-ready?
   [bound clause]
-  (let [{:keys [required required-any]}
-        (clause-binding-requirements clause)]
-    (and (set/subset? required bound)
-         (or (empty? required-any)
-             (some bound required-any)))))
+  (let [clause (shape/strip-clause-source clause)
+        {:keys [requires requires-any]}
+        (if (shape/call-clause? clause)
+          {:requires (shape/call-vars (first clause))}
+          (shape/logical-clause-deps clause))]
+    (and (set/subset? requires bound)
+         (or (empty? requires-any)
+             (some bound requires-any)))))
 
 (defn- resolve-singleton-domain-plan
   [context {:keys [domain consumer]}]
@@ -855,7 +804,7 @@
   "Resolve each branch of a simple or-join to a projected, branch-distinct
   relation without materializing the union between branches."
   [context vars branches]
-  (let [vars         (into #{} (filter qu/binding-var?) vars)
+  (let [vars         (into #{} (filter shape/binding-var?) vars)
         _            (check-free-subset (bound-vars context) vars branches)
         join-context (limit-context context vars)]
     (into []
@@ -891,7 +840,7 @@
   ([context clause]
    (-resolve-clause context clause clause))
   ([context clause orig-clause]
-   (condp looks-like? clause
+   (condp shape/looks-like? clause
      [[symbol? '*]]
      (do
        (check-bound (bound-vars context) (clause-vars clause) clause)
@@ -912,7 +861,7 @@
        (check-bound (bound-vars context) (clause-vars clause) clause)
        (bind-by-fn context clause))
 
-     [qu/source? '*]
+     [shape/source? '*]
      (let [[source-sym & rest] clause]
        (binding [qu/*implicit-source* (get (:sources context) source-sym)]
          (-resolve-clause context rest clause)))
@@ -933,7 +882,7 @@
      '[or-join [[*] *] *]
      (let [[_ [req-vars & vars] & branches] clause
 
-           req-vars (into #{} (filter qu/binding-var?)
+           req-vars (into #{} (filter shape/binding-var?)
                           req-vars)
            bound    (bound-vars context)]
        (check-bound bound req-vars orig-clause)
@@ -953,7 +902,7 @@
      '[not *]
      (let [[_ & clauses] clause
            bound         (bound-vars context)
-           negation-vars (qu/collect-vars clauses)
+           negation-vars (shape/collect-vars clauses)
            _             (when (empty? (u/intersection bound negation-vars))
                            (raise "Insufficient bindings: none of "
                                   negation-vars " is bound in " orig-clause
@@ -975,7 +924,7 @@
      '[not-join [*] *]
      (let [[_ vars & clauses] clause
            vars               (into []
-                                    (comp (filter qu/binding-var?) (distinct))
+                                    (comp (filter shape/binding-var?) (distinct))
                                     vars)
            var-set            (set vars)
            bound              (bound-vars context)
@@ -1018,7 +967,7 @@
                 (zipmap (mapcat #(keys (:attrs %)) (:rels context)) (range))
                 (FastList.))])
       (if (qu/rule? context clause)
-        (if (qu/source? (first clause))
+        (if (shape/source? (first clause))
           (binding [qu/*implicit-source* (get (:sources context) (first clause))]
             (resolve-clause context (next clause)))
           (update context :rels collapse-rels (solve-rule context clause)))

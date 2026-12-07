@@ -17,11 +17,8 @@
    [datalevin.interface :as i]
    [datalevin.lmdb :as lmdb]
    [datalevin.parser :as dp]
-   [datalevin.query-util :as qu]
-   [datalevin.query.optimizer.existence :as existence]
+   [datalevin.query.shape :as shape]
    [datalevin.query.optimizer.early-witness :as early-witness]
-   [datalevin.query.optimizer.rewrite
-    :refer [get-not-join-source get-not-join-vars]]
    [datalevin.query.plan :as qplan :refer [find-index]])
   (:import [datalevin.storage Store]))
 
@@ -31,12 +28,12 @@
     (set (dp/find-vars (:qfind parsed-q)))
     (set (map :symbol (:qwith parsed-q)))
     (into #{} (mapcat (comp keys :attrs)) rels)
-    (qu/collect-vars late-clauses)
-    (qu/collect-vars optimizable-not-joins)
+    (shape/collect-vars late-clauses)
+    (shape/collect-vars optimizable-not-joins)
     (reduce-kv (fn [vars other-src nodes]
                  (if (= src other-src)
                    vars
-                   (into vars (qu/collect-vars nodes))))
+                   (into vars (shape/collect-vars nodes))))
                #{} graph)))
 
 (defn- component-binds-vars?
@@ -77,9 +74,9 @@
   (let [[planned late]
         (reduce
           (fn [[plans late] clause]
-            (let [vars (qu/collect-vars clause)
+            (let [vars (shape/collect-vars clause)
                   sites
-                  (when (existence/simple-predicate? clause)
+                  (when (shape/scalar-comparison-predicate? clause)
                     (for [[src components] plans
                           [i component]    (map-indexed vector components)
                           :when
@@ -109,7 +106,7 @@
         (mapv
           (fn [clause]
             (qplan/->NotJoinStep
-              clause (get-not-join-vars clause) sources rules
+              clause (shape/not-join-vars clause) sources rules
               (:out previous) (:out previous) (:cols previous)
               (:strata previous) (:seen-or-joins previous)))
           clauses)]
@@ -128,8 +125,8 @@
           [groups unlinked]
           (reduce
             (fn [[groups u] clause]
-              (let [src        (get-not-join-source clause)
-                    vars       (get-not-join-vars clause)
+              (let [src        (shape/clause-source clause '$)
+                    vars       (shape/not-join-vars clause)
                     components (get plan' src)]
                 (if (and (seq vars) (seq components))
                   (let [idxs (keep-indexed
@@ -169,7 +166,7 @@
               :merge           (cons (:index step) (map (comp :fidx second)
                                                         (:attrs-v step)))
               :tuple-predicate (map #(find-index % cols)
-                                    (qu/collect-vars (:clause step)))))
+                                    (shape/collect-vars (:clause step)))))
           steps)))
 
 (defn- filtered-link-steps?
@@ -190,8 +187,8 @@
     (if (and input (filtered-link-steps? steps)
              (> (long (:size tail)) (long (:size previous))))
       (let [cols  (:cols input)
-            added (set/difference (qu/collect-vars (:cols (peek steps)))
-                                  (qu/collect-vars cols))]
+            added (set/difference (shape/collect-vars (:cols (peek steps)))
+                                  (shape/collect-vars cols))]
         (if (some required added)
           plans
           (let [step (assoc (qplan/->SemiJoinStep

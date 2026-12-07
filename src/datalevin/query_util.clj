@@ -11,6 +11,7 @@
   "Some utility functions for Datalog query processing"
   (:require
    [clojure.string :as str]
+   [datalevin.query.shape :as shape]
    [datalevin.util :as u :refer [cond+ raise]])
   (:import
    [java.util List]
@@ -28,13 +29,18 @@
   [attrs1 attrs2]
   (u/intersection (set (keys attrs1)) (set (keys attrs2))))
 
-(defn source? [sym] (and (symbol? sym) (= \$ (first (name sym)))))
-
-(defn free-var? [sym] (and (symbol? sym) (= \? (first (name sym)))))
-
-(defn placeholder?
-  [sym]
-  (and (symbol? sym) (str/starts-with? (name sym) "?placeholder")))
+;; Raw form helpers also remain available here to existing callers.
+(def source? shape/source?)
+(def free-var? shape/free-var?)
+(def placeholder? shape/placeholder?)
+(def binding-var? shape/binding-var?)
+(def lookup-ref? shape/lookup-ref?)
+(def clause-head shape/clause-head)
+(def clause-args shape/clause-args)
+(def quoted-form? shape/quoted-form?)
+(def collect-vars shape/collect-vars)
+(def collect-fn-arg-vars shape/collect-fn-arg-vars)
+(def call-vars shape/call-vars)
 
 (defn placeholder-sym
   [sym]
@@ -43,8 +49,6 @@
                  (str/replace "/" "_")
                  (#(if (str/starts-with? % "?") (subs % 1) %)))]
     (symbol (str "?placeholder__" base))))
-
-(defn binding-var? [sym] (and (free-var? sym) (not (placeholder? sym))))
 
 (defn get-v
   [pattern]
@@ -61,24 +65,7 @@
   [pattern]
   (mapv (fn [el] (if (= el '_) (gensym "?blank") el)) pattern))
 
-(defn lookup-ref? [x]
-  (and (vector? x)
-       (= 2 (count x))
-       (keyword? (first x))))
-
 (def rule-head #{'_ 'or 'or-join 'and 'not 'not-join})
-
-(defn clause-head
-  [clause]
-  (if (source? (first clause))
-    (second clause)
-    (first clause)))
-
-(defn clause-args
-  [clause]
-  (if (source? (first clause))
-    (nnext clause)
-    (rest clause)))
 
 (defn rule?
   [context clause]
@@ -86,12 +73,12 @@
     (not (sequential? clause))
     false
 
-    :let [head (clause-head clause)]
+    :let [head (shape/clause-head clause)]
 
     (not (symbol? head))
     false
 
-    (free-var? head)
+    (shape/free-var? head)
     false
 
     (contains? rule-head head)
@@ -102,55 +89,6 @@
            {:error :query/where :form clause})
 
     :else true))
-
-(defn quoted-form? [form]
-  (and (seq? form)
-       (symbol? (first form))
-       (#{'quote 'clojure.core/quote} (first form))
-       (= 2 (count form))))
-
-(defn collect-vars [clause]
-  (let [vars (volatile! #{})]
-    (letfn [(walk [form]
-              (cond
-                (quoted-form? form) nil
-                (binding-var? form) (vswap! vars conj form)
-                (map? form)         (doseq [[k v] form] (walk k) (walk v))
-                (coll? form)        (doseq [x form] (walk x))
-                :else               nil))]
-      (walk clause)
-      @vars)))
-
-(defn collect-fn-arg-vars
-  "Collect variables that a query function call reads from its arguments.
-   Collection literals are constants in the query grammar, even when they
-   contain symbols such as ?x. Lists are the exception because the executor
-   treats them as nested function calls."
-  [args]
-  (let [vars (volatile! #{})]
-    (letfn [(walk [arg]
-              (cond
-                (binding-var? arg)
-                (vswap! vars conj arg)
-
-                (list? arg)
-                (do
-                  (when (binding-var? (first arg))
-                    (vswap! vars conj (first arg)))
-                  (doseq [nested-arg (next arg)]
-                    (walk nested-arg)))
-
-                :else nil))]
-      (doseq [arg args]
-        (walk arg))
-      @vars)))
-
-(defn call-vars
-  "Variables a function-call form needs from its arguments, including the
-   function binding when it is a variable."
-  [[f & args]]
-  (cond-> (collect-fn-arg-vars args)
-    (binding-var? f) (conj f)))
 
 (defn ordering-terms
   "Normalize an ordering specification into a vector of term vectors."

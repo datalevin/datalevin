@@ -23,7 +23,7 @@
    [datalevin.interface :as i :refer [dir kv-info last-modified opts schema]]
    [datalevin.lmdb :as l]
    [datalevin.native-value :as nv]
-   [datalevin.query-util :as qu]
+   [datalevin.query.shape :as shape]
    [datalevin.remote-cache :as remote-cache]
    [datalevin.storage :as s]
    [datalevin.udf :as udf])
@@ -445,7 +445,7 @@
                 (if (and (vector? vt)
                          (some #{:db.type/long :db.type/ref
                                  :db.type/double :db.type/float} vt)
-                         (not (qu/lookup-ref? value)))
+                         (not (shape/lookup-ref? value)))
                   nil value))]
           (if (identical? value normalized)
             key

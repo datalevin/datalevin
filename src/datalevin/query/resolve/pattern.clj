@@ -16,7 +16,7 @@
    [datalevin.db :as db]
    [datalevin.index :as index]
    [datalevin.inline :refer [assoc]]
-   [datalevin.query-util :as qu]
+   [datalevin.query.shape :as shape]
    [datalevin.query.predicate :as qpred]
    [datalevin.query.resolve.context :refer [rel-with-attr]]
    [datalevin.relation :as r]
@@ -29,7 +29,7 @@
    [org.eclipse.collections.impl.list.mutable FastList]))
 
 (defn substitute-constant [context pattern-el]
-  (when (qu/binding-var? pattern-el)
+  (when (shape/binding-var? pattern-el)
     (when-some [rel (rel-with-attr context pattern-el)]
       (let [tuples (:tuples rel)]
         (when-some [tuple (first tuples)]
@@ -41,7 +41,7 @@
 
 (defn substitute-constants [context pattern]
   (mapv (fn [pattern-el]
-          (if (qu/binding-var? pattern-el)
+          (if (shape/binding-var? pattern-el)
             (let [substituted (substitute-constant context pattern-el)]
               (if (nil? substituted) pattern-el substituted))
             pattern-el))
@@ -65,7 +65,7 @@
    Returns nil if not bound, or a set of values if bound to multiple values.
    Uses :rels-bound-cache volatile for lazy caching within a clause resolution."
   [context var]
-  (when (qu/binding-var? var)
+  (when (shape/binding-var? var)
     (if-some [cache (:rels-bound-cache context)]
       (let [cached @cache]
         (if (contains? cached var)
@@ -80,13 +80,13 @@
 (defn resolve-pattern-lookup-refs [source pattern]
   (if (db/-searchable? source)
     (let [[e a v] pattern
-          e'      (if (or (qu/lookup-ref? e) (keyword? e))
+          e'      (if (or (shape/lookup-ref? e) (keyword? e))
                     (db/entid-strict source e)
                     e)
           v'      (if (and v
                            (keyword? a)
                            (db/ref? source a)
-                           (or (qu/lookup-ref? v) (keyword? v)))
+                           (or (shape/lookup-ref? v) (keyword? v)))
                     (db/entid-strict source v)
                     v)]
       (subvec [e' a v'] 0 (count pattern)))
@@ -100,7 +100,7 @@
             (when-not (neg? (long e))
               [e e])
 
-            (or (qu/lookup-ref? e) (keyword? e))
+            (or (shape/lookup-ref? e) (keyword? e))
             (when-let [eid (db/entid db e)]
               [e eid])
 
@@ -157,8 +157,8 @@
   [db pattern entity-pairs v-is-var?]
   (let [[_ a v]          pattern
         a'               (if (keyword? a) a nil)
-        v'               (if (or (qu/free-var? v) (= v '_)) nil v)
-        existence-only?  (or (= v '_) (qu/placeholder? v))
+        v'               (if (or (shape/free-var? v) (= v '_)) nil v)
+        existence-only?  (or (= v '_) (shape/placeholder? v))
         acc              (FastList.)]
     (cond
       existence-only?
@@ -255,7 +255,7 @@
         acc       (FastList.)]
     (doseq [v value-set]
       (when-some [v' (if (and ref-attr?
-                              (or (qu/lookup-ref? v) (keyword? v)))
+                              (or (shape/lookup-ref? v) (keyword? v)))
                        (db/entid db v)
                        v)]
         (if (and native? (exact-index-key? value-type v'))
@@ -275,7 +275,7 @@
   (let [ref-attr? (and (keyword? attr) (db/ref? db attr))]
     (keep (fn [value]
             (if ref-attr?
-              (when-some [resolved (if (or (qu/lookup-ref? value)
+              (when-some [resolved (if (or (shape/lookup-ref? value)
                                            (keyword? value))
                                      (db/entid db value)
                                      value)]
@@ -438,7 +438,7 @@
                    database (substitute-constants context pattern))
         entity   (first pattern)
         entities (or entity-values
-                     (when-not (or (qu/free-var? entity) (= entity '_))
+                     (when-not (or (shape/free-var? entity) (= entity '_))
                        [entity]))
         datoms   (if entities
                    (for [[entity eid] (resolve-entity-pairs database entities)
@@ -448,7 +448,7 @@
                          (db/-search
                            database
                            (mapv
-                             #(when-not (or (qu/free-var? %)
+                             #(when-not (or (shape/free-var? %)
                                             (= % '_)) %)
                              (if (QueryKey/containsBytes (nth pattern 2 nil))
                                (assoc pattern 2 '_)
@@ -500,7 +500,7 @@
                          [(if (some? original) original (:e datom))
                           (:a datom) value]))))))
     (r/relation! (into {}
-                       (keep-indexed #(when (qu/binding-var? %2) [%2 %1]))
+                       (keep-indexed #(when (shape/binding-var? %2) [%2 %1]))
                        pattern)
                  rows)))
 
@@ -511,16 +511,16 @@
                          (->> pattern
                               (substitute-constants context)
                               (resolve-pattern-lookup-refs db)
-                              (mapv #(if (or (qu/free-var? %) (= % '_))
+                              (mapv #(if (or (shape/free-var? %) (= % '_))
                                        nil
                                        %))))
-        bound-value    (when (qu/binding-var? v)
+        bound-value    (when (shape/binding-var? v)
                          (substitute-constant context v))
         scan-count     (delay (long (db/-count db @search-pattern)))
-        entity-values  (when (and (qu/binding-var? e) (keyword? a))
+        entity-values  (when (and (shape/binding-var? e) (keyword? a))
                          (bound-values context e))
-        value-values   (when (and (qu/binding-var? e)
-                                  (qu/binding-var? v)
+        value-values   (when (and (shape/binding-var? e)
+                                  (shape/binding-var? v)
                                   (not= e v)
                                   (keyword? a))
                          (bound-values context v))
@@ -531,7 +531,7 @@
         ;; lookup could turn them into an unrestricted scan.
         _ (when (and (nil? entity-values)
                      (nil? (first @search-pattern)))
-            (if (qu/binding-var? a)
+            (if (shape/binding-var? a)
               (when-let [rel (rel-with-attr context a)]
                 (doseq [tuple (:tuples rel)]
                   (vld/validate-indexed-attr
@@ -571,10 +571,10 @@
             entity-pairs     (vec (resolve-entity-pairs db entity-values))
             v-resolved       (nth resolved-pattern 2 nil)
             v-is-var?        (and (or (nil? v-resolved)
-                                      (qu/free-var? v-resolved)
+                                      (shape/free-var? v-resolved)
                                       (= v-resolved '_))
-                                  (not (qu/placeholder? v-resolved)))
-            attrs            (if (and (qu/binding-var? v) (not= v e))
+                                  (not (shape/placeholder? v-resolved)))
+            attrs            (if (and (shape/binding-var? v) (not= v e))
                                {e 0, v 1}
                                {e 0})]
         (r/relation! attrs
@@ -582,7 +582,7 @@
                        db resolved-pattern entity-pairs v-is-var?)))
 
       use-value-multi?
-      (let [e-is-var? (qu/binding-var? e)
+      (let [e-is-var? (shape/binding-var? e)
             attrs     (if e-is-var?
                         {e 0, v 1}
                         {v 0})]
@@ -596,7 +596,7 @@
                            i    (volatile! 0)]
                        (mapv (fn [p sp]
                                (when (nil? sp)
-                                 (when (qu/binding-var? p)
+                                 (when (shape/binding-var? p)
                                    (vswap! idxs assoc p @i))
                                  (vswap! i u/long-inc)))
                              pattern search-pattern)
@@ -618,8 +618,8 @@
   [context db pattern]
   (let [[e a v]        pattern
         presence-only? (and (= 3 (count pattern))
-                            (or (= v '_) (qu/placeholder? v)))
-        rel            (when (qu/binding-var? e) (rel-with-attr context e))
+                            (or (= v '_) (shape/placeholder? v)))
+        rel            (when (shape/binding-var? e) (rel-with-attr context e))
         ^List tuples   (when (and presence-only?
                                   rel
                                   (keyword? a)
@@ -650,7 +650,7 @@
               p (nth pattern i)]
           (cond
             (= p '_) (recur (unchecked-inc i))
-            (qu/free-var? p)
+            (shape/free-var? p)
             (let [first-idx (.indexOf ^List pattern p)]
               (if (or (= first-idx i)
                       (QueryKey/equiv t (nth tuple first-idx)))
@@ -663,7 +663,7 @@
 (defn lookup-pattern-coll
   [coll pattern]
   (r/relation! (into {}
-                     (filter (fn [[s _]] (qu/binding-var? s)))
+                     (filter (fn [[s _]] (shape/binding-var? s)))
                      (map vector pattern (range)))
                (u/map-fl to-array
                          (filterv #(matches-pattern? pattern %) coll))))
@@ -715,7 +715,7 @@
   [source pattern]
   (let [[e a v] pattern]
     (cond-> #{}
-      (qu/binding-var? e)   (conj e)
-      (and (qu/binding-var? v)
-           (not (qu/binding-var? a))
+      (shape/binding-var? e)   (conj e)
+      (and (shape/binding-var? v)
+           (not (shape/binding-var? a))
            (db/ref? source a)) (conj v))))

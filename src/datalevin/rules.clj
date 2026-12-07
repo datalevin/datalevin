@@ -17,14 +17,14 @@
    [datalevin.db :as db]
    [datalevin.join :as j]
    [datalevin.parser :as dp]
+   [datalevin.query.shape :as shape]
    [datalevin.query-util :as qu]
    [datalevin.relation :as r]
    [datalevin.rules.clause
     :as clause
     :refer [bound-arg-indices clause-bound-vars clause-required-vars
             context-bound-vars ensure-src ensure-src-where external-rule-heads
-            recursive-branch? rename-rule rule-args rule-call? rule-head
-            source stable-head-idxs]]
+            recursive-branch? rename-rule rule-call? stable-head-idxs]]
    [datalevin.rules.eav :refer [eval-linear-eav-branch-with-dedup]]
    [datalevin.rules.fixed-point :as fixed-point]
    [datalevin.rules.eav-specialize
@@ -196,9 +196,9 @@
 
 (defn- solve-rule-call-relation
   [context clause resolve-fn]
-  (let [src  (source clause)
-        head (rule-head clause)
-        args (rule-args clause)]
+  (let [src  (shape/clause-source clause)
+        head (shape/clause-head clause)
+        args (shape/clause-args clause)]
     (if src
       (binding [qu/*implicit-source* (get (:sources context) src)]
         (solve-stratified context head args resolve-fn))
@@ -674,7 +674,7 @@
 
         (doseq [clause clauses]
           (when (sequential? clause)
-            (let [c-head (rule-head clause)]
+            (let [c-head (shape/clause-head clause)]
               (when (scc-rules c-head)
                 (let [args (rest clause)]
                   (doseq [[idx arg] (map-indexed vector args)]
@@ -748,7 +748,7 @@
         (reduce
           (fn [g clause]
             (if (sequential? clause)
-              (let [c-head (rule-head clause)]
+              (let [c-head (shape/clause-head clause)]
                 (if (scc-set c-head)
                   (update g c-head (fnil conj [])
                           {:target r-head
@@ -866,7 +866,7 @@
         constant-indices (into #{}
                                (keep-indexed
                                  (fn [idx arg]
-                                   (when (not (qu/free-var? arg))
+                                   (when (not (shape/free-var? arg))
                                      idx)))
                                args)
         stable-const-indices (set/intersection stable-indices
@@ -885,7 +885,7 @@
         ;; warm start: only when a single outer relation already covers
         ;; all head vars
         warm-start
-        (when (and stratum-recursive? (every? qu/free-var? args))
+        (when (and stratum-recursive? (every? shape/free-var? args))
           (when-let [rel (some #(when (every? (set entry-renamed-head)
                                               (keys (:attrs %)))
                                   %)
@@ -896,7 +896,7 @@
           (fn [rels idx]
             (let [hv  (nth entry-renamed-head idx)
                   arg (nth args idx)]
-              (if (qu/free-var? arg)
+              (if (shape/free-var? arg)
                 ;; Bind to Outer Context Var
                 ;; Filter and extract index in single pass to avoid
                 ;; repeated (:attrs rel) lookups
@@ -954,7 +954,7 @@
                                (reduce
                                  (fn [acc clause]
                                    (if (sequential? clause)
-                                     (let [head (rule-head clause)]
+                                     (let [head (shape/clause-head clause)]
                                        (if (stratum-set head)
                                          (conj acc head)
                                          acc))
@@ -1085,7 +1085,7 @@
                 ;; values). If so, skip precomputation - filtering will be more
                 ;; efficient.
                 has-bound-args?    (some (fn [arg]
-                                           (or (not (qu/free-var? arg))
+                                           (or (not (shape/free-var? arg))
                                                (some #(contains? (:attrs %) arg)
                                                      (:rels context))))
                                          args)
@@ -1199,7 +1199,7 @@
       (when (pos? n)
         (let [bound (context-bound-vars context)
               missing (into #{} (filter #(or (= '_ %)
-                                             (and (qu/free-var? %) (not (bound %)))))
+                                             (and (shape/free-var? %) (not (bound %)))))
                             (take n args))]
           (when (seq missing)
             (raise "Insufficient bindings: " missing " must be bound in "
@@ -1291,11 +1291,11 @@
     (or (< 1 (count branches))
         (some
           (fn [[head-clause & body-clauses]]
-            (let [head-vars (into #{} (filter qu/free-var?)
-                                  (rule-args head-clause))
+            (let [head-vars (into #{} (filter shape/free-var?)
+                                  (shape/clause-args head-clause))
                   body-vars (into
                               #{}
-                              (mapcat #(u/walk-collect % qu/free-var?))
+                              (mapcat #(u/walk-collect % shape/free-var?))
                               body-clauses)]
               (not (set/subset? body-vars head-vars))))
           branches))))
@@ -1320,7 +1320,7 @@
                   mapping      (zipmap head-vars args)
                   body-vars    (into
                                  #{}
-                                 (mapcat #(u/walk-collect % qu/free-var?))
+                                 (mapcat #(u/walk-collect % shape/free-var?))
                                  body-clauses)
                   head-var-set (set head-vars)
                   full-map     (reduce
@@ -1336,7 +1336,7 @@
           branches)]
     (if (= 1 (count expanded))
       (first expanded)
-      (let [join-vars (filterv qu/free-var? args)]
+      (let [join-vars (filterv shape/free-var? args)]
         [(apply list 'or-join join-vars
                 (mapv (fn [ex]
                         (if (and (seq ex) (nil? (next ex)))
@@ -1352,9 +1352,9 @@
   [{:keys [rules rules-deps] :as context} clause]
   (when (and (seq rules) (rule-call? context clause))
     (let [deps (or rules-deps (dependency-graph rules))
-          src  (source clause)
-          head (rule-head clause)
-          args (rule-args clause)]
+          src  (shape/clause-source clause)
+          head (shape/clause-head clause)
+          args (shape/clause-args clause)]
       (when-not (recursive? deps head)
         (expand-rule context rules deps src head args)))))
 
@@ -1367,9 +1367,9 @@
     (mapcat
       (fn [clause]
         (cond+
-          :let [src  (source clause)
-                head (rule-head clause)
-                args (rule-args clause)]
+          :let [src  (shape/clause-source clause)
+                head (shape/clause-head clause)
+                args (shape/clause-args clause)]
 
           ;; Non-recursive rule call
           (and (rule-call? context clause)
@@ -1425,7 +1425,7 @@
           (let [[vars & sub-clauses] args]
             [(ensure-src
                src
-               (apply list 'not-join (filterv qu/free-var? vars)
+               (apply list 'not-join (filterv shape/free-var? vars)
                       (expand-clauses context rules deps sub-clauses
                                       nested-rule?)))])
 
@@ -1434,7 +1434,7 @@
           (let [[_ vars & sub-clauses] head]
             [(ensure-src
                src
-               (apply list 'not-join (filterv qu/free-var? vars)
+               (apply list 'not-join (filterv shape/free-var? vars)
                       (expand-clauses context rules deps sub-clauses
                                       nested-rule?)))])
 

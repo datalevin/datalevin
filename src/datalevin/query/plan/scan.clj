@@ -113,7 +113,8 @@
       db input-cols cols source)
     (if (seq input-cols)
       (read-correlated-all
-        path demand bounds work db input-cols access-cols cols source observe-batch)
+        path demand bounds work db input-cols access-cols cols source
+        observe-batch)
       (read-access-all path demand bounds work db observe-batch))))
 
 (defn- known-entity-clause-present?
@@ -191,9 +192,9 @@
   "Build the reference domain and project candidates under one read snapshot.
   Return nil when the conventional joins should run."
   [db ^List input {:keys [key aids index revision]} make-predicate]
-  (let [n (.size input)
+  (let [n            (.size input)
         ^Store store (:store db)
-        lmdb (.-lmdb store)]
+        lmdb         (.-lmdb store)]
     (when (and (<= (long c/hash-join-min-input-size) n)
                (not (lmdb/writing? lmdb))
                (not (db/pending-tx-cache? db)))
@@ -203,27 +204,33 @@
                      (< (long (i/list-count lmdb c/ave key :avg)) n))
             (let [domain  (b/bitmap64)
                   visited (long-array 1)
-                  _       (i/visit-list-key-range
-                            lmdb c/ave
-                            (fn [entry]
-                              (let [n (aget visited 0)]
-                                (when (zero? (bit-and n 4095)) (parallel/check!))
-                                (aset visited 0 (unchecked-inc n)))
-                              (b/bitmap64-add domain (.getLong ^ByteBuffer (lmdb/v entry) 0)))
-                            [:closed key key] :avg :id true)
+
+                  _ (i/visit-list-key-range
+                      lmdb c/ave
+                      (fn [entry]
+                        (let [n (aget visited 0)]
+                          (when (zero? (bit-and n 4095)) (parallel/check!))
+                          (aset visited 0 (unchecked-inc n)))
+                        (b/bitmap64-add
+                          domain (.getLong ^ByteBuffer (lmdb/v entry) 0)))
+                      [:closed key key] :avg :id true)
+
                   member? #(b/bitmap64-contains? domain (long %))
-                  run     #(storage-scan/filter-projected-reference
-                             lmdb % index aids member? (make-predicate) parallel/check!)
+                  run
+                  #(storage-scan/filter-projected-reference
+                     lmdb % index aids member? (make-predicate) parallel/check!)
                   workers (partition/partition-participant-count n)
                   ranges  (min n (* 8 workers))
-                  results (when (< 1 workers)
-                            (parallel/map-read
-                              lmdb (parallel/snapshot-id rtx) run
-                              (mapv (fn [i]
-                                      (.subList input
-                                                (int (quot (* (long i) n) ranges))
-                                                (int (quot (* (inc (long i)) n) ranges))))
-                                    (range ranges))))]
+                  results
+                  (when (< 1 workers)
+                    (parallel/map-read
+                      lmdb (parallel/snapshot-id rtx) run
+                      (mapv
+                        (fn [i]
+                          (.subList input
+                                    (int (quot (* (long i) n) ranges))
+                                    (int (quot (* (inc (long i)) n) ranges))))
+                        (range ranges))))]
               (if (and (seq results) (every? some? results))
                 (let [out (FastList.)]
                   (doseq [^List rows results] (.addAll out rows))

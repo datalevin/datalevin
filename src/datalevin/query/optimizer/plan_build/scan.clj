@@ -15,7 +15,7 @@
    [datalevin.interface :as i]
    [datalevin.lmdb :as l]
    [datalevin.pipe :as pipe]
-   [datalevin.query-util :as qu]
+   [datalevin.query.shape :as shape]
    [datalevin.query.optimizer.estimates :refer [estimate-round]]
    [datalevin.query.optimizer.plan-cost
     :refer [estimate-base-cost estimate-base-size estimate-scan-v-cost
@@ -131,8 +131,8 @@
 (defn- predicate-only-clause?
   [materialized-vars {:keys [var pred range]}]
   (and (some? materialized-vars)
-       (qu/binding-var? var)
-       (not (qu/placeholder? var))
+       (shape/binding-var? var)
+       (not (shape/placeholder? var))
        (not (contains? materialized-vars var))
        (or pred range)))
 
@@ -324,7 +324,7 @@
         scalar-schema (when (and single? db) (db/-schema db))
         know-e?       (int? e)
         no-var?       (or (not var)
-                          (qu/placeholder? var)
+                          (shape/placeholder? var)
                           (and (not know-e?)
                                (scan-local-scalar?
                                  scalar-schema materialized-vars clause)))
@@ -378,7 +378,7 @@
               skips   (mapv
                         (fn [v clause]
                           (or (= v '_)
-                              (qu/placeholder? v)
+                              (shape/placeholder? v)
                               (scan-local-scalar?
                                 scalar-schema materialized-vars clause)))
                         vars all)

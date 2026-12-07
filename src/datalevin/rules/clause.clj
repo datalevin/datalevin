@@ -12,23 +12,10 @@
   (:require
    [clojure.walk :as walk]
    [datalevin.parser :as dp]
+   [datalevin.query.shape :as shape]
    [datalevin.query-util :as qu])
   (:import
    [java.util List HashSet]))
-
-(defn rule-head
-  [clause]
-  (if (qu/source? (first clause))
-    (second clause)
-    (first clause)))
-
-(defn rule-args
-  [clause]
-  (if (qu/source? (first clause))
-    (nnext clause)
-    (rest clause)))
-
-(defn source [clause] (let [src (first clause)] (when (qu/source? src) src)))
 
 (defn ensure-src
   [src clause]
@@ -59,7 +46,7 @@
   (let [mapping (volatile! {})]
     (walk/postwalk
       (fn [x]
-        (if (qu/free-var? x)
+        (if (shape/free-var? x)
           (if-let [n (@mapping x)]
             n
             (let [n (gensym (name x))]
@@ -71,9 +58,9 @@
 (defn rule-call?
   [context clause]
   (when (sequential? clause)
-    (let [head (rule-head clause)]
+    (let [head (shape/clause-head clause)]
       (and (symbol? head)
-           (not (qu/free-var? head))
+           (not (shape/free-var? head))
            (not (qu/rule-head head))
            ((:rules context) head)))))
 
@@ -85,9 +72,9 @@
 (defn required-rule-vars
   "Required call arguments that must be supplied by the surrounding context."
   [context clause]
-  (into #{} (filter qu/free-var?)
-        (take (required-count (get (:rules context) (rule-head clause)))
-              (rule-args clause))))
+  (into #{} (filter shape/free-var?)
+        (take (required-count (get (:rules context) (shape/clause-head clause)))
+              (shape/clause-args clause))))
 
 (defn clause-required-vars
   "Vars that must be bound before evaluating a clause."
@@ -99,8 +86,7 @@
 
     ;; or-join: only the binding vector vars that appear in input positions
     ;; are required, not all internal vars
-    (and (sequential? clause)
-         (not (vector? clause))
+    (and (shape/list-clause? clause)
          (= 'or-join (first clause)))
     (let [[_ binding-vars & branches] clause]
       ;; For or-join, we need the first binding var(s) that will be used
@@ -109,7 +95,7 @@
       (into #{}
             (filter
               (fn [v]
-                (and (qu/free-var? v)
+                (and (shape/free-var? v)
                      ;; Check if this var appears in E position in any branch
                      (some (fn [branch]
                              (let [clauses (if (and (seq? branch)
@@ -122,14 +108,13 @@
             binding-vars))
 
     ;; predicate style list, but not a rule call
-    (and (sequential? clause)
-         (not (vector? clause))
+    (and (shape/list-clause? clause)
          (not (rule-call? context clause)))
-    (into #{} (filter qu/free-var?) (flatten clause))
+    (into #{} (filter shape/free-var?) (flatten clause))
 
     ;; function binding clause: [(f ?in ...) ?out]
-    (and (vector? clause) (sequential? (first clause)))
-    (into #{} (filter qu/free-var?) (rest (first clause)))
+    (shape/call-clause? clause)
+    (into #{} (filter shape/free-var?) (rest (first clause)))
 
     :else #{}))
 
@@ -138,32 +123,29 @@
   [clause context]
   (cond
     ;; or-join: only the binding vector vars become bound, not internal vars
-    (and (sequential? clause)
-         (not (vector? clause))
+    (and (shape/list-clause? clause)
          (= 'or-join (first clause)))
     (let [[_ binding-vars & _] clause]
-      (into #{} (filter qu/free-var?) binding-vars))
+      (into #{} (filter shape/free-var?) binding-vars))
 
-    (and (sequential? clause)
-         (not (vector? clause)))
+    (shape/list-clause? clause)
     (if (rule-call? context clause)
-      (into #{} (filter qu/free-var?) (rest clause))
-      (into #{} (filter qu/free-var?) clause))
+      (into #{} (filter shape/free-var?) (rest clause))
+      (into #{} (filter shape/free-var?) clause))
 
     (vector? clause)
-    (into #{} (filter qu/free-var?) (flatten clause))
+    (into #{} (filter shape/free-var?) (flatten clause))
 
     :else #{}))
 
 (defn clause-free-vars
   [clause]
-  (if (and (sequential? clause)
-           (not (vector? clause))
+  (if (and (shape/list-clause? clause)
            (= 'or-join (first clause)))
     ;; For or-join, only consider binding vector vars for reordering purposes
     (let [[_ binding-vars & _] clause]
-      (into #{} (filter qu/free-var?) binding-vars))
-    (into #{} (filter qu/free-var?) (flatten clause))))
+      (into #{} (filter shape/free-var?) binding-vars))
+    (into #{} (filter shape/free-var?) (flatten clause))))
 
 (defn context-bound-vars
   [context]
@@ -182,21 +164,12 @@
 
 (defn clause-source
   [clause context]
-  (let [src-sym (if (qu/source? (first clause))
-                  (first clause)
-                  '$)]
-    (get-in context [:sources src-sym])))
-
-(defn clause-pattern
-  [clause]
-  (if (qu/source? (first clause))
-    (subvec clause 1)
-    clause))
+  (get-in context [:sources (shape/clause-source clause '$)]))
 
 (defn clause->pattern
   [clause]
-  (mapv #(if (or (qu/free-var? %) (= % '_)) nil %)
-        (clause-pattern clause)))
+  (mapv #(if (or (shape/free-var? %) (= % '_)) nil %)
+        (shape/pattern-form clause)))
 
 (defn bound-arg-indices
   "Indices of args that are already bound (via outer context or constants)."
@@ -205,7 +178,7 @@
     (into #{}
           (keep-indexed (fn [idx arg]
                           (cond
-                            (not (qu/free-var? arg)) idx
+                            (not (shape/free-var? arg)) idx
                             (bound arg)              idx
                             :else                    nil)))
           args)))
@@ -216,7 +189,7 @@
     (some
       (fn [clause]
         (when (sequential? clause)
-          (scc (rule-head clause))))
+          (scc (shape/clause-head clause))))
       clauses)))
 
 (defn- rule-call-heads
@@ -224,7 +197,7 @@
   (into #{}
         (keep (fn [node]
                 (when (rule-call? rules-context node)
-                  (rule-head node))))
+                  (shape/clause-head node))))
         (tree-seq sequential? seq form)))
 
 (defn external-rule-heads
@@ -260,13 +233,13 @@
                             (and
                               (not-any? #(vector-binds-var? hv %) clauses)
                               (every? (fn [clause]
-                                        (let [args (rule-args clause)]
+                                        (let [args (shape/clause-args clause)]
                                           (= hv (nth args idx))))
                                       ;; recursive calls
                                       (filterv
                                         (fn [clause]
                                           (when (sequential? clause)
-                                            (stratum-set (rule-head clause))))
+                                            (stratum-set (shape/clause-head clause))))
                                         clauses)))))
                         branches)
                   idx)))

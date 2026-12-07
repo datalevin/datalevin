@@ -19,7 +19,7 @@
    [datalevin.query.plan :as p]
    [datalevin.query.plan.columns :as cols]
    [datalevin.query.plan.pipeline :as pipeline]
-   [datalevin.query-util :as qu]
+   [datalevin.query.shape :as shape]
    [datalevin.relation :as r]
    [datalevin.storage :as storage]
    [datalevin.util :as u])
@@ -130,7 +130,7 @@
                 (recur
                   site live
                   (if (and candidate?
-                           (every? qu/binding-var? variables)
+                           (every? shape/binding-var? variables)
                            (= indices (mapv (p/cols->attrs input) variables)))
                     (assoc out site {:site      site
                                      :indices   indices

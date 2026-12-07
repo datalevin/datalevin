@@ -14,10 +14,9 @@
    [datalevin.db :as db]
    [datalevin.interface :as i]
    [datalevin.parser :as dp]
-   [datalevin.query-util :as qu]
+   [datalevin.query.shape :as shape]
    [datalevin.query.optimizer.estimates
     :refer [estimate-hash-join-cost estimate-link-cost estimate-round]]
-   [datalevin.query.optimizer.existence :as existence]
    [datalevin.query.optimizer.plan-cost :refer [estimate-scan-v-cost]]
    [datalevin.query.plan :as qplan :refer [find-index]]
    [datalevin.query.plan.columns :refer [column-var]]
@@ -47,7 +46,7 @@
        (every?
          #(or (instance? Pattern %)
               (and (instance? Predicate %)
-                   (existence/simple-predicate? (dp/source %))))
+                   (shape/scalar-comparison-predicate? (dp/source %))))
          qwhere)))
 
 (defn- local-lookup?
@@ -72,7 +71,7 @@
       (let [[_ ref-opts]   (first (:attrs-v lookup))
             [_ check-opts] (first (:attrs-v check))
             key            (column-var (nth cols (:index link)))
-            locals         (qu/collect-vars (subvec (:cols check) width))]
+            locals         (shape/collect-vars (subvec (:cols check) width))]
         (when (and (some? key)
                    (not (:skip? ref-opts))
                    (:skip? check-opts)

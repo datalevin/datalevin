@@ -14,10 +14,9 @@
    [datalevin.db :as db]
    [datalevin.interface :as i]
    [datalevin.parser :as dp]
-   [datalevin.query-util :as qu]
+   [datalevin.query.shape :as shape]
    [datalevin.query.optimizer.estimates
     :refer [estimate-hash-join-cost estimate-link-cost incoming-link-counts]]
-   [datalevin.query.optimizer.existence :as existence]
    [datalevin.query.optimizer.existence-placement :as placement]
    [datalevin.query.optimizer.terminal-probe :as probe]
    [datalevin.query.optimizer.fanout-probe :as fanout]
@@ -115,12 +114,12 @@
   (let [clauses      (mapcat #(concat (:bound %) (:free %)) (vals nodes))
         occurrences (frequencies
                       (keep (fn [{:keys [var]}]
-                              (when (qu/binding-var? var) var))
+                              (when (shape/binding-var? var) var))
                             clauses))]
     (reduce-kv
       (fn [vars e {:keys [links]}]
-        (cond-> (into vars (qu/collect-vars links))
-          (qu/binding-var? e) (conj e)))
+        (cond-> (into vars (shape/collect-vars links))
+          (shape/binding-var? e) (conj e)))
       (into (set required-vars)
             (keep (fn [[var n]] (when (< 1 ^long n) var)))
             occurrences)
@@ -855,7 +854,7 @@
                    #(or (instance? datalevin.parser.Pattern %)
                         (instance? datalevin.parser.Not %)
                         (and (instance? datalevin.parser.Predicate %)
-                             (existence/simple-predicate? (dp/source %))))
+                             (shape/scalar-comparison-predicate? (dp/source %))))
                    (:qwhere parsed-q))]
     (if-not (and (= '$ src)
                  (empty? rels)

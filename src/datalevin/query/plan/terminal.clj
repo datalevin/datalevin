@@ -221,8 +221,9 @@
 
 (defn eav-composition
   [db steps ^List source terminal-symbols step-type]
-  (when-let [{:keys [input-attrs estimated-pairs] :as shape}
-             (terminal-composition-shape db steps source terminal-symbols step-type)]
+  (when-let [{:keys [input-attrs estimated-pairs]
+              :as   shape} (terminal-composition-shape
+                             db steps source terminal-symbols step-type)]
     (let [{:keys [relation scan-mode target-count target-tuples distinct-keys]}
           (composition-target db source shape)
           composed (j/dense-binary-composition
@@ -230,16 +231,16 @@
                      relation terminal-symbols)]
       (when composed
         (let [stats (::j/dense-composition (meta composed))]
-          {:relation composed
-           :operator :dense-eav-composition
-           :bitmap (:bitmap stats)
-           :target-scan scan-mode
-           :source-tuples (.size source)
-           :target-attribute-tuples target-count
-           :target-tuples target-tuples
-           :distinct-join-keys distinct-keys
+          {:relation                  composed
+           :operator                  :dense-eav-composition
+           :bitmap                    (:bitmap stats)
+           :target-scan               scan-mode
+           :source-tuples             (.size source)
+           :target-attribute-tuples   target-count
+           :target-tuples             target-tuples
+           :distinct-join-keys        distinct-keys
            :estimated-candidate-pairs estimated-pairs
-           :candidate-pairs (:candidate-pairs stats)
-           :anchor-count (:anchor-count stats)
-           :domain-size (:domain-size stats)
-           :memory-upper-bound (:memory-upper-bound stats)})))))
+           :candidate-pairs           (:candidate-pairs stats)
+           :anchor-count              (:anchor-count stats)
+           :domain-size               (:domain-size stats)
+           :memory-upper-bound        (:memory-upper-bound stats)})))))

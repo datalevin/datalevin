@@ -15,7 +15,7 @@
    [datalevin.constants :as c]
    [datalevin.parser]
    [datalevin.query.predicate :as qpred]
-   [datalevin.query-util :as qu]
+   [datalevin.query.shape :as shape]
    [datalevin.util :as u])
   (:import
    [java.nio.charset StandardCharsets]
@@ -27,8 +27,8 @@
   [form]
   (cond
     (instance? SrcVar form) true
-    (qu/quoted-form? form)  false
-    (qu/source? form)       true
+    (shape/quoted-form? form)  false
+    (shape/source? form)       true
     (map? form)             (some (fn [[k v]]
                                     (or (source-form? k)
                                         (source-form? v)))
@@ -404,7 +404,7 @@
 
 (defn- equality->range
   [m args]
-  (let [c (some #(when-not (qu/free-var? %) %) args)]
+  (let [c (some #(when-not (shape/free-var? %) %) args)]
     (add-range m [[:closed c] [:closed c]])))
 
 (defn ^:no-doc constant-predicate-ranges
@@ -469,7 +469,7 @@
         = (when (= 2 (count args))
             (let [[left right] args
                   value (cond (= left v) right (= right v) left)]
-              (when (and (some? value) (not (qu/free-var? value))
+              (when (and (some? value) (not (shape/free-var? value))
                          (not (coll? value)) (not (source-form? value)))
                 [value])))
         or (when (seq args)
@@ -578,10 +578,10 @@
       (case op
         = (when (= 2 (count args))
             (let [[left right] args
-                  [v value] (if (qu/binding-var? left)
+                  [v value] (if (shape/binding-var? left)
                               [left right] [right left])]
-              (when (and (qu/binding-var? v)
-                         (not (qu/free-var? value))
+              (when (and (shape/binding-var? v)
+                         (not (shape/free-var? value))
                          (not (coll? value))
                          (not (source-form? value)))
                 {v (list '= v value)})))
@@ -609,7 +609,7 @@
           (reduce
             (fn [acc term]
               (let [[op v x] (when (list? term) term)]
-                (if (and (qu/binding-var? v) (= 3 (count term)))
+                (if (and (shape/binding-var? v) (= 3 (count term)))
                   (case op
                     (>= <=) (if (or (int? x)
                                     (and (double? x) (Double/isFinite x)))
@@ -685,9 +685,9 @@
   (when (and (vector? form) (= 2 (count form)))
     (let [[call output] form]
       (when (and (list? call) (= 'subs (first call)) (= 4 (count call))
-                 (qu/binding-var? output))
+                 (shape/binding-var? output))
         (let [[_ input start end] call]
-          (when (and (= start 0) (qu/binding-var? input)
+          (when (and (= start 0) (shape/binding-var? input)
                      (list? end) (= 'min (first end)) (= 3 (count end)))
             (let [[_ a b] end
                   [n length] (if (int? a) [a b] [b a])]
@@ -806,10 +806,10 @@
         ;; Ignore the predicates just proved, while retaining all other uses,
         ;; including scoped clauses, find/with, inputs and function bindings.
         used?
-        (or (contains? (qu/collect-vars
+        (or (contains? (shape/collect-vars
                          [(dissoc parsed-q :qwhere :qorig-where)
                           (:rels context)]) output)
-            (some #(contains? (qu/collect-vars %) output)
+            (some #(contains? (shape/collect-vars %) output)
                   (remove (conj proven producer)
                           (:qorig-where parsed-q))))]
     (if (empty? proven)
@@ -832,12 +832,12 @@
             (when (and input (contains? bound input)
                        (not (contains? bound output)))
               (split-with #(and (seq? %) (#{'not 'not-join} (first %))
-                                (not (contains? (qu/collect-vars %) output)))
+                                (not (contains? (shape/collect-vars %) output)))
                           (next todo)))]
         (if (seq filters)
           (recur tail (conj bound output)
                  (conj (into result filters) clause))
-          (recur (next todo) (into bound (qu/collect-vars clause))
+          (recur (next todo) (into bound (shape/collect-vars clause))
                  (conj result clause))))
       result)))
 
@@ -899,7 +899,7 @@
     (u/reduce-indexed
       (fn [c where i]
         (if (and (instance? Predicate where) (not (source-form? (:args where))))
-          (let [vars   (qu/collect-vars (:args where))
+          (let [vars   (shape/collect-vars (:args where))
                 clause (nth (:qorig-where parsed-q) i)]
             (case (count vars)
               0 c

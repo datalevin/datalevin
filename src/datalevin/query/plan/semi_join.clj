@@ -31,11 +31,11 @@
 
 (defn- key-set-sink
   [indices]
-  (let [indices (int-array indices)
-        width (alength indices)
+  (let [indices                       (int-array indices)
+        width                         (alength indices)
         ^QueryKey$KeyAccumulator keys (QueryKey$KeyAccumulator.)
-        ^objects scratch (when (< 1 width) (object-array width))
-        lookup (when scratch (r/array-lookup))
+        ^objects scratch              (when (< 1 width) (object-array width))
+        lookup                        (when scratch (r/array-lookup))
         add-key!
         (if (= width 1)
           (let [index (aget indices 0)]
@@ -88,15 +88,20 @@
     (case (count join-steps)
       0 (raise "Indexed semi-join requires an index step" {:step-count 0})
       1 (step-execute-pipe (first join-steps) db (p/list-tuple-pipe tuples) sink)
-      (if (or (not storage/*parallel-list-scan?*) (pipeline/writing? db))
-        (let [input (reduce #(step-execute %2 db %1) tuples (pop join-steps))]
-          (step-execute-pipe (peek join-steps) db (p/list-tuple-pipe input) sink))
+      (if (or (not storage/*parallel-list-scan?*)
+              (pipeline/writing? db))
+        (let [input (reduce
+                      #(step-execute %2 db %1)
+                      tuples (pop join-steps))]
+          (step-execute-pipe
+            (peek join-steps) db (p/list-tuple-pipe input) sink))
         (pipeline/run-pipeline-into
           db join-steps (count join-steps) (p/list-tuple-pipe tuples) sink
           false step-execute-pipe)))))
 
 (defn index-semi-join-execute-into
-  [db key-indices join-steps tuples sink step-type step-execute step-execute-pipe]
+  [db key-indices join-steps tuples sink step-type step-execute
+   step-execute-pipe]
   (when (and tuples (pos? (.size ^List tuples)))
     (let [[key-sink contains-key?] (key-set-sink key-indices)]
       (execute-join-steps-into
@@ -117,11 +122,13 @@
 (defn scan-semi-join-execute-into
   [db steps input-index target-index src ^Collection sink step-execute-pipe]
   (when-let [first-tuple (when src (p/produce src))]
-    (let [input-index (int input-index)
+    (let [input-index  (int input-index)
           target-index (int target-index)
-          keys (QueryKey$KeyAccumulator.)
-          target (key-sink keys #(.add keys (aget ^objects % target-index)))]
-      (pipeline/execute-into db steps (count steps) target false step-execute-pipe)
+          keys         (QueryKey$KeyAccumulator.)
+          target
+          (key-sink keys #(.add keys (aget ^objects % target-index)))]
+      (pipeline/execute-into
+        db steps (count steps) target false step-execute-pipe)
       (loop [^objects tuple first-tuple]
         (when (.contains keys (aget tuple input-index))
           (.add sink tuple))

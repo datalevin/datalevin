@@ -16,6 +16,7 @@
    [datalevin.inline :refer [update assoc]]
    [datalevin.parser :as dp]
    [datalevin.query-optimizer :as qo]
+   [datalevin.query.shape :as shape]
    [datalevin.query-util :as qu]
    [datalevin.query.access :as qaccess]
    [datalevin.query.access.ave :as qave]
@@ -32,7 +33,7 @@
    [datalevin.query.execute.late
     :refer [cheaper-late-producer isolated-range-context
             isolated-union-context late-or-join-branch-selector
-            late-or-join-clause? sort-planned-late-clauses
+            sort-planned-late-clauses
             ;; Resolved here by query-resolve-test in the sibling test project.
             #_{:clj-kondo/ignore [:unused-referred-var]}
             sort-late-clauses]]
@@ -414,7 +415,7 @@
     (= clause (get-in context [:keyed-group-reduction :clause]))
     (resolve-terminal-keyed-group-reduction context clause)
 
-    (late-or-join-clause? clause)
+    (shape/or-join-form? clause)
     (binding [qresolve/*or-join-branch-selector*
               (late-or-join-branch-selector clause)]
       (qresolve/resolve-clause context clause))
@@ -598,13 +599,6 @@
                            %)))
       adaptive? (assoc :qorder nil :qlimit nil :qoffset nil))))
 
-(defn- access-fragment-pattern
-  [parsed-q clause-idx]
-  (let [pattern (nth (:qorig-where parsed-q) clause-idx)]
-    (if (and (vector? pattern) (qu/source? (first pattern)))
-      (subvec pattern 1)
-      pattern)))
-
 (defn- project-access-relation
   [relation cols]
   (let [attrs                  (:attrs relation)
@@ -642,7 +636,8 @@
 
 (defn- execute-index-fragment-join
   [parsed-q source-db relation join output-cols]
-  (let [pattern (access-fragment-pattern parsed-q (:clause-idx join))
+  (let [pattern (shape/pattern-form
+                  (nth (:qorig-where parsed-q) (:clause-idx join)))
         ^java.util.List tuples (:tuples relation)
         joined (FastList.)]
     (dotimes [i (.size tuples)]
@@ -665,7 +660,8 @@
 
 (defn- execute-hash-fragment-join
   [parsed-q source-db relation join output-cols]
-  (let [pattern (access-fragment-pattern parsed-q (:clause-idx join))
+  (let [pattern (shape/pattern-form
+                  (nth (:qorig-where parsed-q) (:clause-idx join)))
         context (assoc (qplan/make-context parsed-q false)
                        :rels [relation])
         lookup  (qresolve/lookup-pattern context source-db pattern)]

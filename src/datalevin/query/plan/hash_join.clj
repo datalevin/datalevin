@@ -71,7 +71,8 @@
      (let [in-rel (r/relation! (cols/cols->attrs in-cols) tuples)]
        (if (instance? HashJoinCountSink sink)
          (vreset! (:total sink)
-                  (j/hash-join-row-count in-rel tgt-rel timeout/assert-time-left))
+                  (j/hash-join-row-count
+                    in-rel tgt-rel timeout/assert-time-left))
          (j/hash-join-into in-rel tgt-rel sink))))))
 
 (defn normal-hash-join-execute-pipe
@@ -184,7 +185,7 @@
   [database init attr keys lookup]
   (let [key-rows (FastList.)]
     (doseq [k keys] (.add key-rows (object-array [k])))
-    (let [matches (db/-val-eq-scan-e-list database key-rows 0 attr)
+    (let [matches  (db/-val-eq-scan-e-list database key-rows 0 attr)
           entities (FastList. (.size ^List matches))]
       (doseq [^objects tuple matches]
         (.add entities (object-array [(aget tuple 1)])))
@@ -203,7 +204,8 @@
       (execute-steps nil database (assoc steps 0 init)))
 
     :else
-    (probe-hash-target database steps (:attr target) (:keys decision) step-execute)))
+    (probe-hash-target
+      database steps (:attr target) (:keys decision) step-execute)))
 
 (def ^:private max-posting-input-rows
   ;; Limit how long a pipelined target scan can wait for a complete key set.
@@ -212,9 +214,11 @@
 (defn batched-hash-join-execute-into
   "Price the available input keys before reading the target. A piped secondary
   lookup buffers only a small prefix before reverting to the original scan."
-  ([database in-cols tgt-steps target input sink step-execute execute-steps explain]
-   (batched-hash-join-execute-into database in-cols tgt-steps target input nil sink
-                                   step-execute execute-steps explain))
+  ([database in-cols tgt-steps target input sink step-execute execute-steps
+    explain]
+   (batched-hash-join-execute-into
+     database in-cols tgt-steps target input nil sink
+     step-execute execute-steps explain))
   ([database in-cols tgt-steps target ^List input src sink
     step-execute execute-steps explain]
    (let [limit (when (:lookup target) (long max-posting-input-rows))]
@@ -232,16 +236,19 @@
                           (hash-probe-domain input (:index target)))
              decision (if (:reason domain) domain
                           (hash-probe-cost database target domain))
-             tgt-rel  (batched-target-relation database tgt-steps target decision
-                                               step-execute execute-steps)]
+             tgt-rel  (batched-target-relation
+                        database tgt-steps target decision
+                        step-execute execute-steps)]
          ;; The rest of the input can be produced while the target scan runs.
          (when (and large? src) (p/drain-to src input))
          (when explain
            (locking explain
              (vswap! explain update :batched-hash-targets (fnil conj [])
                      (assoc (dissoc decision :keys)
-                            :attr (:attr target) :used? (nil? (:reason decision))
-                            :input-rows (.size input) :initial-rows (:initial-rows target)
+                            :attr (:attr target)
+                            :used? (nil? (:reason decision))
+                            :input-rows (.size input)
+                            :initial-rows (:initial-rows target)
                             :target-rows (.size ^List (:tuples tgt-rel))))))
          (hash-join-execute-into in-cols tgt-rel input sink))))))
 
@@ -340,19 +347,23 @@
 (defn- sip-target-relation
   [database steps bitmap cardinality attr ^List input step-type execute-steps]
   (let [init (first steps)
-        indexed (when (and (:sip-lookup init)
-                           (< (.size input) (long c/hash-join-min-input-size))
-                           (<= (long cardinality) (long c/hash-join-max-probe-keys))
-                           (not (db/pending-tx-cache? database)))
-                  (let [domain {:keys (b/bitmap64->longs bitmap) :domain-size cardinality}
-                        target {:attr attr :initial-rows (:mcount init)}]
-                    (when-not (:reason (hash-probe-cost database target domain))
-                      (indexed-sip-init database init attr (:keys domain) (:sip-lookup init)))))]
+        indexed
+        (when (and (:sip-lookup init)
+                   (< (.size input) (long c/hash-join-min-input-size))
+                   (<= (long cardinality) (long c/hash-join-max-probe-keys))
+                   (not (db/pending-tx-cache? database)))
+          (let [domain {:keys        (b/bitmap64->longs bitmap)
+                        :domain-size cardinality}
+                target {:attr attr :initial-rows (:mcount init)}]
+            (when-not (:reason (hash-probe-cost database target domain))
+              (indexed-sip-init
+                database init attr (:keys domain) (:sip-lookup init)))))]
     ;; The postings already enforce bitmap membership. Keep the original merge
     ;; (including its own predicates) when replacing the initialization.
     (execute-steps nil database
-                   (if indexed (assoc steps 0 indexed)
-                       (apply-sip-to-tgt-steps steps bitmap attr step-type)))))
+                   (if indexed
+                     (assoc steps 0 indexed)
+                     (apply-sip-to-tgt-steps steps bitmap attr step-type)))))
 
 (defn sip-execute-pipe
   "Execute hash join with SIP (Sideways Information Passing) optimization.

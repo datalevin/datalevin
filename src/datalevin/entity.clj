@@ -17,7 +17,7 @@
    [datalevin.interface :as i :refer [db-name]]
    [taoensso.nippy :as nippy]
    [clojure.set :as set]
-   [datalevin.query-util :as qu])
+   [datalevin.query.shape :as shape])
   (:import
    [datalevin.db DB]
    [datalevin.interface IStore]
@@ -155,7 +155,7 @@
         (fn [[k [meta v]]]
           (let [{:keys [op]} meta]
             (if (or (ref-many-attrs k) (ref-many-rattrs k))
-              (let [v (if (qu/lookup-ref? v)
+              (let [v (if (shape/lookup-ref? v)
                         [v]
                         (u/ensure-vec v))]
                 (case op

@@ -11,9 +11,9 @@
   "Compiled EAV branch evaluation, cached adjacency, and projected deduplication."
   (:require
    [datalevin.db :as db]
-   [datalevin.query-util :as qu]
+   [datalevin.query.shape :as shape]
    [datalevin.relation :as r]
-   [datalevin.rules.clause :refer [rule-args rule-call? rule-head]])
+   [datalevin.rules.clause :refer [rule-call?]])
   (:import
    [datalevin.utl ArrayUtil]
    [datalevin.db DB]
@@ -24,14 +24,6 @@
 (defn distinct-vars?
   [vars]
   (= (count vars) (count (distinct vars))))
-
-(defn simple-eav-clause?
-  [clause]
-  (and (vector? clause)
-       (= 3 (count clause))
-       (keyword? (second clause))
-       (qu/binding-var? (first clause))
-       (qu/binding-var? (nth clause 2))))
 
 (defn eav-link-plan
   [head-pos call-pos clause]
@@ -79,25 +71,25 @@
         clauses    (vec (rest branch))
         rule-calls (filterv #(and (sequential? %) (rule-call? context %))
                             clauses)
-        eavs       (filterv simple-eav-clause? clauses)]
+        eavs       (filterv shape/variable-eav-pattern? clauses)]
     (when (and (seq head-vars)
                (<= 1 (count eavs) 2)
                (= 1 (count rule-calls))
                (= (count clauses) (inc (count eavs)))
-               (every? qu/binding-var? head-vars)
+               (every? shape/binding-var? head-vars)
                (distinct-vars? head-vars))
       (let [call      (first rule-calls)
-            rname     (rule-head call)
+            rname     (shape/clause-head call)
             rel       (get (:rule-rels context) rname)
             branches  (get (:rules context) rname)
             rhead     (when branches (vec (rest (ffirst branches))))
-            call-args (vec (rule-args call))
+            call-args (vec (shape/clause-args call))
             source    (get-in context [:sources '$])]
         (when (and rel
                    source
                    (db/-searchable? source)
                    (= (count rhead) (count call-args))
-                   (every? qu/binding-var? call-args)
+                   (every? shape/binding-var? call-args)
                    (distinct-vars? call-args)
                    (every? #(contains? (:attrs rel) %) rhead))
           (let [rel-attrs     (:attrs rel)

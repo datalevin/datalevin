@@ -14,6 +14,7 @@
    [datalevin.constants :as c]
    [datalevin.db :as db]
    [datalevin.inline :refer [update assoc]]
+   [datalevin.query.shape :as shape]
    [datalevin.query-util :as qu]
    [datalevin.query.resolve.context :refer [bound-vars rel-with-attr]]
    [datalevin.query.resolve.pattern
@@ -34,12 +35,12 @@
 
     (and (vector? clause)
          (= 4 (count clause))
-         (qu/source? (first clause)))
+         (shape/source? (first clause)))
     {:source  (get (:sources context) (first clause))
      :pattern (subvec clause 1)}))
 
 (defn- join-pattern? [source [entity attr value]]
-  (and (keyword? attr) (qu/binding-var? entity) (qu/binding-var? value)
+  (and (keyword? attr) (shape/binding-var? entity) (shape/binding-var? value)
        (not= entity value) (some? source) (db/-searchable? source)))
 
 (defn singleton-domain-candidate-values
@@ -179,7 +180,7 @@
     (when (and (identical? source presence-source)
                (= entity presence-entity)
                (keyword? attr)
-               (or (= value '_) (qu/placeholder? value)))
+               (or (= value '_) (shape/placeholder? value)))
       (assoc indexed :clause clause))))
 
 (defn contiguous-entity-presence-clauses

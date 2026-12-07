@@ -1,7 +1,7 @@
 (ns ^:no-doc datalevin.query.source.normalize
   "Lower bounded expressions before source-query variable and scope analysis."
   (:require [datalevin.parser :as parser]
-            [datalevin.query-util :as qu]
+            [datalevin.query.shape :as shape]
             [datalevin.query.source :as source]
             [datalevin.query.source.expression :as expression]
             [datalevin.query.source.runtime :as rt]))
@@ -11,7 +11,7 @@
         terms (next call)
         variable (when (list? (first terms)) (second (first terms)))]
     (when (and (= 'or (first call)) (<= 1 (count terms) 256)
-               (qu/free-var? variable)
+               (shape/free-var? variable)
                (every? #(and (list? %) (= 3 (count %)) (= '= (first %))
                              (= variable (second %))
                              (or (string? (nth % 2)) (int? (nth % 2)))) terms))
@@ -24,7 +24,7 @@
                           (list 'contains? values variable)))))))
 
 (defn- arithmetic-tree? [form]
-  (or (number? form) (qu/free-var? form)
+  (or (number? form) (shape/free-var? form)
       (and (list? form) (expression/arithmetic-functions (first form))
            (every? arithmetic-tree? (rest form)))))
 
@@ -57,7 +57,7 @@
               (check!)
               (cond
                 (and (vector? c) (<= 1 (count c) 2) (list? (first c)))
-                (if (and root? (= 2 (count c)) (qu/free-var? (second c))
+                (if (and root? (= 2 (count c)) (shape/free-var? (second c))
                          (some list? (rest (first c))) (arithmetic-tree? (first c)))
                   (do (admit!) (flatten-call (first c) (second c) fresh))
                   (when-let [normalized (membership c admit!)] [normalized]))

@@ -12,10 +12,10 @@
   (:require
    [clojure.set :as set]
    [clojure.string :as str]
-   [datalevin.query-util :as qu]
+   [datalevin.query.shape :as shape]
    [datalevin.relation :as r]
    [datalevin.rules.clause
-    :refer [clause-free-vars rule-args rule-call? rule-head stable-head-idxs
+    :refer [clause-free-vars rule-call? stable-head-idxs
             values-for-var]]
    [datalevin.util :refer [concatv]])
   (:import
@@ -49,7 +49,7 @@
 (defn- bound-arg?
   [arg bound-vars]
   (and (not= arg '_)
-       (or (not (qu/free-var? arg))
+       (or (not (shape/free-var? arg))
            (contains? bound-vars arg))))
 
 (defn binding-pattern
@@ -74,51 +74,36 @@
 
 (defn- replace-rule-head
   [clause new-head]
-  (if (qu/source? (first clause))
+  (if (shape/source? (first clause))
     (list* (first clause) new-head (nnext clause))
     (list* new-head (rest clause))))
-
-(defn- predicate-clause?
-  [clause]
-  (and (vector? clause)
-       (sequential? (first clause))
-       (= 1 (count clause))))
-
-(defn- fn-binding-clause?
-  [clause]
-  (and (vector? clause)
-       (sequential? (first clause))
-       (< 1 (count clause))))
 
 (defn- complex-clause?
   [clause]
   (and (sequential? clause)
-       (let [head (if (qu/source? (first clause))
-                    (second clause)
-                    (first clause))]
-         (contains? magic-special-heads head))))
+       (contains? magic-special-heads (shape/clause-head clause))))
 
 (defn- clause-output-vars
   [clause context]
   (cond
     (rule-call? context clause)
-    (into #{} (filter qu/free-var?) (rule-args clause))
+    (into #{} (filter shape/free-var?) (shape/clause-args clause))
 
-    (fn-binding-clause? clause)
-    (into #{} (filter qu/free-var?) (rest clause))
+    (shape/function-clause? clause)
+    (into #{} (filter shape/free-var?) (rest clause))
 
-    (predicate-clause? clause)
+    (shape/predicate-clause? clause)
     #{}
 
     (vector? clause)
-    (into #{} (filter qu/free-var?) clause)
+    (into #{} (filter shape/free-var?) clause)
 
     :else #{}))
 
 (defn magic-seed-rel
   [context head-vars bound-args]
   (let [values (mapv (fn [arg]
-                       (if (qu/free-var? arg)
+                       (if (shape/free-var? arg)
                          (values-for-var context arg)
                          [arg]))
                      bound-args)
@@ -151,10 +136,7 @@
               (every?
                 (fn [clause]
                   (not (and (sequential? clause)
-                            (let [head (if (qu/source? (first clause))
-                                         (second clause)
-                                         (first clause))]
-                              (#{'not 'not-join} head)))))
+                            (#{'not 'not-join} (shape/clause-head clause)))))
                 (rest branch)))
             (rules rname)))
         stratum-set)
@@ -178,13 +160,13 @@
                 ;; Check if this branch has any recursive calls
                 has-recursive? (some (fn [clause]
                                       (and (sequential? clause)
-                                           (stratum-set (rule-head clause))))
+                                           (stratum-set (shape/clause-head clause))))
                                     body-clauses)]
             (if has-recursive?
               ;; Bound vars must filter a non-recursive clause as well.
               (let [non-rec-clauses (remove (fn [clause]
                                               (and (sequential? clause)
-                                                   (stratum-set (rule-head clause))))
+                                                   (stratum-set (shape/clause-head clause))))
                                             body-clauses)
                     non-rec-vars    (into #{} (mapcat clause-free-vars)
                                           non-rec-clauses)
@@ -259,8 +241,8 @@
                                                         out)))))
                         (let [clause (first clauses)]
                           (if (rule-call? rules-context clause)
-                            (let [args        (rule-args clause)
-                                  call-head   (rule-head clause)
+                            (let [args        (shape/clause-args clause)
+                                  call-head   (shape/clause-head clause)
                                   raw-pattern (binding-pattern args bound)
                                   ;; For recursive calls within stratum, filter
                                   ;; pattern to stable indices only to avoid
@@ -305,7 +287,7 @@
                                     call-magic-name
                                     (into [(list* call-magic-name magic-vars)]
                                           magic-body))
-                                  (vswap! queue conj [(rule-head clause)
+                                  (vswap! queue conj [(shape/clause-head clause)
                                                       call-pattern])))
                               (recur (rest clauses)
                                      (conj prefix replaced)

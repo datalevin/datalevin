@@ -17,7 +17,7 @@
    [datalevin.interface
     :refer [av-size]]
    [datalevin.parser :as dp]
-   [datalevin.query-util :as qu]
+   [datalevin.query.shape :as shape]
    [datalevin.query.access :as qaccess]
    [datalevin.query.optimizer.bound-patterns
     :refer [resolved-bound-entity resolved-bound-value]]
@@ -28,8 +28,6 @@
             over-count-cap relation-size scaled-row-estimate]]
    [datalevin.query.optimizer.plan-cost
     :refer [adjusted-scan-ratio fast-clause-count]]
-   [datalevin.query.optimizer.rewrite
-    :refer [clause-source-symbol]]
    [datalevin.query.optimizer.sampling
     :refer [access-sample-relation estimated-access-sample-stage-cost
             sample-context-size sample-relation-projection-count
@@ -53,7 +51,7 @@
   (when (and (not (contains? covered clause))
              (instance? Pattern clause)
              (= (or (qaccess/source-symbol access-source) '$)
-                (clause-source-symbol (:source ^Pattern clause))))
+                (dp/source-symbol (:source ^Pattern clause))))
     (let [pattern (:pattern ^Pattern clause)]
       (when (= 3 (count pattern))
         (let [e    (nth pattern 0)
@@ -109,7 +107,7 @@
 (defn- order-access-joins
   [db parsed-q {:keys [expr] :as plan}]
   (let [initial-bound (into (:requires expr)
-                            (filter qu/binding-var?)
+                            (filter shape/binding-var?)
                             (:cols expr))
         candidates    (access-join-candidates db parsed-q plan)]
     (loop [bound     initial-bound
@@ -228,60 +226,33 @@
                         expr path demand bounds work outer-cols
                         access-source)})))))
 
-(defn- access-join-pattern
-  [parsed-q clause-idx]
-  (let [pattern (nth (:qorig-where parsed-q) clause-idx)]
-    (if (and (vector? pattern) (qu/source? (first pattern)))
-      (subvec pattern 1)
-      pattern)))
-
-(defn- access-clause-vars
-  [form]
-  (into #{} (filter qu/binding-var?) (qu/collect-vars form)))
-
 (defn- raw-access-clause-deps
   [clause]
-  (let [clause (if (and (sequential? clause)
-                        (qu/source? (first clause)))
-                 (next clause)
-                 clause)
+  (let [clause (shape/strip-clause-source clause)
         head   (when (sequential? clause) (first clause))]
     (cond
       (and (sequential? head) (= 1 (count clause)))
-      {:requires (access-clause-vars head)}
+      {:requires (shape/collect-vars head)}
 
       (and (sequential? head) (= 2 (count clause)))
-      {:requires (access-clause-vars head)
-       :provides (access-clause-vars (second clause))}
-
-      (= 'not head)
-      {:requires-any (access-clause-vars (next clause))}
-
-      (= 'not-join head)
-      {:requires (access-clause-vars (second clause))}
-
-      (= 'or-join head)
-      (let [vars-form (second clause)
-            req-form  (when (and (sequential? vars-form)
-                                 (sequential? (first vars-form)))
-                        (first vars-form))]
-        {:requires (access-clause-vars req-form)
-         :provides (access-clause-vars vars-form)})
+      {:requires (shape/collect-vars head)
+       :provides (shape/collect-vars (second clause))}
 
       :else
-      {:provides (access-clause-vars clause)})))
+      (or (shape/logical-clause-deps clause)
+          {:provides (shape/collect-vars clause)}))))
 
 (defn- access-clause-deps
   [sources clause]
-  (let [source-sym (if (qu/source? (first clause)) (first clause) '$)
+  (let [source-sym (shape/clause-source clause '$)
         source (get sources source-sym)
-        [entity attr] (if (qu/source? (first clause)) (next clause) clause)
+        [entity attr] (shape/strip-clause-source clause)
         deps (raw-access-clause-deps clause)]
     (if (and (vector? clause) source (db/-searchable? source)
              (keyword? attr) (get-in (db/-schema source) [attr :db/noindex]))
       (cond
-        (qu/binding-var? entity) (assoc deps :requires #{entity})
-        (qu/placeholder? entity) (assoc deps :unavailable? true)
+        (shape/binding-var? entity) (assoc deps :requires #{entity})
+        (shape/placeholder? entity) (assoc deps :unavailable? true)
         :else deps)
       deps)))
 
@@ -694,7 +665,7 @@
                                    :cost spent
                                    :projected-cost projected-cost
                                    :projected-output projected}})
-                (let [pattern  (access-join-pattern parsed-q clause-idx)
+                (let [pattern  (shape/pattern-form (nth (:qorig-where parsed-q) clause-idx))
                       new-rel  (qresolve/lookup-pattern
                                  (assoc context :rels-bound-cache
                                         (volatile! {}))

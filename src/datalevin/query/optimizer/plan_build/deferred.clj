@@ -13,7 +13,7 @@
    [clojure.set :as set]
    [datalevin.constants :as c]
    [datalevin.db :as db]
-   [datalevin.query-util :as qu]
+   [datalevin.query.shape :as shape]
    [datalevin.query.optimizer.estimates
     :refer [estimate-round final-plan-size recount-node]]
    [datalevin.query.optimizer.plan-build.scan :refer [aid]]
@@ -37,8 +37,8 @@
 
 (defn- movable-attribute-clause?
   [db connection-vars {:keys [attr var val]}]
-  (and (qu/binding-var? var)
-       (not (qu/placeholder? var))
+  (and (shape/binding-var? var)
+       (not (shape/placeholder? var))
        (not (contains? connection-vars var))
        (nil? val)
        (not= :db.cardinality/many
@@ -136,7 +136,7 @@
 
 (defn- projection-only-clause?
   [db projected-vars connection-vars {:keys [attr var val range pred]}]
-  (and (qu/binding-var? var)
+  (and (shape/binding-var? var)
        (contains? projected-vars var)
        (not (contains? connection-vars var))
        (nil? val)

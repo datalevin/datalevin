@@ -18,7 +18,7 @@
    [datalevin.inline :refer [update assoc]]
    [datalevin.join :as j]
    [datalevin.parser :as dp]
-   [datalevin.query-util :as qu]
+   [datalevin.query.shape :as shape]
    [datalevin.query.optimizer.range :as qor]
    [datalevin.query.plan :as qplan]
    [datalevin.query.resolve :as qresolve]
@@ -28,42 +28,6 @@
   (:import
    [java.util List]))
 
-(defn strip-clause-source
-  [clause]
-  (if (and (sequential? clause) (qu/source? (first clause)))
-    (next clause)
-    clause))
-
-(defn clause-vars
-  [form]
-  (into #{} (filter qu/binding-var?) (qu/collect-vars form)))
-
-(defn late-clause-deps
-  [clause]
-  (let [clause (strip-clause-source clause)
-        head   (when (sequential? clause) (first clause))]
-    (cond
-      (and (sequential? clause) (sequential? head))
-      {:requires (qu/call-vars head)
-       :provides (clause-vars (second clause))}
-
-      (= 'not head)
-      {:requires-any (clause-vars (next clause))}
-
-      (= 'not-join head)
-      {:requires (clause-vars (second clause))}
-
-      (= 'or-join head)
-      (let [vars-form (second clause)
-            req-form  (when (and (sequential? vars-form)
-                                 (sequential? (first vars-form)))
-                        (first vars-form))]
-        {:requires (clause-vars req-form)
-         :provides (clause-vars vars-form)})
-
-      :else
-      {:provides (clause-vars clause)})))
-
 (defn- late-clause-ready?
   [bound {:keys [requires requires-any]}]
   (and (every? bound requires)
@@ -72,7 +36,7 @@
 
 (defn- late-rule-call?
   [rules clause]
-  (let [clause (strip-clause-source clause)
+  (let [clause (shape/strip-clause-source clause)
         head   (when (sequential? clause) (first clause))]
     (and (symbol? head) (contains? rules head))))
 
@@ -81,10 +45,10 @@
   (count
     (filter
       (fn [arg]
-        (if (qu/binding-var? arg)
+        (if (shape/binding-var? arg)
           (contains? bound arg)
-          (not (qu/placeholder? arg))))
-      (qu/clause-args clause))))
+          (not (shape/placeholder? arg))))
+      (shape/clause-args clause))))
 
 (defn- best-ready-late-clause
   "Retain dependency order generally. If the first ready clause is a rule,
@@ -109,12 +73,11 @@
 
 (defn- bound-field-deps
   [sources clause]
-  (let [source (get sources (if (qu/source? (first clause))
-                             (first clause) '$))
-        [entity attr] (strip-clause-source clause)]
-    (cond-> (late-clause-deps clause)
+  (let [source (get sources (shape/clause-source clause '$))
+        [entity attr] (shape/strip-clause-source clause)]
+    (cond-> (shape/clause-deps clause)
       (and (vector? clause) source (db/-searchable? source)
-           (keyword? attr) (qu/binding-var? entity)
+           (keyword? attr) (shape/binding-var? entity)
            (get-in (db/-schema source) [attr :db/noindex]))
       (assoc :requires #{entity}))))
 
@@ -128,7 +91,7 @@
            (mapv (fn [{:keys [clause] :as entry}]
                    (cond-> entry
                      (pos? (rule-clause/required-count
-                             (get rules (rule-clause/rule-head clause))))
+                             (get rules (shape/clause-head clause))))
                      (assoc :requires (rule-clause/required-rule-vars
                                         {:rules rules} clause))))
                  entries)
@@ -151,7 +114,7 @@
 
 (defn- planned-step-vars
   [step]
-  (clause-vars (:cols step)))
+  (shape/collect-vars (:cols step)))
 
 (defn planned-bound-vars
   [{:keys [plan] :as context}]
@@ -186,43 +149,22 @@
             (map (fn [^objects tuple] (aget tuple idx)))
             tuples))))
 
-(defn data-pattern-parts
-  [clause default-source]
-  (when (vector? clause)
-    (let [source? (qu/source? (first clause))
-          pattern (if source? (subvec clause 1) clause)]
-      (when (and (= 3 (count pattern))
-                 (qu/binding-var? (first pattern))
-                 (keyword? (second pattern))
-                 (qu/binding-var? (nth pattern 2)))
-        {:source (if source? (first clause) default-source)
-         :entity (first pattern)
-         :attr   (second pattern)
-         :value  (nth pattern 2)}))))
-
 (defn- constant-ground-binding?
   [clause]
   (when (and (vector? clause) (= 2 (count clause)))
     (let [[call binding] clause]
       (and (sequential? call)
            (u/sym-name-eqs (first call) "ground")
-           (empty? (qu/collect-vars call))
-           (qu/binding-var? binding)))))
-
-(defn- branch-clauses
-  [branch]
-  (if (and (sequential? branch)
-           (u/sym-name-eqs (first branch) "and"))
-    (vec (next branch))
-    [branch]))
+           (empty? (shape/collect-vars call))
+           (shape/binding-var? binding)))))
 
 (defn- branch-indexed-producer
   [branch default-source]
-  (let [clauses (branch-clauses branch)
+  (let [clauses (shape/branch-clauses branch)
         producers
         (keep-indexed
           (fn [idx clause]
-            (when-let [producer (data-pattern-parts clause default-source)]
+            (when-let [producer (shape/variable-eav-pattern-parts clause default-source)]
               (assoc producer :idx idx)))
           clauses)]
     (when (= 1 (count producers))
@@ -233,12 +175,10 @@
 
 (defn- indexed-or-union
   [context clause entity]
-  (when (and (sequential? clause) (not (vector? clause)))
-    (let [source? (qu/source? (first clause))
-          body    (if source? (next clause) clause)
-          source  (if source? (first clause) '$)]
-      (when (and (u/sym-name-eqs (first body) "or-join")
-                 (vector? (second body))
+  (when (shape/or-join-form? clause)
+    (let [body   (shape/strip-clause-source clause)
+          source (shape/clause-source clause '$)]
+      (when (and (vector? (second body))
                  (not (vector? (first (second body))))
                  (<= 2 (count (nnext body))))
         (let [vars      (set (second body))
@@ -288,22 +228,10 @@
 
 (def ^:const ^:private ^long late-or-join-exact-count-limit 8)
 
-(defn- late-branch-pattern-parts
-  [clause default-source]
-  (when (vector? clause)
-    (let [source? (qu/source? (first clause))
-          pattern (if source? (subvec clause 1) clause)]
-      (when (and (= 3 (count pattern))
-                 (keyword? (second pattern)))
-        {:source (if source? (first clause) default-source)
-         :entity (first pattern)
-         :attr   (second pattern)
-         :value  (nth pattern 2)}))))
-
 (defn- late-bound-term
   [context term]
   (cond
-    (qu/binding-var? term)
+    (shape/binding-var? term)
     (when-let [{:keys [attrs tuples]}
                (some #(when (contains? (:attrs %) term) %)
                      (:rels context))]
@@ -319,7 +247,7 @@
           ;; the next branch pattern; the lookup itself will deduplicate it.
           {:probes n})))
 
-    (or (nil? term) (= '_ term) (qu/placeholder? term)) nil
+    (or (nil? term) (= '_ term) (shape/placeholder? term)) nil
 
     :else {:probes 1 :values #{term}}))
 
@@ -396,11 +324,11 @@
 (defn- late-branch-pattern-estimate
   [context cache idx clause]
   (when-let [{:keys [source entity attr value]}
-             (late-branch-pattern-parts clause '$)]
+             (shape/eav-pattern-parts clause '$)]
     (let [source-db (get (:sources context) source)]
       (when (and source-db
                  (db/-searchable? source-db)
-                 (not (and (qu/binding-var? entity)
+                 (not (and (shape/binding-var? entity)
                            (= entity value))))
         (let [entity-term (late-bound-term context entity)
               value-term  (late-bound-term context value)
@@ -425,7 +353,7 @@
            result []]
       (if (and (< idx (long (count pending)))
                (contains? ready idx)
-               (late-branch-pattern-parts (nth pending idx) '$))
+               (shape/eav-pattern-parts (nth pending idx) '$))
         (recur (u/long-inc idx) (conj result idx))
         result))))
 
@@ -464,20 +392,9 @@
             (:idx selected))
           first-ready)))))
 
-(defn late-or-join-clause?
-  [clause]
-  (when (and (sequential? clause) (not (vector? clause)))
-    (let [body (if (qu/source? (first clause)) (next clause) clause)]
-      (u/sym-name-eqs (first body) "or-join"))))
-
-(defn or-join-vars
-  [clause]
-  (let [body (if (qu/source? (first clause)) (next clause) clause)]
-    (second body)))
-
 (defn- isolated-union-switch-cost
   ^double [context clause ^long fanout ^double producer-cost]
-  (let [vars      (or-join-vars clause)
+  (let [vars      (shape/or-join-vars clause)
         bound     (qresolve/bound-vars context)
         new-width (count (remove bound vars))
         projection-cost
@@ -493,13 +410,13 @@
 (defn- scalar-range-bound
   [context term]
   (cond
-    (qu/binding-var? term)
+    (shape/binding-var? term)
     (let [values (context-bound-values context term)]
       (if (= 1 (count values)) (first values) no-range-bound))
 
     (and (some? term)
          (not (coll? term))
-         (empty? (qu/collect-vars term)))
+         (empty? (shape/collect-vars term)))
     term
 
     :else
@@ -547,7 +464,8 @@
   ;; other use before resolving any bound terms.
   (let [uses (into [] (comp (keep-indexed
                               (fn [i candidate]
-                                (when (and (not= i idx) (contains? (qu/collect-vars candidate) value))
+                                (when (and (not= i idx)
+                                           (contains? (shape/collect-vars candidate) value))
                                   i)))
                             (take 3)) pending)]
     (when (= 2 (count uses))
@@ -570,7 +488,8 @@
 
 (defn- indexed-range-candidate
   [context pending current-entity idx clause]
-  (when-let [{:keys [source entity attr value] :as producer} (data-pattern-parts clause '$)]
+  (when-let [{:keys [source entity attr value] :as producer}
+             (shape/variable-eav-pattern-parts clause '$)]
     (when (= entity current-entity)
       (let [source-db (get (:sources context) source)]
         (when (and source-db (db/-searchable? source-db))
@@ -611,7 +530,7 @@
 (defn- bound-pattern-producer
   [context clause]
   (when-let [{:keys [source entity value] :as producer}
-             (data-pattern-parts clause '$)]
+             (shape/variable-eav-pattern-parts clause '$)]
     (let [bound  (qresolve/bound-vars context)
           source (get (:sources context) source)
           values (context-bound-values context value)]
@@ -743,7 +662,7 @@
 
 (defn isolated-union-context
   [context clause]
-  (let [vars       (or-join-vars clause)
+  (let [vars       (shape/or-join-vars clause)
         bound      (qresolve/bound-vars context)
         bound-vars (filterv bound vars)
         new-vars   (filterv (complement bound) vars)

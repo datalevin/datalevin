@@ -18,7 +18,7 @@
    [datalevin.query.plan :as plan]
    [datalevin.query.plan.columns :as cols]
    [datalevin.query.plan.terminal :as terminal]
-   [datalevin.query-util :as qu]
+   [datalevin.query.shape :as shape]
    [datalevin.util :as u])
   (:import [datalevin.db DB]
            [datalevin.storage Store]))
@@ -30,7 +30,7 @@
   [schema entity {:keys [free bound links]}]
   (let [clauses (concat free bound)
         vars (into [entity] (keep :var) free)]
-    (when (and (qu/binding-var? entity)
+    (when (and (shape/binding-var? entity)
                (seq clauses)
                (apply distinct? (map :attr clauses))
                (apply distinct? vars)

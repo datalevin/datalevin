@@ -13,7 +13,7 @@
    [datalevin.datom :as d]
    [datalevin.db.range-cache :as range-cache]
    [datalevin.interface :refer [schema]]
-   [datalevin.query-util :as qu]
+   [datalevin.query.shape :as shape]
    [datalevin.storage])
   (:import
    [datalevin.datom Datom]
@@ -83,7 +83,7 @@
                (boolean (some #(d/value-equal? v %) vs))
                (contains? vs v))))))
 
-(defn- unresolved-entid? [x] (or (qu/lookup-ref? x) (keyword? x)))
+(defn- unresolved-entid? [x] (or (shape/lookup-ref? x) (keyword? x)))
 
 (defn- unresolved-pattern?
   [e v]

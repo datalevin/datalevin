@@ -20,6 +20,7 @@
    [datalevin.query.optimizer.parallel :as parallel-plan]
    [datalevin.query.parallel :as parallel]
    [datalevin.query.resolve.context :refer [limit-context]]
+   [datalevin.query.shape :as shape]
    [datalevin.query-util :as qu]
    [datalevin.relation :as r]
    [datalevin.storage :as storage]
@@ -50,20 +51,16 @@
   [context outer vars clauses]
   (when (and *enabled?* (= 1 (count clauses)) (= 1 (count vars)))
     (let [clause   (first clauses)
-          sourced? (and (vector? clause) (qu/source? (first clause)))
-          database (if sourced? (get (:sources context) (first clause))
-                       qu/*implicit-source*)
-          pattern  (if sourced? (subvec clause 1) clause)
+          source   (when (vector? clause) (shape/clause-source clause))
+          database (if source (get (:sources context) source) qu/*implicit-source*)
+          pattern  (shape/pattern-form clause)
           key-var  (first vars)]
-      (when (and (vector? pattern)
-                 (= 3 (count pattern))
-                 (keyword? (second pattern))
-                 (native-read? context database))
+      (when (and (shape/eav-pattern? pattern) (native-read? context database))
         (let [[entity attr value] pattern
 
               props  (get (db/-schema database) attr)
-              local? #(or (and (qu/binding-var? %) (not= key-var %))
-                          (= '_ %) (qu/placeholder? %))
+              local? #(or (and (shape/binding-var? %) (not= key-var %))
+                          (= '_ %) (shape/placeholder? %))
               index  (when (:db/aid props)
                        (cond
                          (and (= entity key-var) (local? value)) :eav
@@ -103,11 +100,6 @@
                              :matched-keys     (.size matches)}))
                   (r/relation! (:attrs keys) matches))))))))))
 
-(defn- pattern?
-  [clause]
-  (and (vector? clause) (= 3 (count clause))
-       (qu/binding-var? (first clause)) (keyword? (second clause))))
-
 (defn- value-kind
   [value-type]
   (case value-type
@@ -119,7 +111,7 @@
 
 (defn- operand-kind
   [types arg]
-  (if (qu/binding-var? arg)
+  (if (shape/binding-var? arg)
     (get types arg)
     (cond (number? arg)                  :number
           (string? arg)                  :string
@@ -152,15 +144,16 @@
           kind  (value-kind vt)]
       (when (and kind (:db/aid props)
                  (not= :db.cardinality/many (:db/cardinality props))
-                 (if (qu/binding-var? term)
+                 (if (shape/binding-var? term)
                    (= kind (get types term kind))
-                   (or (= term '_) (qu/placeholder? term)
+                   (or (= term '_) (shape/placeholder? term)
                        (compatible-constant? vt term))))
         kind))))
 
 (defn- shape
   [database vars clauses]
-  (let [[entity anchor-attr anchor-var :as anchor] (some #(when (pattern? %) %) clauses)
+  (let [[entity anchor-attr anchor-var :as anchor]
+        (some #(when (shape/entity-var-eav-pattern? %) %) clauses)
         bound (set vars)]
     (when (and anchor (contains? bound anchor-var) (not (contains? bound entity)))
       (let [schema (db/-schema database)
@@ -170,17 +163,17 @@
           (loop [remaining (seq clauses) known bound types {entity :number}
                  patterns [] predicates [] multi-attr? false]
             (if-let [[clause & more] remaining]
-              (if (pattern? clause)
+              (if (shape/entity-var-eav-pattern? clause)
                 (when-let [kind (pattern-kind schema entity types clause)]
                   (let [[_ attr term] clause
-                        variable? (qu/binding-var? term)]
+                        variable? (shape/binding-var? term)]
                     (recur more (cond-> (conj known entity) variable? (conj term))
                            (if variable? (assoc types term kind) types)
                            (conj patterns clause) predicates
                            (or multi-attr? (not= attr anchor-attr)))))
-                (when (and (existence/simple-predicate? clause)
+                (when (and (shape/scalar-comparison-predicate? clause)
                            (= 3 (count (first clause)))
-                           (set/subset? (qu/collect-vars clause) known))
+                           (set/subset? (shape/collect-vars clause) known))
                   (recur more known types patterns (conj predicates clause) multi-attr?)))
               (when (and multi-attr? (every? #(safe-comparison? types %) predicates))
                 {:entity entity :anchor anchor :schema schema
@@ -209,8 +202,8 @@
                          (attrs anchor-var)
                          (slots attr))]
               (cond
-                (or (= term '_) (qu/placeholder? term)) state
-                (qu/binding-var? term)
+                (or (= term '_) (shape/placeholder? term)) state
+                (shape/binding-var? term)
                 (if-some [previous (get attrs term)]
                   (if (== (long slot) (long previous)) state
                       (update state :checks conj [slot previous]))

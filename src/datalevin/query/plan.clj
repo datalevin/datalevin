@@ -30,6 +30,7 @@
    [datalevin.query.plan.terminal :as terminal]
    [datalevin.query.resolve :as qresolve]
    [datalevin.query.resolve.witness :as witness]
+   [datalevin.query.shape :as shape]
    [datalevin.query-util :as qu]
    [datalevin.relation :as r]
    [datalevin.timeout :as timeout]
@@ -745,7 +746,7 @@
                          (not= :db.cardinality/many (:db/cardinality props))))
           entity-idx (get (cols->attrs (:cols init)) entity)]
       (when (and (instance? InitStep init)
-                 (qu/binding-var? entity)
+                 (shape/binding-var? entity)
                  (= entity (first (:cols init)))
                  (some? entity-idx)
                  (single? (:attr init))

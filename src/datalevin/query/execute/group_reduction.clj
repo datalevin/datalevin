@@ -15,11 +15,10 @@
     :refer [update assoc]]
    [datalevin.join :as j]
    [datalevin.parser :as dp]
-   [datalevin.query-util :as qu]
+   [datalevin.query.shape :as shape]
    [datalevin.query.aggregate :as qagg]
    [datalevin.query.execute.late
-    :refer [late-clause-deps late-or-join-branch-selector late-or-join-clause?
-            or-join-vars planned-bound-vars]]
+    :refer [late-or-join-branch-selector planned-bound-vars]]
    [datalevin.query.resolve :as qresolve]
    [datalevin.relation :as r]
    [datalevin.util :as u])
@@ -62,7 +61,7 @@
                  (sequential? call)
                  (= 2 (count call))
                  (= 'ground (first call))
-                 (empty? (qu/collect-vars (second call))))
+                 (empty? (shape/collect-vars (second call))))
         #{(second call)}))
 
     (sequential? form)
@@ -114,17 +113,17 @@
   (let [candidate (last late-clauses)
         sum-spec  (when qagg/*keyed-group-reduction?*
                     (direct-sum-spec parsed-q))
-        vars-form (when (late-or-join-clause? candidate)
-                    (or-join-vars candidate))]
+        vars-form (when (shape/or-join-form? candidate)
+                    (shape/or-join-vars candidate))]
     (if (and sum-spec
              (vector? vars-form)
              (u/sym-name-eqs (first candidate) "or-join")
              (not (sequential? (first vars-form)))
-             (every? qu/binding-var? vars-form))
+             (every? shape/binding-var? vars-form))
       (let [bound-before
             (reduce
               (fn [bound clause]
-                (into bound (:provides (late-clause-deps clause))))
+                (into bound (:provides (shape/clause-deps clause))))
               (planned-bound-vars context)
               (butlast late-clauses))
             declared       (vec vars-form)
@@ -178,19 +177,16 @@
   [clause]
   (when (and (vector? clause) (= 2 (count clause)))
     (let [[call binding] clause]
-      (when (and (qu/binding-var? binding)
+      (when (and (shape/binding-var? binding)
                  (sequential? call)
                  (= 2 (count call))
                  (= 'ground (first call))
-                 (empty? (qu/collect-vars (second call))))
+                 (empty? (shape/collect-vars (second call))))
         [binding (second call)]))))
 
 (defn- constant-branch-bindings
   [branch]
-  (let [clauses (if (and (sequential? branch)
-                         (u/sym-name-eqs (first branch) "and"))
-                  (vec (next branch))
-                  [branch])
+  (let [clauses (shape/branch-clauses branch)
         bindings (mapv constant-ground-binding clauses)]
     (when (and (seq clauses) (every? some? bindings))
       (reduce
@@ -204,10 +200,8 @@
 
 (defn- simple-or-join-form
   [clause]
-  (when (and (sequential? clause)
-             (not (vector? clause))
-             (not (qu/source? (first clause)))
-             (u/sym-name-eqs (first clause) "or-join")
+  (when (and (shape/or-join-form? clause)
+             (nil? (shape/clause-source clause))
              (vector? (second clause))
              (not (sequential? (first (second clause)))))
     {:vars     (second clause)
@@ -215,8 +209,7 @@
 
 (defn- nested-constant-stream-spec
   [branch value-var]
-  (when (and (sequential? branch)
-             (u/sym-name-eqs (first branch) "and"))
+  (when (shape/and-branch? branch)
     (let [clauses (vec (next branch))
           prefix  (pop clauses)
           nested  (peek clauses)]
