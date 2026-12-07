@@ -52,6 +52,7 @@
    [datalevin.query.execute.rewrite :as rewrite]
    [datalevin.query.optimizer.aggregate :as aggregate-plan]
    [datalevin.query.optimizer.count-anchor :as count-anchor]
+   [datalevin.query.optimizer.count-bitmap :as count-bitmap]
    [datalevin.query.optimizer.count-bridge :as count-bridge]
    [datalevin.query.optimizer.terminal-probe :as probe]
    [datalevin.query.optimizer.live-projection :as live-projection]
@@ -60,6 +61,7 @@
    [datalevin.query.optimizer.existence :as existence]
    [datalevin.query.plan :as qplan]
    [datalevin.query.plan.count :as plan-count]
+   [datalevin.query.plan.count-bitmap :as plan-count-bitmap]
    [datalevin.query.resolve :as qresolve]
    [datalevin.query.resolve.witness :as witness]
    [datalevin.relation :as r]
@@ -1528,8 +1530,10 @@
                                              [(:out (peek steps)) {:size size :cost cost}]))
                                       stages)
                       anchor (count-anchor/choose-plan source nodes steps estimates)
+                      bitmap (count-bitmap/choose-plan source nodes steps estimates anchor)
                       bridge (count-bridge/choose-plan source nodes steps estimates anchor)]
-                  (cond
-                    bridge (plan-count/execute-bridge source bridge qplan/step-execute)
-                    anchor (plan-count/execute-anchored source anchor qplan/step-execute)
-                    :else (qplan/count-steps source steps estimates)))))))))))
+                  (or (when bitmap (plan-count-bitmap/execute source bitmap qplan/step-execute))
+                      (cond
+                        bridge (plan-count/execute-bridge source bridge qplan/step-execute)
+                        anchor (plan-count/execute-anchored source anchor qplan/step-execute)
+                        :else (qplan/count-steps source steps estimates))))))))))))

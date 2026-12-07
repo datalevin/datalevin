@@ -11,7 +11,6 @@
   "Range and predicate pushdown helpers."
   (:require
    [clojure.set :as set]
-   [clojure.walk :as w]
    [datalevin.bits :as b]
    [datalevin.constants :as c]
    [datalevin.parser]
@@ -37,16 +36,30 @@
     (coll? form)            (some source-form? form)
     :else                   false))
 
-(defn- pushdownable
-  "Predicates that can be pushed down involve only one free variable."
-  [where gseq]
-  (when (instance? Predicate where)
-    (let [{:keys [args]} where
-          syms           (qu/collect-vars args)]
-      (when (and (= (count syms) 1)
-                 (not (source-form? args)))
-        (let [s (first syms)]
-          (some #(when (= s (:var %)) s) gseq))))))
+(defn- predicate-sites
+  "Index value bindings and their equality links. Pushing restrictions changes
+  their predicates and ranges, so these paths stay valid throughout the pass."
+  [graph]
+  (reduce-kv
+    (fn [sites source nodes]
+      (reduce-kv
+        (fn [sites entity node]
+          (reduce
+            (fn [sites field]
+              (reduce-kv
+                (fn [sites i entry]
+                  (if-let [v (:var entry)]
+                    (update sites v u/conjv [source entity field i])
+                    sites))
+                sites (get node field)))
+            sites [:free :links]))
+        sites nodes))
+    {} graph))
+
+(defn- update-sites [graph paths f]
+  (reduce (fn [g path]
+            (update-in g path #(f (first path) %)))
+          graph paths))
 
 (defn- range-compare
   ([r1 r2]
@@ -514,56 +527,46 @@
                 arms)]
       (when (every? some? ranges) (combine-ranges ranges)))))
 
-(defn- add-pred-clause-to-source
-  [helpers source nodes clause v]
-  (let [pred        (first clause)
-        and-clauses (split-and-clauses pred)
-        preds       (or and-clauses [pred])
-        apply-pred
-        (fn [m pred]
-          (let [[f & args] pred]
-            (if (some list? pred)
-              (or (when (= f 'or)
-                    (equality-union-range helpers source m pred v))
-                  (let [m (push-residual m pred (nested-pred helpers f args v))]
-                    (if-let [ranges (when (= f 'or)
-                                      (like-union-ranges helpers source m args v))]
-                      (apply add-range m ranges)
-                      m)))
-              (case f
-                (< <= > >=)
-                (if (inexact-inequality-range-attr?
-                      helpers source (:attr m))
-                  (push-residual m pred
-                                 (activate-var-pred helpers v pred))
-                  (inequality->range m f args v))
-                =
-                (if (some #(QueryKey/containsBytes %) args)
-                  ;; Serialized data bounds are not logical equality
-                  ;; bounds. Keep content equality in the scan filter.
-                  (push-residual m pred
-                                 (activate-var-pred helpers v pred))
-                  (equality->range m args))
-                like     (optimize-like helpers m pred args v false)
-                not-like (optimize-like helpers m pred args v true)
-                in       (in-convert-range m args false)
-                not-in   (in-convert-range m args true)
-                (push-residual m pred
-                               (activate-var-pred helpers v pred))))))]
-    (w/postwalk
-      (fn [m]
-        (if (= (:var m) v)
-          (reduce apply-pred m preds)
-          m))
-      nodes)))
+(defn- apply-scan-predicate
+  [helpers source v m pred]
+  (let [[f & args] pred]
+    (if (some list? pred)
+      (or (when (= f 'or)
+            (equality-union-range helpers source m pred v))
+          (let [m (push-residual m pred (nested-pred helpers f args v))]
+            (if-let [ranges (when (= f 'or)
+                              (like-union-ranges helpers source m args v))]
+              (apply add-range m ranges)
+              m)))
+      (case f
+        (< <= > >=)
+        (if (inexact-inequality-range-attr?
+              helpers source (:attr m))
+          (push-residual m pred
+                         (activate-var-pred helpers v pred))
+          (inequality->range m f args v))
+        =
+        (if (some #(QueryKey/containsBytes %) args)
+          ;; Serialized data bounds are not logical equality
+          ;; bounds. Keep content equality in the scan filter.
+          (push-residual m pred
+                         (activate-var-pred helpers v pred))
+          (equality->range m args))
+        like     (optimize-like helpers m pred args v false)
+        not-like (optimize-like helpers m pred args v true)
+        in       (in-convert-range m args false)
+        not-in   (in-convert-range m args true)
+        (push-residual m pred
+                       (activate-var-pred helpers v pred))))))
 
 (defn- add-pred-clause
-  [helpers graph clause v]
-  (reduce-kv
-    (fn [graph source nodes]
-      (assoc graph source
-             (add-pred-clause-to-source helpers source nodes clause v)))
-    {} graph))
+  [graph helpers paths clause v]
+  (let [pred (first clause)
+        preds (or (split-and-clauses pred) [pred])]
+    (update-sites graph paths
+                  (fn [source m]
+                    (reduce #(apply-scan-predicate helpers source v %1 %2)
+                            m preds)))))
 
 (defn- implied-equalities
   "Project Boolean equality filters onto individual variables. Conjunctions
@@ -649,38 +652,30 @@
                                     [:closed (if (zero? hi) 0.0 hi)]]]))))))))
 
 (defn- pushdown-implied-interval
-  [context helpers form]
+  [context helpers sites form]
   (if-let [[v t bounds] (inferred-interval form)]
     (if-let [value-type (:attr-value-type helpers)]
-      (update context :graph
-              (fn [graph]
-                (reduce-kv
-                  (fn [g source nodes]
-                    (assoc g source
-                           (w/postwalk
-                             (fn [m]
-                               (if (and (= v (:var m))
-                                        (= t (value-type source (:attr m))))
-                                 (add-range m bounds)
-                                 m))
-                             nodes)))
-                  {} graph)))
+      (update context :graph update-sites (get @sites v)
+              (fn [source m]
+                (if (= t (value-type source (:attr m)))
+                  (add-range m bounds)
+                  m)))
       context)
     context))
 
 (defn- pushdown-implied-restrictions
-  [context helpers clause gseq]
+  [context helpers clause sites]
   (reduce-kv
     (fn [context v pred]
-      (if (some #(= v (:var %)) gseq)
+      (if-let [paths (get @sites v)]
         ;; Keep equality as a residual predicate: serialized index ordering
         ;; need not implement logical equality (e.g. bytes or numeric types).
         (let [inferred [(list 'or pred)]]
           (-> context
               (update :opt-clauses conj inferred)
-              (update :graph #(add-pred-clause helpers % inferred v))))
+              (update :graph add-pred-clause helpers paths inferred v)))
         context))
-    (pushdown-implied-interval context helpers (first clause))
+    (pushdown-implied-interval context helpers sites (first clause))
     (implied-equalities (first clause))))
 
 (defn- total-prefix-expression
@@ -847,7 +842,7 @@
       result)))
 
 (defn- pushdown-prefix-expressions
-  [{:keys [parsed-q] :as context} helpers]
+  [{:keys [parsed-q] :as context} helpers sites]
   (let [forms (:qorig-where parsed-q)
         producers
         (keep #(when-let [expression (total-prefix-expression %)]
@@ -873,37 +868,20 @@
                                   (prefix-output-ranges length values))]
                   (let [restricted? (volatile! false)
                         context
-                        (update
-                          context :graph
-                          (fn [graph]
-                            (into {}
-                                  (map
-                                    (fn [[source nodes]]
-                                      [source
-                                       (w/postwalk
-                                         (fn [m]
-                                           (if (and
-                                                 (map? m)
-                                                 (= input (:var m))
-                                                 (#{:string :db.type/string}
-                                                   (when-let
-                                                       [value-type
-                                                        (:attr-value-type
-                                                         helpers)]
-                                                     (value-type
-                                                       source (:attr m)))))
-                                             (do
-                                               (vreset! restricted? true)
-                                               (if (= ranges :empty-range)
-                                                 (assoc m :range :empty-range)
-                                                 (cond->
-                                                     (apply add-range m ranges)
-                                                   guard (push-residual
-                                                           [::prefix-domain length values]
-                                                           guard))))
-                                             m))
-                                         nodes)]))
-                                  graph)))]
+                        (update context :graph update-sites (get @sites input)
+                                (fn [source m]
+                                  (if (#{:string :db.type/string}
+                                       (when-let [value-type (:attr-value-type helpers)]
+                                         (value-type source (:attr m))))
+                                    (do
+                                      (vreset! restricted? true)
+                                      (if (= ranges :empty-range)
+                                        (assoc m :range :empty-range)
+                                        (cond-> (apply add-range m ranges)
+                                          guard (push-residual
+                                                  [::prefix-domain length values]
+                                                  guard))))
+                                    m)))]
                     (if @restricted?
                       (remove-proven-prefix-work context form predicates)
                       context))
@@ -916,22 +894,22 @@
   "Push unary predicates and implied scalar restrictions into value scans.
   Multi-variable predicates remain late to enforce correlations between vars."
   [{:keys [parsed-q graph] :as context} helpers]
-  (let [context (pushdown-prefix-expressions context helpers)
-        gseq    (tree-seq coll? seq graph)]
+  (let [sites   (delay (predicate-sites graph))
+        context (pushdown-prefix-expressions context helpers sites)]
     (u/reduce-indexed
       (fn [c where i]
-        (if-let [v (pushdownable where gseq)]
-          (let [clause (nth (:qorig-where parsed-q) i)]
-            (-> c
-                (update :late-clauses #(remove #{clause} %))
-                (update :opt-clauses conj clause)
-                ;; Keep :var even for exact LIKE so projection and later joins
-                ;; retain the binding. A singleton range still uses the index.
-                (update :graph #(add-pred-clause helpers % clause v))))
-          (if (and (instance? Predicate where)
-                   (< 1 (count (qu/collect-vars (:args where))))
-                   (not (source-form? (:args where))))
-            (pushdown-implied-restrictions
-              c helpers (nth (:qorig-where parsed-q) i) gseq)
-            c)))
+        (if (and (instance? Predicate where) (not (source-form? (:args where))))
+          (let [vars   (qu/collect-vars (:args where))
+                clause (nth (:qorig-where parsed-q) i)]
+            (case (count vars)
+              0 c
+              1 (let [v (first vars)]
+                  (if-let [paths (get @sites v)]
+                    (-> c
+                        (update :late-clauses #(remove #{clause} %))
+                        (update :opt-clauses conj clause)
+                        (update :graph add-pred-clause helpers paths clause v))
+                    c))
+              (pushdown-implied-restrictions c helpers clause sites)))
+          c))
       context (:qwhere parsed-q))))
