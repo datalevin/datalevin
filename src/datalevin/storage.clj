@@ -1130,7 +1130,8 @@
             maps      (mapv peek attrs-v)
             nvs       (count (remove :skip? maps))
             skips     (boolean-array (map :skip? maps))
-            preds     (object-array (map :pred maps))
+            ;; Streaming callers can run independent ranges of the same step.
+            preds     (object-array (map (comp qpred/fork-predicate :pred) maps))
             has-fidx?   (boolean (some :fidx maps))
             cache-eids? (and (not has-fidx?)
                              (not-any? #(false? (:cache-eids? %)) maps))

@@ -19,7 +19,7 @@
               expected (filterv odd? expanded)
               ranges   (min n (* 4 16))
               result   (#'partition/execute-partitioned-steps
-                        nil [:expand :filter] input 4 step)]
+                        nil [:expand :filter] input 4 step nil)]
           (is (= ranges (:range-count result) (count @sizes)))
           (is (every? pos? @sizes))
           (is (= [(count expanded) (count expected)] (:counts result)))

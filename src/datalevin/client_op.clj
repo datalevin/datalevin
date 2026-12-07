@@ -17,12 +17,11 @@
    [datalevin.constants :as c]
    [datalevin.datom :as d]
    [datalevin.lmdb :as l]
-   [datalevin.native-value :as nv]
-   [datalevin.util :as u])
+   [datalevin.native-value :as nv])
   (:import
    [datalevin NativeValue]
    [java.security MessageDigest]
-   [java.util UUID]))
+   [java.util HexFormat UUID]))
 
 (def ^:const kv-info-key-prefix "__ha-client-op__/")
 
@@ -31,6 +30,8 @@
 (def ^:const tx-data-ack-response-kind :tx-data-ack)
 (def ^:const kv-result-response-kind :kv-result)
 (def ^:const command-complete-response-kind :command-complete)
+
+(def ^:private ^HexFormat request-hash-format (.withUpperCase (HexFormat/of)))
 
 (defn new-client-op-id
   []
@@ -42,7 +43,7 @@
     (binding [nv/*wire-native-value* true]
       (b/with-serialized-bf [buffer payload]
         (.update md buffer)))
-    (u/hexify (.digest md))))
+    (.formatHex request-hash-format (.digest md))))
 
 (defn tx-request-payload
   [request-type db-name txs simulated?]

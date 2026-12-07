@@ -111,24 +111,27 @@
     out))
 
 (defn- execute-step-partition
-  [db steps ^List tuples step-execute]
+  [db steps ^List tuples step-execute finish-range]
   (binding [storage/*parallel-list-scan?* false]
     (loop [remaining steps
            tuples    tuples
            counts    []]
-      (if-let [step (first remaining)]
-        (if (zero? (.size tuples))
-          {:tuples tuples
-           :counts (into counts (repeat (count remaining) 0))}
-          (let [result (or (step-execute step db tuples) (FastList.))]
-            (recur (next remaining) result
-                   (conj counts (.size ^List result)))))
-        {:tuples tuples :counts counts}))))
+      (cond
+        (zero? (.size tuples))
+        {:tuples tuples
+         :counts (into counts (repeat (+ (count remaining) (if finish-range 1 0)) 0))}
+
+        (seq remaining)
+        (let [result (or (step-execute (first remaining) db tuples) (FastList.))]
+          (recur (next remaining) result (conj counts (.size ^List result))))
+
+        finish-range (finish-range tuples counts)
+        :else {:tuples tuples :counts counts}))))
 
 (def ^:private ^:const ranges-per-participant 16)
 
 (defn- execute-partitioned-steps
-  [db steps ^List tuples participants step-execute]
+  [db steps ^List tuples participants step-execute finish-range]
   (let [participants (long participants)
         n            (.size tuples)
         range-count  (min n (* ranges-per-participant participants))
@@ -137,6 +140,7 @@
                                tuples (quot (* i n) range-count)
                                (quot (* (inc i) n) range-count)))
                            (range range-count))
+        list-steps   (if finish-range (pop steps) steps)
         results      (object-array range-count)
         next-range   (AtomicInteger.)
         run-worker   (fn []
@@ -145,7 +149,7 @@
                            (when (< i range-count)
                              (aset results i
                                    (execute-step-partition
-                                     db steps (nth partitions i) step-execute))
+                                     db list-steps (nth partitions i) step-execute finish-range))
                              (recur (.getAndIncrement next-range))))
                          (catch Throwable e
                            (.set next-range (int range-count))
@@ -176,7 +180,7 @@
         (throw e)))))
 
 (defn- execute-partition-segment
-  [db steps segment-start segment-end ^List source step-type step-execute explain]
+  [db steps segment-start segment-end ^List source step-type step-execute explain finish-range]
   (let [segment-start (long segment-start)
         segment-end   (long segment-end)]
     (loop [idx    segment-start
@@ -201,29 +205,33 @@
             (if (< 1 participants)
               (let [segment (subvec steps idx segment-end)
                     result  (execute-partitioned-steps
-                              db segment tuples participants step-execute)]
+                              db segment tuples participants step-execute finish-range)]
                 (when explain
                   (vswap! explain update :partitioned-execution (fnil conj [])
-                          {:mode :partitioned-segment
-                           :segment-start-step-index segment-start
-                           :split-step-index idx
-                           :segment-end-step-index segment-end
-                           :input-rows tuple-count
-                           :partitions participants
-                           :ranges (:range-count result)
-                           :segment-step-count
-                           (- segment-end segment-start)
-                           :segment-step-types
-                           (mapv step-type
+                          (cond->
+                            {:mode :partitioned-segment
+                             :segment-start-step-index segment-start
+                             :split-step-index idx
+                             :segment-end-step-index segment-end
+                             :input-rows tuple-count
+                             :partitions participants
+                             :ranges (:range-count result)
+                             :segment-step-count
+                             (- segment-end segment-start)
+                             :segment-step-types
+                             (mapv step-type
                                  (subvec steps segment-start segment-end))
-                           :partitioned-step-count remaining
-                           :partitioned-step-types (mapv step-type segment)
-                           :previous-step-type
-                           (when (pos? segment-start)
-                             (step-type (nth steps (dec segment-start))))
-                           :next-step-type
-                           (when (< segment-end (count steps))
-                             (step-type (nth steps segment-end)))}))
+                             :partitioned-step-count remaining
+                             :partitioned-step-types (mapv step-type segment)
+                             :previous-step-type
+                             (when (pos? segment-start)
+                               (step-type (nth steps (dec segment-start))))
+                             :next-step-type
+                             (when (< segment-end (count steps))
+                               (step-type (nth steps segment-end)))}
+                            finish-range
+                            (assoc :local-minimum {:input-rows (peek (:counts result))
+                                                   :retained-rows (.size ^List (:tuples result))}))))
                 {:tuples (:tuples result)
                  :counts (into counts (:counts result))})
               (let [result (or (step-execute (nth steps idx) db tuples)
@@ -236,11 +244,14 @@
    (execute db steps step-type step-execute pipeline-span explain
             (next-partition-segment steps 0 step-type)))
   ([db steps step-type step-execute pipeline-span explain first-segment]
+   (execute db steps step-type step-execute pipeline-span explain first-segment nil))
+  ([db steps step-type step-execute pipeline-span explain first-segment finish-range]
    (loop [idx 0 tuples nil counts [] segment first-segment]
      (if-let [[start end] segment]
        (let [prefix (pipeline-span (subvec steps idx start) tuples)
              result (execute-partition-segment
-                      db steps start end (:tuples prefix) step-type step-execute explain)]
+                      db steps start end (:tuples prefix) step-type step-execute explain
+                      (when (= end (count steps)) finish-range))]
          (recur (long end) (:tuples result)
                 (into (into counts (:counts prefix)) (:counts result))
                 (next-partition-segment steps end step-type)))

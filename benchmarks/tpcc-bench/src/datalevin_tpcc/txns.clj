@@ -3,6 +3,7 @@
   All except the intentionally relaxed Stock-Level read use one explicit
   transaction, including Order-Status's dependent reads."
   (:require [datalevin.core :as d]
+            [datalevin.db :as db]
             [datalevin-tpcc.common :as common]
             [datalevin-tpcc.schema :as schema])
   (:import [java.time Instant]))
@@ -34,6 +35,82 @@
                       db :ave attr bound nil 1))]
     (when (and (= attr (:a datom)) (= prefix (pop (:v datom)))) datom)))
 
+(def ^:private item-pattern [:db/id :item/price :item/name :item/data])
+
+(defn- stock-pattern [dist-attr]
+  [:db/id dist-attr :stock/quantity :stock/ytd
+   :stock/order-cnt :stock/remote-cnt :stock/data])
+
+(defn- stock-values [stock]
+  ((juxt :stock/quantity :stock/ytd :stock/order-cnt :stock/remote-cnt) stock))
+
+(defn- order-line-write
+  [w dist-attr order line-id number {:keys [i-id supply-w qty]} item stock before]
+  (let [s-eid (:db/id stock)
+        [quantity ytd ocnt rcnt :as after]
+        (common/stock-after-lines before [qty] (not= supply-w w))
+        result (common/new-order-line-result
+                 number i-id supply-w qty (:item/name item) (first before)
+                 (:item/price item) (:item/data item) (:stock/data stock))]
+    [after
+     [[:db/add s-eid :stock/quantity quantity]
+      [:db/add s-eid :stock/ytd ytd]
+      [:db/add s-eid :stock/order-cnt ocnt]
+      [:db/add s-eid :stock/remote-cnt rcnt]
+      {:db/id line-id :order-line/order order :order-line/number number
+       :order-line/stock s-eid :order-line/quantity (long qty)
+       :order-line/amount (:amount result)
+       :order-line/dist-info (get stock dist-attr)}]
+     result]))
+
+(defn- stage-remote-order!
+  [tx db w w-eid dist-attr lines header]
+  (let [items (d/pull-many db item-pattern
+                           (mapv (fn [{:keys [i-id]}] [:item/id i-id]) lines))
+        prefix (vec (take-while (comp :db/id second) (map vector lines items)))
+        remote (into #{} (comp (map (comp :supply-w first)) (remove #{w})) prefix)
+        suppliers (into {w w-eid}
+                        (map (juxt :warehouse/id :db/id))
+                        (when (seq remote)
+                          (d/pull-many db [:db/id :warehouse/id]
+                                       (mapv #(vector :warehouse/id %) remote))))
+        stocks (when (seq prefix)
+                 (d/pull-many db (stock-pattern dist-attr)
+                              (mapv (fn [[{:keys [supply-w]} item]]
+                                      [:stock/key [(suppliers supply-w) (:db/id item)]])
+                                    prefix)))
+        invalid (:i-id (nth lines (count prefix) nil))]
+    (loop [pending (seq (map vector prefix stocks))
+           number 1 stock-state {} writes header results []]
+      (if-let [[[line item] stock] (first pending)]
+        (let [s-eid (:db/id stock)
+              before (or (get stock-state s-eid) (stock-values stock))
+              [after forms result] (order-line-write w dist-attr -1 (- -2 number)
+                                                     number line item stock before)]
+          (recur (next pending) (inc number) (assoc stock-state s-eid after)
+                 (into writes forms) (conj results result)))
+        (do
+          ;; Stage the header and valid prefix even when an invalid item forces rollback.
+          (d/transact-ack! tx writes)
+          [results invalid])))))
+
+(defn- stage-embedded-order!
+  [tx w w-eid dist-attr lines header]
+  (let [order (get-in (d/transact! tx header) [:tempids -1])
+        pattern (stock-pattern dist-attr)]
+    (loop [pending (seq lines) number 1 results []]
+      (if-let [{:keys [i-id supply-w] :as line} (first pending)]
+        (let [db (d/db tx)]
+          (if-let [item (d/pull db item-pattern [:item/id i-id])]
+            (let [supply (if (= supply-w w) w-eid (warehouse-id db supply-w))
+                  stock (d/pull db pattern [:stock/key [supply (:db/id item)]])
+                  [_ forms result] (order-line-write w dist-attr order -1 number line item stock
+                                                     (stock-values stock))]
+              (d/transact! tx forms)
+              (recur (next pending) (inc number) (conj results result)))
+            [results i-id]))
+        [results nil]))))
+
 (defn- new-order-tx!
   "Execute on a transaction-bound connection. The observer sees staged writes
   before an invalid item aborts; every valid prefix is actually performed."
@@ -51,54 +128,27 @@
         o-id (:district/next-o-id district)
         entry (now-str)
         dist-attr (common/stock-dist-attr d)
-        stock-pattern [:db/id dist-attr :stock/quantity :stock/ytd
-                       :stock/order-cnt :stock/remote-cnt :stock/data]
         all-local (long (if (every? #(= w (:supply-w %)) ol) 1 0))]
     (when (nil? d-eid) (throw (ex-info "No such district" {:w w :d d})))
-    (let [report (d/transact!
-                   tx
-                   [[:db/add d-eid :district/next-o-id (inc o-id)]
-                    {:db/id -1 :orders/id o-id :orders/district d-eid
-                     :orders/customer (:db/id customer) :orders/entry-d entry
-                     :orders/ol-cnt (count ol) :orders/all-local all-local}
-                    {:db/id -2 :new-order/order -1 :new-order/key [d-eid o-id]}])
-          order (get-in report [:tempids -1])]
-      ;; Keep the inserted entity ID. Lines link straight to it, without
-      ;; resolving the order's business key for each insert.
-      (loop [lines (seq ol) number 1 results []]
-        (if-let [{:keys [i-id supply-w qty]} (first lines)]
-          (let [db (d/db tx)]
-            (if-let [item (d/pull db [:db/id :item/price :item/name :item/data] [:item/id i-id])]
-              (let [supply (if (= supply-w w) w-eid (warehouse-id db supply-w))
-                    stock (d/pull db stock-pattern [:stock/key [supply (:db/id item)]])
-                    [quantity ytd ocnt rcnt]
-                    (common/stock-after-lines
-                      ((juxt :stock/quantity :stock/ytd :stock/order-cnt :stock/remote-cnt) stock)
-                      [qty] (not= supply-w w))
-                    result (common/new-order-line-result
-                             number i-id supply-w qty (:item/name item)
-                             (:stock/quantity stock) (:item/price item)
-                             (:item/data item) (:stock/data stock))
-                    s-eid (:db/id stock)]
-                (d/transact! tx
-                  [[:db/add s-eid :stock/quantity quantity]
-                   [:db/add s-eid :stock/ytd ytd]
-                   [:db/add s-eid :stock/order-cnt ocnt]
-                   [:db/add s-eid :stock/remote-cnt rcnt]
-                   {:db/id -1 :order-line/order order :order-line/number number
-                    :order-line/stock s-eid :order-line/quantity (long qty)
-                    :order-line/amount (:amount result)
-                    :order-line/dist-info (get stock dist-attr)}])
-                (recur (next lines) (inc number) (conj results result)))
-              (do
-                (when before-rollback (before-rollback db))
-                (d/abort-transact tx)
-                (common/new-order-rollback-result
-                  w d c o-id i-id (:customer/last customer) (:customer/credit customer)))))
-          (common/new-order-result
-            w d c o-id entry (:customer/last customer) (:customer/credit customer)
-            (:customer/discount customer) (:warehouse/tax warehouse)
-            (:district/tax district) results))))))
+    (let [header [[:db/add d-eid :district/next-o-id (inc o-id)]
+                  {:db/id -1 :orders/id o-id :orders/district d-eid
+                   :orders/customer (:db/id customer) :orders/entry-d entry
+                   :orders/ol-cnt (count ol) :orders/all-local all-local}
+                  {:db/id -2 :new-order/order -1 :new-order/key [d-eid o-id]}]
+          [results invalid-item]
+          (if (db/remote-store? (:store db))
+            (stage-remote-order! tx db w w-eid dist-attr ol header)
+            (stage-embedded-order! tx w w-eid dist-attr ol header))]
+      (if invalid-item
+        (do
+          (when before-rollback (before-rollback (d/db tx)))
+          (d/abort-transact tx)
+          (common/new-order-rollback-result
+            w d c o-id invalid-item (:customer/last customer) (:customer/credit customer)))
+        (common/new-order-result
+          w d c o-id entry (:customer/last customer) (:customer/credit customer)
+          (:customer/discount customer) (:warehouse/tax warehouse)
+          (:district/tax district) results)))))
 
 (defn new-order! [conn input]
   (d/with-transaction [tx conn] (new-order-tx! tx input nil)))

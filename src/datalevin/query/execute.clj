@@ -515,7 +515,8 @@
                        fused-plan
                        (assoc context ::fused/plan fused-plan
                               :fused-aggregation-plan (:summary fused-plan))
-                       (and ordinary? (nil? result-set)) (live-projection/plan context)
+                       (and ordinary? (nil? result-set))
+                       (-> context live-projection/plan aggregate-plan/plan-local-minima)
                        :else context)]
       (if (= result-set #{})
         (do (plan-explain) context)

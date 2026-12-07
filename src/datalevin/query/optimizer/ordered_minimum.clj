@@ -9,18 +9,11 @@
 ;;
 (ns ^:no-doc datalevin.query.optimizer.ordered-minimum
   "Plan independent ordered minima over connected, scalar reference joins."
-  (:require [datalevin.parser :as dp])
+  (:require [datalevin.parser :as dp]
+            [datalevin.query.optimizer.aggregate :as aggregate])
   (:import
-   [datalevin.parser BindScalar Constant DefaultSrc Pattern PlainSymbol
+   [datalevin.parser BindScalar Constant DefaultSrc Pattern
     SrcVar Variable]))
-
-(defn- minimum-var
-  [element]
-  (when (dp/aggregate? element)
-    (let [{f :fn args :args} element]
-      (when (and (instance? PlainSymbol f) (= 'min (:symbol f))
-                 (= 1 (count args)) (instance? Variable (first args)))
-        (:symbol (first args))))))
 
 (defn- triple
   [clause]
@@ -40,7 +33,7 @@
 (defn- recognize
   [{:keys [qfind qin qwhere qwith qhaving qorder qlimit qoffset qreturn-map]}]
   (let [elements (dp/find-elements qfind)]
-    (when (minimum-var (first elements))
+    (when (aggregate/minimum-var (first elements))
       (let [input (first qin)]
         (when (and (= 1 (count qin))
                    (instance? BindScalar input)
@@ -49,7 +42,7 @@
                    (not-any? some? [qwith qorder qlimit qoffset qreturn-map])
                    (empty? qhaving)
                    (<= 2 (count qwhere) 32))
-          (let [targets  (mapv minimum-var elements)
+          (let [targets  (mapv aggregate/minimum-var elements)
                 patterns (mapv triple qwhere)]
             (when (and (every? some? targets) (every? some? patterns))
               {:targets targets :patterns patterns})))))))

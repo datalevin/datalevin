@@ -63,6 +63,41 @@
                                 [(:value attr) :db/valueType])))))
     patterns))
 
+(defn minimum-var
+  "The input variable of a built-in, unary MIN."
+  [element]
+  (when (dp/aggregate? element)
+    (let [{f :fn args :args} element]
+      (when (and (instance? PlainSymbol f) (= 'min (:symbol f))
+                 (= 1 (count args)) (instance? Variable (first args)))
+        (:symbol (first args))))))
+
+(def ^:dynamic *local-minimum-min-rows*
+  "Minimum estimated terminal rows for range-local MIN. Nil disables the rule."
+  32768)
+
+(defn plan-local-minima
+  "Large terminal joins may return a witness per minimum from each partition.
+   The ordinary aggregate combines those witnesses using the original layout."
+  [{:keys [parsed-q plan sources] :as context}]
+  (let [elements (dp/find-elements (:qfind parsed-q))]
+    (or
+      (when (and *local-minimum-min-rows* (minimum-var (first elements)))
+        (let [components (get plan '$)
+              stage      (peek (first components))]
+          (when (and (= 1 (count plan)) (= 1 (count components))
+                     (>= (long (or (:size stage) 0)) (long *local-minimum-min-rows*))
+                     (not-any? seq [(:rels context) (:late-clauses context)
+                                    (:access-plans context) (:qwith parsed-q) (:qhaving parsed-q)])
+                     (not-any? some? [(:aggregate-enrichment context) (:post-top-k-enrichment context)
+                                      (:qorder parsed-q) (:qlimit parsed-q) (:qoffset parsed-q)]))
+            (let [variables (mapv minimum-var elements)
+                  patterns  (filterv #(instance? Pattern %) (:qwhere parsed-q))]
+              ;; Only regroup comparisons over a known, uniformly ordered domain.
+              (when (every? #(and % (native-value-domain? sources % patterns)) variables)
+                (assoc context :local-minimum-vars (vec (distinct variables))))))))
+      context)))
+
 (defn simplify-distinct-counts
   "Select ordinary count over the existing distinct find projection. Retain
   element positions and all other aggregate contracts, including HAVING."

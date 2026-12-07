@@ -77,8 +77,10 @@ payments. All nine SQL rows can be reconstructed by following these relationship
 
 The loader computes entity IDs from disjoint table ranges and complete business
 keys, following JOB's approach. It constructs references arithmetically without
-an entity lookup map. Runtime inserts use normal transaction tempids; New-Order
-reuses the returned order ID and retrieved stock IDs for its line references.
+an entity lookup map. Remote New-Order fetches items and stock in batches, then
+stages the order and all valid lines together. Lines link to the order's
+transaction tempid and the retrieved stock IDs. Embedded New-Order stages each
+line using the order ID returned by the header write.
 
 Unique composite keys contain references plus local IDs: district
 `[warehouse id]`, customer `[district id]`, stock `[warehouse item]`, order
@@ -191,10 +193,12 @@ Transaction coordination follows each engine's native model:
 All backends share the stock calculation from
 [TPC-C §2.4.2](https://www.tpc.org/TPC_Documents_Current_Versions/pdf/tpc-c_v5.11.0.pdf#page=30):
 subtract the ordered quantity when stock is at least that quantity plus 10;
-otherwise add 91 after subtracting it. Repeated lines for the same supplying
-warehouse and item read and update the stock row in input order within the same
-transaction. This preserves multiple replenishments and increments the order
-and remote counters for each applicable line.
+otherwise add 91 after subtracting it. The drivers apply repeated stock updates
+in input order within the same transaction. Remote Datalevin carries forward
+the stock state for a repeated key as it builds the write. This preserves multiple
+replenishments and increments the order and remote counters for each applicable
+line. If an item is invalid, Datalevin stages the order and valid prefix before
+rolling back.
 
 All drivers check two New-Order invariants after every run:
 

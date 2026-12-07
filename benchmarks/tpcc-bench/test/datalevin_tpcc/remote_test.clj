@@ -40,11 +40,20 @@
               _ (is (true? (:wal? (d/opts conn))))
               before (check/payment-state conn)
               order {:w 1 :d 1 :c 1 :ol [{:i-id 1 :supply-w 1 :qty 2}
-                                         {:i-id 2 :supply-w 2 :qty 3}]}
+                                         {:i-id 2 :supply-w 2 :qty 3}
+                                         {:i-id 1 :supply-w 1 :qty 1}]}
               payment {:w 1 :d 1 :c 1 :c-w 2 :c-d 1 :amount 5.0 :by-name? false}
               start (promise)
               jobs [(fn [c] (tx/new-order! c order))
-                    (fn [c] (tx/new-order! c (assoc-in order [:ol 1 :i-id] 100001)))
+                    (fn [c]
+                      (d/with-transaction [tx c]
+                        (let [stock (td/lookup-ref @tx "stock" [1 1])
+                              quantity (:stock/quantity (d/pull @tx [:stock/quantity] stock))]
+                          (#'tx/new-order-tx!
+                            tx (assoc-in order [:ol 1 :i-id] 100001)
+                            (fn [db]
+                              (is (= (- quantity 2)
+                                     (:stock/quantity (d/pull db [:stock/quantity] stock)))))))))
                     (fn [c] (tx/payment! c payment))
                     (fn [c] (tx/payment! c payment))]
               workers (mapv (fn [c f] (future @start (f c))) peers jobs)]
@@ -52,15 +61,16 @@
           (let [results (mapv #(try @% (catch Throwable e e)) workers)]
             (doseq [result results :when (instance? Throwable result)]
               (println "REMOTE TRANSACTION ERROR" (ex-message result) (ex-data (ex-cause result))))
-            (is (= [:ok :invalid-item :ok :ok] (mapv :status results))))
+            (is (= [:ok :invalid-item :ok :ok] (mapv :status results)))
+            (is (= [100 100 98] (mapv :stock-quantity (:order-lines (first results))))))
           (is (= 3002 (tx/district-next-o-id conn 1 1)))
           (is (= 1 (tx/order-count conn 1 1)))
           (is (empty? (check/payment-errors before (check/payment-state conn)
                                             {[1 1] {:amount 10.0 :count 2}}
                                             {[2 1] {:amount 10.0 :count 2}})))
-          (is (= 98 (:stock/quantity (d/pull @conn [:stock/quantity] (td/lookup-ref @conn "stock" [1 1])))))
+          (is (= 97 (:stock/quantity (d/pull @conn [:stock/quantity] (td/lookup-ref @conn "stock" [1 1])))))
           (is (= 97 (:stock/quantity (d/pull @conn [:stock/quantity] (td/lookup-ref @conn "stock" [2 2])))))
-          (is (= 2 (:lines (tx/order-status! conn {:w 1 :d 1 :c 1}))))
+          (is (= 3 (:lines (tx/order-status! conn {:w 1 :d 1 :c 1}))))
           (is (= 2 (:low-stock (tx/stock-level! conn {:w 1 :d 1 :threshold 101}))))
           (is (= 1 (:delivered (tx/delivery! conn {:w 1 :carrier 2}))))
           (is (= 0 (tx/new-order-count conn 1 1)))
@@ -82,7 +92,7 @@
                       :committed))]
             (try
               (is (= :aborted (deref a 10000 :timeout)))
-              (is (= 98 (:stock/quantity (d/pull @conn [:stock/quantity] (td/lookup-ref @conn "stock" [1 1])))))
+              (is (= 97 (:stock/quantity (d/pull @conn [:stock/quantity] (td/lookup-ref @conn "stock" [1 1])))))
               (finally (deliver release true)))
             (is (= :committed @b))
             (is (= 96 (:stock/quantity (d/pull @conn [:stock/quantity] (td/lookup-ref @conn "stock" [1 1]))))))))

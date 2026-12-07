@@ -39,6 +39,7 @@
    [java.util.concurrent ConcurrentHashMap]
    [datalevin.db DB]
    [datalevin.storage Store]
+   [datalevin.utl MinimumTuples]
    [org.eclipse.collections.impl.list.mutable FastList]))
 
 (def ^:dynamic *explain* nil)
@@ -698,6 +699,15 @@
   [steps]
   (into [] (remove #(identical? :identity (-type %))) steps))
 
+(defn- local-minimum-finisher
+  [db variables attrs step]
+  (when (and (seq variables) (every? #(contains? attrs %) variables))
+    (let [indices (int-array (map attrs variables))]
+      (fn [tuples counts]
+        (let [sink (MinimumTuples. indices)]
+          (step-execute-pipe step db (p/list-tuple-pipe tuples) sink)
+          {:tuples (.rows sink) :counts (conj counts (.inputCount sink))})))))
+
 (defn- segmented-execution
   [context db attrs steps first-segment]
   (let [{:keys [tuples counts]}
@@ -707,7 +717,8 @@
             (pipeline/execute-span
               db span source (and *explain* *intermediate-counts?*)
               step-execute step-execute-pipe))
-          *explain* first-segment)]
+          *explain* first-segment
+          (local-minimum-finisher db (:local-minimum-vars context) attrs (peek steps)))]
     (pipeline/save-intermediate-counts
       (when (and *explain* *intermediate-counts?*) (:intermediates context))
       steps counts)
