@@ -62,7 +62,8 @@
           (let [pos (long pos)
                 pos (+ pos
                        (count (take-while
-                                #(#{:tuple-predicate :not-join} (qplan/step-type %))
+                                #(#{:tuple-predicate :not-join}
+                                   (qplan/step-type %))
                                 (subvec steps (inc pos)))))]
             (assoc (vec plans) idx
                    (update (nth plans idx) :steps
@@ -146,7 +147,8 @@
           (reduce-kv
             (fn [p [src idx] clauses]
               (update-in p [src idx]
-                         #(add-not-join-steps place-existence context src % clauses)))
+                         #(add-not-join-steps
+                            place-existence context src % clauses)))
             plan' groups)]
       (-> context
           (assoc :plan planned)
@@ -180,21 +182,24 @@
 
 (defn- filtered-semi-join
   [required plans]
-  (let [tail (peek plans)
-        steps (:steps tail)
-        previous (when (< 1 (count plans)) (nth plans (- (count plans) 2)))
-        input (peek (:steps previous))]
+  (let [tail     (peek plans)
+        steps    (:steps tail)
+        previous (when (< 1 (count plans))
+                   (nth plans (- (count plans) 2)))
+        input    (peek (:steps previous))]
     (if (and input (filtered-link-steps? steps)
              (> (long (:size tail)) (long (:size previous))))
-      (let [cols (:cols input)
-            added (set/difference (qu/collect-vars (:cols (peek steps))) (qu/collect-vars cols))]
+      (let [cols  (:cols input)
+            added (set/difference (qu/collect-vars (:cols (peek steps)))
+                                  (qu/collect-vars cols))]
         (if (some required added)
           plans
           (let [step (assoc (qplan/->SemiJoinStep
                               (:out input) (:out (peek steps)) cols cols
                               (:strata input) (:seen-or-joins input) steps)
                             :key-indices (semi-join-key-indices cols steps))]
-            (conj (pop plans) (assoc tail :size (:size previous) :steps [step])))))
+            (conj (pop plans)
+                  (assoc tail :size (:size previous) :steps [step])))))
       plans)))
 
 (defn- plan-filtered-semi-joins
@@ -207,12 +212,14 @@
                  (map
                    (fn [[src components]]
                      (let [required (required-plan-vars context src)
-                           single? (= 1 (count components))]
-                       [src (mapv #(or (when single?
-                                         (early-witness/place (get sources src) % required
-                                                              (:parsed-q context)))
-                                       (filtered-semi-join required %))
-                                  components)])))
+                           single?  (= 1 (count components))]
+                       [src (mapv
+                              #(or (when single?
+                                     (early-witness/place
+                                       (get sources src) % required
+                                       (:parsed-q context)))
+                                   (filtered-semi-join required %))
+                              components)])))
                  plan))
     context))
 
@@ -226,12 +233,15 @@
         test-step  (first (:steps stage))]
     (when (and (number? (:size previous))
                (<= (long c/hash-join-min-input-size) (long (:size previous)))
-               projection comparison test-step
-               (= :merge (qplan/step-type projection) (qplan/step-type test-step))
+               projection
+               comparison
+               test-step
+               (= :merge (qplan/step-type projection)
+                  (qplan/step-type test-step))
                (= :tuple-predicate (qplan/step-type comparison)))
-      (let [fields (:attrs-v projection)
-            [[attr opts]] (:attrs-v test-step)
-            value (:constant-value opts)
+      (let [fields             (:attrs-v projection)
+            [[attr opts]]      (:attrs-v test-step)
+            value              (:constant-value opts)
             [[f x y :as call]] (:clause comparison)]
         (when (and (= (:cols comparison) (:cols projection) (:cols test-step))
                    (= (:index test-step) (dec (count (:cols projection))))
@@ -248,59 +258,79 @@
                            fields)
                    (let [cols (:cols projection)]
                      (when (<= (count fields) (count cols))
-                       (let [payload (subvec cols (- (count cols) (count fields))
+                       (let [payload (subvec cols
+                                             (- (count cols) (count fields))
                                              (dec (count cols)))]
-                         (every? (fn [v] (some #(and (set? %) (contains? % v)) payload)) [x y])))))
+                         (every?
+                           (fn [v]
+                             (some #(and (set? %) (contains? % v)) payload))
+                           [x y])))))
           (let [{:keys [schema revision]} @snapshot
-                props (mapv #(schema (first %)) fields)
-                target (schema attr)]
+                props                     (mapv #(schema (first %)) fields)
+                target                    (schema attr)]
             (when (and (= :db.type/string (:db/valueType target))
                        (not (:db/noindex target))
                        (= :db.type/ref (:db/valueType (peek props)))
-                       (every? #(not= :db.cardinality/many (:db/cardinality %)) props)
-                       (every? #(= :db.type/string (:db/valueType %)) (pop props)))
-              (let [key  (b/indexable nil (:db/aid target) value :db.type/string c/g0)
+                       (every? #(not= :db.cardinality/many (:db/cardinality %))
+                               props)
+                       (every? #(= :db.type/string (:db/valueType %))
+                               (pop props)))
+              (let [key  (b/indexable
+                           nil (:db/aid target) value :db.type/string c/g0)
                     aids (mapv :db/aid props)]
                 (when (and (apply < aids) (not (b/giant? key))
                            ;; Price one posting scan against per-candidate lookups.
-                           (< (long (i/av-size store attr value)) (long (:size previous))))
+                           (< (long (i/av-size store attr value))
+                              (long (:size previous))))
                   (qplan/->ReferenceMembershipStep
                     [projection comparison test-step]
-                    {:key key :index (:index projection) :aids (int-array aids) :revision revision}
-                    (:in projection) (:out test-step) (:cols test-step)
-                    (:strata test-step) (:seen-or-joins test-step)))))))))))
+                    {:key      key
+                     :index    (:index projection)
+                     :aids     (int-array aids)
+                     :revision revision}
+                    (:in projection)
+                    (:out test-step)
+                    (:cols test-step)
+                    (:strata test-step)
+                    (:seen-or-joins test-step)))))))))))
 
-(defn- plan-reference-membership [{:keys [plan sources] :as context}]
+(defn- plan-reference-membership
+  [{:keys [plan sources] :as context}]
   (if (and *reference-membership?* (seq plan))
     (assoc context :plan
            (reduce-kv
              (fn [out src components]
                (let [database (sources src)
-                     store (:store database)]
-                 (assoc out src
-                        (if (and (instance? Store store)
-                                 (not (lmdb/writing? (.-lmdb ^Store store)))
-                                 (not (db/pending-tx-cache? database)))
-                          (let [snapshot (delay (i/schema-snapshot store))]
-                            (mapv
-                              (fn [trace]
-                                (reduce
-                                  (fn [stages stage]
-                                    (if-let [step (when-let [previous (peek stages)]
-                                                    (reference-membership-step
-                                                      store snapshot stage previous))]
-                                      (let [previous (peek stages)
-                                            prefix (vec (:steps previous))
-                                            suffix (next (:steps stage))]
-                                        (cond-> (conj (pop stages)
-                                                      (assoc previous :steps
-                                                             (conj (subvec prefix 0 (- (count prefix) 2))
-                                                                   step)))
-                                          suffix (conj (assoc stage :steps suffix))))
-                                      (conj stages stage)))
-                                  [] trace))
-                              components))
-                          components))))
+                     store    (:store database)]
+                 (assoc
+                   out src
+                   (if (and (instance? Store store)
+                            (not (lmdb/writing? (.-lmdb ^Store store)))
+                            (not (db/pending-tx-cache? database)))
+                     (let [snapshot (delay (i/schema-snapshot store))]
+                       (mapv
+                         (fn [trace]
+                           (reduce
+                             (fn [stages stage]
+                               (if-let [step (when-let [previous (peek stages)]
+                                               (reference-membership-step
+                                                 store snapshot stage previous))]
+                                 (let [previous (peek stages)
+                                       prefix   (vec (:steps previous))
+                                       suffix   (next (:steps stage))]
+                                   (cond->
+                                       (conj
+                                         (pop stages)
+                                         (assoc previous :steps
+                                                (conj (subvec
+                                                        prefix
+                                                        0 (- (count prefix) 2))
+                                                      step)))
+                                     suffix (conj (assoc stage :steps suffix))))
+                                 (conj stages stage)))
+                             [] trace))
+                         components))
+                     components))))
              {} plan))
     context))
 

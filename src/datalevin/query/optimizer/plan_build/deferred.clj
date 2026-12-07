@@ -23,11 +23,9 @@
    [datalevin.query.plan :as qplan]
    [datalevin.util :as u]))
 
-(def ^:private ^:const ^long max-deferred-attribute-groups
-  4)
+(def ^:private ^:const ^long max-deferred-attribute-groups 4)
 
-(def ^:private ^:const ^long max-deferred-attribute-plan-nodes
-  10)
+(def ^:private ^:const ^long max-deferred-attribute-plan-nodes 10)
 
 (defn- component-connection-vars
   [nodes component]
@@ -82,11 +80,12 @@
                    (fn [e]
                      (let [{:keys [free mcount]} (get nodes e)
                            clauses
-                           (filterv #(and (not (contains? already-late-attrs
-                                                         (:attr %)))
-                                          (movable-attribute-clause?
-                                            db connection-vars %))
-                                    free)]
+                           (filterv
+                             #(and (not (contains? already-late-attrs
+                                                   (:attr %)))
+                                   (movable-attribute-clause?
+                                     db connection-vars %))
+                             free)]
                        (when (and (not (int? e))
                                   (< (long c/init-exec-size-threshold)
                                      (long mcount))
@@ -94,21 +93,22 @@
                          [e clauses]))))
                  component)
            raw-groups
-           (for [[e clauses] (sort-by (comp str key) candidates)
+           (for [[e clauses]    (sort-by (comp str key) candidates)
                  [role grouped] (sort-by
                                   (comp str key)
                                   (group-by attribute-group-role clauses))]
-             (let [id [:datalevin.query.optimizer.plan-build/attribute-group e role]]
-               [id {:id id
-                    :owner e
-                    :role role
+             (let [id [:datalevin.query.optimizer.plan-build/attribute-group
+                       e role]]
+               [id {:id      id
+                    :owner   e
+                    :role    role
                     :clauses (vec (sort-by (comp (aid db) :attr) grouped))
                     :selectivity
                     (reduce * 1.0
                             (map #(attribute-clause-selectivity db %)
                                  grouped))}]))
-           groups (into {} raw-groups)
-           node-count (+ (count component) (count groups))]
+           groups          (into {} raw-groups)
+           node-count      (+ (count component) (count groups))]
        (when (and (seq groups)
                   (<= (count groups) max-deferred-attribute-groups)
                   (<= node-count max-deferred-attribute-plan-nodes))
@@ -126,8 +126,8 @@
                                                free)))
                                    recount-node)))))
                  nodes candidates)]
-           {:nodes nodes'
-            :groups groups
+           {:nodes     nodes'
+            :groups    groups
             :component (into (vec component) (map first raw-groups))}))))))
 
 (defn- selective-anchor-node?

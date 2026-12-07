@@ -36,6 +36,22 @@
         (is (= (set expected) (set (:result plan))))
         (is (nil? (:unique-group-aggregation plan)))))))
 
+(deftest grouped-find-expressions-preserve-witnesses-and-having
+  (let [q '[:find (+ (/ (sum ?x) (sum ?y)) 1) ?group (sum ?x)
+            :with ?id :in [[?id ?group ?x ?y]]
+            :having [(> (+ (/ (sum ?x) (sum ?y)) 1) 2)]]
+        rows (mapv (fn [id]
+                     (if (even? id) [id :a 3 2] [id :b 1 2]))
+                   (range 32768))
+        expected #{[5/2 :a 49152]}
+        explain #(d/explain {:run? true} q %)]
+    (let [plan (explain rows)]
+      (is (= expected (set (:result plan))))
+      (is (= '?id (get-in plan [:unique-group-aggregation :verified-witness]))))
+    (let [plan (explain (conj rows (first rows)))]
+      (is (= expected (set (:result plan))))
+      (is (nil? (:unique-group-aggregation plan))))))
+
 (deftest large-single-key-count-preserves-groups-through-mixed-types
   (let [keys [0 -1 Long/MIN_VALUE Long/MAX_VALUE]
         n    32768

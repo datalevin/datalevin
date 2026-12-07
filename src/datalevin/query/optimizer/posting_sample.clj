@@ -9,13 +9,15 @@
 ;;
 (ns ^:no-doc datalevin.query.optimizer.posting-sample
   "Bounded samples of native lookup pipelines using counted posting ranks."
-  (:require [datalevin.interface :as i]
-            [datalevin.pipe :as pipe]
-            [datalevin.query.plan :as qplan]
-            [datalevin.timeout :as timeout]
-            [datalevin.util :as u])
-  (:import [java.util Arrays List]
-           [org.eclipse.collections.impl.list.mutable FastList]))
+  (:require
+   [datalevin.interface :as i]
+   [datalevin.pipe :as pipe]
+   [datalevin.query.plan :as qplan]
+   [datalevin.timeout :as timeout]
+   [datalevin.util :as u])
+  (:import
+   [java.util Arrays List]
+   [org.eclipse.collections.impl.list.mutable FastList]))
 
 (def ^:const sample-limit 256)
 

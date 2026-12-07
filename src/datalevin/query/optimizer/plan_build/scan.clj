@@ -193,17 +193,22 @@
   (when (and step *root-sample-target* (not (:know-e? init)) (seq links))
     (let [value (point-scan-value init)
           store (.-store db)]
-      (when (and (some? value) (instance? Store store)
-                 (every? (fn [[a opts]]
-                           (and (nil? (:pred opts))
-                                (not= :db.cardinality/many (:db/cardinality ((db/-schema db) a)))))
-                         (:attrs-v step))
+      (when (and (some? value)
+                 (instance? Store store)
+                 (every?
+                   (fn [[a opts]]
+                     (and (nil? (:pred opts))
+                          (not= :db.cardinality/many
+                                (:db/cardinality ((db/-schema db) a)))))
+                   (:attrs-v step))
                  (sparse-reverse-links? db links (long (or (:mcount init) 0))))
-        (let [k (min (long *root-sample-target*) (long c/init-exec-size-threshold))]
+        (let [k (min (long *root-sample-target*)
+                     (long c/init-exec-size-threshold))]
           (when-let [rows (sample-point-rows store init value k)]
             (let [^List projected (-sample step db rows)]
               (when (= k (.size projected))
-                [(assoc init :sample rows) (assoc step :sample projected)]))))))))
+                [(assoc init :sample rows)
+                 (assoc step :sample projected)]))))))))
 
 (defn- merge-sample
   "Filter sampled roots in random order. With a survivor target, stop after
@@ -226,7 +231,8 @@
             [(assoc init :sample (FastList. (.subList rows 0 i)))
              (assoc step :sample out)]
             (let [j (min n (+ i (long root-sample-batch)))]
-              (.addAll out ^List (-sample step db (FastList. (.subList rows i j))))
+              (.addAll out
+                       ^List (-sample step db (FastList. (.subList rows i j))))
               (recur j))))))))
 
 (defn- sample-base-steps
@@ -234,23 +240,30 @@
   (if (<= (long mcount) (long c/init-exec-size-threshold))
     (let [rows (qplan/step-execute init db nil)]
       (cond-> (assoc-in steps [0 :result] rows)
-        (and step rows) (assoc-in [1 :result] (qplan/step-execute step db rows))))
+        (and step rows) (assoc-in [1 :result]
+                                  (qplan/step-execute step db rows))))
     (or (dimension-point-sample db links init step)
-        (let [raw (when (:value-scan-keys init) (db/-e-sample db (:attr init)))
+        (let [raw  (when (:value-scan-keys init)
+                     (db/-e-sample db (:attr init)))
               rows (if raw
-                     (db/-eav-scan-v-list db raw 0
-                       [[(:attr init) {:pred (:pred init) :skip? (= 1 (count (:vars init)))}]])
+                     (db/-eav-scan-v-list
+                       db raw 0
+                       [[(:attr init)
+                         {:pred  (:pred init)
+                          :skip? (= 1 (count (:vars init)))}]])
                      (-sample init db nil))
-              initial (cond-> (assoc init :sample rows)
-                        raw
-                        (assoc :sample-input-size (.size ^List raw)
-                               :sample-hit-count (.size ^List rows))
-                        ;; The init predicate has already filtered its sample.
-                        (and (:pred init) (nil? step) (nil? (:value-scan-keys init)))
-                        (assoc :sample-input-size
-                               (if (or (:range init) (some? (:val init)))
-                                 (min (long mcount) (long c/init-exec-size-threshold))
-                                 (.size ^List (-sample (assoc init :pred nil) db nil)))))]
+              initial
+              (cond-> (assoc init :sample rows)
+                raw
+                (assoc :sample-input-size (.size ^List raw)
+                       :sample-hit-count (.size ^List rows))
+                ;; The init predicate has already filtered its sample.
+                (and (:pred init) (nil? step) (nil? (:value-scan-keys init)))
+                (assoc :sample-input-size
+                       (if (or (:range init) (some? (:val init)))
+                         (min (long mcount) (long c/init-exec-size-threshold))
+                         (.size ^List (-sample
+                                        (assoc init :pred nil) db nil)))))]
           (if (and step rows)
             (merge-sample initial step db)
             (assoc steps 0 initial))))))
@@ -284,7 +297,8 @@
                   (and (seq forms)
                        (every? #(or (literal-like? var %)
                                     (and (= 'or (first %))
-                                         (every? (partial literal-like? var) (rest %))))
+                                         (every? (partial literal-like? var)
+                                                 (rest %))))
                                forms)))))
           (concat (:free node) (:bound node))))
 
@@ -298,7 +312,8 @@
                     (not (:db/noindex props))
                     (not= :db.cardinality/many (:db/cardinality props)))))
     (let [keys (long (db/-cardinality db attr))]
-      (when (and (pos? keys) (<= (* 8.0 keys) (double (:count clause)))) keys))))
+      (when (and (pos? keys) (<= (* 8.0 keys) (double (:count clause))))
+        keys))))
 
 (defn- init-steps
   [db e node single? sample? materialized-vars]
@@ -307,47 +322,52 @@
 
         ;; Multi-entity base plans still need their output columns for sampling.
         scalar-schema (when (and single? db) (db/-schema db))
-        know-e? (int? e)
-        no-var? (or (not var)
-                    (qu/placeholder? var)
-                    (and (not know-e?)
-                         (scan-local-scalar? scalar-schema materialized-vars clause)))
-        value-keys (when-not know-e? (or (:value-scan-keys clause) (value-scan-keys db clause)))
-        pred    (if (and know-e? var)
-                  (add-back-range var clause)
-                  (cond-> pred value-keys (vary-meta assoc ::qpred/value-scan true)))
+        know-e?       (int? e)
+        no-var?       (or (not var)
+                          (qu/placeholder? var)
+                          (and (not know-e?)
+                               (scan-local-scalar?
+                                 scalar-schema materialized-vars clause)))
+        value-keys    (when-not know-e?
+                        (or (:value-scan-keys clause)
+                            (value-scan-keys db clause)))
+        pred          (if (and know-e? var)
+                        (add-back-range var clause)
+                        (cond-> pred
+                          value-keys (vary-meta assoc ::qpred/value-scan true)))
 
         init (cond-> (qplan/map->InitStep
                        {:attr attr :vars [e] :out [e]
                         :mcount (:count clause)})
-               var     (assoc :pred pred
-                              :vars (cond-> [e]
-                                      (not no-var?) (conj var))
-                              :range range)
-               value-keys (assoc :value-scan-keys value-keys)
+               var         (assoc :pred pred
+                                  :vars (cond-> [e]
+                                          (not no-var?) (conj var))
+                                  :range range)
+               value-keys  (assoc :value-scan-keys value-keys)
                (predicate-only-clause? materialized-vars clause)
                (assoc :predicate-only? true)
                (some? val) (assoc :val val)
-               know-e? (assoc :know-e? true)
-               true    (#(let [vars (:vars %)]
-                           (assoc % :cols (if (= 1 (count vars))
-                                            [e]
-                                            [e #{attr var}])
-                                  :strata [(set vars)]
-                                  :seen-or-joins #{}))))]
+               know-e?     (assoc :know-e? true)
+               true        (#(let [vars (:vars %)]
+                               (assoc % :cols (if (= 1 (count vars))
+                                                [e]
+                                                [e #{attr var}])
+                                      :strata [(set vars)]
+                                      :seen-or-joins #{}))))]
     (cond-> [init]
       (< 1 (+ (count bound) (count free)))
       (conj
         (let [[k i]   mpath
-              bound1  (mapv (fn [{:keys [val] :as b}]
-                              (-> b
-                                  (update :pred add-pred
-                                          (qpred/shareable-predicate
-                                            #(= val %)))
-                                  ;; A constant is checked by the predicate;
-                                  ;; no later operator consumes its value.
-                                  (assoc :var '_)))
-                            (if (= k :bound) (u/vec-remove bound i) bound))
+              bound1  (mapv
+                        (fn [{:keys [val] :as b}]
+                          (-> b
+                              (update :pred add-pred
+                                      (qpred/shareable-predicate
+                                        #(= val %)))
+                              ;; A constant is checked by the predicate;
+                              ;; no later operator consumes its value.
+                              (assoc :var '_)))
+                        (if (= k :bound) (u/vec-remove bound i) bound))
               all     (->> (concatv bound1
                                     (if (= k :free) (u/vec-remove free i) free))
                            (sort-by (fn [{:keys [attr]}] ((aid db) attr))))
@@ -355,11 +375,13 @@
               vars    (mapv attr-var all)
               ;; A constant or placeholder in one clause must not suppress a
               ;; variable from another clause on the same attribute.
-              skips   (mapv (fn [v clause]
-                              (or (= v '_)
-                                  (qu/placeholder? v)
-                                  (scan-local-scalar? scalar-schema materialized-vars clause)))
-                            vars all)
+              skips   (mapv
+                        (fn [v clause]
+                          (or (= v '_)
+                              (qu/placeholder? v)
+                              (scan-local-scalar?
+                                scalar-schema materialized-vars clause)))
+                        vars all)
               pred-options
               (mapv (fn [v clause]
                       (cond-> (merge-pred-options v clause)
@@ -367,17 +389,19 @@
                           materialized-vars clause)
                         (assoc :predicate-only? true)))
                     vars all)
-              attrs-v      (attrs-vec attrs pred-options skips (repeat nil))
-              cols         (into (:cols init)
-                                 (sequence
-                                   (comp
-                                     (map (fn [a v skip?]
-                                            (when-not skip? #{a v})))
-                                     (remove nil?))
-                                   attrs vars skips))
-              strata       (conj (:strata init) (set vars))]
-          (cond-> (qplan/->MergeScanStep 0 attrs-v vars [e] [e] cols strata #{} nil nil)
-            (and sample? (filtered-scalar-projection? db init all skips))
+              attrs-v (attrs-vec attrs pred-options skips (repeat nil))
+              cols    (into (:cols init)
+                            (sequence
+                              (comp
+                                (map (fn [a v skip?]
+                                       (when-not skip? #{a v})))
+                                (remove nil?))
+                              attrs vars skips))
+              strata  (conj (:strata init) (set vars))]
+          (cond-> (qplan/->MergeScanStep
+                    0 attrs-v vars [e] [e] cols strata #{} nil nil)
+            (and sample?
+                 (filtered-scalar-projection? db init all skips))
             (assoc :filtered-scalar-projection? true))))
       (and (not single?) sample?) (sample-base-steps db node))))
 
@@ -387,10 +411,11 @@
   needed to choose between a single pattern's physical alternatives. The
   caller validates its schema and supplies nil for an unobserved value."
   [entity attribute value-variable]
-  (first (init-steps nil entity
-                    {:free [{:attr attribute :var value-variable}]
-                     :bound [] :mpath [:free 0]}
-                    true false (if value-variable #{value-variable} #{}))))
+  (first (init-steps
+           nil entity
+           {:free  [{:attr attribute :var value-variable}]
+            :bound [] :mpath [:free 0]}
+           true false (if value-variable #{value-variable} #{}))))
 
 (defn ^:no-doc entity-lookup-step
   "Emit the native merge scan for a single attribute over an entity-key spool.
@@ -413,7 +438,9 @@
 
 (defn- priced-base [node steps sample?]
   (qplan/->Plan steps (estimate-base-cost node steps)
-                (if sample? (estimate-base-size (:mcount node) steps) (:mcount node))
+                (if sample?
+                  (estimate-base-size (:mcount node) steps)
+                  (:mcount node))
                 0))
 
 (defn- cheaper-string-scan
@@ -429,9 +456,14 @@
               (when (and keys (< (long keys) (long (:mcount node))))
                 (let [path [:free i]
                       alt  (-> node (assoc :mpath path :mcount n)
-                               (assoc-in path (assoc clause :value-scan-keys keys)))
-                      plan (priced-base alt (init-steps db e alt false true materialized-vars) true)]
-                  (when (< (long (:cost plan)) (long (:cost best))) plan)))))
+                               (assoc-in path
+                                         (assoc clause :value-scan-keys keys)))
+                      plan
+                      (priced-base
+                        alt (init-steps db e alt false true materialized-vars)
+                        true)]
+                  (when (< (long (:cost plan)) (long (:cost best)))
+                    plan)))))
           best))
     base (:free node)))
 
@@ -507,11 +539,13 @@
                            (add-pred
                              (qpred/shareable-predicate #(= % val1))))
         ip-options       (cond-> (assoc ip-options :pred ip)
-                           (some? val1) (dissoc :range-pred? :disjoint-range-pred?)
+                           (some? val1)
+                           (dissoc :range-pred? :disjoint-range-pred?)
                            (and (some? val1)
                                 (nil? (:pred s1))
                                 (nil? (:range s1)))
-                           (assoc :constant-pred? true :constant-value val1))
+                           (assoc :constant-pred? true
+                                  :constant-value val1))
         checks           (filterv (comp :skip? second) (:attrs-v s2))
         attrs-v2         (remove (comp :skip? second) (:attrs-v s2))
         get-a            (fn [coll] (some #(when (keyword? %) %) coll))
@@ -593,7 +627,7 @@
         strata           (conj lstrata (set vars))
         lseen            (:seen-or-joins last-step)
         step             (qplan/->MergeScanStep index attrs-v vars in out fcols
-                                             strata lseen nil nil)]
+                                                strata lseen nil nil)]
     (cond-> step
       (seq remaining-elided)
       (assoc :elided-eav-attrs elided-attrs
@@ -617,22 +651,24 @@
 (defn merge-cost-layout
   "Describe the target-side work shared by all prefixes that can join this scan."
   [steps]
-  (let [[init merge]    steps
-        [_ first-var]   (:vars init)
-        columns         (:cols (peek steps))
-        initial-pred?   (or (:pred init) (some identity (:range init))
-                            (some? (:val init)))
-        initial-vars    (if (and initial-pred? first-var
-                                 (some? (find-index first-var columns))) 1 0)
-        costly?         (fn [opts] (and (:pred opts) (not (:range-pred? opts))))
-        checks          (filter (comp :skip? second) (:attrs-v merge))
-        attrs-v         (remove (comp :skip? second) (:attrs-v merge))
-        initial-preds   (+ (count (filter (comp costly? second) checks))
-                           (if (and initial-pred?
-                                    (or (some? (:val init))
-                                        (not (simple-range-pred? init))))
-                             1 0))]
-    (loop [remaining (next columns) variables [] predicates (long initial-preds)]
+  (let [[init merge]  steps
+        [_ first-var] (:vars init)
+        columns       (:cols (peek steps))
+        initial-pred? (or (:pred init) (some identity (:range init))
+                          (some? (:val init)))
+        initial-vars  (if (and initial-pred? first-var
+                               (some? (find-index first-var columns))) 1 0)
+        costly?       (fn [opts] (and (:pred opts) (not (:range-pred? opts))))
+        checks        (filter (comp :skip? second) (:attrs-v merge))
+        attrs-v       (remove (comp :skip? second) (:attrs-v merge))
+        initial-preds (+ (count (filter (comp costly? second) checks))
+                         (if (and initial-pred?
+                                  (or (some? (:val init))
+                                      (not (simple-range-pred? init))))
+                           1 0))]
+    (loop [remaining  (next columns)
+           variables  []
+           predicates (long initial-preds)]
       (if-let [col (first remaining)]
         (let [v (col-var col)]
           (if (and initial-pred? (= v first-var))
@@ -650,11 +686,13 @@
   "Price a prepared scan using the columns already bound by this prefix."
   [input-cols ^MergeCostLayout layout size]
   (let [variables (.-variables layout)
-        bound     (long (reduce (fn [^long n v]
-                                  (if (some? (find-index v input-cols)) (inc n) n))
-                                0 variables))]
+        bound     (long (reduce
+                          (fn [^long n v]
+                            (if (some? (find-index v input-cols)) (inc n) n))
+                          0 variables))]
     (estimate-scan-v-cost (long size)
-                          (- (+ (long (.-initial-vars layout)) (count variables)) bound)
+                          (- (+ (long (.-initial-vars layout))
+                                (count variables)) bound)
                           (long (.-predicates layout)) bound)))
 
 (defn merge-scan-cost [input-cols steps size]

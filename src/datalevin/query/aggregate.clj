@@ -450,11 +450,42 @@
                                    (int-array (map second plans)))
                 tuples checkpoint))))
 
+(defn- eval-find-expr
+  [expr context aggregate-value]
+  (let [op (get built-ins/query-fns (:symbol (:fn expr)))
+        args (mapv (fn [arg]
+                     (cond
+                       (dp/aggregate? arg) (aggregate-value arg)
+                       (dp/find-expr? arg) (eval-find-expr arg context aggregate-value)
+                       :else              (-context-resolve arg context)))
+                   (:args expr))]
+    (apply op args)))
+
+(defn- grouped-column
+  [attrs context known-distinct? element]
+  (cond
+    (instance? Variable element)
+    [(attrs (:symbol element)) GroupedAggregate/KEY]
+
+    (and (dp/aggregate? element)
+         (= 1 (count (:args element)))
+         (instance? Variable (first (:args element)))
+         (or known-distinct?
+             (and (instance? PlainSymbol (:fn element))
+                  (#{'sum 'avg 'count} (get-in element [:fn :symbol])))))
+    (let [f (resolve-aggregate-fn element context)
+          op (cond
+               (identical? f (built-ins/aggregates 'sum)) GroupedAggregate/SUM
+               (identical? f (built-ins/aggregates 'avg)) GroupedAggregate/AVG
+               (identical? f (built-ins/aggregates 'count)) GroupedAggregate/COUNT)]
+      (when op
+        [(attrs (:symbol (first (:args element)))) op]))))
+
 (defn aggregate-relation
   "Reduce a relation directly when a retained unique key proves the complete
   find/with input distinct. Verify an explicit integer witness on large
-  relations when the plan could not prove a key. Unsupported aggregate
-  expressions and repeated witnesses use normal result collection."
+  relations when the plan could not prove a key. Evaluate find expressions
+  over the completed groups."
   [find-elements context rel symbols keep-group?]
   (when *unique-group-aggregation?*
     (let [attrs           (:attrs rel)
@@ -465,39 +496,39 @@
                      (<= min-witness-check-rows (.size tuples)))
             (let [var (get-in context [:parsed-q :qwith 0 :symbol])]
               (when (and (some #{var} symbols) (contains? attrs var)) var)))
-          plans
+          expressions? (and (or known-distinct? witness)
+                            (some dp/find-expr? find-elements))
+          reduced-elements
           (when (or known-distinct? witness)
-            (mapv
-              (fn [element]
-                (cond
-                  (instance? Variable element)
-                  [(attrs (:symbol element)) GroupedAggregate/KEY]
-
-                  (and (dp/aggregate? element)
-                       (= 1 (count (:args element)))
-                       (instance? Variable (first (:args element)))
-                       (or known-distinct?
-                           (and (instance? PlainSymbol (:fn element))
-                                (#{'sum 'avg 'count} (get-in element [:fn :symbol])))))
-                  (let [f  (resolve-aggregate-fn element context)
-                        op (cond
-                             (identical? f (built-ins/aggregates 'sum))
-                             GroupedAggregate/SUM
-                             (identical? f (built-ins/aggregates 'avg))
-                             GroupedAggregate/AVG
-                             (identical? f (built-ins/aggregates 'count))
-                             GroupedAggregate/COUNT)]
-                    (when op
-                      [(attrs (:symbol (first (:args element)))) op]))))
-              find-elements))]
+            (if expressions?
+              (into []
+                    (comp (mapcat #(if (dp/find-expr? %)
+                                     (dp/collect dp/aggregate? %)
+                                     [%]))
+                          (distinct))
+                    find-elements)
+              find-elements))
+          plans (when reduced-elements
+                  (mapv #(grouped-column attrs context known-distinct? %)
+                        reduced-elements))]
       (when (and plans (every? #(and % (some? (first %))) plans)
                  (every? #(contains? attrs %) symbols))
         (let [deadline timeout/*deadline*]
           (when (or known-distinct?
                     (distinct-witness? tuples (long (attrs witness)) deadline))
             (let [result (reduce-groups tuples plans deadline)
-                  rows   (.rows result)]
-              ;; Reject groups before allocating their public result vectors.
+                  rows   (.rows result)
+                  rows   (if expressions?
+                           (let [indices (zipmap reduced-elements (range))]
+                             (map (fn [^objects row]
+                                    (let [value #(aget row (int (indices %)))]
+                                      (mapv #(if (dp/find-expr? %)
+                                               (eval-find-expr % context value)
+                                               (value %))
+                                            find-elements)))
+                                  rows))
+                           rows)]
+              ;; HAVING addresses the logical result columns.
               (cond-> {:rows         (if keep-group?
                                        (sequence (comp (filter keep-group?) (map vec)) rows)
                                        (map vec rows))
@@ -539,29 +570,6 @@
                      (map project tuples))]
         (apply f (conj args vals))))))
 
-(defn- eval-find-expr
-  "Evaluate a FindExpr by computing its inner aggregates and applying the
-  operator."
-  [expr context tuples var->idx aggregate-plans]
-  (let [op (get built-ins/query-fns (:symbol (:fn expr)))
-        args
-        (mapv
-          (fn [arg]
-            (cond
-              (dp/aggregate? arg)
-              (let [var-sym (-> arg :args last :symbol)
-                    idx     (get var->idx var-sym)]
-                (compute-aggregate arg aggregate-plans tuples idx))
-
-              (dp/find-expr? arg)
-              (eval-find-expr arg context tuples var->idx
-                              aggregate-plans)
-
-              :else
-              (-context-resolve arg context)))
-          (:args expr))]
-    (apply op args)))
-
 (defn- build-var->idx
   "Build a mapping from variable symbols to tuple indices."
   [find-elements]
@@ -599,8 +607,10 @@
              (recur (rest elements)
                     (+ tuple-idx num-vars)
                     (conj result (eval-find-expr
-                                   elem context tuples var->idx
-                                   aggregate-plans)))
+                                   elem context
+                                   (fn [arg]
+                                     (let [idx (var->idx (-> arg :args last :symbol))]
+                                       (compute-aggregate arg aggregate-plans tuples idx))))))
 
              (dp/aggregate? elem)
              (recur (rest elements)
@@ -663,8 +673,10 @@
   ([find-elements context resultset check!]
    (aggregate find-elements context resultset check! nil))
   ([find-elements context resultset check! wrap-aggregate]
-   (let [^ints group-idxs (int-array (u/idxs-of groupable-elem? find-elements))
-         var->idx         (build-var->idx find-elements)
+   (let [var->idx         (build-var->idx find-elements)
+         ^ints group-idxs (int-array
+                            (map #(var->idx (first (dp/-find-vars %)))
+                                 (filter groupable-elem? find-elements)))
          aggregate-plans  (compile-aggregates find-elements context)
          aggregate-plans
          (if wrap-aggregate
