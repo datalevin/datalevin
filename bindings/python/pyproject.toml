@@ -13,7 +13,7 @@ authors = [
   { name = "Huahai Yang", email = "huahai.yang@gmail.com" },
 ]
 dependencies = [
-  "JPype1>=1.7.1,<2",
+  "JPype1>=1.8.1,<2",
 ]
 classifiers = [
   "Development Status :: 3 - Alpha",

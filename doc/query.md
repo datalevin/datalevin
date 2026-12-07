@@ -168,8 +168,10 @@ rows or columns does the final result actually need?
 | Why the same reference costs more to follow in one direction | [Directional join estimates](#directional-join-result-size-estimation-new) and [query-specific sampling](#query-specific-sampling-new) |
 | Why the planner sometimes spends more index reads on a candidate | [Selective fanout probes](#selective-fanout-probes) |
 | How the planner searches a wide join graph | [Join-order search budget](#join-order-search-budget) |
+| How several bound keys can avoid a large posting expansion | [Multi-key bound lookup](#multi-key-bound-lookup) |
 | Why a hash join reads only part of its target | [Batched hash-target lookups](#batched-hash-target-lookups) |
 | How the engine can compute a minimum or count without producing every joined tuple | [Ordered minima](#ordered-minima) and [exact plan counts](#exact-plan-counts) |
+| How grouped results preserve `:with` and evaluate arithmetic over aggregates | [Direct grouped reduction](#direct-grouped-reduction) |
 
 Use `(d/explain {} query db)` to inspect a plan. Use
 `(d/explain {:run? true} query db)` when you also want the result, actual
@@ -387,6 +389,32 @@ counts. Tuples whose opposite endpoint is not in the other bound set are
 discarded during the read, before a relation and its hash joins are
 materialized.
 
+### Multi-key bound lookup
+
+Several columns of one input relation can constrain the same entity. For
+example, each input row below binds a specific part and supplier pair.
+
+```clojure
+[:find ?input ?stock
+ :in $ [[?input ?part ?supplier]]
+ :where [?stock :stock/part ?part]
+        [?stock :stock/supplier ?supplier]]
+```
+
+When the ordinary first expansion would exceed the input materialization
+threshold, the optimizer can compare an alternative that applies both keys
+together. It prices the ordinary expansion using posting counts weighted by how
+often each key appears in the input. For each eligible alternative it charges
+one lookup per distinct starting key, the posting reads, the EAV reads for the
+remaining key attributes, and the hash join.
+
+The selected alternative reads postings from one existing AVE index and fetches
+the other key values from EAV. A hash join on all bound keys matches the original
+input rows. Reading each starting key once reduces scan work, while joining the
+original pairs preserves their correlations and multiplicity. The path uses
+indexed cardinality-one reference or long attributes and requires no composite
+index.
+
 ### Bound-value expansion with presence filtering
 
 A bound-value pattern that produces a new entity can be fused with contiguous
@@ -575,6 +603,19 @@ shapes retain their original evaluation order.
 rows enriched, together with the cardinality-preserving, projection-only, and
 stable-distinct-key proof obligations.
 
+### Late enrichment of grouped results
+
+An ordered, limited aggregate can also defer attributes that serve only as
+output labels. For example, when grouping order revenue by customer ID and name,
+the customer's cardinality-one name is determined by the ID. If the query
+orders by revenue, the engine can group by ID, select the result window, and
+fetch the names for those rows. It still checks that the name exists before
+grouping, so orders from a customer with no name remain excluded.
+
+The planner proves the dependency from schema cardinality and uniqueness.
+Values used for ordering, filtering, aggregate inputs, `:with`, or `:having`
+remain available at their point of use.
+
 ### Terminal keyed grouped reduction
 
 A high-fanout terminal fragment need not join all of its payload rows back into
@@ -674,12 +715,29 @@ fallback, so a sample that misses disorder cannot split a group and change
 its sum or count. A successful run reports `:aggregation :ordered` under
 `:fused-aggregation`.
 
-A separate optimization applies when a large aggregate input retains an
-integer identity in `:find` or `:with`. If the engine verifies that the
-identity is distinct, it can skip deduplicating the full aggregate-input
-tuples. Equal measures on different identities still contribute separately.
-Repeated identities require ordinary deduplication unless uniqueness is
-otherwise known. Look for `:verified-witness` under `:unique-group-aggregation`.
+Eligible comparisons and boolean bindings can run in the ordered scan's scalar
+row program before the row reaches the accumulator. A query can use the same
+pass to sum eligible quantities for `:having` and total quantities for the
+result. The runtime order and partition checks still cover the contributing rows.
+
+### Direct grouped reduction
+
+The grouped reducer can accumulate built-in `sum`, `avg`, and `count` in one
+pass when a retained key proves that the complete `:find` and `:with`
+projection is already distinct. For a large input, the reducer can also verify
+a retained integer `:with` variable as a witness. Repeated witnesses or
+unsupported values use ordinary result collection when there is no other
+uniqueness proof. Equal measures on different identities contribute separately.
+
+The same reducer can handle arithmetic over aggregates. In
+`(/ (sum ?domestic-volume) (sum ?total-volume))`, it accumulates both sums
+in the same pass, then divides once per completed group. Repeated occurrences of
+the same aggregate share an accumulator. The completed result expressions are
+available to `:having` in their original output positions.
+
+Large distinct inputs with one group key and a single count can use a primitive
+long-to-int map. If the reducer sees a key of another type, it carries the
+existing counts into the general group map and resumes at that row.
 
 ### Native EAV materialization
 
@@ -696,24 +754,14 @@ because they contribute to full materialization cost. Unrelated or unused
 schema attributes do not inflate the estimate.
 
 The cost rule chooses selective mode when the estimate is at least
-12 stored values and the query requests fewer than half of them. Otherwise it
-keeps full mode. Q1 therefore selects selective materialization for its seven
-requested LINEITEM attributes out of 16; dense projections keep full mode.
-The estimate is advisory and does not change which entities or values match.
-It is recomputed for each execution, including prepared queries.
+12 stored values and the query requests fewer than half of them. Denser
+projections use full mode. The estimate is recomputed for each execution,
+including prepared queries.
 
 `explain` reports the decision under `:fused-aggregation :eav-materialization`,
 including `:mode`, `:requested-attributes`, `:estimated-row-values`, and
 `:sampled-entities`. Native availability and DBI codecs can retain the ordinary
 reader instead.
-
-This is a cost heuristic. Value width, compression, and JNI overhead also
-matter. The [DLMDB measurements](https://github.com/huahaiy/dlmdb/blob/main/duplicate-projection.md#performance-tradeoff)
-isolate native materialization; the [Q1 measurements](measurements/tpch-dlmdb-projection-2026-10-29.md)
-include the reusable-handle integration as well. Neither provides a universal
-selection-density crossover. The minimum was lowered from 16 to 12 after
-testing smaller numeric and wide-string rows. Removing the minimum entirely
-regressed some wide-string cases below 12 values.
 
 For diagnostic comparisons, bind `datalevin.storage.scan/*selective-materialization?*`
 to `true` or `false` to force selective or full mode. The startup property
@@ -815,6 +863,21 @@ loops. Their invariant key portion is encoded once per chunk, and repeated
 adjacent entity IDs, values, or value/entity pairs reuse the preceding probe
 result. These paths preserve every matching input tuple, including duplicate
 payload rows, while avoiding retrieval of values that the query does not need.
+
+### Reference membership during projection
+
+An eligible scalar merge scan can combine an equality filter on a referenced
+entity with a comparison of strings on the source entity. For example, a
+query can compare a line item's receipt and commit dates and require the
+order to be finalized. If the estimated candidate count exceeds the size of
+the equality filter's posting list, the optimizer can build a bitmap of
+matching orders from AVE.
+
+As the EAV cursor reads each candidate, it buffers the encoded strings, checks
+the reference against the bitmap, then decodes and compares the strings for
+matching references. The bitmap and projection use the same read snapshot.
+Execution rechecks the posting count and schema revision before using this
+path and runs the ordinary steps if the check fails.
 
 ### Provenance-aware EAV gathering
 
@@ -1053,7 +1116,8 @@ For example, a title contributes to a minimum only if it has a credit whose
 referenced person passes a filter. One such credit suffices. The planner can
 compare testing that chain late, testing it earlier once the correlation key
 is bound, or scanning the qualifying keys. The selected site and alternatives
-appear under `:witness-semijoin`.
+appear under `:witness-semijoin`. When the late site wins, the engine still uses a
+semijoin there, so each matching input tuple is emitted once.
 
 Another way to avoid repeated postings in a `min` or `max` query is to
 project and deduplicate the live columns before a reverse expansion. If the
@@ -1094,9 +1158,14 @@ resolution.
 Both planned and late `not-join` execution physically project the outer input
 to the declared join keys and deduplicate those keys before resolving the
 negative body. The negative result is projected and deduplicated the same way
-before subtraction. This avoids carrying hidden tuple columns or repeated keys
-through the anti-join while preserving the original outer tuples in the final
-result.
+before subtraction. Subtraction builds a set of the rejected keys and retains
+every surviving outer tuple, including duplicates.
+
+For eligible read-only plans, the planner compares sites where all join keys
+are available. A bounded sample estimates the work of the existence check and
+the fraction of rows that survive it. The planner adds the estimated work
+before the check, the check itself, and the remaining work for the survivors.
+If the sample is too thin or the budget runs out, the check stays late.
 
 ##### Reusable indexed prefix
 

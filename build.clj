@@ -62,8 +62,8 @@
   '#{babashka/babashka.pods
      nrepl/bencode
      org.clojure/tools.cli
-     org.bouncycastle/bcpkix-jdk15on
-     org.bouncycastle/bcprov-jdk15on
+     org.bouncycastle/bcpkix-jdk18on
+     org.bouncycastle/bcprov-jdk18on
      com.alipay.sofa/jraft-core})
 (def release-runtime-source-excludes
   ["pod"
@@ -176,8 +176,8 @@
     {java-lib {:mvn/version version}}
     (select-keys runtime-deps
                  '[com.alipay.sofa/jraft-core
-                   org.bouncycastle/bcpkix-jdk15on
-                   org.bouncycastle/bcprov-jdk15on])))
+                   org.bouncycastle/bcpkix-jdk18on
+                   org.bouncycastle/bcprov-jdk18on])))
 (def embedded-pom-deps release-pom-deps)
 (def developers
   [{:id "huahaiy"

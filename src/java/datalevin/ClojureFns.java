@@ -158,8 +158,12 @@ final class ClojureFns {
                     // as numeric arrays. Restore their byte-oriented contract.
                     return DatalevinForms.kvInput(result, KVType.BYTES);
                 }
-                return txFn
-                        ? DatalevinForms.txDataInput(result)
+                if (txFn) {
+                    return DatalevinForms.txDataInput(result);
+                }
+                // Clojure's true? and false? expect the Boolean singletons.
+                return result instanceof Boolean flag
+                        ? Boolean.valueOf(flag)
                         : ClojureCodec.runtimeInput(result);
             }
 

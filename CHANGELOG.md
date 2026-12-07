@@ -17,6 +17,7 @@
 - [Planner] reduce plan enumeration cost.
 - [Bench] add skewed and correlated variety of TPC-H (JCC-H), TPC-DS (DSB) and
   STATS-CEB benchmarks.
+- [Deps] update deps.
 
 ## 1.2.11 (2026-11-20)
 
