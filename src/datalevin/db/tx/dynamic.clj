@@ -61,8 +61,7 @@
   [report context]
   (when-let [ctx @context]
     (let [store (:store (:db-after report))]
-      (when-not (and (identical? (:schema ctx) (i/schema store))
-                     (identical? (:opts ctx) (opts store)))
+      (when-not (plan/current? ctx (i/schema store) (opts store))
         (vreset! context (coreprep/make-prepare-ctx (:db-after report))))))
   report)
 
@@ -251,14 +250,14 @@
    (apply-add report new-datom old-value nil
               (get (:schema @context) (.-a new-datom)) context))
   ([report ^Datom new-datom old-value resolution props context]
-   (cond
-     (nil? old-value)
+   (case (txcommon/addition-transition old-value (.-v new-datom))
+     :new
      (transact-report report new-datom resolution props context)
 
-     (d/value-equal? (idx/logical-value old-value) (.-v new-datom))
+     :same
      (transact-same-value report new-datom resolution props context)
 
-     :else
+     :replace
      (-> report
          (transact-report (idx/retraction
                             (.-e new-datom) (.-a new-datom) old-value
@@ -628,8 +627,7 @@
       (if-let [plan (when (and (nil? old-v)
                                ;; Entity binding can invoke host methods. A
                                ;; stale context cannot authorize the worker.
-                               (identical? (:schema @context) (i/schema store))
-                               (identical? (:opts @context) (opts store)))
+                               (plan/current? @context (i/schema store) (opts store)))
                       (compile/compile-patch-region @context nil e a ops))]
         (if (empty? ops)
           [report entities]
@@ -1188,8 +1186,7 @@
   [report prefix context]
   (let [ctx   @context captured (:ctx prefix)
         bound (::runtime/max-eid-before report)]
-    (when (and (identical? (:schema captured) (:schema ctx))
-               (identical? (:opts captured) (:opts ctx))
+    (when (and (plan/current? captured (:schema ctx) (:opts ctx))
                bound
                (runtime/scalar-entities-within-bound?
                  (:entries prefix) bound 0))

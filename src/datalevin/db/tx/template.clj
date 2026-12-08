@@ -29,8 +29,7 @@
 
 (defn compatible?
   [captured current]
-  (and (identical? (:schema captured) (:schema current))
-       (identical? (:opts captured) (:opts current))))
+  (plan/current? captured (:schema current) (:opts current)))
 
 (defn- plain-map?
   [value]

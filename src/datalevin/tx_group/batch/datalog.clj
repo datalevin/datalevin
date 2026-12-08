@@ -114,15 +114,11 @@
 (defn control
   "Return the collector for a standalone local Datalog connection."
   [conn]
-  (let [store (.-store ^DB @conn)]
-    (when (instance? Store store)
-      (let [lmdb (.-lmdb ^Store store)]
-        (when-not (or (l/writing? lmdb)
-                      (Thread/holdsLock (l/write-txn lmdb)))
-          (let [control (:independent-control @(i/kv-info lmdb))]
-            (when (and (:datalog-context control)
-                       (not (and (:server? control) kv/*server-write-slot-held?*)))
-              control)))))))
+  (when-let [lmdb (db/standalone-local-kv @conn)]
+    (let [control (:independent-control @(i/kv-info lmdb))]
+      (when (and (:datalog-context control)
+                 (not (and (:server? control) kv/*server-write-slot-held?*)))
+        control))))
 
 (defn- local-writing-view?
   [view after]

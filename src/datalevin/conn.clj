@@ -587,8 +587,7 @@
         (when-let [outcome (txtemplate/automatic-plan
                              (automatic-write-registry conn)
                              (prepare/make-prepare-ctx database) forms key)]
-          (when-let [observe db/*tx-compiler-observer*]
-            (observe :prepared outcome))
+          (db/observe-tx-compiler! :prepared outcome)
           outcome)))))
 
 (defn- transact-request!
@@ -608,11 +607,11 @@
                              (txcompile/stable-request-shape tx-data))
              outcome       (or submitted
                                (when-not owned?
-                                 (db/prepare-local-compiled-request
-                                   @conn tx-data request-shape true)))
+                                 (db/admit @conn tx-data :standalone
+                                           {:request-shape request-shape})))
              control       (datalog/control conn)
              outcome       (if control
-                             (db/finish-scalar-admission @conn tx-data outcome :collected)
+                             (db/admit @conn tx-data :collected {:outcome outcome})
                              outcome)
              scalar?       (txcompile/scalar-update-strategy? (:strategy outcome))
              kind

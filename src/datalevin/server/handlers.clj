@@ -1659,20 +1659,15 @@
   ;; Pure compilation returns ordinary declines; exceptions are defects and
   ;; must reach the caller. Only runtime operand binding retains a writer retry.
   (when-let [plan
-             (or (db/prepare-compiled-request db txs {:request-shape request-shape})
+             (or (db/admit db txs :capture {:request-shape request-shape})
                  (try
-                   (or (db/prepare-admitted-request
-                         db txs {:strategy :scalar :defer-entity-resolution? true})
-                       (db/prepare-admitted-request
-                         db txs {:strategy :blind :allow-small-unique? true}))
+                   (db/admit db txs :server-binding)
                    (catch Exception e
-                     (when db/*tx-compiler-observer*
-                       (db/*tx-compiler-observer*
-                         :compiler-exception {:phase :server-binding :exception e}))
+                     (db/observe-tx-compiler!
+                       :compiler-exception {:phase :server-binding :exception e})
                      (log/warn e "Server transaction operand binding failed; retrying under the writer")
                      nil)))]
-    (when db/*tx-compiler-observer*
-      (db/*tx-compiler-observer* :server-prepared {:db db :forms txs :plan plan}))
+    (db/observe-tx-compiler! :server-prepared {:db db :forms txs :plan plan})
     [:compiled plan txs request-shape])))
 
 (defn- execute-compiled-request!
@@ -1689,9 +1684,7 @@
   [db [kind prepared forms request-shape] tx-meta]
   (case kind
     :compiled
-    (do
-      (db/seed-request-storage-attributes! db prepared)
-      (execute-compiled-request! db prepared forms tx-meta request-shape))
+    (execute-compiled-request! db prepared forms tx-meta request-shape)
 
     nil))
 
@@ -1719,8 +1712,8 @@
                             (or (transact-prepared db prepared (or tx-meta {}))
                                 ;; A declined caller snapshot may become eligible
                                 ;; under this writer's current schema/options.
-                                (when-let [outcome (db/prepare-compiled-request
-                                                     db txs {:request-shape request-shape})]
+                                (when-let [outcome (db/admit db txs :capture
+                                                             {:request-shape request-shape})]
                                   (transact-prepared db [:compiled outcome txs request-shape] (or tx-meta {})))))
                           (db/transact-tx-data
                             (db/->TxReport db (if s? (db/transfer db (:store db)) db)

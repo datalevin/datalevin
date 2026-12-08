@@ -17,6 +17,13 @@
    [java.util HashMap]
    [org.eclipse.collections.impl.list.mutable FastList]))
 
+(definline current?
+  "Compare a captured preparation context with the current schema and options."
+  [captured schema opts]
+  `(let [ctx# ~captured]
+     (and (identical? (:schema ctx#) ~schema)
+          (identical? (:opts ctx#) ~opts))))
+
 (defrecord TxPlan [ctx strategy entries entity-reads])
 
 (deftype ScalarEidBound [operands strategy ^long required-eid])

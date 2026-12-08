@@ -23,6 +23,32 @@
    [org.eclipse.collections.impl.map.mutable.primitive LongObjectHashMap]
    [org.eclipse.collections.impl.set.sorted.mutable TreeSortedSet]))
 
+(definline fresh-report?
+  "Whether a report has no resolved datoms or temporary IDs."
+  [report]
+  `(let [report# ~report]
+     (and (empty? (:tx-data report#)) (empty? (:tempids report#)))))
+
+(defn stamped-report
+  "Attach resolved datoms and advance the report's transaction counter.
+  Callers that bind entity IDs supply the complete tempid map."
+  ([report db tx-id datoms]
+   (stamped-report report db tx-id datoms {:db/current-tx tx-id}))
+  ([report db tx-id datoms tempids]
+   (assoc report :db-after (assoc db :max-tx tx-id)
+          :tx-data datoms :tempids tempids)))
+
+(definline addition-transition
+  "Classify an addition against its prepared old value as :new, :same or
+  :replace. Compare logical values while retaining the old value for retraction."
+  [old-value value]
+  `(let [old# ~old-value
+         value# ~value]
+     (cond
+       (nil? old#) :new
+       (d/value-equal? (idx/logical-value old#) value#) :same
+       :else :replace)))
+
 (defn emit-transition
   "Append a normalized, non-nil cardinality-one value and return the output state.
   append accepts state and one datom (conj, conj! or an array cursor adapter).
@@ -38,13 +64,12 @@
   ([append out e attr old-value value tx-id annotations]
    (emit-transition append out e attr old-value value tx-id nil annotations))
   ([append out e attr old-value value tx-id addition annotations]
-   (if (and (some? old-value)
-            (d/value-equal? (idx/logical-value old-value) value))
-     out
-     (let [out (if (nil? old-value)
-                 out
-                 (append out (idx/retraction e attr old-value tx-id)))]
-       (append out
+   (let [transition (addition-transition old-value value)]
+     (if (identical? :same transition)
+       out
+       (append (if (identical? :replace transition)
+                 (append out (idx/retraction e attr old-value tx-id))
+                 out)
                (or addition
                    (cond-> (datom e attr value tx-id)
                      annotations (with-meta annotations))))))))

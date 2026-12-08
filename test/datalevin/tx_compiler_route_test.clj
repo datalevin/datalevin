@@ -7,10 +7,36 @@
             [datalevin.db :as db]
             [datalevin.db.tx.compile :as compile]
             [datalevin.db.tx.execute :as execute]
+            [datalevin.interface :as i]
+            [datalevin.prepare :as prepare]
             [datalevin.test.core :refer [db-fixture]]
             [datalevin.util :as u]))
 
 (use-fixtures :each db-fixture)
+
+(deftest blind-insert-checks-the-plan-epoch-before-probing-its-owner
+  (let [schema  {:key {:db/aid 3 :db/valueType :db.type/string
+                       :db/unique :db.unique/identity}}
+        options {:validate-data? false}
+        current (atom options)
+        events  (atom [])
+        store   (reify i/IStore
+                  (schema [_] (swap! events conj :schema) schema)
+                  (opts [_] (swap! events conj :opts) @current)
+                  (av-first-e [_ _ _] (swap! events conj :owner) nil))
+        view    (db/map->DB {:store store :max-eid 0 :max-tx 0})
+        initial (db/->TxReport view view [] {} nil)
+        plan    (compile/compile-blind-region
+                  (prepare/->PrepareCtx schema {} options) [{:key "new"}]
+                  {:allow-small-unique? true})
+        stamp   #(#'db/execute-request-plan initial plan {:owned-max-eid 0})]
+    (is (= [:key "new"] (:identity-upsert-av plan)))
+    (is (= :blind-insert (db/compiled-request-route (stamp))))
+    (is (= [:schema :opts :owner] @events))
+    (reset! events [])
+    (reset! current (with-meta options {:epoch :new}))
+    (is (nil? (stamp)))
+    (is (= [:schema :opts] @events))))
 
 (deftest declined-request-shapes-preserve-callback-order-and-writer-state
   (doseq [wal? [false true]]

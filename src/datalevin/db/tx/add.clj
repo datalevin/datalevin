@@ -172,28 +172,31 @@
                   (recur (unchecked-inc index)
                          (common/emit-transition conj! out old addition)))
                 (persistent! out)))]
-        (assoc report
-               :db-after (assoc db :max-eid (:max-eid plan) :max-tx tx)
-               :tx-data datoms
-               :tempids (assoc (:tempids plan) :db/current-tx tx))))))
+        (common/stamped-report report (assoc db :max-eid (:max-eid plan)) tx
+                               datoms (assoc (:tempids plan) :db/current-tx tx))))))
+
+(defn execute-current-additions
+  "Execute mixed operands after the caller has established the plan epoch."
+  [report plan owned-max-eid]
+  (when (common/fresh-report? report)
+    (let [db                      (:db-after report)
+          store                   (:store db)
+          ^MixedOperands operands (:entries plan)
+          before                  (max (long (:max-eid db))
+                                       (long (or owned-max-eid (i/init-max-eid store))))
+          tx                      (inc (long (:max-tx db)))]
+      (when (<= (.-required-eid operands) before)
+        (when-let [bound (bind-mixed-additions
+                           operands (:ctx plan) before tx (.-infos operands))]
+          (finish-mixed-report report db store before tx bound))))))
 
 (defn execute-additions
-  "Execute a compiler mixed plan with epoch, request-state and ID-bound guards."
+  "Validate a compiler mixed plan supplied directly to the executor."
   ([report plan] (execute-additions report plan nil))
   ([report plan owned-max-eid]
-   (when (instance? TxPlan plan)
-     (let [db (:db-after report) store (:store db) ctx (:ctx plan)]
-       (when (and (identical? :mixed (:strategy plan))
-                  (empty? (:tx-data report)) (empty? (:tempids report))
-                  (identical? (:schema ctx) (i/schema store))
-                  (identical? (:opts ctx) (i/opts store)))
-         (let [^MixedOperands operands (:entries plan)
-               infos                   (.-infos operands)
-               before                  (max (long (:max-eid db))
-                                            (long (or owned-max-eid
-                                                      (i/init-max-eid store))))
-               tx                      (inc (long (:max-tx db)))]
-           (when (<= (.-required-eid operands) before)
-             (when-let [bound (bind-mixed-additions
-                                operands ctx before tx infos)]
-               (finish-mixed-report report db store before tx bound)))))))))
+   (when (and (instance? TxPlan plan)
+              (identical? :mixed (:strategy plan))
+              (common/fresh-report? report))
+     (let [store (:store (:db-after report))]
+       (when (plan/current? (:ctx plan) (i/schema store) (i/opts store))
+         (execute-current-additions report plan owned-max-eid))))))

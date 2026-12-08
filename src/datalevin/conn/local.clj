@@ -136,35 +136,34 @@
 (defn- with-direct-writer
   "Pass write! the published DB, the current writer DB, and a function to
   commit a stamped report. Publish the resulting report after native commit."
-  [conn admit? write!]
+  [conn write!]
   (locking conn
-    (let [before ^DB @conn]
-      (when (or (nil? admit?) (admit? before))
-        (let [store  ^Store (.-store before)
-              kv     (.-lmdb store)
-              report
-              (l/with-transaction-kv [writer kv]
-                (let [database (-> before
-                                   (db/transfer (s/transfer store writer))
-                                   db/refresh-writer-counters)
-                      commit!  (fn [report ordered? fused?]
-                                 (commit-writing-report!
-                                   database report ordered? nil false fused? nil))]
-                  (write! before database commit!)))]
-          (when report
-            (let [after (-> (:db-after report)
-                            (db/transfer (s/transfer (:store (:db-after report)) kv))
-                            (db/carry-runtime-opts before)
-                            (db/adopt-current-db!))]
-              (reset! conn after)
-              (assoc report :db-after after))))))))
+    (let [before ^DB @conn
+          store  ^Store (.-store before)
+          kv     (.-lmdb store)
+          report
+          (l/with-transaction-kv [writer kv]
+            (let [database (-> before
+                               (db/transfer (s/transfer store writer))
+                               db/refresh-writer-counters)
+                  commit!  (fn [report ordered? fused?]
+                             (commit-writing-report!
+                               database report ordered? nil false fused? nil))]
+              (write! before database commit!)))]
+      (when report
+        (let [after (-> (:db-after report)
+                        (db/transfer (s/transfer (:store (:db-after report)) kv))
+                        (db/carry-runtime-opts before)
+                        (db/adopt-current-db!))]
+          (reset! conn after)
+          (assoc report :db-after after))))))
 
 (defn direct-blind-transact!
   [conn prepared tx-meta]
   (let [fused? (boolean (:fuse-unique-inserts? prepared))]
     (try
       (with-direct-writer
-        conn nil
+        conn
         (fn [_ db commit!]
           (when-let [report (db/stamp-direct-blind-insert db prepared tx-meta fused?)]
             (commit! report true fused?))))
@@ -178,13 +177,10 @@
   (let [upsert? (volatile! false)]
     (when-let [report
                (with-direct-writer
-                 conn #(db/blind-local-tx-valid? % prepared)
+                 conn
                  (fn [_ db commit!]
                    (when-let [[report identity-upsert?]
-                              (or (db/stamp-blind-local-identity-tx db prepared tx-meta)
-                                  (when-let [report (db/stamp-blind-local-upsert-tx
-                                                      db prepared tx-meta)]
-                                    [report true]))]
+                              (db/stamp-direct-blind-upsert db prepared tx-meta)]
                      (vreset! upsert? identity-upsert?)
                      (commit! report (not identity-upsert?) false))))]
       [report @upsert?])))
@@ -192,11 +188,7 @@
 (defn direct-patch-idoc-transact!
   [conn prepared tx-meta]
   (with-direct-writer
-    conn (fn [db]
-           (let [store (:store db)
-                 ctx   (:ctx prepared)]
-             (and (identical? (:schema ctx) (i/schema store))
-                  (identical? (:opts ctx) (i/opts store)))))
+    conn
     (fn [_ db commit!]
       (when-let [report (db/stamp-prepared-request db prepared tx-meta)]
         (commit! report c/*ordered-datom-writes?* s/*enforce-blind-unique-inserts?*)))))
@@ -205,7 +197,7 @@
   "Resolve a scalar plan through the compiler hook and commit in one native writer."
   [conn prepared tx-meta tx-data]
   (with-direct-writer
-    conn nil
+    conn
     (fn [_ db commit!]
       (when-let [report (db/prepare-local-tx-data
                           db tx-data tx-meta (System/currentTimeMillis) prepared nil
@@ -215,22 +207,16 @@
 
 (defn commit-blind-insert!
   [db prepared tx-meta fuse-unique? observe!]
-  ;; Recheck the plan before either commit route, including fused writes that
-  ;; intentionally defer native-owner probes. Intra-request AVs must be distinct.
-  (when (db/blind-local-tx-valid? db prepared)
-    (if (and fuse-unique? (:fuse-unique-inserts? prepared))
-      (try
+  (let [fused? (boolean (and fuse-unique? (:fuse-unique-inserts? prepared)))]
+    (try
+      (when-let [report (db/stamp-direct-blind-insert db prepared tx-meta fused?)]
         (commit-writing-report!
-          db (db/stamp-prepared-request db prepared tx-meta)
-          true :blind-insert false true observe!)
-        (catch Exception e
-          (when-not (and (l/blind-unique-collision? e)
-                         (:unique-inserts-rolled-back? (ex-data e)))
-            (throw e))))
-      (when (db/blind-local-tx-unique-values-absent? db prepared)
-        (commit-writing-report!
-          db (db/stamp-prepared-request db prepared tx-meta)
-          true :blind-insert (false? (:has-many? prepared)) false observe!)))))
+          db report true :blind-insert
+          (and (not fused?) (false? (:has-many? prepared))) fused? observe!))
+      (catch Exception e
+        (when-not (and fused? (l/blind-unique-collision? e)
+                       (:unique-inserts-rolled-back? (ex-data e)))
+          (throw e))))))
 
 (defn- execute-local-request!
   [^DB db tx-data tx-meta route outcome fuse-unique? request-shape
@@ -272,10 +258,10 @@
                           (when-not outcome
                             (txcompile/stable-request-shape tx-data)))
         kind          (or kind request-shape)
-        [route outcome] (db/prepare-owned-request
-                          db tx-data outcome kind request-shape fuse-unique?
-                          identity-upsert? patch-idoc?)]
-    (db/seed-request-storage-attributes! db outcome)
+        outcome       (db/admit db tx-data :owned
+                                {:outcome outcome :kind kind :request-shape request-shape
+                                 :fuse-unique? fuse-unique? :patch-idoc? patch-idoc?})
+        route         (txcompile/request-route outcome identity-upsert?)]
     (execute-local-request!
       db tx-data tx-meta route outcome fuse-unique? request-shape
       identity-upsert? observe!)))
@@ -286,7 +272,7 @@
   ;; as for nested requests. Other forms use the dynamic compiler driver
   ;; inside that transaction, preserving ordered resolution and rollback.
   (with-direct-writer
-    conn nil
+    conn
     (fn [before db _]
       ;; The writer hook handles its own staging and commit.
       (assoc (transact-in-writer! db tx-data tx-meta kind outcome request-shape)

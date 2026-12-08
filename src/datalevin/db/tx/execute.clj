@@ -321,10 +321,6 @@
                (stamp-scalar-entry conj! out db (nth entries i)
                  [entry-offset attr-offset value-offset] tx-id read-old true projected i nil)))))))))
 
-(defn- scalar-report [report db tx-id datoms]
-  (assoc report :db-after (assoc db :max-tx tx-id)
-         :tx-data datoms :tempids {:db/current-tx tx-id}))
-
 (defmacro ^:private slotted-scalar-datoms
   [db operands tx-id read-old program?]
   (let [entries (gensym "entries")
@@ -359,7 +355,7 @@
        txcommon/preparation-first-v)))
   ([report ^ScalarSequence operands tx-id read-old]
    (let [db (:db-after report)]
-     (scalar-report report db tx-id
+     (txcommon/stamped-report report db tx-id
        (slotted-scalar-datoms db operands tx-id read-old false)))))
 
 (defn execute-scalar-program
@@ -371,7 +367,7 @@
        txcommon/preparation-first-datom)))
   ([report ^ScalarSequence operands tx-id read-old]
    (let [db (:db-after report)]
-     (scalar-report report db tx-id
+     (txcommon/stamped-report report db tx-id
        (slotted-scalar-datoms db operands tx-id read-old true)))))
 
 (defn execute-scalar-report
@@ -381,9 +377,9 @@
   ([report entries layouts tx-id specialize?]
    (execute-scalar-report report entries layouts tx-id specialize? 0))
   ([report entries layouts tx-id specialize? entry-offset]
-   (when (and (empty? (:tx-data report)) (empty? (:tempids report)))
+   (when (txcommon/fresh-report? report)
      (let [db (:db-after report)]
-       (scalar-report report db tx-id
+       (txcommon/stamped-report report db tx-id
          (execute-scalar-region db entries layouts tx-id specialize? entry-offset))))))
 
 (defmacro ^:private scalar-map-datoms
@@ -417,7 +413,7 @@
   "Stamp homogeneous map rows using their field order and shared read layout."
   [report ^ScalarMapRows operands tx-id]
   (let [db (:db-after report)]
-    (when (and (empty? (:tx-data report)) (empty? (:tempids report))
+    (when (and (txcommon/fresh-report? report)
                (<= (.-max-eid operands) (long (:max-eid db))))
       (let [rows        (.-rows operands)
             ^longs eids (.-eids operands)
@@ -430,7 +426,7 @@
                           (txcommon/scalar-value-reader db)
                           txcommon/preparation-first-v)
             ^ints bases (.-slot-bases operands)]
-        (scalar-report report db tx-id
+        (txcommon/stamped-report report db tx-id
           (if bases
             (let [slots (scalar-slots (.-slot-count operands))]
               (scalar-map-datoms db rows eids attributes size projected read-old
@@ -442,7 +438,7 @@
   "Bind normalized new-entity operands and emit datoms without reading raw forms.
   The caller owns the writer, current allocation maxima and epoch validation."
   [report ^FastList entities auto-entity-time?]
-  (when (and (empty? (:tx-data report)) (empty? (:tempids report)))
+  (when (txcommon/fresh-report? report)
     (let [db           (:db-after report)
           tx-id        (inc (long (:max-tx db)))
           tx-time      (when auto-entity-time? (System/currentTimeMillis))
@@ -480,14 +476,9 @@
                               (assoc! tempids tempid eid)
                               tempids)]
                 (recur (unchecked-inc i) tx-data tempids eid))
-              [(persistent! tx-data) (persistent! tempids) next-eid]))
-          tempids  (assoc tempids :db/current-tx tx-id)
-          db-after (-> db
-                       (assoc :max-eid max-eid)
-                       (assoc :max-tx tx-id))
-          result   (assoc report :db-after db-after
-                          :tx-data tx-data :tempids tempids)]
-      result)))
+              [(persistent! tx-data) (persistent! tempids) next-eid]))]
+      (txcommon/stamped-report report (assoc db :max-eid max-eid) tx-id
+                               tx-data (assoc tempids :db/current-tx tx-id)))))
 
 (deftype ^:private BlindOwnerHit [db avs ^long row ^long eid])
 
@@ -533,7 +524,7 @@
   "Emit one bound identity upsert into a fresh adapter-owned report. Pending
   batches retain point reads; other callers may supply the existing read layout."
   [report ^BlindEntity entity identity-attr eid layout]
-  (when (and (empty? (:tx-data report)) (empty? (:tempids report)))
+  (when (txcommon/fresh-report? report)
     (let [db         (:db-after report)
           tx-id      (inc (long (:max-tx db)))
           old-values (when (and layout (not (txcommon/resolver-index-active? db)))
@@ -545,9 +536,9 @@
           tempids  (cond-> {:db/current-tx tx-id}
                      (and tempid (not (txprep/auto-tempid? tempid)))
                      (assoc tempid eid))
-          db-after (cond-> (assoc db :max-tx tx-id)
+          db       (cond-> db
                      (> (long eid) (long (:max-eid db))) (assoc :max-eid eid))]
-      (assoc report :db-after db-after :tx-data tx-data :tempids tempids))))
+      (txcommon/stamped-report report db tx-id tx-data tempids))))
 
 (defn- blind-upsert-projections
   "Read only confirmed owners. A fixed layout repeats with its template's
@@ -591,7 +582,7 @@
   ([report entities identity-avs store-schema layouts proof]
    (execute-blind-upserts report entities identity-avs store-schema layouts proof nil))
   ([report ^FastList entities ^List identity-avs store-schema layouts proof ^BlindOwnerHit first-owner]
-   (when (and (empty? (:tx-data report)) (empty? (:tempids report)))
+   (when (txcommon/fresh-report? report)
      (let [db                    (:db-after report)
            seen-avs              (when-not (compile/proven-unique-avs? identity-avs proof)
                                    (QueryKey$EquivSet.))
@@ -651,8 +642,8 @@
                               (assoc! tempids tempid eid) tempids)))
                    [(persistent! tx-data)
                     (assoc! tempids :db/current-tx tx-id)]))]
-           (assoc report :db-after (assoc db :max-eid max-eid :max-tx tx-id)
-                  :tx-data tx-data :tempids (persistent! tempids))))))))
+           (txcommon/stamped-report report (assoc db :max-eid max-eid) tx-id
+                                    tx-data (persistent! tempids))))))))
 
 (defn prepare-patch-addition
   "Apply one eligible nonempty patch to its known old document. Return the
@@ -680,9 +671,7 @@
         entry        (assoc (first (:entries prepared)) 0 e)
         [_ attr ops] entry
         tx-id        (inc (long (:max-tx db)))
-        base-report  (assoc initial-report
-                            :db-after (assoc db :max-tx tx-id)
-                            :tx-data [] :tempids {:db/current-tx tx-id})]
+        base-report  (txcommon/stamped-report initial-report db tx-id [])]
     (if (empty? ops)
       base-report
       (let [add      (prepare-patch-addition
