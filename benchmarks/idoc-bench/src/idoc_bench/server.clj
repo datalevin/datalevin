@@ -1,6 +1,7 @@
 (ns idoc-bench.server
   "Start a Datalevin server for benchmarking."
-  (:require [datalevin.server :as srv]))
+  (:require
+   [datalevin.server :as srv]))
 
 (defn -main
   [& args]

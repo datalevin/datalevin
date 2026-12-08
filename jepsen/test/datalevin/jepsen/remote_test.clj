@@ -44,9 +44,9 @@
 
 (defn- repo-root-path
   []
-  (let [cwd         (.getCanonicalFile (io/file "."))
-        cwd-script  (io/file cwd "script" "jepsen" "start-remote-node")
-        parent      (.getCanonicalFile (io/file cwd ".."))
+  (let [cwd           (.getCanonicalFile (io/file "."))
+        cwd-script    (io/file cwd "script" "jepsen" "start-remote-node")
+        parent        (.getCanonicalFile (io/file cwd ".."))
         parent-script (io/file parent "script" "jepsen" "start-remote-node")]
     (cond
       (.exists cwd-script)
@@ -80,7 +80,8 @@
   ([root-dir {:keys [config-overrides node-overrides]}]
   (let [[endpoint-1 peer-1
          endpoint-2 peer-2
-         endpoint-3 peer-3] (reserve-ports 6)
+         endpoint-3 peer-3]
+        (reserve-ports 6)
         apply-node-override
         (fn [node]
           (merge node (get node-overrides (:logical-node node))))
@@ -287,29 +288,29 @@
                  (swap! calls conj {:op :start-launcher
                                     :logical-node (:logical-node node)})
                  (let [config-path (#'local/remote-config-path-for-node node)
-                       stopped    (promise)
-                       launcher   (doto
-                                    (Thread.
-                                     ^Runnable
-                                     (fn []
-                                       (binding [*out* (StringWriter.)
-                                                 *err* (StringWriter.)]
-                                         (try
-                                           (#'remote-node/start-node!
-                                            (remote/read-config config-path)
-                                            (:logical-node node)
-                                            45000
-                                            false
-                                            false)
-                                           (catch Throwable _
-                                             nil)
-                                           (finally
-                                             (deliver stopped true))))))
-                                    (.setName
-                                     (str "remote-controller-launcher-"
-                                          (:logical-node node)))
-                                    (.setDaemon true)
-                                    (.start))]
+                       stopped     (promise)
+                       launcher    (doto
+                                     (Thread.
+                                      ^Runnable
+                                      (fn []
+                                        (binding [*out* (StringWriter.)
+                                                  *err* (StringWriter.)]
+                                          (try
+                                            (#'remote-node/start-node!
+                                             (remote/read-config config-path)
+                                             (:logical-node node)
+                                             45000
+                                             false
+                                             false)
+                                            (catch Throwable _
+                                              nil)
+                                            (finally
+                                              (deliver stopped true))))))
+                                     (.setName
+                                      (str "remote-controller-launcher-"
+                                           (:logical-node node)))
+                                     (.setDaemon true)
+                                     (.start))]
                    (swap! launchers assoc
                           (:logical-node node)
                           {:thread launcher
@@ -390,25 +391,25 @@
     (is (= "n3" (get-in (ex-data e) [:node :logical-node])))))
 
 (deftest node-ha-opts-merges-config-and-workload-overrides-test
-  (let [data-nodes    [(node "n1" 1)
-                       (node "n2" 2)]
-        config        (-> (base-remote-config
-                           {:workload    :register
-                            :key-count   4
-                            :nodes       data-nodes
-                            :cluster-opts {:ha-lease-timeout-ms 9000
-                                           :ha-control-plane
-                                           {:rpc-timeout-ms 7000}}})
-                          (remote/validate-config! core/workloads))
-        workload      {:datalevin/cluster-opts
-                       {:ha-max-promotion-lag-lsn 7
-                        :ha-control-plane
-                        {:operation-timeout-ms 12345}}}
-        opts          (remote/node-ha-opts config
-                                           (first data-nodes)
-                                           workload
-                                           data-nodes
-                                           data-nodes)]
+  (let [data-nodes [(node "n1" 1)
+                    (node "n2" 2)]
+        config     (-> (base-remote-config
+                        {:workload    :register
+                         :key-count   4
+                         :nodes       data-nodes
+                         :cluster-opts {:ha-lease-timeout-ms 9000
+                                        :ha-control-plane
+                                        {:rpc-timeout-ms 7000}}})
+                       (remote/validate-config! core/workloads))
+        workload   {:datalevin/cluster-opts
+                    {:ha-max-promotion-lag-lsn 7
+                     :ha-control-plane
+                     {:operation-timeout-ms 12345}}}
+        opts       (remote/node-ha-opts config
+                                        (first data-nodes)
+                                        workload
+                                        data-nodes
+                                        data-nodes)]
     (is (= (:db-name config) (:db-name opts)))
     (is (= 1 (:ha-node-id opts)))
     (is (= (:peer-id (first data-nodes))
@@ -424,9 +425,9 @@
 (deftest datalevin-test-remote-accepts-previously-unsupported-workloads-test
   (doseq [workload-name previously-unsupported-workloads]
     (testing (name workload-name)
-      (let [test-map (remote-test-map
-                      (unsupported-workload-config workload-name)
-                      {})
+      (let [test-map    (remote-test-map
+                         (unsupported-workload-config workload-name)
+                         {})
             remote-spec (:remote-spec (:db test-map))]
         (is (= (str (name workload-name) " remote")
                (:name test-map)))
@@ -462,7 +463,7 @@
                     :ssh {:username "ubuntu"
                           :password nil}})
                   {})
-        ssh     (:ssh test-map)]
+        ssh      (:ssh test-map)]
     (is (= "ubuntu" (:username ssh)))
     (is (nil? (:password ssh)))
     (is (false? (:strict-host-key-checking ssh)))))
@@ -479,7 +480,7 @@
                          :password "root"
                          :private-key-path nil
                          :strict-host-key-checking false}})
-        ssh     (:ssh test-map)]
+        ssh      (:ssh test-map)]
     (is (= "ubuntu" (:username ssh)))
     (is (nil? (:password ssh)))
     (is (false? (:strict-host-key-checking ssh)))))
@@ -492,7 +493,7 @@
                     :ssh {:username "ubuntu"
                           :password nil}})
                   {:ssh {:username "ec2-user"}})
-        ssh     (:ssh test-map)]
+        ssh      (:ssh test-map)]
     (is (= "ec2-user" (:username ssh)))
     (is (nil? (:password ssh)))))
 
@@ -619,14 +620,14 @@
             (try
               (doseq [node-name (:nodes test-map)]
                 (jdb/setup! db test-map node-name))
-              (let [cluster  (local/cluster-state cluster-id)
-                    n1       (get-in cluster [:node-by-name "n1"])
-                    n2       (get-in cluster [:node-by-name "n2"])
-                    n3       (get-in cluster [:node-by-name "n3"])
-                    leader   (:leader (local/wait-for-single-leader!
-                                       cluster-id
-                                       45000))
-                    runtime  (local/remote-runtime-node db-identity 1)
+              (let [cluster          (local/cluster-state cluster-id)
+                    n1               (get-in cluster [:node-by-name "n1"])
+                    n2               (get-in cluster [:node-by-name "n2"])
+                    n3               (get-in cluster [:node-by-name "n3"])
+                    leader           (:leader (local/wait-for-single-leader!
+                                               cluster-id
+                                               45000))
+                    runtime          (local/remote-runtime-node db-identity 1)
                     n1-storage-path  (remote/storage-fault-state-file n1)
                     n1-snapshot-path (remote/snapshot-failpoint-file n1)
                     n1-fencing-path  (remote/fencing-mode-file n1)]
@@ -684,13 +685,14 @@
             (is (nil? (local/cluster-state cluster-id)))
             (is (nil? (local/remote-runtime-node db-identity 1)))))))))
 
-(deftest init-remote-cluster-starts-control-only-witnesses-before-data-nodes-test
+(deftest
+  init-remote-cluster-starts-control-only-witnesses-before-data-nodes-test
   (with-temp-controller-remote-config
     (fn [config config-path]
-      (let [config    (remote/validate-config! config core/workloads)
-            workload  (remote/config-workload config core/workloads)
-            topology  (remote/workload-topology config workload)
-            stages    (#'lremote/launch-node-stages topology)]
+      (let [config   (remote/validate-config! config core/workloads)
+            workload (remote/config-workload config core/workloads)
+            topology (remote/workload-topology config workload)
+            stages   (#'lremote/launch-node-stages topology)]
         (is (= [["n2" "n3"]
                 ["n1"]]
                (mapv (fn [stage]
@@ -717,12 +719,12 @@
             (try
               (doseq [node-name (:nodes test-map)]
                 (jdb/setup! db test-map node-name))
-              (let [cluster  (local/cluster-state cluster-id)
-                    n1       (get-in cluster [:node-by-name "n1"])
-                    leader   (:leader (local/wait-for-single-leader!
-                                       cluster-id
-                                       45000))
-                    state    (read-edn-file (#'local/remote-state-file n1))]
+              (let [cluster (local/cluster-state cluster-id)
+                    n1      (get-in cluster [:node-by-name "n1"])
+                    leader  (:leader (local/wait-for-single-leader!
+                                      cluster-id
+                                      45000))
+                    state   (read-edn-file (#'local/remote-state-file n1))]
                 (is (true? (:controller-local? n1)))
                 (is (= (repo-root-path) (:repo-root n1)))
                 (is (= [] (:datalevin/session-nodes test-map)))

@@ -9,9 +9,10 @@
    [datalevin.spill :as sp]
    [datalevin.util :refer [raise]]
    [taoensso.nippy :as nippy])
-  (:import [datalevin NativeValue]
-           [java.nio ByteBuffer]
-           [java.util.function BiPredicate]))
+  (:import
+   [datalevin NativeValue]
+   [java.nio ByteBuffer]
+   [java.util.function BiPredicate]))
 
 (defn- without-memory-updater [f]
   (let [installed? (seq @sp/listeners)]
@@ -48,12 +49,12 @@
     (p/write-message-bf message c/message-format-nippy wire-opts)))
 
 (deftest native-wire-requires-receiver-and-context
-  (let [v (value :a 1)
-        bf (doto (ByteBuffer/allocate 4096)
-             (p/write-nippy-bf v)
-             (.flip))
-        wire-bytes (b/get-bytes (.duplicate bf))
-        bindings (nv/spill-bindings)
+  (let [v           (value :a 1)
+        bf          (doto (ByteBuffer/allocate 4096)
+                      (p/write-nippy-bf v)
+                      (.flip))
+        wire-bytes  (b/get-bytes (.duplicate bf))
+        bindings    (nv/spill-bindings)
         spill-bytes (binding [nv/*spill-bindings* bindings]
                       (nippy/fast-freeze v))]
     (is (= (seq wire-bytes)
@@ -75,8 +76,8 @@
                    (b/deserialize wire-bytes))))
     (is (thrown? Exception
                  (binding [nv/*wire-native-value* true
-                           nv/*wire-reader* receiver
-                           nv/*spill-bindings* bindings]
+                           nv/*wire-reader*       receiver
+                           nv/*spill-bindings*    bindings]
                    (nippy/fast-thaw spill-bytes))))
     (let [^NativeValue restored
           (binding [nv/*wire-reader* receiver]
@@ -87,16 +88,17 @@
 (deftest native-wire-preserves-receiver-equality
   (doseq [compressed? [false true]]
     (testing (str "compression " compressed?)
-      (let [a (value :a 1)
-            a2 (value :a 2)
-            b (value :b 1)
-            message {:rows [a a2 b]
-                     :map {a :a b :b}
-                     :set #{a b}
-                     :padding (apply str (repeat 8192 "x"))}
-            opts (when compressed? {:compression :zstd :compression-threshold 0})
-            bf (message-buffer message opts)
-            fmt (.get bf 0)
+      (let [a            (value :a 1)
+            a2           (value :a 2)
+            b            (value :b 1)
+            message      {:rows [a a2 b]
+                          :map {a :a b :b}
+                          :set #{a b}
+                          :padding (apply str (repeat 8192 "x"))}
+            opts         (when compressed? {:compression :zstd
+                                            :compression-threshold 0})
+            bf           (message-buffer message opts)
+            fmt          (.get bf 0)
             [restored _] (binding [nv/*wire-reader* receiver]
                            (p/receive-one-message bf opts))]
         (is (= compressed?
@@ -108,10 +110,10 @@
                     (:rows restored)))
         ;; The receiver's live equality survives a subsequent disk spill.
         (let [bindings (nv/spill-bindings)
-              bytes (binding [nv/*spill-bindings* bindings]
-                      (nippy/fast-freeze restored))
-              spilled (binding [nv/*spill-bindings* bindings]
-                        (nippy/fast-thaw bytes))]
+              bytes    (binding [nv/*spill-bindings* bindings]
+                         (nippy/fast-freeze restored))
+              spilled  (binding [nv/*spill-bindings* bindings]
+                         (nippy/fast-thaw bytes))]
           (is (= 2 (count (set (:rows spilled)))))
           (is (= :a (get (:map spilled) a2))))))))
 
@@ -127,7 +129,7 @@
 
 (deftest request-routing-precedes-native-decoding
   (let [message {:type :q :args ["tasks" {:nested {(value :a 1) :a}}]}
-        bytes (binding [nv/*wire-native-value* true] (b/serialize message))
+        bytes   (binding [nv/*wire-native-value* true] (b/serialize message))
         pending (p/read-request c/message-format-nippy bytes nil)]
     (is (p/native-request? pending))
     (is (= :q (:type pending)))
@@ -139,33 +141,37 @@
       (is (not (p/native-request? resolved)))
       (is (empty? (meta resolved))))
     ;; Client metadata must never supply a replacement request body.
-    (let [ordinary (with-meta {:type :q :args ["ordinary"]}
-                     {:datalevin.protocol/native-request
-                      [c/message-format-nippy bytes nil]})
-          read-back (p/read-request c/message-format-nippy (b/serialize ordinary) nil)]
+    (let [ordinary  (with-meta {:type :q :args ["ordinary"]}
+                      {:datalevin.protocol/native-request
+                       [c/message-format-nippy bytes nil]})
+          read-back (p/read-request c/message-format-nippy
+                                    (b/serialize ordinary) nil)]
       (is (not (p/native-request? read-back)))
       (is (= ordinary (p/resolve-native-request read-back))))))
 
 (deftest request-decoder-reuse-keeps-messages-independent
-  (let [decoder (p/request-decoder)
-        native {:type :q :args ["tasks" #{(value :a 1) (value :b 1)}]}
-        native-bytes (binding [nv/*wire-native-value* true] (b/serialize native))
-        ordinary {:type :pull :args ["tasks" [:name] 1]}]
+  (let [decoder      (p/request-decoder)
+        native       {:type :q :args ["tasks" #{(value :a 1) (value :b 1)}]}
+        native-bytes (binding [nv/*wire-native-value* true]
+                       (b/serialize native))
+        ordinary     {:type :pull :args ["tasks" [:name] 1]}]
     (dotimes [_ 3]
-      (let [pending (p/read-request c/message-format-nippy native-bytes nil decoder)]
+      (let [pending (p/read-request c/message-format-nippy native-bytes nil
+                                    decoder)]
         (is (p/native-request? pending))
         (is (= native (binding [nv/*wire-reader* receiver]
                         (p/resolve-native-request pending)))))
       (is (thrown? Exception
-                   (p/read-request c/message-format-nippy (byte-array 0) nil decoder)))
+                   (p/read-request c/message-format-nippy (byte-array 0) nil
+                                   decoder)))
       (let [restored (p/read-request c/message-format-nippy
                                      (b/serialize ordinary) nil decoder)]
         (is (= ordinary restored))
         (is (not (p/native-request? restored)))))
-    (let [forged (with-meta ordinary
-                   {:datalevin.protocol/native-request
-                    [c/message-format-nippy native-bytes nil]
-                    :keep :metadata})
+    (let [forged   (with-meta ordinary
+                     {:datalevin.protocol/native-request
+                      [c/message-format-nippy native-bytes nil]
+                      :keep :metadata})
           restored (p/read-request c/message-format-nippy
                                    (b/serialize forged) nil decoder)]
       (is (= ordinary (p/resolve-native-request restored)))
@@ -173,9 +179,9 @@
 
 (deftest native-wire-decoding-can-spill
   (let [old-pressure @sp/memory-pressure
-        source (sp/new-spillable-vector [(value :a 1) (value :b 2)])
-        pending (volatile! nil)
-        decoded (volatile! nil)]
+        source       (sp/new-spillable-vector [(value :a 1) (value :b 2)])
+        pending      (volatile! nil)
+        decoded      (volatile! nil)]
     (try
       (vreset! sp/memory-pressure 99)
       (let [bytes (binding [nv/*wire-native-value* true]
@@ -196,8 +202,8 @@
           opts [nil {:compression :zstd :compression-threshold 0}]]
     (let [message {:type :q :args ["tasks" #{(value :a 1) (value :b 2)}]
                    :padding (apply str (repeat 2048 "x"))}
-          bf (if direct? (ByteBuffer/allocateDirect 65536)
-                 (ByteBuffer/allocate 65536))
+          bf      (if direct? (ByteBuffer/allocateDirect 65536)
+                      (ByteBuffer/allocate 65536))
           pending (volatile! nil)
           decoder (p/request-decoder)]
       (p/write-message-bf bf message c/message-format-nippy opts)

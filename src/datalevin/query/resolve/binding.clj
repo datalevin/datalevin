@@ -75,7 +75,8 @@
             (r/relation! attrs res deadline)))))))
 
 (defn attach-needed-meta
-  "Attach :tuple-needed metadata to resolved arguments, or append a metadata map.
+  "Attach :tuple-needed metadata to resolved arguments, or append a metadata
+  map.
    Returns the modified args vector."
   [args ^ints needed]
   (let [v        (vec args)
@@ -126,12 +127,12 @@
 
 (defn compile-tuple-product
   [left-attrs right-attrs]
-  (let [left-vars        (vec (keys left-attrs))
-        right-vars       (vec (keys right-attrs))
-        common-vars      (into [] (filter #(contains? right-attrs %))
-                               left-vars)
-        new-right-vars   (into [] (remove #(contains? left-attrs %))
-                               right-vars)]
+  (let [left-vars      (vec (keys left-attrs))
+        right-vars     (vec (keys right-attrs))
+        common-vars    (into [] (filter #(contains? right-attrs %))
+                             left-vars)
+        new-right-vars (into [] (remove #(contains? left-attrs %))
+                             right-vars)]
     (object-array
       [right-attrs
        (zipmap (u/concatv left-vars new-right-vars) (range))
@@ -142,9 +143,9 @@
 
 (defn- compile-flat-tuple-product
   [left-attrs {:keys [cols source-attrs source-width]}]
-  (let [left-vars       (vec (keys left-attrs))
-        common-vars     (into [] (filter #(contains? left-attrs %)) cols)
-        new-right-vars  (into [] (remove #(contains? left-attrs %)) cols)]
+  (let [left-vars      (vec (keys left-attrs))
+        common-vars    (into [] (filter #(contains? left-attrs %)) cols)
+        new-right-vars (into [] (remove #(contains? left-attrs %)) cols)]
     (object-array
       [(zipmap (u/concatv left-vars new-right-vars) (range))
        (int-array (map left-attrs left-vars))

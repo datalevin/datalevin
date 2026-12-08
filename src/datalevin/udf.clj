@@ -31,7 +31,8 @@
 
 (defn descriptor?
   [x]
-  (and (map? x) (every? #(contains? x %) required-keys)))
+  (and (map? x)
+       (every? #(contains? x %) required-keys)))
 
 (defn descriptor
   [x]
@@ -55,8 +56,9 @@
     (raise "UDF descriptor :udf/id must be a keyword"
            {:error :udf/descriptor :value x}))
   (when-not (scalar-version? (:udf/version x))
-    (raise "UDF descriptor :udf/version must be a keyword, string, integer, or nil"
-           {:error :udf/descriptor :value x}))
+    (raise
+      "UDF descriptor :udf/version must be a keyword, string, integer, or nil"
+      {:error :udf/descriptor :value x}))
   x)
 
 (defn- binding-key
@@ -143,8 +145,8 @@
 
 (defn registered?
   [registry udf-desc]
-  (let [udf-desc   (descriptor udf-desc)
-        state      (registry-state registry)]
+  (let [udf-desc (descriptor udf-desc)
+        state    (registry-state registry)]
     (contains? (:bindings state) (binding-key udf-desc))))
 
 (defn registered-descriptor
@@ -156,7 +158,8 @@
         matches (->> (keys (:bindings (registry-state registry)))
                      (filter (fn [descriptor]
                                (and (= (:udf/id descriptor) id)
-                                    (contains? allowed (:udf/kind descriptor))))))]
+                                    (contains? allowed
+                                               (:udf/kind descriptor))))))]
     (cond
       (empty? matches)
       (raise "No UDF is registered for id " id
@@ -171,8 +174,8 @@
 
 (defn ensure-kind
   [udf-desc allowed]
-  (let [udf-desc   (descriptor udf-desc)
-        allowed    (if (set? allowed) allowed #{allowed})]
+  (let [udf-desc (descriptor udf-desc)
+        allowed  (if (set? allowed) allowed #{allowed})]
     (when-not (contains? allowed (:udf/kind udf-desc))
       (raise "UDF descriptor kind mismatch: expected " allowed ", got "
              (:udf/kind udf-desc)
@@ -207,7 +210,8 @@
        (let [registry  (ensure-registry registry)
              cache-key udf-desc
              bind-key  (binding-key udf-desc)]
-         (if-some [callable (or (when cache? (get-in @registry [:cache cache-key]))
+         (if-some [callable (or (when cache?
+                                  (get-in @registry [:cache cache-key]))
                                 (get-in @registry [:bindings bind-key]))]
            (do
              (when cache? (swap! registry assoc-in [:cache cache-key] callable))
@@ -231,10 +235,11 @@
 (defn bind-native-type!
   "Bind a native type name to its receiver deserializer in this runtime only."
   [registry type-name deserialize]
-  (let [registry (ensure-registry registry)
+  (let [registry    (ensure-registry registry)
         deserialize (ensure-kind deserialize :deserializer)]
     (when-not (qualified-keyword? type-name)
-      (raise "Native type name must be a namespaced keyword" {:type-name type-name}))
+      (raise "Native type name must be a namespaced keyword"
+             {:type-name type-name}))
     (swap! registry
            (fn [state]
              (when-let [existing (get-in state [:native-types type-name])]
@@ -249,8 +254,9 @@
   [registry]
   (when registry
     (fn [type-name payload]
-      (let [type-name (keyword (subs type-name 1))
-            descriptor (get-in (registry-state registry) [:native-types type-name])]
+      (let [type-name  (keyword (subs type-name 1))
+            descriptor (get-in (registry-state registry)
+                               [:native-types type-name])]
         (when-not descriptor
           (raise "Missing receiver native type binding" {:type-name type-name}))
         ((materialize registry {:type-name type-name :kind :deserializer

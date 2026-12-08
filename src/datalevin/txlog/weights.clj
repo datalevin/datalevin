@@ -17,21 +17,22 @@
   (addWeight [_ lsn extra]
     (let [capacity (quot (alength entries) 2)]
       (when (== length capacity)
-        (let [expanded (long-array (max 2 (* 2 (alength entries))))
+        (let [expanded    (long-array (max 2 (* 2 (alength entries))))
               first-count (- capacity head)]
           (System/arraycopy entries (* 2 head) expanded 0 (* 2 first-count))
           (System/arraycopy entries 0 expanded (* 2 first-count) (* 2 head))
           (set! entries expanded)
           (set! head 0))))
     (let [capacity (quot (alength entries) 2)
-          tail (rem (+ head length) capacity)]
+          tail     (rem (+ head length) capacity)]
       (aset entries (int (* 2 tail)) lsn)
       (aset entries (int (inc (* 2 tail))) extra)
       (set! length (inc length))))
   (dropThrough [_ durable]
     (let [capacity (quot (alength entries) 2)]
       (loop [removed 0]
-        (if (and (pos? length) (<= (aget entries (* 2 head)) durable))
+        (if (and (pos? length)
+                 (<= (aget entries (* 2 head)) durable))
           (let [extra (aget entries (inc (* 2 head)))]
             (set! head (if (== (inc head) capacity) 0 (inc head)))
             (set! length (dec length))

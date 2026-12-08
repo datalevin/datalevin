@@ -1,8 +1,9 @@
 (ns datalevin.test.lru
   (:require
    [clojure.test :as t :refer [is deftest]])
-  (:import [datalevin.utl LRUCache]
-           [java.util.function Function]))
+  (:import
+   [datalevin.utl LRUCache]
+   [java.util.function Function]))
 
 (deftest test-put
   (let [tgt (System/currentTimeMillis)
@@ -24,7 +25,8 @@
     (.put l :d 5)
     (is (= (.get l :c) 3))
     (is (= (.get l :d) 5))
-    (is (nil? (.get l :b))) ;; :b get evicted because :c is accessed more recently
+    (is
+      (nil? (.get l :b))) ;; :b get evicted because :c is accessed more recently
     ))
 
 (deftest test-remove
@@ -42,7 +44,8 @@
     (is (= (.get l :b) 4))
     (is (= (.get l :a) 1))
     (.put l :d 5)
-    (is (nil? (.get l :b)));; :b get evicted because :a is accessed more recently
+    (is
+      (nil? (.get l :b)));; :b get evicted because :a is accessed more recently
     (is (= (.get l :d) 5))))
 
 (deftest test-keys-and-target
@@ -102,7 +105,8 @@
                   (let [generation (.generation l)]
                     (deliver sampled generation)
                     (when (= ::timeout (deref release 5000 ::timeout))
-                      (throw (ex-info "Invalidation did not release reader" {})))
+                      (throw (ex-info "Invalidation did not release reader"
+                                      {})))
                     (.putIfGeneration l :stale :old generation))))
         ;; Capturing a token must progress while the invalidator owns the
         ;; monitor. It does not grant permission to publish an old snapshot.
@@ -119,12 +123,13 @@
 
 (deftest dependency-index-follows-lru-lifecycle
   (let [classified (atom [])
-        l (LRUCache. 2 1
-                     (reify Function
-                       (apply [_ k]
-                         (swap! classified conj k)
-                         ;; Repeated dependencies must be safe on removal.
-                         [(first k) :shared :shared])))
+        l
+        (LRUCache. 2 1
+                   (reify Function
+                     (apply [_ k]
+                       (swap! classified conj k)
+                       ;; Repeated dependencies must be safe on removal.
+                       [(first k) :shared :shared])))
         candidates #(set (.candidateKeys l %))]
     (.put l [:a 1] :one)
     (.put l [:b 2] :two)
@@ -163,8 +168,10 @@
     (is (= #{[:a 1]} (candidates [:a])))))
 
 (deftest dependency-index-with-no-retained-entries
-  (let [classified (atom 0)
-        l (LRUCache. 0 0 (reify Function (apply [_ k] (swap! classified inc) [k k])))]
+  (let [classified
+        (atom 0)
+        l (LRUCache. 0 0 (reify Function (apply [_ k] (swap! classified inc)
+                                                [k k])))]
     (.put l :a 1)
     (is (.putIfGeneration l :b 2 (.generation l)))
     (is (.isEmpty l))
@@ -176,14 +183,16 @@
 
 (deftest first-invalidation-does-not-classify-warm-entries
   (let [phase (atom :populate)
-        classified (atom 0)
-        l (LRUCache. 512 0
-                     (reify Function
-                       (apply [_ key]
-                         (when-not (= :populate @phase)
-                           (throw (IllegalStateException. "classification during invalidation")))
-                         (swap! classified inc)
-                         [[:kind :attribute key]])))]
+        classified
+        (atom 0)
+        l     (LRUCache. 512 0
+                         (reify Function
+                           (apply [_ key]
+                             (when-not (= :populate @phase)
+                               (throw (IllegalStateException.
+                                        "classification during invalidation")))
+                             (swap! classified inc)
+                             [[:kind :attribute key]])))]
     (dotimes [key 512] (.put l key key))
     (is (= 512 @classified))
     (reset! phase :invalidate)
@@ -199,13 +208,14 @@
 
 (deftest failed-classification-does-not-publish-or-evict
   (let [classified (atom [])
-        l (LRUCache. 1 0
-                     (reify Function
-                       (apply [_ key]
-                         (swap! classified conj key)
-                         (when (= key :bad)
-                           (throw (IllegalArgumentException. "bad dependencies")))
-                         [key])))]
+        l          (LRUCache. 1 0
+                              (reify Function
+                                (apply [_ key]
+                                  (swap! classified conj key)
+                                  (when (= key :bad)
+                                    (throw (IllegalArgumentException.
+                                             "bad dependencies")))
+                                  [key])))]
     (.put l :keep :value)
     (is (thrown-with-msg? IllegalArgumentException #"bad dependencies"
                           (.put l :bad :invalid)))

@@ -33,7 +33,8 @@
          (every? #(or (required %) (qualified-keyword? %)) (keys m)))
     phase))
 
-(defn- positive-long? [x] (and (integer? x) (<= 1 x Long/MAX_VALUE)))
+(defn- positive-long? [x] (and (integer? x)
+                               (<= 1 x Long/MAX_VALUE)))
 
 (defn- monitor [^Control ctl] (.-state ctl))
 
@@ -86,7 +87,8 @@
 
 (defn request-limiter
   "Create one session-wide limiter, shared by every alias and consumption group.
-  Setup, pages, retries, and splits each acquire a permit. Close with the session;
+  Setup, pages, retries, and splits each acquire a permit. Close with the
+  session;
   applications remain responsible for backend limits shared across invocations."
   [ctl constraints]
   (let [metadata (metadata! ctl constraints 2048)]
@@ -122,7 +124,8 @@
   ;; Polling also observes interruption and closure even if a provider releases
   ;; concurrency using the ordinary ledger API. Cancellation/release notify the
   ;; monitor immediately; the bounded wait is a fallback, not a busy loop.
-  (if-let [^RequestStart first-start (.peekFirst ^LinkedList (.-history limiter))]
+  (if-let [^RequestStart first-start (.peekFirst ^LinkedList
+                                                 (.-history limiter))]
     (let [^BigInteger remaining
           (.subtract (.add ^BigInteger (.-at first-start)
                            ^BigInteger (.-interval limiter)) now)]
@@ -135,7 +138,9 @@
 (defn- release-request-metadata!
   [^RequestLimiter limiter]
   (let [{:keys [active waiting closed?]} @(.-state limiter)]
-    (when (and closed? (zero? (long active)) (zero? (long waiting)))
+    (when (and closed?
+               (zero? (long active))
+               (zero? (long waiting)))
       (control/release! (.-metadata limiter)))))
 
 (defn acquire-request!
@@ -247,13 +252,16 @@
   [ctl info]
   (let [default?     (contains? info :consumption)
         explicit?    (contains? info :consumption-groups)
-        declarations (if default? (:consumption info) (:consumption-groups info))
+        declarations (if default? (:consumption info)
+                       (:consumption-groups info))
         metadata     (metadata! ctl declarations 2048)]
     (try
       (ensure! (not= default? explicit?) :session)
       (if default?
         (fields! declarations #{:opens :max-open-cursors} :session)
-        (ensure! (and (vector? declarations) (<= 2 (count declarations))) :session))
+        (ensure! (and (vector? declarations)
+                      (<= 2 (count declarations)))
+                 :session))
       (let [groups (if default? [declarations] declarations)
             accepted
             (reduce
@@ -268,7 +276,8 @@
                          (or (= :many opens) (= 1 max-open-cursors))
                          (or default?
                              (keyword? id)
-                             (and (string? id) (seq id)))
+                             (and (string? id)
+                                  (seq id)))
                          (not (contains? m id))) :session)
                   (assoc m id {:opens            opens
                                :max-open-cursors (long max-open-cursors)})))
@@ -345,7 +354,8 @@
             (get (.-groups permissions) group)
             {:keys [active attempts]}
             (get-in @(.-state permissions) [:groups group])]
-        (when (and (= :once opens) (pos? (long attempts)))
+        (when (and (= :once opens)
+                   (pos? (long attempts)))
           (fail! :query-source/unsupported :open))
         (when (>= (long active) (long max-open-cursors))
           (fail! :query-source/limit :open))

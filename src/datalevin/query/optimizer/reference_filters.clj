@@ -36,7 +36,8 @@
              (and (or range-pred? disjoint-range-pred?)
                   (contains? #{:db.type/string :db.type/long :db.type/ref
                                :db.type/float :db.type/double :db.type/bigint
-                               :db.type/bigdec :db.type/instant :db.type/uuid} t))))))
+                               :db.type/bigdec :db.type/instant :db.type/uuid}
+                             t))))))
 
 (defn- safe-merge?
   [schema step scalar?]
@@ -45,7 +46,8 @@
                  (let [props (schema attr)]
                    (and (safe-check? props opts)
                         (or (not scalar?)
-                            (not= :db.cardinality/many (:db/cardinality props))))))
+                            (not= :db.cardinality/many
+                                  (:db/cardinality props))))))
                (:attrs-v step))))
 
 (defn- binding-vars
@@ -54,12 +56,14 @@
 
 (defn- dependencies-ready?
   [filter-step previous]
-  (let [cols    (:cols previous) required (:cols filter-step)
-        indices (cons (:index filter-step)
-                      (keep (comp :fidx second) (:attrs-v filter-step)))]
+  (let [cols     (:cols previous)
+        required (:cols filter-step)
+        indices  (cons (:index filter-step)
+                       (keep (comp :fidx second) (:attrs-v filter-step)))]
     (every?
       (fn [index]
-        (and (integer? index) (< -1 (long index) (count cols))
+        (and (integer? index)
+             (< -1 (long index) (count cols))
              (seq (set/intersection (binding-vars (nth required index))
                                     (binding-vars (nth cols index))))))
       indices)))
@@ -74,14 +78,16 @@
     (when (and (= :init (p/step-type initial))
                input
                (pos? (.size input))
-               (every? #(or (safe-merge? schema % true) (= :link (p/step-type %)))
+               (every? #(or (safe-merge? schema % true)
+                            (= :link (p/step-type %)))
                        (next steps)))
       (let [n      (min 128 (.size input))
             cohort (FastList. (int n))]
         (doseq [index (u/reservoir-sampling (.size input) n)]
           (.add cohort (.get input (int index))))
         (first (reduce (fn [sample step]
-                         (or (posting/sample-step db schema sample step 128) (reduced nil)))
+                         (or (posting/sample-step db schema sample step 128)
+                             (reduced nil)))
                        [cohort 1.0] (next steps)))))))
 
 (defn- add-entities
@@ -102,7 +108,8 @@
         crossed-cost (- (long (:cost old-before)) (long (:cost prefix)))
         ;; Charge the whole fused lookup to its late payload. A split must
         ;; pay for the extra check from savings in the crossed stages.
-        old-work     (if payload crossed-cost (- (long (:cost old-filter)) (long (:cost prefix))))
+        old-work     (if payload crossed-cost (- (long (:cost old-filter))
+                                                 (long (:cost prefix))))
         new-work     (+ filter-cost (* ratio crossed-cost))
         added        (set/difference (set (:out step)) (set (:in step)))
         early
@@ -118,25 +125,37 @@
             early-plan   (assoc (if payload
                                     (update prefix :steps conj early)
                                     (assoc old-filter :steps [early]))
-                                :cost initial-cost :size (estimate-round (* size ratio)))
+                                :cost initial-cost :size
+                                (estimate-round (* size ratio)))
             head         (subvec trace 0 position)]
-        (loop [i position
+        (loop [i        position
                old-cost (long (:cost prefix))
                new-cost initial-cost
                result   (conj (if payload (pop head) head) early-plan)]
           (if (< i (count trace))
             (let [stage (nth trace i)
                   price (long (:cost stage))]
-              (if (and (= i index) (nil? payload))
+              (if (and (= i index)
+                       (nil? payload))
                 (recur (inc i) price new-cost result)
-                (let [cost   (+ new-cost (estimate-round (* ratio (- price old-cost))))
+                (let [cost   (+ new-cost
+                                (estimate-round (* ratio (- price old-cost))))
                       stage' (cond-> (assoc stage :cost cost
-                                           :size (estimate-round (* ratio (long (:size stage)))))
+                                           :size
+                                            (estimate-round
+                                              (* ratio (long (:size stage)))))
                                (= i index) (assoc :steps [payload])
-                               (and (< i index) (seq added))
+                               (and (< i index)
+                                    (seq added))
                                (update :steps #(mapv (fn [s] (-> s
-                                                                 (update :in add-entities added)
-                                                                 (update :out add-entities added)))
+                                                                 (update
+                                                                   :in
+                                                                   add-entities
+                                                                   added)
+                                                                 (update
+                                                                   :out
+                                                                   add-entities
+                                                                   added)))
                                                      %)))]
                   (recur (inc i) price cost (conj result stage')))))
             result))))))
@@ -155,16 +174,23 @@
 
 (defn- filter-parts [schema step input]
   (let [attrs (:attrs-v step)]
-    (when (and (nil? (:result step)) (nil? (:sample step))
-               (some (comp :skip? second) attrs) (safe-merge? schema step true))
+    (when (and (nil? (:result step))
+               (nil? (:sample step))
+               (some (comp :skip? second) attrs)
+               (safe-merge? schema step true))
       (if (empty? (:vars step))
         (when (every? (comp :skip? second) attrs) [step nil])
-        (let [{checks true payload false} (group-by (comp boolean :skip? second) attrs)]
+        (let [{checks true payload false} (group-by (comp boolean :skip? second)
+                                                    attrs)]
           (when (and (seq payload)
-                     (every? (fn [[_ opts]] (and (:pred opts) (nil? (:fidx opts)))) checks)
+                     (every? (fn [[_ opts]]
+                               (and (:pred opts)
+                                    (nil? (:fidx opts)))) checks)
                      (not-any? (comp :pred second) payload))
-            [(p/->MergeScanStep (:index step) checks [] (:out input) (:out input)
-                                (:cols input) (:strata input) (:seen-or-joins input) nil nil)
+            [(p/->MergeScanStep (:index step) checks [] (:out input)
+                                (:out input)
+                                (:cols input) (:strata input)
+                                (:seen-or-joins input) nil nil)
              (assoc step :attrs-v payload)]))))))
 
 (defn- expansion-position [trace bound index]
@@ -172,12 +198,15 @@
   ;; the last indexed expansion. Intervening scalar filters run first.
   (some (fn [i]
           (let [step (first (:steps (nth trace i)))]
-            (when (and (= :link (p/step-type step)) (nil? (:fidx step)) (symbol? (:var step)))
+            (when (and (= :link (p/step-type step))
+                       (nil? (:fidx step))
+                       (symbol? (:var step)))
               i)))
         (range (dec (long index)) (dec (long bound)) -1)))
 
 (defn- crossable? [schema step]
-  (and (not (:result step)) (not (:sample step))
+  (and (not (:result step))
+       (not (:sample step))
        (if (= :link (p/step-type step))
          (contains? native-types (get-in schema [(:attr step) :db/valueType]))
          (safe-merge? schema step false))))
@@ -187,20 +216,29 @@
   (let [candidate (nth trace index)
         before    (nth trace (dec (long index)))
         step      (first (:steps candidate))]
-    (when (and (= 1 (count (:steps candidate))) (= (:size candidate) (:size before)))
-      (when-let [[check payload] (filter-parts schema step (peek (:steps before)))]
+    (when (and (= 1 (count (:steps candidate)))
+               (= (:size candidate) (:size before)))
+      (when-let [[check payload] (filter-parts schema step
+                                               (peek (:steps before)))]
         (let [bound (first (filter #(dependencies-ready?
-                                      check (peek (:steps (nth trace (dec (long %))))))
+                                      check
+                                     (peek (:steps (nth trace (dec (long %))))))
                                    (range 1 index)))
-              pos   (if (and bound payload) (expansion-position trace bound index) bound)]
-          (when (and pos (< (long c/init-exec-size-threshold)
-                            (long (:size (nth trace (dec (long bound))))))
+              pos   (if (and bound
+                             payload)
+                      (expansion-position trace bound index) bound)]
+          (when (and pos
+                     (< (long c/init-exec-size-threshold)
+                        (long (:size (nth trace (dec (long bound))))))
                      (or (nil? payload)
-                         (< (long (:size (nth trace (dec (long pos))))) (long (:size before))))
-                     (every? #(crossable? schema %) (mapcat :steps (subvec trace bound index))))
+                         (< (long (:size (nth trace (dec (long pos)))))
+                            (long (:size before))))
+                     (every? #(crossable? schema %)
+                             (mapcat :steps (subvec trace bound index))))
             (when-let [^List sample (prefix-sample db schema trace bound)]
               (when (pos? (.size sample))
-                (let [ratio (sample-filter-ratio check sample (p/step-sample check db sample))]
+                (let [ratio (sample-filter-ratio
+                              check sample (p/step-sample check db sample))]
                   (when (< ratio 1.0)
                     (relocate trace index pos check ratio payload)))))))))))
 
@@ -209,7 +247,8 @@
   lookups. A projected payload can stay at its original tuple positions."
   [db trace]
   (let [schema (db/-schema db)]
-    (loop [trace (vec trace) index 1]
+    (loop [trace (vec trace)
+           index 1]
       (if (< index (count trace))
         (recur (or (place-filter db schema trace index) trace) (inc index))
         trace))))

@@ -95,11 +95,11 @@
 (defn- snapshot-entry
   [slot slot-path]
   (when (u/file-exists slot-path)
-    (let [f (io/file slot-path)
-          meta (or (read-snapshot-meta slot-path) {})
+    (let [f          (io/file slot-path)
+          meta       (or (read-snapshot-meta slot-path) {})
           created-ms (long (or (:created-ms meta)
                                (.lastModified ^java.io.File f)))
-          bytes (u/dir-size f)]
+          bytes      (u/dir-size f)]
       (-> meta
           (assoc :slot slot
                  :path slot-path
@@ -182,10 +182,12 @@
 
 (defn snapshot-defer-backoff-max-ms
   [lmdb]
-  (let [opts (or (l/read-env-opts lmdb) {})
-        min-ms (long (snapshot-defer-backoff-min-ms lmdb))
-        requested (long (max 0 (long (or (:snapshot-defer-backoff-max-ms opts)
-                                         snapshot-default-defer-backoff-max-ms))))]
+  (let [opts      (or (l/read-env-opts lmdb) {})
+        min-ms    (long (snapshot-defer-backoff-min-ms lmdb))
+        requested (long (max 0 (long
+                                 (or
+                                   (:snapshot-defer-backoff-max-ms opts)
+                                   snapshot-default-defer-backoff-max-ms))))]
     (long (max min-ms requested))))
 
 (defn- parse-offpeak-minute
@@ -193,15 +195,18 @@
   (cond
     (number? v)
     (let [n (long v)]
-      (when (and (<= 0 n) (< n (* 24 60)))
+      (when (and (<= 0 n)
+                 (< n (* 24 60)))
         n))
 
     (string? v)
     (when-let [[_ hh mm] (re-matches #"^(\d{1,2}):(\d{2})$" v)]
       (let [h (Long/parseLong hh)
             m (Long/parseLong mm)]
-        (when (and (<= 0 h) (< h 24)
-                   (<= 0 m) (< m 60))
+        (when (and (<= 0 h)
+                   (< h 24)
+                   (<= 0 m)
+                   (< m 60))
           (+ (* 60 h) m))))
 
     :else nil))
@@ -218,13 +223,15 @@
           [(or (:start window) (:from window))
            (or (:end window) (:to window))]
 
-          (and (vector? window) (= 2 (count window)))
+          (and (vector? window)
+               (= 2 (count window)))
           [(nth window 0) (nth window 1)]
 
           :else nil)
         start-min (parse-offpeak-minute start-raw)
-        end-min (parse-offpeak-minute end-raw)]
-    (when (and (some? start-min) (some? end-min))
+        end-min   (parse-offpeak-minute end-raw)]
+    (when (and (some? start-min)
+               (some? end-min))
       {:start-min start-min
        :end-min end-min
        :start start-raw
@@ -238,8 +245,8 @@
 
 (defn- local-minute-of-day
   [now-ms]
-  (let [now (java.time.Instant/ofEpochMilli (long now-ms))
-        zdt (.atZone now (java.time.ZoneId/systemDefault))
+  (let [now  (java.time.Instant/ofEpochMilli (long now-ms))
+        zdt  (.atZone now (java.time.ZoneId/systemDefault))
         time (.toLocalTime zdt)]
     (+ (* 60 (.getHour ^java.time.LocalTime time))
        (.getMinute ^java.time.LocalTime time))))
@@ -253,7 +260,7 @@
        (some
         (fn [{:keys [start-min end-min]}]
           (let [start-min (long start-min)
-                end-min (long end-min)]
+                end-min   (long end-min)]
             (cond
               (= start-min end-min)
               true
@@ -270,8 +277,8 @@
 (defn snapshot-scheduler-contention-state
   [lmdb now-ms]
   (when-let [state (txlog/state lmdb)]
-    (let [sync-state (txlog/sync-manager-state (:sync-manager state))
-          sample-age-ms (long (snapshot-contention-sample-max-age-ms lmdb))
+    (let [sync-state     (txlog/sync-manager-state (:sync-manager state))
+          sample-age-ms  (long (snapshot-contention-sample-max-age-ms lmdb))
           recent-sample? (fn [sample-at]
                            (and (number? sample-at)
                                 (<= (long (max 0
@@ -281,8 +288,8 @@
           commit-wait-ms (when (recent-sample?
                                 (:last-commit-wait-at-ms sync-state))
                            (long (or (:last-commit-wait-ms sync-state) 0)))
-          fsync-ms (when (recent-sample? (:last-fsync-at-ms sync-state))
-                     (long (or (:last-fsync-ms sync-state) 0)))]
+          fsync-ms       (when (recent-sample? (:last-fsync-at-ms sync-state))
+                           (long (or (:last-fsync-ms sync-state) 0)))]
       {:queue-depth (long (or (:pending-count sync-state) 0))
        :commit-wait-ms commit-wait-ms
        :fsync-ms fsync-ms
@@ -292,20 +299,20 @@
 (defn snapshot-scheduler-poll-ms
   [lmdb]
   (let [interval-ms (long (snapshot-interval-ms lmdb))
-        quarter-ms (if (pos? interval-ms)
-                     (quot interval-ms 4)
-                     1000)]
+        quarter-ms  (if (pos? interval-ms)
+                      (quot interval-ms 4)
+                      1000)]
     (long (max 50 (min 60000 quarter-ms)))))
 
 (defn ensure-snapshot-scheduler-runtime!
   [lmdb]
   (let [info-v (i/kv-info lmdb)
-        m @info-v]
+        m      @info-v]
     (if (and (:snapshot-scheduler-lock m)
              (:snapshot-scheduler-future m))
       {:lock (:snapshot-scheduler-lock m)
        :future-cell (:snapshot-scheduler-future m)}
-      (let [lock (Object.)
+      (let [lock        (Object.)
             future-cell (volatile! nil)]
         (vswap! info-v
                 (fn [info]

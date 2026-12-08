@@ -31,8 +31,8 @@
                 [(nippy/cache cached) (nippy/cache cached)]]]
     (doseq [direct? [false true]
             value values]
-      (let [bf (buffer direct? 8192)
-            bytes (nippy/fast-freeze value)
+      (let [bf       (buffer direct? 8192)
+            bytes    (nippy/fast-freeze value)
             expected (nippy/fast-thaw bytes)]
         ;; Appended frames must have independent caches even inside a caller's
         ;; own cache scope, and lengths must exclude the preceding bytes.
@@ -48,7 +48,8 @@
             (.get bf payload)
             (is (= (seq bytes) (seq payload)))
             (is (= expected (b/deserialize payload)))
-            (is (= (meta expected) (meta (p/read-value c/message-format-nippy payload))))))
+            (is (= (meta expected)
+                   (meta (p/read-value c/message-format-nippy payload))))))
         (is (not (.hasRemaining bf)))))))
 
 (deftest nippy-buffer-reads-legacy-frames
@@ -64,16 +65,17 @@
 
 (deftest nippy-buffer-fragmentation-and-growth
   (let [first-message {:data (apply str (repeat 200 "界"))}
-        next-message {:next [:ready :ready]}
-        src (doto (ByteBuffer/allocate 4096)
-              (p/write-message-bf first-message)
-              (p/write-message-bf next-message)
-              (.flip))
-        ^bytes bytes (b/get-bytes src)]
+        next-message  {:next [:ready :ready]}
+        src           (doto (ByteBuffer/allocate 4096)
+                        (p/write-message-bf first-message)
+                        (p/write-message-bf next-message)
+                        (.flip))
+        ^bytes bytes  (b/get-bytes src)]
     (doseq [direct? [false true]
             split [0 1 4 5 6 15]]
       (let [dst (doto (buffer direct? 16) (.put bytes 0 split))
-            [msg ^ByteBuffer dst] (p/receive-one-message dst)]
+            [msg ^ByteBuffer dst]
+            (p/receive-one-message dst)]
         (is (nil? msg))
         (is (= split (.position dst)))
         ;; Fill the initial buffer to force receive-side growth.
@@ -91,9 +93,9 @@
 
 (deftest nippy-buffer-frame-boundaries-and-handler-ownership
   (doseq [direct? [false true]]
-    (let [bf (buffer direct? 4096)
+    (let [bf            (buffer direct? 4096)
           first-message {:first "boundary"}
-          next-message {:next true}]
+          next-message  {:next true}]
       (p/write-message-bf bf first-message)
       (p/write-message-bf bf next-message)
       (is (true?
@@ -143,46 +145,48 @@
         (is (zero? (.position bf)))
         (is (thrown? Exception (p/write-message-bf bf String))))
       (testing "compressed frame fits even when the raw value does not"
-        (let [bf (buffer direct? 256)
+        (let [bf   (buffer direct? 256)
               opts {:compression :zstd :compression-threshold 0}]
           (p/write-message-bf bf value c/message-format-nippy opts)
           (is (pos? (bit-and (.get bf 0) c/message-flag-zstd)))
           (is (= value (first (p/receive-one-message bf opts)))))))))
 
 (deftest compression-options-fall-back-only-when-absent
-  (let [value (.repeat "wire" 512)
-        fmt c/message-format-nippy
-        opts {:compression :zstd}
+  (let [value    (.repeat "wire" 512)
+        fmt      c/message-format-nippy
+        opts     {:compression :zstd}
         explicit (assoc opts :compression-threshold 0 :compression-level 1)]
     (doseq [capacity [128 4096]]
-      (let [bf (buffer true capacity)
+      (let [bf       (buffer true capacity)
             expected (buffer true capacity)]
         (binding [c/*wire-compression-threshold* 0
-                  c/*wire-compression-level* 1]
+                  c/*wire-compression-level*     1]
           (p/write-message-bf bf value fmt opts))
         (binding [c/*wire-compression-threshold* Integer/MAX_VALUE
-                  c/*wire-compression-level* 3]
+                  c/*wire-compression-level*     3]
           (p/write-message-bf expected value fmt explicit))
         (is (pos? (bit-and (.get bf 0) c/message-flag-zstd)))
         (is (= (.flip expected) (.flip bf)))
         (doseq [key [:compression-threshold :compression-level]]
           (.clear bf)
           (is (thrown? Exception
-                       (p/write-message-bf bf value fmt (assoc explicit key nil))))
+                       (p/write-message-bf bf value fmt
+                                           (assoc explicit key nil))))
           (is (zero? (.position bf))))))))
 
 (deftest compressed-frames-check-the-threshold-once
-  (let [value (.repeat "wire" 512)
-        options {:compression :zstd :compression-threshold 0 :compression-level 1}]
+  (let [value   (.repeat "wire" 512)
+        options {:compression :zstd :compression-threshold 0
+                 :compression-level 1}]
     (doseq [capacity [128 4096]]
       (let [reads (volatile! 0)
-            opts (reify clojure.lang.ILookup
-                   (valAt [this k]
-                     (.valAt ^clojure.lang.ILookup this k nil))
-                   (valAt [_ k default]
-                     (when (= k :compression-threshold) (vswap! reads inc))
-                     (get options k default)))
-            bf (buffer true capacity)]
+            opts  (reify clojure.lang.ILookup
+                    (valAt [this k]
+                      (.valAt ^clojure.lang.ILookup this k nil))
+                    (valAt [_ k default]
+                      (when (= k :compression-threshold) (vswap! reads inc))
+                      (get options k default)))
+            bf    (buffer true capacity)]
         (p/write-message-bf bf value c/message-format-nippy opts)
         (is (pos? (bit-and (.get bf 0) c/message-flag-zstd)))
         (is (= 1 @reads))))))
@@ -191,8 +195,8 @@
   (is (= Integer/MAX_VALUE (bf/grown-capacity 1500000000 1500000001)))
   (is (thrown? clojure.lang.ExceptionInfo
                (bf/grown-capacity 16 (inc (long Integer/MAX_VALUE)))))
-  (let [buffer (doto (bf/allocate-buffer (* 2 bf/max-retained-buffer-capacity))
-                 (.putInt 42))
+  (let [buffer  (doto (bf/allocate-buffer (* 2 bf/max-retained-buffer-capacity))
+                  (.putInt 42))
         trimmed (bf/trim-buffer! buffer c/+buffer-size+)]
     (try
       (is (= c/+buffer-size+ (.capacity trimmed)))
@@ -216,9 +220,9 @@
     (implCloseSelectableChannel [])))
 
 (deftest oversized-wire-writes-release-on-success-and-serialization-error
-  (let [value (apply str (repeat (* 2 bf/max-retained-buffer-capacity) "x"))
+  (let [value    (apply str (repeat (* 2 bf/max-retained-buffer-capacity) "x"))
         buffer-v (volatile! (bf/allocate-buffer c/+buffer-size+))
-        sent (atom 0)]
+        sent     (atom 0)]
     (with-open [ch (sink-channel sent)]
       (try
         (p/write-message-growing! ch buffer-v {:value value} nil)
@@ -235,18 +239,22 @@
         (finally (bf/release-buffer! @buffer-v))))))
 
 (deftest oversized-receive-preserves-following-frames
-  (let [value {:value (apply str (repeat (* 2 bf/max-retained-buffer-capacity) "x"))}
+  (let [value {:value (apply str (repeat (* 2 bf/max-retained-buffer-capacity)
+                                         "x"))}
         ;; Prebuffer two large frames and a small one: trimming must preserve
         ;; the second large frame, then compact the small one into idle scratch.
-        buffer-v (volatile!
-                   (doto (bf/allocate-buffer (* 5 bf/max-retained-buffer-capacity))
-                     (p/write-message-bf value)
-                     (p/write-message-bf value)
-                     (p/write-message-bf {:small true})))]
+        buffer-v
+        (volatile!
+          (doto (bf/allocate-buffer
+                  (* 5 bf/max-retained-buffer-capacity))
+            (p/write-message-bf value)
+            (p/write-message-bf value)
+            (p/write-message-bf {:small true})))]
     (with-open [ch (sink-channel (atom 0))]
       (try
         (is (= value (p/receive-ch! ch buffer-v nil nil nil)))
-        (is (> (.capacity ^ByteBuffer @buffer-v) bf/max-retained-buffer-capacity))
+        (is (> (.capacity ^ByteBuffer @buffer-v)
+               bf/max-retained-buffer-capacity))
         (is (= value (p/receive-ch! ch buffer-v nil nil nil)))
         (is (= c/+buffer-size+ (.capacity ^ByteBuffer @buffer-v)))
         (is (= {:small true} (p/receive-ch! ch buffer-v nil nil nil)))
@@ -266,4 +274,5 @@
           (context/release-compression! codec nested))
         (.encodingBuffer next-state 8)
         (context/release-compression! codec next-state)
-        (context/release-compression! codec (context/acquire-compression! codec))))))
+        (context/release-compression! codec (context/acquire-compression!
+                                              codec))))))

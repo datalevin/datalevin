@@ -10,6 +10,7 @@
 (ns ^:no-doc datalevin.llm
   "Local LLM generation providers"
   (:require
+   [datalevin.inline :as inl]
    [datalevin.util :as u :refer [raise]])
   (:import
    [datalevin.llm LlamaGenerator]
@@ -43,13 +44,13 @@
 
 (defn- ensure-provider
   [provider]
-  (when-not (satisfies? ILLMProvider provider)
+  (when-not (inl/implements-protocol? ILLMProvider provider)
     (raise "Expected an llm provider"
            {:input provider})))
 
 (defn- ensure-token-counter
   [provider]
-  (when-not (satisfies? ILLMTokenCounter provider)
+  (when-not (inl/implements-protocol? ILLMTokenCounter provider)
     (raise "LLM provider does not support token counting"
            {:provider provider})))
 
@@ -69,7 +70,8 @@
     (fn [acc k v]
       (cond
         (nil? v) acc
-        (and (map? v) (empty? v)) acc
+        (and (map? v)
+             (empty? v)) acc
         :else (assoc acc k v)))
     {}
     (or m {})))
@@ -142,10 +144,10 @@
 (defn- create-llama-provider
   [spec]
   (let [^String model (or (:model spec) (:model-path spec))
-        gpu-layers (int (or (:gpu-layers spec) 0))
-        ctx-size   (int (or (:ctx-size spec) 0))
-        threads    (int (or (:threads spec) 0))
-        generator  (LlamaGenerator. model gpu-layers ctx-size threads)]
+        gpu-layers    (int (or (:gpu-layers spec) 0))
+        ctx-size      (int (or (:ctx-size spec) 0))
+        threads       (int (or (:threads spec) 0))
+        generator     (LlamaGenerator. model gpu-layers ctx-size threads)]
     (LlamaCppProvider.
       generator
       (assoc spec :model-path model)
@@ -211,7 +213,7 @@
    (init-llm-provider provider-spec nil))
   ([provider-spec opts]
    (let [provider-spec (ensure-provider-spec provider-spec)]
-     (if (satisfies? ILLMProvider provider-spec)
+     (if (inl/implements-protocol? ILLMProvider provider-spec)
        provider-spec
        (lazy-provider (validated-provider-spec provider-spec opts)
                       *llama-provider-factory*)))))

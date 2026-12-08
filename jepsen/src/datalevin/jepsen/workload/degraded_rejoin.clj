@@ -178,7 +178,7 @@
                          (long (mod offset (long key-count)))
                          (long (+ (long start-value) offset)))
         (Thread/sleep (long sleep-ms)))))
-  (let [cluster-id (:datalevin/cluster-id test)
+  (let [cluster-id       (:datalevin/cluster-id test)
         {:keys [leader]} (local/wait-for-single-leader! cluster-id
                                                         converge-timeout-ms)]
     (local/effective-local-lsn cluster-id leader)))
@@ -188,7 +188,8 @@
   (->> gc-results
        (keep (fn [[logical-node {:keys [deleted-count] :as gc-result}]]
                (let [min-retained-lsn
-                     (long (or (get-in gc-result [:after :min-retained-lsn]) 0))]
+                     (long (or (get-in gc-result [:after :min-retained-lsn])
+                               0))]
                  (when (and (pos? (long (or deleted-count 0)))
                             (> min-retained-lsn (long follower-next-lsn)))
                    logical-node))))
@@ -295,11 +296,12 @@
 (defn- run-scenario!
   [test key-count failure-mode]
   (ensure-registers-initialized! test key-count)
-  (let [cluster-id (:datalevin/cluster-id test)
+  (let [cluster-id       (:datalevin/cluster-id test)
         {:keys [leader]} (local/wait-for-single-leader! cluster-id
                                                         converge-timeout-ms)
         initial-leader   leader
-        live-nodes       (-> (local/cluster-state cluster-id) :live-nodes sort vec)
+        live-nodes       (-> (local/cluster-state cluster-id) :live-nodes sort
+                           vec)
         degraded-node    (last (remove #{initial-leader} live-nodes))
         source-nodes     (->> live-nodes
                               (remove #{degraded-node})
@@ -338,7 +340,8 @@
                            cluster-id
                            phase-2-lsn
                            converge-timeout-ms)
-        _                (local/create-snapshots-on-nodes! cluster-id source-nodes)
+        _                (local/create-snapshots-on-nodes!
+                           cluster-id source-nodes)
         phase-3-lsn      (write-register-batch-with-rolls!
                            test
                            key-count
@@ -349,7 +352,8 @@
                            cluster-id
                            phase-3-lsn
                            converge-timeout-ms)
-        _                (local/create-snapshots-on-nodes! cluster-id source-nodes)
+        _                (local/create-snapshots-on-nodes!
+                           cluster-id source-nodes)
         orig-fetch
         dha/fetch-ha-endpoint-snapshot-copy!
         orig-copy
@@ -367,15 +371,18 @@
                                                                  failure-mode)
                              (try
                                (local/restart-node! cluster-id degraded-node)
-                               (let [_             (workload.util/with-retrying-leader-conn
-                                                     :bootstrap
-                                                     test
-                                                     schema
-                                                     converge-timeout-ms
-                                                     (fn [conn]
-                                                       (write-register! conn 0 9000)))
-                                     expected-live (leader-register-values test
-                                                                          key-count)]
+                               (let [_
+                                     (workload.util/with-retrying-leader-conn
+                                       :bootstrap
+                                       test
+                                       schema
+                                       converge-timeout-ms
+                                       (fn [conn]
+                                         (write-register! conn 0 9000)))
+                                     expected-live
+                                     (leader-register-values
+                                       test
+                                       key-count)]
                                  (wait-for-register-values-on-nodes!
                                    test
                                    source-nodes
@@ -392,15 +399,18 @@
                                                            orig-copy)
                              (fn []
                                (local/restart-node! cluster-id degraded-node)
-                               (let [_             (workload.util/with-retrying-leader-conn
-                                                     :bootstrap
-                                                     test
-                                                     schema
-                                                     converge-timeout-ms
-                                                     (fn [conn]
-                                                       (write-register! conn 0 9000)))
-                                     expected-live (leader-register-values test
-                                                                          key-count)]
+                               (let [_
+                                     (workload.util/with-retrying-leader-conn
+                                       :bootstrap
+                                       test
+                                       schema
+                                       converge-timeout-ms
+                                       (fn [conn]
+                                         (write-register! conn 0 9000)))
+                                     expected-live
+                                     (leader-register-values
+                                       test
+                                       key-count)]
                                  (wait-for-register-values-on-nodes!
                                    test
                                    source-nodes
@@ -437,7 +447,7 @@
 
 (defn- scenario-result
   [test key-count failure-mode]
-  (let [cluster-id (:datalevin/cluster-id test)
+  (let [cluster-id   (:datalevin/cluster-id test)
         scenario-key [cluster-id failure-mode]
         [result-promise owner?]
         (locking scenario-runs
@@ -469,33 +479,34 @@
   []
   (reify checker/Checker
     (check [_ _test history _opts]
-      (let [oks (->> history
-                     (filter (fn [{:keys [type f value]}]
-                               (and (= :ok type)
-                                    (= :exercise f)
-                                    (map? value))))
-                     (map :value)
-                     vec)
-            failures (->> history
-                          (filter (fn [{:keys [type f]}]
-                                    (and (= :exercise f)
-                                         (#{:fail :info} type))))
-                          (mapv (fn [{:keys [type error value]}]
-                                  {:type type
-                                   :error error
-                                   :value value})))
+      (let [oks           (->> history
+                               (filter (fn [{:keys [type f value]}]
+                                         (and (= :ok type)
+                                              (= :exercise f)
+                                              (map? value))))
+                               (map :value)
+                               vec)
+            failures      (->> history
+                               (filter (fn [{:keys [type f]}]
+                                         (and (= :exercise f)
+                                              (#{:fail :info} type))))
+                               (mapv (fn [{:keys [type error value]}]
+                                       {:type type
+                                        :error error
+                                        :value value})))
             not-recovered (->> oks
                                (remove :recovered?)
                                vec)
-            mismatches (->> oks
-                            (mapcat (fn [{:keys [expected nodes]}]
-                                      (keep (fn [[logical-node {:keys [values]}]]
-                                              (when (not= expected values)
-                                                {:logical-node logical-node
-                                                 :expected expected
-                                                 :actual values}))
-                                            nodes)))
-                            vec)]
+            mismatches    (->> oks
+                               (mapcat (fn [{:keys [expected nodes]}]
+                                         (keep
+                                           (fn [[logical-node {:keys [values]}]]
+                                             (when (not= expected values)
+                                               {:logical-node logical-node
+                                                :expected expected
+                                                :actual values}))
+                                           nodes)))
+                               vec)]
         {:valid? (boolean
                   (and (seq oks)
                        (empty? failures)

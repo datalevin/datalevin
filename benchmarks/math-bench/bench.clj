@@ -58,8 +58,16 @@
         (re-matches #"(\d+\.\d+\.\d+|[0-9a-fA-F]{40}|latest)" arg)
         (recur (update opts :versions conj [arg "datalevin"]) (next args))
 
-        (re-matches #"(\d+\.\d+\.\d+|[0-9a-fA-F]{40}|latest)-(datalevin|datascript|datomic)" arg)
-        (let [[_ version vm] (re-matches #"(\d+\.\d+\.\d+|[0-9a-fA-F]{40}|latest)-(datalevin|datascript|datomic)" arg)]
+        (re-matches (re-pattern
+                      (clojure.core/str
+                        "(\\d+\\.\\d+\\.\\d+|[0-9a-fA-F]{40}|latest)-(datal"
+                        "evin|datascript|datomic)")) arg)
+        (let [[_ version
+               vm]
+              (re-matches (re-pattern
+                            (clojure.core/str
+                              "(\\d+\\.\\d+\\.\\d+|[0-9a-fA-F]{40}|latest)-"
+                              "(datalevin|datascript|datomic)")) arg)]
           (recur (update opts :versions conj [version vm]) (next args)))
 
         :else
@@ -77,28 +85,40 @@
            (cond
              (= "latest" version)
              (str "{:paths [\"src\"]"
-                  ":deps {datalevin/datalevin {:local/root \"../..\"}
-                  org.clojure/clojure   {:mvn/version \"1.12.3\"}
-                  com.github.luben/zstd-jni {:mvn/version \"1.5.7-6\"}
-                  com.taoensso/nippy {:mvn/version \"3.7.0-beta1\"}
-                  com.cognitect/transit-clj {:mvn/version \"1.0.333\"}
-                  me.lemire.integercompression/JavaFastPFOR {:mvn/version \"0.3.8\"}
-                  org.roaringbitmap/RoaringBitmap {:mvn/version \"1.3.0\"}
-                  org.eclipse.collections/eclipse-collections {:mvn/version \"13.0.0\"}
-                  org.clojars.huahaiy/dtlvnative-windows-x86_64 {:mvn/version \"0.19.4\"}
-                  org.clojars.huahaiy/dtlvnative-linux-x86_64 {:mvn/version \"0.19.4\"}
-                  org.clojars.huahaiy/dtlvnative-linux-arm64 {:mvn/version \"0.19.4\"}
-                  org.clojars.huahaiy/dtlvnative-macosx-arm64 {:mvn/version \"0.19.4\"}
-                  }}"
+                  (clojure.core/str
+                    ":deps {datalevin/datalevin {:local/root \"../..\"}\n   "
+                    "               org.clojure/clojure   {:mvn/version "
+                    "\"1.12.3\"}\n                  "
+                    "com.github.luben/zstd-jni {:mvn/version \"1.5.7-6\"}\n "
+                    "                 com.taoensso/nippy {:mvn/version "
+                    "\"3.7.0-beta1\"}\n                  "
+                    "com.cognitect/transit-clj {:mvn/version \"1.0.333\"}\n "
+                    "                 me.lemire.integercompression/JavaFastP"
+                    "FOR {:mvn/version \"0.3.8\"}\n                  "
+                    "org.roaringbitmap/RoaringBitmap {:mvn/version "
+                    "\"1.3.0\"}\n                  "
+                    "org.eclipse.collections/eclipse-collections "
+                    "{:mvn/version \"13.0.0\"}\n                  "
+                    "org.clojars.huahaiy/dtlvnative-windows-x86_64 "
+                    "{:mvn/version \"0.19.4\"}\n                  "
+                    "org.clojars.huahaiy/dtlvnative-linux-x86_64 "
+                    "{:mvn/version \"0.19.4\"}\n                  "
+                    "org.clojars.huahaiy/dtlvnative-linux-arm64 "
+                    "{:mvn/version \"0.19.4\"}\n                  "
+                    "org.clojars.huahaiy/dtlvnative-macosx-arm64 "
+                    "{:mvn/version \"0.19.4\"}\n                  }}")
                   )
 
              (re-matches #"\d+\.\d+\.\d+" version)
              (str "{:paths [\"src\"]"
-                  "    :deps {datalevin/datalevin {:mvn/version \"" version "\"}}}")
+                  "    :deps {datalevin/datalevin {:mvn/version \"" version
+                  "\"}}}")
 
              (re-matches #"[0-9a-fA-F]{40}" version)
              (str "{:paths [\"src\"]"
-                  "    :deps {datalevin/datalevin {:git/url \"https://github.com/juji-io\" :sha \"" version "\"}}}"))
+                  (clojure.core/str
+                    "    :deps {datalevin/datalevin {:git/url "
+                    "\"https://github.com/juji-io\" :sha \"") version "\"}}}"))
            "-M" "-m" "datalevin-bench.core"
            benchmarks)
 
@@ -107,7 +127,8 @@
            "-Sdeps"
            (str "{"
                 " :paths [\"src\"]"
-                " :deps {datascript/datascript {:mvn/version \"" (if (= "latest" version) "1.7.8" version) "\"}}"
+                " :deps {datascript/datascript {:mvn/version \""
+                (if (= "latest" version) "1.7.8" version) "\"}}"
                 "}")
            "-M" "-m" "datascript-bench.core"
            benchmarks)
@@ -117,7 +138,8 @@
            "-Sdeps"
            (str "{"
                 " :paths [\"src\"]"
-                " :deps {com.datomic/peer {:mvn/version \"" (if (= "latest" version) "1.0.7469" version) "\"}}"
+                " :deps {com.datomic/peer {:mvn/version \""
+                (if (= "latest" version) "1.0.7469" version) "\"}}"
                 "}")
            "-M" "-m" "datomic-bench.core"
            benchmarks)

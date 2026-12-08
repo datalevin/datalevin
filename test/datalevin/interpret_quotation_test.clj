@@ -1,8 +1,9 @@
 (ns datalevin.interpret-quotation-test
-  (:require [clojure.edn :as edn]
-            [clojure.test :refer [deftest is testing]]
-            [datalevin.interpret :as i]
-            [sci.core :as sci]))
+  (:require
+   [clojure.edn :as edn]
+   [clojure.test :refer [deftest is testing]]
+   [datalevin.interpret :as i]
+   [sci.core :as sci]))
 
 (defn- exec-value [code]
   (edn/read-string (with-out-str (i/exec-code code))))

@@ -86,7 +86,8 @@
   [deps server message]
   (when (cmd/replica-write? (:type message))
     (let [db-name (message-db-name message)
-          m       (and db-name (get ((:dbs-fn deps) server) db-name))]
+          m       (and db-name
+                       (get ((:dbs-fn deps) server) db-name))]
       (when (:replica/read-only? m)
         {:error :replica/read-only
          :db-name db-name
@@ -180,8 +181,10 @@
 
 (defn- state-txlog-term [state]
   (let [term (:ha-authority-term state)]
-    (when (and (:ha-authority state) (= :leader (:ha-role state))
-               (integer? term) (pos? (long term)))
+    (when (and (:ha-authority state)
+               (= :leader (:ha-role state))
+               (integer? term)
+               (pos? (long term)))
       (long term))))
 
 (defn current-ha-txlog-term [deps server db-name]
@@ -191,7 +194,7 @@
 (declare dispatch-message)
 
 (defn- call-with-write-guards [deps server message f]
-  (let [db-name (first (:args message))
+  (let [db-name  (first (:args message))
         expected (when db-name (get ((:dbs-fn deps) server) db-name))]
     (binding [kvtx/*commit-payload-ha-term* (state-txlog-term expected)
               cpp/*before-write-commit-fn*
@@ -208,8 +211,8 @@
   ;; ordinary KV writes, so request and commit admission must see a write here.
   (let [message (if (cmd/ha-write? (:type message)) message
                    (assoc message :type :transact-kv))
-        _ (when-let [err (replica-read-only-error deps server message)]
-            (raise "Replica is read-only" err))
+        _       (when-let [err (replica-read-only-error deps server message)]
+                  (raise "Replica is read-only" err))
         {:keys [ok? error result]}
         ((:with-ha-write-admission-fn deps)
          server message #(call-with-write-guards deps server message f))]
@@ -222,10 +225,11 @@
   (if (or (cmd/deferred-write? (:type message))
           (cmd/read-only? (:type message)))
     (dispatch-message deps server skey message)
-    (let [type          (:type message)
-          transaction   (cmd/transaction-control type)
-          cleanup-only? (= :abort transaction)
-          write?        (and (not cleanup-only?) (cmd/ha-write? type))
+    (let [type           (:type message)
+          transaction    (cmd/transaction-control type)
+          cleanup-only?  (= :abort transaction)
+          write?         (and (not cleanup-only?)
+                              (cmd/ha-write? type))
           precheck-only? (= :open transaction)
           {:keys [ok? error]}
           (if cleanup-only?
@@ -281,7 +285,8 @@
           runner      (:runner db-state)
           runner-skey (:runner-skey db-state)]
       (cond
-        (and runner (transaction-owner? skey runner-skey))
+        (and runner
+             (transaction-owner? skey runner-skey))
         ((:new-message-fn deps) runner skey message)
 
         (and (= :close (cmd/transaction-control type))
@@ -324,7 +329,8 @@
   (try
     (let [{:keys [wire-opts request-decoder]} @(.attachment skey)
           {:keys [type] :as message}
-          (p/read-request fmt msg wire-opts (or request-decoder (p/request-decoder)))]
+          (p/read-request fmt msg wire-opts (or request-decoder
+                                                (p/request-decoder)))]
       (if (= type :set-client-id)
         (do (dispatch-message deps server skey message) ::handled)
         message))
@@ -345,7 +351,7 @@
       (log/debug "Message received:" (dissoc message :password :args :value))
       (set-last-active deps server skey)
       (if-let [err (when-not (and (not (:writing? message))
-                                (cmd/deferred-write? (:type message)))
+                                  (cmd/deferred-write? (:type message)))
                     (replica-read-only-error deps server message))]
         (error-response skey "Replica is read-only" err)
         ;; Ownership and native transaction affinity also apply when a client
@@ -386,27 +392,31 @@
   frames in order, finishing each handler (including bulk transfers) before
   reading the next request. No request queue or selector rearming is needed."
   [deps server ^SelectionKey skey]
-  (let [state (.attachment skey)
-        codec-context (or (:codec-context @state)
-                          ;; Legacy/test keys may not have gone through accept!.
-                          (let [context (codec/create)]
-                            (vswap! state assoc :codec-context context)
-                            context))
+  (let [state             (.attachment skey)
+        codec-context
+        (or (:codec-context @state)
+            ;; Legacy/test keys may not have gone through accept!.
+            (let [context (codec/create)]
+              (vswap! state assoc :codec-context context)
+              context))
         ^SocketChannel ch (.channel skey)
-        read-message! (fn [fmt message]
-                        (connection/end-read! skey)
-                        (read-message deps server skey fmt message))
-        handle-message! (fn [_ message]
-                          (handle-message deps server skey message))]
-    ;; Binding only the cache context leaves handler/storage serialization policy
+        read-message!     (fn [fmt message]
+                            (connection/end-read! skey)
+                            (read-message deps server skey fmt message))
+        handle-message!   (fn [_ message]
+                            (handle-message deps server skey message))]
+    ;; Binding only the cache context leaves handler/storage serialization
+    ;; policy
     ;; and native readers untouched. Copy-in/out uses the same connection owner.
-    (binding [codec/*context* codec-context
+    (binding [codec/*context*        codec-context
               inter/*inter-fn-cache* (inter/inter-fn-cache)]
       (try
         (loop []
-          (when (and (.isOpen ch) (not (.isInterrupted (Thread/currentThread))))
+          (when (and (.isOpen ch)
+                     (not (.isInterrupted (Thread/currentThread))))
             (let [^ByteBuffer read-bf (:read-bf @state)]
-              (if (p/extract-message read-bf read-message! handle-message! (:wire-opts @state))
+              (if (p/extract-message read-bf read-message! handle-message!
+                                     (:wire-opts @state))
                 ;; Copy-in may have grown the shared buffer. Fetch it afresh.
                 (do
                   (vswap! state update :read-bf bf/trim-buffer! c/+buffer-size+)
@@ -418,11 +428,14 @@
                         ;; allocating an entire request from its header alone.
                         (let [buffer (bf/resize-buffer!
                                        read-bf
-                                       (min (+ (p/message-size-limit (:wire-opts @state))
+                                       (min (+ (p/message-size-limit
+                                                 (:wire-opts @state))
                                                c/message-header-size)
-                                            (bf/grown-capacity (.capacity read-bf)
-                                                               (inc (.capacity read-bf))))
-                                       (+ (p/message-size-limit (:wire-opts @state))
+                                            (bf/grown-capacity
+                                              (.capacity read-bf)
+                                              (inc (.capacity read-bf))))
+                                       (+ (p/message-size-limit
+                                            (:wire-opts @state))
                                           c/message-header-size))]
                           (vswap! state assoc :read-bf buffer)
                           buffer))
@@ -431,9 +444,9 @@
                       ;; partial frame already buffered on that same socket.
                       idle-transaction? (and (zero? (.position read-bf))
                                              (seq (:transaction-owners @state)))
-                      _ (when-not idle-transaction?
-                          (connection/begin-read! skey))
-                      ^int readn (p/read-ch ch read-bf)]
+                      _                 (when-not idle-transaction?
+                                          (connection/begin-read! skey))
+                      ^int readn        (p/read-ch ch read-bf)]
                   (when (pos? readn)
                     ;; The first bytes end a transaction's idle exemption.
                     ;; Further progress shares this absolute frame deadline.

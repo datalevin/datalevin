@@ -18,15 +18,20 @@
   delivered and observed. A due maintenance deadline the service fails to clear
   is settled, so a failing service yields to accepted tasks and shutdown instead
   of starving them. Close is cooperative: it stops admission, unparks the
-  thread and joins it with the caller's timeout after draining any accepted task."
-  (:require [datalevin.tx-group.batch.executor :as executor])
-  (:import [java.util.concurrent Executor RejectedExecutionException]
-           [java.util.concurrent.atomic AtomicBoolean AtomicReference]
-           [java.util.concurrent.locks LockSupport]))
+  thread and joins it with the caller's timeout after draining any accepted
+  task."
+  (:require
+   [datalevin.tx-group.batch.executor :as executor])
+  (:import
+   [java.util.concurrent Executor RejectedExecutionException]
+   [java.util.concurrent.atomic AtomicBoolean AtomicReference]
+   [java.util.concurrent.locks LockSupport]))
 
 (def ^:private idle-poll-ns 100000000)      ; 100 ms fallback re-evaluation
-(def ^:private settled-poll-ns 1000000)     ; 1 ms guard against a stale deadline
-(def ^:private slot-wait-ns 1000000)        ; 1 ms retry when the task slot is full
+(def ^:private settled-poll-ns
+  1000000)     ; 1 ms guard against a stale deadline
+(def ^:private slot-wait-ns
+  1000000)        ; 1 ms retry when the task slot is full
 
 (defn create
   "Create one WAL worker.
@@ -49,21 +54,24 @@
            close-timeout-ms 5000}}]
   (let [;; One reusable task slot, nil when free. Admission and close share this
         ;; lock so an accepted task is always visible to the final drain: either
-        ;; the submitter wins the lock and publishes before close flips running?,
+        ;; the submitter wins the lock and publishes before close flips
+        ;; running?,
         ;; or close wins and the submitter observes the closed flag and rejects.
-        slot (AtomicReference.)
-        admission-lock (Object.)
-        running? (AtomicBoolean. true)
-        failure (AtomicReference.)
+        slot            (AtomicReference.)
+        admission-lock  (Object.)
+        running?        (AtomicBoolean. true)
+        failure         (AtomicReference.)
         record-failure! (fn [t] (when (some? t) (.compareAndSet failure nil t)))
         ;; The last due deadline the service did not clear. A failed or stale
-        ;; maintenance attempt is settled here so the loop can run accepted tasks
+        ;; maintenance attempt is settled here so the loop can run accepted
+        ;; tasks
         ;; and observe the failure instead of retrying it forever; a changed
         ;; deadline is serviced again.
-        settled-deadline (volatile! 0)
-        settled? (fn [deadline]
-                   (and (not (zero? (long deadline)))
-                        (= (long deadline) (long @settled-deadline))))
+        settled-deadline
+        (volatile! 0)
+        settled?        (fn [deadline]
+                          (and (not (zero? (long deadline)))
+                               (= (long deadline) (long @settled-deadline))))
         maintenance-deadline
         (fn []
           (long (or (try (deadline!)
@@ -72,9 +80,9 @@
                            0))
                     0)))
         ;; Zero is the only sentinel; absolute monotonic times may be negative.
-        due? (fn [deadline]
-               (and (not (zero? (long deadline)))
-                    (<= (long deadline) (System/nanoTime))))
+        due?            (fn [deadline]
+                          (and (not (zero? (long deadline)))
+                               (<= (long deadline) (System/nanoTime))))
         service-now!
         (fn []
           (try (service!)
@@ -96,8 +104,8 @@
         ;; spinning, so close and queued tasks still make progress.
         park-until
         (fn [deadline]
-          (let [deadline (long deadline)
-                now (System/nanoTime)
+          (let [deadline  (long deadline)
+                now       (System/nanoTime)
                 remaining (long (cond
                                   (zero? deadline) (long idle-poll-ns)
                                   (<= deadline now) 0
@@ -107,12 +115,15 @@
                                         (long idle-poll-ns)))))
         service-due!
         (fn [deadline]
-          (if (and (due? deadline) (not (settled? deadline)))
+          (if (and (due? deadline)
+                   (not (settled? deadline)))
             (let [acted? (service-now!)]
               (if acted?
                 (do (vreset! settled-deadline 0) true)
-                ;; A deadline the service did not clear must not spin, and it must
-                ;; not starve the mailbox or shutdown either: settle it, then yield
+                ;; A deadline the service did not clear must not spin, and it
+                ;; must
+                ;; not starve the mailbox or shutdown either: settle it, then
+                ;; yield
                 ;; to accepted tasks and closure this iteration.
                 (do (vreset! settled-deadline (long deadline))
                     (LockSupport/parkNanos (Thread/currentThread)
@@ -138,10 +149,10 @@
                       (do (run-task task) true)
                       false)))))
             (catch Throwable t (record-failure! t) true)))
-        loop-fn (fn [] (while (step)))
-        thread (doto (Thread. ^Runnable loop-fn ^String name)
-                 (.setDaemon (boolean daemon?))
-                 (.start))]
+        loop-fn         (fn [] (while (step)))
+        thread          (doto (Thread. ^Runnable loop-fn ^String name)
+                          (.setDaemon (boolean daemon?))
+                          (.start))]
     {:executor
      (reify Executor
        (execute [_ task]
@@ -163,7 +174,8 @@
      :failure (fn [] (.get failure))
      ;; Graceful drain, not an interrupt: every accepted task and the current
      ;; force must finish so an interrupted FileChannel cannot close under the
-     ;; WAL. Returns true when the thread has actually exited within the timeout.
+     ;; WAL. Returns true when the thread has actually exited within the
+     ;; timeout.
      :close! (fn []
                (locking admission-lock
                  (.set running? false))

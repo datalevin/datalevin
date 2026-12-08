@@ -14,7 +14,8 @@
 ;; =============================================================================
 
 (def db-url "jdbc:postgresql://localhost:5432/postgres")
-(def db-user (or (System/getProperty "pg.user") (System/getenv "USER") "postgres"))
+(def db-user (or (System/getProperty "pg.user") (System/getenv "USER")
+                 "postgres"))
 (def db-pass (or (System/getProperty "pg.pass") ""))
 
 ;; =============================================================================
@@ -148,8 +149,8 @@
 (defn query-rows
   "Run a query and fully materialize every result column."
   [^Connection conn sql]
-  (let [stmt (.createStatement conn)
-        rs (.executeQuery stmt sql)
+  (let [stmt    (.createStatement conn)
+        rs      (.executeQuery stmt sql)
         columns (.getColumnCount (.getMetaData rs))]
     (loop [acc (transient [])]
       (if (.next rs)
@@ -248,10 +249,10 @@
         :sg (setup-sg-table! conn task-data)
         :join1 (setup-join1-tables! conn task-data))
       (System/gc)
-      (let [sql (case family
-                  :tc (tc-query-for binding bound-value)
-                  :sg (sg-query-for binding bound-value)
-                  :join1 (join1-query-for query binding bound-value))
+      (let [sql            (case family
+                             :tc (tc-query-for binding bound-value)
+                             :sg (sg-query-for binding bound-value)
+                             :join1 (join1-query-for query binding bound-value))
             [rows time-ms] (core/time-once (query-rows conn sql))]
         {:system "postgresql"
          :benchmark spec
@@ -282,7 +283,8 @@
             (.close conn))))
       (catch Exception e
         (println "Error:" (.getMessage e))
-        {:system "postgresql" :benchmark (str "tc:" instance-name) :status :error}))))
+        {:system "postgresql" :benchmark (str "tc:" instance-name)
+         :status :error}))))
 
 (defn run-sg-benchmark
   "Run SG benchmark on an OpenRuleBench instance. Returns result map."
@@ -303,7 +305,8 @@
             (.close conn))))
       (catch Exception e
         (println "Error:" (.getMessage e))
-        {:system "postgresql" :benchmark (str "sg:" instance-name) :status :error}))))
+        {:system "postgresql" :benchmark (str "sg:" instance-name)
+         :status :error}))))
 
 ;; =============================================================================
 ;; Main Entry Point

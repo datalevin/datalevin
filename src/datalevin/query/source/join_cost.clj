@@ -8,7 +8,8 @@
 ;; You must not remove this notice, or any other, from this software.
 ;;
 (ns ^:no-doc datalevin.query.source.join-cost
-  "Bounded lookahead over typed plans and fenced prefixes. No source or row access."
+  "Bounded lookahead over typed plans and fenced prefixes. No source or row
+  access."
   (:require
    [clojure.set :as set]
    [datalevin.query.access.dependency :as dependency]))
@@ -61,7 +62,8 @@
                                       (keys (:lookups hint))))))
         fanout   (if (seq shared) (get-in hint [:lookups key]) (:scan hint))
         branches (if (seq requires) (get-in hint [:lookups key]) (:scan hint))]
-    (when (and (seq fanout) (seq branches))
+    (when (and (seq fanout)
+               (seq branches))
       (let [rows    #(finite-cost
                        (reduce
                          +
@@ -262,10 +264,12 @@
                          (seq requires)
                          (every? #(contains? uses (:variable %)) columns)
                          (set/subset?
-                           (set/intersection joins (set (map :variable columns)))
+                           (set/intersection joins
+                                             (set (map :variable columns)))
                            (set (map :variable requires)))
                          (let [rows (row-count value)]
-                           (and (number? rows) (<= 0 rows 8)
+                           (and (number? rows)
+                                (<= 0 rows 8)
                                 (or (not (pos? (long (compare rows 1))))
                                     ;; Preserve bag witnesses even though this
                                     ;; read can only constrain existing keys.
@@ -285,7 +289,8 @@
                                   #(seq (set/intersection work (root-work %)))
                                   mandatory))
                           attached
-                          (filter #(some (comp variables :variable) (:requires %))
+                          (filter #(some (comp variables :variable)
+                                         (:requires %))
                                   leaves)
                           component (into work (mapcat root-work) attached)]
                       (when (and (seq attached)
@@ -298,7 +303,9 @@
   "Price completion of a small mandatory neighborhood. This is an advisory
   alternative driver only when full-plan estimates exceed tuple capacity."
   [selected inputs row-count model components]
-  (loop [remaining (seq selected) done #{} prefix []]
+  (loop [remaining (seq selected)
+         done      #{}
+         prefix    []]
     (when-let [choice (first remaining)]
       (when-not (get-in choice [:value :cost-barrier?])
         (let [done   (into done (root-work choice))
@@ -318,13 +325,15 @@
   original plan."
   ([arguments row-count] (select arguments row-count nil))
   ([arguments row-count model]
-   (let [checks   (volatile! 0)     check!  (:check! arguments)
+   (let [checks   (volatile! 0)
+         check!   (:check! arguments)
          visit!   #(vreset! checks (inc (long @checks)))
          baseline (dependency/schedule (assoc arguments :visit! visit!))
          initial  (when (= :complete (:status baseline))
                     (price
                       (:choices baseline) (:inputs arguments) row-count model))
-         started  (System/nanoTime) maximum (long (:max-states arguments))]
+         started  (System/nanoTime)
+         maximum  (long (:max-states arguments))]
      (if-not initial
        baseline
        (let [choices         (:choices arguments)
@@ -377,7 +386,8 @@
                                      (map :value (:choices baseline))))
                       2))
              budget-ns       (if small? 1000000 20000000)
-             maximum         (if small? (min maximum (+ (long @checks) 128)) maximum)
+             maximum         (if small? (min maximum (+ (long @checks) 128))
+                               maximum)
              early           (vec (take-while
                                     #(and (= :core (:kind %))
                                           (not (:union-estimate (:value %))))
@@ -467,7 +477,8 @@
                    (when (= :complete (:status attempt))
                      (price
                        (:choices attempt) (:inputs arguments) row-count model))
-                   candidate-prefix (when (and priced (risky? priced))
+                   candidate-prefix (when (and priced
+                                               (risky? priced))
                                       (prefix attempt))
                    prefix-comparison
                    (when (and priced
@@ -484,9 +495,11 @@
                    (and priced
                         (or (not timed?) (some? (:estimated-ns priced)))
                         (cond
-                          (and (risky? best-price) (not (risky? priced)))
+                          (and (risky? best-price)
+                               (not (risky? priced)))
                           true
-                          (and (not (risky? best-price)) (risky? priced))
+                          (and (not (risky? best-price))
+                               (risky? priced))
                           false
                           (and prefix-comparison
                                (not (zero? (long prefix-comparison))))

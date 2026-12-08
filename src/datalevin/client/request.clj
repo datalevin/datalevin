@@ -40,7 +40,8 @@
 
 (defn track-transport!
   "Own a provisional socket or selector before it can block. Registration and
-  disconnect share the owner's lifecycle lock; transport closure runs outside it."
+  disconnect share the owner's lifecycle lock; transport closure runs outside
+  it."
   [^Closeable transport]
   (try
     (doseq [{:keys [lock closed resources]} *transport-owners*]
@@ -80,7 +81,8 @@
                              (let [state (object-array 3)]
                                (.set request-local state)
                                state)))]
-    (when (and state (not (identical? value (aget state 0))))
+    (when (and state
+               (not (identical? value (aget state 0))))
       (aset state 0 value)
       (aset state 1 nil)
       (aset state 2 nil))))
@@ -88,7 +90,8 @@
 (defn current
   ^Budget []
   (let [^objects state (.get request-local)]
-    (if (and state (aget state 0))
+    (if (and state
+             (aget state 0))
       (let [frame (clojure.lang.Var/getThreadBindingFrame)]
         (if (identical? frame (aget state 1))
           (aget state 2)
@@ -195,7 +198,8 @@
 
 (defn- same-command?
   [request message]
-  (and request (= (:type request) (:type message))
+  (and request
+       (= (:type request) (:type message))
        (= (or (:db-name request) (nth (:args request) 0 nil))
           (or (:db-name message) (nth (:args message) 0 nil)))))
 
@@ -221,7 +225,8 @@
   []
   (when-let [^Budget b (current)]
     (let [message (wire-request)]
-      (when (and (not (cmd/read-only? (:type message))) (original? b message))
+      (when (and (not (cmd/read-only? (:type message)))
+                 (original? b message))
         (.set ^AtomicBoolean (.-sent? b) true)))))
 
 (defn track-exchange!
@@ -271,7 +276,8 @@
   (when (interrupted? error)
     (.interrupt (Thread/currentThread)))
   (let [^Budget b (current)]
-    (if (and b (.get ^AtomicBoolean (.-uncertain? b)))
+    (if (and b
+             (.get ^AtomicBoolean (.-uncertain? b)))
       (let [req      (.get ^AtomicReference (.-request b))
             existing (:err-data (ex-data error))
             data
@@ -289,11 +295,12 @@
                           :else                (or (:termination-reason
                                                     (ex-data error))
                                                    :recovery-failed))})]
-        (ex-info "Write outcome is unknown; a fresh invocation is not a safe retry"
-                 (merge (ex-data error) data {:err-data data})
-                 (if (= :ha/write-indeterminate (:error existing))
-                   (or (ex-cause error) error)
-                   error)))
+        (ex-info
+          "Write outcome is unknown; a fresh invocation is not a safe retry"
+          (merge (ex-data error) data {:err-data data})
+          (if (= :ha/write-indeterminate (:error existing))
+            (or (ex-cause error) error)
+            error)))
       error)))
 
 (defmacro with-local-budget

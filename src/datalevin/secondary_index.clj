@@ -71,10 +71,10 @@
   `:tx` and `:ordinal` form a stable job id for the source transaction."
   [{:keys [domain ref value ordinal created-ms updated-ms]
     :as job}]
-  (let [type (required-job-value job :type)
-        op (required-job-value job :op)
-        tx (long (required-job-value job :tx))
-        ordinal (long (or ordinal 0))
+  (let [type       (required-job-value job :type)
+        op         (required-job-value job :op)
+        tx         (long (required-job-value job :tx))
+        ordinal    (long (or ordinal 0))
         created-ms (long (or created-ms (System/currentTimeMillis)))
         updated-ms (long (or updated-ms created-ms))]
     (when-not (supported-job-types type)
@@ -82,7 +82,8 @@
                {:type type
                 :expected supported-job-types}))
     (when-not (or (supported-job-ops op)
-                  (and (= type :idoc) (= op :transact)))
+                  (and (= type :idoc)
+                       (= op :transact)))
       (raise "Unsupported secondary index job op"
                {:op op
                 :expected (cond-> supported-job-ops

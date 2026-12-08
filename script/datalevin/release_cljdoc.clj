@@ -1,10 +1,11 @@
 (ns datalevin.release-cljdoc
   "Require a successful local cljdoc build before publishing a release."
-  (:require [cljdoc.config :as config]
-            [cljdoc.server.api :as api]
-            [cljdoc.server.build-log :as build-log]
-            [cljdoc.server.system :as system]
-            [integrant.core :as ig]))
+  (:require
+   [cljdoc.config :as config]
+   [cljdoc.server.api :as api]
+   [cljdoc.server.build-log :as build-log]
+   [cljdoc.server.system :as system]
+   [integrant.core :as ig]))
 
 (defn assert-successful-build!
   [build]
@@ -13,7 +14,8 @@
                  (build-log/git-import-successful? build))
     (throw (ex-info "Cljdoc analysis or import failed"
                     (select-keys build [:id :error :git_problem
-                                       :api_imported_ts :import_completed_ts]))))
+                                       :api_imported_ts
+                                        :import_completed_ts]))))
   build)
 
 (defn check!
@@ -27,12 +29,13 @@
                                   :cljdoc/build-tracker
                                   :cljdoc/analysis-service]))]
     (try
-      (let [tracker (:cljdoc/build-tracker sys)
+      (let [tracker  (:cljdoc/build-tracker sys)
             services {:storage (:cljdoc/storage sys)
                       :build-tracker tracker
                       :analysis-service (:cljdoc/analysis-service sys)
                       :maven-repos (config/get-in cfg [:maven-repos])}
-            {:keys [build-id future]} (api/kick-off-build! services coords)]
+            {:keys [build-id future]}
+            (api/kick-off-build! services coords)]
         @future
         ;; The worker records analyzer failures instead of throwing them.
         ;; Inspect this exact build so an earlier success cannot pass the gate.

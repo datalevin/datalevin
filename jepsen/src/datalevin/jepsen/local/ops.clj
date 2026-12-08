@@ -145,7 +145,8 @@
          wait-for-authority-leader!)
 
 (defn- remote-node-diagnostics
-  [{:keys [clusters remote-deps transport-failure? storage-fault]} cluster-id logical-node]
+  [{:keys [clusters remote-deps transport-failure? storage-fault]} cluster-id
+   logical-node]
   (try
     (when-let [state (lremote/remote-ha-watermark (remote-deps)
                                                   cluster-id
@@ -196,8 +197,8 @@
 (defn node-progress-lsn
   [{:keys [clusters remote-cluster?] :as deps} cluster-id logical-node]
   (if (remote-cluster? cluster-id)
-    (let [state (remote-node-diagnostics deps cluster-id logical-node)
-          txlog-lsn (long (or (:txlog-last-applied-lsn state) 0))
+    (let [state         (remote-node-diagnostics deps cluster-id logical-node)
+          txlog-lsn     (long (or (:txlog-last-applied-lsn state) 0))
           effective-lsn (long (or (:last-applied-lsn state) 0))]
       (if (pos? txlog-lsn)
         txlog-lsn
@@ -229,13 +230,14 @@
         target   (long target-lsn)]
     (loop [last-snapshot nil]
       (let [{:keys [live-nodes]} (get @(-> deps :clusters) cluster-id)
-            snapshot            (into {}
-                                      (map (fn [logical-node]
-                                             [logical-node
-                                              (node-progress-lsn deps
-                                                                 cluster-id
-                                                                 logical-node)]))
-                                      live-nodes)]
+            snapshot             (into {}
+                                       (map (fn [logical-node]
+                                              [logical-node
+                                               (node-progress-lsn
+                                                 deps
+                                                 cluster-id
+                                                 logical-node)]))
+                                       live-nodes)]
         (cond
           (every? (fn [[_ lsn]]
                     (>= (long lsn) target))
@@ -264,7 +266,8 @@
       (let [snapshot (into {}
                            (map (fn [logical-node]
                                   [logical-node
-                                   (node-progress-lsn deps cluster-id logical-node)]))
+                                   (node-progress-lsn deps cluster-id
+                                                      logical-node)]))
                            logical-nodes)]
         (cond
           (every? (fn [[_ lsn]]
@@ -296,7 +299,8 @@
       (let [snapshot (into {}
                            (map (fn [logical-node]
                                   [logical-node
-                                   (node-progress-lsn deps cluster-id logical-node)]))
+                                   (node-progress-lsn deps cluster-id
+                                                      logical-node)]))
                            logical-nodes)
             matching (->> snapshot
                           (keep (fn [[logical-node lsn]]
@@ -357,37 +361,41 @@
 
 (defn- authority-leader-snapshot
   [{:keys [clusters]} cluster-id diagnostics-snapshot]
-  (let [{:keys [control-node-names]} (get @clusters cluster-id)
-        control-node-names (or control-node-names [])
-        snapshot (into {}
-                       (map (fn [logical-node]
-                              (let [state (get diagnostics-snapshot logical-node)
-                                    leader-peer-id
-                                    (or (:ha-control-leader-peer-id state)
-                                        (when (:ha-control-node-leader? state)
-                                          (:ha-control-local-peer-id state)))]
-                                [logical-node
-                                 {:leader-peer-id leader-peer-id
-                                  :leader (authority-leader-logical-node
-                                           {:clusters clusters}
-                                           cluster-id
-                                           leader-peer-id)
-                                  :node-leader?
-                                  (:ha-control-node-leader? state)
-                                  :node-state (:ha-control-node-state state)
-                                  :term (:ha-authority-term state)
-                                  :role (:ha-role state)}])))
-                       control-node-names)
-        quorum-size (inc (quot (count control-node-names) 2))
+  (let [{:keys [control-node-names]}
+        (get @clusters cluster-id)
+        control-node-names
+        (or control-node-names [])
+        snapshot
+        (into {}
+              (map (fn [logical-node]
+                     (let [state (get diagnostics-snapshot
+                                      logical-node)
+                           leader-peer-id
+                           (or (:ha-control-leader-peer-id state)
+                               (when (:ha-control-node-leader? state)
+                                 (:ha-control-local-peer-id state)))]
+                       [logical-node
+                        {:leader-peer-id leader-peer-id
+                         :leader (authority-leader-logical-node
+                                  {:clusters clusters}
+                                  cluster-id
+                                  leader-peer-id)
+                         :node-leader?
+                         (:ha-control-node-leader? state)
+                         :node-state (:ha-control-node-state state)
+                         :term (:ha-authority-term state)
+                         :role (:ha-role state)}])))
+              control-node-names)
+        quorum-size   (inc (quot (count control-node-names) 2))
         leader-counts (frequencies (keep :leader (vals snapshot)))
-        leaders (->> leader-counts
-                     (keep (fn [[logical-node count]]
-                             (when (and (>= count quorum-size)
-                                        (true? (get-in snapshot
-                                                       [logical-node
-                                                        :node-leader?])))
-                               logical-node)))
-                     vec)]
+        leaders       (->> leader-counts
+                           (keep (fn [[logical-node count]]
+                                   (when (and (>= count quorum-size)
+                                              (true? (get-in snapshot
+                                                             [logical-node
+                                                              :node-leader?])))
+                                     logical-node)))
+                           vec)]
     {:snapshot snapshot
      :leaders leaders}))
 
@@ -396,7 +404,8 @@
   (let [timeout-ms (long timeout-ms)
         deadline   (+ (now-ms) timeout-ms)]
     (loop [last-snapshot nil]
-      (let [{:keys [db-name live-nodes servers]} (get @clusters cluster-id)
+      (let [{:keys [db-name live-nodes servers]}
+            (get @clusters cluster-id)
             snapshot (if (remote-cluster? cluster-id)
                        (into {}
                              (for [logical-node live-nodes
@@ -423,7 +432,8 @@
                                 (probe-write-admission deps
                                                        cluster-id
                                                        logical-node
-                                                       (get servers logical-node)
+                                                       (get servers
+                                                            logical-node)
                                                        db-name)])))
             diagnostics-snapshot
             (into {}
@@ -455,10 +465,10 @@
                        :ha-rejoin-promotion-blocked-until-ms
                        :ha-lease-until-ms
                        :ha-last-authority-refresh-ms])]))
-            leaders (->> snapshot
-                         (keep (fn [[logical-node {:keys [status]}]]
-                                 (when (= :leader status) logical-node)))
-                         vec)]
+            leaders  (->> snapshot
+                          (keep (fn [[logical-node {:keys [status]}]]
+                                  (when (= :leader status) logical-node)))
+                          vec)]
         (cond
           (= 1 (count leaders))
           {:leader (first leaders)
@@ -485,7 +495,8 @@
     (wait-for-single-leader! deps cluster-id timeout-ms)
     (catch clojure.lang.ExceptionInfo e
       (let [{:keys [probe-snapshot previous-snapshot]} (ex-data e)]
-        (when-not (and probe-snapshot previous-snapshot)
+        (when-not (and probe-snapshot
+                       previous-snapshot)
           (throw e))
         nil))))
 
@@ -499,7 +510,7 @@
         deadline   (+ (now-ms) timeout-ms)]
     (loop [last-snapshot nil]
       (let [{:keys [control-node-names]} (get @clusters cluster-id)
-            control-node-names (or control-node-names [])
+            control-node-names           (or control-node-names [])
             diagnostics-snapshot
             (into {}
                   (map (fn [logical-node]
@@ -531,15 +542,18 @@
     (wait-for-authority-leader! deps cluster-id timeout-ms)
     (catch clojure.lang.ExceptionInfo e
       (let [{:keys [authority-snapshot previous-snapshot]} (ex-data e)]
-        (when-not (and authority-snapshot previous-snapshot)
+        (when-not (and authority-snapshot
+                       previous-snapshot)
           (throw e))
         nil))))
 
 (defn node-diagnostics
-  [{:keys [clusters remote-cluster? storage-fault] :as deps} cluster-id logical-node]
+  [{:keys [clusters remote-cluster? storage-fault] :as deps} cluster-id
+   logical-node]
   (if (remote-cluster? cluster-id)
     (remote-node-diagnostics deps cluster-id logical-node)
-    (let [{:keys [db-name servers control-authorities]} (get @clusters cluster-id)]
+    (let [{:keys [db-name servers control-authorities]} (get @clusters
+                                                             cluster-id)]
       (if-let [state (db-state (get servers logical-node) db-name)]
         (let [authority-diagnostics
               (when-let [authority (:ha-authority state)]
@@ -567,7 +581,8 @@
             :ha-follower-leader-endpoint (:ha-follower-leader-endpoint state)
             :ha-follower-source-endpoint (:ha-follower-source-endpoint state)
             :ha-follower-source-order (:ha-follower-source-order state)
-            :ha-follower-last-bootstrap-ms (:ha-follower-last-bootstrap-ms state)
+            :ha-follower-last-bootstrap-ms (:ha-follower-last-bootstrap-ms
+                                             state)
             :ha-follower-bootstrap-source-endpoint
             (:ha-follower-bootstrap-source-endpoint state)
             :ha-follower-bootstrap-snapshot-last-applied-lsn
@@ -599,10 +614,12 @@
             (:ha-rejoin-promotion-cleared-ms state)
             :ha-candidate-since-ms (:ha-candidate-since-ms state)
             :ha-candidate-delay-ms (:ha-candidate-delay-ms state)
-            :jepsen-paused? (contains? (get-in @clusters [cluster-id :paused-nodes])
+            :jepsen-paused? (contains? (get-in @clusters
+                                               [cluster-id :paused-nodes])
                                        logical-node)
             :jepsen-storage-fault (storage-fault cluster-id logical-node)
-            :ha-effective-local-lsn (effective-local-lsn deps cluster-id logical-node)}
+            :ha-effective-local-lsn (effective-local-lsn deps cluster-id
+                                                         logical-node)}
            (authority-diagnostics->control-state authority-diagnostics)))
         (when-let [authority (get control-authorities logical-node)]
           (merge
@@ -612,7 +629,8 @@
             (authority-diagnostics-snapshot authority))))))))
 
 (defn local-query
-  [{:keys [clusters remote-cluster?] :as deps} cluster-id logical-node q & inputs]
+  [{:keys [clusters remote-cluster?] :as deps} cluster-id logical-node q &
+   inputs]
   (if (remote-cluster? cluster-id)
     (try
       (with-node-conn
@@ -643,7 +661,9 @@
 
 (defn- node-ha-open-opts
   [{:keys [remote? base-opts node-ha-opt-overrides]} logical-node node]
-  (if (and (not remote?) (map? base-opts) node)
+  (if (and (not remote?)
+           (map? base-opts)
+           node)
     (lcluster/node-ha-opts
       base-opts
       node
@@ -655,25 +675,32 @@
   (let [cluster-id (:datalevin/cluster-id test)
         deadline   (+ (now-ms) cluster-timeout-ms)]
     (loop []
-      (let [candidate-node  (when-not (remote-cluster? cluster-id)
-                              (:leader (wait-for-single-leader! deps cluster-id cluster-timeout-ms)))
+      (let [candidate-node (when-not (remote-cluster? cluster-id)
+                             (:leader (wait-for-single-leader!
+                                        deps cluster-id cluster-timeout-ms)))
             {:keys [leader snapshot]}
             (when-not (remote-cluster? cluster-id)
-              (let [{:keys [live-nodes]} (get @clusters cluster-id)
+              (let [{:keys [live-nodes]}
+                    (get @clusters cluster-id)
                     snapshot
                     (into {}
                           (for [logical-node live-nodes
-                                :let [diag          (node-diagnostics deps cluster-id logical-node)
-                                      owner-node-id (:ha-authority-owner-node-id diag)
+                                :let [diag
+                                      (node-diagnostics deps cluster-id
+                                                        logical-node)
+                                      owner-node-id
+                                      (:ha-authority-owner-node-id diag)
                                       owner-logical (when (some? owner-node-id)
                                                       (get-in @clusters
                                                               [cluster-id
                                                                :node-by-id
                                                                owner-node-id]))
-                                      leader?       (and (= :leader (:ha-role diag))
-                                                         (= logical-node owner-logical)
-                                                         (true? (:ha-authority-read-ok? diag))
-                                                         (not (true? (:ha-clock-skew-paused? diag))))]]
+                                      leader?
+                                      (and (= :leader (:ha-role diag))
+                                           (= logical-node owner-logical)
+                                           (true? (:ha-authority-read-ok? diag))
+                                           (not (true? (:ha-clock-skew-paused?
+                                                         diag))))]]
                             [logical-node
                              {:leader? leader?
                               :diagnostics diag}]))
@@ -684,9 +711,10 @@
                 {:snapshot snapshot
                  :leader (when (= 1 (count leaders))
                            (first leaders))}))
-            leader-node     (if (remote-cluster? cluster-id)
-                              (:leader (wait-for-single-leader! deps cluster-id cluster-timeout-ms))
-                              leader)]
+            leader-node    (if (remote-cluster? cluster-id)
+                             (:leader (wait-for-single-leader!
+                                        deps cluster-id cluster-timeout-ms))
+                             leader)]
         (cond
           (nil? leader-node)
           (if (< (now-ms) deadline)
@@ -705,10 +733,11 @@
                                             (:db-name test))
                 open-opts  (node-ha-open-opts cluster leader-node node)
                 outcome    (try
-                             {:conn (lcluster/create-conn-with-timeout! leader-uri
-                                                                       schema
-                                                                       open-opts
-                                                                       cluster-timeout-ms)}
+                             {:conn (lcluster/create-conn-with-timeout!
+                                      leader-uri
+                                      schema
+                                      open-opts
+                                      cluster-timeout-ms)}
                              (catch Throwable e
                                {:error e}))]
             (if-let [conn (:conn outcome)]
@@ -735,22 +764,22 @@
   (let [cluster-id (:datalevin/cluster-id test)
         deadline   (+ (now-ms) cluster-timeout-ms)]
     (loop []
-      (let [cluster     (get @clusters cluster-id)
-            node        (get-in cluster [:node-by-name logical-node])
-            endpoint    (:endpoint node)
-            open-opts   (node-ha-open-opts cluster logical-node node)
-            outcome     (if (string? endpoint)
-                          (try
-                            {:conn (lcluster/create-conn-with-timeout!
-                                    (lcluster/db-uri endpoint (:db-name test))
-                                    schema
-                                    open-opts
-                                    cluster-timeout-ms)}
-                            (catch Throwable e
-                              {:error e}))
-                          {:error (ex-info "Missing Jepsen node endpoint"
-                                           {:cluster-id cluster-id
-                                            :logical-node logical-node})})]
+      (let [cluster   (get @clusters cluster-id)
+            node      (get-in cluster [:node-by-name logical-node])
+            endpoint  (:endpoint node)
+            open-opts (node-ha-open-opts cluster logical-node node)
+            outcome   (if (string? endpoint)
+                        (try
+                          {:conn (lcluster/create-conn-with-timeout!
+                                  (lcluster/db-uri endpoint (:db-name test))
+                                  schema
+                                  open-opts
+                                  cluster-timeout-ms)}
+                          (catch Throwable e
+                            {:error e}))
+                        {:error (ex-info "Missing Jepsen node endpoint"
+                                         {:cluster-id cluster-id
+                                          :logical-node logical-node})})]
         (if-let [conn (:conn outcome)]
           conn
           (let [e (:error outcome)]
@@ -783,7 +812,8 @@
 (defn with-admin-leader-conn
   [deps test f]
   (let [cluster-id (:datalevin/cluster-id test)
-        leader     (:leader (wait-for-single-leader! deps cluster-id cluster-timeout-ms))]
+        leader     (:leader (wait-for-single-leader! deps cluster-id
+                                                     cluster-timeout-ms))]
     (with-admin-node-conn deps test leader f)))
 
 (defn override-node-ha-opts!
@@ -797,7 +827,8 @@
       (swap! clusters
              (fn [clusters*]
                (cond-> (assoc-in clusters*
-                                 [cluster-id :node-ha-opt-overrides logical-node]
+                                 [cluster-id :node-ha-opt-overrides
+                                  logical-node]
                                  override-opts)
                  remote?
                  (assoc-in [cluster-id :remote-config
@@ -870,7 +901,8 @@
 (defn- node-kv-open-opts
   [{:keys [base-opts node-ha-opt-overrides]} logical-node node]
   (cond-> {:client-opts conn-client-opts}
-    (and (map? base-opts) node)
+    (and (map? base-opts)
+         node)
     (merge (lcluster/node-ha-opts
              base-opts
              node
@@ -879,7 +911,8 @@
 (defn with-node-kv-store
   [{:keys [clusters remote-cluster?]} cluster-id logical-node f]
   (if (remote-cluster? cluster-id)
-    (let [{:keys [db-name node-by-name] :as cluster} (get @clusters cluster-id)
+    (let [{:keys [db-name node-by-name] :as cluster}
+          (get @clusters cluster-id)
           node      (get node-by-name logical-node)
           endpoint  (:endpoint node)
           open-opts (node-kv-open-opts cluster logical-node node)
@@ -928,9 +961,9 @@
   (if (remote-cluster? cluster-id)
     (assoc-opt-on-node! deps cluster-id logical-node k v)
     (let [{:keys [db-name admin-conns]} (get @clusters cluster-id)
-          store (some-> (get admin-conns logical-node)
-                        deref
-                        .-store)]
+          store                         (some-> (get admin-conns logical-node)
+                                                deref
+                                                .-store)]
       (when-not store
            (u/raise "Cannot update remote store opt on unavailable Jepsen node"
                  {:cluster-id cluster-id
@@ -962,10 +995,11 @@
                               (assoc base-opts :ha-members members))
              updated         (volatile! nil)]
          (when-not (db-state server db-name)
-           (u/raise "Cannot inject live membership drift on missing Jepsen db state"
-                    {:cluster-id cluster-id
-                     :logical-node logical-node
-                     :db-name db-name}))
+           (u/raise
+             "Cannot inject live membership drift on missing Jepsen db state"
+             {:cluster-id cluster-id
+              :logical-node logical-node
+              :db-name db-name}))
          (#'srv/update-db
           server
           db-name
@@ -990,13 +1024,14 @@
    cluster-id logical-node k v]
   (if (remote-cluster? cluster-id)
     (let [override (merge (or (get-in @clusters
-                                      [cluster-id :node-ha-opt-overrides logical-node])
+                                      [cluster-id :node-ha-opt-overrides
+                                       logical-node])
                               {})
                           {k v})]
       (override-node-ha-opts! deps cluster-id logical-node override))
     (let [{:keys [db-name node-by-name servers]} (get @clusters cluster-id)
-          node (get node-by-name logical-node)
-          root (:root node)]
+          node                                   (get node-by-name logical-node)
+          root                                   (:root node)]
       (when-not node
         (u/raise "Cannot update local store opt on unknown Jepsen node"
                  {:cluster-id cluster-id
@@ -1043,7 +1078,7 @@
                    (fn [kv-store]
                      (i/create-snapshot! kv-store)))
                  (let [{:keys [db-name servers]} (get @clusters cluster-id)
-                       server (get servers logical-node)]
+                       server                    (get servers logical-node)]
                    (with-live-store-read-access-blocking
                      server
                      db-name
@@ -1085,7 +1120,7 @@
                    (fn [kv-store]
                      (i/gc-txlog-segments! kv-store)))
                  (let [{:keys [db-name servers]} (get @clusters cluster-id)
-                       server (get servers logical-node)]
+                       server                    (get servers logical-node)]
                    (with-live-store-read-access-blocking
                      server
                      db-name
@@ -1113,9 +1148,10 @@
     (loop [last-state nil]
       (let [state        (node-diagnostics deps cluster-id logical-node)
             applied-lsn  (long (or (:ha-local-last-applied-lsn state) 0))
-            snapshot-lsn (long (or (:ha-follower-bootstrap-snapshot-last-applied-lsn
-                                    state)
-                                   0))]
+            snapshot-lsn (long
+                           (or (:ha-follower-bootstrap-snapshot-last-applied-lsn
+                                state)
+                               0))]
         (cond
           (and state
                (integer? (:ha-follower-last-bootstrap-ms state))
@@ -1130,9 +1166,10 @@
             (recur (or state last-state)))
 
           :else
-          (throw (ex-info "Timed out waiting for Jepsen follower snapshot bootstrap"
-                          {:cluster-id cluster-id
-                           :logical-node logical-node
-                           :timeout-ms timeout-ms
-                           :min-snapshot-lsn min-snapshot-lsn
-                           :last-state last-state})))))))
+          (throw
+            (ex-info "Timed out waiting for Jepsen follower snapshot bootstrap"
+                     {:cluster-id cluster-id
+                      :logical-node logical-node
+                      :timeout-ms timeout-ms
+                      :min-snapshot-lsn min-snapshot-lsn
+                      :last-state last-state})))))))

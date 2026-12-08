@@ -32,7 +32,9 @@
 (defn- jar-url
   [version]
   (format
-    "https://github.com/juji-io/datalevin/releases/download/%s/datalevin-%s-standalone.jar"
+    (clojure.core/str
+      "https://github.com/juji-io/datalevin/releases/download/%s/datalevin-%"
+      "s-standalone.jar")
     version version))
 
 (defn- move-path
@@ -111,17 +113,18 @@
 
 (defn- start-export
   [jar dir ^File tmp-root resource target kv-types]
-  (let [_ (copy-export-script tmp-root "datalevin/migration_kv_codec.clj"
-                              "datalevin/migration_kv_codec.clj")
+  (let [_       (copy-export-script tmp-root "datalevin/migration_kv_codec.clj"
+                                    "datalevin/migration_kv_codec.clj")
 
-        ^File script (copy-export-script tmp-root resource target)
-        cmd          (-> ["java"]
-                         (into java-opts)
-                         (conj "-cp" (str jar File/pathSeparator
-                                          (.getAbsolutePath tmp-root))
-                               "clojure.main" (.getAbsolutePath script)
-                               dir (pr-str kv-types)))
-        process      (.start (ProcessBuilder. ^java.util.List cmd))]
+        ^File script
+        (copy-export-script tmp-root resource target)
+        cmd     (-> ["java"]
+                    (into java-opts)
+                    (conj "-cp" (str jar File/pathSeparator
+                                     (.getAbsolutePath tmp-root))
+                          "clojure.main" (.getAbsolutePath script)
+                          dir (pr-str kv-types)))
+        process (.start (ProcessBuilder. ^java.util.List cmd))]
     {:cmd     cmd
      :process process
      :error   (future (slurp (io/reader (.getErrorStream process))))}))
@@ -357,7 +360,7 @@
 (defn- switch-databases
   [dir ^File staged]
   (let [^File backup (backup-dir dir)
-        backup-path (.getAbsolutePath backup)]
+        backup-path  (.getAbsolutePath backup)]
     (try
       (move-path (.toPath staged) (.toPath (io/file dir)))
       (catch Throwable e
@@ -424,18 +427,21 @@
                  (and (map? kv-types)
                       (every?
                         (fn [[dbi types]]
-                          (and (string? dbi) (map? types)
+                          (and (string? dbi)
+                               (map? types)
                                (every? #{:key-type :val-type} (keys types))
                                (every? #{:raw :data :auto} (vals types))))
                         kv-types)))
      (raise
-       "Invalid :migration-kv-types; expected DBI names mapped to :key-type/:val-type overrides (:raw, :data, or :auto)"
+       "Invalid :migration-kv-types; expected DBI names mapped to "
+       ":key-type/:val-type overrides (:raw, :data, or :auto)"
        {:migration-kv-types kv-types}))
    (let [dir            (str (.normalize (.toAbsolutePath ^Path (path dir))))
          jar            (ensure-jar major minor patch)
          datalog?       (check-datalog jar dir)
          ^File tmp-root (io/file (u/tmp-dir
-                                   (str "datalevin-migrate-" (UUID/randomUUID))))]
+                                   (str "datalevin-migrate-"
+                                        (UUID/randomUUID))))]
      (try
        (u/create-dirs (.getPath tmp-root))
        (if datalog?

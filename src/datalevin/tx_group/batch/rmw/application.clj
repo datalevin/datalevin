@@ -1,14 +1,17 @@
 ;; Copyright (c) Huahai Yang. All rights reserved.
 ;; Distributed under the Eclipse Public License 2.0.
 (ns ^:no-doc datalevin.tx-group.batch.rmw.application
-  "The native owner, its frozen replay history, and writer refresh after growth."
-  (:require [datalevin.binding.cpp :as cpp]
-            [datalevin.constants :as c]
-            [datalevin.lmdb :as l]
-            [datalevin.tx-group.phase :as phase]
-            [datalevin.util :as u])
-  (:import [datalevin.utl WriterContext]
-           [java.util ArrayList]))
+  "The native owner, its frozen replay history, and writer refresh after
+  growth."
+  (:require
+   [datalevin.binding.cpp :as cpp]
+   [datalevin.constants :as c]
+   [datalevin.lmdb :as l]
+   [datalevin.tx-group.phase :as phase]
+   [datalevin.util :as u])
+  (:import
+   [datalevin.utl WriterContext]
+   [java.util ArrayList]))
 
 (defrecord Application
   [raw view batch history failure opts active-view dispatched? applier])
@@ -39,7 +42,8 @@
   [^Application application]
   (let [{:keys [raw view applier]} application]
     (doseq [view [view (active-member-view application)] :when view]
-      (.setTransaction ^WriterContext (l/writer-context view) @(l/write-txn raw)))
+      (.setTransaction ^WriterContext (l/writer-context view)
+                       @(l/write-txn raw)))
     (vreset! applier (cpp/prepared-row-applier view))))
 
 (defn apply-rows!
@@ -49,12 +53,13 @@
   (let [{:keys [batch history opts applier dispatched?]} application]
     (when history (.add ^ArrayList history rows))
     (loop [replay? false]
-      (let [states (l/transaction-states @(l/write-txn (:raw application)))
+      (let [states  (l/transaction-states @(l/write-txn (:raw application)))
             failure (try
                       (if replay?
                         (do
                           (doseq [region history] (@applier region))
-                          (l/restore-transaction-states! states (:view application)))
+                          (l/restore-transaction-states!
+                            states (:view application)))
                         (@applier rows))
                       nil
                       (catch Throwable t t))]
@@ -62,12 +67,15 @@
           (when (and (l/blind-unique-collision? failure)
                      (:unique-inserts-rolled-back? (ex-data failure)))
             (when history
-              (.remove ^ArrayList history (int (dec (.size ^ArrayList history)))))
+              (.remove ^ArrayList history
+                       (int (dec (.size ^ArrayList history)))))
             (throw failure))
-          (if (and history (:resized (ex-data failure)))
+          (if (and history
+                   (:resized (ex-data failure)))
             (do (phase/phase! :native-resized batch)
                 (refresh! application)
-                (l/enlist-transaction-states! @(l/write-txn (:raw application)) states)
+                (l/enlist-transaction-states! @(l/write-txn (:raw application))
+                                              states)
                 (recur true))
             (if-let [on-error! (:application-error! opts)]
               (on-error! failure)
@@ -82,7 +90,7 @@
   "Retry commit-stage growth using frozen writes and the existing WAL receipt."
   [raw batch history prepare! before-commit!]
   (let [prepared? (volatile! false)
-        states (volatile! nil)]
+        states    (volatile! nil)]
     (u/repeat-try-catch c/+in-tx-overflow-times+
       #(and history @prepared? (l/resized? %))
       (cpp/apply-native-once!

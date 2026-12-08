@@ -9,7 +9,8 @@
 ;;
 (ns ^:no-doc datalevin.db.tx.dynamic
   "Demanded-form execution, expansion and retry state for ordered/dynamic plans.
-  Shared normalized operations live in tx.execute; caller binding lives in tx.bind."
+  Shared normalized operations live in tx.execute; caller binding lives in
+  tx.bind."
   (:require
    [datalevin.constants :refer [tx0 txmax]]
    [datalevin.datom :as d :refer [datom datom-added]]
@@ -27,6 +28,7 @@
    [datalevin.validate :as vld])
   (:import
    [datalevin.datom Datom]
+   [datalevin.db.tx.common BatchPreparation]
    [datalevin.db.tx.plan AttrInfo BoundMap BoundOperation]
    [datalevin.db.tx.prepare IdentityResolution ResolvedIdentityAdd]
    [java.util ArrayList Collection HashMap HashSet List]
@@ -42,21 +44,6 @@
 (deftype ^:private ResolvedIdentityMap
     [entity resolution ^boolean syntax-checked?])
 
-(def ^:private resolution-value-classes
-  ;; No host conversion, predicates or nested calls may change the native
-  ;; transaction while a flat plan carries its stored identity results.
-  #{String Long Integer Short Byte Double Float Boolean
-    clojure.lang.Keyword clojure.lang.Symbol clojure.lang.BigInt
-    clojure.lang.Ratio java.math.BigInteger java.math.BigDecimal
-    java.util.UUID java.util.Date java.sql.Date java.sql.Timestamp
-    java.time.Instant (class (byte-array 0))})
-
-(def ^:private resolution-scalar-types
-  #{nil :db.type/string :db.type/long :db.type/keyword :db.type/symbol
-    :db.type/uuid :db.type/instant :db.type/boolean :db.type/float
-    :db.type/double :db.type/bigint :db.type/bigdec :db.type/bytes})
-
-
 (defn- refresh-context
   [report context]
   (when-let [ctx @context]
@@ -71,15 +58,16 @@
   [report props value context]
   (if (or (::runtime/reference-free? report)
           (and (not (:db.attr/preds props))
-               (or (contains? resolution-scalar-types (:db/valueType props))
+               (or (contains? plan/ordinary-scalar-types (:db/valueType props))
                    (identical? :db.type/ref (:db/valueType props)))
-               (contains? resolution-value-classes (class value))))
+               (plan/inert-scalar-class? value)))
     report
     (refresh-context report context)))
 
 (defn- validate-datom
   [db ^Datom datom resolution props]
-  (when (and (datom-added datom) (:db/unique props))
+  (when (and (datom-added datom)
+             (:db/unique props))
     (let [a (.-a datom)
           v (.-v datom)]
       (vld/validate-datom-unique
@@ -125,8 +113,8 @@
   ([_ report eid _context]
    (update report :db-after advance-max-eid eid))
   ([tx-time report e eid context]
-   (let [db   (:db-after report)
-         new? (new-eid? db eid)
+   (let [db      (:db-after report)
+         new?    (new-eid? db eid)
          db-opts (:opts @context)]
      (cond-> report
        (tx-id? e)
@@ -139,14 +127,16 @@
          (update :tempids assoc e eid)
          (update ::runtime/reverse-tempids update eid conjs e))
 
-       (and new? (not (txprep/tempid? e)))
+       (and new?
+            (not (txprep/tempid? e)))
        (update :tempids assoc eid eid)
 
        (and (txprep/auto-tempid? e)
             (not (::runtime/auto-tempids? (meta (:tempids report)))))
        (update :tempids mark-auto-tempids)
 
-       (and new? (db-opts :auto-entity-time?))
+       (and new?
+            (db-opts :auto-entity-time?))
        (append-tx-datom! (d/datom eid :db/created-at tx-time))
 
        true
@@ -166,16 +156,16 @@
 (defn- queue-tuple
   [queue tuple idx report db e _ v context]
   (let [^ResolvedTuple queued (get queue tuple)
-        before (if queued
-                 (.-before queued)
-                 (effective-attr-preparation report db e tuple))
-        value (or (when queued (.-value queued))
-                  (idx/logical-value before)
-                  (vec (repeat (-> @context :schema
-                                   (get tuple)
-                                   :db/tupleAttrs
-                                   count)
-                               nil)))]
+        before                (if queued
+                                (.-before queued)
+                                (effective-attr-preparation report db e tuple))
+        value                 (or (when queued (.-value queued))
+                                  (idx/logical-value before)
+                                  (vec (repeat (-> @context :schema
+                                                   (get tuple)
+                                                   :db/tupleAttrs
+                                                   count)
+                                               nil)))]
     (assoc queue tuple (ResolvedTuple. e tuple (assoc value idx v) before))))
 
 (defn- queue-tuples
@@ -226,7 +216,8 @@
   ([report datom resolution props context]
    ;; Build membership on the first redundant operation, then maintain it as
    ;; retractions are emitted. Transactions without redundant values avoid it.
-   ;; Keep even re-added values; Datom equivalence ignores tx, added? and metadata.
+   ;; Keep even re-added values; Datom equivalence ignores tx, added? and
+   ;; metadata.
    (let [report (if (::runtime/tx-retracted report)
                   report
                   (assoc report ::runtime/tx-retracted
@@ -284,7 +275,8 @@
         (if (neg? i)
           ::runtime/missing-attr-state
           (let [^Datom d (.get datoms i)]
-            (if (and (= e (.-e d)) (= a (.-a d)))
+            (if (and (= e (.-e d))
+                     (= a (.-a d)))
               (if (datom-added d) (.-v d) ::runtime/retracted-attr-state)
               (recur (dec i)))))))))
 
@@ -318,7 +310,8 @@
           ident      (effective-attr-value report db e :db/ident)]
       (vld/validate-installed-udf-ident ident descriptor ent)
       (when (some? (effective-attr-value report db e :db/fn))
-        (raise "Installed callable entity cannot have both :db/fn and :db/udf at "
+        (raise
+          "Installed callable entity cannot have both :db/fn and :db/udf at "
                  ent
                  {:error   :transact/syntax
                   :tx-data ent
@@ -344,14 +337,14 @@
   ([report new-datom props context]
    (transact-resolved-add report new-datom props nil context))
   ([report ^Datom new-datom props resolution context]
-   (let [e      (.-e new-datom)
-         a      (.-a new-datom)
-         value  (.-v new-datom)
-         db     (:db-after report)
-         store  (:store db)
-         report (if (or props (contains? (::runtime/new-attributes report) a))
-                  report
-                  (update report ::runtime/new-attributes u/conjv a))
+   (let [e       (.-e new-datom)
+         a       (.-a new-datom)
+         value   (.-v new-datom)
+         db      (:db-after report)
+         store   (:store db)
+         report  (if (or props (contains? (::runtime/new-attributes report) a))
+                   report
+                   (update report ::runtime/new-attributes u/conjv a))
          stored? (<= e ^long (::runtime/max-eid-before report))
          many?   (identical? (:db/cardinality props) :db.cardinality/many)
          ^Datom old-datom
@@ -392,7 +385,8 @@
                          e a value props #(txprep/resolve-attr-pred-udf db %))
                        (after-value-callbacks report props v context))
                      report)
-         props     (if (and preds (not (identical? ctx @context)))
+         props     (if (and preds
+                            (not (identical? ctx @context)))
                      (get (:schema @context) a)
                      props)
          meta*     (meta ent)
@@ -463,7 +457,9 @@
       ;; Freeze the append buffer and collect entity evidence in the same walk.
       ;; Redundant additions still define entities, even without emitted datoms.
       (let [n (.size tx-data)]
-        (loop [i 0 result (transient []) unused (transient tempids)]
+        (loop [i      0
+               result (transient [])
+               unused (transient tempids)]
           (if (< i n)
             (let [^Datom datom (.get tx-data i)]
               (recur (unchecked-inc i) (conj! result datom)
@@ -503,7 +499,7 @@
               (update ::runtime/upserted-tempids assoc
                       tempid upserted-eid))]
       (when-let [context txcommon/*batch-prepare*]
-        (if (satisfies? txcommon/BatchPreparation context)
+        (if (instance? BatchPreparation context)
           (txcommon/restore-preparation! context (:db-after initial-report))
           (when-let [restore! (:restore! context)] (restore!))))
       (TxRetry. report'))))
@@ -528,7 +524,8 @@
           (reduce-kv
             (fn [entities tuple ^ResolvedTuple change]
               (let [queued-value (.-value change)
-                    value        (when-not (every? nil? queued-value) queued-value)
+                    value        (when-not (every? nil? queued-value)
+                                   queued-value)
                     current      (.-before change)]
                 (if (= value (idx/logical-value current))
                   entities
@@ -547,13 +544,16 @@
 
 (defn- transact-resolved-tuple
   [report schema store-opts ^ResolvedTuple change context]
-  (let [e  (.-e change) a (.-a change) value (.-value change)
-        tx (current-tx report)]
+  (let [e     (.-e change)
+        a     (.-a change)
+        value (.-value change)
+        tx    (current-tx report)]
     (if (nil? value)
       (transact-report report (idx/retraction e a (.-before change) tx) context)
       (let [value     (coreprep/correct-value-with-props
                         store-opts (schema a) a value)
-            new-datom (with-meta (datom e a value tx) {::runtime/internal true})]
+            new-datom (with-meta (datom e a value tx)
+                                 {::runtime/internal true})]
         (apply-add report new-datom (.-before change) context)))))
 
 (defn- finalize-report
@@ -608,7 +608,7 @@
 (defn- refresh-patch-context
   [report context a old-value]
   (let [report (refresh-context report context)
-        props (get (:schema @context) a)]
+        props  (get (:schema @context) a)]
     (vld/validate-patch-idoc-type (idx/value-type props) a)
     (vld/validate-patch-idoc-cardinality
       (identical? :db.cardinality/many (:db/cardinality props)) old-value a)
@@ -627,7 +627,8 @@
       (if-let [plan (when (and (nil? old-v)
                                ;; Entity binding can invoke host methods. A
                                ;; stale context cannot authorize the worker.
-                               (plan/current? @context (i/schema store) (opts store)))
+                               (plan/current? @context (i/schema store)
+                                              (opts store)))
                       (compile/compile-patch-region @context nil e a ops))]
         (if (empty? ops)
           [report entities]
@@ -666,8 +667,8 @@
                                 {:idoc/patch {:paths paths}})]
                       [(transact-add report ent context)
                        (cons [:db/retract e a old-doc] entities)]))))
-              (let [old-datom (txcommon/ea-first-datom db e a)
-                    old-doc   (when old-datom (.-v ^Datom old-datom))
+              (let [old-datom           (txcommon/ea-first-datom db e a)
+                    old-doc             (when old-datom (.-v ^Datom old-datom))
                     {:keys [doc paths]} (idoc/apply-patch (or old-doc {}) ops)
                     report
                     (refresh-patch-context report context a old-v)
@@ -698,11 +699,13 @@
 (defn- handle-tempid-entity
   [initial-report report db _store tempids unique-identity? entity entities
    initial-es tx-time context]
-  (let [[op e a v] entity
+  (let [[op e a v]    entity
         upserted-eid  (when unique-identity?
                         (txcommon/av-first-e db a v))
         allocated-eid (get tempids e)]
-    (if (and upserted-eid allocated-eid (not= upserted-eid allocated-eid))
+    (if (and upserted-eid
+             allocated-eid
+             (not= upserted-eid allocated-eid))
       (retry-with-tempid initial-report report initial-es e upserted-eid
                          tx-time)
       (let [eid (or upserted-eid allocated-eid (next-eid db))]
@@ -713,7 +716,8 @@
 
 (defn- handle-reverse-tempid-upsert
   [initial-report report entity _entities initial-es tx-time upserted-eid]
-  (let [[_ e _ _] entity
+  (let [[_ e _ _]
+        entity
         tempids (get (::runtime/reverse-tempids report) e)
         tempid  (u/find #(not (contains? (::runtime/upserted-tempids report) %))
                         tempids)]
@@ -761,12 +765,12 @@
 (defn- handle-tuple-ref-idents
   [db entity vs]
   (let [[op e a _] entity
-        v' (mapv (fn [[tuple-type v]]
-                   (if (and (identical? tuple-type :db.type/ref)
-                            (keyword? v))
-                     (txcommon/entid-strict db v)
-                     v))
-                 vs)]
+        v'         (mapv (fn [[tuple-type v]]
+                           (if (and (identical? tuple-type :db.type/ref)
+                                    (keyword? v))
+                             (txcommon/entid-strict db v)
+                             v))
+                         vs)]
     [op e a v']))
 
 (defn- handle-retract-value
@@ -857,7 +861,8 @@
 
        :let [[fields upserted-eid]
              (if resolution
-               (txprep/resolve-identity-map db entity resolution syntax-checked?)
+               (txprep/resolve-identity-map db entity resolution
+                                            syntax-checked?)
                (txprep/prepare-upsert-expansion db entity ctx))
              report (if resolution report (refresh-context report context))
              ctx (or @context ctx)]
@@ -913,7 +918,8 @@
   [schema entity]
   (let [eid (:db/id entity)]
     (and (or (txprep/tempid? eid)
-             (and (integer? eid) (not (neg? ^long eid))))
+             (and (integer? eid)
+                  (not (neg? ^long eid))))
          (reduce-kv
            (fn [_ a v]
              (if (identical? a :db/id)
@@ -923,11 +929,13 @@
                           (not= "db" (namespace a))
                           (not (txcommon/reverse-ref? a))
                           (or (regular-attr? props)
-                              ;; Resolved reference values need no map expansion.
+                              ;; Resolved reference values need no map
+                              ;; expansion.
                               ;; Keep scalar operation dispatch on its existing
                               ;; path; unresolved/identity/tuple inputs still
                               ;; require the general resolver.
-                              (and (identical? (:db/valueType props) :db.type/ref)
+                              (and (identical? (:db/valueType props)
+                                               :db.type/ref)
                                    (integer? v)
                                    (not (neg? ^long v))
                                    (not (identical? (:db/unique props)
@@ -955,7 +963,8 @@
           eid        (if temporary?
                        (or allocated (next-eid (:db-after report)))
                        old-eid)
-          report     (if (and temporary? (nil? allocated))
+          report     (if (and temporary?
+                              (nil? allocated))
                        (allocate-eid tx-time report old-eid eid context)
                        report)]
       (reduce-kv
@@ -982,9 +991,11 @@
   All generated work stays in the current cursor."
   [initial-report report entity entities initial-es tx-time context
    ordinary? implicit-ids?]
-  (let [db (:db-after report) schema (:schema @context)]
+  (let [db     (:db-after report)
+        schema (:schema @context)]
     (if (or ordinary? (regular-map? schema entity))
-      (let [entity (if (and implicit-ids? (not (contains? entity :db/id)))
+      (let [entity (if (and implicit-ids?
+                            (not (contains? entity :db/id)))
                      (assoc entity :db/id (next-eid db))
                      entity)]
         (TxStep. (transact-regular-map report entity tx-time context) entities))
@@ -1020,13 +1031,15 @@
        (identical? op :db/ensure)
        (handle-ensure report entity entities)
 
-       (and (keyword? op) (not (txprep/builtin-fn? op)))
+       (and (keyword? op)
+            (not (txprep/builtin-fn? op)))
        (let [result (txprep/handle-custom-tx-fn db store entity)
              report (refresh-context report context)]
          [report (concat (txprep/prepare-tx-fn-result
                            db result tx-time @context) entities)])
 
-       (and (txprep/tempid? e) (not (identical? op :db/add)))
+       (and (txprep/tempid? e)
+            (not (identical? op :db/add)))
        (vld/validate-tempid-op true op entity)
 
        (or (identical? op :db.fn/cas) (identical? op :db/cas))
@@ -1039,21 +1052,26 @@
        [(allocate-eid tx-time report e (current-tx report) context)
         (cons [op (current-tx report) a v] entities)]
 
-       (and ref? (tx-id? v))
+       (and ref?
+            (tx-id? v))
        [(allocate-eid tx-time report v (current-tx report) context)
         (cons [op e a (current-tx report)] entities)]
 
-       (and ref? (txprep/tempid? v))
+       (and ref?
+            (txprep/tempid? v))
        (handle-ref-tempid-value report db tempids entity entities
                                 (cons entity entities) tx-time context)
 
-       (and ref? (sequential? v))
+       (and ref?
+            (sequential? v))
        (let [resolved (txcommon/entid-strict db v)]
          [report (cons [op e a resolved] entities)])
 
-       :let [identity-add? (and unique-identity? (identical? op :db/add)
+       :let [identity-add? (and unique-identity?
+                                (identical? op :db/add)
                                 (or (txprep/tempid? e)
-                                    (contains? (::runtime/reverse-tempids report)
+                                    (contains? (::runtime/reverse-tempids
+                                                 report)
                                                e)))
              value (if identity-add?
                      (do
@@ -1071,7 +1089,8 @@
              props (if identity-add? (get (:schema @context) a) props)
              entity (if (identical? v value)
                       entity
-                      (with-meta (assoc (vec (plan/operation-form entity)) 3 value)
+                      (with-meta (assoc (vec (plan/operation-form entity)) 3
+                                        value)
                         (meta entity)))
              v value]
 
@@ -1087,11 +1106,13 @@
                                   e)
                             (txcommon/av-first-e db a v))]
 
-       (and upserted-eid (not= e upserted-eid))
+       (and upserted-eid
+            (not= e upserted-eid))
        (handle-reverse-tempid-upsert initial-report report entity entities
                                      initial-es tx-time upserted-eid)
 
-       (and tuple-attr? (not (::runtime/internal (meta entity))))
+       (and tuple-attr?
+            (not (::runtime/internal (meta entity))))
        (handle-tuple-attr db store schema entity report entities)
 
        :let [tuple-types (when (and (or tuple-type? tuple-types?)
@@ -1113,7 +1134,8 @@
        (identical? op :db/add)
        (TxStep. (transact-add report entity props store-opts context) entities)
 
-       (and (identical? op :db/retract) (some? v))
+       (and (identical? op :db/retract)
+            (some? v))
        (handle-retract-value report db store entity entities context)
 
        (or (identical? op :db.fn/retractAttribute)
@@ -1147,13 +1169,16 @@
    (execute-operation-form
      initial-report report source entities initial-es tx-time context false))
   ([initial-report report source entities initial-es tx-time context ordinary?]
-   (let [db       (:db-after report) ctx @context
+   (let [db       (:db-after report)
+         ctx      @context
          ;; Demand the first three operands before touching a lazy fourth.
          ;; Attribute hashing may itself invoke user code.
          [op e a] source
          props    (get (:schema ctx) a)]
      (if (or ordinary?
-             (and (identical? op :db/add) (integer? e) (not (neg? ^long e))
+             (and (identical? op :db/add)
+                  (integer? e)
+                  (not (neg? ^long e))
                   (regular-attr? props)))
        (TxStep. (transact-add report source props (:opts ctx) context) entities)
        (let [[op e a v] source]
@@ -1173,7 +1198,8 @@
         owner
         (when (contains? (::runtime/reverse-tempids report) e)
           (txprep/identity-owner db resolution))]
-    (if (and owner (not= e owner))
+    (if (and owner
+             (not= e owner))
       (handle-reverse-tempid-upsert initial-report report [:db/add e a v]
                                     entities initial-es tx-time owner)
       (transact-resolved-add report (datom e a v (current-tx report))
@@ -1184,8 +1210,9 @@
   Declines before reads when epochs/bounds fail. The compiler excludes refs,
   uniqueness and tuple sources, so omitted no-ops cannot satisfy a new tempid."
   [report prefix context]
-  (let [ctx   @context captured (:ctx prefix)
-        bound (::runtime/max-eid-before report)]
+  (let [ctx      @context
+        captured (:ctx prefix)
+        bound    (::runtime/max-eid-before report)]
     (when (and (plan/current? captured (:schema ctx) (:opts ctx))
                bound
                (runtime/scalar-entities-within-bound?
@@ -1225,7 +1252,8 @@
              (cond-> tuples?
                (assoc ::runtime/pending-attr-index (volatile! nil)))
              (cond-> ordinary? (assoc ::runtime/reference-free? true))
-             (cond-> (and ordinary (not (:stage-resolver? ordinary)))
+             (cond-> (and ordinary
+                          (not (:stage-resolver? ordinary)))
                (assoc ::runtime/skip-resolver-index? true))
              (update :db-after
                      #(-> (if preserve-overlays? % (runtime/clear-tx-cache %))
@@ -1237,10 +1265,13 @@
 
 (defn resume-tx-attempt
   "Resume the exact live cursor and owned state within the same writer attempt.
-  Restart report/input are separate anchors. Handoff does not initialize buffers,
-  clear indexes, finalize a prefix, allocate a transaction ID or obtain a clock."
+  Restart report/input are separate anchors. Handoff does not initialize
+  buffers,
+  clear indexes, finalize a prefix, allocate a transaction ID or obtain a
+  clock."
   [initial-report initial-es tx-time ordinary context program continuation]
-  (let [ordinary? (some? ordinary) implicit-ids? (:implicit-ids? ordinary)]
+  (let [ordinary?     (some? ordinary)
+        implicit-ids? (:implicit-ids? ordinary)]
     (loop [report    (:report continuation)
            es        (:es continuation)
            remaining (:remaining continuation)
@@ -1261,7 +1292,8 @@
 
           (empty? es)
           ;; Finish all expansions of one input before deriving its tuples.
-          ;; Empty queues need neither synthetic operations nor a handler result.
+          ;; Empty queues need neither synthetic operations nor a handler
+          ;; result.
           (cond
             (::runtime/queued-tuples report)
             (recur (dissoc report ::runtime/queued-tuples)
@@ -1312,7 +1344,8 @@
 
           (sequential? entity)
           (let [result (execute-operation-form
-                         initial-report report entity entities initial-es tx-time
+                         initial-report report entity entities initial-es
+                         tx-time
                          context ordinary?)]
             (cond
               (instance? TxRetry result) result
@@ -1325,7 +1358,8 @@
                 (recur report' es' remaining prefix))))
 
           (instance? ResolvedTuple entity)
-          (recur (transact-resolved-tuple report schema store-opts entity context)
+          (recur (transact-resolved-tuple report schema store-opts entity
+                                          context)
                  entities remaining prefix)
 
           (nil? entity)
@@ -1368,9 +1402,11 @@
           (instance? BoundMap entity)
           (let [^BoundMap entity entity
                 result
-                (if (and (.-regular? entity) (nil? (.-resolution entity)))
+                (if (and (.-regular? entity)
+                         (nil? (.-resolution entity)))
                   (TxStep.
-                    (transact-regular-map report (.-data entity) tx-time context)
+                    (transact-regular-map report (.-data entity) tx-time
+                                          context)
                     entities)
                   (handle-map-entity
                     initial-report report db (.-data entity) entities initial-es
@@ -1383,13 +1419,15 @@
                      (.-entities ^TxStep result) remaining prefix)
               (map? result)              result
               :else
-              (let [[report' es'] result] (recur report' es' remaining prefix))))
+              (let [[report' es'] result] (recur report' es' remaining
+                                                 prefix))))
 
           :else
           (vld/validate-tx-entity-type entity))))))
 
 (defn- execute-tx-loop*
-  [initial-report initial-es tx-time ordinary context program preserve-overlays?]
+  [initial-report initial-es tx-time ordinary context program
+   preserve-overlays?]
   (resume-tx-attempt
     initial-report initial-es tx-time ordinary context program
     (merge (begin-tx-attempt
@@ -1398,15 +1436,16 @@
              (select-keys program [:prefix-plan :prefix-count])))))
 
 (defn- ordinary-form-flags
-  [ctx entity implicit-ids?]
-  (let [t (class entity)
-        plain-map? (or (identical? t clojure.lang.PersistentArrayMap)
-                       (identical? t clojure.lang.PersistentHashMap))]
-    (if (or plain-map? (identical? t clojure.lang.PersistentVector))
+  [ctx infos entity implicit-ids?]
+  (let [t      (class entity)
+        plain? (plan/plain-map? entity)]
+    (if (or plain? (identical? t clojure.lang.PersistentVector))
       (compile/ordinary-addition-flags
-        ctx entity implicit-ids?
-        (and plain-map? (txprep/auto-tempid? (:db/id entity))))
-      ;; Preserve metadata access on an unsupported form at its demand checkpoint.
+        ctx infos entity implicit-ids?
+        (and plain?
+             (txprep/auto-tempid? (:db/id entity))))
+      ;; Preserve metadata access on an unsupported form at its demand
+      ;; checkpoint.
       ;; Pure compiler analysis never invokes a host IMeta implementation.
       (let [_ (meta entity)] nil))))
 
@@ -1421,7 +1460,8 @@
         e           (if (map? entity) (:db/id entity) (nth entity 1))]
     (and (integer? e)
          ;; Reject an ordinary replacement prefix before allocating proof state.
-         (not (and (vector? entity) (vector? next-entity)
+         (not (and (vector? entity)
+                   (vector? next-entity)
                    (== (long e) (long (nth next-entity 1)))
                    (= (nth entity 2) (nth next-entity 2))))
          ;; One vector, or one map with distinct keys, needs no scratch set.
@@ -1444,9 +1484,12 @@
   "Drive the established input demand and batch-staging integration around
   pure compiler eligibility. Only the runtime traverses prepared/lazy input."
   [entities collapse? ctx implicit-ids?]
-  (when (and (seq entities) (compile/ordinary-analysis-enabled? ctx))
-    (let [entity (first entities)]
-      (when-some [initial-flags (ordinary-form-flags ctx entity implicit-ids?)]
+  (when (and (seq entities)
+             (compile/ordinary-analysis-enabled? ctx))
+    (let [entity (first entities)
+          infos  (HashMap.)]
+      (when-some [initial-flags (ordinary-form-flags ctx infos entity
+                                                     implicit-ids?)]
         (loop [es        (next entities)
                flags     (long initial-flags)
                ;; Each implicit-ID map denotes a distinct new entity.
@@ -1458,10 +1501,12 @@
               (when-some [next-flags (if (identical? entity next-entity)
                                        initial-flags
                                        (ordinary-form-flags
-                                         ctx next-entity implicit-ids?))]
+                                         ctx infos next-entity implicit-ids?))]
                 (recur (next es) (bit-or flags (long next-flags))
-                       (and repeated? (= entity next-entity)))))
-            (let [entities    (if (and repeated? (next entities))
+                       (and repeated?
+                            (= entity next-entity)))))
+            (let [entities    (if (and repeated?
+                                       (next entities))
                                 [entity]
                                 entities)
                   has-unique? (bit-test flags 0)]
@@ -1469,40 +1514,40 @@
                 entities flags
                 ;; Batch indexes describe preceding requests too. Current
                 ;; allocation/aliasing and batch state remain runtime facts.
-                (not (and collapse? (nil? txcommon/*batch-prepare*)
+                (not (and collapse?
+                          (nil? txcommon/*batch-prepare*)
                           (not has-unique?)
                           (distinct-ordinary-eas? entities)))))))))))
-
-(defn- plain-resolution-map?
-  [entity]
-  (let [t (class entity)]
-    (or (identical? t clojure.lang.PersistentArrayMap)
-        (identical? t clojure.lang.PersistentHashMap))))
 
 (defn- repeated-flat-upserts?
   "Recognize value maps that precede a tempid's single identity definition.
   Identity-first requests already resolve in one pass and need no new plan."
   [entities identity?]
   (let [find-identity (fn [found a _] (or found (when (identity? a) a)))
-        identity-map? #(and (plain-resolution-map? %)
+        identity-map? #(and (plan/plain-map? %)
                             (reduce-kv find-identity nil %))]
     ;; Reject the common identity-first/value-map sequence without grouping.
     (when (some identity-map? (drop-while identity-map? entities))
       ;; Tempid grouping uses the same numeric equality as the report's maps.
-      (loop [es (seq entities) identities #{} values #{} late? false]
+      (loop [es         (seq entities)
+             identities #{}
+             values     #{}
+             late?      false]
         (if-let [entity (first es)]
-          (when (plain-resolution-map? entity)
+          (when (plan/plain-map? entity)
             (let [tempid (:db/id entity)]
               (if-let [a (reduce-kv find-identity nil entity)]
                 (when (and (not (contains? identities tempid))
-                           ;; Identity normalization cannot call user code before
-                           ;; earlier values execute. Payloads retain live lookup.
-                           (contains? resolution-value-classes
-                                      (class (get entity a))))
+                           ;; Identity normalization cannot call user code
+                           ;; before
+                           ;; earlier values execute. Payloads retain live
+                           ;; lookup.
+                           (plan/inert-scalar-class? (get entity a)))
                   (recur (next es) (conj identities tempid) values
                          (or late? (contains? values tempid))))
                 (recur (next es) identities
-                       (if (and (not late?) (not (contains? identities tempid)))
+                       (if (and (not late?)
+                                (not (contains? identities tempid)))
                          (conj values tempid) values)
                        late?))))
           late?)))))
@@ -1518,8 +1563,9 @@
                   (:db.unique/identity (:rschema ctx))))
     (let [schema       (:schema ctx)
           identity?    (or compiled-identities
-                           #(identical? :db.unique/identity (:db/unique (schema %))))
-          scalar-types resolution-scalar-types]
+                           #(identical? :db.unique/identity
+                                        (:db/unique (schema %))))
+          scalar-types plan/ordinary-scalar-types]
       (when (and (seq entities)
                  (not (:auto-entity-time? (:opts ctx)))
                  (empty? (:db.type/tuple (:rschema ctx)))
@@ -1539,7 +1585,8 @@
                             (fn [[a v]]
                               (or (not (identity? a))
                                   (let [props (schema a)]
-                                    (and (some? v) (not (coll? v))
+                                    (and (some? v)
+                                         (not (coll? v))
                                          (contains? scalar-types
                                                     (:db/valueType props))
                                          (not= :db.cardinality/many
@@ -1547,7 +1594,8 @@
                                          (nil? (:db.attr/preds props))))))
                             entity)))
                    entities)
-                 (or compiled-identities (some #(some identity? (keys %)) entities)))
+                 (or compiled-identities (some #(some identity? (keys %))
+                                               entities)))
         (let [repeated?       (not= (count entities)
                                     (count (set (map :db/id entities))))
               eligible?       (or (not repeated?)
@@ -1561,7 +1609,7 @@
                   (fn [proof entity]
                     (let [flags (compile/flat-upsert-map-proof
                                   ctx entity
-                                  (and (plain-resolution-map? entity)
+                                  (and (plan/plain-map? entity)
                                        (txprep/auto-tempid? (:db/id entity))))]
                       (if (zero? (long flags)) (reduced 0)
                           (bit-and (long proof) (long flags)))))
@@ -1569,7 +1617,8 @@
                 0)
               safe?           (bit-test (long proof) 0)
               syntax-checked? (bit-test (long proof) 1)]
-          (when (and eligible? (or safe? (next entities)))
+          (when (and eligible?
+                     (or safe? (next entities)))
             {:entities        entities :repeated? repeated? :safe? safe?
              :identity?       identity?
              :syntax-checked? syntax-checked?}))))))
@@ -1584,7 +1633,9 @@
         read-owner (when safe?
                      (when-let [preparation txcommon/*batch-prepare*]
                        (txcommon/av-owner-reader db preparation)))]
-    (loop [es (seq entities) tempids {} planned (transient [])]
+    (loop [es      (seq entities)
+           tempids {}
+           planned (transient [])]
       (if-let [entity (first es)]
         (if-let [a (first (filter identity? (keys entity)))]
           (let [v (try
@@ -1595,11 +1646,13 @@
                       ;; A new repeated-tempid plan must not move an
                       ;; invalid identity ahead of earlier value errors.
                       (if repeated? (reduced nil) (throw error))))]
-            (when-not (and repeated? (reduced? v))
+            (when-not (and repeated?
+                           (reduced? v))
               (let [stored     (when safe? (i/av-first-e store a v))
                     resolution (when safe? (IdentityResolution. a v stored))
                     eid        (if resolution
-                                 (if read-owner (read-owner db a v stored) stored)
+                                 (if read-owner (read-owner db a v stored)
+                                   stored)
                                  (txcommon/av-first-e db a v))]
                 (recur (next es)
                        (cond-> tempids eid (assoc (:db/id entity) eid))
@@ -1614,7 +1667,8 @@
                  :stable-schema? safe?}
           ;; Host value conversions can change ownership before the
           ;; identity map executes. Its live lookup may rebind once.
-          (and repeated? (not safe?)) (assoc :provisional-tempids? true))))))
+          (and repeated?
+               (not safe?)) (assoc :provisional-tempids? true))))))
 
 (defn- resolve-late-upserts
   [db candidates]
@@ -1658,7 +1712,8 @@
            initial-report)
          overlay-source
          (when (and (nil? txcommon/*batch-prepare*)
-                    (txcommon/resolver-index-active? (:db-after initial-report)))
+                    (txcommon/resolver-index-active?
+                      (:db-after initial-report)))
            (:db-after initial-report))
          db             (or overlay-source (:db-before initial-report))
          candidates     (request-late-upserts initial-report program)
@@ -1678,7 +1733,8 @@
              (when-let [analysis (bind-flat-upsert-forms initial-es ctx nil)]
                (resolve-flat-upsert-operands db analysis ctx)))
            supplied-plan)
-         ctx            (if (and plan (not (:stable-schema? plan)))
+         ctx            (if (and plan
+                                 (not (:stable-schema? plan)))
                           (coreprep/make-prepare-ctx db) ctx)
          initial-es     (or (:entities ordinary) (:entities plan) initial-es)
          upserts        (if candidates
@@ -1695,7 +1751,8 @@
                           initial-report)]
      ;; All operations share one attempt-local holder. Only user callbacks can
      ;; replace its schema snapshot; it never becomes part of the report.
-     (loop [initial-report initial-report ctx ctx]
+     (loop [initial-report initial-report
+            ctx            ctx]
        (let [initial-report (cond-> initial-report
                               overlay-source
                               (update :db-after #(txcommon/copy-resolver-indexes
@@ -1720,14 +1777,19 @@
   "Allocate private IDs in source order for this execution attempt."
   [entries {:keys [row-width implicit-offsets]}]
   (if (seq implicit-offsets)
-    (let [width (long row-width) n (count entries) k (count implicit-offsets)]
-      (loop [base 0 j 0 out (transient entries)]
+    (let [width (long row-width)
+          n     (count entries)
+          k     (count implicit-offsets)]
+      (loop [base 0
+             j    0
+             out  (transient entries)]
         (cond
           (= base n) (persistent! out)
           (= j k)    (recur (+ base width) 0 out)
           :else
-          (let [i (+ base (long (nth implicit-offsets j)))
-                ^BoundMap entry (nth entries i)
+          (let [i    (+ base (long (nth implicit-offsets j)))
+                ^BoundMap entry
+                (nth entries i)
                 data (assoc (.-data entry) :db/id (txprep/auto-tempid))]
             (recur base (inc j)
                    (.assocN ^clojure.lang.ITransientVector out (int i)
@@ -1738,17 +1800,17 @@
   "Run invocation-owned ordered instructions without source reconstruction.
   Generated tuple/cascade/identity work uses the same attempt continuation."
   [initial-report plan tx-time]
-  (let [preparation txcommon/*batch-prepare*]
-    (when (satisfies? txcommon/ScalarPendingIndex preparation)
-      (txcommon/materialize-scalar-pending! preparation (:db-after initial-report))))
-  (let [layout (:ordered-layout plan)
+  (txcommon/materialize-pending-scalars! (:db-after initial-report))
+  (let [layout  (:ordered-layout plan)
         entries (assign-implicit-ids (:entries plan) layout)
-        ctx (:ctx plan)
+        ctx     (:ctx plan)
         upserts
-        (when-let [identities (when-not (request-late-upserts initial-report plan)
+        (when-let [identities (when-not (request-late-upserts
+                                          initial-report plan)
                                 (:flat-upsert-identities layout))]
           (when-let [analysis (bind-flat-upsert-forms
-                                (mapv #(.-data ^BoundMap %) entries) ctx identities)]
+                                (mapv #(.-data ^BoundMap %) entries) ctx
+                                identities)]
             (let [database
                   (if (txcommon/resolver-index-active?
                         (:db-after initial-report))
@@ -1766,16 +1828,14 @@
                                (.-syntax-checked? source)))
                            bound)) entries (:entities resolved))))))]
     ;; A declined bound program prepass is final for these instructions.
-    (execute-tx-loop initial-report entries tx-time ctx false plan (or upserts false))))
+    (execute-tx-loop initial-report entries tx-time ctx false plan
+                     (or upserts false))))
 
 (defn execute-ordered-region
   "Execute original forms with an optional independent prefix proof.
   Preparation and private IDs belong to the current request attempt."
   [initial-report plan tx-time]
-  (let [preparation txcommon/*batch-prepare*]
-    (when (satisfies? txcommon/ScalarPendingIndex preparation)
-      (txcommon/materialize-scalar-pending!
-        preparation (:db-after initial-report))))
+  (txcommon/materialize-pending-scalars! (:db-after initial-report))
   (prepare-and-transact-tx-data
     initial-report (:entries plan) tx-time (:ctx plan) plan))
 
@@ -1783,10 +1843,7 @@
   "Execute demanded forms in the same preparation/attempt continuation.
   Callback results enter ahead of the untouched suffix under refreshed context."
   [initial-report program tx-time]
-  (let [preparation txcommon/*batch-prepare*]
-    (when (satisfies? txcommon/ScalarPendingIndex preparation)
-      (txcommon/materialize-scalar-pending!
-        preparation (:db-after initial-report))))
+  (txcommon/materialize-pending-scalars! (:db-after initial-report))
   (prepare-and-transact-tx-data
     initial-report (:entries program) tx-time (:ctx program) program))
 
@@ -1801,7 +1858,8 @@
          (and (identical? clojure.lang.PersistentVector (class initial-es))
               (not (::runtime/value-tempids initial-report)))
          ordinary
-         (when (and preflight? (not (:ordinary-preflight-declined? program)))
+         (when (and preflight?
+                    (not (:ordinary-preflight-declined? program)))
            (bind-ordinary-operands
              initial-es (empty? (:tx-data initial-report)) ctx true))]
      (if ordinary

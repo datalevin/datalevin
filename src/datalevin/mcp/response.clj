@@ -130,15 +130,15 @@
   [structured limits]
   (if (fits-byte-limit? structured limits)
     structured
-    (let [limit         (:max-response-bytes limits)
-          current       (get structured "result")
-          preview       (preview-result current limits)
-          previewed     (-> structured
-                            (assoc "result" preview)
-                            (add-truncation {"kind"  "bytes"
-                                             "path"  "result"
-                                             "limit" limit
-                                             "mode"  "preview"}))]
+    (let [limit     (:max-response-bytes limits)
+          current   (get structured "result")
+          preview   (preview-result current limits)
+          previewed (-> structured
+                        (assoc "result" preview)
+                        (add-truncation {"kind"  "bytes"
+                                         "path"  "result"
+                                         "limit" limit
+                                         "mode"  "preview"}))]
       (if (fits-byte-limit? previewed limits)
         previewed
         (-> structured
@@ -217,7 +217,8 @@
                      (jc/json-ready structured)
                      (prepare-tool-structured structured limits))]
     (or (fit-tool-envelope structured is-error wrap-fn limits)
-        (when (and (not is-error) (contains? structured "result"))
+        (when (and (not is-error)
+                   (contains? structured "result"))
           (or (when-let [previewed (preview-tool-structured structured limits)]
                 (fit-tool-envelope previewed false wrap-fn limits))
               (fit-tool-envelope (omit-tool-structured structured limits)

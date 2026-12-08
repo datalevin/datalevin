@@ -1,9 +1,10 @@
 (ns datalevin-tpch.prefix-test
-  (:require [clojure.test :refer [deftest is]]
-            [datalevin.core :as d]
-            [datalevin-tpch.queries :as q]
-            [datalevin-tpch.queries-test :as qt]
-            [datalevin-tpch.verify :as v]))
+  (:require
+   [clojure.test :refer [deftest is]]
+   [datalevin.core :as d]
+   [datalevin-tpch.queries :as q]
+   [datalevin-tpch.queries-test :as qt]
+   [datalevin-tpch.verify :as v]))
 
 (deftest q22-short-phone-numbers-match-sql
   (let [customers [[1 "" 1.0e6] [2 "1" 1.0e6] [3 "99-0" 1.0e6]

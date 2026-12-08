@@ -26,7 +26,8 @@
    [java.util.concurrent.atomic AtomicBoolean]))
 
 (def ^:dynamic *receiver*
-  "Caller-owned file sink, local to one synchronous copy request. Never sent on wire."
+  "Caller-owned file sink, local to one synchronous copy request. Never sent on
+  wire."
   nil)
 
 (defmacro with-local-io
@@ -53,9 +54,11 @@
 (defn file-sink
   "Open an owned, seekable sink. The destination is an incomplete file."
   ^SeekableByteChannel [^Path file]
-  (Files/newByteChannel file (into-array OpenOption [StandardOpenOption/CREATE
-                                                    StandardOpenOption/WRITE
-                                                    LinkOption/NOFOLLOW_LINKS])))
+  (Files/newByteChannel file (into-array
+                               OpenOption
+                               [StandardOpenOption/CREATE
+                                StandardOpenOption/WRITE
+                                LinkOption/NOFOLLOW_LINKS])))
 
 (defrecord Receiver [^SeekableByteChannel sink ^MessageDigest digest
                      ^AtomicBoolean closed state require-binary?])
@@ -154,20 +157,23 @@
   (when-not (string? chunk)
     (fail! :copy/invalid-chunk "Expected a base64 string in legacy copy" {}))
   (let [{:keys [tail padded?]} @(:state receiver)]
-    (when (and padded? (seq chunk))
+    (when (and padded?
+               (seq chunk))
       (fail! :copy/invalid-base64 "Data follows base64 padding" {}))
     (let [combined (str tail chunk)
-          length (* 4 (quot (count combined) 4))
-          prefix (subs combined 0 length)
-          tail (subs combined length)
-          padded? (or padded? (str/includes? prefix "="))]
-      (when (and padded? (seq tail))
+          length   (* 4 (quot (count combined) 4))
+          prefix   (subs combined 0 length)
+          tail     (subs combined length)
+          padded?  (or padded? (str/includes? prefix "="))]
+      (when (and padded?
+                 (seq tail))
         (fail! :copy/invalid-base64 "Data follows base64 padding" {}))
       (decode-base64! receiver prefix)
       (vswap! (:state receiver) assoc :tail tail :padded? padded?))))
 
 (defn- valid-count? [n]
-  (and (integer? n) (<= 0 n Long/MAX_VALUE)))
+  (and (integer? n)
+       (<= 0 n Long/MAX_VALUE)))
 
 (defn- finish!
   [^Receiver receiver header done binary?]
@@ -175,18 +181,21 @@
   (when-not binary?
     (decode-base64! receiver (:tail @(:state receiver)))
     (vswap! (:state receiver) assoc :tail ""))
-  (let [{written :bytes chunks :chunks} @(:state receiver)
+  (let [{written :bytes chunks :chunks}
+        @(:state receiver)
 
         checksum       (u/hexify (.digest ^MessageDigest (:digest receiver)))
         expected       (:checksum done)
         expected-bytes (:bytes done)
         algorithm      (or (:checksum-algo done) (:checksum-algo header))]
-    (when (and algorithm (not= :sha-256 algorithm))
+    (when (and algorithm
+               (not= :sha-256 algorithm))
       (fail! :copy/unsupported-checksum "Unsupported copy checksum algorithm"
              {:checksum-algo algorithm}))
     (when (and binary?
                (not (and (= :sha-256 algorithm)
-                         (valid-count? expected-bytes) (string? expected)
+                         (valid-count? expected-bytes)
+                         (string? expected)
                          (re-matches #"(?i)[0-9a-f]{64}" expected))))
       (fail! :copy/missing-integrity
              "Binary copy requires SHA-256 and byte-count metadata" {}))
@@ -210,7 +219,8 @@
                (not= (:copy-format done) (:copy-format header)))
       (fail! :copy/format-mismatch "Copy format changed during reception" {}))
     ;; Validate before forcing/closing the destination. A sink failure remains
-    ;; inside the borrowed connection's transfer scope and cannot trigger replay.
+    ;; inside the borrowed connection's transfer scope and cannot trigger
+    ;; replay.
     (when (instance? FileChannel (:sink receiver))
       (with-local-io (.force ^FileChannel (:sink receiver) true)))
     (close! receiver)
@@ -221,7 +231,8 @@
            {:type          :command-complete :result   nil
             :bytes         written           :chunks   chunks
             :checksum-algo :sha-256          :checksum checksum
-            :verified?     (boolean (and expected (some? expected-bytes)))})))
+            :verified?     (boolean (and expected
+                                         (some? expected-bytes)))})))
 
 (defn receive!
   "Write one decoded frame at a time. No chunk collection is retained. Legacy
@@ -233,14 +244,17 @@
   (try
     (cr/check! :copy-header)
     (let [binary? (= :binary-chunks (:copy-format header))]
-      (when (and (:copy-format header) (not binary?))
+      (when (and (:copy-format header)
+                 (not binary?))
         (fail! :copy/unsupported-format "Unsupported copy format"
                {:copy-format (:copy-format header)}))
       (when (and (:require-binary? receiver)
                  (or (not binary?) (not= :sha-256 (:checksum-algo header))))
-        (fail! :copy/unsupported-format "Copy requires binary chunks with SHA-256"
+        (fail! :copy/unsupported-format
+               "Copy requires binary chunks with SHA-256"
                {}))
-      (when (and (:checksum-algo header) (not= :sha-256 (:checksum-algo header)))
+      (when (and (:checksum-algo header)
+                 (not= :sha-256 (:checksum-algo header)))
         (fail! :copy/unsupported-checksum "Unsupported copy checksum algorithm"
                {:checksum-algo (:checksum-algo header)}))
       (loop []
@@ -253,12 +267,14 @@
                      {:response message}))
             (do
               (when-not (sequential? message)
-                (fail! :copy/invalid-chunk "Expected a batch of copy chunks" {}))
+                (fail! :copy/invalid-chunk "Expected a batch of copy chunks"
+                       {}))
               (doseq [chunk message]
                 (if binary?
                   (do
                     (when-not (bytes? chunk)
-                      (fail! :copy/invalid-chunk "Expected a binary copy chunk" {}))
+                      (fail! :copy/invalid-chunk "Expected a binary copy chunk"
+                             {}))
                     (write-bytes! receiver chunk))
                   (legacy-chunk! receiver chunk))
                 (vswap! (:state receiver) update :chunks inc))
@@ -270,7 +286,8 @@
 (defn receive-result!
   "Assemble a copy-out result or stream payloads to the bound file receiver."
   [req copy-out-response receive-message close-connection!]
-  (if (and *receiver* (= :copy (:type req)))
+  (if (and *receiver*
+           (= :copy (:type req)))
     (try
       (receive! *receiver* receive-message copy-out-response)
       (catch Throwable failure

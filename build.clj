@@ -1,12 +1,14 @@
 (ns build
-  (:require [clojure.edn :as edn]
-            [clojure.java.io :as io]
-            [clojure.string :as str]
-            [clojure.tools.build.api :as b])
-  (:import [java.io File InputStream]
-           [java.security MessageDigest]
-           [java.util.jar JarFile]
-           [java.util.zip ZipEntry ZipOutputStream]))
+  (:require
+   [clojure.edn :as edn]
+   [clojure.java.io :as io]
+   [clojure.string :as str]
+   [clojure.tools.build.api :as b])
+  (:import
+   [java.io File InputStream]
+   [java.security MessageDigest]
+   [java.util.jar JarFile]
+   [java.util.zip ZipEntry ZipOutputStream]))
 
 (def class-dir "target/classes")
 (def java-release-dir "target/java-release")
@@ -42,10 +44,14 @@
 (def javacpp-lib 'org.bytedeco/javacpp)
 (def java-jar-file (format "target/datalevin-java-%s.jar" version))
 (def java-pom-file (format "target/datalevin-java-%s.pom" version))
-(def java-source-jar-file (format "target/datalevin-java-%s-sources.jar" version))
-(def java-javadoc-jar-file (format "target/datalevin-java-%s-javadoc.jar" version))
-(def java-server-jar-file (format "target/datalevin-java-server-%s.jar" version))
-(def java-server-pom-file (format "target/datalevin-java-server-%s.pom" version))
+(def java-source-jar-file (format "target/datalevin-java-%s-sources.jar"
+                                  version))
+(def java-javadoc-jar-file (format "target/datalevin-java-%s-javadoc.jar"
+                                   version))
+(def java-server-jar-file (format "target/datalevin-java-server-%s.jar"
+                                  version))
+(def java-server-pom-file (format "target/datalevin-java-server-%s.pom"
+                                  version))
 (def java-server-source-jar-file
   (format "target/datalevin-java-server-%s-sources.jar" version))
 (def java-server-javadoc-jar-file
@@ -152,10 +158,11 @@
 (def binding-jar-dirs
   [python-jar-dir
    javascript-jar-dir])
-(def scm {:connection          "scm:git:https://github.com/datalevin/datalevin.git"
-          :developerConnection "scm:git:git@github.com:datalevin/datalevin.git"
-          :tag                 (str "v" version)
-          :url                 "https://github.com/datalevin/datalevin"})
+(def scm
+  {:connection          "scm:git:https://github.com/datalevin/datalevin.git"
+   :developerConnection "scm:git:git@github.com:datalevin/datalevin.git"
+   :tag                 (str "v" version)
+   :url                 "https://github.com/datalevin/datalevin"})
 (def bundled-native-libs
   '#{org.clojars.huahaiy/dtlvnative-macosx-arm64
      org.clojars.huahaiy/dtlvnative-linux-arm64
@@ -202,7 +209,11 @@
   ;; A previous AOT build may leave classes for the deleted pending engine.
   ;; Keep lifetime/protocol classes, which the current WAL runtime still uses.
   (doseq [[dir pattern] [["datalevin" #"tx_state(?:[$_].*|\.class)"]
-                        ["datalevin/tx_state" #"(?:(?:kv|view)(?:[$_].*|\.class)|[A-Z][^/]*\.class)"]]
+                        ["datalevin/tx_state"
+                         (re-pattern
+                           (clojure.core/str
+                             "(?:(?:kv|view)(?:[$_].*|\\.class)|[A-Z][^/]*"
+                             "\\.class)"))]]
           ^File file (.listFiles (File. (str root "/" dir)))
           :when (re-matches pattern (.getName file))]
     (b/delete {:path (.getPath file)})))
@@ -250,7 +261,9 @@
       (doseq [snippet trimmed-runtime-forbidden-requires
               :when (str/includes? content snippet)]
         (throw (ex-info
-                 "Trimmed artifact source still requires a removed runtime namespace."
+                 (clojure.core/str
+                   "Trimmed artifact source still requires a removed "
+                   "runtime namespace.")
                  {:target-dir target-dir
                   :path       (relative-path target-dir source)
                   :snippet    snippet}))))))
@@ -301,7 +314,8 @@
         (when-not (contains? runtime-native-libs platform)
           (throw (ex-info "Unsupported Datalevin runtime native platform."
                           {:native-platform platform
-                           :supported       (sort (keys runtime-native-libs))})))
+                           :supported       (sort
+                                              (keys runtime-native-libs))})))
         platform))))
 
 (defn- runtime-deps-for
@@ -417,8 +431,10 @@
                 (apply str
                        (for [exclusion exclusions]
                          (str "        <exclusion>\n"
-                              "          <groupId>" (namespace exclusion) "</groupId>\n"
-                              "          <artifactId>" (name exclusion) "</artifactId>\n"
+                              "          <groupId>" (namespace exclusion)
+                              "</groupId>\n"
+                              "          <artifactId>" (name exclusion)
+                              "</artifactId>\n"
                               "        </exclusion>\n")))
                 "      </exclusions>\n"))
          "    </dependency>\n")))
@@ -437,7 +453,9 @@
   (str "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
        "<project xmlns=\"http://maven.apache.org/POM/4.0.0\"\n"
        "         xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"\n"
-       "         xsi:schemaLocation=\"http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd\">\n"
+       (clojure.core/str
+         "         xsi:schemaLocation=\"http://maven.apache.org/POM/4.0.0 "
+         "https://maven.apache.org/xsd/maven-4.0.0.xsd\">\n")
        "  <modelVersion>4.0.0</modelVersion>\n"
        "  <groupId>" (namespace lib-sym) "</groupId>\n"
        "  <artifactId>" (name lib-sym) "</artifactId>\n"
@@ -455,7 +473,8 @@
        "  <scm>\n"
        "    <url>" (:url scm) "</url>\n"
        "    <connection>" (:connection scm) "</connection>\n"
-       "    <developerConnection>" (:developerConnection scm) "</developerConnection>\n"
+       "    <developerConnection>" (:developerConnection scm)
+       "</developerConnection>\n"
        "    <tag>" (:tag scm) "</tag>\n"
        "  </scm>\n"
        "  <developers>\n"
@@ -532,7 +551,7 @@
                        (str/starts-with? entry-name prefix))]
       (let [target-file (File. target-dir entry-name)]
         (.mkdirs (.getParentFile target-file))
-        (with-open [in (.getInputStream jar entry)
+        (with-open [in  (.getInputStream jar entry)
                     out (io/output-stream target-file)]
           (io/copy in out))))))
 
@@ -550,7 +569,8 @@
   (copy-paths-under-root! "src" target-dir runtime-source-includes)
   ;; Keep release jars free of embedded Java sources.
   (b/delete {:path (str target-dir "/java")})
-  ;; Embedded consumers do not need the CLI, pod entrypoint, or HA/server runtime.
+  ;; Embedded consumers do not need the CLI, pod entrypoint, or HA/server
+  ;; runtime.
   (delete-under-root! target-dir release-runtime-source-excludes)
   (delete-under-root! target-dir release-runtime-class-excludes)
   (assert-trimmed-artifact! target-dir))
@@ -818,9 +838,12 @@
   (when (.exists (File. jar-dir))
     (doseq [existing (file-seq (File. jar-dir))
             :when (and (.isFile ^File existing)
-                       (or (str/starts-with? (.getName ^File existing) "datalevin-java-")
-                           (str/starts-with? (.getName ^File existing) "datalevin-python-runtime-")
-                           (str/starts-with? (.getName ^File existing) "datalevin-runtime-"))
+                       (or (str/starts-with? (.getName ^File existing)
+                                             "datalevin-java-")
+                           (str/starts-with? (.getName ^File existing)
+                                             "datalevin-python-runtime-")
+                           (str/starts-with? (.getName ^File existing)
+                                             "datalevin-runtime-"))
                        (str/ends-with? (.getName ^File existing) ".jar"))]
       (b/delete {:path (.getPath ^File existing)}))))
 
@@ -903,24 +926,34 @@
                                        :name (format "datalevin-java-%s.pom"
                                                      version)}
                                       {:src  java-source-jar-file
-                                       :name (format "datalevin-java-%s-sources.jar"
-                                                     version)}
+                                       :name (format
+                                               "datalevin-java-%s-sources.jar"
+                                               version)}
                                       {:src  java-javadoc-jar-file
-                                       :name (format "datalevin-java-%s-javadoc.jar"
-                                                     version)}]}
+                                       :name (format
+                                               "datalevin-java-%s-javadoc.jar"
+                                               version)}]}
                          {:lib       java-server-lib
                           :artifacts [{:src  java-server-jar-file
-                                       :name (format "datalevin-java-server-%s.jar"
-                                                     version)}
+                                       :name (format
+                                               "datalevin-java-server-%s.jar"
+                                               version)}
                                       {:src  java-server-pom-file
-                                       :name (format "datalevin-java-server-%s.pom"
-                                                     version)}
+                                       :name (format
+                                               "datalevin-java-server-%s.pom"
+                                               version)}
                                       {:src  java-server-source-jar-file
-                                       :name (format "datalevin-java-server-%s-sources.jar"
-                                                     version)}
+                                       :name
+                                         (format (clojure.core/str
+                                                   "datalevin-java-server-%s"
+                                                   "-sources.jar")
+                                                 version)}
                                       {:src  java-server-javadoc-jar-file
-                                       :name (format "datalevin-java-server-%s-javadoc.jar"
-                                                     version)}]}]]
+                                       :name
+                                         (format (clojure.core/str
+                                                   "datalevin-java-server-%s"
+                                                   "-javadoc.jar")
+                                                 version)}]}]]
     (b/delete {:path java-central-dir})
     (let [artifact-paths (vec
                            (mapcat
@@ -929,11 +962,14 @@
                                  (.mkdirs (File. artifact-dir))
                                  (doseq [{:keys [src name]} artifacts]
                                    (b/copy-file {:src    src
-                                                 :target (str artifact-dir "/" name)}))
-                                 (mapv #(str artifact-dir "/" (:name %)) artifacts)))
+                                                 :target (str artifact-dir "/"
+                                                              name)}))
+                                 (mapv #(str artifact-dir "/" (:name %))
+                                       artifacts)))
                              artifact-groups))
           files-to-hash  (if sign?
-                           (into artifact-paths (map sign-artifact! artifact-paths))
+                           (into artifact-paths
+                                 (map sign-artifact! artifact-paths))
                            artifact-paths)]
       (doseq [artifact files-to-hash]
         (write-checksums! artifact))

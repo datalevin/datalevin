@@ -92,13 +92,13 @@
 
 (defn materialize-pattern-with-cost
   [context source pattern ^long probe-count]
-  (let [rel             (qresolve/lookup-pattern
-                          (assoc context :rels-bound-cache (volatile! {}))
-                          source pattern)
-        tuple-count     (relation-size rel)
-        lookup-cost     (estimate-link-cost probe-count tuple-count)
-        output-cost     (materialized-output-cost
-                          tuple-count (count (:attrs rel)))
+  (let [rel              (qresolve/lookup-pattern
+                           (assoc context :rels-bound-cache (volatile! {}))
+                           source pattern)
+        tuple-count      (relation-size rel)
+        lookup-cost      (estimate-link-cost probe-count tuple-count)
+        output-cost      (materialized-output-cost
+                           tuple-count (count (:attrs rel)))
         [rels join-cost] (collapse-rels-with-cost (:rels context) rel)]
     {:context (assoc context :rels rels)
      :cost    (+ (double lookup-cost) (double output-cost) (double join-cost))
@@ -211,7 +211,8 @@
   [attrs-v]
   (reduce
     (fn [^long c [_ {:keys [pred range-pred?]}]]
-      (if (and pred (not range-pred?)) (inc c) c))
+      (if (and pred
+               (not range-pred?)) (inc c) c))
     0 attrs-v))
 
 (defn final-plan-size ^long
@@ -243,10 +244,11 @@
 
 (defn top-k-enforcer-cost
   [^long rows demand]
-  (if (and (pos? rows) (seq (:ordering demand)))
+  (if (and (pos? rows)
+           (seq (:ordering demand)))
     (let [required-count (long (or (:required-count demand) rows))
-          required (max 1 required-count)
-          retained (long (max 2 (min rows required)))]
+          required       (max 1 required-count)
+          retained       (long (max 2 (min rows required)))]
       (* (double rows)
          (/ (Math/log (double retained)) (Math/log 2.0))))
     0.0))
@@ -334,12 +336,15 @@
   [^DB db ^List rows attr index]
   (let [store (.-store db)
         n     (.size rows)]
-    (or (when (and (>= n 32) (instance? Store store))
+    (or (when (and (>= n 32)
+                   (instance? Store store))
           (storage/long-key-fanout-summary store attr rows index))
-        (loop [i 0 hits 0 sum 0.0]
+        (loop [i    0
+               hits 0
+               sum  0.0]
           (if (< i n)
             (let [^objects row (.get rows i)
-                  degree (long (av-size store attr (aget row index)))]
+                  degree       (long (av-size store attr (aget row index)))]
               (recur (u/long-inc i) (if (pos? degree) (inc hits) hits)
                      (+ sum degree)))
             {:n n :sum sum :hits hits})))))
@@ -348,9 +353,9 @@
   "Floor the observed mean by the one-sided 95% Wilson upper match rate
   times the attribute-wide mean degree of a matching key."
   ^double [^long n ^long hits ^double mean ^double matching-degree]
-  (let [p (/ (double hits) n)
-        z 1.645
-        q (/ (* z z) n)
+  (let [p     (/ (double hits) n)
+        z     1.645
+        q     (/ (* z z) n)
         upper (/ (+ p (* 0.5 q)
                     (* z (Math/sqrt (/ (+ (* p (- 1.0 p)) (* 0.25 q)) n))))
                  (+ 1.0 q))]
@@ -365,40 +370,45 @@
         bound      (double bound)
         floor      (double floor)
         mean       (/ (double sum) n)
-        radius     (* bound (Math/sqrt (/ (* (- 1.0 (/ (double (dec n)) population))
-                                             (if (> population 128) (Math/log 80.0) (Math/log 40.0)))
-                                          (* 2.0 n))))
+        radius     (* bound
+                      (Math/sqrt (/ (* (- 1.0 (/ (double (dec n)) population))
+                                       (if (> population 128) (Math/log 80.0)
+                                         (Math/log 40.0)))
+                                    (* 2.0 n))))
         ratio      (max floor mean)]
     (and (>= (max floor (- mean radius)) (* 0.90 ratio))
          (<= (max floor (min bound (+ mean radius))) (* 1.10 ratio)))))
 
 (defn- bounded-fanout-summary
   [^DB db ^List rows attr index bound floor]
-  (let [store (.-store db)
-        bound (long bound)
-        size  (.size rows)
-        last-look (if (> size 128) 128 32)
-        seen  (BitSet. size)
+  (let [store       (.-store db)
+        bound       (long bound)
+        size        (.size rows)
+        last-look   (if (> size 128) 128 32)
+        seen        (BitSet. size)
         ;; Separate the target draws from the seeded source-row sampler.
         ^Random rng (if-some [seed u/*reservoir-sampling-seed*]
                       (Random. (bit-xor (long seed) 0x67cf529d))
                       (ThreadLocalRandom/current))]
-    (loop [n 0 sum 0.0]
-      (let [rank (loop [i (.nextInt rng size)]
-                   (if (.get seen i) (recur (.nextInt rng size)) i))
+    (loop [n   0
+           sum 0.0]
+      (let [rank         (loop [i (.nextInt rng size)]
+                           (if (.get seen i) (recur (.nextInt rng size)) i))
             ^objects row (.get rows rank)
-            d     (long (av-size store attr (aget row index)))
-            count' (inc n)
-            total (+ sum d)]
+            d            (long (av-size store attr (aget row index)))
+            count'       (inc n)
+            total        (+ sum d)]
         (.set seen rank)
         (cond
-          (and (<= d bound) (or (= count' 32) (= count' 128))
+          (and (<= d bound)
+               (or (= count' 32) (= count' 128))
                (stable-fanout? count' size total bound floor))
           {:n count' :sum total}
 
           ;; Finish in source order after the last look or a contradicted bound.
           (or (> d bound) (= count' last-look))
-          (loop [i (.nextClearBit seen 0) sum total]
+          (loop [i   (.nextClearBit seen 0)
+                 sum total]
             (if (< i size)
               (let [^objects t (.get rows i)]
                 (recur (.nextClearBit seen (inc i))
@@ -413,16 +423,20 @@
     (nil? floor) (count-init-follows-summary db rows attr index)
 
     ;; For a unique AV, every possible mean is already at or below the floor.
-    (and (>= (double floor) 1.0) (:db/unique ((db/-schema db) attr))) {:n 0 :sum 0.0}
+    (and (>= (double floor) 1.0)
+         (:db/unique ((db/-schema db) attr)))
+    {:n 0 :sum 0.0}
 
     :else
     (let [snapshot (db/runtime-opt db :sample-fanout-bounds)
           bound    (get (:attributes snapshot) attr)
           store    (.-store db)]
-      (if (and (integer? bound) (<= 0 bound 4)
+      (if (and (integer? bound)
+               (<= 0 bound 4)
                (or (<= (long bound) (double floor)) (> (.size rows) 32))
                (= (:max-tx snapshot) (.-max-tx db))
-               (instance? Store store) (not (db/pending-tx-cache? db))
+               (instance? Store store)
+               (not (db/pending-tx-cache? db))
                (not (lmdb/writing? (.-lmdb ^Store store))))
         (let [kv (.-lmdb ^Store store)]
           ;; A retained DB can share a live index with a newer DB. Read the

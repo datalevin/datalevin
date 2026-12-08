@@ -1,7 +1,8 @@
 (ns datalevin.query.partition-test
-  (:require [clojure.test :refer [deftest is testing]]
-            [datalevin.db]
-            [datalevin.query.plan.partition :as partition]))
+  (:require
+   [clojure.test :refer [deftest is testing]]
+   [datalevin.db]
+   [datalevin.query.plan.partition :as partition]))
 
 (deftest on-demand-ranges-preserve-multiplicity-order-and-counts
   (let [expand (fn [n] (repeat (mod n 5) n))

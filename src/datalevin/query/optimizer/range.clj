@@ -114,7 +114,8 @@
   (reduce
    (fn [vs [[cl l] [cr r] :as n]]
      (let [[[pcl pl] [pcr pr]] (peek vs)]
-       (if (and (= pr l) (not (= pcr cl :open)))
+       (if (and (= pr l)
+                (not (= pcr cl :open)))
          (conj (pop vs) [[pcl pl] [cr r]])
          (conj vs n))))
    [] (combine-ranges* ranges)))
@@ -157,7 +158,8 @@
                            (drop n to) (inc i) i)
                     (recur res (rest from) fc to (inc i) j))
                   (recur res (rest from) fc to (inc i) j)))
-              (if (and (<= ^long (range-compare fp tc) 0) (= i (+ j n)))
+              (if (and (<= ^long (range-compare fp tc) 0)
+                       (= i (+ j n)))
                 (conj res [fp tc])
                 res))))]
     (when (seq res) res)))
@@ -178,7 +180,7 @@
   [^String prefix]
   (loop [end (.length prefix)]
     (when (pos? end)
-      (let [cp (.codePointBefore prefix end)
+      (let [cp    (.codePointBefore prefix end)
             start (- end (Character/charCount cp))]
         ;; U+FFFF -> U+10000 reverses UTF-16 order. U+10FFFF has no
         ;; successor. A shorter prefix gives a safe, possibly wider bound.
@@ -220,8 +222,10 @@
         (when (and native-type
                    (every?
                      (fn [[[cl lo] [ch hi]]]
-                       (and (#{:open :closed} cl) (#{:open :closed} ch)
-                            (valid? lo) (valid? hi)))
+                       (and (#{:open :closed} cl)
+                            (#{:open :closed} ch)
+                            (valid? lo)
+                            (valid? hi)))
                      ranges))
           (let [encoded (mapv
                           (fn [interval]
@@ -235,7 +239,8 @@
             (and (every? (fn [[[cl lo] [ch hi]]]
                            (let [order (long (cmp lo hi))]
                              (or (neg? order)
-                                 (and (zero? order) (= cl ch :closed)))))
+                                 (and (zero? order)
+                                      (= cl ch :closed)))))
                          encoded)
                  (every? (fn [[[_ [ch hi]] [[cl lo] _]]]
                            (let [order (long (cmp hi lo))]
@@ -260,7 +265,8 @@
   Escapes terminate the known prefix; the original matcher interprets them."
   [m ^String pattern escape]
   (let [escape (or escape \!)]
-    (if (and (char? escape) (< (int escape) 128)
+    (if (and (char? escape)
+             (< (int escape) 128)
              (.canEncode (.newEncoder StandardCharsets/UTF_8) pattern))
       (let [end    (long
                      (reduce
@@ -323,19 +329,24 @@
         forms    (::residuals (meta old))]
     (assoc clause :pred
            (if (or (nil? old) forms)
-             (vary-meta combined assoc ::residuals (conj (or forms []) expression))
+             (vary-meta combined assoc ::residuals
+                        (conj (or forms []) expression))
              combined))))
 
 (defn numeric-interval?
   "A bounded native range whose decoded values use the same numeric ordering."
   [value-type ranges]
-  (when (and (vector? ranges) (= 1 (count ranges)) (= 2 (count (first ranges))))
+  (when (and (vector? ranges)
+             (= 1 (count ranges))
+             (= 2 (count (first ranges))))
     (let [endpoint? (case value-type
                       :db.type/long #(instance? Long %)
-                      :db.type/double #(and (instance? Double %) (Double/isFinite (double %)))
+                      :db.type/double #(and (instance? Double %)
+                                            (Double/isFinite (double %)))
                       nil)]
       (and endpoint?
-           (every? (fn [[edge value]] (and (#{:open :closed} edge) (endpoint? value)))
+           (every? (fn [[edge value]] (and (#{:open :closed} edge)
+                                           (endpoint? value)))
                    (first ranges))))))
 
 (defn exact-inequality-range?
@@ -355,13 +366,16 @@
   [helpers m pred [input pattern {:keys [escape]}] v not?]
   ;; Validate constant patterns before choosing a range. An empty scan may
   ;; never invoke the residual matcher that would otherwise reject them.
-  (when (and (= input v) (string? pattern))
+  (when (and (= input v)
+             (string? pattern))
     (LikeFSM/isValid ^String pattern (char (or escape \!))))
   (let [m' (push-residual m pred (activate-var-pred helpers v pred))]
     ;; A literal prefix is only a superset of LIKE matches. Complementing
     ;; it for NOT LIKE would discard valid rows before the predicate runs.
     ;; Keep negation as a residual filter, including alongside other ranges.
-    (if (and (not not?) (= input v) (string? pattern))
+    (if (and (not not?)
+             (= input v)
+             (string? pattern))
       (like-convert-range m' pattern escape)
       m')))
 
@@ -419,7 +433,8 @@
 
 (defn- in-convert-range
   [m [_ coll] not?]
-  (assert (and (coll? coll) (not (map? coll)))
+  (assert (and (coll? coll)
+               (not (map? coll)))
           "function `in` expects a collection")
   (apply add-range m
          (let [ranges (map (fn [v] [[:closed v] [:closed v]]) (sort coll))]
@@ -454,7 +469,8 @@
   "If pred is an (and ...) form where every arg is a predicate list,
   return a flat seq of those predicate lists; otherwise nil."
   [pred]
-  (when (and (list? pred) (= 'and (first pred)))
+  (when (and (list? pred)
+             (= 'and (first pred)))
     (let [args (rest pred)]
       (when (every? list? args)
         (mapcat (fn [arg]
@@ -468,9 +484,11 @@
       (case op
         = (when (= 2 (count args))
             (let [[left right] args
-                  value (cond (= left v) right (= right v) left)]
-              (when (and (some? value) (not (shape/free-var? value))
-                         (not (coll? value)) (not (source-form? value)))
+                  value        (cond (= left v) right (= right v) left)]
+              (when (and (some? value)
+                         (not (shape/free-var? value))
+                         (not (coll? value))
+                         (not (source-form? value)))
                 [value])))
         or (when (seq args)
              (let [values (mapv #(equality-union-values % v) args)]
@@ -481,8 +499,10 @@
   [value-type value]
   (case value-type
     (:db.type/long :db.type/ref) (int? value)
-    :db.type/string (and (string? value) (inline-string-bound? value))
-    :db.type/keyword (and (keyword? value) (inline-string-bound? (str value)))
+    :db.type/string (and (string? value)
+                         (inline-string-bound? value))
+    :db.type/keyword (and (keyword? value)
+                          (inline-string-bound? (str value)))
     :db.type/boolean (boolean? value)
     :db.type/uuid (uuid? value)
     :db.type/instant (= java.util.Date (class value))
@@ -504,23 +524,28 @@
   ;; NUL suffixes can sort before the bare prefix in the AVE encoding.
   ;; Widen the lower end and let the residual check the decoded string.
   (let [last-index (dec (.length prefix))
-        lower (str (.substring prefix 0 last-index)
-                   (char (dec (int (.charAt prefix last-index)))))]
+        lower      (str (.substring prefix 0 last-index)
+                        (char (dec (int (.charAt prefix last-index)))))]
     [[:open lower] [:open (prefix-successor prefix)]]))
 
 (defn- like-union-ranges
   "An OR can restrict a string scan only if every arm supplies a bound."
   [helpers source m arms v]
-  (when (and (seq arms) (:attr-value-type helpers)
-             (#{:string :db.type/string} ((:attr-value-type helpers) source (:attr m))))
+  (when (and (seq arms)
+             (:attr-value-type helpers)
+             (#{:string :db.type/string} ((:attr-value-type helpers)
+                                           source (:attr m))))
     (let [ranges
           (mapv (fn [arm]
-                  (when (and (seq? arm) (= 3 (count arm))
-                             (= 'like (first arm)) (= v (second arm))
+                  (when (and (seq? arm)
+                             (= 3 (count arm))
+                             (= 'like (first arm))
+                             (= v (second arm))
                              (string? (nth arm 2)))
                     (let [pattern (nth arm 2)
-                          prefix (re-find #"^[^%_!]+" pattern)]
-                      (when (and prefix (inline-string-bound? prefix)
+                          prefix  (re-find #"^[^%_!]+" pattern)]
+                      (when (and prefix
+                                 (inline-string-bound? prefix)
                                  (every? #(<= 32 (int %) 126) prefix))
                         (LikeFSM/isValid ^String pattern \!)
                         (guarded-prefix-range prefix)))))
@@ -561,7 +586,7 @@
 
 (defn- add-pred-clause
   [graph helpers paths clause v]
-  (let [pred (first clause)
+  (let [pred  (first clause)
         preds (or (split-and-clauses pred) [pred])]
     (update-sites graph paths
                   (fn [source m]
@@ -578,8 +603,8 @@
       (case op
         = (when (= 2 (count args))
             (let [[left right] args
-                  [v value] (if (shape/binding-var? left)
-                              [left right] [right left])]
+                  [v value]    (if (shape/binding-var? left)
+                                 [left right] [right left])]
               (when (and (shape/binding-var? v)
                          (not (shape/free-var? value))
                          (not (coll? value))
@@ -604,27 +629,32 @@
 (defn- interval-arm
   "Recognize a bounded numeric interval conjoined with literal tests."
   [branch]
-  (when (and (list? branch) (= 'and (first branch)))
+  (when (and (list? branch)
+             (= 'and (first branch)))
     (let [bounds
           (reduce
             (fn [acc term]
               (let [[op v x] (when (list? term) term)]
-                (if (and (shape/binding-var? v) (= 3 (count term)))
+                (if (and (shape/binding-var? v)
+                         (= 3 (count term)))
                   (case op
                     (>= <=) (if (or (int? x)
-                                    (and (double? x) (Double/isFinite x)))
+                                    (and (double? x)
+                                         (Double/isFinite x)))
                               (update-in acc [v op] (fnil conj []) x)
                               (reduced nil))
                     = (if (or (string? x) (keyword? x) (number? x)) acc
                           (reduced nil))
-                    in (if (and (vector? x) (every? string? x)) acc
+                    in (if (and (vector? x)
+                                (every? string? x)) acc
                            (reduced nil))
                     (reduced nil))
                   (reduced nil))))
             {} (rest branch))]
       (when (= 1 (count bounds))
         (let [[v {lo '>= hi '<=}] (first bounds)]
-          (when (and (seq lo) (seq hi))
+          (when (and (seq lo)
+                     (seq hi))
             [v (apply max lo) (apply min hi)
              (set (map class (concat lo hi)))]))))))
 
@@ -632,9 +662,12 @@
   "Return a necessary scan bound shared by all arms of a correlated OR.
   Keep the original predicate to check gaps and each arm's other tests."
   [form]
-  (when (and (list? form) (= 'or (first form)) (next (next form)))
+  (when (and (list? form)
+             (= 'or (first form))
+             (next (next form)))
     (let [arms (mapv interval-arm (rest form))]
-      (when (and (every? some? arms) (apply = (map first arms)))
+      (when (and (every? some? arms)
+                 (apply = (map first arms)))
         (let [types (reduce into #{} (map peek arms))
               v     (ffirst arms)
               lo    (apply min (map second arms))
@@ -682,16 +715,24 @@
   "Recognize a prefix that is total on strings. Plain subs can throw on short
   inputs and must not acquire a range that hides that exception."
   [form]
-  (when (and (vector? form) (= 2 (count form)))
+  (when (and (vector? form)
+             (= 2 (count form)))
     (let [[call output] form]
-      (when (and (list? call) (= 'subs (first call)) (= 4 (count call))
+      (when (and (list? call)
+                 (= 'subs (first call))
+                 (= 4 (count call))
                  (shape/binding-var? output))
         (let [[_ input start end] call]
-          (when (and (= start 0) (shape/binding-var? input)
-                     (list? end) (= 'min (first end)) (= 3 (count end)))
-            (let [[_ a b] end
+          (when (and (= start 0)
+                     (shape/binding-var? input)
+                     (list? end)
+                     (= 'min (first end))
+                     (= 3 (count end)))
+            (let [[_ a b]    end
                   [n length] (if (int? a) [a b] [b a])]
-              (when (and (int? n) (<= 0 (long n)) (= length (list 'count input)))
+              (when (and (int? n)
+                         (<= 0 (long n))
+                         (= length (list 'count input)))
                 {:input input :output output :length n}))))))))
 
 (def ^:private ^:const max-prefix-alternatives 64)
@@ -701,7 +742,8 @@
   a conjunct can supply a restriction while other conjuncts remain residual."
   ([form var] (string-domain form var false))
   ([form var complete?]
-   (let [bounded #(when (and (some? %) (<= (count %) max-prefix-alternatives))
+   (let [bounded #(when (and (some? %)
+                             (<= (count %) max-prefix-alternatives))
                     %)]
      (when (list? form)
        (let [[op & args] form]
@@ -709,10 +751,14 @@
            =   (when (= 2 (count args))
                  (let [[a b] args]
                    (cond
-                     (and (= a var) (string? b)) #{b}
-                     (and (= b var) (string? a)) #{a})))
-           in  (when (and (= 2 (count args)) (= var (first args))
-                          (coll? (second args)) (not (map? (second args)))
+                     (and (= a var)
+                          (string? b)) #{b}
+                     (and (= b var)
+                          (string? a)) #{a})))
+           in  (when (and (= 2 (count args))
+                          (= var (first args))
+                          (coll? (second args))
+                          (not (map? (second args)))
                           (or (not complete?)
                               (vector? (second args)) (set? (second args)))
                           (<= (count (second args)) max-prefix-alternatives)
@@ -724,7 +770,8 @@
                    (when-let [known (seq (keep identity domains))]
                      (reduce set/intersection known))))
            or  (let [domains (mapv #(string-domain % var complete?) args)]
-                 (when (and (seq domains) (every? some? domains))
+                 (when (and (seq domains)
+                            (every? some? domains))
                    (bounded (reduce set/union domains))))
            nil))))))
 
@@ -755,11 +802,11 @@
 (defn- ascii-prefix-domain?
   [^long length values]
   (and (pos? length)
-         (every? (fn [^String value]
-                   (and (<= (.length value) length)
-                        (inline-string-bound? value)
-                        (every? #(<= 32 (int %) 126) value)))
-                 values)))
+       (every? (fn [^String value]
+                 (and (<= (.length value) length)
+                      (inline-string-bound? value)
+                      (every? #(<= 32 (int %) 126) value)))
+               values)))
 
 (defn- exact-prefix-predicate?
   [form output length]
@@ -781,7 +828,7 @@
 (defn- prefix-domain-predicate
   [^long length values]
   (let [prefixes (vec (sort values))
-        n (count prefixes)]
+        n        (count prefixes)]
     (qpred/shareable-predicate
       (fn [^String value]
         (loop [i 0]
@@ -823,13 +870,16 @@
   that do not mention its output. Keep scoped negation dependencies intact,
   and never move a binding that also filters an already-bound output."
   [clauses proven initial-bound]
-  (loop [todo (seq clauses) bound initial-bound result []]
+  (loop [todo   (seq clauses)
+         bound  initial-bound
+         result []]
     (if-let [clause (first todo)]
       (let [{:keys [input output]}
             (when (contains? proven clause)
               (total-prefix-expression clause))
             [filters tail]
-            (when (and input (contains? bound input)
+            (when (and input
+                       (contains? bound input)
                        (not (contains? bound output)))
               (split-with #(and (seq? %) (#{'not 'not-join} (first %))
                                 (not (contains? (shape/collect-vars %) output)))
@@ -871,7 +921,8 @@
                         (update context :graph update-sites (get @sites input)
                                 (fn [source m]
                                   (if (#{:string :db.type/string}
-                                       (when-let [value-type (:attr-value-type helpers)]
+                                       (when-let [value-type (:attr-value-type
+                                                               helpers)]
                                          (value-type source (:attr m))))
                                     (do
                                       (vreset! restricted? true)
@@ -879,7 +930,8 @@
                                         (assoc m :range :empty-range)
                                         (cond-> (apply add-range m ranges)
                                           guard (push-residual
-                                                  [::prefix-domain length values]
+                                                  [::prefix-domain length
+                                                   values]
                                                   guard))))
                                     m)))]
                     (if @restricted?
@@ -898,7 +950,8 @@
         context (pushdown-prefix-expressions context helpers sites)]
     (u/reduce-indexed
       (fn [c where i]
-        (if (and (instance? Predicate where) (not (source-form? (:args where))))
+        (if (and (instance? Predicate where)
+                 (not (source-form? (:args where))))
           (let [vars   (shape/collect-vars (:args where))
                 clause (nth (:qorig-where parsed-q) i)]
             (case (count vars)

@@ -139,8 +139,10 @@
 (defn- write-error-response
   [message err-data]
   (cond-> {:status (cond
-                     (= :ha/write-indeterminate (:error err-data)) :indeterminate
-                     (expected-write-failure-data? message err-data false) :rejected
+                     (= :ha/write-indeterminate (:error err-data))
+                     :indeterminate
+                     (expected-write-failure-data? message err-data false)
+                     :rejected
                      :else :error)
            :message message}
     (map? err-data)
@@ -158,7 +160,8 @@
         message  (or (ex-message e)
                      (.getName (class e)))]
     (cond-> {:status (cond
-                       (= :ha/write-indeterminate (:error err-data)) :indeterminate
+                       (= :ha/write-indeterminate (:error err-data))
+                       :indeterminate
                        (expected-write-failure-data?
                            message
                            err-data
@@ -280,11 +283,11 @@
       test
       schema
       (fn [conn]
-        (let [rows (->> (d/q survivor-query @conn probe-id)
-                        (mapv (fn [[id logical-node value]]
-                                {:id id
-                                 :node logical-node
-                                 :value (long value)})))
+        (let [rows  (->> (d/q survivor-query @conn probe-id)
+                         (mapv (fn [[id logical-node value]]
+                                 {:id id
+                                  :node logical-node
+                                  :value (long value)})))
               nodes (->> rows
                          (map :node)
                          distinct
@@ -301,11 +304,11 @@
 
 (defn- probe-snapshot
   [test]
-  (let [cluster-id  (:datalevin/cluster-id test)
-        nodes       (->> (:nodes test) sort vec)
-        probe-id    (str (UUID/randomUUID))
-        writes      (write-snapshot test probe-id nodes)
-        survivors   (survivor-snapshot test probe-id)
+  (let [cluster-id    (:datalevin/cluster-id test)
+        nodes         (->> (:nodes test) sort vec)
+        probe-id      (str (UUID/randomUUID))
+        writes        (write-snapshot test probe-id nodes)
+        survivors     (survivor-snapshot test probe-id)
         authoritative (local/maybe-wait-for-single-leader
                         cluster-id
                         leader-wait-timeout-ms)]
@@ -382,100 +385,108 @@
   []
   (reify checker/Checker
     (check [_ _test history _opts]
-      (let [probes              (->> history
-                                     (filter (fn [{:keys [type f value]}]
-                                               (and (= :ok type)
-                                                    (= :probe f)
-                                                    (map? value))))
-                                     (map :value)
-                                     vec)
-            admitted-snapshots  (mapv (fn [snapshot]
-                                        {:snapshot snapshot
-                                         :admitted (admitted-nodes snapshot)})
-                                      probes)
-            split-brain         (->> admitted-snapshots
-                                     (filter (fn [{:keys [admitted]}]
-                                               (> (count admitted) 1)))
-                                     vec)
-            unexpected-errors   (->> probes
-                                     (mapcat probe-errors)
-                                     vec)
-            single-leader-count (count (filter (fn [{:keys [admitted]}]
-                                                 (= 1 (count admitted)))
-                                               admitted-snapshots))
-            zero-leader-count   (count (filter (fn [{:keys [admitted]}]
-                                                 (zero? (count admitted)))
-                                               admitted-snapshots))
-            leader-mismatches   (->> admitted-snapshots
-                                     (keep (fn [{:keys [snapshot admitted]}]
-                                             (let [authoritative
-                                                   (:authoritative-leader
-                                                     snapshot)]
-                                               (when (and (= 1 (count admitted))
-                                                          authoritative
-                                                          (not= authoritative
-                                                                (first admitted)))
-                                                 {:authoritative-leader
-                                                  authoritative
-                                                  :admitted (first admitted)
-                                                  :snapshot snapshot}))))
-                                     vec)
-            write-snapshots     (mapv (fn [snapshot]
-                                        {:snapshot snapshot
-                                         :written (write-result-nodes snapshot
-                                                                     :written)
-                                         :survivors (survivor-nodes snapshot)})
-                                      probes)
-            write-split-brain   (->> write-snapshots
-                                     (filter (fn [{:keys [written]}]
-                                               (> (count written) 1)))
-                                     vec)
+      (let [probes               (->> history
+                                      (filter (fn [{:keys [type f value]}]
+                                                (and (= :ok type)
+                                                     (= :probe f)
+                                                     (map? value))))
+                                      (map :value)
+                                      vec)
+            admitted-snapshots   (mapv (fn [snapshot]
+                                         {:snapshot snapshot
+                                          :admitted (admitted-nodes snapshot)})
+                                       probes)
+            split-brain          (->> admitted-snapshots
+                                      (filter (fn [{:keys [admitted]}]
+                                                (> (count admitted) 1)))
+                                      vec)
+            unexpected-errors    (->> probes
+                                      (mapcat probe-errors)
+                                      vec)
+            single-leader-count  (count (filter (fn [{:keys [admitted]}]
+                                                  (= 1 (count admitted)))
+                                                admitted-snapshots))
+            zero-leader-count    (count (filter (fn [{:keys [admitted]}]
+                                                  (zero? (count admitted)))
+                                                admitted-snapshots))
+            leader-mismatches
+            (->> admitted-snapshots
+                 (keep (fn [{:keys [snapshot admitted]}]
+                         (let [authoritative
+                               (:authoritative-leader
+                                 snapshot)]
+                           (when (and (= 1 (count admitted))
+                                      authoritative
+                                      (not= authoritative
+                                            (first
+                                              admitted)))
+                             {:authoritative-leader
+                              authoritative
+                              :admitted (first admitted)
+                              :snapshot snapshot}))))
+                 vec)
+            write-snapshots      (mapv (fn [snapshot]
+                                         {:snapshot snapshot
+                                          :written (write-result-nodes snapshot
+                                                                      :written)
+                                          :survivors (survivor-nodes snapshot)})
+                                       probes)
+            write-split-brain    (->> write-snapshots
+                                      (filter (fn [{:keys [written]}]
+                                                (> (count written) 1)))
+                                      vec)
             survivor-split-brain (->> write-snapshots
                                       (filter (fn [{:keys [survivors]}]
                                                 (> (count survivors) 1)))
                                       vec)
-            lost-writes         (->> probes
-                                     (keep (fn [snapshot]
-                                             (when-let [lost
-                                                        (seq
-                                                          (lost-acknowledged-writes
-                                                            snapshot))]
-                                               {:probe-id (:probe-id snapshot)
-                                                :lost (vec lost)
-                                                :written (write-result-nodes
-                                                           snapshot
-                                                           :written)
-                                                :survivors (survivor-nodes
-                                                             snapshot)})))
-                                     vec)
-            unexpected-write-errors (->> probes
-                                         (mapcat #(write-results % :error))
-                                         vec)
+            lost-writes          (->> probes
+                                      (keep (fn [snapshot]
+                                              (when-let
+                                                [lost
+                                                 (seq
+                                                   (lost-acknowledged-writes
+                                                     snapshot))]
+                                                {:probe-id (:probe-id snapshot)
+                                                 :lost (vec lost)
+                                                 :written
+                                                 (write-result-nodes
+                                                   snapshot
+                                                   :written)
+
+                                                 :survivors
+                                                 (survivor-nodes
+                                                   snapshot)})))
+                                      vec)
+            unexpected-write-errors
+            (->> probes
+                 (mapcat #(write-results % :error))
+                 vec)
             indeterminate-writes (->> probes
                                       (mapcat #(write-results % :indeterminate))
                                       vec)
-            single-writer-count (count (filter (fn [{:keys [written]}]
-                                                 (= 1 (count written)))
-                                               write-snapshots))
-            single-survivor-count (count (filter (fn [{:keys [survivors]}]
-                                                   (= 1 (count survivors)))
-                                                 write-snapshots))
+            single-writer-count  (count (filter (fn [{:keys [written]}]
+                                                  (= 1 (count written)))
+                                                write-snapshots))
+            single-survivor-count
+            (count (filter (fn [{:keys [survivors]}]
+                             (= 1 (count survivors)))
+                           write-snapshots))
             write-survivor-verified-count
             (count (filter (fn [{:keys [written survivors]}]
                              (and (= 1 (count written))
                                   (= written survivors)))
                            write-snapshots))
-            failed? (or (seq split-brain)
-                        (seq unexpected-errors)
-                        (seq leader-mismatches)
-                        (seq write-split-brain)
-                        (seq survivor-split-brain)
-                        (seq lost-writes)
-                        (seq unexpected-write-errors))
-            valid? (cond
-                     failed? false
-                     (pos? write-survivor-verified-count) true
-                     :else :unknown)]
+            failed?              (or (seq split-brain)
+                                     (seq unexpected-errors)
+                                     (seq leader-mismatches)
+                                     (seq write-split-brain)
+                                     (seq survivor-split-brain)
+                                     (seq lost-writes)
+                                     (seq unexpected-write-errors))
+            valid?               (cond
+                                   failed? false
+                                   (pos? write-survivor-verified-count) true
+                                   :else :unknown)]
         {:valid? valid?
          :probe-count (count probes)
          :single-leader-count single-leader-count

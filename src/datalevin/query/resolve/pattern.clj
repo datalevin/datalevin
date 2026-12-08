@@ -8,7 +8,8 @@
 ;; You must not remove this notice, or any other, from this software.
 ;;
 (ns ^:no-doc datalevin.query.resolve.pattern
-  "Indexed and collection pattern lookup, bounded probes, and presence filtering."
+  "Indexed and collection pattern lookup, bounded probes, and presence
+  filtering."
   (:refer-clojure :exclude [assoc])
   (:require
    [datalevin.constants :as c]
@@ -155,11 +156,11 @@
    Large value-producing batches use one merged EAV scan. Wildcard values use
    existence probes and emit one tuple per entity."
   [db pattern entity-pairs v-is-var?]
-  (let [[_ a v]          pattern
-        a'               (if (keyword? a) a nil)
-        v'               (if (or (shape/free-var? v) (= v '_)) nil v)
-        existence-only?  (or (= v '_) (shape/placeholder? v))
-        acc              (FastList.)]
+  (let [[_ a v]         pattern
+        a'              (if (keyword? a) a nil)
+        v'              (if (or (shape/free-var? v) (= v '_)) nil v)
+        existence-only? (or (= v '_) (shape/placeholder? v))
+        acc             (FastList.)]
     (cond
       existence-only?
       (let [input (FastList. (count entity-pairs))]
@@ -216,7 +217,8 @@
   (cond
     ;; Generic storage retains boxed integer widths in separate encoded keys.
     ;; Enumerate their finite representations instead of scanning the attribute.
-    (and (keyword? a) (int? v)
+    (and (keyword? a)
+         (int? v)
          (= :data (index/value-type (get (db/-schema database) a))))
     (distinct (mapcat #(db/-search database (assoc pattern 2 %))
                      (integer-representations v)))
@@ -224,7 +226,9 @@
     (scan/content-scan? (index/value-type (get (db/-schema database) a)) v)
     (db/-search database (assoc pattern 2 nil))
 
-    (and (nil? e) a (some? v))
+    (and (nil? e)
+         a
+         (some? v))
     (do
       (vld/validate-indexed-attr (db/-schema database) a)
       ;; AV entity probes echo the requested value. Decode the candidate range
@@ -248,17 +252,18 @@
    More efficient than full table scan when value is bound to multiple values.
    Returns tuples in format [e v] or [e] depending on pattern."
   [db pattern value-set e-is-var?]
-  (let [[_ a _]   pattern
+  (let [[_ a _]    pattern
         value-type (get-in (db/-schema db) [a :db/valueType])
-        ref-attr? (identical? :db.type/ref value-type)
-        native?   (not (db/pending-tx-cache? db))
-        acc       (FastList.)]
+        ref-attr?  (identical? :db.type/ref value-type)
+        native?    (not (db/pending-tx-cache? db))
+        acc        (FastList.)]
     (doseq [v value-set]
       (when-some [v' (if (and ref-attr?
                               (or (shape/lookup-ref? v) (keyword? v)))
                        (db/entid db v)
                        v)]
-        (if (and native? (exact-index-key? value-type v'))
+        (if (and native?
+                 (exact-index-key? value-type v'))
           (let [^List tuples (db/-search-tuples db [nil a v'])]
             (dotimes [i (.size tuples)]
               (.add acc (object-array
@@ -272,7 +277,8 @@
 
 (defn- resolve-value-pairs
   [db attr values]
-  (let [ref-attr? (and (keyword? attr) (db/ref? db attr))]
+  (let [ref-attr? (and (keyword? attr)
+                       (db/ref? db attr))]
     (keep (fn [value]
             (if ref-attr?
               (when-some [resolved (if (or (shape/lookup-ref? value)
@@ -357,7 +363,7 @@
   predicate in the EAV read. This avoids the exact per-entity fan-out probes
   used to choose among the fully generic bounded-both alternatives."
   [db pattern entity-values value-values]
-  (let [[_ attr _]  pattern
+  (let [[_ attr _]   pattern
         entity-pairs (vec (resolve-entity-pairs db entity-values))
         value-pairs  (vec (resolve-value-pairs db attr value-values))
         values       (pairs-by-resolved value-pairs)
@@ -374,8 +380,8 @@
                      db input 1 [[attr {:skip? false :pred pred}]])]
           (dotimes [i (.size matches)]
             (let [^objects tuple (.get matches i)
-                  entity        (aget tuple 0)
-                  value         (aget tuple 2)]
+                  entity         (aget tuple 0)
+                  value          (aget tuple 2)]
               (doseq [original (get values value)]
                 (.add acc (object-array [entity original])))))))
       (doseq [[entity eid] entity-pairs]
@@ -391,7 +397,7 @@
    only the cheaper indexed side (or one full scan). Unlike a generic lookup
    followed by two hash joins, non-matching tuples are never materialized."
   [db pattern entity-values value-values]
-  (let [[_ attr _]  pattern
+  (let [[_ attr _]   pattern
         entity-pairs (vec (resolve-entity-pairs db entity-values))
         value-pairs  (vec (resolve-value-pairs db attr value-values))
         entities     (pairs-by-resolved entity-pairs)
@@ -405,17 +411,18 @@
                    db (pair-input-list entity-pairs) 0
                    [[attr {:skip? false}]])]
         (dotimes [i (.size tuples)]
-          (let [^objects tuple (.get tuples i)
+          (let [^objects tuple   (.get tuples i)
                 entity-originals (get entities (aget tuple 0))
                 value-originals  (get values (aget tuple 1))]
-            (when (and entity-originals value-originals)
+            (when (and entity-originals
+                       value-originals)
               (add-bounded-match! acc entity-originals value-originals)))))
 
       :value
       (when-let [^List tuples
                  (lookup-pattern-multi-value db pattern value-values true)]
         (dotimes [i (.size tuples)]
-          (let [^objects tuple (.get tuples i)
+          (let [^objects tuple   (.get tuples i)
                 entity-originals (get entities (aget tuple 0))]
             (when entity-originals
               (add-bounded-match! acc entity-originals [(aget tuple 1)])))))
@@ -423,10 +430,11 @@
       :full
       (when-let [^List tuples (db/-search-tuples db [nil attr nil])]
         (dotimes [i (.size tuples)]
-          (let [^objects tuple (.get tuples i)
+          (let [^objects tuple   (.get tuples i)
                 entity-originals (get entities (aget tuple 0))
                 value-originals  (get values (aget tuple 1))]
-            (when (and entity-originals value-originals)
+            (when (and entity-originals
+                       value-originals)
               (add-bounded-match! acc entity-originals value-originals))))))
     acc))
 
@@ -473,7 +481,8 @@
                (get-in (db/-schema database) [attr :db/valueType])
                resolved-value))
         rows                    (FastList.)]
-    (if (and entity-values (keyword? attr)
+    (if (and entity-values
+             (keyword? attr)
              (not (db/pending-tx-cache? database)))
       ;; A scalar value is a one-element domain. Retain the bounded-side cost
       ;; choice instead of issuing one EAV probe for every input entity.
@@ -506,39 +515,42 @@
 
 (defn lookup-pattern-db
   [context db pattern]
-  (let [[e a v]        pattern
-        search-pattern (delay
-                         (->> pattern
-                              (substitute-constants context)
-                              (resolve-pattern-lookup-refs db)
-                              (mapv #(if (or (shape/free-var? %) (= % '_))
-                                       nil
-                                       %))))
-        bound-value    (when (shape/binding-var? v)
-                         (substitute-constant context v))
-        scan-count     (delay (long (db/-count db @search-pattern)))
-        entity-values  (when (and (shape/binding-var? e) (keyword? a))
-                         (bound-values context e))
-        value-values   (when (and (shape/binding-var? e)
-                                  (shape/binding-var? v)
-                                  (not= e v)
-                                  (keyword? a))
-                         (bound-values context v))
-        unindexed?     (get-in (db/-schema db) [a :db/noindex])
+  (let [[e a v]           pattern
+        search-pattern    (delay
+                            (->> pattern
+                                 (substitute-constants context)
+                                 (resolve-pattern-lookup-refs db)
+                                 (mapv #(if (or (shape/free-var? %) (= % '_))
+                                          nil
+                                          %))))
+        bound-value       (when (shape/binding-var? v)
+                            (substitute-constant context v))
+        scan-count        (delay (long (db/-count db @search-pattern)))
+        entity-values     (when (and (shape/binding-var? e)
+                                     (keyword? a))
+                            (bound-values context e))
+        value-values      (when (and (shape/binding-var? e)
+                                     (shape/binding-var? v)
+                                     (not= e v)
+                                     (keyword? a))
+                            (bound-values context v))
+        unindexed?        (get-in (db/-schema db) [a :db/noindex])
 
         ;; An unindexed attribute is readable only from an EAV-bound entity.
         ;; Validate bound attribute variables too, before a generic wildcard
         ;; lookup could turn them into an unrestricted scan.
-        _ (when (and (nil? entity-values)
-                     (nil? (first @search-pattern)))
-            (if (shape/binding-var? a)
-              (when-let [rel (rel-with-attr context a)]
-                (doseq [tuple (:tuples rel)]
-                  (vld/validate-indexed-attr
-                    (db/-schema db) (nth tuple ((:attrs rel) a)))))
-              (vld/validate-indexed-attr (db/-schema db) a)))
+        _
+        (when (and (nil? entity-values)
+                   (nil? (first @search-pattern)))
+          (if (shape/binding-var? a)
+            (when-let [rel (rel-with-attr context a)]
+              (doseq [tuple (:tuples rel)]
+                (vld/validate-indexed-attr
+                  (db/-schema db) (nth tuple ((:attrs rel) a)))))
+            (vld/validate-indexed-attr (db/-schema db) a)))
 
-        use-bounded-both? (and entity-values value-values)
+        use-bounded-both? (and entity-values
+                               value-values)
         use-entity-multi? (and (not use-bounded-both?)
                                entity-values
                                (or unindexed?
@@ -574,7 +586,8 @@
                                       (shape/free-var? v-resolved)
                                       (= v-resolved '_))
                                   (not (shape/placeholder? v-resolved)))
-            attrs            (if (and (shape/binding-var? v) (not= v e))
+            attrs            (if (and (shape/binding-var? v)
+                                      (not= v e))
                                {e 0, v 1}
                                {e 0})]
         (r/relation! attrs

@@ -9,14 +9,16 @@
 ;;
 (ns ^:no-doc datalevin.storage.entity
   "Scalar entity projections from EAV under a shared cursor and snapshot."
-  (:require [datalevin.bits :as b]
-            [datalevin.constants :as c]
-            [datalevin.custom-datalog :as cd]
-            [datalevin.index :as idx]
-            [datalevin.lmdb :as l]
-            [datalevin.scan :as scan]
-            [datalevin.timeout :as timeout])
-  (:import [java.lang AutoCloseable]))
+  (:require
+   [datalevin.bits :as b]
+   [datalevin.constants :as c]
+   [datalevin.custom-datalog :as cd]
+   [datalevin.index :as idx]
+   [datalevin.lmdb :as l]
+   [datalevin.scan :as scan]
+   [datalevin.timeout :as timeout])
+  (:import
+   [java.lang AutoCloseable]))
 
 (defn- projected-entity
   [lmdb iter eid ^objects names ^longs aids id? decode deadline]
@@ -24,22 +26,27 @@
   (when-some [eid eid]
     (let [n (alength names)
           result
-          (loop [index 0
-                 next? (and (pos? n) (l/seek-key iter eid :id))
+          (loop [index  0
+                 next?  (and (pos? n)
+                             (l/seek-key iter eid :id))
                  entity (transient (if id? {:db/id eid} {}))]
-            (if (and next? (< index n))
+            (if (and next?
+                     (< index n))
               (let [buffer (l/next-val iter)
-                    aid (b/avg->aid buffer)
-                    index (long (loop [j (long index)]
-                                  (if (and (< j n) (< (aget aids j) aid))
-                                    (recur (inc j)) j)))
-                    match? (and (< index n) (= aid (aget aids index)))
+                    aid    (b/avg->aid buffer)
+                    index  (long (loop [j (long index)]
+                                   (if (and (< j n)
+                                            (< (aget aids j) aid))
+                                     (recur (inc j)) j)))
+                    match? (and (< index n)
+                                (= aid (aget aids index)))
                     entity (if match?
                              (assoc! entity (aget names index)
                                      (decode lmdb buffer))
                              entity)
-                    index (if match? (inc index) index)]
-                (recur index (and (< index n) (l/has-next-val iter)) entity))
+                    index  (if match? (inc index) index)]
+                (recur index (and (< index n)
+                                  (l/has-next-val iter)) entity))
               (not-empty (persistent! entity))))]
       (timeout/assert-time-left deadline)
       result)))
@@ -57,7 +64,8 @@
          (scan/scan lmdb c/eav
            (with-open [^AutoCloseable iter
                        (l/val-iterator (l/iterate-list-val-full dbi rtx cur))]
-             (mapv #(projected-entity lmdb iter % names aids id? decode deadline)
+             (mapv #(projected-entity lmdb iter % names aids id? decode
+                                      deadline)
                    ids))
            (throw e))))
      [])))

@@ -43,7 +43,8 @@
 
 (defn known-ha-db-endpoints
   [client db-name]
-  (when (and client (string? db-name))
+  (when (and client
+             (string? db-name))
     (when-let [^ConcurrentHashMap cache (.get ha-known-db-endpoints client)]
       (let [endpoints (->> (.get cache db-name)
                            (keep (fn [endpoint]
@@ -57,14 +58,16 @@
 
 (defn cache-known-ha-db-endpoints!
   [client db-name endpoints]
-  (when (and client (string? db-name))
+  (when (and client
+             (string? db-name))
     (let [[merged _]
           (ha/collect-ha-retry-endpoints
             #{}
             (concat (or (known-ha-db-endpoints client db-name) [])
                     (or endpoints [])))]
       (if (seq merged)
-        (.put (known-ha-db-endpoint-cache client) db-name (mapv :endpoint merged))
+        (.put (known-ha-db-endpoint-cache client) db-name
+              (mapv :endpoint merged))
         (when-let [^ConcurrentHashMap cache (.get ha-known-db-endpoints client)]
           (.remove cache db-name)))))
   client)
@@ -122,7 +125,8 @@
   ;; Authentication and opening may block. Only publication shares the parent's
   ;; disconnect monitor, and must recheck its terminal state under that lock.
   (locking client
-    (let [^ConcurrentHashMap cache (retry-client-cache client check-retry-parent-open!)]
+    (let [^ConcurrentHashMap cache
+          (retry-client-cache client check-retry-parent-open!)]
       (.put cache endpoint retry-client)))
   retry-client)
 
@@ -139,21 +143,24 @@
   (when client
     (when-let [^ConcurrentHashMap cache (.get ha-retry-clients client)]
       (when-let [retry-client (.remove cache endpoint)]
-        (safe-disconnect-retry-client! retry-client disconnect-fn dispose-client!)))))
+        (safe-disconnect-retry-client! retry-client disconnect-fn
+                                       dispose-client!)))))
 
 (defn disconnect-retry-clients!
   [client disconnect-fn dispose-client!]
   (when-let [cache (.remove ha-retry-clients client)]
     (doseq [retry-client (.values ^ConcurrentHashMap cache)]
-      (safe-disconnect-retry-client! retry-client disconnect-fn dispose-client!))
+      (safe-disconnect-retry-client! retry-client disconnect-fn
+                                     dispose-client!))
     (.clear ^ConcurrentHashMap cache)))
 
 (defn prepare-retry-client
   [req retry-context host port disconnect-fn new-client-fn
    {:keys [check-retry-parent-open! recovery-state client? get-pool
-           open-database retry-client-timeout-mismatch? retry-client-disconnected?
+           open-database retry-client-timeout-mismatch?
+           retry-client-disconnected?
            dispose-client!]}]
-  (let [endpoint (ha/endpoint-key host port)
+  (let [endpoint    (ha/endpoint-key host port)
         base-client (:client retry-context)
         [closed ^ConcurrentHashMap pending]
         (when base-client (recovery-state base-client))]
@@ -175,14 +182,16 @@
                       [:cached cached]
                       (.get pending endpoint) [:wait (.get pending endpoint)]
                       :else
-                      (let [attempt (session/recovery-attempt base-client closed)]
+                      (let [attempt (session/recovery-attempt
+                                      base-client closed)]
                         (.put pending endpoint attempt)
                         [:owner attempt (when (client? base-client)
                                           (get-pool base-client))]))))
                 [:owner (session/recovery-attempt nil nil) nil])]
           (case kind
             :cached
-            {:client      (ensure-retry-client-open! value req client? open-database)
+            {:client      (ensure-retry-client-open! value req client?
+                                                     open-database)
              :cached?     true
              :endpoint    endpoint
              :base-client base-client}
@@ -208,7 +217,8 @@
                     (vreset! candidate created)
                     (cr/check! :endpoint-opening)
                     (when base-client (check-retry-parent-open! base-client))
-                    (ensure-retry-client-open! created req client? open-database)
+                    (ensure-retry-client-open! created req client?
+                                               open-database)
                     (cr/check! :endpoint-publication)
                     (when base-client
                       (locking base-client
@@ -275,7 +285,8 @@
         (catch Exception e
           (cr/failed-exchange! req)
           (when cached?
-            (evict-retry-client! base-client endpoint disconnect-fn dispose-client!))
+            (evict-retry-client! base-client endpoint disconnect-fn
+                                 dispose-client!))
           ;; Once request-fn has started, a lost reply can hide a commit. Only
           ;; reads and writes with supported deduplication may visit another
           ;; endpoint. Failures while preparing the client remain safe to retry.
@@ -283,7 +294,8 @@
           (throw e))
         (finally
           (when-not cached?
-            (safe-disconnect-retry-client! client disconnect-fn dispose-client!)))))
+            (safe-disconnect-retry-client! client disconnect-fn
+                                           dispose-client!)))))
     (catch Exception e
       (cr/rethrow-interrupted! e)
       (when (or (nv/decoding-error? e) (ha/write-indeterminate? e)) (throw e))
@@ -368,7 +380,8 @@
   "Internal retry API: send a transaction-open request, trying the preferred HA
   endpoint first and retrying eligible write rejections. Returns the result and
   records the winning endpoint. The caller must then pin the transaction to
-  `active-ha-request-client` before sending transaction data or control messages."
+  `active-ha-request-client` before sending transaction data or control
+  messages."
   [client req {:keys [client-retry-context try-preferred-ha-write-request*
                       request disconnect new-client-for-endpoint
                       retry-ha-write-request clear-preferred-ha-endpoint!]}]
@@ -401,7 +414,8 @@
            known-ha-db-endpoints retry-ha-write-request retry-ha-read-reject
            retry-ha-read-request]}]
   (let [write-route?       (or writing? (cmd/ha-write? call))
-        read-route?        (and (not writing?) (cmd/read-only? call))
+        read-route?        (and (not writing?)
+                                (cmd/read-only? call))
         read-min-tx        (when (and read-route?
                                       (integer? minimum-read-tx))
                              (long minimum-read-tx))
@@ -414,11 +428,14 @@
                              (assoc :ha-read-min-tx read-min-tx))
         db-name            (ha/request-db-name req)
         read-routing-context
-        (when (and read-route? db-name
+        (when (and read-route?
+                   db-name
                    (preferred-ha-read-endpoint client db-name))
           (client-routing-context client))
-        routing-context    (and write-route? (client-routing-context client))
-        retry-context      (and write-route? (client-retry-context client))
+        routing-context    (and write-route?
+                                (client-routing-context client))
+        retry-context      (and write-route?
+                                (client-retry-context client))
         preferred-endpoint (and write-route?
                                 (not retry-context)
                                 (read-preferred-ha-endpoint client))
@@ -447,9 +464,11 @@
       (:handled? preferred-attempt)
       (:result preferred-attempt)
 
-      (and preferred-endpoint routing-context)
+      (and preferred-endpoint
+           routing-context)
       (let [{:keys [host port]} (ha/parse-ha-endpoint preferred-endpoint)
-            outcome             (and host port
+            outcome             (and host
+                                     port
                                      (attempt-ha-endpoint-request
                                        req
                                        routing-context

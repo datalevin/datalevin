@@ -31,7 +31,8 @@
   ^long [rule-rels]
   (reduce-kv
     (fn [^long acc rname rel]
-      (if (and (symbol? rname) (magic-head? rname))
+      (if (and (symbol? rname)
+               (magic-head? rname))
         (let [^List tuples (:tuples rel)]
           (if tuples
             (+ acc (.size tuples))
@@ -42,7 +43,8 @@
 (defn- flatten-head-vars
   [head-clause]
   (let [args (rest head-clause)]
-    (if (and (seq args) (vector? (first args)))
+    (if (and (seq args)
+             (vector? (first args)))
       (concatv (first args) (rest args))
       (vec args))))
 
@@ -156,17 +158,20 @@
                        (stable-head-idxs branches stratum-set)))
       (every?
         (fn [branch]
-          (let [body-clauses (rest branch)
+          (let [body-clauses   (rest branch)
                 ;; Check if this branch has any recursive calls
                 has-recursive? (some (fn [clause]
                                       (and (sequential? clause)
-                                           (stratum-set (shape/clause-head clause))))
+                                           (stratum-set
+                                             (shape/clause-head clause))))
                                     body-clauses)]
             (if has-recursive?
               ;; Bound vars must filter a non-recursive clause as well.
               (let [non-rec-clauses (remove (fn [clause]
                                               (and (sequential? clause)
-                                                   (stratum-set (shape/clause-head clause))))
+                                                   (stratum-set
+                                                     (shape/clause-head
+                                                       clause))))
                                             body-clauses)
                     non-rec-vars    (into #{} (mapcat clause-free-vars)
                                           non-rec-clauses)
@@ -189,7 +194,8 @@
                                 (let [branches (rules rname)]
                                   (assoc m rname
                                          (if branches
-                                           (stable-head-idxs branches stratum-set)
+                                           (stable-head-idxs
+                                             branches stratum-set)
                                            #{}))))
                               {} stratum-set)]
     (letfn [(ensure-magic-heads

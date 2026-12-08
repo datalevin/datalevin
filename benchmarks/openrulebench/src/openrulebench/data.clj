@@ -2,7 +2,8 @@
   "Deterministic set-valued data generators for the portable OpenRuleBench
    tasks. Each task run is generated in Clojure and handed unchanged to its
    backend."
-  (:import [java.util Random]))
+  (:import
+   [java.util Random]))
 
 ;; =============================================================================
 ;; Random Graph Generation (OpenRuleBench style)
@@ -18,11 +19,12 @@
   (let [capacity (if acyclic?
                    (quot (* (long n) (dec (long n))) 2)
                    (* (long n) (dec (long n))))
-        _ (when (or (neg? m) (> m capacity))
-            (throw (ex-info "Requested graph does not fit its node domain"
-                            {:nodes n :edges m :capacity capacity
-                             :acyclic? acyclic?})))
-        rng (Random. seed)
+        _
+        (when (or (neg? m) (> m capacity))
+          (throw (ex-info "Requested graph does not fit its node domain"
+                          {:nodes n :edges m :capacity capacity
+                           :acyclic? acyclic?})))
+        rng      (Random. seed)
         gen-edge (if acyclic?
                    ;; For acyclic: from < to
                    (fn [] (let [a (.nextInt rng n)
@@ -70,10 +72,12 @@
    (let [{:keys [nodes edges]} (if (map? instance-key)
                                  instance-key
                                  (get tc-instances instance-key))
-         {:keys [acyclic? seed] :or {acyclic? false seed 42}} opts]
+         {:keys [acyclic? seed] :or {acyclic? false seed 42}}
+         opts]
      (when (nil? nodes)
        (throw (ex-info (str "Unknown instance: " instance-key)
-                       {:instance instance-key :available (keys tc-instances)})))
+                       {:instance instance-key
+                        :available (keys tc-instances)})))
      (generate-random-graph nodes edges :seed seed :acyclic? acyclic?))))
 
 ;; =============================================================================
@@ -103,10 +107,12 @@
    (let [{:keys [nodes par-facts sib-facts]} (if (map? instance-key)
                                                instance-key
                                                (get sg-instances instance-key))
-         {:keys [acyclic? seed] :or {acyclic? false seed 42}} opts]
+         {:keys [acyclic? seed] :or {acyclic? false seed 42}}
+         opts]
      (when (nil? nodes)
        (throw (ex-info (str "Unknown SG instance: " instance-key)
-                       {:instance instance-key :available (keys sg-instances)})))
+                       {:instance instance-key
+                        :available (keys sg-instances)})))
      {:par (generate-random-graph nodes par-facts
                                   :seed seed
                                   :acyclic? acyclic?)
@@ -131,10 +137,11 @@
 (defn generate-join1-relation
   "Generate exactly n unique tuples in a deterministic order."
   [n domain seed]
-  (let [capacity (* (long domain) domain)
-        _ (when (> n capacity)
-            (throw (ex-info "JOIN1 relation does not fit its domain"
-                            {:tuples n :domain domain :capacity capacity})))
+  (let [capacity
+        (* (long domain) domain)
+        _   (when (> n capacity)
+              (throw (ex-info "JOIN1 relation does not fit its domain"
+                              {:tuples n :domain domain :capacity capacity})))
         rng (Random. seed)]
     (loop [tuples #{}]
       (if (= (count tuples) n)
@@ -152,7 +159,8 @@
                                   (get join1-instances instance-key))]
     (when (or (nil? tuples) (nil? domain))
       (throw (ex-info (str "Unknown instance: " instance-key)
-                      {:instance instance-key :available (keys join1-instances)})))
+                      {:instance instance-key
+                       :available (keys join1-instances)})))
     {:d1 (generate-join1-relation tuples domain 1)
      :d2 (generate-join1-relation tuples domain 2)
      :c2 (generate-join1-relation tuples domain 3)

@@ -29,7 +29,8 @@
                      :db/unique    :db.unique/identity}
    :place/name      {:db/valueType :db.type/string}
    :place/url       {:db/valueType :db.type/string}
-   :place/type      {:db/valueType :db.type/string}  ; "City", "Country", "Continent"
+   :place/type      {:db/valueType :db.type/string}
+   ; "City", "Country", "Continent"
    :place/isPartOf  {:db/valueType :db.type/ref}     ; -> Place (parent)
 
    ;; ============================================================
@@ -39,7 +40,8 @@
                               :db/unique    :db.unique/identity}
    :organization/name        {:db/valueType :db.type/string}
    :organization/url         {:db/valueType :db.type/string}
-   :organization/type        {:db/valueType :db.type/string}  ; "Company", "University"
+   :organization/type        {:db/valueType :db.type/string}
+   ; "Company", "University"
    :organization/isLocatedIn {:db/valueType :db.type/ref}     ; -> Place
 
    ;; ============================================================
@@ -132,7 +134,8 @@
                           :db/cardinality :db.cardinality/many}  ; -> Tag
    :message/isLocatedIn  {:db/valueType :db.type/ref}  ; -> Place (country)
    :message/isContainedIn {:db/valueType :db.type/ref} ; Post -> Forum
-   :message/replyOf      {:db/valueType :db.type/ref}  ; -> Message (comments only)
+   :message/replyOf      {:db/valueType :db.type/ref}
+   ; -> Message (comments only)
 
    ;; ============================================================
    ;; Likes relationships

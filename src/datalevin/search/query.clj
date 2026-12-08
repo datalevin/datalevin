@@ -1,14 +1,16 @@
 (ns ^:no-doc datalevin.search.query
   "Normalize fuzzy/prefix leaves while preserving original query term groups."
-  (:require [clojure.string :as str]
-            [datalevin.util :refer [raise]]))
+  (:require
+   [clojure.string :as str]
+   [datalevin.util :refer [raise]]))
 
 (def default-fuzzy-options
   {:max-edits 1 :transpositions? true :max-expansions 50})
 
 (defn fuzzy-options
   [value]
-  (when (and value (not (false? value)))
+  (when (and value
+             (not (false? value)))
     (when-not (or (true? value) (map? value))
       (raise ":fuzzy must be a boolean or an option map" {:fuzzy value}))
     (when (map? value)
@@ -21,11 +23,14 @@
                   :allowed-keys (vec (keys default-fuzzy-options))}))))
     (let [{:keys [max-edits transpositions? max-expansions] :as opts}
           (merge default-fuzzy-options (when (map? value) value))]
-      (when-not (and (integer? max-edits) (<= 0 max-edits 2))
+      (when-not (and (integer? max-edits)
+                     (<= 0 max-edits 2))
         (raise ":max-edits must be an integer between 0 and 2" opts))
       (when-not (boolean? transpositions?)
         (raise ":transpositions? must be a boolean" opts))
-      (when-not (and (pos-int? max-expansions) (<= (long max-expansions) 100000))
+      (when-not (and (pos-int? max-expansions)
+                     (<= (long max-expansions)
+                         100000))
         (raise ":max-expansions must be an integer between 1 and 100000" opts))
       (select-keys opts [:max-edits :transpositions? :max-expansions]))))
 
@@ -54,7 +59,8 @@
         groups   (volatile! (array-map))]
     (when-not (or (nil? prefix) (boolean? prefix))
       (raise ":prefix must be a boolean" {:prefix prefix}))
-    (when (and defaults prefix)
+    (when (and defaults
+               prefix)
       (raise "Use explicit leaves to combine fuzzy and prefix matching"
              {:fuzzy fuzzy :prefix prefix}))
     (letfn [(term [mode token opts]
@@ -74,12 +80,14 @@
                   (into [:or] leaves))))
             (parse [q]
               (cond
-                (string? q) (text (cond defaults :fuzzy, prefix :prefix, :else :exact)
+                (string? q) (text (cond defaults :fuzzy, prefix :prefix,
+                                    :else :exact)
                                  q defaults)
                 (keyword? q) q
                 (map? q)
                 (cond
-                  (contains? q ::exact-token) (term :exact (::exact-token q) nil)
+                  (contains? q ::exact-token) (term :exact (::exact-token q)
+                                                    nil)
                   (not= 1 (count (select-keys q [:term :fuzzy :prefix])))
                   (raise "Invalid search query" {:map q})
                   (contains? q :term) (text :exact (:term q) nil)
@@ -89,7 +97,8 @@
                                 (merge defaults (dissoc q :fuzzy)))))
                 (vector? q)
                 (let [[op & args] q]
-                  (when-not (and (#{:and :or :not} op) (seq args))
+                  (when-not (and (#{:and :or :not} op)
+                                 (seq args))
                     (raise "Invalid search query" {:op op}))
                   (let [children (into [] (keep parse) args)]
                     (when (seq children) (into [op] children))))

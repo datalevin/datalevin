@@ -30,7 +30,8 @@
   (-next-batch [_]
     (if @closed?
       (access/->AccessBatch (FastList.) nil true)
-      (let [{:keys [frontier emitted]} @state
+      (let [{:keys [frontier emitted]}
+            @state
 
             cursor       frontier
             continuation (:continuation cursor)
@@ -57,7 +58,9 @@
             start
             (long
               (loop [i 0]
-                (if (and (some? cursor-v) (< i size) (< i cursor-n)
+                (if (and (some? cursor-v)
+                         (< i size)
+                         (< i cursor-n)
                          (= cursor-v
                             (.-v ^Datom (.get found i))))
                   (recur (unchecked-inc-int i))
@@ -114,7 +117,8 @@
     (discover-plans planning-context))
 
   (-open-access [_ path _demand _bounds work source]
-    (let [{:keys [db attr direction start-value batch-size]} (:options path)
+    (let [{:keys [db attr direction start-value batch-size]}
+          (:options path)
 
           db             (or source db)
           requested-size (long (or (:sample-size work)
@@ -159,7 +163,8 @@
 
 (defn- finite-limit?
   [limit]
-  (and (some? limit) (not= -1 limit)))
+  (and (some? limit)
+       (not= -1 limit)))
 
 (defn- ordered-projection?
   [find-elements order input-values]
@@ -222,19 +227,23 @@
               rvar (when (instance? Variable rhs) (:symbol ^Variable rhs))]
           (cond
             (and (identical? direction :desc)
-                 (= lvar order-var) (#{'< '<=} op))
+                 (= lvar order-var)
+                 (#{'< '<=} op))
             (let [v (term-value values rhs)] (when-not (= ::none v) v))
 
             (and (identical? direction :desc)
-                 (= rvar order-var) (#{'> '>=} op))
+                 (= rvar order-var)
+                 (#{'> '>=} op))
             (let [v (term-value values lhs)] (when-not (= ::none v) v))
 
             (and (identical? direction :asc)
-                 (= lvar order-var) (#{'> '>=} op))
+                 (= lvar order-var)
+                 (#{'> '>=} op))
             (let [v (term-value values rhs)] (when-not (= ::none v) v))
 
             (and (identical? direction :asc)
-                 (= rvar order-var) (#{'< '<=} op))
+                 (= rvar order-var)
+                 (#{'< '<=} op))
             (let [v (term-value values lhs)] (when-not (= ::none v) v))
 
             :else nil))))
@@ -284,12 +293,12 @@
                   ;; A plain range does not need a thousand-row planning
                   ;; sample to return a small page. Keep larger samples for
                   ;; joins and other residual clauses whose yield is unknown.
-                  range-only? (and (= 2 (count (:qwhere parsed-q)))
-                                   (some #(instance? Predicate %)
-                                         (:qwhere parsed-q)))
-                  batch-size (if range-only?
-                               (min required-count default-batch-size)
-                               default-batch-size)
+                  range-only?    (and (= 2 (count (:qwhere parsed-q)))
+                                      (some #(instance? Predicate %)
+                                            (:qwhere parsed-q)))
+                  batch-size     (if range-only?
+                                   (min required-count default-batch-size)
+                                   default-batch-size)
                   rows
                   (long (min range-rows
                              (max required-count batch-size)))
@@ -313,13 +322,18 @@
   (when-let [[e a v] (dp/variable-attribute-pattern clause)]
     (let [evar (:symbol ^Variable e)
           vvar (:symbol ^Variable v)]
-      (when (and evar vvar (not= evar vvar) (not (bound evar)) (not (bound vvar)))
-        (let [attr (:value ^Constant a)
-              props (get schema attr)
+      (when (and evar
+                 vvar
+                 (not= evar vvar)
+                 (not (bound evar))
+                 (not (bound vvar)))
+        (let [attr       (:value ^Constant a)
+              props      (get schema attr)
               value-type (:db/valueType props)]
           ;; Resuming by value/tie equality requires a scalar or tuple.
           (when (and (not (:db/noindex props))
-                     (or (c/tuple-value-types value-type) (= :db.type/tuple value-type)))
+                     (or (c/tuple-value-types value-type)
+                         (= :db.type/tuple value-type)))
             {:attr attr :entity-var evar :value-var vvar}))))))
 
 (defn- limit-access-plan
@@ -366,8 +380,8 @@
                  (= 1 (count (filter db/db? inputs)))
                  (not (db/pending-tx-cache? source)))
           (let [schema (db/-schema source)
-                bound (into #{} (map :symbol)
-                            (dp/collect-vars-distinct (:qin parsed-q)))
+                bound  (into #{} (map :symbol)
+                             (dp/collect-vars-distinct (:qin parsed-q)))
                 demand (or demand
                            (access/limit-demand (:qoffset parsed-q) limit
                                                 :exact nil))]
@@ -384,8 +398,12 @@
 (defn discover-plans
   [{:keys [parsed-q] :as planning-context}]
   (let [limit (:qlimit parsed-q)]
-    (if (and (instance? FindRel (:qfind parsed-q)) (finite-limit? limit) (pos? (long limit))
-             (nil? (:qwith parsed-q)) (empty? (:qhaving parsed-q)) (nil? (:qreturn-map parsed-q)))
+    (if (and (instance? FindRel (:qfind parsed-q))
+             (finite-limit? limit)
+             (pos? (long limit))
+             (nil? (:qwith parsed-q))
+             (empty? (:qhaving parsed-q))
+             (nil? (:qreturn-map parsed-q)))
       (if (seq (:qorder parsed-q))
         (discover-ordered-plans planning-context)
         (discover-limit-plans planning-context))

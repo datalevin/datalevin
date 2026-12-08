@@ -16,13 +16,15 @@
   the entry and releases the lease once the executing batch has drained. If
   quiescence cannot be confirmed, the closed record and its lease are retained
   so no replacement can open; recovery requires confirmed process exit."
-  (:require [datalevin.tx-group :as compat-group]
-            [datalevin.tx-group.batch :as batch]
-            [datalevin.tx-group.batch.charge :as charge]
-            [datalevin.tx-state.protocol :as protocol])
-  (:import [java.io File]
-           [java.util.concurrent ConcurrentHashMap]
-           [java.util.concurrent.atomic AtomicBoolean AtomicInteger]))
+  (:require
+   [datalevin.tx-group :as compat-group]
+   [datalevin.tx-group.batch :as batch]
+   [datalevin.tx-group.batch.charge :as charge]
+   [datalevin.tx-state.protocol :as protocol])
+  (:import
+   [java.io File]
+   [java.util.concurrent ConcurrentHashMap]
+   [java.util.concurrent.atomic AtomicBoolean AtomicInteger]))
 
 (def ^:private default-close-timeout-ms 30000)
 
@@ -31,7 +33,8 @@
   (ConcurrentHashMap.))
 
 (deftype Environment [^String dir mode db-identity collector compat-collector
-                      lease ^AtomicInteger handles closed? ^long close-timeout-ms
+                      lease ^AtomicInteger handles closed? ^long
+                      close-timeout-ms
                       limits executor-close! resources])
 
 (defn resources
@@ -91,17 +94,21 @@
   `environments` monitor."
   [^Environment environment path expected-mode identity]
   (when (.get ^AtomicBoolean (.-closed? environment))
-    (throw (ex-info "Environment runtime is closed; a replacement requires quiescence or process exit"
-                    {:error :txlog/runtime-closed
-                     :dir path
-                     :retryable? false})))
+    (throw
+      (ex-info (clojure.core/str
+                 "Environment runtime is closed; a replacement requires "
+                 "quiescence or process exit")
+               {:error :txlog/runtime-closed
+                :dir path
+                :retryable? false})))
   (when-not (= expected-mode (mode-name environment))
-    (throw (ex-info "Environment write protocol does not match; use quiescent recovery"
-                    {:error :txlog/write-protocol-mismatch
-                     :dir path
-                     :expected expected-mode
-                     :actual (mode-name environment)
-                     :retryable? false})))
+    (throw (ex-info
+             "Environment write protocol does not match; use quiescent recovery"
+             {:error :txlog/write-protocol-mismatch
+              :dir path
+              :expected expected-mode
+              :actual (mode-name environment)
+              :retryable? false})))
   (when-not (= (.-db-identity environment) identity)
     (throw (ex-info "Environment database identity does not match"
                     {:error :txlog/database-identity-mismatch
@@ -142,17 +149,19 @@
   An optional :bind! receives the collector before the runtime is published.
   Different environments may select different protocols concurrently."
   [{:keys [dir db-identity executor executor-close! open-runtime!] :as opts}]
-  (let [path (canonical (File. ^String dir))
-        limits (charge/resolve-limits
-                (select-keys opts [:wal-pending-max-requests :wal-pending-max-bytes
-                                   :write-batch-size :write-batch-max-bytes
-                                   :wal-rmw-max-bytes]))
+  (let [path       (canonical (File. ^String dir))
+        limits     (charge/resolve-limits
+                    (select-keys opts [:wal-pending-max-requests
+                                       :wal-pending-max-bytes
+                                       :write-batch-size :write-batch-max-bytes
+                                       :wal-rmw-max-bytes]))
         preparation-timeout-ms
         (let [v (get opts :wal-preparation-timeout-ms
                      batch/default-preparation-timeout-ms)]
           (when-not (pos-int? v)
             (throw (ex-info "Preparation timeout must be a positive integer"
-                            {:error :txlog/invalid-preparation-timeout :value v})))
+                            {:error :txlog/invalid-preparation-timeout
+                             :value v})))
           (long v))
         timeout-ms (close-timeout-ms opts)]
     (locking environments
@@ -165,7 +174,8 @@
                        (contains? (resources record) :wal?)
                        (not= (:wal? opts) (:wal? (resources record))))
               (throw (ex-info "Cannot mix WAL and native-only handles"
-                              {:error :txlog/write-protocol-mismatch :dir path})))
+                              {:error :txlog/write-protocol-mismatch
+                               :dir path})))
             (.incrementAndGet ^AtomicInteger (.-handles record))
             record)
         (let [lease (if-let [options (:protocol-options opts)]
@@ -179,13 +189,18 @@
               (try
                 (let [c (build-collector (:executor runtime)
                                          {:limits limits
-                                          :preparation-timeout-ms preparation-timeout-ms
-                                          :check-prepared! (:check-prepared! runtime)
+                                          :preparation-timeout-ms
+                                            preparation-timeout-ms
+                                          :check-prepared! (:check-prepared!
+                                                             runtime)
                                           :on-failure! (:on-failure! runtime)})
-                      record (->Environment path :kv-independent-v1 db-identity
-                                            c nil lease (AtomicInteger. 1)
-                                            (AtomicBoolean. false) timeout-ms limits
-                                            (:close! runtime) (:resources runtime))]
+                      record
+                      (->Environment path :kv-independent-v1 db-identity
+                                     c nil lease (AtomicInteger. 1)
+                                     (AtomicBoolean. false) timeout-ms
+                                     limits
+                                     (:close! runtime)
+                                     (:resources runtime))]
                   (when-let [bind! (:bind! runtime)] (bind! c))
                   (install! path record))
                 (catch Throwable t
@@ -203,17 +218,18 @@
   already runs the new protocol, or with a different database identity, is
   rejected before any mutation."
   [{:keys [dir db-identity limit] :as opts}]
-  (let [path (canonical (File. ^String dir))
+  (let [path       (canonical (File. ^String dir))
         timeout-ms (close-timeout-ms opts)]
     (locking environments
       (if-let [^Environment record (.get environments path)]
         (do (check-openable! record path :legacy-writer-v1 db-identity)
             (.incrementAndGet ^AtomicInteger (.-handles record))
             record)
-        (let [lease (protocol/acquire-write-protocol-lease!
-                     path :legacy-writer-v1 db-identity)
+        (let [lease  (protocol/acquire-write-protocol-lease!
+                      path :legacy-writer-v1 db-identity)
               record (->Environment path :legacy-writer-v1 db-identity
-                                    nil (compat-group/create (long (or limit 256)))
+                                    nil
+                                    (compat-group/create (long (or limit 256)))
                                     lease (AtomicInteger. 1)
                                     (AtomicBoolean. false) timeout-ms nil
                                     nil nil)]
@@ -235,34 +251,41 @@
   the collector so no new work is admitted, then waits up to its close timeout
   for the executing batch to drain. Only once quiescence is confirmed does it
   drain the environment executor's worker, so WAL maintenance cannot outlive the
-  collector. If quiescence times out, the executor is left running — a live batch
+  collector. If quiescence times out, the executor is left running — a live
+  batch
   may still be awaiting its WAL task — and the closed record and lease are
-  retained; later opens are rejected, so a replacement requires confirmed process
+  retained; later opens are rejected, so a replacement requires confirmed
+  process
   exit."
   [^Environment environment]
   (let [last? (locking environments
-                (when (zero? (.decrementAndGet ^AtomicInteger (.-handles environment)))
+                (when (zero? (.decrementAndGet ^AtomicInteger
+                                               (.-handles environment)))
                   ;; Mark the runtime closed in the same critical section as the
                   ;; last-handle decision. An open racing this close either
                   ;; attaches before the decrement (and keeps a handle, so this
-                  ;; is not the last one) or acquires the registry lock afterward
+                  ;; is not the last one) or acquires the registry lock
+                  ;; afterward
                   ;; and observes the closed flag. Setting it outside the lock
                   ;; let an open attach between the decrement and retirement.
                   (.set ^AtomicBoolean (.-closed? environment) true)
                   true))]
     (when last?
-      (let [c (.-collector environment)
+      (let [c          (.-collector environment)
             quiescent? (if c
                          (do (batch/close! c)
                              (batch/await-quiescence! c
-                                                      (.-close-timeout-ms environment)))
+                                                      (.-close-timeout-ms
+                                                        environment)))
                          true)]
         ;; Stop the executor's worker only after the collector is confirmed
         ;; drained. If quiescence timed out, a live batch may be awaiting a WAL
-        ;; task on that worker; stopping it would discard accepted work and could
+        ;; task on that worker; stopping it would discard accepted work and
+        ;; could
         ;; strand the batch permanently. Retain the record and lease instead.
         (when quiescent?
-          (let [drained? (if-let [close-executor (.-executor-close! environment)]
+          (let [drained? (if-let [close-executor (.-executor-close!
+                                                   environment)]
                            (boolean (close-executor))
                            true)]
             (when drained?

@@ -93,13 +93,13 @@
   (let [cluster-id (:datalevin/cluster-id test)
         deadline   (+ (System/currentTimeMillis) (long timeout-ms))]
     (loop [last-unavailable nil]
-      (let [remaining-ms    (long (max 1 (- deadline
-                                            (System/currentTimeMillis))))
+      (let [remaining-ms     (long (max 1 (- deadline
+                                             (System/currentTimeMillis))))
             {:keys [leader]} (local/wait-for-single-leader! cluster-id
                                                             remaining-ms)
-            rows            (local/local-query cluster-id
-                                               leader
-                                               register-rows-query)]
+            rows             (local/local-query cluster-id
+                                                leader
+                                                register-rows-query)]
         (if (= ::local/unavailable rows)
           (if (< (System/currentTimeMillis) deadline)
             (do
@@ -224,7 +224,7 @@
 (defn- wait-for-expected-registers-on-live-nodes!
   [test key-count expected-values timeout-ms node-state-fn]
   (let [cluster-id (:datalevin/cluster-id test)
-        deadline (+ (System/currentTimeMillis) (long timeout-ms))]
+        deadline   (+ (System/currentTimeMillis) (long timeout-ms))]
     (loop [last-snapshot nil]
       (let [live-nodes (-> (local/cluster-state cluster-id) :live-nodes sort)
             snapshot   (into {}
@@ -247,12 +247,13 @@
             (recur snapshot))
 
           :else
-          (throw (ex-info "Timed out waiting for register convergence on live nodes"
-                          {:cluster-id cluster-id
-                           :timeout-ms timeout-ms
-                           :expected-values expected-values
-                           :snapshot snapshot
-                           :previous-snapshot last-snapshot})))))))
+          (throw
+            (ex-info "Timed out waiting for register convergence on live nodes"
+                     {:cluster-id cluster-id
+                      :timeout-ms timeout-ms
+                      :expected-values expected-values
+                      :snapshot snapshot
+                      :previous-snapshot last-snapshot})))))))
 
 (defn- wait-for-registers-visible-on-live-nodes!
   [test key-count]
@@ -267,10 +268,10 @@
 
 (defn- ensure-registers-initialized!
   [test key-count]
-  (let [cluster-id  (:datalevin/cluster-id test)
-        timeout-ms  (local/workload-setup-timeout-ms
-                     cluster-id
-                     default-setup-timeout-ms)]
+  (let [cluster-id (:datalevin/cluster-id test)
+        timeout-ms (local/workload-setup-timeout-ms
+                    cluster-id
+                    default-setup-timeout-ms)]
     (when-not (contains? @initialized-clusters cluster-id)
       (locking initialized-clusters
         (when-not (contains? @initialized-clusters cluster-id)
@@ -353,7 +354,7 @@
                          (long (mod offset (long key-count)))
                          (long (+ (long start-value) offset)))
         (Thread/sleep (long sleep-ms)))))
-  (let [cluster-id (:datalevin/cluster-id test)
+  (let [cluster-id       (:datalevin/cluster-id test)
         {:keys [leader]} (local/wait-for-single-leader! cluster-id
                                                         converge-timeout-ms)]
     ;; Forced WAL-gap bootstrap only needs an authoritative source to retain
@@ -370,8 +371,9 @@
                       wal-gap-write-timeout-ms)]
     (loop [next-start-value (long start-value)
            leader-lsn
-           (let [{:keys [leader]} (local/wait-for-single-leader! cluster-id
-                                                                 converge-timeout-ms)]
+           (let [{:keys [leader]} (local/wait-for-single-leader!
+                                    cluster-id
+                                    converge-timeout-ms)]
              (long (local/effective-local-lsn cluster-id leader)))]
       (cond
         (>= leader-lsn target-lsn)
@@ -380,14 +382,17 @@
 
         (< (System/currentTimeMillis) deadline)
         (let [next-leader-lsn
-              (write-register-batch-with-rolls! test
-                                                key-count
-                                                next-start-value
-                                                wal-gap-writes-per-batch
-                                                wal-gap-write-sleep-ms
-                                                (max 1
-                                                     (- deadline
-                                                        (System/currentTimeMillis))))]
+              (write-register-batch-with-rolls!
+                test
+                key-count
+                next-start-value
+                wal-gap-writes-per-batch
+                wal-gap-write-sleep-ms
+                (max
+                  1
+                  (-
+                    deadline
+                    (System/currentTimeMillis))))]
           (recur (+ next-start-value wal-gap-writes-per-batch)
                  (long next-leader-lsn)))
 
@@ -448,8 +453,8 @@
   [test key-count source-nodes follower-next-lsn start-value]
   (let [cluster-id (:datalevin/cluster-id test)
         deadline   (+ (System/currentTimeMillis) wal-gap-gc-timeout-ms)]
-    (loop [best-results {}
-           best-cleanup {}
+    (loop [best-results     {}
+           best-cleanup     {}
            next-start-value (long start-value)
            extension-phases []]
       (let [cleanup-results (into {}
@@ -521,29 +526,31 @@
 
           :else
           (throw
-            (ex-info "Timed out forcing a real WAL gap before Jepsen rejoin bootstrap"
-                     {:cluster-id cluster-id
-                      :source-nodes source-nodes
-                      :follower-next-lsn follower-next-lsn
-                      :realized-source-nodes
-                      (realized-wal-gap-sources follower-next-lsn gc-results)
-                      :gc-results gc-results
-                      :copy-pin-cleanup cleanup-state
-                      :extension-phases extension-phases
-                      :last-gc-results attempt-results})))))))
+            (ex-info
+              "Timed out forcing a real WAL gap before Jepsen rejoin bootstrap"
+              {:cluster-id cluster-id
+               :source-nodes source-nodes
+               :follower-next-lsn follower-next-lsn
+               :realized-source-nodes
+               (realized-wal-gap-sources follower-next-lsn gc-results)
+               :gc-results gc-results
+               :copy-pin-cleanup cleanup-state
+               :extension-phases extension-phases
+               :last-gc-results attempt-results})))))))
 
 (defn- choose-bootstrap-target!
   [test]
-  (let [cluster-id (:datalevin/cluster-id test)
+  (let [cluster-id       (:datalevin/cluster-id test)
         {:keys [leader]} (local/wait-for-single-leader! cluster-id
                                                         converge-timeout-ms)
-        {:keys [nodes live-nodes]} (local/cluster-state cluster-id)
-        logical-nodes   (->> nodes (map :logical-node) sort vec)
-        live-set        (set live-nodes)
-        missing-nodes   (->> logical-nodes
-                             (remove live-set)
-                             sort
-                             vec)]
+        {:keys [nodes live-nodes]}
+        (local/cluster-state cluster-id)
+        logical-nodes    (->> nodes (map :logical-node) sort vec)
+        live-set         (set live-nodes)
+        missing-nodes    (->> logical-nodes
+                              (remove live-set)
+                              sort
+                              vec)]
     (cond
       (> (count missing-nodes) 1)
       (throw (ex-info "Jepsen rejoin-bootstrap expects at most one stopped node"
@@ -555,10 +562,11 @@
       (let [logical-node (first missing-nodes)
             stopped-info (local/stopped-node-info cluster-id logical-node)]
         (when-not (map? stopped-info)
-          (throw (ex-info "Missing stopped-node metadata for Jepsen bootstrap target"
-                          {:cluster-id cluster-id
-                           :logical-node logical-node
-                           :leader leader})))
+          (throw
+            (ex-info "Missing stopped-node metadata for Jepsen bootstrap target"
+                     {:cluster-id cluster-id
+                      :logical-node logical-node
+                      :leader leader})))
         {:leader leader
          :logical-node logical-node
          :stopped-info stopped-info
@@ -570,13 +578,15 @@
                           (remove #{leader})
                           first)]
         (when-not follower
-          (throw (ex-info "Jepsen rejoin-bootstrap requires a live follower target"
-                          {:cluster-id cluster-id
-                           :leader leader
-                           :live-nodes live-nodes})))
+          (throw
+            (ex-info "Jepsen rejoin-bootstrap requires a live follower target"
+                     {:cluster-id cluster-id
+                      :leader leader
+                      :live-nodes live-nodes})))
         (let [leader-lsn (local/effective-local-lsn cluster-id leader)]
           ;; The bootstrap target's stopped metadata records the exact follower
-          ;; LSN. Requiring every live node to match the leader first is stricter
+          ;; LSN. Requiring every live node to match the leader first is
+          ;; stricter
           ;; than the workload needs and breaks under sustained clock skew.
           (local/stop-node! cluster-id follower)
           (let [stopped-info (or (local/stopped-node-info cluster-id follower)
@@ -636,7 +646,7 @@
             nested    (:data data)
             gap-error (or (:gap-error nested)
                           (:gap-error err-data))
-            message    (ex-message cause)]
+            message   (ex-message cause)]
         (or (contains? bootstrap-transient-error-types (:type data))
             (contains? bootstrap-transient-error-types (:type err-data))
             (contains? bootstrap-transient-error-types (:type nested))
@@ -693,51 +703,56 @@
 
 (defn- force-snapshot-bootstrap!
   [test key-count]
-  (let [cluster-id (:datalevin/cluster-id test)
+  (let [cluster-id         (:datalevin/cluster-id test)
         {:keys [leader logical-node stopped-info stopped-during-converge?]}
         (choose-bootstrap-target! test)
-        baseline-lsn      (stopped-node-baseline-lsn stopped-info)
-        follower-next-lsn (unchecked-inc baseline-lsn)
-        phase-1           (write-register-until-leader-lsn! test
-                                                            key-count
-                                                            1000
-                                                            follower-next-lsn)
-        source-nodes      (->> (get-in (local/cluster-state cluster-id)
-                                       [:live-nodes])
-                               (remove #{logical-node})
-                               sort
-                               vec)
-        _                 (when (empty? source-nodes)
-                            (throw (ex-info "No live Jepsen source nodes available for bootstrap"
-                                            {:cluster-id cluster-id
-                                             :logical-node logical-node})))
-        _                 (local/wait-for-at-least-nodes-at-least-lsn!
-                           cluster-id
-                           source-nodes
-                           follower-next-lsn
-                           1
-                           converge-timeout-ms)
-        source-leader     (:leader (local/wait-for-single-leader! cluster-id
-                                                                  converge-timeout-ms))
-        snapshot-1        (local/create-snapshots-on-nodes! cluster-id
-                                                            source-nodes)
-        min-snapshot-lsn  (min-source-snapshot-lsn snapshot-1
-                                                   source-nodes)
+        baseline-lsn       (stopped-node-baseline-lsn stopped-info)
+        follower-next-lsn  (unchecked-inc baseline-lsn)
+        phase-1            (write-register-until-leader-lsn! test
+                                                             key-count
+                                                             1000
+                                                             follower-next-lsn)
+        source-nodes       (->> (get-in (local/cluster-state cluster-id)
+                                        [:live-nodes])
+                                (remove #{logical-node})
+                                sort
+                                vec)
+        _                  (when (empty? source-nodes)
+                             (throw
+                               (ex-info (clojure.core/str
+                                          "No live Jepsen source nodes "
+                                          "available for bootstrap")
+                                        {:cluster-id cluster-id
+                                         :logical-node logical-node})))
+        _                  (local/wait-for-at-least-nodes-at-least-lsn!
+                            cluster-id
+                            source-nodes
+                            follower-next-lsn
+                            1
+                            converge-timeout-ms)
+        source-leader      (:leader (local/wait-for-single-leader!
+                                      cluster-id
+                                      converge-timeout-ms))
+        snapshot-1         (local/create-snapshots-on-nodes! cluster-id
+                                                             source-nodes)
+        min-snapshot-lsn   (min-source-snapshot-lsn snapshot-1
+                                                    source-nodes)
         phase-2-target-lsn (long (max (unchecked-inc follower-next-lsn)
                                       (+ min-snapshot-lsn
                                          wal-gap-writes-per-batch)))
-        phase-2           (write-register-until-leader-lsn! test
-                                                            key-count
-                                                            (:next-start-value phase-1)
-                                                            phase-2-target-lsn)
-        _                 (local/wait-for-at-least-nodes-at-least-lsn!
-                           cluster-id
-                           source-nodes
-                           phase-2-target-lsn
-                           1
-                           converge-timeout-ms)
-        snapshot-2        (local/create-snapshots-on-nodes! cluster-id
-                                                            source-nodes)
+        phase-2            (write-register-until-leader-lsn! test
+                                                             key-count
+                                                             (:next-start-value
+                                                               phase-1)
+                                                             phase-2-target-lsn)
+        _                  (local/wait-for-at-least-nodes-at-least-lsn!
+                            cluster-id
+                            source-nodes
+                            phase-2-target-lsn
+                            1
+                            converge-timeout-ms)
+        snapshot-2         (local/create-snapshots-on-nodes! cluster-id
+                                                             source-nodes)
         required-snapshot-lsn
         (min-source-snapshot-lsn snapshot-2
                                  source-nodes)
@@ -756,8 +771,9 @@
                                                     converge-timeout-ms)
           (catch clojure.lang.ExceptionInfo e
             (let [last-state    (:last-state (ex-data e))
-                  applied-lsn   (long (or (:ha-local-last-applied-lsn last-state)
-                                          0))
+                  applied-lsn   (long
+                                  (or (:ha-local-last-applied-lsn last-state)
+                                      0))
                   effective-lsn (long (or (:ha-effective-local-lsn last-state)
                                           applied-lsn))
                   next-lsn      (long (or (:ha-follower-next-lsn last-state)
@@ -813,34 +829,36 @@
 
 (defn- post-bootstrap-convergence-result
   [test key-count bootstrap-result timeout-ms]
-  (let [cluster-id        (:datalevin/cluster-id test)
-        restarted-nodes   (:restarted-nodes bootstrap-result)
-        restarted-set     (set restarted-nodes)
-        {:keys [leader]}  (local/wait-for-single-leader! cluster-id
-                                                         timeout-ms)
-        expected-values   (leader-register-values test key-count timeout-ms)
-        target-lsn        (local/effective-local-lsn cluster-id leader)
-        _                 (try
-                            (local/wait-for-live-nodes-at-least-lsn!
-                             cluster-id
-                             target-lsn
-                             timeout-ms)
-                            (catch clojure.lang.ExceptionInfo e
-                              (when-not (= "Timed out waiting for live nodes to catch up"
-                                           (ex-message e))
-                                (throw e))))
-        live-node-state   (wait-for-expected-registers-on-live-nodes!
-                            test
-                            key-count
-                            expected-values
-                            timeout-ms
-                            (fn [test logical-node key-count]
-                              ((register-state-reader cluster-id
-                                                      restarted-set
-                                                      logical-node)
-                               test
-                               logical-node
-                               key-count)))]
+  (let [cluster-id       (:datalevin/cluster-id test)
+        restarted-nodes  (:restarted-nodes bootstrap-result)
+        restarted-set    (set restarted-nodes)
+        {:keys [leader]} (local/wait-for-single-leader! cluster-id
+                                                        timeout-ms)
+        expected-values  (leader-register-values test key-count timeout-ms)
+        target-lsn       (local/effective-local-lsn cluster-id leader)
+        _                (try
+                           (local/wait-for-live-nodes-at-least-lsn!
+                            cluster-id
+                            target-lsn
+                            timeout-ms)
+                           (catch clojure.lang.ExceptionInfo e
+                             (when-not
+                               (=
+                                 "Timed out waiting for live nodes to catch up"
+                                 (ex-message e))
+                               (throw e))))
+        live-node-state  (wait-for-expected-registers-on-live-nodes!
+                           test
+                           key-count
+                           expected-values
+                           timeout-ms
+                           (fn [test logical-node key-count]
+                             ((register-state-reader cluster-id
+                                                     restarted-set
+                                                     logical-node)
+                              test
+                              logical-node
+                              key-count)))]
     {:leader leader
      :expected expected-values
      :caught-up? true
@@ -849,10 +867,11 @@
 
 (defn- retrying-post-bootstrap-convergence-result
   ([test key-count bootstrap-result]
-   (retrying-post-bootstrap-convergence-result test
-                                               key-count
-                                               bootstrap-result
-                                               post-bootstrap-convergence-result))
+   (retrying-post-bootstrap-convergence-result
+     test
+     key-count
+     bootstrap-result
+     post-bootstrap-convergence-result))
   ([test key-count bootstrap-result post-converge-fn]
    (with-retrying-bootstrap-gap!
      converge-timeout-ms
@@ -960,13 +979,13 @@
   []
   (reify checker/Checker
     (check [_ test history _opts]
-      (let [converge-oks     (->> history
-                                  (filter (fn [{:keys [type f value]}]
-                                            (and (= :ok type)
-                                                 (= :converge f)
-                                                 (map? value))))
-                                  (map :value)
-                                  vec)
+      (let [converge-oks      (->> history
+                                   (filter (fn [{:keys [type f value]}]
+                                             (and (= :ok type)
+                                                  (= :converge f)
+                                                  (map? value))))
+                                   (map :value)
+                                   vec)
             converge-failures (->> history
                                    (filter (fn [{:keys [type f]}]
                                              (and (= :converge f)
@@ -983,25 +1002,25 @@
             (->> converge-failures
                  (remove #(expected-converge-disruption-failure? test %))
                  vec)
-            mismatches       (->> converge-oks
-                                  (mapcat mismatched-nodes)
-                                  vec)
-            valid?           (cond
-                               (and (seq converge-oks)
-                                    (empty? unexpected-failures)
-                                    (empty? mismatches))
-                               true
+            mismatches        (->> converge-oks
+                                   (mapcat mismatched-nodes)
+                                   vec)
+            valid?            (cond
+                                (and (seq converge-oks)
+                                     (empty? unexpected-failures)
+                                     (empty? mismatches))
+                                true
 
-                               (and (empty? converge-oks)
-                                    (seq disruption-failures)
-                                    (empty? unexpected-failures)
-                                    (empty? mismatches))
-                               :unknown
+                                (and (empty? converge-oks)
+                                     (seq disruption-failures)
+                                     (empty? unexpected-failures)
+                                     (empty? mismatches))
+                                :unknown
 
-                               :else
-                               false)
-            adjusted-valid?  (when (= :unknown valid?)
-                               :disruption-only-converge)]
+                                :else
+                                false)
+            adjusted-valid?   (when (= :unknown valid?)
+                                :disruption-only-converge)]
         (cond-> {:valid? valid?
                  :converge-count (count converge-oks)
                  :failure-count (count unexpected-failures)

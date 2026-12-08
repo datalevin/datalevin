@@ -13,7 +13,8 @@
    [clojure.string :as str]
    [datalevin.idoc.document :as document]
    [datalevin.util :as u :refer [raise]])
-  (:import [java.util HashMap HashSet]))
+  (:import
+   [java.util HashMap HashSet]))
 
 (defn- encode-string-seg
   [s]
@@ -69,7 +70,8 @@
                        (< ^long idx1 len)
                        (= (nth path (int idx1)) \:))
                 (let [start (+ ^long idx 2)
-                      ;; Stop at any "/" (both "/:" for keywords and "/" for strings)
+                      ;; Stop at any "/" (both "/:" for keywords and "/" for
+                      ;; strings)
                       next  (long (or (str/index-of path "/" start) len))
                       seg   (subs path (int start) (int next))]
                   (recur next (conj out (keyword seg))))
@@ -97,15 +99,18 @@
                      {:key k :selector selector}))]
     (doseq [seg segments]
       (when-not (or (keyword? seg) (string? seg)
-                    (and (integer? seg) (not (neg? ^long seg))))
+                    (and (integer? seg)
+                         (not (neg? ^long seg))))
         (raise
-          "Idoc path selector segments must be keywords, strings, or non-negative integers"
+          "Idoc path selector segments must be keywords, strings, or "
+          "non-negative integers"
           {:key k :selector selector :segment seg})))
     segments))
 
 (defn- normalize-selector
   [format selector k]
-  (mapv #(document/normalize-seg format %) (path-selector->segments selector k)))
+  (mapv #(document/normalize-seg format %) (path-selector->segments
+                                             selector k)))
 
 (defn- compile-path-prefixes
   [format k selectors]
@@ -132,7 +137,8 @@
       (nil? prefix)                   true
       (nil? path)                     false
       (= (first prefix) (first path)) (recur (next prefix) (next path))
-      (and (integer? (first path)) (not (integer? (first prefix))))
+      (and (integer? (first path))
+           (not (integer? (first prefix))))
       (recur prefix (next path))
       :else                           false)))
 
@@ -141,7 +147,7 @@
   (if-not path-filter
     true
     (let [{:keys [included excluded]} path-filter
-          path (decode-path path)]
+          path                        (decode-path path)]
       (and (or (nil? included)
                (some #(path-prefix-match? % path) included))
            (not-any? #(path-prefix-match? % path) excluded)))))
@@ -172,7 +178,8 @@
 
                   (vector? node)
                   (if (integer? seg)
-                    (if (and (<= 0 (long seg)) (< (long seg) (count node)))
+                    (if (and (<= 0 (long seg))
+                             (< (long seg) (count node)))
                       (step (nth node (long seg)) rest)
                       nil)
                     (if strict?
@@ -180,7 +187,8 @@
                       (let [vals (keep #(step % segs) node)]
                         (when (seq vals) (vec vals)))))
 
-                  (and strict? (integer? seg))
+                  (and strict?
+                       (integer? seg))
                   (strict-miss seg)
 
                   (map? node)
@@ -223,13 +231,15 @@
                               (or
                                 ;; Omitted vector positions retain membership
                                 ;; semantics; an explicit integer selects one.
-                                (and (< j lt) (integer? (nth t (int j)))
+                                (and (< j lt)
+                                     (integer? (nth t (int j)))
                                      (not (integer? seg))
                                      (step i (u/long-inc j)))
                                 (cond
                                   (= seg :*)
                                   (or (step (u/long-inc i) j)
-                                      (and (< j lt) (step i (u/long-inc j))))
+                                      (and (< j lt)
+                                           (step i (u/long-inc j))))
 
                                   (= seg :?)
                                   (and (< j lt)
@@ -325,7 +335,8 @@
                (identical? old new)
                [acc-old acc-new]
 
-               (and (map? old) (map? new))
+               (and (map? old)
+                    (map? new))
                (let [step (fn [[ao an] k ov nv]
                             (walk ov nv (append-path-seg path k) ao an))
                      acc  (reduce-kv (fn [acc k ov]

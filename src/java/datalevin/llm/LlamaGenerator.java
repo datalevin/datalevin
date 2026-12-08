@@ -71,18 +71,11 @@ public final class LlamaGenerator implements AutoCloseable {
     }
 
     private static int nextBufferSize(int currentSize, int requiredSize) {
-        if (requiredSize < 0) {
-            throw new IllegalArgumentException("requiredSize must be non-negative");
-        }
-        if (currentSize >= Integer.MAX_VALUE) {
-            return Integer.MAX_VALUE;
-        }
-        int doubled = currentSize > (Integer.MAX_VALUE / 2) ? Integer.MAX_VALUE : currentSize * 2;
-        return Math.max(requiredSize, doubled);
+        return (int) Math.min(Integer.MAX_VALUE, Math.max(requiredSize, 2L * currentSize));
     }
 
     private static int initialTextBufferSize(int maxTokens) {
-        long estimatedSize = Math.max(256L, (long) Math.max(1, maxTokens) * 16L);
+        long estimatedSize = Math.max(256L, (long) maxTokens * 16L);
         return estimatedSize >= Integer.MAX_VALUE ? Integer.MAX_VALUE : (int) estimatedSize;
     }
 

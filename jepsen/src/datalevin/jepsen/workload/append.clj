@@ -100,13 +100,13 @@
 
 (defn workload
   [opts]
-  (let [opts'          (merge {:min-txn-length 1
-                               :max-txn-length 4}
-                              (select-keys opts [:key-count
-                                                 :min-txn-length
-                                                 :max-txn-length
-                                                 :max-writes-per-key]))
-        base-workload  (cycle.append/test opts')]
+  (let [opts'         (merge {:min-txn-length 1
+                              :max-txn-length 4}
+                             (select-keys opts [:key-count
+                                                :min-txn-length
+                                                :max-txn-length
+                                                :max-writes-per-key]))
+        base-workload (cycle.append/test opts')]
     (-> base-workload
         (assoc :checker
                (workload.util/wrap-empty-graph-checker

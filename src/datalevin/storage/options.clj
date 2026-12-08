@@ -70,7 +70,8 @@
   [opts]
   (reduce
     (fn [m k]
-      (if (and (contains? m k) (nil? (get m k)))
+      (if (and (contains? m k)
+               (nil? (get m k)))
         (assoc m k nippy-meta-protocol-key)
         m))
     (or opts {})
@@ -88,7 +89,7 @@
 
 (defn- compact-persisted-kv-opts
   [opts]
-  (let [opts (or opts {})
+  (let [opts    (or opts {})
         kv-opts (c/canonicalize-wal-opts (or (:kv-opts opts) {}))
         compact-kv-opts
         (into {}
@@ -148,14 +149,15 @@
 
 (defn ^:no-doc transact-opts
   "Internal persistence API for storage mutations and server option rollback.
-  Takes the store's LMDB handle and an option map. Upserts normalized, persistable
+  Takes the store's LMDB handle and an option map. Upserts normalized,
+  persistable
   options and :last-modified in one regular KV transaction only when values
   differ. Keys omitted from opts are not deleted; runtime-only options are not
   persisted. Does not refresh a Store's cached options: rollback callers must
   reopen the store after this call."
   [lmdb opts]
   (locking (lmdb/write-txn lmdb)
-    (let [opts (persistable-opts opts)
+    (let [opts    (persistable-opts opts)
           current (some-> (load-opts lmdb) persistable-opts)]
       (when (not= current opts)
         (when (true? (:wal? opts))
@@ -167,7 +169,8 @@
           lmdb (conj (for [[k v] opts]
                        (lmdb/kv-tx :put c/opts k v :attr :data))
                      (lmdb/kv-tx :put c/meta :last-modified
-                                 (metadata/next-last-modified lmdb) :attr :long)))))))
+                                 (metadata/next-last-modified lmdb) :attr
+                                 :long)))))))
 
 (defn- raw-lmdb
   [db]
@@ -176,9 +179,9 @@
 (defn transact-opts-raw
   [lmdb opts]
   (locking (lmdb/write-txn lmdb)
-    (let [opts (persistable-opts opts)
+    (let [opts    (persistable-opts opts)
           current (some-> (load-opts lmdb) persistable-opts)
-          raw-db (raw-lmdb lmdb)]
+          raw-db  (raw-lmdb lmdb)]
       (when (not= current opts)
         (when (true? (:wal? opts))
           (let [flags (or (get-env-flags raw-db) #{})]
@@ -190,7 +193,8 @@
           (conj (for [[k v] opts]
                   (lmdb/kv-tx :put c/opts k v :attr :data))
                 (lmdb/kv-tx :put c/meta :last-modified
-                            (metadata/next-last-modified raw-db) :attr :long)))))))
+                            (metadata/next-last-modified raw-db) :attr
+                            :long)))))))
 
 (defn- normalize-legacy-ha-nil-sentinels
   [opts]
@@ -212,7 +216,8 @@
   [lmdb opts]
   (let [opts (c/canonicalize-wal-opts opts)]
     (when-let [info (kv-info lmdb)]
-      (vswap! info merge (select-keys opts [:write-batch-size :write-batch-delay-us])))
+      (vswap! info merge
+              (select-keys opts [:write-batch-size :write-batch-delay-us])))
     (when (true? (:wal? opts))
       (let [runtime-opts (or (env-opts lmdb) {})
             info-v       (kv-info lmdb)
@@ -229,7 +234,8 @@
                     (not= v
                           (get-value lmdb c/kv-info k :keyword :data)))
                   wal-opts)]
-        (when (and info-v runtime-missing?)
+        (when (and info-v
+                   runtime-missing?)
           (vswap! info-v merge wal-opts))
         (when (and info-v
                    persisted-missing?
@@ -242,9 +248,9 @@
 
 (defn propagate-top-level-txlog-opts-to-kv-opts
   [opts]
-  (let [opts      (or opts {})
-        kv-opts?  (contains? opts :kv-opts)
-        kv-opts   (c/canonicalize-wal-opts (or (:kv-opts opts) {}))
+  (let [opts       (or opts {})
+        kv-opts?   (contains? opts :kv-opts)
+        kv-opts    (c/canonicalize-wal-opts (or (:kv-opts opts) {}))
         txlog-opts (into {}
                          (keep (fn [[k v]]
                                  (let [k' (c/canonical-wal-option-key k)]
@@ -281,7 +287,8 @@
                     (:wal-durability-profile opts)
                     ha-wal-durability-profile)]
     (when (= :relaxed profile)
-      (raise "Consensus-lease HA requires :wal-durability-profile :strict or :extra"
+      (raise
+        "Consensus-lease HA requires :wal-durability-profile :strict or :extra"
                {:error :ha/validation
                 :option :wal-durability-profile
                 :value profile}))
@@ -416,20 +423,20 @@
 (defn resolve-store-opts
   "Merge persisted, loaded, incoming, and default store options and validate."
   [dir incoming-opts0 opts persisted-opts loaded-opts]
-  (let [opts0      (or persisted-opts loaded-opts {})
-        opts1      (if (empty? opts0) (default-store-opts) opts0)
-        opts2-base (-> (merge opts1 opts)
-                       c/canonicalize-wal-opts
-                       normalize-ha-open-opts
-                       promote-kv-wal-opts)
-        opts2      (-> (if (and (or (some? persisted-opts)
-                                    (some? loaded-opts))
-                                (empty? (or incoming-opts0 {})))
-                         (propagate-top-level-txlog-opts-to-kv-opts
-                           opts2-base)
-                         opts2-base)
-                       normalize-ha-open-opts
-                       promote-kv-wal-opts)
+  (let [opts0       (or persisted-opts loaded-opts {})
+        opts1       (if (empty? opts0) (default-store-opts) opts0)
+        opts2-base  (-> (merge opts1 opts)
+                        c/canonicalize-wal-opts
+                        normalize-ha-open-opts
+                        promote-kv-wal-opts)
+        opts2       (-> (if (and (or (some? persisted-opts)
+                                     (some? loaded-opts))
+                                 (empty? (or incoming-opts0 {})))
+                          (propagate-top-level-txlog-opts-to-kv-opts
+                            opts2-base)
+                          opts2-base)
+                        normalize-ha-open-opts
+                        promote-kv-wal-opts)
         db-identity (or (:db-identity opts2)
                         (:db-name opts2)
                         (str (UUID/randomUUID)))

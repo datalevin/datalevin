@@ -165,12 +165,12 @@
         ^List outer-ts    (:tuples outer-rel)]
     (dotimes [i (.size outer-ts)]
       (let [^objects tuple (.get outer-ts i)
-            outer-key     (tuple-values tuple outer-key-i)
-            group-key     (tuple-values tuple group-i)
-            groups        (or (.get outer-groups outer-key)
-                              (let [groups (QueryKey$KeySet.)]
-                                (.put outer-groups outer-key groups)
-                                groups))]
+            outer-key      (tuple-values tuple outer-key-i)
+            group-key      (tuple-values tuple group-i)
+            groups         (or (.get outer-groups outer-key)
+                               (let [groups (QueryKey$KeySet.)]
+                                 (.put outer-groups outer-key groups)
+                                 groups))]
         (when (.add ^Set groups group-key)
           (when (< 1 (.size ^Set groups))
             (vreset! injective? false))
@@ -224,10 +224,12 @@
   [producer-plans ^Map outer-groups group-vars value-var
    input-count producer-disjoint?]
   (let [cross-producer? (< 1 (count producer-plans))
-        need-seen?      (and cross-producer? (not producer-disjoint?))
-        ^Set seen   (when need-seen?
-                          (QueryKey$KeySet. (int (min (long Integer/MAX_VALUE)
-                                              (long input-count)))))
+        need-seen?      (and cross-producer?
+                             (not producer-disjoint?))
+        ^Set seen
+        (when need-seen?
+              (QueryKey$KeySet. (int (min (long Integer/MAX_VALUE)
+                                  (long input-count)))))
         seen-lookup     (when need-seen? (r/array-lookup))
         sums            (QueryKey$KeyMap.)
         ^longs accepted (long-array 1)]
@@ -235,20 +237,20 @@
                     physical-identity-direct? value-i value-constant?
                     constant-value]}
             producer-plans]
-      (let [^List tuples (:tuples rel)
+      (let [^List tuples      (:tuples rel)
             ^ints outer-key-i outer-key-i
-            producer-seen? (and (not need-seen?) (not distinct?))
+            producer-seen?    (and (not need-seen?)
+                                   (not distinct?))
             ^Set producer-seen
             (when producer-seen?
-              (QueryKey$KeySet. (int (min (long Integer/MAX_VALUE)
-                                  (long (.size tuples))))))
-            producer-lookup (when producer-seen? (r/array-lookup))
-            identity-seen   (or seen producer-seen)
-            identity-lookup (or seen-lookup producer-lookup)
-            check-identity? (boolean identity-seen)
-            scratch (when (and check-identity?
-                               (not physical-identity-direct?))
-                      (object-array (count physical-plan)))]
+              (QueryKey$KeySet. (.size tuples)))
+            producer-lookup   (when producer-seen? (r/array-lookup))
+            identity-seen     (or seen producer-seen)
+            identity-lookup   (or seen-lookup producer-lookup)
+            check-identity?   (boolean identity-seen)
+            scratch           (when (and check-identity?
+                                         (not physical-identity-direct?))
+                                (object-array (count physical-plan)))]
         (dotimes [i (.size tuples)]
           (let [^objects tuple (.get tuples i)
                 identity
@@ -293,12 +295,12 @@
   (let [sink (distinct-sum-sink group-vars value-var)]
     (doseq [{:keys [rel outer-key-i identity-plan value-i value-constant?
                     constant-value]} producer-plans]
-      (let [^List tuples (:tuples rel)
+      (let [^List tuples      (:tuples rel)
             ^ints outer-key-i outer-key-i]
         (dotimes [i (.size tuples)]
           (let [^objects tuple (.get tuples i)
-                outer-key     (tuple-values tuple outer-key-i)
-                groups        (.get outer-groups outer-key)]
+                outer-key      (tuple-values tuple outer-key-i)
+                groups         (.get outer-groups outer-key)]
             (when groups
               (let [identity-key (planned-values tuple identity-plan)
                     value        (producer-value tuple value-i value-constant?
@@ -317,17 +319,17 @@
   [outer-rel producers
    {:keys [outer-key-vars group-vars with-vars value-var
            producer-disjoint?]}]
-  (let [producers (into []
-                        (filter #(some? (:tuples (or (:rel %) %))))
-                        producers)
+  (let [producers      (into []
+                             (filter #(some? (:tuples (or (:rel %) %))))
+                             producers)
         producer-plans (mapv #(producer-plan % outer-key-vars with-vars
                                              value-var)
                              producers)
-        input-count (reduce
-                      (fn [^long n {:keys [rel]}]
-                        (unchecked-add n
-                                       (long (.size ^List (:tuples rel)))))
-                      0 producer-plans)
+        input-count    (reduce
+                         (fn [^long n {:keys [rel]}]
+                           (unchecked-add n
+                                          (long (.size ^List (:tuples rel)))))
+                         0 producer-plans)
         {:keys [outer-groups injective? outer-count]}
         (outer-group-state outer-rel outer-key-vars group-vars)
         reduction
@@ -442,8 +444,9 @@
                             (= op1 GroupedAggregate/COUNT)) col0
                        (and (= op0 GroupedAggregate/COUNT)
                             (= op1 GroupedAggregate/KEY)) col1))]
-    (if (and key-column (instance? Long (aget ^objects (.get tuples 0)
-                                              (int key-column))))
+    (if (and key-column
+             (instance? Long (aget ^objects (.get tuples 0)
+                                   (int key-column))))
       (GroupedAggregate/countLongKeys
         tuples (int key-column) (= op0 GroupedAggregate/KEY) checkpoint)
       (.addRows (GroupedAggregate. (int-array (map first plans))
@@ -452,11 +455,12 @@
 
 (defn- eval-find-expr
   [expr context aggregate-value]
-  (let [op (get built-ins/query-fns (:symbol (:fn expr)))
+  (let [op   (get built-ins/query-fns (:symbol (:fn expr)))
         args (mapv (fn [arg]
                      (cond
                        (dp/aggregate? arg) (aggregate-value arg)
-                       (dp/find-expr? arg) (eval-find-expr arg context aggregate-value)
+                       (dp/find-expr? arg) (eval-find-expr
+                                             arg context aggregate-value)
                        :else              (-context-resolve arg context)))
                    (:args expr))]
     (apply op args)))
@@ -473,11 +477,12 @@
          (or known-distinct?
              (and (instance? PlainSymbol (:fn element))
                   (#{'sum 'avg 'count} (get-in element [:fn :symbol])))))
-    (let [f (resolve-aggregate-fn element context)
+    (let [f  (resolve-aggregate-fn element context)
           op (cond
                (identical? f (built-ins/aggregates 'sum)) GroupedAggregate/SUM
                (identical? f (built-ins/aggregates 'avg)) GroupedAggregate/AVG
-               (identical? f (built-ins/aggregates 'count)) GroupedAggregate/COUNT)]
+               (identical? f (built-ins/aggregates 'count))
+               GroupedAggregate/COUNT)]
       (when op
         [(attrs (:symbol (first (:args element)))) op]))))
 
@@ -488,14 +493,17 @@
   over the completed groups."
   [find-elements context rel symbols keep-group?]
   (when *unique-group-aggregation?*
-    (let [attrs           (:attrs rel)
-          ^List tuples    (:tuples rel)
-          known-distinct? (r/unique-on? rel symbols)
+    (let [attrs        (:attrs rel)
+          ^List tuples (:tuples rel)
+          known-distinct?
+          (r/unique-on? rel symbols)
           witness
-          (when (and (not known-distinct?) tuples
+          (when (and (not known-distinct?)
+                     tuples
                      (<= min-witness-check-rows (.size tuples)))
             (let [var (get-in context [:parsed-q :qwith 0 :symbol])]
-              (when (and (some #{var} symbols) (contains? attrs var)) var)))
+              (when (and (some #{var} symbols)
+                         (contains? attrs var)) var)))
           expressions? (and (or known-distinct? witness)
                             (some dp/find-expr? find-elements))
           reduced-elements
@@ -508,10 +516,11 @@
                           (distinct))
                     find-elements)
               find-elements))
-          plans (when reduced-elements
-                  (mapv #(grouped-column attrs context known-distinct? %)
-                        reduced-elements))]
-      (when (and plans (every? #(and % (some? (first %))) plans)
+          plans        (when reduced-elements
+                         (mapv #(grouped-column attrs context known-distinct? %)
+                               reduced-elements))]
+      (when (and plans
+                 (every? #(and % (some? (first %))) plans)
                  (every? #(contains? attrs %) symbols))
         (let [deadline timeout/*deadline*]
           (when (or known-distinct?
@@ -530,7 +539,8 @@
                            rows)]
               ;; HAVING addresses the logical result columns.
               (cond-> {:rows         (if keep-group?
-                                       (sequence (comp (filter keep-group?) (map vec)) rows)
+                                       (sequence (comp (filter keep-group?)
+                                                       (map vec)) rows)
                                        (map vec rows))
                        :input-tuples (.size tuples)
                        :group-count  (.groupCount result)}
@@ -557,8 +567,9 @@
   "Compute an aggregate over tuples at the given tuple index."
   [element aggregate-plans tuples tuple-idx]
   (let [[f args check!] (aggregate-plans element)
-        project #(nth % tuple-idx)]
-    (if (and (nil? check!) (empty? args)
+        project         #(nth % tuple-idx)]
+    (if (and (nil? check!)
+             (empty? args)
              (or (identical? f (built-ins/aggregates 'sum))
                  (identical? f (built-ins/aggregates 'avg))
                  (identical? f (built-ins/aggregates 'count))))
@@ -609,8 +620,10 @@
                     (conj result (eval-find-expr
                                    elem context
                                    (fn [arg]
-                                     (let [idx (var->idx (-> arg :args last :symbol))]
-                                       (compute-aggregate arg aggregate-plans tuples idx))))))
+                                     (let [idx (var->idx
+                                                 (-> arg :args last :symbol))]
+                                       (compute-aggregate arg aggregate-plans
+                                                          tuples idx))))))
 
              (dp/aggregate? elem)
              (recur (rest elements)
@@ -640,7 +653,7 @@
 
       (= 1 n)
       (let [^Map groups (QueryKey$KeyMap.)
-            idx             (aget group-idxs 0)]
+            idx         (aget group-idxs 0)]
         (doseq [tuple resultset]
           (let [key (nth tuple idx)]
             (if-let [^FastList bucket (.get groups key)]
@@ -649,7 +662,7 @@
         (.values groups))
 
       :else
-      (let [^Map groups (QueryKey$KeyMap.)
+      (let [^Map groups      (QueryKey$KeyMap.)
             ^objects scratch (object-array n)
             lookup           (r/array-lookup)]
         (doseq [tuple resultset]
@@ -769,7 +782,8 @@
               (fn [row]
                 (let [left  (read-left row)
                       right (read-right row)]
-                  (when (and (some? left) (some? right))
+                  (when (and (some? left)
+                             (some? right))
                     (pred-fn left right)))))
           (fn [row]
             (let [args (mapv #(% row) readers)]

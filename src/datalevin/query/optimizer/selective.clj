@@ -62,8 +62,10 @@
 
 (defn- selective-value-candidates
   [context]
-  (let [{:keys [parsed-q sources]} context
-        refs (delay (persistent! (count-variable-refs (transient {}) (:qwhere parsed-q))))]
+  (let [{:keys [parsed-q sources]}
+        context
+        refs (delay (persistent! (count-variable-refs (transient {})
+                                                      (:qwhere parsed-q))))]
     (into []
           (keep-indexed
             (fn [clause-idx [parsed-clause orig-clause]]
@@ -76,7 +78,8 @@
                       attr           (second parsed-pattern)
                       value          (nth parsed-pattern 2)]
                   (when (and e-sym
-                             (instance? Constant attr) (keyword? (:value attr))
+                             (instance? Constant attr)
+                             (keyword? (:value attr))
                              (instance? Constant value)
                              (not (rel-bound-var? context e-sym))
                              (< 1 (long (get @refs e-sym 0))))
@@ -153,33 +156,43 @@
   "Return the source and entity whose native scan already applies all filters
   and projections."
   [{:keys [parsed-q plan rels late-clauses]}]
-  (when (and (= 1 (count plan)) (empty? rels) (empty? late-clauses)
-             (nil? (:qreturn-map parsed-q)) (nil? (:qwith parsed-q))
+  (when (and (= 1 (count plan))
+             (empty? rels)
+             (empty? late-clauses)
+             (nil? (:qreturn-map parsed-q))
+             (nil? (:qwith parsed-q))
              (instance? FindRel (:qfind parsed-q)))
     (let [[source components] (first plan)
-          trace (first components)]
-      (when (and (= 1 (count components)) (= 1 (count trace)))
+          trace               (first components)]
+      (when (and (= 1 (count components))
+                 (= 1 (count trace)))
         (let [[init & merges] (:steps (first trace))]
           (when (and (= :init (some-> init qplan/-type))
-                     (every? #(and (= :merge (qplan/-type %)) (= 0 (:index %))) merges)
-                     (every? #(instance? Variable %) (dp/find-elements (:qfind parsed-q))))
+                     (every? #(and (= :merge (qplan/-type %)) (= 0 (:index %)))
+                             merges)
+                     (every? #(instance? Variable %)
+                             (dp/find-elements (:qfind parsed-q))))
             [source (first (:vars init))]))))))
 
 (defn- costed-selective-value-candidates
   [planned ^double base-cost candidates]
   (into []
         (comp
-          (map (fn [{:keys [source-sym entity-sym source pattern] :as candidate}]
-                 (let [fanout (long (av-size (.-store ^DB source) (second pattern) (nth pattern 2)))
-                       delayed-cost (delayed-anchor-cost planned source-sym entity-sym)
-                       anchor-cost  (selective-anchor-cost fanout)]
-                   (assoc candidate
-                          :fanout fanout
-                          :delayed-cost delayed-cost
-                          :anchor-cost anchor-cost
-                          :remaining-cost (max 0.0
-                                               (- base-cost delayed-cost))
-                          :saving (- delayed-cost anchor-cost)))))
+          (map
+            (fn [{:keys [source-sym entity-sym source pattern] :as candidate}]
+              (let [fanout
+                    (long (av-size (.-store ^DB source) (second pattern)
+                                   (nth pattern 2)))
+                    delayed-cost (delayed-anchor-cost planned source-sym
+                                                      entity-sym)
+                    anchor-cost  (selective-anchor-cost fanout)]
+                (assoc candidate
+                       :fanout fanout
+                       :delayed-cost delayed-cost
+                       :anchor-cost anchor-cost
+                       :remaining-cost (max 0.0
+                                            (- base-cost delayed-cost))
+                       :saving (- delayed-cost anchor-cost)))))
           ;; This is the cheap decision boundary. Only a value lookup cheaper
           ;; than a delayed step which dominates the rest of the plan is
           ;; allowed to perform speculative materialization. The margin keeps
@@ -194,7 +207,8 @@
         candidates))
 
 (defn- try-selective-value-candidate
-  [context {:keys [^long clause-idx source pattern entity-sym fanout anchor-cost]
+  [context {:keys [^long clause-idx source pattern entity-sym fanout
+                   anchor-cost]
             :as   candidate}
    ^double budget]
   (if (<= budget (double anchor-cost))
@@ -329,23 +343,30 @@
               (:clause-idx candidate) (:expansion candidate))
             (planned-context-for-cost))
         inline-size (long (estimated-plan-size inline-planned))
-        expands? (fn [plan]
-                   (some (comp late-expansion-operation? late-operation) (:late-clauses plan)))]
+        expands?    (fn [plan]
+                      (some (comp late-expansion-operation? late-operation)
+                            (:late-clauses plan)))]
     (when (and (<= 1 inline-size selective-rule-anchor-max-inline-size)
-               (< (* selective-rule-anchor-dominance-margin (double inline-size))
+               (< (* selective-rule-anchor-dominance-margin
+                     (double inline-size))
                   (double baseline-size))
                (not (expands? inline-planned)))
       (let [inline-cost (double (estimated-context-work inline-planned))]
-        (when (< (* selective-rule-anchor-dominance-margin inline-cost) baseline-cost)
-          (let [rule-planned (planned-context-for-cost (isolate-rule-expansion planned candidate))
+        (when (< (* selective-rule-anchor-dominance-margin inline-cost)
+                 baseline-cost)
+          (let [rule-planned   (planned-context-for-cost
+                                 (isolate-rule-expansion planned candidate))
                 rule-plan-size (long (estimated-plan-size rule-planned))]
             (when (and (<= 1 rule-plan-size selective-rule-anchor-max-rule-size)
                        (not (expands? rule-planned)))
-              (let [rule-plan-cost (double (estimated-context-work rule-planned))]
+              (let [rule-plan-cost (double (estimated-context-work
+                                             rule-planned))]
                 (assoc candidate
                        :inline-size inline-size :inline-cost inline-cost
-                       :rule-plan-size rule-plan-size :rule-plan-cost rule-plan-cost
-                       :saving (- baseline-cost (+ inline-cost rule-plan-cost)))))))))))
+                       :rule-plan-size rule-plan-size :rule-plan-cost
+                       rule-plan-cost
+                       :saving
+                       (- baseline-cost (+ inline-cost rule-plan-cost)))))))))))
 
 (defn- relation-covering-vars
   [rels vars]
@@ -357,14 +378,15 @@
 (defn- try-selective-rule-anchor
   [{:keys [sources] :as planned} candidate ^double baseline-cost]
   (let [{:keys [^long clause-idx clause rule-vars]
-         rule-plan-cost-value :rule-plan-cost} candidate
+         rule-plan-cost-value :rule-plan-cost}
+        candidate
         rule-plan-cost (double rule-plan-cost-value)
         resolved
         (binding [qu/*implicit-source* (get sources '$)]
           (qresolve/resolve-clause planned clause))
-        seed      (remove-materialized-clause resolved clause-idx)
-        rule-rel  (relation-covering-vars (:rels seed) rule-vars)
-        rule-rows (when rule-rel (relation-size rule-rel))]
+        seed           (remove-materialized-clause resolved clause-idx)
+        rule-rel       (relation-covering-vars (:rels seed) rule-vars)
+        rule-rows      (when rule-rel (relation-size rule-rel))]
     (cond
       (nil? rule-rows)
       (assoc candidate
@@ -397,15 +419,15 @@
       (let [output-cost
             (materialized-output-cost
               (long rule-rows) (count (:attrs rule-rel)))
-            rule-cost   (+ rule-plan-cost output-cost)
-            budget      (max 0.0 (- baseline-cost rule-cost))
-            propagated  (materialize-bound-patterns-with-cost seed budget)
+            rule-cost        (+ rule-plan-cost output-cost)
+            budget           (max 0.0 (- baseline-cost rule-cost))
+            propagated       (materialize-bound-patterns-with-cost seed budget)
             propagation-cost (double (:cost propagated))
-            residual    (when (:eligible? propagated)
-                          (-> (:context propagated)
-                              (reset-cost-planning)
-                              (planned-context-for-cost)))
-            residual-cost (when residual (estimated-context-work residual))
+            residual         (when (:eligible? propagated)
+                               (-> (:context propagated)
+                                   (reset-cost-planning)
+                                   (planned-context-for-cost)))
+            residual-cost    (when residual (estimated-context-work residual))
             candidate-cost
             (when residual-cost
               (+ rule-cost propagation-cost (double residual-cost)))]
@@ -522,37 +544,44 @@
    introduce its entity. The fully propagated relation and residual plan must
    then beat the unchanged plan before the rewrite is accepted."
   [context]
-  (loop [context context preplanned nil]
+  (loop [context    context
+         preplanned nil]
     (if-let [raw (seq (selective-value-candidates context))]
-      (let [planned (or preplanned (planned-context-for-cost context))
+      (let [planned         (or preplanned (planned-context-for-cost context))
             [source entity] (standalone-entity-scan planned)
-            candidates (if entity
-                         (remove #(and (= source (:source-sym %)) (= entity (:entity-sym %))) raw)
-                         raw)
-            selected (when (seq candidates)
-                       (let [base-cost (estimated-context-work planned)]
-                         (select-value-trial context
-                           (costed-selective-value-candidates planned base-cost candidates) base-cost)))]
+            candidates      (if entity
+                              (remove #(and (= source (:source-sym %))
+                                            (= entity (:entity-sym %))) raw)
+                              raw)
+            selected        (when (seq candidates)
+                              (let [base-cost (estimated-context-work planned)]
+                                (select-value-trial context
+                                  (costed-selective-value-candidates
+                                    planned base-cost candidates) base-cost)))]
         (if selected
           (recur (first selected) (second selected))
-          (assoc planned :datalevin.query-optimizer/selective-preplanned? true)))
+          (assoc planned :datalevin.query-optimizer/selective-preplanned?
+                 true)))
       (cond-> (or preplanned context)
-        preplanned (assoc :datalevin.query-optimizer/selective-preplanned? true)))))
+        preplanned (assoc :datalevin.query-optimizer/selective-preplanned?
+                          true)))))
 
 (defn- propagate-bounded-domain
   [planned]
   (if-let [candidate (first (domains/candidates planned))]
-    (let [domain (domains/materialize candidate)
+    (let [domain        (domains/materialize candidate)
           baseline-cost (estimated-context-work planned)
-          trial (when (and domain (domains/profitable? domain))
-                  (-> planned
-                      (domains/restrict-context domain)
-                      reset-cost-planning
-                      planned-context-for-cost))
-          trial-cost (when trial
-                       (+ (double (:producer-cost domain))
-                          (estimated-context-work trial)))
-          selected? (and trial-cost (< (double trial-cost) baseline-cost))]
+          trial         (when (and domain
+                                   (domains/profitable? domain))
+                          (-> planned
+                              (domains/restrict-context domain)
+                              reset-cost-planning
+                              planned-context-for-cost))
+          trial-cost    (when trial
+                          (+ (double (:producer-cost domain))
+                             (estimated-context-work trial)))
+          selected?     (and trial-cost
+                             (< (double trial-cost) baseline-cost))]
       (when qplan/*explain*
         (vswap! qplan/*explain* update :bounded-domain-decisions (fnil conj [])
                 {:anchor (get-in candidate [:anchor :form])
@@ -580,6 +609,7 @@
   dimension domain. Reuse the baseline when neither alternative wins."
   [context]
   (let [planned (materialize-selective-value-lookups* context)]
-    (if (and (:plan planned) (not= #{} (:result-set planned)))
+    (if (and (:plan planned)
+             (not= #{} (:result-set planned)))
       (propagate-bounded-domain planned)
       planned)))

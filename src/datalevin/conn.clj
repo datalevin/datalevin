@@ -42,7 +42,8 @@
 
 (defn conn?
   [conn]
-  (and (instance? clojure.lang.IDeref conn) (db/db? @conn)))
+  (and (instance? clojure.lang.IDeref conn)
+       (db/db? @conn)))
 
 (defn datalog-kv
   "Return the KV handle backing a Datalog connection or DB."
@@ -141,7 +142,8 @@
   ([] (conn-from-current-db (db/empty-db)))
   ([dir] (create-conn dir nil nil))
   ([dir schema] (create-conn dir schema nil))
-  ([dir schema opts] (conn-from-current-db (lifecycle/open-db dir schema opts))))
+  ([dir schema opts] (conn-from-current-db
+                       (lifecycle/open-db dir schema opts))))
 
 (defn close
   [conn]
@@ -221,7 +223,8 @@
 
   For a remote connection, the body runs on the client. Database calls make
   requests against one server-side write transaction, which remains open until
-  the body completes or aborts. The body is not sent to the server for execution.
+  the body completes or aborts. The body is not sent to the server for
+  execution.
 
   In local WAL mode, the outer explicit body is isolated from other queued
   requests, so its abort cannot roll back another caller's writes.
@@ -243,7 +246,7 @@
               (q query @cn 1))) "
   [[conn orig-conn opts] & body]
   `(let [orig-conn# ~orig-conn
-         opts# ~opts]
+         opts#      ~opts]
      (if-let [control# (datalog/control orig-conn#)]
        (datalog/with-transaction! control# orig-conn# (fn [~conn] ~@body) opts#)
        (with-compatibility-transaction [~conn orig-conn# opts#] ~@body))))
@@ -295,7 +298,8 @@
 
 (defn- try-direct-local-identity-transact!
   [conn prepared tx-meta]
-  (when-let [[report upsert?] (local/direct-identity-transact! conn prepared tx-meta)]
+  (when-let [[report upsert?] (local/direct-identity-transact!
+                                conn prepared tx-meta)]
     (observe-local-wal-tx-path! (if upsert? :identity-upsert :blind-insert))
     report))
 
@@ -310,7 +314,8 @@
 (defn- standalone-remote-transaction?
   [conn]
   (let [store (.-store ^DB @conn)]
-    (and (instance? DatalogStore store) (not (l/writing? store)))))
+    (and (instance? DatalogStore store)
+         (not (l/writing? store)))))
 
 (defn- direct-remote-transact!
   [conn tx-data tx-meta]
@@ -350,7 +355,8 @@
 (defn- transact-local-in-native-txn!
   [conn tx-data tx-meta kind outcome request-shape]
   (local/transact-in-native-txn!
-    conn tx-data tx-meta kind outcome request-shape #'transact-local-in-write-txn!))
+    conn tx-data tx-meta kind outcome request-shape
+    #'transact-local-in-write-txn!))
 
 (defn- execute-standalone-request!
   [conn tx-data tx-meta kind wal?
@@ -359,7 +365,8 @@
         :blind-insert (try-direct-local-blind-transact! conn plan tx-meta)
         :identity-upsert (try-direct-local-identity-transact! conn plan tx-meta)
         :scalar-update
-        (when-let [report (local/direct-scalar-update! conn plan tx-meta tx-data)]
+        (when-let [report (local/direct-scalar-update! conn plan tx-meta
+                                                       tx-data)]
           (observe-local-wal-tx-path! :scalar-update)
           report)
         :patch-idoc
@@ -383,7 +390,8 @@
      (when-not (identical? :general kind) kind)))
   ([conn tx-data tx-meta kind outcome request-shape]
    (local/transact-in-owned-txn!
-     conn tx-data tx-meta kind outcome request-shape #'transact-local-in-write-txn!)))
+     conn tx-data tx-meta kind outcome request-shape
+     #'transact-local-in-write-txn!)))
 
 (defn- -transact!
   ([conn tx-data tx-meta] (-transact! conn tx-data tx-meta nil nil nil))
@@ -400,7 +408,8 @@
                              (txcompile/stable-request-shape tx-data)))
          kind          (when-not outcome (or kind request-shape))
          direct?       (local/direct-transact-eligible? conn)
-         wal?          (and (not direct?) (local/wal-transact-eligible? conn))]
+         wal?          (and (not direct?)
+                            (local/wal-transact-eligible? conn))]
      (if (or direct? wal?)
        (execute-standalone-request!
          conn tx-data tx-meta kind wal?
@@ -422,9 +431,11 @@
                           (let [before ^DB @c
                                 report (if (instance? Store (.-store before))
                                          (transact-local-in-write-txn!
-                                           before tx-data tx-meta kind outcome request-shape)
+                                           before tx-data tx-meta kind outcome
+                                           request-shape)
                                          (with before tx-data tx-meta))]
-                            (reset! c (db/carry-runtime-opts (:db-after report) before))
+                            (reset! c (db/carry-runtime-opts (:db-after report)
+                                                             before))
                             report))]
              (assoc report :db-after @conn))))))))
 
@@ -545,7 +556,8 @@
 
 (defn- transact-compiled-local!
   ([conn tx-data tx-meta outcome]
-   (transact-compiled-local! conn tx-data tx-meta outcome (datalog/control conn)))
+   (transact-compiled-local! conn tx-data tx-meta outcome
+                             (datalog/control conn)))
   ([conn tx-data tx-meta outcome control]
    (let [report
          (if control
@@ -595,8 +607,10 @@
   ([conn tx-data tx-meta submitted]
    (let [submitted (or submitted (prepare-automatic-request conn tx-data))]
      ;; Remote preparation must run under the server's writer, including when
-     ;; callers share a connection. Client-side simulated batching could otherwise
-     ;; race transactions submitted by another client between prepare and commit.
+     ;; callers share a connection. Client-side simulated batching could
+     ;; otherwise
+     ;; race transactions submitted by another client between prepare and
+     ;; commit.
      (if (standalone-remote-transaction? conn)
        (let [report (direct-remote-transact! conn tx-data tx-meta)]
          (observe-txlog-sync-path! :direct-remote)
@@ -611,9 +625,11 @@
                                            {:request-shape request-shape})))
              control       (datalog/control conn)
              outcome       (if control
-                             (db/admit @conn tx-data :collected {:outcome outcome})
+                             (db/admit @conn tx-data :collected
+                                       {:outcome outcome})
                              outcome)
-             scalar?       (txcompile/scalar-update-strategy? (:strategy outcome))
+             scalar?       (txcompile/scalar-update-strategy?
+                             (:strategy outcome))
              kind
              (when-not (or outcome
                            (and (not owned?)
@@ -621,7 +637,9 @@
                request-shape)]
          ;; Owned scalar requests retain the enclosing writer's staging and
          ;; failure partition rather than entering the standalone scalar runner.
-         (if (and scalar? (not owned?) (nil? (l/explicit-transaction-timeout)))
+         (if (and scalar?
+                  (not owned?)
+                  (nil? (l/explicit-transaction-timeout)))
            (transact-compiled-local! conn tx-data tx-meta outcome control)
            (if control
              (let [observe!
@@ -647,11 +665,13 @@
                        control conn
                        (fn [tx]
                          (observe! @tx)
-                         ;; Preserve the timed runner's nested transaction rules.
+                         ;; Preserve the timed runner's nested transaction
+                         ;; rules.
                          (if scalar?
                            (transact-local-in-owned-txn!
                              tx tx-data tx-meta nil outcome request-shape)
-                           (-transact! tx tx-data tx-meta kind outcome request-shape)))
+                           (-transact! tx tx-data tx-meta kind outcome
+                                       request-shape)))
                        opts))]
                (notify-listeners! conn report)
                report)
@@ -665,7 +685,8 @@
                            opts
                            (when (and (instance? Store store)
                                       (not (l/writing? (.-lmdb ^Store store)))
-                                      (not (local/holds-store-write-lock? store)))
+                                      (not (local/holds-store-write-lock?
+                                             store)))
                              (l/read-env-opts (.-lmdb ^Store store)))]
                        (observe-embedded-path!
                          observe
@@ -702,7 +723,8 @@
   [conn request input tx-meta]
   (let [report (locking conn
                  (assert (active-conn-structural? conn))
-                 (let [database ^DB @conn store (:store database)
+                 (let [database ^DB @conn
+                       store    (:store database)
                        report
                        (db/remote-tx-report
                          (db/->TxReport
@@ -769,7 +791,7 @@
   ([conn callback] (listen-db! conn (random-uuid) callback))
   ([conn key callback]
    {:pre [(conn? conn) (ifn? callback)]}
-   (let [store (.-store ^DB @conn)
+   (let [store     (.-store ^DB @conn)
          listeners (:db-listeners (meta conn))]
      (when-not (instance? DatalogStore store)
        (raise "Database subscriptions require a remote Datalog connection"
@@ -865,7 +887,8 @@
    (update-schema-if-revision conn revision schema-update del-attrs nil))
   ([conn revision schema-update del-attrs rename-map]
    {:pre [(conn? conn)]}
-   (when-not (and (int? revision) (not (neg? (long revision))))
+   (when-not (and (int? revision)
+                  (not (neg? (long revision))))
      (raise "Expected schema revision must be a nonnegative long"
             {:error :schema/validation :revision revision}))
    (vld/validate-schema-update schema-update)
@@ -879,7 +902,7 @@
   [conn attr]
   {:pre [(conn? conn)]}
   (locking conn
-    (let [store (.-store ^DB (db conn))
+    (let [store  (.-store ^DB (db conn))
           result (i/index-attr store attr)]
       (db/refresh-cache store)
       result)))
@@ -918,7 +941,8 @@
   ([dir schema]
    (get-conn dir schema nil))
   ([dir schema opts]
-   (if (and (map? opts) (contains? opts :runtime-opts))
+   (if (and (map? opts)
+            (contains? opts :runtime-opts))
      (create-conn dir schema opts)
      (if-let [c (get @connections dir)]
        (if (closed? c) (new-conn dir schema opts) c)
@@ -940,7 +964,8 @@
           (with-conn [conn \"my-data-path\"]
             ;; body)
 
-          (with-conn [conn \"my-data-path\" {:likes {:db/cardinality :db.cardinality/many}}]
+          (with-conn [conn \"my-data-path\" {:likes {:db/cardinality
+        :db.cardinality/many}}]
             ;; body)
   "
   [spec & body]

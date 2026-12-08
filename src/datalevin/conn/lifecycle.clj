@@ -56,7 +56,8 @@
 
 (defn- shared-local-store-key
   [dir]
-  (when (and (string? dir) (not (u/dtlv-uri? dir)))
+  (when (and (string? dir)
+             (not (u/dtlv-uri? dir)))
     (.getCanonicalPath ^java.io.File (u/file dir))))
 
 (defn- acquire-shared-local-store

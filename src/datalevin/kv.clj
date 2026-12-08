@@ -10,6 +10,7 @@
 (ns ^:no-doc datalevin.kv
   "KV-layer helpers for txn-log APIs and floor-provider bookkeeping."
   (:require
+   [datalevin.inline :as inl]
    [datalevin.bits :as b]
    [datalevin.binding.cpp :as cpp]
    [datalevin.constants :as c]
@@ -68,7 +69,8 @@
 (defn- write-control
   [db]
   (let [control (independent-control db)]
-    (when-not (and (:server? control) *server-write-slot-held?*)
+    (when-not (and (:server? control)
+                   *server-write-slot-held?*)
       control)))
 
 (defn write-batch-delay-nanos
@@ -202,7 +204,7 @@
       (applied-lsn)
       (:last-applied-lsn ((:watermarks control))))
     (let [raw (raw-lmdb db)]
-      (if (satisfies? i/ITxLog raw)
+      (if (inl/implements-protocol? i/ITxLog raw)
         (:last-applied-lsn (i/txlog-watermarks raw))
         (kvtx/local-applied-lsn raw)))))
 
@@ -286,7 +288,8 @@
   `store` is the receiver symbol and `lmdb` the wrapped LMDB expression
   passed to `read-kv`. Each spec is `(method-name [args...])`, with the
   receiver omitted, and expands to
-  `(method-name [store args...] (custom-kv/read-kv :method-name store lmdb args...))`."
+  `(method-name [store args...] (custom-kv/read-kv :method-name store lmdb
+  args...))`."
   [store lmdb & specs]
   (cons 'do
         (map (fn [[mname args]]
@@ -342,7 +345,8 @@
     (visit-list-key-range [list-name visitor k-range k-type v-type])
     (visit-list-key-range [list-name visitor k-range k-type v-type raw-pred?])
     (visit-list-range [list-name visitor k-range k-type v-range v-type])
-    (visit-list-range [list-name visitor k-range k-type v-range v-type raw-pred?])
+    (visit-list-range [list-name visitor k-range k-type v-range v-type
+                       raw-pred?])
     (visit-list-sample [list-name indices visitor k-range k-type v-type])
     (visit-list-sample
       [list-name indices visitor k-range k-type v-type raw-pred?]))
@@ -523,7 +527,8 @@
       (txlog-reset-pending! (i/kv-info db)))
     (i/abort-transact-kv db))
   (check-ready [_]
-               (when (and handle (.get ^AtomicBoolean (:closed? handle)))
+               (when (and handle
+                          (.get ^AtomicBoolean (:closed? handle)))
                  (raise "LMDB handle is closed." {:type :lmdb/closed}))
                (i/check-ready db))
   (clear-dbi
@@ -532,9 +537,11 @@
     (if-let [control (independent-control db)]
       (do (i/check-ready this)
           (when-let [check! (:check! control)] (check!))
-          (when (and (:embedded? control) (l/writing? db))
+          (when (and (:embedded? control)
+                     (l/writing? db))
             ((:unsupported! control) :admin-inside-transaction))
-          (if (and (:embedded? control) (custom-kv/custom-dbi? db dbi-name))
+          (if (and (:embedded? control)
+                   (custom-kv/custom-dbi? db dbi-name))
             (custom-kv/clear! this db dbi-name)
             ((:clear-dbi! control) dbi-name)))
       (if (custom-kv/custom-dbi? db dbi-name)
@@ -543,7 +550,8 @@
 
   (close-kv
     [_]
-    (when (and (l/writing? db) (independent-control db))
+    (when (and (l/writing? db)
+               (independent-control db))
       (let [control (independent-control db)]
         (if (:embedded? control)
           (throw (ex-info "Close KV outside its transaction" {}))
@@ -568,7 +576,8 @@
             (close-with-txlog! db state)
             (i/close-transact-kv db))
           (i/close-transact-kv db)))))
-  (closed-kv? [_] (or (and handle (.get ^AtomicBoolean (:closed? handle)))
+  (closed-kv? [_] (or (and handle
+                           (.get ^AtomicBoolean (:closed? handle)))
                       (i/closed-kv? db)))
   (copy [this dest] (.copy this dest false))
   (copy
@@ -584,7 +593,8 @@
         ((:unsupported! control) :drop-dbi)))
     (custom-kv/guard-internal! db dbi-name)
     (locking (l/write-txn db)
-      (when (and (custom-kv/custom-dbi? db dbi-name) (some? @(l/write-txn db)))
+      (when (and (custom-kv/custom-dbi? db dbi-name)
+                 (some? @(l/write-txn db)))
         (raise "Drop a custom DBI outside an explicit transaction"
                {:error :custom-type/drop-transaction :dbi dbi-name}))
       (when (custom-kv/custom-dbi? db dbi-name)
@@ -610,7 +620,8 @@
   (open-dbi
     [this dbi-name opts]
     (when-let [check! (:check! (independent-control db))] (check!))
-    (when (and (:embedded? (independent-control db)) (l/writing? db))
+    (when (and (:embedded? (independent-control db))
+               (l/writing? db))
       ((:unsupported! (independent-control db)) :open-dbi))
     (if-let [open! (:open-dbi! (independent-control db))]
       (do (.check-ready this) (open! dbi-name opts))
@@ -627,7 +638,8 @@
   (open-list-dbi
     [this list-name opts]
     (when-let [check! (:check! (independent-control db))] (check!))
-    (when (and (:embedded? (independent-control db)) (l/writing? db))
+    (when (and (:embedded? (independent-control db))
+               (l/writing? db))
       ((:unsupported! (independent-control db)) :open-dbi))
     (if-let [control (when-let [control (independent-control db)]
                        (when (:open-dbi! control) control))]
@@ -670,14 +682,17 @@
     (if-let [control (write-control db)]
       (do (.check-ready this)
           (cond
-            (and (:embedded? control) (custom-kv/custom-txs? db dbi-name txs))
+            (and (:embedded? control)
+                 (custom-kv/custom-txs? db dbi-name txs))
             (custom-kv/transact! this db dbi-name txs k-type v-type raw-lmdb)
             (l/writing? db)
-            (if (and (:embedded? control) (not (l/row-capture db)))
+            (if (and (:embedded? control)
+                     (not (l/row-capture db)))
               (transact-with-txlog!
                 db (txlog/state db) dbi-name txs k-type v-type)
               (i/transact-kv db dbi-name txs k-type v-type))
-            (and (:embedded? control) (Thread/holdsLock (l/write-txn db)))
+            (and (:embedded? control)
+                 (Thread/holdsLock (l/write-txn db)))
             (transact-with-txlog!
               db (txlog/state db) dbi-name txs k-type v-type)
             :else ((:transact! control) dbi-name txs k-type v-type)))
@@ -814,7 +829,8 @@
             dbis                       (:dbis info)
             ^ValueReaderState previous (.get state)
             ^ValueReaderState current
-            (if (and previous (identical? raw (.-raw previous))
+            (if (and previous
+                     (identical? raw (.-raw previous))
                      (identical? dbis (.-dbis previous)))
               previous
               (let [dbi (i/get-dbi raw dbi-name false)
@@ -824,7 +840,8 @@
                       (contains? (:custom-dbis @(i/kv-info raw)) dbi-name))]
                 (.set state current)
                 current))]
-        (if (and (.-custom? current) (not l/*raw-kv?*))
+        (if (and (.-custom? current)
+                 (not l/*raw-kv?*))
           (i/get-value db dbi-name k k-type v-type ignore-key?)
           (if encoded?
             (enc/read-result
@@ -864,7 +881,7 @@
   ([db dbi-name k f] (update-kv db dbi-name k f :data :data))
   ([db dbi-name k f k-type] (update-kv db dbi-name k f k-type :data))
   ([db dbi-name k f k-type v-type & args]
-   (if (satisfies? i/IRemoteKV db)
+   (if (inl/implements-protocol? i/IRemoteKV db)
      (i/remote-update-kv db dbi-name k f k-type v-type args)
      (if-let [update!
               (when-not (or (l/writing? db)
@@ -893,7 +910,7 @@
   ([db dbi-name f] (prepare-update-kv db dbi-name f :data :data))
   ([db dbi-name f k-type] (prepare-update-kv db dbi-name f k-type :data))
   ([db dbi-name f k-type v-type & args]
-   (if (satisfies? i/IRemotePreparedUpdate db)
+   (if (inl/implements-protocol? i/IRemotePreparedUpdate db)
      (i/prepare-remote-update db dbi-name f k-type v-type args)
      (prepared/prepared-read
        #(apply update-kv db dbi-name % f k-type v-type args)
@@ -908,7 +925,7 @@
   ([db dbi-name k-type v-type]
    (prepare-get-value db dbi-name k-type v-type true))
   ([db dbi-name k-type v-type ignore-key?]
-   (if (satisfies? i/IRemotePrepared db)
+   (if (inl/implements-protocol? i/IRemotePrepared db)
      (i/prepare-remote-read
        db :get-value [dbi-name nil k-type v-type ignore-key?])
      (let [reader (value-reader dbi-name k-type v-type ignore-key?)]

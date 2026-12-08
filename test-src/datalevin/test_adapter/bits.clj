@@ -95,7 +95,8 @@
    (adapter/call! :bits/put-buffer [buffer value value-type])))
 
 (defn put-bf
-  "Clear, write through the selected backend, and flip. Nil leaves the buffer alone."
+  "Clear, write through the selected backend, and flip. Nil leaves the buffer
+  alone."
   [^ByteBuffer buffer value value-type]
   (when-some [value value]
     (.clear buffer)
@@ -108,7 +109,8 @@
    (adapter/call! :bits/read-buffer [buffer value-type])))
 
 (defn buffer-reader
-  "Capture a storage type; dispatch to the active backend when the reader is called."
+  "Capture a storage type; dispatch to the active backend when the reader is
+  called."
   [value-type]
   (fn [buffer] (read-buffer buffer value-type)))
 
@@ -141,7 +143,8 @@
   (adapter/call! :bits/avg->r [buffer]))
 
 (defn acquire-serialized-bf
-  "Acquire a JVM heap buffer containing the selected codec's bytes, ready to read.
+  "Acquire a JVM heap buffer containing the selected codec's bytes, ready to
+  read.
   Return it with buffer/return-array-buffer after synchronous consumption."
   ^ByteBuffer [value]
   (adapter/call! :bits/acquire-serialized-bf [value]))

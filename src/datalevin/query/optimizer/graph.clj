@@ -59,14 +59,16 @@
 
 (defn- not-join-clause?
   [clause]
-  (and (shape/list-clause? clause) (= 'not-join (shape/clause-head clause))))
+  (and (shape/list-clause? clause)
+       (= 'not-join (shape/clause-head clause))))
 
 (defn- residual-pattern?
   [sources clause]
   (when (instance? Pattern clause)
     (let [source (get sources (dp/source-symbol (:source clause)))
           attr   (second (:pattern clause))]
-      (and source (db/-searchable? source)
+      (and source
+           (db/-searchable? source)
            (instance? Constant attr)
            (let [props (get (db/-schema source) (:value attr))
                  value (nth (:pattern clause) 2 nil)]
@@ -84,26 +86,29 @@
   [clause]
   (cond
     (instance? Pattern clause) true
-    (instance? Predicate clause) (shape/scalar-comparison-predicate? (dp/source clause))
+    (instance? Predicate clause) (shape/scalar-comparison-predicate?
+                                   (dp/source clause))
     (instance? Not clause) (every? not-join-body-clause? (:clauses clause))
     :else false))
 
 (defn- not-join-optimizable?
   "Conservative check for planner-handled not-join."
   [sources parsed-clause orig-clause]
-  (when (and (instance? Not parsed-clause) (not-join-clause? orig-clause))
-    (let [vars             (into []
-                                 (comp (map :symbol) (filter shape/binding-var?))
-                                 (:vars parsed-clause))
-          clauses          (:clauses parsed-clause)
-          src              (shape/clause-source orig-clause '$)
-          supported-body?  (every? not-join-body-clause? clauses)
-          clause-sources   (into #{} (map #(dp/source-symbol (:source %)))
-                                 (dp/collect #(instance? Pattern %) clauses))
-          body-vars        (shape/collect-vars clauses)
-          all-vars-used?   (set/subset? (set vars) body-vars)
-          searchable-src?  (when-let [db (get sources src)]
-                             (db/-searchable? db))]
+  (when (and (instance? Not parsed-clause)
+             (not-join-clause? orig-clause))
+    (let [vars            (into []
+                                (comp (map :symbol)
+                                      (filter shape/binding-var?))
+                                (:vars parsed-clause))
+          clauses         (:clauses parsed-clause)
+          src             (shape/clause-source orig-clause '$)
+          supported-body? (every? not-join-body-clause? clauses)
+          clause-sources  (into #{} (map #(dp/source-symbol (:source %)))
+                                (dp/collect #(instance? Pattern %) clauses))
+          body-vars       (shape/collect-vars clauses)
+          all-vars-used?  (set/subset? (set vars) body-vars)
+          searchable-src? (when-let [db (get sources src)]
+                            (db/-searchable? db))]
       (when (and (not (contains-residual-pattern? sources parsed-clause))
                  searchable-src?
                  (seq vars)
@@ -188,7 +193,8 @@
     (vector? branch)
     (shape/clause-source branch '$)
 
-    (and (sequential? branch) (= 'and (first branch)))
+    (and (sequential? branch)
+         (= 'and (first branch)))
     (when-let [first-clause (second branch)]
       (infer-branch-source first-clause))
 
@@ -218,7 +224,8 @@
     (vector? branch)
     true
 
-    (and (sequential? branch) (= 'and (first branch)))
+    (and (sequential? branch)
+         (= 'and (first branch)))
     true
 
     :else false))
@@ -265,7 +272,8 @@
                   v-var (when (<= 3 (count pat))
                           (let [v (nth pat 2)]
                             (when (instance? Variable v) (:symbol v))))]
-              (if (and (shape/binding-var? e-var) (shape/binding-var? v-var))
+              (if (and (shape/binding-var? e-var)
+                       (shape/binding-var? v-var))
                 (-> m
                     (update e-var (fnil conj #{}) v-var)
                     (update v-var (fnil conj #{}) e-var))
@@ -313,7 +321,8 @@
                     rule-vars           (filterv shape/binding-var? args)
                     has-reachable?      (some reachable rule-vars)
                     unreachable-in-rule (filter unreachable-entities rule-vars)]
-                (if (and has-reachable? (seq unreachable-in-rule))
+                (if (and has-reachable?
+                         (seq unreachable-in-rule))
                   (into derived unreachable-in-rule)
                   derived))
               derived))
@@ -328,7 +337,8 @@
                 (let [or-vars           (get-or-join-vars clause)
                       has-reachable?    (some reachable or-vars)
                       unreachable-in-or (filter unreachable-vars or-vars)]
-                  (if (and has-reachable? (seq unreachable-in-or))
+                  (if (and has-reachable?
+                           (seq unreachable-in-or))
                     (into derived unreachable-in-or)
                     derived)))
               derived))
@@ -362,21 +372,22 @@
 
 (defn- depends-on-rule-output?
   [clause rule-derived-vars]
-  (when (and rule-derived-vars (instance? Pattern clause))
+  (when (and rule-derived-vars
+             (instance? Pattern clause))
     (let [e-var (get-in clause [:pattern 0 :symbol])]
       (and (shape/binding-var? e-var)
            (contains? rule-derived-vars e-var)))))
 
 (defn- split-clauses
   [{:keys [sources parsed-q rels rules] :as context}]
-  (let [resolved    (reduce (fn [rs {:keys [attrs]}]
-                              (set/union rs (set (keys attrs))))
-                            #{} rels)
-        input-bound (reduce (fn [s {:keys [attrs]}]
-                              (into s (keys attrs)))
-                            #{} rels)
-        qwhere      (vec (:qwhere parsed-q))
-        clauses     (:qorig-where parsed-q)
+  (let [resolved        (reduce (fn [rs {:keys [attrs]}]
+                                  (set/union rs (set (keys attrs))))
+                                #{} rels)
+        input-bound     (reduce (fn [s {:keys [attrs]}]
+                                  (into s (keys attrs)))
+                                #{} rels)
+        qwhere          (vec (:qwhere parsed-q))
+        clauses         (:qorig-where parsed-q)
         pattern-entity-vars
         (into #{}
               (comp
@@ -510,7 +521,8 @@
 
 (defn- dfs
   [graph start]
-  (loop [stack [start] visited #{}]
+  (loop [stack   [start]
+         visited #{}]
     (if (empty? stack)
       visited
       (let [v     (peek stack)
@@ -523,7 +535,8 @@
 
 (defn connected-components
   [graph]
-  (loop [vertices (keys graph) components []]
+  (loop [vertices   (keys graph)
+         components []]
     (if (empty? vertices)
       components
       (let [component (dfs graph (first vertices))]
@@ -537,7 +550,9 @@
      (let [{:keys [bound-var free-vars]}
            (extract-or-join-info will-be-bound clause)
            target-entities (find-nodes-using-vars graph free-vars)]
-       (if (and bound-var (seq target-entities) (contains? graph bound-var))
+       (if (and bound-var
+                (seq target-entities)
+                (contains? graph bound-var))
          {:graph
           (reduce
            (fn [g tgt-entity]
@@ -590,7 +605,8 @@
                                      (map remove-src)
                                      (map #(resolve-lookup-refs deps sources %))
                                      (map #(make-nodes deps %)))
-                                   (group-by #(shape/clause-source % '$) opt-clauses))
+                                   (group-by #(shape/clause-source % '$)
+                                             opt-clauses))
         {:keys [graph unlinked]}
         (reduce
           (fn [{:keys [graph unlinked]} clause]

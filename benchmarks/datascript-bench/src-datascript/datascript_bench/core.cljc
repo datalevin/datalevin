@@ -5,8 +5,10 @@
 
 (defn random-man []
   {:db/id     (str (vswap! next-eid inc))
-   :name      (rand-nth ["Ivan" "Petr" "Sergei" "Oleg" "Yuri" "Dmitry" "Fedor" "Denis"])
-   :last-name (rand-nth ["Ivanov" "Petrov" "Sidorov" "Kovalev" "Kuznetsov" "Voronoi"])
+   :name      (rand-nth ["Ivan" "Petr" "Sergei" "Oleg" "Yuri" "Dmitry" "Fedor"
+                         "Denis"])
+   :last-name (rand-nth ["Ivanov" "Petrov" "Sidorov" "Kovalev" "Kuznetsov"
+                         "Voronoi"])
    :sex       (rand-nth [:male :female])
    :age       (rand-int 100)
    :salary    (rand-int 100000)})

@@ -3,7 +3,8 @@
 (ns ^:no-doc datalevin.txlog.append
   "Shared append metadata. An LSN selects a record in a batch; there is no
   per-transaction durability object or completion signal here."
-  (:import [java.nio.channels FileChannel]))
+  (:import
+   [java.nio.channels FileChannel]))
 
 (defprotocol IAppendBatch
   (first-lsn [batch])
@@ -11,7 +12,8 @@
   (segment-id [batch])
   (channel [batch])
   (sync-manager [batch])
-  (ownership-token [batch] "The retained WAL span's claim, or nil for standalone appends.")
+  (ownership-token
+    [batch] "The retained WAL span's claim, or nil for standalone appends.")
   (started-ms [batch])
   (deadline-ns [batch])
   (timeout-ms [batch])
@@ -48,15 +50,18 @@
    (create lo sid ch manager started deadline timeout near-roll records nil))
   ([lo sid ch manager started deadline timeout near-roll records owner-token]
    (when (empty? records)
-     (throw (IllegalArgumentException. "An append batch must contain a record")))
+     (throw (IllegalArgumentException.
+              "An append batch must contain a record")))
    (AppendBatch. (long lo) (+ (long lo) (dec (long (count records))))
                  (long sid) ch manager (long started) (long deadline)
                  (long timeout) (boolean near-roll) records owner-token)))
 
 (defn commit-info
-  "Materialize the exact record's commit metadata only at an API/native boundary."
+  "Materialize the exact record's commit metadata only at an API/native
+  boundary."
   [batch lsn]
-  (assoc (record-info batch lsn) :lsn (long lsn) :segment-id (segment-id batch)))
+  (assoc (record-info batch lsn) :lsn (long lsn) :segment-id
+         (segment-id batch)))
 
 (deftype PendingCommit [record check! drain! ^:unsynchronized-mutable receipt]
   Runnable
@@ -67,7 +72,8 @@
   (deref [_] receipt))
 
 (defn marker-info
-  "A staged marker needs the assigned position. Only a completed append has a receipt."
+  "A staged marker needs the assigned position. Only a completed append has a
+  receipt."
   [token]
   (if (instance? PendingCommit token)
     (.-record ^PendingCommit token)

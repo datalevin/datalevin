@@ -44,7 +44,8 @@ for more details.")
 
 (defn start-scheduled-sync
   [scheduled-sync dir lmdb write-lock]
-  (let [scheduler ^ScheduledExecutorService (u/get-scheduler)
+  (let [scheduler
+        ^ScheduledExecutorService (u/get-scheduler)
         fut (.scheduleWithFixedDelay
              scheduler
              ^Runnable #(let [exe (a/get-executor)]
@@ -122,7 +123,8 @@ for more details.")
   nil)
 
 (defn register-shutdown-root!
-  "Drain a server's requests before JVM hooks close environments under its root."
+  "Drain a server's requests before JVM hooks close environments under its
+  root."
   [root owner stop!]
   (swap! shutdown-root-actions assoc (canonical-dir-key (io/file root))
          {:owner owner :stop! stop!})

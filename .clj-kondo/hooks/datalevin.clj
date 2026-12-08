@@ -1,5 +1,6 @@
 (ns hooks.datalevin
-  (:require [clj-kondo.hooks-api :as api]))
+  (:require
+   [clj-kondo.hooks-api :as api]))
 
 (defn- token
   [x]
@@ -56,15 +57,15 @@
   [{:keys [node]}]
   (let [[_ binding & body] (:children node)
         [sym init & extra] (:children binding)
-        init (or init (nil-node))]
+        init               (or init (nil-node))]
     {:node (let-node [sym init]
                      (concat extra body))}))
 
 (defn scan
   [{:keys [node]}]
   (let [[_ lmdb dbi-name call error keep-rtx?] (:children node)
-        body (cond-> [call error]
-               keep-rtx? (conj keep-rtx?))]
+        body                                   (cond-> [call error]
+                                                 keep-rtx? (conj keep-rtx?))]
     {:node (let-node [(token 'dbi) (nil-node)
                       (token 'rtx) (nil-node)
                       (token 'cur) (nil-node)
@@ -89,9 +90,9 @@
 (defn cond-plus
   [{:keys [node]}]
   (let [clauses (:children node)]
-    (loop [clauses (next clauses)
-           bindings []
-           pre-body []
+    (loop [clauses   (next clauses)
+           bindings  []
+           pre-body  []
            cond-body []]
       (if-let [[test expr & more] (seq clauses)]
         (case (node-sexpr test)
@@ -166,7 +167,8 @@
         wire-op   (or (:op opts) (keyword (name mname)))
         freeze    (:serialize opts)
         frozen    (some-> freeze (as-> f (symbol (str "frozen-" (name f)))))
-        wire-args (mapv #(if (and frozen (= % freeze)) frozen %) (rest args))
+        wire-args (mapv #(if (and frozen
+                                  (= % freeze)) frozen %) (rest args))
         call      (concat request
                           [wire-op (into ['db-name] wire-args) 'writing?])
         call      (if (:chatty opts)
@@ -234,7 +236,8 @@
 
 (defn deftype-plus
   [{:keys [node]}]
-  (let [[_ name fields & body] (:children node)
+  (let [[_ name fields & body]
+        (:children node)
         expand (fn [child]
                  (let [s (node-sexpr child)]
                    (if (and (seq? s)

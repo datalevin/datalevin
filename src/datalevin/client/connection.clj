@@ -60,6 +60,7 @@
              (.clear probe)
              (zero? (.read ch probe))
              (finally
-               (when (and blocking? (.isOpen ch))
+               (when (and blocking?
+                          (.isOpen ch))
                  (.configureBlocking ch true)))))
          (catch Exception _ false))))

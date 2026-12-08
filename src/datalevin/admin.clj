@@ -29,52 +29,56 @@
   [[nil "--uri-env VAR" "Environment variable containing the server URI"
     :default "DATALEVIN_URI"
     :validate [#(not (str/blank? %)) "Must name an environment variable"]]
-   [nil "--timeout-ms MS" "Timeout per authentication or request, not the whole sweep"
+   [nil "--timeout-ms MS"
+    "Timeout per authentication or request, not the whole sweep"
     :default 60000 :parse-fn #(Long/parseLong %)
-    :validate [#(<= 1 (long %) Integer/MAX_VALUE) "Must be a positive 32-bit integer"]]
+    :validate [#(<= 1 (long %) Integer/MAX_VALUE)
+               "Must be a positive 32-bit integer"]]
    [nil "--database NAME" "Named database; repeat to select more databases"
     :assoc-fn (fn [options key value]
                 (update options key (fnil conj []) value))
     :validate [#(not (str/blank? %)) "Must name a database"]]
-   [nil "--all-databases" "Select the contacted node's complete database catalog"]
-   [nil "--status-concurrency N" "Concurrent status reads (default 1; maximum 16)"
+   [nil "--all-databases"
+    "Select the contacted node's complete database catalog"]
+   [nil "--status-concurrency N"
+    "Concurrent status reads (default 1; maximum 16)"
     :parse-fn #(Long/parseLong %)
     :validate [#(<= 1 (long %) 16) "Must be between 1 and 16"]]
    [nil "--dry-run" "Plan WAL GC without deleting segments (wal-gc only)"]])
 
 (def help
-  "Command admin - administer databases on the contacted server.
-
-Usage: dtlv admin [options] status (--all-databases | --database NAME ...)
-       dtlv admin [options] wal-gc (--all-databases | --database NAME ...) [--dry-run]
-       dtlv admin [options] backup (--all-databases | --database NAME ...) DEST
-
-Options:
-  --uri-env VAR       Server URI environment variable (default DATALEVIN_URI)
-  --timeout-ms MS     Per-request timeout in milliseconds (default 60000)
-  --database NAME     Select a database; repeatable, normalized and deduplicated
-  --all-databases     Select the contacted node's catalog, including closed DBs
-  --status-concurrency N  Concurrent status reads, 1–16 (default 1; status only)
-  --dry-run          Plan WAL GC without unlinking files (wal-gc only)
-  -h, --help          Show this help
-
-Status does not open closed databases. Named status requires database view
-permission. WAL GC requires database alter permission. Global enumeration also
-requires database create and server view. WAL GC opens closed targets and leaves
-them open, including in dry runs; it never closes other clients' databases.
-Explicit GC deletes every floor-safe segment, ignoring retention age/byte caps.
-Partial failures retain native results and exit 1. Directory sync may fail or be
-unsupported (including Windows) after deletion; such a result also exits 1.
-Results are one EDN map per target. Diagnostics go to stderr.
-Exit codes: 0 success; 1 target failure; 2 invalid invocation or discovery failure.
-WAL-disabled and rollback GC skips exit 0. Backup creates a new local DEST with
-one independently usable database directory per target. The parent must exist.
-Do not place DEST under a live server's data root. Failed transfers remain in
-DEST/.incomplete. Backup needs view permission, plus alter when flushing indexes.
-Budget a server temp copy plus a destination copy; writers resume after capture.
-
-Example:
-  dtlv admin --uri-env DATALEVIN_URI status --database orders --database users")
+  (clojure.core/str
+    "Command admin - administer databases on the contacted "
+    "server.\n\nUsage: dtlv admin [options] status (--all-databases | "
+    "--database NAME ...)\n       dtlv admin [options] wal-gc "
+    "(--all-databases | --database NAME ...) [--dry-run]\n       dtlv "
+    "admin [options] backup (--all-databases | --database NAME ...) "
+    "DEST\n\nOptions:\n  --uri-env VAR       Server URI environment "
+    "variable (default DATALEVIN_URI)\n  --timeout-ms MS     Per-request "
+    "timeout in milliseconds (default 60000)\n  --database NAME     Select "
+    "a database; repeatable, normalized and deduplicated\n  "
+    "--all-databases     Select the contacted node's catalog, including "
+    "closed DBs\n  --status-concurrency N  Concurrent status reads, 1–16 "
+    "(default 1; status only)\n  --dry-run          Plan WAL GC without "
+    "unlinking files (wal-gc only)\n  -h, --help          Show this "
+    "help\n\nStatus does not open closed databases. Named status requires d"
+    "atabase view\npermission. WAL GC requires database alter permission. G"
+    "lobal enumeration also\nrequires database create and server view. WAL "
+    "GC opens closed targets and leaves\nthem open, including in dry runs; "
+    "it never closes other clients' databases.\nExplicit GC deletes every f"
+    "loor-safe segment, ignoring retention age/byte caps.\nPartial "
+    "failures retain native results and exit 1. Directory sync may fail or "
+    "be\nunsupported (including Windows) after deletion; such a result "
+    "also exits 1.\nResults are one EDN map per target. Diagnostics go to s"
+    "tderr.\nExit codes: 0 success; 1 target failure; 2 invalid invocation "
+    "or discovery failure.\nWAL-disabled and rollback GC skips exit 0. "
+    "Backup creates a new local DEST with\none independently usable "
+    "database directory per target. The parent must exist.\nDo not place "
+    "DEST under a live server's data root. Failed transfers remain "
+    "in\nDEST/.incomplete. Backup needs view permission, plus alter when "
+    "flushing indexes.\nBudget a server temp copy plus a destination copy; "
+    "writers resume after capture.\n\nExample:\n  dtlv admin --uri-env "
+    "DATALEVIN_URI status --database orders --database users"))
 
 (defn validate-options
   [options arguments]
@@ -90,18 +94,24 @@ Example:
                                     (= "backup" (first arguments))
                                     (not (str/blank? (second arguments))))))
                       "Expected admin status, wal-gc, or backup DEST"
-                      (and (:dry-run options) (not= "wal-gc" (first arguments)))
+                      (and (:dry-run options)
+                           (not= "wal-gc" (first arguments)))
                       "--dry-run is only supported by wal-gc"
-                      (not (and (integer? concurrency) (<= 1 concurrency 16)))
+                      (not (and (integer? concurrency)
+                                (<= 1 concurrency 16)))
                       "--status-concurrency must be between 1 and 16"
                       (and (some? (:status-concurrency options))
                            (not= "status" (first arguments)))
                       "--status-concurrency is only supported by status"
                       (:all options)
-                      "--all selects sub-databases; use --all-databases for admin"
-                      (= (boolean (:all-databases options)) (boolean (seq names)))
+                      (clojure.core/str
+                        "--all selects sub-databases; use --all-databases "
+                        "for admin")
+                      (= (boolean (:all-databases options))
+                         (boolean (seq names)))
                       "Select exactly one of --all-databases or --database NAME"
-                      (some str/blank? names) "Database names must not be blank")]
+                      (some str/blank? names)
+                      "Database names must not be blank")]
     (if error
       {:exit-message (str error "\n\n" help) :exit-code 2}
       {:command   "admin" :options (assoc options :database names)
@@ -157,8 +167,11 @@ Example:
 
 (defn- print-result
   [result]
-  (binding [*print-length*   nil  *print-level* nil *print-meta* false
-            *print-readably* true *print-dup*   false]
+  (binding [*print-length*   nil
+            *print-level*    nil
+            *print-meta*     false
+            *print-readably* true
+            *print-dup*      false]
     (prn result)))
 
 (def ^:private catalog-query
@@ -169,7 +182,8 @@ Example:
   [request connection runtime?]
   (let [response (request connection :list-databases
                           [{:admin? true :runtime? runtime?}])]
-    (if (and (map? response) (vector? (:admin-statuses response)))
+    (if (and (map? response)
+             (vector? (:admin-statuses response)))
       (let [rows (:admin-statuses response)]
         (when-not (and (every?
                          #(and (string? (:db-name %))
@@ -192,7 +206,8 @@ Example:
       ;; Older servers ignore list-databases options and return names. Keep
       ;; identity checks on that path, without fetching unused open state.
       (do
-        (when-not (and (sequential? response) (every? string? response))
+        (when-not (and (sequential? response)
+                       (every? string? response))
           (throw (ex-info "Invalid database catalog"
                           {:error :admin/invalid-result})))
         (let [catalog (into {}
@@ -221,7 +236,8 @@ Example:
       (some (fn [cause]
               (let [data (ex-data cause)
                     code (error-code data)]
-                (or (and (instance? IOException cause) (not local-io?))
+                (or (and (instance? IOException cause)
+                         (not local-io?))
                     (instance? InterruptedException cause)
                     (instance? InterruptedIOException cause)
                     (instance? ClosedByInterruptException cause)
@@ -237,7 +253,8 @@ Example:
 
 (defn- validate-status
   [{:keys [db-name db-id db-type] :as target} result]
-  (when-not (and (map? result) (set? (:admin-capabilities result)))
+  (when-not (and (map? result)
+                 (set? (:admin-capabilities result)))
     (throw (ex-info "Server does not support admin status"
                     {:error :admin/unsupported-server})))
   (when-not (and (= db-name (:db-name result))
@@ -254,7 +271,8 @@ Example:
 (defn- read-status
   ([request connection target] (read-status request connection target true))
   ([request connection {:keys [db-name] :as target} runtime?]
-   (when (and (contains? target :db-id) (nil? (:db-id target)))
+   (when (and (contains? target :db-id)
+              (nil? (:db-id target)))
      (throw (ex-info "Database disappeared during discovery"
                      {:error :admin/database-not-found :db-name db-name})))
    (validate-status
@@ -287,7 +305,8 @@ Example:
 
 (defn- sweep
   [request connection targets emit]
-  (loop [targets (seq targets) failed? false]
+  (loop [targets (seq targets)
+         failed? false]
     (if-let [target (first targets)]
       (let [outcome (status-outcome request connection target)]
         (emit-status emit target outcome)
@@ -348,7 +367,8 @@ Example:
             (if (:stop? outcome)
               1
               (let [pending (pop pending)]
-                (if (and (seq remaining) (not (.get stopped?)))
+                (if (and (seq remaining)
+                         (not (.get stopped?)))
                   (recur (next remaining)
                          (conj pending
                                [(first remaining) (submit (first remaining))])
@@ -378,7 +398,9 @@ Example:
 
 (defn- gc-sweep
   [request maintenance connection targets options emit]
-  (loop [targets (seq targets) failed? false attempted? false]
+  (loop [targets    (seq targets)
+         failed?    false
+         attempted? false]
     (if-let [target (first targets)]
       (let [sent?      (volatile! false)
             outcome
@@ -387,10 +409,12 @@ Example:
                     _         (require-gc-support! discovery (:dry-run options))
                     result    (maintenance
                                 connection
-                                (select-keys discovery [:db-name :db-id :db-type])
+                                (select-keys discovery
+                                             [:db-name :db-id :db-type])
                                 {:dry-run? (boolean (:dry-run options))})]
                 (vreset! sent? true)
-                (when-not (and (map? result) (boolean? (:ok? result)))
+                (when-not (and (map? result)
+                               (boolean? (:ok? result)))
                   (throw (ex-info "Invalid WAL GC result"
                                   {:error :admin/invalid-result})))
                 {:result result})
@@ -405,7 +429,8 @@ Example:
         (emit (merge {:db-name (:db-name target) :operation :wal-gc}
                      (select-keys outcome [:result :error])))
         (if (:stop? outcome)
-          (if (and (:unsupported? outcome) (not attempted?)) 2 1)
+          (if (and (:unsupported? outcome)
+                   (not attempted?)) 2 1)
           (recur (next targets)
                  (or failed? (:error outcome)
                      (not (gc-success? (:result outcome))))
@@ -479,7 +504,9 @@ Example:
 
 (defn- backup-sweep
   [request backup create-directory! connection targets ^Path destination emit]
-  (loop [targets (seq targets) failed? false attempted? false]
+  (loop [targets    (seq targets)
+         failed?    false
+         attempted? false]
     (if-let [target (first targets)]
       (let [sent?      (volatile! false)
             outcome
@@ -497,21 +524,24 @@ Example:
                   (create-directory! stage)
                   (let [result (backup
                                  connection
-                                 (select-keys discovery [:db-name :db-id :db-type])
+                                 (select-keys discovery
+                                              [:db-name :db-id :db-type])
                                  (.resolve stage "data.mdb"))]
                     (vreset! sent? true)
                     (when-not (and (:verified? result)
                                    (= :binary-chunks (:copy-format result)))
-                      (throw (ex-info "Backup requires a verified binary transfer"
-                                      {:error :copy/missing-integrity})))
+                      (throw
+                        (ex-info "Backup requires a verified binary transfer"
+                                 {:error :copy/missing-integrity})))
                     (when (or (Files/exists final no-follow)
                               (not (Files/isDirectory stage no-follow))
                               (not (Files/isRegularFile
                                      (.resolve stage "data.mdb") no-follow))
                               (not (Files/isRegularFile
                                      (.resolve stage "VERSION") no-follow)))
-                      (throw (ex-info "Backup destination changed during transfer"
-                                      {:error :admin/invalid-destination})))
+                      (throw
+                        (ex-info "Backup destination changed during transfer"
+                                 {:error :admin/invalid-destination})))
                     (file-copy/with-local-io
                       (Files/move stage final (make-array CopyOption 0)))
                     {:result (dissoc result :type :result)})))
@@ -526,7 +556,8 @@ Example:
         (emit (merge {:db-name (:db-name target) :operation :backup}
                      (select-keys outcome [:result :error])))
         (if (:stop? outcome)
-          (if (and (:unsupported? outcome) (not attempted?)) 2 1)
+          (if (and (:unsupported? outcome)
+                   (not attempted?)) 2 1)
           (recur (next targets)
                  (or failed? (contains? outcome :error))
                  attempted?)))
@@ -569,7 +600,8 @@ Example:
                                                (long
                                                  (if (:all-databases options)
                                                    16
-                                                   (count (:database options)))))
+                                                   (count
+                                                     (:database options)))))
                                           1)
                              :time-out  (or (:timeout-ms options) 60000)})
                    (catch Exception _ nil))]

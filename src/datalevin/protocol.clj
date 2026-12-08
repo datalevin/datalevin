@@ -57,7 +57,7 @@
 (defmacro ^:private get-wire-option
   [opts key default]
   `(let [opts# ~opts
-         key# ~key]
+         key#  ~key]
      (if-some [value# (get opts# key#)]
        value#
        (when-not (contains? opts# key#) ~default))))
@@ -67,15 +67,18 @@
   [opts]
   (let [compression (get opts :wire-compression :none)
         threshold
-        (get-wire-option opts :wire-compression-threshold c/*wire-compression-threshold*)
+        (get-wire-option opts :wire-compression-threshold
+                         c/*wire-compression-threshold*)
         level
-        (get-wire-option opts :wire-compression-level c/*wire-compression-level*)
+        (get-wire-option opts :wire-compression-level
+                         c/*wire-compression-level*)
         maximum
         (get opts :max-message-size WireCompression/DEFAULT_MAX_MESSAGE_SIZE)]
     (when-not (#{:none :zstd} compression)
       (raise "Expected :wire-compression to be :none or :zstd"
              {:value compression}))
-    (when-not (and (integer? threshold) (<= 0 threshold Integer/MAX_VALUE))
+    (when-not (and (integer? threshold)
+                   (<= 0 threshold Integer/MAX_VALUE))
       (raise "Invalid wire compression threshold" {:value threshold}))
     (when-not (and (integer? level)
                    (<= (Zstd/minCompressionLevel)
@@ -287,9 +290,9 @@
                                 (catch BufferOverflowException _ false))]
               (if encoded? (doto raw (.flip))
                   (recur (* 2 (long (.capacity raw)))))))
-          size (.remaining raw)
-          packed (when (compressible? wire-opts size)
-                   (compress-payload codec raw 0 size wire-opts))
+          size             (.remaining raw)
+          packed           (when (compressible? wire-opts size)
+                             (compress-payload codec raw 0 size wire-opts))
           ^ByteBuffer body (or packed raw)]
       (.put bf (unchecked-byte (if packed
                                  (bit-or (fmt-int fmt) c/message-flag-zstd)
@@ -375,7 +378,8 @@
 
 (defn- check-compression!
   [fmt wire-opts]
-  (when (and (zstd-compressed? fmt) (not= (:compression wire-opts) :zstd))
+  (when (and (zstd-compressed? fmt)
+             (not= (:compression wire-opts) :zstd))
     (raise "Received compressed wire message without negotiated support"
            {:compression-flag :zstd :wire-opts wire-opts})))
 
@@ -496,7 +500,8 @@
          blocking?  (.isBlocking ch)
          selector   (volatile! nil)]
      (try
-       (when (and timed? blocking?) (.configureBlocking ch false))
+       (when (and timed?
+                  blocking?) (.configureBlocking ch false))
        (loop []
          (when (.hasRemaining bf)
            (cr/check! :send)
@@ -504,7 +509,8 @@
              (.close ch)
              (throw (InterruptedException.
                       "Interrupted while sending a socket message")))
-           (when (and timed? (>= (System/nanoTime) deadline-ns))
+           (when (and timed?
+                      (>= (System/nanoTime) deadline-ns))
              (.close ch)
              (raise "Socket channel send timed out."
                     {:error      :socket/timeout
@@ -544,11 +550,14 @@
          (when-let [^Selector sel @selector]
            (try (.close sel)
                 (finally (cr/untrack-transport! sel))))
-         (when (and timed? blocking? (.isOpen ch))
+         (when (and timed?
+                    blocking?
+                    (.isOpen ch))
            (.configureBlocking ch true)))))))
 
 (defn write-message-owned
-  "Write using an exclusively owned buffer. The caller supplies synchronization."
+  "Write using an exclusively owned buffer. The caller supplies
+  synchronization."
   ([ch bf msg wire-opts] (write-message-owned ch bf msg wire-opts nil))
   ([^SocketChannel ch ^ByteBuffer bf msg wire-opts timeout-ms]
    (.clear bf)
@@ -640,12 +649,13 @@
                 (.compact read-bf)))))))))
 
 (defn receive-one-message
-  "Consume a frame and return [message buffer], with nil for an incomplete frame.
+  "Consume a frame and return [message buffer], with nil for an incomplete
+  frame.
   Connections use receive-one-message! to reuse the buffer holder."
   ([read-bf] (receive-one-message read-bf nil))
   ([read-bf wire-opts]
    (let [buffer-v (volatile! read-bf)
-         message (receive-one-message! buffer-v wire-opts)]
+         message  (receive-one-message! buffer-v wire-opts)]
      [message @buffer-v])))
 
 (defn read-ch
@@ -685,7 +695,8 @@
 (defn receive-ch!
   "Receive one message from channel and put it in buffer, will block
   until one full message is received. When buffer is too small for a
-  message, a new buffer is published to buffer-v. Return the message. The selector
+  message, a new buffer is published to buffer-v. Return the message. The
+  selector
   volatile belongs to the caller, which must keep the channel nonblocking and
   close the selector under the volatile's lock when closing the connection."
   [^SocketChannel ch buffer-v wire-opts timeout-ms read-selector]
@@ -694,15 +705,18 @@
         deadline-ns (if timed?
                       (long (+ (System/nanoTime) (* 1000000 timeout-ms)))
                       0)
-        blocking?   (and timed? (.isBlocking ch))
+        blocking?   (and timed?
+                         (.isBlocking ch))
         selector-v  (or read-selector (volatile! nil))]
-    (when (and read-selector (.isBlocking ch))
+    (when (and read-selector
+               (.isBlocking ch))
       (raise "A reusable receive selector requires a nonblocking channel" {}))
     (try
       (when blocking? (.configureBlocking ch false))
       (loop []
         (cr/check! :receive)
-        (when (and timed? (>= (System/nanoTime) deadline-ns))
+        (when (and timed?
+                   (>= (System/nanoTime) deadline-ns))
           (raise
             "Socket channel receive timed out."
             {:error :socket/timeout :phase :receive :timeout-ms timeout-ms}))
@@ -728,7 +742,8 @@
           (when-let [^Selector sel @selector-v]
             (try (.close sel)
                  (finally (cr/untrack-transport! sel)))))
-        (when (and blocking? (.isOpen ch))
+        (when (and blocking?
+                   (.isOpen ch))
           (.configureBlocking ch true))))))
 
 (defn receive-ch

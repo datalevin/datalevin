@@ -221,16 +221,16 @@
 
 (defn maybe-persist-ha-follower-local-applied-lsn*
   [persist-ha-local-applied-lsn!-fn m applied-lsn now-ms]
-  (let [tracked-m (seed-ha-local-persist-tracking m now-ms)
-        persisted-lsn (long (or (:ha-local-persisted-lsn tracked-m) 0))
+  (let [tracked-m             (seed-ha-local-persist-tracking m now-ms)
+        persisted-lsn         (long (or (:ha-local-persisted-lsn tracked-m) 0))
         next-batch-count
         (long (inc (long (or (:ha-follower-batches-since-persist tracked-m)
                              0))))
-        persist-interval-ms (ha-follower-persist-interval-ms tracked-m)
+        persist-interval-ms   (ha-follower-persist-interval-ms tracked-m)
         last-persisted-ms
         (long (or (:ha-local-last-persisted-applied-ms tracked-m)
                   now-ms))
-        elapsed-ms (nonnegative-long-diff now-ms last-persisted-ms)
+        elapsed-ms            (nonnegative-long-diff now-ms last-persisted-ms)
         persist-every-batches (ha-follower-persist-every-batches tracked-m)
         interval-elapsed?
         (and (pos? (long persist-interval-ms))
@@ -303,7 +303,7 @@
 
 (defn- ha-follower-data-lsn-ceiling
   [watermark-lsn snapshot-lsn payload-lsn]
-  (let [watermark-lsn (long watermark-lsn)
+  (let [watermark-lsn    (long watermark-lsn)
         materialized-lsn (long (ha-materialized-follower-lsn snapshot-lsn
                                                              payload-lsn))]
     ;; Snapshot-installed followers can have copied payload state ahead of the
@@ -323,7 +323,7 @@
 
 (defn- cap-follower-lsn-to-authority
   [m lsn]
-  (let [lsn (long (or lsn 0))
+  (let [lsn           (long (or lsn 0))
         authority-lsn (long (or (get-in m
                                          [:ha-authority-lease
                                           :leader-last-applied-lsn])
@@ -335,10 +335,10 @@
 
 (defn- ha-local-data-lsn-ceiling
   [m kv-store]
-  (let [role (:ha-role m)
+  (let [role          (:ha-role m)
         watermark-lsn (read-ha-local-watermark-lsn m)
-        snapshot-lsn (read-ha-local-snapshot-current-lsn kv-store)
-        payload-lsn (read-ha-local-payload-lsn kv-store)]
+        snapshot-lsn  (read-ha-local-snapshot-current-lsn kv-store)
+        payload-lsn   (read-ha-local-payload-lsn kv-store)]
     {:snapshot-lsn snapshot-lsn
      :watermark-lsn watermark-lsn
      :payload-lsn payload-lsn
@@ -448,7 +448,8 @@
            state-lsn)
          (catch Throwable e
            (when-not (closed-kv-race? e (local-kv-store m))
-             (log/warn e "Unable to read local txlog watermarks for HA lag guard"
+             (log/warn e
+                       "Unable to read local txlog watermarks for HA lag guard"
                        {:db-name (some-> (:store m) i/opts :db-name)}))
            state-lsn)))))
 
@@ -466,13 +467,14 @@
   (with-ha-local-store-read
     #(when (not= :leader (:ha-role m))
        (when-let [kv-store (local-kv-store m)]
-         (let [{:keys [ceiling-lsn]} (ha-local-data-lsn-ceiling m kv-store)
+         (let [{:keys [ceiling-lsn]}
+               (ha-local-data-lsn-ceiling m kv-store)
                persisted-lsn (long (read-ha-local-persisted-lsn kv-store))
-               state-lsn (long (or (:ha-local-last-applied-lsn m) 0))
-               target-lsn (long-max2 persisted-lsn state-lsn)
-               applied-lsn (long (if (pos? (long ceiling-lsn))
-                                   (long-min2 ceiling-lsn target-lsn)
-                                   target-lsn))]
+               state-lsn     (long (or (:ha-local-last-applied-lsn m) 0))
+               target-lsn    (long-max2 persisted-lsn state-lsn)
+               applied-lsn   (long (if (pos? (long ceiling-lsn))
+                                     (long-min2 ceiling-lsn target-lsn)
+                                     target-lsn))]
            (when (> applied-lsn persisted-lsn)
              (persist-ha-local-applied-lsn! m applied-lsn))
            applied-lsn)))))
@@ -530,7 +532,9 @@
          (catch Throwable e
            (when-not (closed-kv-race? e (local-kv-store m))
              (log/warn
-               e "Unable to read fresh local txlog watermarks for HA promotion lag guard"
+               e (clojure.core/str
+                   "Unable to read fresh local txlog watermarks for HA "
+                   "promotion lag guard")
                {:db-name (some-> (:store m) i/opts :db-name)}))
            state-lsn)))))
 
@@ -564,15 +568,15 @@
 
 (defn ha-local-store-open-opts
   [m store]
-  (let [store-opts (if (instance? IStore store)
-                     (or (i/opts store) {})
-                     {})
+  (let [store-opts   (if (instance? IStore store)
+                       (or (i/opts store) {})
+                       {})
         runtime-opts (effective-ha-runtime-local-opts m)
-        db-name (or (:db-name store-opts)
-                    (some-> store i/db-name))
-        db-identity (or (:ha-db-identity m)
-                        (:db-identity store-opts))
-        open-opts (merge-ha-runtime-local-opts store-opts runtime-opts)]
+        db-name      (or (:db-name store-opts)
+                         (some-> store i/db-name))
+        db-identity  (or (:ha-db-identity m)
+                         (:db-identity store-opts))
+        open-opts    (merge-ha-runtime-local-opts store-opts runtime-opts)]
     (cond-> open-opts
       db-name (assoc :db-name db-name)
       db-identity (assoc :db-identity db-identity))))
@@ -587,8 +591,8 @@
        (if-not (recover-ha-local-store-dir-if-needed! env-dir)
          store
          (let [schema (i/schema store)
-               opts (merge (or (i/opts store) {})
-                           (or open-opts {}))]
+               opts   (merge (or (i/opts store) {})
+                             (or open-opts {}))]
            (when-not (i/closed? store)
              (i/close store))
            (-> (st/open env-dir schema opts)
@@ -599,17 +603,17 @@
 
 (defn reopen-ha-local-store-if-needed
   [m]
-  (let [store (:store m)
-        open-opts (ha-local-store-open-opts m store)
+  (let [store           (:store m)
+        open-opts       (ha-local-store-open-opts m store)
         recovered-store (recover-ha-local-store-if-needed store open-opts)
-        m (if (identical? recovered-store store)
-            m
-            (-> m
-                clear-ha-local-store-transient-state
-                (assoc :store recovered-store
-                       :dt-db nil)
-                (dissoc ha-local-store-reopen-info-key)
-                refresh-ha-local-dt-db))]
+        m               (if (identical? recovered-store store)
+                          m
+                          (-> m
+                              clear-ha-local-store-transient-state
+                              (assoc :store recovered-store
+                                     :dt-db nil)
+                              (dissoc ha-local-store-reopen-info-key)
+                              refresh-ha-local-dt-db))]
     (if (local-kv-store m)
       m
       (if-let [reopen-info (ha-local-store-reopen-info m)]
@@ -632,7 +636,7 @@
 (defn ha-local-store-reopen-info
   ([m] (ha-local-store-reopen-info m *ha-current-state-fn*))
   ([m current-state]
-   (let [current-m (current-ha-state m current-state)
+   (let [current-m  (current-ha-state m current-state)
          candidates (if (identical? current-m m) [m] [current-m m])]
      (or (some #(get % ha-local-store-reopen-info-key) candidates)
          (some (fn [state]

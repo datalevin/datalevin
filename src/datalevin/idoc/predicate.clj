@@ -30,7 +30,8 @@
   [a b]
   (let [[ta a'] (document/value-type a)
         [tb b'] (document/value-type b)]
-    (and (= ta tb) (= a' b'))))
+    (and (= ta tb)
+         (= a' b'))))
 
 (defn- pred-chain-values
   [doc-val args ^long pos]
@@ -72,7 +73,8 @@
         path-idxs (keep-indexed
                     (fn [idx arg] (when (path-expr? arg) idx))
                     argsv)]
-    (when (and ctx-path (seq path-idxs))
+    (when (and ctx-path
+               (seq path-idxs))
       (raise "Map value predicates cannot specify a path" {:expr expr}))
     (cond
       ctx-path
@@ -84,7 +86,8 @@
       (empty? path-idxs)
       (raise "Predicate requires a path" {:expr expr})
 
-      (and (seq vec-idxs) (> (count vec-idxs) 1))
+      (and (seq vec-idxs)
+           (> (count vec-idxs) 1))
       (raise "Predicate requires a single path" {:expr expr})
 
       :else
@@ -107,7 +110,8 @@
   (cond
     (map? expr)
     (when (or (map? doc) (vector? doc))
-      (if (and (vector? doc) (seq expr)
+      (if (and (vector? doc)
+               (seq expr)
                (not-any? #(or (integer? %) (#{:? :*} %)) (keys expr)))
         ;; A map pattern without positions must match a single array element.
         (boolean (some #(doc-matches* format % expr ctx-path) doc))
@@ -120,7 +124,8 @@
                       (some (fn [[ck cv]]
                               (doc-matches* format cv v
                                             (conj (or ctx-path [])
-                                                  (document/normalize-seg format ck))))
+                                                  (document/normalize-seg
+                                                    format ck))))
                             (child-entries doc)))
                     (and (vector? doc)
                          (boolean (some #(doc-matches* format % {k v} ctx-path)
@@ -136,7 +141,8 @@
                                     (fn [[ck cv]]
                                       (match-depth
                                         cv
-                                        (conj path (document/normalize-seg format ck))))
+                                        (conj path (document/normalize-seg
+                                                     format ck))))
                                     (child-entries node)))
 
                                 :else false)))]
@@ -153,7 +159,8 @@
                 (boolean (some #(doc-matches* format % {k v} ctx-path) doc))
 
                 :else
-                (doc-matches* format (get doc k') v (conj (or ctx-path []) k')))))
+                (doc-matches* format (get doc k') v
+                              (conj (or ctx-path []) k')))))
           expr)))
 
     (vector? expr)
@@ -164,10 +171,13 @@
         :not (not (doc-matches* format doc (first rest) ctx-path))
         (raise "Unknown idoc logical operator" {:op op :expr expr})))
 
-    (and (sequential? expr) (not (vector? expr)))
+    (and (sequential? expr)
+         (not (vector? expr)))
     (let [op   (keyword (first expr))
           args (rest expr)]
-      (if (and (nil? ctx-path) (seq args) (some path-expr? args))
+      (if (and (nil? ctx-path)
+               (seq args)
+               (some path-expr? args))
         (let [{:keys [path args pos]} (parse-predicate expr nil)
               vals                    (path/values-for-path format doc path)]
           (boolean (some #(pred-match? op % args pos) vals)))
@@ -197,7 +207,8 @@
   [expr ctx-path]
   (let [op   (keyword (first expr))
         args (rest expr)
-        args (if (and (nil? ctx-path) (some path-expr? args))
+        args (if (and (nil? ctx-path)
+                      (some path-expr? args))
                (:args (parse-predicate expr nil))
                args)]
     (if (#{:> :<} op)
@@ -225,7 +236,8 @@
          :not false
          false))
 
-     (and (sequential? expr) (not (vector? expr)))
+     (and (sequential? expr)
+          (not (vector? expr)))
      (exact-predicate? expr ctx-path)
 
      :else

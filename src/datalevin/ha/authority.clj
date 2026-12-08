@@ -74,7 +74,8 @@
            (:ha-authority-membership-hash m))
          db-identity    (:ha-db-identity m)
          db-identity-mismatch?
-         (and lease (not= db-identity (:db-identity lease)))
+         (and lease
+              (not= db-identity (:db-identity lease)))
          membership-mismatch?
          (and authority-membership-hash
               (not= authority-membership-hash (:ha-membership-hash m)))
@@ -97,11 +98,11 @@
   ([m]
    (observe-authority-state m nil))
   ([m timeout-ms]
-   (let [authority (:ha-authority m)
-         db-identity (:ha-db-identity m)
-         local-start-ms (System/currentTimeMillis)
+   (let [authority         (:ha-authority m)
+         db-identity       (:ha-db-identity m)
+         local-start-ms    (System/currentTimeMillis)
          local-start-nanos (System/nanoTime)
-         result (ctrl/read-state authority db-identity timeout-ms)]
+         result            (ctrl/read-state authority db-identity timeout-ms)]
      (control-result-authority-observation
       m
       local-start-ms
@@ -160,7 +161,8 @@
                     :ha-authority-version version
                     :ha-authority-now-ms next-authority-now-ms
                     :ha-lease-local-deadline-ms next-lease-local-deadline-ms
-                    :ha-lease-local-deadline-nanos next-lease-local-deadline-nanos
+                    :ha-lease-local-deadline-nanos
+                    next-lease-local-deadline-nanos
                     :ha-authority-owner-node-id observed-owner-node-id
                     :ha-authority-term observed-term
                     :ha-lease-until-ms (:lease-until-ms lease)
@@ -210,7 +212,8 @@
                                    c/*ha-lease-renew-ms*))
         margin-ms        (long (max 0
                                     (long
-                                      (or (:ha-write-admission-lease-margin-ms m)
+                                      (or (:ha-write-admission-lease-margin-ms
+                                            m)
                                           c/*ha-write-admission-lease-margin-ms*
                                           0))))
         timeout-ms       (long (max 1
@@ -280,14 +283,16 @@
                              (apply-authority-observation observation now-ms)
                              apply-authority-read-success)]
          (cond
-           (and db-identity-mismatch? (= :leader (:ha-role m1)))
+           (and db-identity-mismatch?
+                (= :leader (:ha-role m1)))
            (demote-ha-leader-fn
              db-name m1 :db-identity-mismatch
              {:local-db-identity db-identity
               :authority-lease   lease}
              (or now-ms (ha-now-ms-fn)))
 
-           (and membership-mismatch? (= :leader (:ha-role m1)))
+           (and membership-mismatch?
+                (= :leader (:ha-role m1)))
            (demote-ha-leader-fn
              db-name m1 :membership-hash-mismatch
              {:local-membership-hash (:ha-membership-hash m1)

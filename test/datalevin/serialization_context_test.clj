@@ -24,7 +24,8 @@
 
 (deftest java-serialization-fixture-is-registered
   ;; Check native metadata directly: Nippy can hide a serialization error by
-  ;; falling back to AtomicInteger's readable representation, which thaws as Long.
+  ;; falling back to AtomicInteger's readable representation, which thaws as
+  ;; Long.
   (let [bytes (ByteArrayOutputStream.)]
     (with-open [output (ObjectOutputStream. bytes)]
       (.writeObject output (AtomicInteger. 42)))
@@ -34,7 +35,7 @@
 
 (deftest serialization-context-preserves-allowlists-and-legacy-data
   (let [payload {:data [1 2 "three"]}
-        value (AtomicInteger. 42)
+        value   (AtomicInteger. 42)
         classes #{"java.util.concurrent.atomic.AtomicInteger"}]
     (is (= payload (b/deserialize (nippy/freeze payload))))
     (is (thrown? Exception (b/serialize AtomicInteger)))
@@ -44,9 +45,9 @@
       (is (= 42 (.get ^AtomicInteger (wire-roundtrip value nil)))))
     ;; The storage contract derives the freeze policy from the current thaw
     ;; policy, even when a caller has installed a different freeze allowlist.
-    (binding [c/*data-serializable-classes* nil
+    (binding [c/*data-serializable-classes*         nil
               nippy/*freeze-serializable-allowlist* #{}
-              nippy/*thaw-serializable-allowlist* classes]
+              nippy/*thaw-serializable-allowlist*   classes]
       (is (= 42 (.get ^AtomicInteger (storage-roundtrip value))))
       (is (= 42 (.get ^AtomicInteger (wire-roundtrip value nil))))
       (is (= #{} nippy/*freeze-serializable-allowlist*)))))

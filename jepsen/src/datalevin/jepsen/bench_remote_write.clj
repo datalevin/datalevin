@@ -30,7 +30,8 @@
 
 (defn- parse-long-arg
   [s]
-  (when (and s (not (str/blank? s)))
+  (when (and s
+             (not (str/blank? s)))
     (Long/parseLong s)))
 
 (defn- parse-args
@@ -71,7 +72,8 @@
 
 (defn- pct-change
   [baseline value]
-  (when (and baseline (not (zero? (double baseline))))
+  (when (and baseline
+             (not (zero? (double baseline))))
     (* 100.0 (/ (- (double value) (double baseline))
                 (double baseline)))))
 
@@ -161,19 +163,23 @@
 (defn- run-round*
   [mode round {:keys [entity-count warmup-txs measured-txs
                       leader-timeout-ms replication-timeout-ms]}]
-  (let [test-map    (make-test-map mode round)
-        cluster-id  (:datalevin/cluster-id test-map)]
+  (let [test-map   (make-test-map mode round)
+        cluster-id (:datalevin/cluster-id test-map)]
     (try
       (start-cluster! test-map)
-      (let [leader-info (local/wait-for-single-leader! cluster-id leader-timeout-ms)
+      (let [leader-info (local/wait-for-single-leader! cluster-id
+                                                       leader-timeout-ms)
             leader      (:leader leader-info)
             conn        (local/open-leader-conn! test-map register/schema)]
         (try
           (seed-registers! conn entity-count)
           (wait-for-replication! cluster-id leader replication-timeout-ms)
-          (let [entity-ids            (entity-ids conn entity-count)
-                _                     (run-write-loop! conn entity-ids warmup-txs false)
-                _                     (wait-for-replication! cluster-id leader replication-timeout-ms)
+          (let [entity-ids (entity-ids conn entity-count)
+                _          (run-write-loop! conn entity-ids
+                                            warmup-txs false)
+                _          (wait-for-replication!
+                             cluster-id leader
+                             replication-timeout-ms)
                 {:keys [elapsed-ms latencies-ms]}
                 (run-write-loop! conn entity-ids measured-txs true)]
             (assoc (summarize-latencies latencies-ms elapsed-ms)
@@ -197,12 +203,12 @@
 
 (defn- benchmark!
   [config]
-  (let [rounds (mapcat (fn [round]
-                         (map (fn [mode]
-                                (run-round! mode round config))
-                              (mode-order round)))
-                       (range 1 (inc (:rounds config))))
-        grouped (group-by :mode rounds)
+  (let [rounds   (mapcat (fn [round]
+                           (map (fn [mode]
+                                  (run-round! mode round config))
+                                (mode-order round)))
+                         (range 1 (inc (:rounds config))))
+        grouped  (group-by :mode rounds)
         disabled (summarize-mode (get grouped :disabled))
         enabled  (summarize-mode (get grouped :enabled))]
     {:config config

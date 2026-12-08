@@ -10,6 +10,7 @@
 (ns ^:no-doc datalevin.query.source.extrema
   "Explicit source-native text extrema over complete core aggregate groups."
   (:require
+   [datalevin.inline :as inl]
    [datalevin.parser :as parser]
    [datalevin.query.source :as source]
    [datalevin.query.source.control :as control]
@@ -17,7 +18,8 @@
    [datalevin.query.source.value :as value :refer [fail!]]))
 
 (defn prepare!
-  "Bind explicit ordering requests to captured descriptors and acquired sessions.
+  "Bind explicit ordering requests to captured descriptors and acquired
+  sessions.
   This validation performs no provider I/O, including for plan-only explains."
   [runtime compilation groups]
   (let [specs    (get-in compilation [:prepared :native-extrema])
@@ -47,8 +49,8 @@
                                        (#{'min 'max} (get-in % [:fn :symbol]))
                                        (= [variable] (mapv :symbol (:args %))))
                                  elements)
-                               (satisfies? source/IQuerySourceTextExtrema
-                                           session))
+                               (inl/implements-protocol?
+                                 source/IQuerySourceTextExtrema session))
                   (fail! :query-source/unsupported :projection))
                 [variable
                  {:session session
@@ -57,21 +59,24 @@
                     (:request group)
                     {:source-symbol          source
                      :source-descriptor      descriptor
-                     :definition-fingerprint (:definition-fingerprint descriptor)
+                     :definition-fingerprint (:definition-fingerprint
+                                               descriptor)
                      :scope-id               (get-in descriptor [:scope :id])
                      :attribute              attribute})}])))
           specs)))
 
 (defn- extremum!
   [runtime {:keys [session request]} operator values]
-  (let [ctl        (:control runtime) limits (control/limits ctl)
+  (let [ctl        (:control runtime)
+        limits     (control/limits ctl)
         maximum    (min 256 (long (:binding-rows limits)))
         ;; Leave one slot for the previous chunk's winner. Extrema compose
         ;; exactly under the source's declared, deterministic total ordering.
         chunk-size (max 1 (dec maximum))
         held       (volatile! nil)]
     (try
-      (loop [pending (seq values) best nil]
+      (loop [pending (seq values)
+             best    nil]
         (control/check-active! ctl)
         (if-not pending
           (do (when-let [token @held]
@@ -138,10 +143,12 @@
    (let [operator (get-in element [:fn :symbol])
          variable (get-in element [:args 0 :symbol])
          spec     (get prepared variable)
-         reduce!  (if (and spec (#{'min 'max} operator))
+         reduce!  (if (and spec
+                           (#{'min 'max} operator))
                     (fn [values]
                       (extremum! runtime spec (keyword (name operator)) values))
                     fallback)]
-     (if (and (#{'min 'max} operator) (contains? ignore-nil variable))
+     (if (and (#{'min 'max} operator)
+              (contains? ignore-nil variable))
        (fn [values] (reduce! (remove nil? values)))
        reduce!))))

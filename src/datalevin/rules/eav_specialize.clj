@@ -67,9 +67,9 @@
                (= 1 (count eavs))
                (= 1 (count calls))
                (nil? (shape/clause-source (first calls))))
-      (let [eav       (first eavs)
-            call-args (vec (shape/clause-args (first calls)))
-            [left right] head-vars
+      (let [eav                    (first eavs)
+            call-args              (vec (shape/clause-args (first calls)))
+            [left right]           head-vars
             [edge-left edge-right] (logical-eav-ends eav entity-pos)]
         (and (= attr (second eav))
              (= 2 (count call-args))
@@ -103,7 +103,8 @@
                                    [branch plan])))
                              branches)]
         (when (= 1 (count base-plans))
-          (let [[base-branch {:keys [attr entity-pos]}] (first base-plans)
+          (let [[base-branch {:keys [attr entity-pos]}]
+                (first base-plans)
                 rec-branches (remove #(identical? % base-branch) branches)]
             (when (and (= 1 (count rec-branches))
                        (transitive-eav-recursive-branch?
@@ -170,7 +171,8 @@
                                 :to (nth nested-args 1)
                                 :links links})))))]
                (let [segments (mapv clause-segment (rest branch))]
-                 (when (and (seq segments) (every? some? segments))
+                 (when (and (seq segments)
+                            (every? some? segments))
                    (loop [current   (nth head-vars 0)
                           remaining segments
                           links     []]
@@ -186,12 +188,12 @@
                                            idx)))
                                      remaining)]
                            (when (= 1 (count matches))
-                             (let [idx     (long (first matches))
-                                   segment (nth remaining idx)
-                                   forward? (= current (:from segment))
-                                   next-node (if forward?
-                                               (:to segment)
-                                               (:from segment))
+                             (let [idx        (long (first matches))
+                                   segment    (nth remaining idx)
+                                   forward?   (= current (:from segment))
+                                   next-node  (if forward?
+                                                (:to segment)
+                                                (:from segment))
                                    next-links (if forward?
                                                 (:links segment)
                                                 (reverse-linear-eav-links
@@ -273,10 +275,10 @@
   [{:keys [^DB db head-vars links ^long bound-idx bound-value
            traversal-value pending-tx?]}
    args]
-  (let [links       (if (zero? bound-idx)
-                      links
-                      (reverse-linear-eav-links links))
-        cache       (HashMap.)
+  (let [links  (if (zero? bound-idx)
+                 links
+                 (reverse-linear-eav-links links))
+        cache  (HashMap.)
         ^longs final-frontier
         (loop [^longs frontier (long-array [(long traversal-value)])
                remaining       (seq links)]
@@ -285,7 +287,7 @@
             (recur (advance-bound-linear-frontier
                      db cache frontier (first remaining) pending-tx?)
                    (next remaining))))
-        tuples      (FastList. (alength final-frontier))]
+        tuples (FastList. (alength final-frontier))]
     (dotimes [i (alength final-frontier)]
       (let [output (Long/valueOf (aget final-frontier i))]
         (.add tuples
@@ -303,13 +305,13 @@
    demand evaluation."
   [context rule-name branch]
   (let [[head & clauses] branch
-        head-vars       (vec (rest head))
-        eavs            (filterv shape/variable-eav-pattern? clauses)
-        calls           (filterv
-                          #(and (sequential? %)
-                                (rule-call? context %)
-                                (= rule-name (shape/clause-head %)))
-                          clauses)]
+        head-vars        (vec (rest head))
+        eavs             (filterv shape/variable-eav-pattern? clauses)
+        calls            (filterv
+                           #(and (sequential? %)
+                                 (rule-call? context %)
+                                 (= rule-name (shape/clause-head %)))
+                           clauses)]
     (when (and (= 2 (count head-vars))
                (every? shape/binding-var? head-vars)
                (distinct-vars? head-vars)
@@ -436,7 +438,7 @@
         out-idx   (bit-xor bound-idx 1)]
     (when tuples
       (dotimes [i (.size tuples)]
-        (let [^objects tuple   (.get tuples i)
+        (let [^objects tuple  (.get tuples i)
               ^Number row-idx (.get ordinals (aget tuple bound-idx))
               ^Number out     (.get ordinals (aget tuple out-idx))]
           (.set (bitset-row! rows (.longValue row-idx) domain-size)
@@ -491,13 +493,14 @@
   [^objects rows ^FastList values head-vars]
   (let [domain-size (.size values)
         ^long output-size
-        (loop [x 0, total 0]
+        (loop [x     0,
+               total 0]
           (if (< x domain-size)
             (let [^BitSet row (aget rows x)]
               (recur (unchecked-inc-int x)
                      (+ total (long (if row (.cardinality row) 0)))))
             total))
-        tuples (FastList. (int (min output-size Integer/MAX_VALUE)))]
+        tuples      (FastList. (int (min output-size Integer/MAX_VALUE)))]
     (dotimes [x domain-size]
       (when-let [^BitSet row (aget rows x)]
         (loop [y (.nextSetBit row 0)]
@@ -535,7 +538,8 @@
         row-bytes  (long (* words 8))
         row-counts (mapv #(.size ^LongObjectHashMap %) adjacencies)
         peak-rows
-        (loop [i 0, peak (long 0)]
+        (loop [i    0,
+               peak (long 0)]
           (if (< i (dec (count row-counts)))
             (let [rows (+ (long (nth row-counts i))
                           (long (nth row-counts (inc i))))]
@@ -582,15 +586,16 @@
   [^LongObjectHashMap rows ^LongArrayList endpoint-values head-vars]
   (let [^longs starts (.toArray (.keySet rows))
         output-size
-        (loop [i 0, total (long 0)]
+        (loop [i     0,
+               total (long 0)]
           (if (< i (alength starts))
             (recur (unchecked-inc-int i)
                    (+ total
                       (long (.cardinality
                               ^BitSet (.get rows (aget starts i))))))
             total))
-        tuples (FastList. (int (min (long output-size)
-                                    (long Integer/MAX_VALUE))))]
+        tuples        (FastList. (int (min (long output-size)
+                                           (long Integer/MAX_VALUE))))]
     (dotimes [i (alength starts)]
       (let [start (Long/valueOf (aget starts i))
             row   ^BitSet (.get rows (aget starts i))]
@@ -606,9 +611,9 @@
   [{:keys [^DB db head-vars links]} args]
   (let [adjacencies
         (mapv #(build-long-eav-adjacency db (:attr %) (:bound-side %)) links)
-        terminal   ^LongObjectHashMap (peek adjacencies)
-        ordinals   (HashMap.)
-        endpoints  (LongArrayList.)]
+        terminal  ^LongObjectHashMap (peek adjacencies)
+        ordinals  (HashMap.)
+        endpoints (LongArrayList.)]
     (collect-long-adjacency-values! terminal ordinals endpoints)
     (let [domain-size (.size endpoints)]
       (cond
@@ -652,19 +657,19 @@
 
 (defn eval-full-synchronized-eav
   [{:keys [^DB db base links head-vars]} args]
-  (let [tuple-cache (HashMap.)
-        tuples-for  (fn [attr]
-                      (or (.get tuple-cache attr)
-                          (let [tuples (or (db/-search-tuples
-                                            db [nil attr nil])
-                                           (FastList.))]
-                            (.put tuple-cache attr tuples)
-                            tuples)))
-        ^List base-tuples (tuples-for (:attr base))
-        ^List left-tuples (tuples-for (:attr (nth links 0)))
+  (let [tuple-cache        (HashMap.)
+        tuples-for         (fn [attr]
+                             (or (.get tuple-cache attr)
+                                 (let [tuples (or (db/-search-tuples
+                                                   db [nil attr nil])
+                                                  (FastList.))]
+                                   (.put tuple-cache attr tuples)
+                                   tuples)))
+        ^List base-tuples  (tuples-for (:attr base))
+        ^List left-tuples  (tuples-for (:attr (nth links 0)))
         ^List right-tuples (tuples-for (:attr (nth links 1)))
-        ordinals (HashMap.)
-        values   (FastList.)]
+        ordinals           (HashMap.)
+        values             (FastList.)]
     (collect-eav-domain! ordinals values base-tuples)
     (collect-eav-domain! ordinals values left-tuples)
     (collect-eav-domain! ordinals values right-tuples)
@@ -715,11 +720,11 @@
   [{:keys [^DB db base links head-vars ^long bound-idx bound-value
            traversal-value]}
    args]
-  (let [free-idx        (bit-xor (int bound-idx) 1)
-        bound-link      (nth links bound-idx)
-        free-link       (nth links free-idx)
-        cache           (HashMap.)
-        base-side       (if (= bound-idx (:entity-pos base)) :e :v)
+  (let [free-idx   (bit-xor (int bound-idx) 1)
+        bound-link (nth links bound-idx)
+        free-link  (nth links free-idx)
+        cache      (HashMap.)
+        base-side  (if (= bound-idx (:entity-pos base)) :e :v)
         ^HashMap base-index
         (local-eav-adjacency cache db (:attr base) base-side)
         ^HashMap demand-index
@@ -729,15 +734,15 @@
         ^HashMap output-index
         (local-eav-adjacency
           cache db (:attr free-link) (:bound-side free-link))
-        demanded        (HashSet.)
-        discover        (ArrayDeque.)
-        dependents      (HashMap.)]
+        demanded   (HashSet.)
+        discover   (ArrayDeque.)
+        dependents (HashMap.)]
     ;; Discover only recursive bound values reachable from the singleton
     ;; demand, and record which callers depend on each recursive call.
     (.add demanded traversal-value)
     (.add discover traversal-value)
     (while (not (.isEmpty discover))
-      (let [node      (.removeFirst discover)
+      (let [node       (.removeFirst discover)
             successors ^List (.get demand-index node)]
         (when successors
           (dotimes [i (.size successors)]
@@ -758,20 +763,21 @@
             (.put results node seen)
             (add-pending-values! pending queued queue node values seen))))
       (while (not (.isEmpty queue))
-        (let [node       (.removeFirst queue)
-              _          (.remove queued node)
-              delta      ^List (.remove pending node)
-              callers    ^List (.get dependents node)]
-          (when (and delta callers)
+        (let [node    (.removeFirst queue)
+              _       (.remove queued node)
+              delta   ^List (.remove pending node)
+              callers ^List (.get dependents node)]
+          (when (and delta
+                     callers)
             (dotimes [i (.size callers)]
-              (let [caller       (.get callers i)
-                    seen         (or (.get results caller)
-                                     (let [seen (HashSet.)]
-                                       (.put results caller seen)
-                                       seen))
-                    existing     ^FastList (.get pending caller)
-                    next-delta   (or existing (FastList.))
-                    before       (.size next-delta)]
+              (let [caller     (.get callers i)
+                    seen       (or (.get results caller)
+                                   (let [seen (HashSet.)]
+                                     (.put results caller seen)
+                                     seen))
+                    existing   ^FastList (.get pending caller)
+                    next-delta (or existing (FastList.))
+                    before     (.size next-delta)]
                 (dotimes [j (.size delta)]
                   (let [outputs ^List (.get output-index (.get delta j))]
                     (when outputs

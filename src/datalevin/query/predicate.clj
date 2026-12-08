@@ -31,7 +31,8 @@
 
 (defn fork-predicate
   [pred]
-  (if-let [factory (and pred (get (meta pred) fork-factory-key))]
+  (if-let [factory (and pred
+                        (get (meta pred) fork-factory-key))]
     (factory)
     pred))
 
@@ -63,7 +64,8 @@
                     (fn [p q]
                       (fn [x] (or (p x) (q x))))
                     (fn [p q]
-                      (fn [x] (and (p x) (q x)))))
+                      (fn [x] (and (p x)
+                                   (q x)))))
           pred    (combine old-pred new-pred)]
       (if (and (forkable-predicate? old-pred)
                (forkable-predicate? new-pred))

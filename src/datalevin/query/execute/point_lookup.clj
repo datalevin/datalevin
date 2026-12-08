@@ -37,19 +37,27 @@
 (defn- lookup-input [inputs]
   (when (= 2 (count inputs))
     (let [[source value] inputs]
-      (when (and (instance? BindScalar source) (instance? SrcVar (:variable source))
+      (when (and (instance? BindScalar source)
+                 (instance? SrcVar (:variable source))
                  (= '$ (:symbol (:variable source)))
-                 (instance? BindScalar value) (instance? Variable (:variable value)))
+                 (instance? BindScalar value)
+                 (instance? Variable (:variable value)))
         (:symbol (:variable value))))))
 
 (defn- projection-variables [{:keys [qfind qwhere qwith qreturn-map qhaving
                                      qorder qlimit qoffset]}]
-  (when (and (nil? qwith) (nil? qreturn-map) (empty? qhaving)
-             (nil? qorder) (nil? qlimit) (nil? qoffset))
+  (when (and (nil? qwith)
+             (nil? qreturn-map)
+             (empty? qhaving)
+             (nil? qorder)
+             (nil? qlimit)
+             (nil? qoffset))
     (let [elements (:elements qfind)
-          width (count elements)]
-      (when (and (or (and (instance? FindRel qfind) (<= 2 width))
-                     (and (instance? FindTuple qfind) (pos? width)))
+          width    (count elements)]
+      (when (and (or (and (instance? FindRel qfind)
+                          (<= 2 width))
+                     (and (instance? FindTuple qfind)
+                          (pos? width)))
                  (= (inc width) (count qwhere))
                  (every? #(instance? Variable %) elements))
         (mapv :symbol elements)))))
@@ -59,7 +67,8 @@
     (fn [attrs clause]
       (if-let [[e a v] (dp/variable-attribute-pattern clause)]
         (let [value (:symbol ^Variable v)]
-          (if (and (= entity (:symbol ^Variable e)) (not= entity value))
+          (if (and (= entity (:symbol ^Variable e))
+                   (not= entity value))
             (assoc attrs value (:value ^Constant a))
             (reduced nil)))
         (reduced nil)))
@@ -69,34 +78,40 @@
   (when-let [input (lookup-input (:qin parsed-q))]
     (when-let [variables (projection-variables parsed-q)]
       (let [patterns (:qwhere parsed-q)
-            entity (-> patterns first :pattern first :symbol)
-            attrs (projection-attributes patterns entity)]
+            entity   (-> patterns first :pattern first :symbol)
+            attrs    (projection-attributes patterns entity)]
         (when-let [identity-attr (get attrs input)]
           ;; There is one pattern per output plus the anchor. Covering that
           ;; many distinct variables accounts for every pattern exactly once.
-          (when (and (apply distinct? input variables) (every? attrs variables))
-            {:find-type (if (instance? FindTuple (:qfind parsed-q)) :tuple :relation)
+          (when (and (apply distinct? input variables)
+                     (every? attrs variables))
+            {:find-type (if (instance? FindTuple (:qfind parsed-q)) :tuple
+                          :relation)
              :entity entity :identity identity-attr :input input
-             :projections (mapv (fn [v] {:attr (attrs v) :value v}) variables)}))))))
+             :projections (mapv (fn [v] {:attr (attrs v) :value v})
+                                variables)}))))))
 
 (defn point-lookup-projection-shape
-  "Read the parse-time decision, or recognize a query supplied directly by the parser."
+  "Read the parse-time decision, or recognize a query supplied directly by the
+  parser."
   [parsed-q]
   (let [shape (get (meta parsed-q) point-lookup-projection-key ::unprepared)]
     (if (identical? shape ::unprepared)
-      (or (get parsed-q point-lookup-projection-key) (recognize-projection parsed-q))
+      (or (get parsed-q point-lookup-projection-key)
+          (recognize-projection parsed-q))
       shape)))
 
 (defn prepare-query
   "Record point-lookup eligibility on the parsed query, including a miss."
   [parsed-q]
-  (vary-meta parsed-q assoc point-lookup-projection-key (recognize-projection parsed-q)))
+  (vary-meta parsed-q assoc point-lookup-projection-key
+             (recognize-projection parsed-q)))
 
 (defn point-lookup-projection-db
   [shape inputs]
   (when (= 2 (count inputs))
-    (let [database (first inputs)
-          schema   (when (db/db? database) (db/-schema database))
+    (let [database        (first inputs)
+          schema          (when (db/db? database) (db/-schema database))
           identity-schema (get schema (:identity shape))]
       (when (and schema
                  (not (db/pending-tx-cache? database))
@@ -206,7 +221,8 @@
       schema attrs-v result-indexes
       (storage/prepare-eav-scan-v-list schema attrs-v)
       (when (= :tuple (:find-type shape))
-        (storage/prepare-tuple-writer schema (mapv :attr (:projections shape)))))))
+        (storage/prepare-tuple-writer schema
+                                      (mapv :attr (:projections shape)))))))
 
 (defn- execute-projection
   [parsed-q shape database lookup-value ^ProjectionLayout layout]
@@ -243,20 +259,23 @@
      (let [state (AtomicReference.)]
        (fn [inputs]
          (let [database (first inputs)]
-           (if (and (= 2 (count inputs)) (db/db? database)
+           (if (and (= 2 (count inputs))
+                    (db/db? database)
                     (or (not encoded?)
                         (and (instance? Store (.-store ^DB database))
                              (nil? (:qtimeout parsed-q))
                              (nil? timeout/*deadline*)
                              (not qplan/*explain*)))
                     (not (db/pending-tx-cache? database)))
-             (let [_ (when encoded?
-                       (storage/maybe-ensure-current! (.-store ^DB database)))
+             (let [_
+                   (when encoded?
+                     (storage/maybe-ensure-current! (.-store ^DB database)))
 
                    schema                     (db/-schema database)
                    ^ProjectionLayout previous (.get state)
                    ^ProjectionLayout layout
-                   (if (and previous (identical? schema (.-schema previous)))
+                   (if (and previous
+                            (identical? schema (.-schema previous)))
                      previous
                      (let [identity-schema (get schema (:identity shape))
                            usable?
@@ -280,7 +299,8 @@
                    parsed-q shape database (second inputs) layout)
                  (.-encode layout)
                  (when-some [eid (db/entid
-                                   database [(:identity shape) (second inputs)])]
+                                   database
+                                   [(:identity shape) (second inputs)])]
                    (let [store (.-store ^DB database)
                          write (.-encode layout)]
                      (enc/read-result #(write store % eid))))

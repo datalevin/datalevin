@@ -1,9 +1,11 @@
 (ns datalevin-tpcc.test-data
-  "SQL-shaped fixture conversion. Benchmark transactions use native entities directly."
-  (:require [clojure.string :as str]
-            [datalevin.core :as d]
-            [datalevin-tpcc.common :as c]
-            [datalevin-tpcc.schema :as schema]))
+  "SQL-shaped fixture conversion. Benchmark transactions use native entities
+  directly."
+  (:require
+   [clojure.string :as str]
+   [datalevin.core :as d]
+   [datalevin-tpcc.common :as c]
+   [datalevin-tpcc.schema :as schema]))
 
 (declare eid)
 (defn lookup-ref [db table [w district id number :as key]]
@@ -21,7 +23,8 @@
   (d/entid db (lookup-ref db table key)))
 
 (defn- entity-table [entity]
-  (some #(when-not (= :db/id %) (str/replace (namespace %) "-" "_")) (keys entity)))
+  (some #(when-not (= :db/id %) (str/replace (namespace %) "-" "_"))
+        (keys entity)))
 
 (def ^:private row-keys
   {"warehouse" [:warehouse/id] "item" [:item/id]
@@ -34,27 +37,39 @@
   "Normalize hand-written fixtures while preserving their explicit entity IDs.
   Every referenced parent must be in the batch or already in the database."
   [conn tx]
-  (let [tx (mapv (fn [i row] (if (map? row) (assoc row :db/id (or (:db/id row) (- (inc i)))) row))
-                 (range) tx)
+  (let [tx   (mapv (fn [i row]
+                     (if (map? row)
+                       (assoc row :db/id (or (:db/id row) (- (inc i)))) row))
+                   (range) tx)
         keys (into {} (keep (fn [row]
                              (when (map? row)
-                               (let [table (entity-table row) columns (row-keys table)]
-                                 (when (and columns (every? #(contains? row %) columns))
-                                   [[table (mapv row columns)] (:db/id row)]))))) tx)
-        db (d/db conn)
-        resolve-id (fn [table key]
-                     (or (get keys [table key]) (eid db table key)
-                         (throw (ex-info "Missing fixture reference" {:table table :key key}))))]
-    (d/transact! conn (mapv #(if (map? %) (schema/normalize-entity (entity-table %) % resolve-id) %) tx))))
+                               (let [table   (entity-table row)
+                                     columns (row-keys table)]
+                                 (when (and columns
+                                            (every? #(contains? row %) columns))
+                                   [[table (mapv row columns)]
+                                    (:db/id row)]))))) tx)
+        db   (d/db conn)
+        resolve-id
+        (fn [table key]
+          (or (get keys [table key]) (eid db table key)
+              (throw (ex-info "Missing fixture reference"
+                              {:table table :key key}))))]
+    (d/transact! conn
+                 (mapv #(if (map? %) (schema/normalize-entity
+                                       (entity-table %) % resolve-id) %) tx))))
 
 (defn transact-rows! [conn rows]
   (let [warehouses (reduce max 1
                     (for [[table rows] rows row rows
                           [attr value] (map vector (c/attrs table) row)
-                          :when (or (= attr :warehouse/id) (str/ends-with? (name attr) "w-id"))]
+                          :when (or (= attr :warehouse/id)
+                                    (str/ends-with? (name attr) "w-id"))]
                       value))
-        layout (schema/entity-layout warehouses)]
+        layout     (schema/entity-layout warehouses)]
     (d/transact! conn
       (into [] (mapcat (fn [table]
-                        (map-indexed #(schema/entity-map layout table %2 (inc %1)) (get rows table))))
+                        (map-indexed #(schema/entity-map layout table %2
+                                                         (inc %1))
+                                     (get rows table))))
             c/table-order))))

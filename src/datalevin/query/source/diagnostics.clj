@@ -60,7 +60,8 @@
             (:control runtime) {:retained-bytes bytes})))
 
 (defn program!
-  "Allocate a query-local ID so separately compiled native bodies stay distinct."
+  "Allocate a query-local ID so separately compiled native bodies stay
+  distinct."
   [runtime]
   (when-let [diagnostics (:diagnostics runtime)]
     (active! runtime)
@@ -96,7 +97,7 @@
   (when-let [diagnostics (:diagnostics runtime)]
     (when (:intermediate? diagnostics)
       (active! runtime)
-      (let [key [program-id region-id operator-id]
+      (let [key   [program-id region-id operator-id]
             state (:state diagnostics)]
         (when-not (contains? (:actual @state) key) (reserve! runtime 2048))
         (swap! state update-in [:actual key]
@@ -126,7 +127,8 @@
                        :batch-limits
                        (select-keys (:limits request)
                                     [:batch-rows :batch-bytes]))
-              (and dependent? (:intermediate? diagnostics))
+              (and dependent?
+                   (:intermediate? diagnostics))
               (assoc :input-rows (count (:bindings request)))))]
       (swap! (:state diagnostics) update :cursors conj entry)
       id)))
@@ -144,7 +146,8 @@
                    (update :charged-bytes add-count bytes)))))))
 
 (defn metrics!
-  "Validate and copy the known cursor counters, retaining unknown values as nil."
+  "Validate and copy the known cursor counters, retaining unknown values as
+  nil."
   [runtime cursor-id metrics]
   (when-let [diagnostics (:diagnostics runtime)]
     (active! runtime)
@@ -170,19 +173,20 @@
   "Own the final explanation before its compilation and diagnostic owner close."
   [runtime executed? final-rows operators]
   (active! runtime)
-  (let [diagnostics (:diagnostics runtime)
+  (let [diagnostics                              (:diagnostics runtime)
 
         {:keys [sources regions cursors actual]} @(:state diagnostics)
 
-        _ (reserve!
-            runtime
-            (value/add-charge
-              2048
-              (value/multiply-charge
-                1024
-                (reduce
-                  (fn [^long n region] (+ n (count (:operators region))))
-                  (count regions) regions))))
+        _
+        (reserve!
+          runtime
+          (value/add-charge
+            2048
+            (value/multiply-charge
+              1024
+              (reduce
+                (fn [^long n region] (+ n (count (:operators region))))
+                (count regions) regions))))
 
         regions
         (mapv

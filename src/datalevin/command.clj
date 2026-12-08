@@ -16,7 +16,8 @@
   HA followers (for example, membership changes and retention floor reports).
   Session, store lifecycle, and read commands do not require these write gates.
   Transport replay safety is separate: only read-only commands or writes with
-  supported client operation metadata may be resent after an ambiguous failure.")
+  supported client operation metadata may be resent after an ambiguous
+  failure.")
 
 (def ^:private unguarded
   {:ha-write? false :replica-write? false :read-only? true})
@@ -29,7 +30,8 @@
 
 (def ^:private client-op-write
   ;; These handlers persist client operation IDs and their results atomically
-  ;; with the mutation. Metadata on other commands does not enable deduplication.
+  ;; with the mutation. Metadata on other commands does not enable
+  ;; deduplication.
   (assoc db-write :client-op? true))
 
 (def ^:private local-write

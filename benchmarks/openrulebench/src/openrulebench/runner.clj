@@ -144,8 +144,8 @@
 
 (defn parse-args
   [args]
-  (loop [remaining args
-         opts default-options
+  (loop [remaining  args
+         opts       default-options
          benchmarks []]
     (if-let [arg (first remaining)]
       (case arg
@@ -209,7 +209,7 @@
 
 (defn- supported?
   [system spec]
-  (let [{:keys [family binding]} (core/require-benchmark-task spec)
+  (let [{:keys [family binding]}    (core/require-benchmark-task spec)
         {:keys [families bindings]} (system-config system)]
     (and (contains? families family)
          (contains? bindings binding))))
@@ -243,8 +243,8 @@
         cmd  (child-command system opts path supported)]
     (try
       (let [{:keys [exit out err]} (apply shell/sh (concat cmd [:dir "."]))
-            report (when (pos? (.length file))
-                     (edn/read-string (slurp file)))]
+            report                 (when (pos? (.length file))
+                                     (edn/read-string (slurp file)))]
         (when-not (str/blank? out)
           (print out))
         (when-not (str/blank? err)
@@ -277,7 +277,8 @@
 (defn- nonzero-child-exit
   [children]
   (some (fn [{:keys [child-exit]}]
-          (when (and child-exit (not= 0 child-exit))
+          (when (and child-exit
+                     (not= 0 child-exit))
             child-exit))
         children))
 
@@ -292,7 +293,8 @@
           {:system (name system)
            :benchmark spec
            :status :unsupported
-           :reason "task is outside this system's declared benchmark capabilities"}))
+           :reason
+             "task is outside this system's declared benchmark capabilities"}))
       benchmarks)))
 
 (defn- run-system
@@ -301,10 +303,10 @@
         children   (when (seq supported)
                      (run-child-groups
                        system opts (child-task-groups system supported)))
-        child-exit      (nonzero-child-exit children)
-        results         (order-results
-                          system benchmarks
-                          (mapcat :results children))]
+        child-exit (nonzero-child-exit children)
+        results    (order-results
+                     system benchmarks
+                     (mapcat :results children))]
     {:system system
      :host (:host (first children))
      :child-hosts (mapv :host children)
@@ -330,38 +332,39 @@
             (println "Running" (name system) "...")
             (run-system system opts))
           systems)
-        results (vec (mapcat :results system-reports))
-        mismatches (input-mismatches results)
-        report  {:format-version 2
-                 :benchmark-suite :openrulebench
-                 :contract :portable-tc-sg-join1-v1
-                 :host (core/host-info)
-                 :measurement-protocol
-                 {:style :job-pass
-                  :order :warmup-passes-then-measurement-passes
-                  :pass-process :same-child-jvm
-                  :reported-statistic
-                  (if (= 1 (:iterations opts))
-                    :single-measurement :median)}
-                 :configuration (select-keys opts
-                                             [:systems :benchmarks :warmup
-                                              :iterations :verify?])
-                 :cross-system-inputs {:status (if (seq mismatches)
-                                                 :failed :passed)
-                                       :mismatches mismatches}
-                 :system-hosts (into {} (map (juxt :system :host)) system-reports)
-                 :system-child-hosts
-                 (into {}
-                       (map (juxt :system :child-hosts))
-                       system-reports)
-                 :results results}
+        results       (vec (mapcat :results system-reports))
+        mismatches    (input-mismatches results)
+        report        {:format-version 2
+                       :benchmark-suite :openrulebench
+                       :contract :portable-tc-sg-join1-v1
+                       :host (core/host-info)
+                       :measurement-protocol
+                       {:style :job-pass
+                        :order :warmup-passes-then-measurement-passes
+                        :pass-process :same-child-jvm
+                        :reported-statistic
+                        (if (= 1 (:iterations opts))
+                          :single-measurement :median)}
+                       :configuration (select-keys opts
+                                                   [:systems :benchmarks :warmup
+                                                    :iterations :verify?])
+                       :cross-system-inputs {:status (if (seq mismatches)
+                                                       :failed :passed)
+                                             :mismatches mismatches}
+                       :system-hosts (into {} (map (juxt :system :host))
+                                           system-reports)
+                       :system-child-hosts
+                       (into {}
+                             (map (juxt :system :child-hosts))
+                             system-reports)
+                       :results results}
         child-failed? (some #(not (contains? #{nil 0} (:child-exit %)))
                             system-reports)
-        exit-code (if (or (seq mismatches)
-                          child-failed?
-                          (some core/result-failure? results))
-                    1
-                    0)]
+        exit-code     (if (or (seq mismatches)
+                              child-failed?
+                              (some core/result-failure? results))
+                        1
+                        0)]
     (core/print-header benchmarks)
     (doseq [{:keys [system results]} system-reports]
       (core/print-row (name system) results))

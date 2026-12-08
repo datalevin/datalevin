@@ -89,7 +89,8 @@
   ([input coll]
    (in input coll false))
   ([input coll not?]
-   (assert (clojure.core/and (coll? coll) (clojure.core/not (map? coll)))
+   (assert (clojure.core/and (coll? coll)
+                             (clojure.core/not (map? coll)))
            "function `in` expects a collection")
    (let [checker (let [s (clojure.core/set coll)]
                    (if not? #(clojure.core/not (s %)) s))]
@@ -111,7 +112,8 @@
   it doesn't exist. e.g. `[(get-else $ ?a :artist/name \"N/A\") ?name]`"
   [db e a else-val]
   (when (clojure.core/nil? else-val)
-    (raise "get-else: nil default value is not supported" {:error :query/where}))
+    (raise "get-else: nil default value is not supported"
+           {:error :query/where}))
   (if-some [datom (db/-first db [(db/entid db e) a])]
     (:v datom)
     else-val))
@@ -169,7 +171,8 @@
     (raise "Can't resolve datalevin.query/q" {:error :query/where})))
 
 (defn missing?
-  "Predicate that returns true if the entity has no value for the attribute in DB
+  "Predicate that returns true if the entity has no value for the attribute in
+  DB
   e.g. [(missing? $ ?e :sales)]"
   [db e a]
   (clojure.core/nil? (clojure.core/get (de/entity db e) a)))
@@ -229,7 +232,8 @@
       (when-not (-> store schema arg1 :db.fulltext/autoDomain)
         (raise ":db.fulltext/autoDomain is not true for " arg1 {})))
     (->FulltextRequest
-      store (.-lmdb store) (st/search-engine-lookup store) (attrs store) query opts
+      store (.-lmdb store) (st/search-engine-lookup store) (attrs store) query
+      opts
       (if (seq domains) domains (keys (.-search-engines store))) needed)))
 
 (defn ^:no-doc execute-fulltext-request
@@ -341,10 +345,12 @@
                        (:domains arg2))
         query        (if attr? arg2 arg1)
         opts         (if attr? arg3 arg2)]
-    (when-not (and (sequential? domains) (seq domains))
+    (when-not (and (sequential? domains)
+                   (seq domains))
       (raise "Need a vector search domain." {}))
     (->VectorRequest
-      :vector store (.-lmdb store) (st/vector-index-lookup store) (attrs store) query opts
+      :vector store (.-lmdb store) (st/vector-index-lookup store) (attrs store)
+      query opts
       (vec domains) needed)))
 
 (defn ^:no-doc embedding-neighbors-request
@@ -364,7 +370,8 @@
         (raise ":db.embedding/autoDomain is not true for " arg1 {})))
     (when-not (string? query)
       (raise "Embedding query must be a string" {:query query}))
-    (when-not (and (sequential? domains) (seq domains))
+    (when-not (and (sequential? domains)
+                   (seq domains))
       (raise "Need an embedding search domain." {}))
     (let [domains (vec domains)
           missing (seq (remove indices domains))]
@@ -464,8 +471,8 @@
 (defn- idoc-match-context
   [^Store store ^IdocIndex index query domain ^ints needed]
   (let [{:keys [ids exact? verify]} (idoc/candidate-ids* index query)
-        lmdb      (.-lmdb store)
-        aid->attr (attrs store)]
+        lmdb                        (.-lmdb store)
+        aid->attr                   (attrs store)]
     {:index     index
      :query     query
      :domain    domain
@@ -484,7 +491,8 @@
   (cond
     ;; A queued delete may still leave a candidate whose giant source value
     ;; has already disappeared. Never pass that missing value to the emitter.
-    (and async? (qtuple/giant-doc-ref? doc-ref))
+    (and async?
+         (qtuple/giant-doc-ref? doc-ref))
     [(when-some [doc (idoc/doc-ref->doc lmdb doc-ref)]
        (when (or exact? (idoc/matches-doc? index doc query))
          (emit doc-ref doc)))
@@ -546,7 +554,8 @@
                        :doc-fetch-count @doc-fetches
                        :match-count     @match-count
                        :exact?          exact?
-                       :elapsed-ns      (clojure.core/- (System/nanoTime) start)})
+                       :elapsed-ns      (clojure.core/- (System/nanoTime)
+                                                        start)})
         res))))
 
 (defrecord ^:no-doc IdocDomainMatchCursor
@@ -560,7 +569,7 @@
   [^IdocDomainMatchCursor cursor partial?]
   (when (and idoc/*trace*
              (compare-and-set! (:traced? cursor) false true))
-    (let [{:keys [domain exact?]} (:context cursor)
+    (let [{:keys [domain exact?]}                 (:context cursor)
           {:keys [inspected doc-fetches matches]} @(:counters cursor)]
       (idoc/*trace* {:event           :idoc-match-domain
                      :domain          domain
@@ -612,7 +621,7 @@
   [^IdocDomainMatchCursor cursor ^long maximum]
   (let [^PeekableIntIterator iterator (:iterator cursor)
         ids                           (FastList. (int maximum))]
-    (loop [n 0
+    (loop [n           0
            last-doc-id nil]
       (if (and (clojure.core/< (long n) maximum)
                (.hasNext iterator))
@@ -625,7 +634,7 @@
               tuples      (FastList.)
               doc-fetches (volatile! 0)
               matches     (volatile! 0)]
-          (loop [i 0
+          (loop [i    0
                  size (.size refs)]
             (when (clojure.core/< (long i) (long size))
               (let [[tuple fetched?]
@@ -656,7 +665,8 @@
   [^IdocMatchCursor cursor ^long maximum]
   (if @(:closed? cursor)
     {:tuples (FastList.) :scanned 0 :continuation nil :exhausted? true}
-    (let [{:keys [store indices query domains needed]} (:request cursor)
+    (let [{:keys [store indices query domains needed]}
+          (:request cursor)
           domain-count (clojure.core/count domains)
           tuples       (FastList.)]
       (loop [scanned (long 0)]
@@ -678,7 +688,7 @@
              :exhausted? false}
 
             :else
-            (let [domain        (nth domains domain-index)
+            (let [domain      (nth domains domain-index)
                   domain-cursor
                   (clojure.core/or
                     domain-cursor
@@ -688,12 +698,12 @@
                   (idoc-domain-cursor-batch
                     domain-cursor
                     (clojure.core/- maximum (long scanned)))
-                  scanned       (long
-                                  (clojure.core/+
-                                    (long scanned)
-                                    (long (:scanned batch))))
-                  exhausted?    (:exhausted? batch)
-                  last-doc-id   (:last-doc-id batch)]
+                  scanned     (long
+                                (clojure.core/+
+                                  (long scanned)
+                                  (long (:scanned batch))))
+                  exhausted?  (:exhausted? batch)
+                  last-doc-id (:last-doc-id batch)]
               (.addAll tuples ^List (:tuples batch))
               (if exhausted?
                 (do
@@ -737,7 +747,8 @@
         missing      (seq (remove indices domains))]
     (when missing
       (raise "Idoc domain not found: " missing {:domains missing}))
-    (->IdocMatchRequest store (st/idoc-index-lookup store) query opts domains needed)))
+    (->IdocMatchRequest store (st/idoc-index-lookup store) query opts domains
+                        needed)))
 
 (defn ^:no-doc execute-idoc-match-request
   "Execute a normalized idoc match request and return its compact tuples."
@@ -747,7 +758,8 @@
     (doseq [domain (if (seq domains) domains [])]
       (let [^List tuples (idoc-match-domain store (indices domain) query
                                              domain needed)]
-        (when (and tuples (clojure.core/pos? (.size tuples)))
+        (when (and tuples
+                   (clojure.core/pos? (.size tuples)))
           (.addAll res tuples))))
     res))
 
@@ -868,11 +880,13 @@
   largest)
 
 (defn =
-  "Clojure equivalence with content equality for bytes, also inside collections."
+  "Clojure equivalence with content equality for bytes, also inside
+  collections."
   ([_] true)
   ([x y] (QueryKey/equiv x y))
   ([x y & more]
-   (and (= x y) (or (clojure.core/nil? more) (apply = y more)))))
+   (and (= x y)
+        (or (clojure.core/nil? more) (apply = y more)))))
 
 (def ==
   "Predicate similar to Clojure `==`"

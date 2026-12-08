@@ -229,7 +229,8 @@
     (when (and (:in-kv-transaction? context)
                (not= (:kv-handle context) h))
       (raise
-               "Nested with-transaction-kv is only supported on the active kv handle."
+               "Nested with-transaction-kv is only supported on the active k"
+               "v handle."
                {:code :invalid-op-context
                 :op   "with-transaction-kv"}))
     (let [kv (handles/resolve-kv context h)]

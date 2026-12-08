@@ -1,11 +1,12 @@
 (ns datalevin.query.count-anchor-test
-  (:require [clojure.test :refer [deftest is testing]]
-            [datalevin.core :as d]
-            [datalevin.query.cache :as cache]
-            [datalevin.query.execute :as execute]
-            [datalevin.query.optimizer.count-anchor :as anchor]
-            [datalevin.query.plan :as plan]
-            [datalevin.query.plan.count :as count-plan]))
+  (:require
+   [clojure.test :refer [deftest is testing]]
+   [datalevin.core :as d]
+   [datalevin.query.cache :as cache]
+   [datalevin.query.execute :as execute]
+   [datalevin.query.optimizer.count-anchor :as anchor]
+   [datalevin.query.plan :as plan]
+   [datalevin.query.plan.count :as count-plan]))
 
 (deftest counts-from-an-anchor-with-two-keys
   (let [schema {:owner/score  {:db/valueType :db.type/long}
@@ -18,19 +19,19 @@
                 :vote/active  {:db/valueType :db.type/long}
                 :badge/owner  {:db/valueType :db.type/ref}
                 :badge/rank   {:db/valueType :db.type/long}}
-        query '[:find ?p ?u ?c ?v ?b
-                :where [?p :post/owner ?u]
-                [?p :post/active 1]
-                [?u :owner/score ?score]
-                [(<= ?score 10)]
-                [?c :comment/post ?p]
-                [?c :comment/rank ?rank]
-                [(> ?rank 0)]
-                [(<= ?rank 1)]
-                [?v :vote/post ?p]
-                [?v :vote/active 1]
-                [?b :badge/owner ?u]
-                [?b :badge/rank 1]]]
+        query  '[:find ?p ?u ?c ?v ?b
+                 :where [?p :post/owner ?u]
+                 [?p :post/active 1]
+                 [?u :owner/score ?score]
+                 [(<= ?score 10)]
+                 [?c :comment/post ?p]
+                 [?c :comment/rank ?rank]
+                 [(> ?rank 0)]
+                 [(<= ?rank 1)]
+                 [?v :vote/post ?p]
+                 [?v :vote/active 1]
+                 [?b :badge/owner ?u]
+                 [?b :badge/rank 1]]]
     (with-open [^java.lang.AutoCloseable conn
                 (d/create-conn nil schema {:background-sampling? false})]
       (d/transact! conn [{:db/id 1 :owner/score 3}
@@ -54,14 +55,17 @@
                          {:db/id 41 :badge/owner 1 :badge/rank 1}
                          {:db/id 42 :badge/owner 2 :badge/rank 1}
                          {:db/id 43 :badge/owner 1 :badge/rank 0}])
-      (let [db @conn
+      (let [db     @conn
             choose (fn [parsed]
-                     (let [{:keys [graph plan]} (execute/plan-context* parsed [db])
-                           stages (first (get plan '$))
-                           steps (vec (mapcat :steps stages))
+                     (let [{:keys [graph plan]}
+                           (execute/plan-context*
+                             parsed [db])
+                           stages    (first (get plan '$))
+                           steps     (vec (mapcat :steps stages))
                            estimates (into {} (map (fn [{:keys [steps]}]
                                                      [(:out (peek steps))
-                                                      {:size 100 :cost 1000000}]))
+                                                      {:size 100
+                                                       :cost 1000000}]))
                                            stages)]
                        (anchor/choose-plan db (get graph '$) steps estimates)))
             parsed (cache/parsed-q query)
@@ -74,12 +78,15 @@
           (doseq [access [{:access :scan}
                           {:access :key-scan}
                           {:access :probe :scan-cost Double/MAX_VALUE}
-                          {:access :probe :scan-cost 0.0 :scan-access :key-scan}]]
+                          {:access :probe :scan-cost 0.0
+                           :scan-access :key-scan}]]
             (is (= 8 (count-plan/execute-anchored
-                       db (update choice :branches #(mapv (fn [branch] (merge branch access)) %))
+                       db (update choice :branches
+                                  #(mapv (fn [branch] (merge branch access)) %))
                        plan/step-execute)))))
         (testing "a branch depending on both keys retains both join equalities"
-          (let [query (conj query '[?v :vote/owner ?u])
+          (let [query  (conj query '[?v :vote/owner ?u])
                 parsed (cache/parsed-q query)]
             (is (nil? (choose parsed)))
-            (is (= 4 (execute/count-plan* parsed [db]) (count (d/q query db))))))))))
+            (is (= 4 (execute/count-plan* parsed [db])
+                   (count (d/q query db))))))))))

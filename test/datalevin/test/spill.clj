@@ -49,9 +49,9 @@
         (finally (.empty s))))))
 
 (deftest unique-vector-set-roundtrip
-  (let [tuples (doto (FastList.)
-                 (.add (object-array [0 31]))
-                 (.add (object-array [1 0])))
+  (let [tuples   (doto (FastList.)
+                   (.add (object-array [0 31]))
+                   (.add (object-array [1 0])))
         expected #{[0 31] [1 0]}
         s        (UniqueVectorSet/fromUniqueTuples tuples)
         thawed   (nippy/thaw (nippy/freeze s))]
@@ -104,7 +104,8 @@
                 (reify BiPredicate
                   (test [_ left right]
                     (= (second (b/deserialize (.payload ^NativeValue left)))
-                       (second (b/deserialize (.payload ^NativeValue right))))))))
+                       (second
+                         (b/deserialize (.payload ^NativeValue right))))))))
 
 (deftest native-spill-codec-requires-owning-bindings
   (let [value    (native-value "one" :a 1)
@@ -123,8 +124,8 @@
       (is (= (seq (.payload value)) (seq (.payload restored)))))))
 
 (deftest native-spill-vector-roundtrip-and-reuse
-  (let [a (native-value "one" :a 1)
-        b (native-value "two" :b 2)
+  (let [a                  (native-value "one" :a 1)
+        b                  (native-value "two" :b 2)
         ^SpillableVector v (sp/new-spillable-vector nil {:spill-threshold -1})]
     (try
       (.cons v {:nested [a b]})
@@ -147,21 +148,23 @@
       (finally (.empty v)))))
 
 (deftest bulk-spill-vector-appends-reuse-codec-bindings
-  (let [caller (nv/spill-bindings)
-        a      (native-value "one" :a 1)
-        b      (native-value "two" :b 2)
-        frames (volatile! [])
+  (let [caller             (nv/spill-bindings)
+        a                  (native-value "one" :a 1)
+        b                  (native-value "two" :b 2)
+        frames             (volatile! [])
         ^SpillableVector v (sp/new-spillable-vector [:memory]
-                                                   {:spill-threshold Long/MAX_VALUE})]
+                                                   {:spill-threshold
+                                                      Long/MAX_VALUE})]
     (try
       (sp/spill v)
-      (binding [nv/*spill-bindings* caller nv/*wire-native-value* true
+      (binding [nv/*spill-bindings*    caller
+                nv/*wire-native-value* true
                 cpp/*before-write-commit-fn*
                 (fn [_]
                   (is (not nv/*wire-native-value*))
                   (is (not (identical? caller nv/*spill-bindings*)))
                   (vswap! frames conj (Var/getThreadBindingFrame)))]
-        (let [items [a nil b (Object.)]
+        (let [items  [a nil b (Object.)]
               source (proxy [AbstractList] []
                        (size [] (count items))
                        (get [index]
@@ -179,16 +182,17 @@
       (finally (.empty v)))))
 
 (deftest spill-vector-reduction-preserves-order-and-caller-bindings
-  (let [a (native-value "one" :a 1)
-        b (native-value "two" :b 2)
+  (let [a                  (native-value "one" :a 1)
+        b                  (native-value "two" :b 2)
         ^SpillableVector v (sp/new-spillable-vector
                             [:memory] {:spill-threshold Long/MAX_VALUE})
-        caller (nv/spill-bindings)]
+        caller             (nv/spill-bindings)]
     (try
       (sp/spill v)
       (.cons v a)
       (.cons v nil)
-      (binding [nv/*spill-bindings* caller nv/*wire-native-value* true]
+      (binding [nv/*spill-bindings*    caller
+                nv/*wire-native-value* true]
         (is (= [:memory a nil] (into [] (seq v))))
         (is (= [nil a :memory] (into [] (rseq v))))
         (is (= [:memory b nil]
@@ -207,9 +211,9 @@
       (finally (.empty v)))))
 
 (deftest spilled-native-map-and-set-use-logical-key-equality
-  (let [a  (native-value "one" :a 1)
-        a2 (native-value "two" :a 2)
-        b  (native-value "one" :b 3)
+  (let [a               (native-value "one" :a 1)
+        a2              (native-value "two" :a 2)
+        b               (native-value "one" :b 3)
         ^SpillableMap m (sp/new-spillable-map nil {:spill-threshold -1})
         ^SpillableSet s (sp/new-spillable-set nil {:spill-threshold -1})]
     (try
@@ -243,8 +247,8 @@
   (let [old-pressure @sp/memory-pressure]
     (vreset! sp/memory-pressure 0)
     (let [^SpillableMap m (sp/new-spillable-map)
-          a (native-value "one" :a 1)
-          b (native-value "one" :b 2)]
+          a               (native-value "one" :a 1)
+          b               (native-value "one" :b 2)]
       (try
         (.put m a nil)
         (vreset! sp/memory-pressure 99)
@@ -264,10 +268,12 @@
           (vreset! sp/memory-pressure old-pressure))))))
 
 (deftest live-spill-does-not-prevent-application-executor-shutdown
-  (let [db (l/open-kv (u/tmp-dir (str "spill-lifetime-" (System/nanoTime)))
-                      {:temp? true})
-        ^SpillableVector v (sp/new-spillable-vector nil {:spill-threshold -1})
-        ^ExecutorService pool (u/get-worker-thread-pool)
+  (let [db    (l/open-kv (u/tmp-dir (str "spill-lifetime-" (System/nanoTime)))
+                         {:temp? true})
+        ^SpillableVector v
+        (sp/new-spillable-vector nil {:spill-threshold -1})
+        ^ExecutorService pool
+        (u/get-worker-thread-pool)
         value (native-value "lifetime" :a 1)]
     (try
       (.cons v value)

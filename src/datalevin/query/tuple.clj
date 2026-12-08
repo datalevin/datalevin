@@ -24,11 +24,11 @@
   tuple-producing query functions. Returns nil for nested bindings or duplicate
   variables, which require the general relation-binding path."
   [^BindTuple binding]
-  (loop [source-i    0
-         output-i    0
-         bindings    (:bindings binding)
-         cols        []
-         attrs       {}
+  (loop [source-i     0
+         output-i     0
+         bindings     (:bindings binding)
+         cols         []
+         attrs        {}
          source-attrs {}]
     (if-some [b (first bindings)]
       (cond
@@ -100,8 +100,8 @@
                            (< (aget needed i) 2) true
                            :else (recur (inc i))))]
       (letfn [(emit [doc-ref value-provided? value]
-                (let [giant?      (giant-doc-ref? doc-ref)
-                      rich-giant? (rich-giant-doc-ref? doc-ref)
+                (let [giant?       (giant-doc-ref? doc-ref)
+                      rich-giant?  (rich-giant-doc-ref? doc-ref)
                       datom        (when (and
                                            giant?
                                            (or
@@ -148,7 +148,8 @@
   [lmdb aid->attr display ^ints needed]
   (if needed
     (let [n          (alength needed)
-          ref-n      (loop [i 0, cnt 0]
+          ref-n      (loop [i   0,
+                            cnt 0]
                        (if (< i n)
                          (recur (inc i)
                                 (if (< (aget needed i) 3)
@@ -156,7 +157,8 @@
                                   cnt))
                          cnt))
           ref-needed (int-array ref-n)]
-      (loop [j 0, ref-j 0]
+      (loop [j     0,
+             ref-j 0]
         (when (< j n)
           (let [idx (aget needed j)]
             (if (< idx 3)
@@ -171,7 +173,8 @@
           (let [doc-ref        (if refs-only? result (nth result 0))
                 ^objects tuple (when emit-ref (emit-ref doc-ref))
                 ^objects arr   (object-array n)]
-            (loop [j 0, ref-j 0]
+            (loop [j     0,
+                   ref-j 0]
               (when (< j n)
                 (let [idx (aget needed j)]
                   (if (< idx 3)
@@ -207,7 +210,8 @@
   (if (= :refs+dists display)
     (if needed
       (let [n          (alength needed)
-            ref-n      (loop [j 0, cnt 0]
+            ref-n      (loop [j   0,
+                              cnt 0]
                          (if (< j n)
                            (recur (inc j)
                                   (if (< (aget needed j) 3)
@@ -215,7 +219,8 @@
                                     cnt))
                            cnt))
             ref-needed (int-array ref-n)]
-        (loop [j 0, ref-j 0]
+        (loop [j     0,
+               ref-j 0]
           (when (< j n)
             (let [idx (aget needed j)]
               (if (< idx 3)
@@ -230,7 +235,8 @@
                   dist           (nth result 1)
                   ^objects tuple (when emit-ref (emit-ref doc-ref))
                   ^objects arr   (object-array n)]
-              (loop [j 0, ref-j 0]
+              (loop [j     0,
+                     ref-j 0]
                 (when (< j n)
                   (if (== 3 (aget needed j))
                     (do

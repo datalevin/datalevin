@@ -53,7 +53,9 @@
   [runtime coll]
   ;; Native in uses Clojure sets, including their nil/false results and
   ;; scale-insensitive decimal equality. QueryKey sets differ here.
-  (assert (and (coll? coll) (not (map? coll))) "function `in` expects a collection")
+  (assert (and (coll? coll)
+               (not (map? coll)))
+          "function `in` expects a collection")
   (let [control (:control runtime)
         token   (rt/charge! runtime coll 1024 4)]
     (try
@@ -75,7 +77,8 @@
         (fn [^objects values index]
           (let [found (index (aget values 0))
                 not?  (or (= f 'not-in)
-                          (and (= 3 (alength values)) (aget values 2)))]
+                          (and (= 3 (alength values))
+                               (aget values 2)))]
             (if not? (not found) found)))]
     (checked
       control
@@ -88,17 +91,18 @@
 
 (defn- like-matcher!
   [runtime ^objects args]
-  (let [pattern          (aget args 1)
-        {:keys [escape]} (when (<= 3 (alength args)) (aget args 2))
+  (let [pattern (aget args 1)
+        {:keys [escape]}
+        (when (<= 3 (alength args)) (aget args 2))
 
         ;; Tokens, literal segments, and compilation scratch are bounded by
         ;; UTF-16 pattern length. Use the native matcher without its global
         ;; cache, so each query owns the compiled pattern it retains.
-        token (source/reserve!
-                (:control runtime)
-                {:retained-bytes
-                 (value/add-charge
-                   4096 (value/multiply-charge 128 (count pattern)))})]
+        token   (source/reserve!
+                  (:control runtime)
+                  {:retained-bytes
+                   (value/add-charge
+                     4096 (value/multiply-charge 128 (count pattern)))})]
     (try
       [token (if escape
                (LikeFSM. ^String pattern ^char escape)
@@ -136,11 +140,15 @@
       (arithmetic-functions f)
       (arithmetic/wrap-scalar runtime (resolve/make-call resolved))
 
-      (and (#{'in 'not-in} f) (or (= n 2) (and (= f 'in) (= n 3))))
+      (and (#{'in 'not-in} f)
+           (or (= n 2) (and (= f 'in)
+                            (= n 3))))
       (membership-call runtime f args dynamic-positions)
 
-      (or (and (= f 'like) (<= 2 n 4))
-          (and (= f 'not-like) (<= 2 n 3)))
+      (or (and (= f 'like)
+               (<= 2 n 4))
+          (and (= f 'not-like)
+               (<= 2 n 3)))
       (like-call runtime f args dynamic-positions)
 
       :else (checked (:control runtime) (resolve/make-call resolved)))))

@@ -87,7 +87,8 @@
         (subvec (vec join-steps) 0 (- (count join-steps) (count filters)))]
     (case (count join-steps)
       0 (raise "Indexed semi-join requires an index step" {:step-count 0})
-      1 (step-execute-pipe (first join-steps) db (p/list-tuple-pipe tuples) sink)
+      1 (step-execute-pipe (first join-steps) db (p/list-tuple-pipe tuples)
+                           sink)
       (if (or (not storage/*parallel-list-scan?*)
               (pipeline/writing? db))
         (let [input (reduce
@@ -102,7 +103,8 @@
 (defn index-semi-join-execute-into
   [db key-indices join-steps tuples sink step-type step-execute
    step-execute-pipe]
-  (when (and tuples (pos? (.size ^List tuples)))
+  (when (and tuples
+             (pos? (.size ^List tuples)))
     (let [[key-sink contains-key?] (key-set-sink key-indices)]
       (execute-join-steps-into
         db join-steps tuples key-sink step-type step-execute step-execute-pipe)

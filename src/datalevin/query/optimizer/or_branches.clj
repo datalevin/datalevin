@@ -42,9 +42,12 @@
 (defn- pattern?
   [schema clause]
   (and (shape/entity-var-eav-pattern? clause)
-       (let [props (schema (second clause)) value (nth clause 2)]
-         (and (native-types (:db/valueType props)) (not (:db/noindex props))
-              (or (shape/binding-var? value) (= '_ value) (scalar-type value))))))
+       (let [props (schema (second clause))
+             value (nth clause 2)]
+         (and (native-types (:db/valueType props))
+              (not (:db/noindex props))
+              (or (shape/binding-var? value) (= '_ value)
+                  (scalar-type value))))))
 
 (defn- variable-types
   [schema patterns]
@@ -62,7 +65,8 @@
     (let [[op & args] expr]
       (cond
         (#{'and 'or} op)
-        (and (seq args) (every? #(scalar-comparison? types %) args))
+        (and (seq args)
+             (every? #(scalar-comparison? types %) args))
 
         (#{'= 'not= '< '<= '> '>=} op)
         (let [arg-types (map #(if (shape/binding-var? %)
@@ -81,7 +85,8 @@
 
 (defn- native-branch?
   [schema exports branch]
-  (when (and (seq? branch) (= 'and (first branch)))
+  (when (and (seq? branch)
+             (= 'and (first branch)))
     (let [clauses  (rest branch)
           patterns (filter #(pattern? schema %) clauses)
           types    (variable-types schema patterns)]
@@ -93,7 +98,8 @@
            (set/subset? (set exports) (set (keys types)))
            (every?
              #(or (pattern? schema %)
-                  (and (vector? %) (= 1 (count %))
+                  (and (vector? %)
+                       (= 1 (count %))
                        (scalar-comparison? types (first %))))
              clauses)))))
 
@@ -110,7 +116,8 @@
   predicates keep their resolver path. No branch results are cached here."
   [{:keys [parsed-q sources rels] :as context}]
   (let [database (sources '$)]
-    (if-not (and *enabled?* (instance? DB database)
+    (if-not (and *enabled?*
+                 (instance? DB database)
                  (not (db/pending-tx-cache? database)))
       context
       (let [schema     (db/-schema database)
@@ -121,8 +128,10 @@
             (into {}
                   (keep-indexed
                     (fn [idx clause]
-                      (when (and (seq? clause) (= 'or-join (first clause))
-                                 (vector? (second clause)) (seq (second clause))
+                      (when (and (seq? clause)
+                                 (= 'or-join (first clause))
+                                 (vector? (second clause))
+                                 (seq (second clause))
                                  (every? shape/binding-var? (second clause)))
                         (let [[_ exports & branches] clause
                               outside

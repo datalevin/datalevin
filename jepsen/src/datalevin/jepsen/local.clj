@@ -64,8 +64,9 @@
                        :logical-node (:logical-node node)
                        :endpoint (:endpoint node)
                        :root (:root node)
-                       :data-node? (contains? (set (map :logical-node data-nodes))
-                                              (:logical-node node))
+                       :data-node? (contains?
+                                     (set (map :logical-node data-nodes))
+                                     (:logical-node node))
                        :endpoint->node
                        (into {}
                              (map (juxt :endpoint :logical-node))
@@ -320,7 +321,8 @@
 
 (defn ^:redef set-node-clock-skew!
   [cluster-id logical-node skew-ms]
-  (when-let [{:keys [clock-skew-dir node-by-name remote? ssh]} (get @clusters cluster-id)]
+  (when-let [{:keys [clock-skew-dir node-by-name remote? ssh]} (get @clusters
+                                                                    cluster-id)]
     (when-let [node (get node-by-name logical-node)]
       (if remote?
         (lremote/write-remote-content! (remote-deps)
@@ -396,7 +398,8 @@
 
 (defn override-node-ha-opts!
   [cluster-id logical-node override-opts]
-  (lops/override-node-ha-opts! (ops-deps) cluster-id logical-node override-opts))
+  (lops/override-node-ha-opts! (ops-deps) cluster-id logical-node
+                               override-opts))
 
 (defn clear-node-ha-opts-override!
   [cluster-id logical-node]
@@ -427,7 +430,8 @@
 
 (defn assoc-opt-on-stopped-node-store!
   [cluster-id logical-node k v]
-  (lops/assoc-opt-on-stopped-node-store! (ops-deps) cluster-id logical-node k v))
+  (lops/assoc-opt-on-stopped-node-store! (ops-deps) cluster-id logical-node k
+                                         v))
 
 (defn clear-copy-backup-pins-on-node!
   [cluster-id logical-node]

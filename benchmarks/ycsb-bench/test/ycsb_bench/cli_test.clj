@@ -1,21 +1,25 @@
 (ns ycsb-bench.cli-test
-  (:require [clojure.edn :as edn]
-            [clojure.string :as str]
-            [clojure.test :refer [deftest is]]
-            [ycsb-bench.core :as core]
-            [ycsb-bench.support :as support])
-  (:import [java.nio.file Files]
-           [java.nio.file.attribute FileAttribute]
-           [java.time Instant]))
+  (:require
+   [clojure.edn :as edn]
+   [clojure.string :as str]
+   [clojure.test :refer [deftest is]]
+   [ycsb-bench.core :as core]
+   [ycsb-bench.support :as support])
+  (:import
+   [java.nio.file Files]
+   [java.nio.file.attribute FileAttribute]
+   [java.time Instant]))
 
 (defn- cli-main [& args]
   (core/run-cli args {:host-control support/no-host-control}))
 
 (def unexpected-runtime
   {:run-case (fn [_] (throw (AssertionError. "Unexpected benchmark run")))
-   :check-postgres (fn [_] (throw (AssertionError. "Unexpected PostgreSQL connection")))
+   :check-postgres (fn [_] (throw (AssertionError.
+                                    "Unexpected PostgreSQL connection")))
    :host-control {:enabled? true
-                  :pause (fn [] (throw (AssertionError. "Unexpected host control")))
+                  :pause (fn []
+                           (throw (AssertionError. "Unexpected host control")))
                   :resume (fn [_])}})
 
 (def small-args
@@ -27,7 +31,7 @@
 (defn- with-report-path [f]
   (let [directory (Files/createTempDirectory "datalevin-ycsb-cli-"
                                               (make-array FileAttribute 0))
-        path (.resolve directory "report.edn")]
+        path      (.resolve directory "report.edn")]
     (try
       (f (.toFile path))
       (finally
@@ -44,8 +48,10 @@
   (is (= systems (mapv #(get-in % [:configuration :system]) (:results report))))
   (doseq [result (:results report)]
     (is (= (cond-> {:api :datalog :mode :embedded :workload :c :records 4 :ops 5
-                    :warmup 0 :threads 2 :field-count 2 :field-length 4 :seed 23}
-             (= :datalevin (get-in result [:configuration :system])) (assoc :pool-size 2))
+                    :warmup 0 :threads 2 :field-count 2 :field-length 4
+                    :seed 23}
+             (= :datalevin (get-in result [:configuration :system]))
+             (assoc :pool-size 2))
            (select-keys (:configuration result)
                         [:api :mode :workload :records :ops :warmup :threads
                          :pool-size :field-count :field-length :seed])))
@@ -61,7 +67,8 @@
     (is (= :none (get-in result [:configuration :payload-indexes])))
     (is (= :none (get-in result [:storage :payload-indexes])))
     (when (= :sqlite (get-in result [:configuration :system]))
-      (is (= [] (get-in result [:storage :configuration :secondary-indexes]))))))
+      (is
+        (= [] (get-in result [:storage :configuration :secondary-indexes]))))))
 
 (deftest help-and-invalid-arguments-test
   (let [output (with-out-str (core/run-cli ["--help"] unexpected-runtime))]
@@ -76,27 +83,30 @@
                     ["--sql-indexes" "all"]
                     ["--system" "postgres" "--mode" "embedded"]]]
         (is (thrown? clojure.lang.ExceptionInfo
-                     (core/run-cli (concat ["--output" (str file)] args) unexpected-runtime))
+                     (core/run-cli (concat ["--output" (str file)] args)
+                                   unexpected-runtime))
             (pr-str args))
         (is (not (.exists file)))))))
 
 (deftest timed-zipfian-inserts-fail-before-preflight-test
   (doseq [workload ["e" "all"]
           timer ["--warmup-ms" "--measurement-ms"]]
-    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"require an explicit --zipfian-keyspace"
-                         (core/run-cli ["--system" "all" "--api" "datalog" "--mode" "remote"
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo
+                          #"require an explicit --zipfian-keyspace"
+                         (core/run-cli ["--system" "all" "--api" "datalog"
+                                        "--mode" "remote"
                                         "--workload" workload timer "10"]
                                        unexpected-runtime)))))
 
 (deftest cli-file-report-test
   (with-report-path
     (fn [file]
-      (let [output (with-out-str
-                     (apply cli-main
-                            (concat small-args
-                                    ["--system" "all" "--output" (str file)
-                                     "--pg-url" "unused-secret-url"
-                                     "--pg-user" "unused-secret-user"])))
+      (let [output     (with-out-str
+                         (apply cli-main
+                                (concat small-args
+                                        ["--system" "all" "--output" (str file)
+                                         "--pg-url" "unused-secret-url"
+                                         "--pg-user" "unused-secret-user"])))
             serialized (slurp file)]
         (check-report! (edn/read-string serialized) [:datalevin :sqlite])
         (is (str/includes? output "datalevin datalog embedded C:"))
@@ -115,7 +125,8 @@
 
 (deftest cli-value-audit-report-test
   (let [output (with-out-str
-                 (apply cli-main (concat small-args ["--system" "sqlite" "--value-audit"])))
+                 (apply cli-main (concat small-args ["--system" "sqlite"
+                                                     "--value-audit"])))
         report (edn/read-string (subs output (str/index-of output "{")))
         result (first (:results report))]
     (is (true? (get-in result [:configuration :value-audit?])))
@@ -129,21 +140,23 @@
     (with-report-path
       (fn [file]
         (let [previous "existing report\n"
-              failure (ex-info "Injected case validation failure" {})
-              calls (atom [])]
+              failure  (ex-info "Injected case validation failure" {})
+              calls    (atom [])]
           (when existing? (spit file previous))
           (let [runtime {:host-control support/no-host-control
                          :run-case (fn [{:keys [system]}]
                                      (swap! calls conj system)
                                      (if (= system :sqlite)
                                        (throw failure)
-                                       {:measured {:ops-per-second 1.0 :latency-us {:p99 1.0}}
+                                       {:measured {:ops-per-second 1.0
+                                                   :latency-us {:p99 1.0}}
                                         :validation {:records 4}}))}]
             (is (identical? failure
                             (try
                               (with-out-str
                                 (core/run-cli (concat small-args
-                                                      ["--system" "all" "--output" (str file)])
+                                                      ["--system" "all"
+                                                       "--output" (str file)])
                                               runtime))
                               (catch Exception e e)))))
           (is (= [:datalevin :sqlite] @calls))
@@ -175,9 +188,11 @@
         (apply cli-main
                (concat small-args
                        ["--system" "sqlite" "--client-counts" "1,2"
-                        "--repetitions" "2" "--warmup-ms" "0" "--measurement-ms" "20"
-                        "--server-background-threads" "12" "--output" (str file)])))
-      (let [report (edn/read-string (slurp file))
+                        "--repetitions" "2" "--warmup-ms" "0" "--measurement-ms"
+                        "20"
+                        "--server-background-threads" "12" "--output"
+                        (str file)])))
+      (let [report  (edn/read-string (slurp file))
             results (:results report)]
         (is (= 4 (count results)))
         (is (= [1 2 2 1] (mapv #(get-in % [:configuration :threads]) results)))

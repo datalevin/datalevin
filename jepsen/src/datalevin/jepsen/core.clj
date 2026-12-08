@@ -4,6 +4,7 @@
    [clojure.java.shell :refer [sh]]
    [clojure.string :as str]
    [clojure.tools.logging :refer [info warn]]
+   [datalevin.inline :as inl]
    [datalevin.jepsen.local :as local]
    [datalevin.jepsen.nemesis :as datalevin.nemesis]
    [datalevin.jepsen.remote :as remote]
@@ -56,7 +57,8 @@
    :snapshot-checksum-rejoin degraded-rejoin/checksum-workload
    :snapshot-copy-corruption-rejoin degraded-rejoin/copy-corruption-workload
    :snapshot-db-identity-rejoin degraded-rejoin/db-identity-workload
-   :snapshot-manifest-corruption-rejoin degraded-rejoin/manifest-corruption-workload
+   :snapshot-manifest-corruption-rejoin
+     degraded-rejoin/manifest-corruption-workload
    :register register/workload
    :register-follower-reads register/follower-read-workload
    :udf-readiness udf-readiness/workload
@@ -110,7 +112,9 @@
                      :follower-rejoin} nemesis)
              (not= :sofa-jraft control-backend))
     (throw (ex-info
-            "HA disruption nemeses currently require --control-backend sofa-jraft"
+            (clojure.core/str
+              "HA disruption nemeses currently require --control-backend "
+              "sofa-jraft")
             {:nemesis nemesis
              :control-backend control-backend}))))
 
@@ -165,49 +169,49 @@
 
 (defn- remote-datalevin-test
   [opts]
-  (let [cluster-id     (str (UUID/randomUUID))
-        config         (-> (:remote-config opts)
-                           remote/read-config
-                           (remote/validate-config! workloads))
+  (let [cluster-id      (str (UUID/randomUUID))
+        config          (-> (:remote-config opts)
+                            remote/read-config
+                            (remote/validate-config! workloads))
         control-backend (validate-control-backend! (:control-backend config))
-        workload-name  (:workload config)
-        workload       (remote/config-workload config workloads)
-        topology       (remote/workload-topology config workload)
-        nodes          (vec (or (seq (:nodes workload))
-                                (map :logical-node (:data-nodes topology))))
-        session-nodes  (->> (:data-nodes topology)
-                            (remove #(true? (:controller-local? %)))
-                            (mapv :logical-node))
-        control-nodes  (vec (or (seq (:datalevin/control-nodes workload))
-                                (map :logical-node (:control-nodes topology))))
-        rate           (double (:rate opts))
-        time-limit     (:time-limit opts)
-        nemesis-faults (:nemesis opts)
-        nemesis-opts   (assoc (select-keys opts nemesis-option-keys)
-                         :faults nemesis-faults)
-        _              (validate-nemesis-compatibility!
-                        (assoc opts :control-backend control-backend))
-        _              (validate-remote-runner! config
-                                               workload-name
-                                               nemesis-faults
-                                               topology)
+        workload-name   (:workload config)
+        workload        (remote/config-workload config workloads)
+        topology        (remote/workload-topology config workload)
+        nodes           (vec (or (seq (:nodes workload))
+                                 (map :logical-node (:data-nodes topology))))
+        session-nodes   (->> (:data-nodes topology)
+                             (remove #(true? (:controller-local? %)))
+                             (mapv :logical-node))
+        control-nodes   (vec (or (seq (:datalevin/control-nodes workload))
+                                 (map :logical-node (:control-nodes topology))))
+        rate            (double (:rate opts))
+        time-limit      (:time-limit opts)
+        nemesis-faults  (:nemesis opts)
+        nemesis-opts    (assoc (select-keys opts nemesis-option-keys)
+                          :faults nemesis-faults)
+        _               (validate-nemesis-compatibility!
+                         (assoc opts :control-backend control-backend))
+        _               (validate-remote-runner! config
+                                                workload-name
+                                                nemesis-faults
+                                                topology)
         {:keys [nemesis generator final-generator]}
         (datalevin.nemesis/nemesis-package nemesis-opts)
         workload-final-generator
         (:final-generator workload)
-        client-gen     (->> (:generator workload)
-                            (gen/stagger (/ rate)))
-        combined-gen   (if generator
-                         (gen/clients client-gen generator)
-                         (gen/clients client-gen))
-        timed-gen      (->> combined-gen
-                            (gen/time-limit time-limit))
-        phases         (compose-generator-phases timed-gen
-                                                workload-final-generator
-                                                final-generator)
-        ssh-opts       (merge default-ssh-opts
-                              (:ssh config)
-                              (explicit-ssh-overrides (:ssh opts)))]
+        client-gen      (->> (:generator workload)
+                             (gen/stagger (/ rate)))
+        combined-gen    (if generator
+                          (gen/clients client-gen generator)
+                          (gen/clients client-gen))
+        timed-gen       (->> combined-gen
+                             (gen/time-limit time-limit))
+        phases          (compose-generator-phases timed-gen
+                                                 workload-final-generator
+                                                 final-generator)
+        ssh-opts        (merge default-ssh-opts
+                               (:ssh config)
+                               (explicit-ssh-overrides (:ssh opts)))]
     (merge tests/noop-test
            opts
            {:name (str (name workload-name) " remote")
@@ -282,7 +286,7 @@
                  (invoke-db-on-nodes! test nodes #(jdb/setup! db test %))
                  (control-on-session-nodes test (partial jdb/setup! db)))
 
-               (when (satisfies? jdb/Primary db)
+               (when (inl/implements-protocol? jdb/Primary db)
                  (let [primary-node (first nodes)]
                    (when primary-node
                      (info "Setting up primary" primary-node)
@@ -331,7 +335,7 @@
 
 (defmacro with-sessions
   [[test-sym test] & body]
-  `(let [test# ~test
+  `(let [test#          ~test
          session-nodes# (session-nodes test#)]
      (control/with-remote (:remote test#)
        (control/with-ssh (:ssh test#)
@@ -396,7 +400,8 @@
                                         (let [test (-> (jepsen/run-case! test)
                                                        (dissoc :barrier
                                                                :sessions))
-                                              _    (info "Run complete, writing")
+                                              _    (info
+                                                     "Run complete, writing")
                                               test (if (:name test)
                                                      (store/save-1! test)
                                                      test)]
@@ -409,39 +414,39 @@
   (if (:remote-config opts)
     (remote-datalevin-test opts)
     (let [control-backend (validate-control-backend! (:control-backend opts))
-          _              (validate-nemesis-compatibility!
-                          (assoc opts :control-backend control-backend))
-        cluster-id     (str (UUID/randomUUID))
-        workload-name  (:workload opts)
-        workload       ((workloads workload-name) opts)
-        nodes          (vec (or (seq (:nodes workload))
-                                (seq (:nodes opts))
-                                local/default-nodes))
-        control-nodes  (vec (or (seq (:datalevin/control-nodes workload))
-                                (seq (:datalevin/control-nodes opts))
-                                nodes))
-        rate           (double (:rate opts))
-        time-limit     (:time-limit opts)
-        nemesis-faults (:nemesis opts)
-        nemesis-opts   (assoc (select-keys opts nemesis-option-keys)
-                         :faults nemesis-faults)
-        {:keys [nemesis generator final-generator]}
-        (datalevin.nemesis/nemesis-package nemesis-opts)
-        workload-final-generator
-        (:final-generator workload)
-        client-gen     (->> (:generator workload)
-                            (gen/stagger (/ rate)))
-        combined-gen   (if generator
-                         (gen/clients client-gen generator)
-                         (gen/clients client-gen))
-        timed-gen      (->> combined-gen
-                            (gen/time-limit time-limit))
-        phases         (compose-generator-phases timed-gen
-                                                workload-final-generator
-                                                final-generator)
-        ssh-opts       (assoc (merge default-ssh-opts
-                                     (:ssh opts))
-                         :dummy? true)]
+          _               (validate-nemesis-compatibility!
+                           (assoc opts :control-backend control-backend))
+          cluster-id      (str (UUID/randomUUID))
+          workload-name   (:workload opts)
+          workload        ((workloads workload-name) opts)
+          nodes           (vec (or (seq (:nodes workload))
+                                   (seq (:nodes opts))
+                                   local/default-nodes))
+          control-nodes   (vec (or (seq (:datalevin/control-nodes workload))
+                                   (seq (:datalevin/control-nodes opts))
+                                   nodes))
+          rate            (double (:rate opts))
+          time-limit      (:time-limit opts)
+          nemesis-faults  (:nemesis opts)
+          nemesis-opts    (assoc (select-keys opts nemesis-option-keys)
+                            :faults nemesis-faults)
+          {:keys [nemesis generator final-generator]}
+          (datalevin.nemesis/nemesis-package nemesis-opts)
+          workload-final-generator
+          (:final-generator workload)
+          client-gen      (->> (:generator workload)
+                               (gen/stagger (/ rate)))
+          combined-gen    (if generator
+                            (gen/clients client-gen generator)
+                            (gen/clients client-gen))
+          timed-gen       (->> combined-gen
+                               (gen/time-limit time-limit))
+          phases          (compose-generator-phases timed-gen
+                                                   workload-final-generator
+                                                   final-generator)
+          ssh-opts        (assoc (merge default-ssh-opts
+                                        (:ssh opts))
+                            :dummy? true)]
     (merge tests/noop-test
            opts
            {:name (str (name workload-name) " " (name control-backend))

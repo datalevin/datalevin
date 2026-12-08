@@ -1,8 +1,10 @@
 (ns datalevin.like-test
-  (:require [clojure.test :refer [deftest is]]
-            [datalevin.built-ins :as b])
-  (:import [datalevin.utl LikeFSM]
-           [java.nio.charset StandardCharsets]))
+  (:require
+   [clojure.test :refer [deftest is]]
+   [datalevin.built-ins :as b])
+  (:import
+   [datalevin.utl LikeFSM]
+   [java.nio.charset StandardCharsets]))
 
 (deftest wildcard-overlaps-empty-input-and-unicode-codepoints
   (doseq [[input pattern expected]

@@ -90,7 +90,8 @@
                                         (max 0
                                              (- now-ms (long defer-since-ms))))
         offpeak-windows               (snapshot-offpeak-windows lmdb)
-        in-offpeak?                   (in-offpeak-window? offpeak-windows now-ms)
+        in-offpeak?                   (in-offpeak-window? offpeak-windows
+                                                          now-ms)
         defer-contention?             (snapshot-defer-on-contention? lmdb)
         thresholds                    (snapshot-contention-thresholds lmdb)
         latest-snapshot               (first snapshots)
@@ -527,16 +528,17 @@
     (let [tx-v (l/write-txn lmdb)]
       ;; Never start maintenance from inside this caller's own transaction.
       ;; A foreign writer only defers when the existing option requests it.
-      (when-not (and (some? tx-v) (some? @tx-v)
+      (when-not (and (some? tx-v)
+                     (some? @tx-v)
                      (or (Thread/holdsLock tx-v)
                          (snapshot-defer-on-contention? lmdb)))
         (when-let [state (txlog/state lmdb)]
           (txlog/try-with-maintenance-lock
            state
            (fn []
-             (let [info-v (i/kv-info lmdb)
+             (let [info-v         (i/kv-info lmdb)
                    {:keys [lock]} (ensure-snapshot-scheduler-runtime! lmdb)
-                   now-ms (System/currentTimeMillis)]
+                   now-ms         (System/currentTimeMillis)]
                (locking lock
                  (vswap! info-v assoc :snapshot-scheduler-last-run-ms now-ms)
                  (let [next-eligible-ms

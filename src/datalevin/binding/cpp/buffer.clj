@@ -262,7 +262,8 @@
   IValueScratch
   (trim-value-scratch!
     [_]
-    (when (> (.capacity ^ByteBuffer (.inBuf vp)) bf/max-retained-buffer-capacity)
+    (when (> (.capacity ^ByteBuffer (.inBuf vp))
+             bf/max-retained-buffer-capacity)
       (let [old-v-comp-bf v-comp-bf]
         (set! value-capacity-hint (long (.capacity ^ByteBuffer (.inBuf vp))))
         (.releaseLargeInput vp)
@@ -315,7 +316,8 @@
       ;; Repeated large writes avoid both remeasuring and allocating the value.
       (when (> value-capacity-hint bf/max-retained-buffer-capacity)
         (.tryCachedCapacity vp value-capacity-hint))
-      (when (and value-codec (nil? v-comp-bf))
+      (when (and value-codec
+                 (nil? v-comp-bf))
         (set! v-comp-bf
               (bf/allocate-buffer (.capacity ^ByteBuffer (.inBuf vp)))))
       (put-bufval vp x t value-codec v-comp-bf)
@@ -349,7 +351,8 @@
   (putValId
     [this id]
     (try
-      (when (and value-codec (nil? v-comp-bf))
+      (when (and value-codec
+                 (nil? v-comp-bf))
         (set! v-comp-bf
               (bf/allocate-buffer (.capacity ^ByteBuffer (.inBuf vp)))))
       (put-id-bufval vp id value-codec v-comp-bf)
@@ -407,7 +410,8 @@
     (let [^BufVal kp (iter/rtx-key-buf rtx)
           ^BufVal vp (iter/rtx-val-buf rtx)
           rc         (DTLV/mdb_get_rank (.get ^Txn (iter/rtx-txn rtx))
-                                        (.get db) (long rank) (.ptr kp) (.ptr vp))]
+                                        (.get db) (long rank) (.ptr kp)
+                                        (.ptr vp))]
       (Util/checkRc ^int rc)
       (when-not (= rc DTLV/MDB_NOTFOUND)
         [(l/k (iter/->KV kp vp key-codec value-codec rtx))
@@ -424,7 +428,8 @@
     [this rtx cur [k-range-type k1 k2] k-type
      [v-range-type v1 v2] v-type]
     (let [ctx (list-range-info*
-                key-codec rtx k-range-type k1 k2 k-type v-range-type v1 v2 v-type
+                key-codec rtx k-range-type k1 k2 k-type v-range-type v1 v2
+                v-type
                 value-codec)]
       (iter/->ListIterable lmdb this cur rtx ctx)))
   (iterate-list-sample

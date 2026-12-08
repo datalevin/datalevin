@@ -131,13 +131,15 @@
                     (fail! :query-source/invalid :open)))
                 (let [^QueryKey$KeyMap index (:index @state)
 
-                      previous (.get index values)
+                      previous               (.get index values)
 
-                      _ (keep-token!
-                          state (control/reserve! ctl {:retained-bytes 1024}))
-                      _ (keep-token! state (rt/charge-copy! runtime outer))
+                      _
+                      (keep-token!
+                        state (control/reserve! ctl {:retained-bytes 1024}))
+                      _
+                      (keep-token! state (rt/charge-copy! runtime outer))
 
-                      outer (value/owned-copy outer check!)
+                      outer                  (value/owned-copy outer check!)
                       entry
                       (or previous
                           {:binding {:binding-id (next-id! (.-ids keys))
@@ -209,7 +211,8 @@
                (finally (control/release! metadata))))
         (when-not (#{:once :many} opens)
           (fail! :query-source/invalid :open))
-        (let [{:keys [requires entries]} @state
+        (let [{:keys [requires entries]}
+              @state
 
               limits   (control/limits ctl)
               row-cap  (min (long (:binding-rows limits))
@@ -235,7 +238,8 @@
                         (into {}
                               (map
                                 (fn [entry]
-                                  [(get-in entry [:binding :binding-id]) entry]))
+                                  [(get-in entry [:binding :binding-id])
+                                   entry]))
                               batch-entries)
                         :phase    :pending}))]
           (try
@@ -297,10 +301,12 @@
    must separately own/account anything it retains. Successful final batches
    complete all requested keys, including keys with no returned rows."
   [^Keys keys index columns rows binding-ids exhausted? emit!]
-  (let [ctl (:control (.-runtime keys)) state (.-state keys)]
+  (let [ctl   (:control (.-runtime keys))
+        state (.-state keys)]
     (locking state
       (control/check-active! ctl)
-      (when-not (and (= :sealed (:phase @state)) (integer? index)
+      (when-not (and (= :sealed (:phase @state))
+                     (integer? index)
                      (not (value/at-most? index -1))
                      (value/at-most?
                        index (dec (count (:batches @state)))))
@@ -320,7 +326,8 @@
             (contract/binding-columns! columns check!))
           (value/dependent-batch-charge-bytes
             columns rows binding-ids (fn [_] (check!)))
-          ;; Validate the whole batch before delivering its first row. Membership
+          ;; Validate the whole batch before delivering its first row.
+          ;; Membership
           ;; is per open, so an ID from a different batch/access cannot match.
           (doseq [[row id] (map vector rows binding-ids)]
             (check!)

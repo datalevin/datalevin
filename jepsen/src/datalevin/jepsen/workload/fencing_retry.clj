@@ -94,12 +94,13 @@
             (recur snapshot))
 
           :else
-          (throw (ex-info "Timed out waiting for fencing-retry register convergence"
-                          {:logical-nodes logical-nodes
-                           :timeout-ms timeout-ms
-                           :expected-values expected-values
-                           :snapshot snapshot
-                           :previous-snapshot last-snapshot})))))))
+          (throw
+            (ex-info "Timed out waiting for fencing-retry register convergence"
+                     {:logical-nodes logical-nodes
+                      :timeout-ms timeout-ms
+                      :expected-values expected-values
+                      :snapshot snapshot
+                      :previous-snapshot last-snapshot})))))))
 
 (defn- wait-for-initial-registers!
   [test key-count]
@@ -254,10 +255,11 @@
            :last-error-class (.getName (class result))}
 
           (= :admitted result)
-          (throw (ex-info "Write unexpectedly admitted before fencing blocked it"
-                          {:logical-node logical-node
-                           :pairs pairs
-                           :attempt-count attempt-count}))
+          (throw
+            (ex-info "Write unexpectedly admitted before fencing blocked it"
+                     {:logical-node logical-node
+                      :pairs pairs
+                      :attempt-count attempt-count}))
 
           (< (System/currentTimeMillis) deadline)
           (do
@@ -380,7 +382,8 @@
     (when owner?
       (try
         (deliver result-promise {:type :ok
-                                 :value (run-scenario! test key-count state-dir)})
+                                 :value (run-scenario! test key-count
+                                                       state-dir)})
         (catch Throwable e
           (deliver result-promise {:type :error
                                    :error e}))))
@@ -398,13 +401,13 @@
   []
   (reify checker/Checker
     (check [_ _test history _opts]
-      (let [oks (->> history
-                     (filter (fn [{:keys [type f value]}]
-                               (and (= :ok type)
-                                    (= :exercise f)
-                                    (map? value))))
-                     (map :value)
-                     vec)
+      (let [oks      (->> history
+                          (filter (fn [{:keys [type f value]}]
+                                    (and (= :ok type)
+                                         (= :exercise f)
+                                         (map? value))))
+                          (map :value)
+                          vec)
             failures (->> history
                           (filter (fn [{:keys [type f]}]
                                     (and (= :exercise f)
@@ -503,7 +506,8 @@
   (let [key-count (long (or (:key-count opts) 4))
         remote?   (true? (:datalevin/remote-runner? opts))
         state-dir (when-not remote?
-                    (u/tmp-dir (str "jepsen-fencing-retry-" (UUID/randomUUID))))]
+                    (u/tmp-dir (str "jepsen-fencing-retry-"
+                                    (UUID/randomUUID))))]
     (when state-dir
       (u/create-dirs state-dir)
       (write-hook-mode! state-dir :success))

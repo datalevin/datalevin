@@ -5,7 +5,8 @@
   (batched?, request count, confirmations) is thread-local instead of a dynamic
   var; arbitrary caller bindings are still captured here, lazily, only when a
   queued request may run on a foreign collector leader."
-  (:require [datalevin.tx-group :as group]))
+  (:require
+   [datalevin.tx-group :as group]))
 
 (def ^:dynamic *enabled?* true)
 
@@ -54,13 +55,14 @@
     (f)))
 
 (defn- capture-commit [f]
-  (let [sink (volatile! nil)
+  (let [sink     (volatile! nil)
         previous (.get confirmations)]
     (.set confirmations sink)
     (try
       (let [value (f)]
         (if-let [callbacks @sink]
-          (group/committed value #(doseq [confirm (reverse callbacks)] (confirm)))
+          (group/committed value #(doseq [confirm (reverse callbacks)]
+                                   (confirm)))
           value))
       (finally (.set confirmations previous)))))
 
@@ -77,19 +79,21 @@
   ([collector run-transaction op]
    (submit! collector run-transaction op 0))
   ([collector run-transaction op delay-nanos]
-   (let [submitter (Thread/currentThread)
-         submitted-batched? (batched?)
+   (let [submitter               (Thread/currentThread)
+         submitted-batched?      (batched?)
          submitted-request-count (request-count)
-         run (fn [execute]
-               (with-state* true (group/request-count execute)
-                 (fn []
-                   (group/observe-collection! execute set-request-count!)
-                   (capture-commit #(run-transaction execute)))))
-         direct-body (fn [context]
-                       ;; The batch runner rebinds adapter state; arbitrary
-                       ;; caller bindings stay on the submitting thread.
-                       (run-local-op op context submitted-batched?
-                                     submitted-request-count))
+         run
+         (fn [execute]
+           (with-state* true (group/request-count execute)
+             (fn []
+               (group/observe-collection! execute set-request-count!)
+               (capture-commit #(run-transaction execute)))))
+         direct-body
+         (fn [context]
+           ;; The batch runner rebinds adapter state; arbitrary
+           ;; caller bindings stay on the submitting thread.
+           (run-local-op op context submitted-batched?
+                         submitted-request-count))
          queued-pair
          (fn []
            ;; Forced only after this caller loses the leadership race and the
@@ -98,15 +102,16 @@
            ;; them only on a foreign thread. Adapter state (batched?/request
            ;; count) travels thread-locally, so a same-thread leader pays no
            ;; binding map.
-           (let [bindings (get-thread-bindings)
-                 foreign? #(not (identical? submitter (Thread/currentThread)))
+           (let [bindings  (get-thread-bindings)
+                 foreign?  #(not (identical? submitter (Thread/currentThread)))
                  operation (fn [context]
                              (if (foreign?)
                                (with-bindings bindings (direct-body context))
                                (direct-body context)))
-                 runner (fn [execute]
-                          (if (foreign?)
-                            (with-bindings bindings (run execute))
-                            (run execute)))]
+                 runner    (fn [execute]
+                             (if (foreign?)
+                               (with-bindings bindings (run execute))
+                               (run execute)))]
              [runner operation]))]
-     (group/submit-adaptive! collector run direct-body queued-pair delay-nanos))))
+     (group/submit-adaptive! collector run direct-body queued-pair
+                             delay-nanos))))

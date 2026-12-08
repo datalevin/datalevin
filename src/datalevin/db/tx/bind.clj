@@ -9,7 +9,8 @@
 ;;
 (ns ^:no-doc datalevin.db.tx.bind
   "Operand binding for compiler-selected scalar, blind and patch fast paths.
-  Binding preserves correction and entity-resolution checkpoints; it emits no datoms."
+  Binding preserves correction and entity-resolution checkpoints; it emits no
+  datoms."
   (:require
    [datalevin.datom :refer [datom?]]
    [datalevin.db.tx.compile :as compile]
@@ -31,14 +32,17 @@
               (integer? e)
               (when (pos? (long e)) (long e))
 
-              (and (sequential? e) (= 2 (count e)))
+              (and (sequential? e)
+                   (= 2 (count e)))
               (try (txcommon/entid db e) (catch Throwable _ nil))
 
               (keyword? e)
               (try (txcommon/entid db e) (catch Throwable _ nil))
 
               :else nil)]
-    (when (and eid (pos? (long eid)) (<= (long eid) (long (:max-eid db))))
+    (when (and eid
+               (pos? (long eid))
+               (<= (long eid) (long (:max-eid db))))
       (long eid))))
 
 (defn- resolve-scalar-update-reference!
@@ -94,7 +98,7 @@
         (when-let [eid (scalar-update-entity-id db e)]
           [(assoc (first entries) 0 eid)]))
       (let [entities (HashMap.)
-            seen (HashSet.)]
+            seen     (HashSet.)]
         (reduce (fn [resolved [e attr :as entry]]
                   (if-let [eid (resolve-scalar-update-reference! db entities e)]
                     ;; Distinct references can alias the same entity.
@@ -119,21 +123,25 @@
             (instance? Long value) value
             (keyword? value)       (lookup :db/ident value)
             :else                  (lookup (nth value 0) (nth value 1))))
-        required-eid (long-array 1)
+        required-eid             (long-array 1)
         entries
         (reduce
           (fn [out [e attr opcode match value tx annotations raw-value]]
-            (let [eid      (resolve-id e) reference? (contains? refs attr)
-                  expected (if (and reference? (some? match))
-                             (resolve-id match)
-                             match)
-                  value'   (if (and reference? (some? value))
-                             (resolve-id value)
-                             value)]
+            (let [eid        (resolve-id e)
+                  reference? (contains? refs attr)
+                  expected   (if (and reference?
+                                      (some? match))
+                               (resolve-id match)
+                               match)
+                  value'     (if (and reference?
+                                      (some? value))
+                               (resolve-id value)
+                               value)]
               (if (and eid
                        (or (nil? match) (some? expected))
                        (or (nil? value) (some? value')))
-                (do (aset-long required-eid 0 (max (aget required-eid 0) (long eid)))
+                (do (aset-long required-eid 0 (max (aget required-eid 0)
+                                                   (long eid)))
                     (conj! out [eid attr opcode expected value' tx annotations
                                 (if reference? value' raw-value)]))
                 (reduced nil))))
@@ -144,7 +152,8 @@
           (assoc prepared :entries
                  (if (:deferred-entity-resolution? prepared)
                    (plan/scalar-sequence entries)
-                   (ScalarSequence. entries (.-slots operands) (.-slot-count operands))))
+                   (ScalarSequence. entries (.-slots operands)
+                                    (.-slot-count operands))))
           (aget required-eid 0))))))
 
 (defn bind-resolved-scalar-candidates
@@ -181,7 +190,8 @@
                                           (:db/attrTuples (:rschema ctx))
                                           attr value false infos)]
                 (when-let [eid (if (or (keyword? e)
-                                       (and (sequential? e) (= 2 (count e))))
+                                       (and (sequential? e)
+                                            (= 2 (count e))))
                                  e
                                  (scalar-update-entity-id db e))]
                   (when-not (integer? eid) (vreset! resolve-entities? true))
@@ -233,9 +243,11 @@
       (fn [^AttrInfo info attr source _ value]
         (if (or (map? value)
                 (datom? value)
-                (and (coll? value) (not (bytes? value))))
+                (and (coll? value)
+                     (not (bytes? value))))
           compile/operand-decline
-          (if (compile/blind-value-ready? info value)
+          (if (coreprep/canonical-scalar-value?
+                (:validate-data? (:opts ctx)) (.-value-type info) value)
             value
             (do (vld/validate-val value source)
                 (if (.-scalar-correction? info)
@@ -248,17 +260,13 @@
   "Bind an admitted patch at its established caller checkpoint. The compiler
   owns the resulting template; document reads remain current-writer work."
   [ctx initial-es]
-  (let [store-opts (:opts ctx)
-        forms      (seq initial-es)
-        entity     (when (and forms (nil? (next forms))) (first forms))]
+  (let [forms  (seq initial-es)
+        entity (when (and forms
+                          (nil? (next forms))) (first forms))]
     (when (and (sequential? entity)
-               (= 4 (count entity))
-               (not (:auto-entity-time? store-opts)))
-      (let [[op e attr patch-ops] entity
-            info                  (compile/patch-attribute-info
-                                    ctx attr patch-ops)]
+               (= 4 (count entity)))
+      (let [[op e attr patch-ops] entity]
         (when (and (identical? op :db.fn/patchIdoc)
                    (integer? e)
-                   (<= 1 e Long/MAX_VALUE)
-                   info)
-          (plan/patch-plan ctx entity (long e) attr patch-ops))))))
+                   (<= 1 e Long/MAX_VALUE))
+          (compile/compile-patch-region ctx entity (long e) attr patch-ops))))))

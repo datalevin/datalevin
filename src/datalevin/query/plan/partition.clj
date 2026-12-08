@@ -19,7 +19,8 @@
    [datalevin.util :as u])
   (:import
    [java.util ArrayList Collection List]
-   [java.util.concurrent Callable ForkJoinPool ForkJoinTask ForkJoinWorkerThread]
+   [java.util.concurrent Callable ForkJoinPool ForkJoinTask
+    ForkJoinWorkerThread]
    [java.util.concurrent.atomic AtomicInteger]
    [org.eclipse.collections.impl.list.mutable FastList]))
 
@@ -30,7 +31,8 @@
     ;; Each execution compiles its own callable and argument scratch space.
     ;; The planner admits only pure comparisons into TuplePredicateStep.
     :tuple-predicate true
-    :semi-join       (every? #(partition-safe-step? % step-type) (:join-steps step))
+    :semi-join       (every? #(partition-safe-step? % step-type)
+                             (:join-steps step))
     :merge
     (and (nil? (:result step))
          (every? (fn [[_ opts]]
@@ -176,7 +178,8 @@
                          (call [_] (with-bindings bindings (run-worker)))))))
       (run-worker)
       (doseq [^ForkJoinTask task tasks] (.get task))
-      ;; Each range owns a result slot, so completion order cannot reorder tuples.
+      ;; Each range owns a result slot, so completion order cannot reorder
+      ;; tuples.
       (let [total-count (reduce + 0 (map #(.size ^List (:tuples %)) results))
             out         (FastList. (int total-count))
             counts      (long-array (count steps))]
@@ -265,12 +268,16 @@
      db steps step-type step-execute pipeline-span explain first-segment nil))
   ([db steps step-type step-execute pipeline-span explain first-segment
     finish-range]
-   (loop [idx 0 tuples nil counts [] segment first-segment]
+   (loop [idx     0
+          tuples  nil
+          counts  []
+          segment first-segment]
      (if-let [[start end] segment]
        (let [prefix (pipeline-span (subvec steps idx start) tuples)
              result
              (execute-partition-segment
-               db steps start end (:tuples prefix) step-type step-execute explain
+               db steps start end (:tuples prefix) step-type step-execute
+               explain
                (when (= end (count steps)) finish-range))]
          (recur (long end) (:tuples result)
                 (into (into counts (:counts prefix)) (:counts result))

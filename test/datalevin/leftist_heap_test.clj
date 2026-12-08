@@ -1,14 +1,17 @@
 (ns datalevin.leftist-heap-test
-  (:require [clojure.test :refer [deftest is]])
-  (:import [datalevin.utl LeftistHeap]
-           [java.util Random TreeSet]))
+  (:require
+   [clojure.test :refer [deftest is]])
+  (:import
+   [datalevin.utl LeftistHeap]
+   [java.util Random TreeSet]))
 
 (defn- heap ^LeftistHeap []
   (proxy [LeftistHeap] []
     (lessThan [a b] (< (long a) (long b)))))
 
 (deftest merge-consumes-donor-index
-  (let [left (heap) right (heap)]
+  (let [left  (heap)
+        right (heap)]
     (.insert left 4)
     (.insert right 1)
     (.insert right 3)
@@ -25,11 +28,11 @@
     (is (nil? (.findNode left 4)))))
 
 (deftest mixed-heap-operations
-  (let [rng (Random. 20260910)
-        heaps (vec (repeatedly 4 heap))
+  (let [rng    (Random. 20260910)
+        heaps  (vec (repeatedly 4 heap))
         models (vec (repeatedly 4 #(TreeSet.)))]
     (dotimes [step 4000]
-      (let [idx (.nextInt rng 4)
+      (let [idx            (.nextInt rng 4)
             ^LeftistHeap h (heaps idx)
             ^TreeSet model (models idx)]
         (case (.nextInt rng 4)
@@ -41,8 +44,8 @@
               (let [value (nth (vec model) (.nextInt rng (.size model)))]
                 (.deleteElement h value)
                 (.remove model value)))
-          3 (let [other (mod (inc idx) 4)
-                  ^LeftistHeap donor (heaps other)
+          3 (let [other                (mod (inc idx) 4)
+                  ^LeftistHeap donor   (heaps other)
                   ^TreeSet donor-model (models other)]
               (.merge h donor)
               (.addAll model donor-model)

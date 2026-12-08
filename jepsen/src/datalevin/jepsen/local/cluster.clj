@@ -63,16 +63,17 @@
   (boolean
     (some
       (fn [cause]
-        (let [data       (ex-data cause)
-              err-data   (or (:err-data data) data)
-              nested     (:data data)
-              gap-error  (:gap-error nested)]
+        (let [data      (ex-data cause)
+              err-data  (or (:err-data data) data)
+              nested    (:data data)
+              gap-error (:gap-error nested)]
           (or (= :txlog/not-enabled (:type data))
               (contains? ha-open-admission-errors (:error err-data))
               (contains? ha-open-gap-errors (:error data))
               (contains? ha-open-gap-errors (:error nested))
               (= :txlog/not-enabled (get-in gap-error [:data :type]))
-              (contains? ha-open-gap-errors (get-in gap-error [:data :error])))))
+              (contains? ha-open-gap-errors
+                         (get-in gap-error [:data :error])))))
       (take-while some? (iterate ex-cause e)))))
 
 (defn- retryable-admin-open-failure?
@@ -125,18 +126,18 @@
     (u/raise "Unable to reserve Jepsen server ports"
              {:requested-ports n
               :port-block-size port-block-size}))
-  (let [block-count    (port-block-count)
-        start-block    (mod (swap! next-port-block inc) block-count)
-        sample-limit   8]
+  (let [block-count  (port-block-count)
+        start-block  (mod (swap! next-port-block inc) block-count)
+        sample-limit 8]
     (loop [attempt 0
            errors  []]
       (when (>= attempt block-count)
-        (let [data {:requested-ports n
-                    :attempt attempt
-                    :port-base default-port-base
-                    :port-limit default-port-limit
-                    :port-block-size port-block-size
-                    :sample-bind-errors errors}
+        (let [data         {:requested-ports n
+                            :attempt attempt
+                            :port-base default-port-base
+                            :port-limit default-port-limit
+                            :port-block-size port-block-size
+                            :sample-bind-errors errors}
               sample-error (some-> errors first :error)
               message      (cond-> "Unable to reserve Jepsen server ports"
                              sample-error
@@ -363,8 +364,9 @@
 (defn wait-for-node-store-released!
   [{:keys [clusters]} cluster-id logical-node timeout-ms]
   (when-not (true? (get-in @clusters [cluster-id :remote?]))
-    (let [{:keys [db-name node-by-name]} (get @clusters cluster-id)
-          root (get-in node-by-name [logical-node :root])
+    (let [{:keys [db-name node-by-name]}
+          (get @clusters cluster-id)
+          root     (get-in node-by-name [logical-node :root])
           deadline (+ (System/currentTimeMillis) (long timeout-ms))]
       (when root
         (loop []
@@ -408,7 +410,8 @@
         override-opts (when override-fn
                         (override-fn server db-name store m))]
     (cond
-      (and (map? base-opts) (map? override-opts))
+      (and (map? base-opts)
+           (map? override-opts))
       (merge base-opts override-opts)
 
       (map? override-opts)
@@ -470,26 +473,27 @@
   ([uri schema timeout-ms]
    (create-conn-with-timeout! uri schema {} timeout-ms))
   ([uri schema opts timeout-ms]
-   (let [timeout-ms (long timeout-ms)
+   (let [timeout-ms  (long timeout-ms)
          ;; Startup may need an election and membership commit. Give socket
          ;; I/O the caller's budget as well as bounding the whole open below.
          client-opts (assoc conn-client-opts :time-out timeout-ms)
-         timed-out? (atom false)
-         result-f   (future
-                      (try
-                        (let [create-conn (var-get #'d/create-conn)
-                              conn (create-conn uri
-                                                schema
-                                                (assoc opts :client-opts
-                                                            client-opts))]
-                          (if @timed-out?
-                            (do
-                              (safe-close-conn! conn)
-                              ::timed-out)
-                            {:conn conn}))
-                        (catch Throwable e
-                          {:error e})))
-         result     (deref result-f timeout-ms ::timeout)]
+         timed-out?  (atom false)
+         result-f    (future
+                       (try
+                         (let [create-conn
+                               (var-get #'d/create-conn)
+                               conn (create-conn uri
+                                                 schema
+                                                 (assoc opts :client-opts
+                                                             client-opts))]
+                           (if @timed-out?
+                             (do
+                               (safe-close-conn! conn)
+                               ::timed-out)
+                             {:conn conn}))
+                         (catch Throwable e
+                           {:error e})))
+         result      (deref result-f timeout-ms ::timeout)]
      (cond
        (= ::timeout result)
        (do
@@ -521,10 +525,11 @@
       (let [remaining-ms       (- deadline (now-ms))
             attempt-timeout-ms (long (max 1 (min timeout-ms remaining-ms)))
             outcome            (try
-                                 {:conn (create-conn-with-timeout! uri
-                                                                   schema
-                                                                   opts
-                                                                   attempt-timeout-ms)}
+                                 {:conn (create-conn-with-timeout!
+                                          uri
+                                          schema
+                                          opts
+                                          attempt-timeout-ms)}
                                  (catch Throwable e
                                    {:error e}))]
         (if-let [conn (:conn outcome)]
@@ -542,22 +547,18 @@
   [control-backend f]
   (with-redefs [srv/*start-ha-authority-fn*
                 (fn [db-name' ha-opts]
-                  (let [ha-opts' (assoc-in ha-opts
-                                           [:ha-control-plane :backend]
-                                           control-backend)
-                        local-peer-id (get-in ha-opts'
-                                              [:ha-control-plane
-                                               :local-peer-id])
-                        start-authority! ctrl/start-authority!]
-                    (with-redefs [ctrl/start-authority!
-                                  (fn [authority]
-                                    (PartitionFaults/setCurrentLocalPeerId
-                                     local-peer-id)
-                                    (try
-                                      (start-authority! authority)
-                                      (finally
-                                        (PartitionFaults/clearCurrentLocalPeerId))))]
-                      (dha/start-ha-authority db-name' ha-opts'))))
+                  (let [ha-opts'         (assoc-in ha-opts
+                                                   [:ha-control-plane :backend]
+                                                   control-backend)
+                        local-peer-id    (get-in ha-opts'
+                                                 [:ha-control-plane
+                                                  :local-peer-id])]
+                    ;; Each RPC client captures its source peer during construction.
+                    (PartitionFaults/setCurrentLocalPeerId local-peer-id)
+                    (try
+                      (dha/start-ha-authority db-name' ha-opts')
+                      (finally
+                        (PartitionFaults/clearCurrentLocalPeerId)))))
                 srv/*stop-ha-authority-fn*
                 dha/stop-ha-authority]
     (f)))
@@ -655,7 +656,8 @@
                     cluster-id)]
       (u/create-dirs path)
       path)
-    (let [dir (u/tmp-dir (str "datalevin-jepsen-" cluster-id "-" (UUID/randomUUID)))]
+    (let [dir (u/tmp-dir (str "datalevin-jepsen-" cluster-id "-"
+                              (UUID/randomUUID)))]
       (u/create-dirs dir)
       dir)))
 
@@ -675,7 +677,8 @@
                           control-logical-nodes
                           control-backend)
         work-dir         (resolve-work-dir cluster-id test)
-        all-nodes        (make-nodes next-port-block work-dir control-logical-nodes)
+        all-nodes        (make-nodes next-port-block work-dir
+                                     control-logical-nodes)
         data-node-set    (set data-logical-nodes)
         data-nodes       (->> all-nodes
                               (filter #(contains? data-node-set
@@ -741,12 +744,13 @@
                        (mapv (fn [node]
                                (future
                                  [(:logical-node node)
-                                  (open-ha-conn! {:transport-failure? transport-failure?}
-                                                 node
-                                                 db-name
-                                                 schema
-                                                 (node-ha-opts base-opts node)
-                                                 setup-timeout-ms)])))
+                                  (open-ha-conn!
+                                    {:transport-failure? transport-failure?}
+                                    node
+                                    db-name
+                                    schema
+                                    (node-ha-opts base-opts node)
+                                    setup-timeout-ms)])))
                        (mapv deref))]
             (swap! conns-atom assoc logical-node conn))))
       (let [cluster {:cluster-id      cluster-id
@@ -831,12 +835,14 @@
   (locking clusters
     (when-let [cluster (get @clusters cluster-id)]
       (if (:remote? cluster)
-        (let [{:keys [node-by-name ssh]} cluster
+        (let [{:keys [node-by-name ssh]}
+              cluster
               node         (get node-by-name logical-node)
               repo-root    (lremote/remote-node-repo-root cluster node)
               rdeps        (remote-deps)
               stopped-info {:stopped-at-ms (now-ms)
-                            :ha-role (:ha-role (node-diagnostics cluster-id logical-node))
+                            :ha-role (:ha-role (node-diagnostics
+                                                 cluster-id logical-node))
                             :effective-local-lsn
                             (effective-local-lsn cluster-id logical-node)
                             :node-diagnostics
@@ -850,9 +856,11 @@
                                  nil)
                        (assoc-in [cluster-id :stopped-node-info logical-node]
                                  stopped-info)
-                       (update-in [cluster-id :paused-node-info] dissoc logical-node)
+                       (update-in [cluster-id :paused-node-info] dissoc
+                                  logical-node)
                        (update-in [cluster-id :paused-nodes] disj logical-node)
-                       (update-in [cluster-id :live-nodes] disj logical-node)))))
+                       (update-in [cluster-id :live-nodes] disj
+                                  logical-node)))))
         (let [server           (get-in cluster [:servers logical-node])
               db-name          (:db-name cluster)
               setup-timeout-ms (:setup-timeout-ms cluster)
@@ -860,26 +868,35 @@
               stopped-info     (when db-state
                                  {:stopped-at-ms (now-ms)
                                   :ha-role (:ha-role db-state)
-                                  :effective-local-lsn (effective-local-lsn cluster-id logical-node)
-                                  :node-diagnostics (node-diagnostics cluster-id logical-node)})]
+                                  :effective-local-lsn (effective-local-lsn
+                                                         cluster-id
+                                                         logical-node)
+                                  :node-diagnostics (node-diagnostics
+                                                      cluster-id
+                                                      logical-node)})]
           (safe-close-conn! (get-in cluster [:admin-conns logical-node]))
           (safe-stop-server! (get-in cluster [:servers logical-node]))
           (wait-for-node-store-released! deps
                                          cluster-id
                                          logical-node
-                                         (or setup-timeout-ms cluster-timeout-ms))
+                                         (or setup-timeout-ms
+                                             cluster-timeout-ms))
           (swap! clusters
                  (fn [clusters*]
                    (-> clusters*
                        (assoc-in [cluster-id :admin-conns logical-node] nil)
                        (assoc-in [cluster-id :servers logical-node] nil)
-                       (assoc-in [cluster-id :stopped-node-info logical-node] stopped-info)
-                       (update-in [cluster-id :paused-node-info] dissoc logical-node)
+                       (assoc-in [cluster-id :stopped-node-info logical-node]
+                                 stopped-info)
+                       (update-in [cluster-id :paused-node-info] dissoc
+                                  logical-node)
                        (update-in [cluster-id :paused-nodes] disj logical-node)
-                       (update-in [cluster-id :live-nodes] disj logical-node)))))))))
+                       (update-in [cluster-id :live-nodes] disj
+                                  logical-node)))))))))
 
 (defn restart-node!
-  [{:keys [clusters remote-deps transport-failure?] :as deps} cluster-id logical-node]
+  [{:keys [clusters remote-deps transport-failure?] :as deps} cluster-id
+   logical-node]
   (locking clusters
     (let [{:keys [db-name base-opts node-by-name verbose?
                   control-backend node-ha-opt-overrides remote?
@@ -896,17 +913,21 @@
               repo-root (lremote/remote-node-repo-root cluster node)
               rdeps     (remote-deps)]
           (lremote/upload-remote-config! rdeps ssh node remote-config-path)
-          (lremote/start-remote-node-launcher! rdeps ssh repo-root node verbose?)
-          (lremote/wait-for-remote-node-running! {:remote-launcher-ops (:remote-launcher-ops rdeps)
-                                                  :now-ms now-ms}
-                                                 ssh
-                                                 node
-                                                 (or setup-timeout-ms cluster-timeout-ms))
+          (lremote/start-remote-node-launcher! rdeps ssh repo-root node
+                                               verbose?)
+          (lremote/wait-for-remote-node-running!
+            {:remote-launcher-ops (:remote-launcher-ops rdeps)
+             :now-ms now-ms}
+            ssh
+            node
+            (or setup-timeout-ms cluster-timeout-ms))
           (swap! clusters
                  (fn [clusters*]
                    (-> clusters*
-                       (update-in [cluster-id :stopped-node-info] dissoc logical-node)
-                       (update-in [cluster-id :paused-node-info] dissoc logical-node)
+                       (update-in [cluster-id :stopped-node-info] dissoc
+                                  logical-node)
+                       (update-in [cluster-id :paused-node-info] dissoc
+                                  logical-node)
                        (update-in [cluster-id :paused-nodes] disj logical-node)
                        (update-in [cluster-id :live-nodes] conj logical-node))))
           true)
@@ -917,26 +938,33 @@
               _        (wait-for-node-store-released! deps
                                                      cluster-id
                                                      logical-node
-                                                     (or setup-timeout-ms cluster-timeout-ms))
+                                                     (or setup-timeout-ms
+                                                         cluster-timeout-ms))
               server   (start-server! node verbose?)]
           (try
             (let [conn (with-control-backend
                          control-backend
-                         #(open-ha-conn! {:transport-failure? transport-failure?}
-                                         node
-                                         db-name
-                                         nil
-                                         (node-ha-opts base-opts node override)
-                                         (or setup-timeout-ms cluster-timeout-ms)))]
+                         #(open-ha-conn!
+                           {:transport-failure? transport-failure?}
+                           node
+                           db-name
+                           nil
+                           (node-ha-opts base-opts node override)
+                           (or setup-timeout-ms cluster-timeout-ms)))]
               (swap! clusters
                      (fn [clusters*]
                        (-> clusters*
                            (assoc-in [cluster-id :servers logical-node] server)
-                           (assoc-in [cluster-id :admin-conns logical-node] conn)
-                           (update-in [cluster-id :stopped-node-info] dissoc logical-node)
-                           (update-in [cluster-id :paused-node-info] dissoc logical-node)
-                           (update-in [cluster-id :paused-nodes] disj logical-node)
-                           (update-in [cluster-id :live-nodes] conj logical-node))))
+                           (assoc-in [cluster-id :admin-conns logical-node]
+                                     conn)
+                           (update-in [cluster-id :stopped-node-info] dissoc
+                                      logical-node)
+                           (update-in [cluster-id :paused-node-info] dissoc
+                                      logical-node)
+                           (update-in [cluster-id :paused-nodes] disj
+                                      logical-node)
+                           (update-in [cluster-id :live-nodes] conj
+                                      logical-node))))
               true)
             (catch Throwable e
               (if (retryable-admin-open-failure? transport-failure? e)
@@ -944,19 +972,26 @@
                   (swap! clusters
                          (fn [clusters*]
                            (-> clusters*
-                               (assoc-in [cluster-id :servers logical-node] server)
-                               (assoc-in [cluster-id :admin-conns logical-node] nil)
-                               (update-in [cluster-id :stopped-node-info] dissoc logical-node)
-                               (update-in [cluster-id :paused-node-info] dissoc logical-node)
-                               (update-in [cluster-id :paused-nodes] disj logical-node)
-                               (update-in [cluster-id :live-nodes] conj logical-node))))
+                               (assoc-in [cluster-id :servers logical-node]
+                                         server)
+                               (assoc-in [cluster-id :admin-conns logical-node]
+                                         nil)
+                               (update-in [cluster-id :stopped-node-info] dissoc
+                                          logical-node)
+                               (update-in [cluster-id :paused-node-info] dissoc
+                                          logical-node)
+                               (update-in [cluster-id :paused-nodes] disj
+                                          logical-node)
+                               (update-in [cluster-id :live-nodes] conj
+                                          logical-node))))
                   true)
                 (do
                   (safe-stop-server! server)
                   (wait-for-node-store-released! deps
                                                  cluster-id
                                                  logical-node
-                                                 (or setup-timeout-ms cluster-timeout-ms))
+                                                 (or setup-timeout-ms
+                                                     cluster-timeout-ms))
                   (throw e))))))))))
 
 (defn pause-node!
@@ -970,11 +1005,13 @@
                   :logical-node logical-node}))
       (when-not (contains? (:paused-nodes cluster) logical-node)
         (if (:remote? cluster)
-          (let [{:keys [node-by-name ssh]} cluster
+          (let [{:keys [node-by-name ssh]}
+                cluster
                 node       (get node-by-name logical-node)
                 rdeps      (remote-deps)
                 pause-info {:paused-at-ms (now-ms)
-                            :ha-role (:ha-role (node-diagnostics cluster-id logical-node))
+                            :ha-role (:ha-role (node-diagnostics
+                                                 cluster-id logical-node))
                             :effective-local-lsn
                             (effective-local-lsn cluster-id logical-node)
                             :node-diagnostics
@@ -984,18 +1021,22 @@
             (swap! clusters
                    (fn [clusters*]
                      (-> clusters*
-                         (assoc-in [cluster-id :paused-node-info logical-node] pause-info)
-                         (update-in [cluster-id :paused-nodes] conj logical-node)))))
-          (let [server    (get-in cluster [:servers logical-node])
-                db-name   (:db-name cluster)
-                db-state  (db-state server db-name)
-                conn      (get-in cluster [:admin-conns logical-node])
+                         (assoc-in [cluster-id :paused-node-info logical-node]
+                                   pause-info)
+                         (update-in [cluster-id :paused-nodes] conj
+                                    logical-node)))))
+          (let [server   (get-in cluster [:servers logical-node])
+                db-name  (:db-name cluster)
+                db-state (db-state server db-name)
+                conn     (get-in cluster [:admin-conns logical-node])
                 pause-info
                 (when db-state
                   {:paused-at-ms (now-ms)
                    :ha-role (:ha-role db-state)
-                   :effective-local-lsn (effective-local-lsn cluster-id logical-node)
-                   :node-diagnostics (node-diagnostics cluster-id logical-node)})]
+                   :effective-local-lsn (effective-local-lsn
+                                          cluster-id logical-node)
+                   :node-diagnostics (node-diagnostics cluster-id
+                                                       logical-node)})]
             (safe-close-conn! conn)
             (when-let [authority (:ha-authority db-state)]
               (#'srv/stop-ha-renew-loop db-state)
@@ -1007,8 +1048,10 @@
                    (fn [clusters*]
                      (-> clusters*
                          (assoc-in [cluster-id :admin-conns logical-node] nil)
-                         (assoc-in [cluster-id :paused-node-info logical-node] pause-info)
-                         (update-in [cluster-id :paused-nodes] conj logical-node))))))))
+                         (assoc-in [cluster-id :paused-node-info logical-node]
+                                   pause-info)
+                         (update-in [cluster-id :paused-nodes] conj
+                                    logical-node))))))))
     true))
 
 (defn resume-node!
@@ -1021,31 +1064,36 @@
                   :logical-node logical-node}))
       (if (:remote? cluster)
         (let [{:keys [node-by-name ssh]} cluster
-              node  (get node-by-name logical-node)
-              rdeps (remote-deps)]
+              node                       (get node-by-name logical-node)
+              rdeps                      (remote-deps)]
           (lremote/signal-remote-node! rdeps ssh node "CONT")
           (swap! clusters
                  (fn [clusters*]
                    (-> clusters*
-                       (update-in [cluster-id :paused-node-info] dissoc logical-node)
-                       (update-in [cluster-id :paused-nodes] disj logical-node)))))
-        (let [{:keys [db-name node-by-name control-backend]} cluster
-              server   (get-in cluster [:servers logical-node])
-              node     (get node-by-name logical-node)
-              _        (when-not server
-                         (u/raise "Cannot resume missing Jepsen server"
-                                  {:cluster-id cluster-id
-                                   :logical-node logical-node}))
-              _        (when-not node
-                         (u/raise "Cannot resume unknown Jepsen node"
-                                  {:cluster-id cluster-id
-                                   :logical-node logical-node}))]
+                       (update-in [cluster-id :paused-node-info] dissoc
+                                  logical-node)
+                       (update-in [cluster-id :paused-nodes] disj
+                                  logical-node)))))
+        (let [{:keys [db-name node-by-name control-backend]}
+              cluster
+              server (get-in cluster [:servers logical-node])
+              node   (get node-by-name logical-node)
+              _      (when-not server
+                       (u/raise "Cannot resume missing Jepsen server"
+                                {:cluster-id cluster-id
+                                 :logical-node logical-node}))
+              _      (when-not node
+                       (u/raise "Cannot resume unknown Jepsen node"
+                                {:cluster-id cluster-id
+                                 :logical-node logical-node}))]
           (resume-server-loop! server)
           (rebuild-node-ha-runtime! control-backend server db-name)
           (swap! clusters
                  (fn [clusters*]
                    (-> clusters*
                        (assoc-in [cluster-id :admin-conns logical-node] nil)
-                       (update-in [cluster-id :paused-node-info] dissoc logical-node)
-                       (update-in [cluster-id :paused-nodes] disj logical-node)))))))
+                       (update-in [cluster-id :paused-node-info] dissoc
+                                  logical-node)
+                       (update-in [cluster-id :paused-nodes] disj
+                                  logical-node)))))))
     true))

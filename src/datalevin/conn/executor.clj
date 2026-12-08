@@ -22,11 +22,11 @@
 
 (defn- new-transact-async-executor
   []
-  (let [threads (.availableProcessors (Runtime/getRuntime))
-        workers (ThreadPoolExecutor.
-                  threads threads 0 TimeUnit/MILLISECONDS
-                  (ArrayBlockingQueue. (* 4 threads))
-                  (ThreadPoolExecutor$CallerRunsPolicy.))
+  (let [threads  (.availableProcessors (Runtime/getRuntime))
+        workers  (ThreadPoolExecutor.
+                   threads threads 0 TimeUnit/MILLISECONDS
+                   (ArrayBlockingQueue. (* 4 threads))
+                   (ThreadPoolExecutor$CallerRunsPolicy.))
         executor (a/->AsyncExecutor (Executors/newSingleThreadExecutor)
                                     workers
                                     (LinkedBlockingQueue.)
@@ -40,7 +40,8 @@
   []
   (locking transact-async-executor-atom
     (let [executor @transact-async-executor-atom]
-      (if (and executor (a/running? executor))
+      (if (and executor
+               (a/running? executor))
         executor
         (let [executor (new-transact-async-executor)]
           (reset! transact-async-executor-atom executor)
@@ -68,7 +69,8 @@
               (and (zero? (.getActiveCount worker-pool))
                    (.isEmpty (.getQueue worker-pool)))
               true)]
-        (when (and (.isEmpty event-queue) workers-idle?)
+        (when (and (.isEmpty event-queue)
+                   workers-idle?)
           (a/stop executor)
           (reset! transact-async-executor-atom nil)))))
   nil)

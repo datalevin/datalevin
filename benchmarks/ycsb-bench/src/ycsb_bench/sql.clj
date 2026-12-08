@@ -1,13 +1,15 @@
 (ns ycsb-bench.sql
   "Prepared JDBC operations for the SQLite and PostgreSQL comparisons."
-  (:require [clojure.string :as str]
-            [datalevin.util :as u]
-            [ycsb-bench.store :as store]
-            [ycsb-bench.workload :as w])
-  (:import [java.nio.file Files]
-           [java.nio.file.attribute FileAttribute]
-           [java.sql Connection DriverManager PreparedStatement ResultSet]
-           [java.util HashMap Properties UUID]))
+  (:require
+   [clojure.string :as str]
+   [datalevin.util :as u]
+   [ycsb-bench.store :as store]
+   [ycsb-bench.workload :as w])
+  (:import
+   [java.nio.file Files]
+   [java.nio.file.attribute FileAttribute]
+   [java.sql Connection DriverManager PreparedStatement ResultSet]
+   [java.util HashMap Properties UUID]))
 
 (set! *warn-on-reflection* true)
 
@@ -15,7 +17,8 @@
   (with-open [stmt (.createStatement conn)] (.execute stmt sql)))
 
 (defn- scalar [^Connection conn ^String sql]
-  (with-open [stmt (.createStatement conn), rs (.executeQuery stmt sql)]
+  (with-open [stmt (.createStatement conn),
+              rs   (.executeQuery stmt sql)]
     (.next rs)
     (.getString rs 1)))
 
@@ -29,7 +32,8 @@
   (if (= system :sqlite)
     (do
       (setting! :journal-mode "wal" (scalar conn "PRAGMA journal_mode=WAL"))
-      (execute-sql! conn (str "PRAGMA synchronous=" (if (= durability :strict) "FULL" "NORMAL")))
+      (execute-sql! conn (str "PRAGMA synchronous="
+                              (if (= durability :strict) "FULL" "NORMAL")))
       (execute-sql! conn (str "PRAGMA busy_timeout=" timeout-ms))
       {:journal-mode "wal"
        :synchronous (setting! :synchronous (if (= durability :strict) "2" "1")
@@ -42,9 +46,11 @@
       (execute-sql! conn (str "SET synchronous_commit=" sync))
       (execute-sql! conn (str "SET statement_timeout=" timeout-ms))
       (execute-sql! conn (str "SET lock_timeout=" timeout-ms))
-      {:synchronous-commit (setting! :synchronous-commit sync (scalar conn "SHOW synchronous_commit"))
+      {:synchronous-commit (setting! :synchronous-commit sync
+                                     (scalar conn "SHOW synchronous_commit"))
        :fsync (setting! :fsync "on" (scalar conn "SHOW fsync"))
-       :full-page-writes (setting! :full-page-writes "on" (scalar conn "SHOW full_page_writes"))
+       :full-page-writes (setting! :full-page-writes "on"
+                                   (scalar conn "SHOW full_page_writes"))
        :transaction-isolation (scalar conn "SHOW transaction_isolation")
        :statement-timeout (scalar conn "SHOW statement_timeout")
        :lock-timeout (scalar conn "SHOW lock_timeout")})))
@@ -75,7 +81,8 @@
   "Check connectivity and durability before starting a comparison batch."
   [opts]
   (let [opts (assoc opts :system :postgres)]
-    (with-open [conn (connect (postgres-url opts) opts)] (configure! conn opts))))
+    (with-open [conn (connect (postgres-url opts) opts)]
+      (configure! conn opts))))
 
 (defn- cleanup!
   "Attempt every cleanup, preserving the original benchmark failure."
@@ -92,7 +99,8 @@
                                   failure)
                                 t))))
                         primary actions)]
-    (when (and failure (nil? primary)) (throw failure))))
+    (when (and failure
+               (nil? primary)) (throw failure))))
 
 (def upstream-revision "66302f301b13f60d4bcb2f29f478586bb1d6f2e0")
 
@@ -101,10 +109,12 @@
     (case (if (vector? operation) (first operation) operation)
       :read (str "SELECT * FROM " table " WHERE YCSB_KEY = ?")
       :scan (str "SELECT * FROM " table " WHERE YCSB_KEY >= ? ORDER BY YCSB_KEY"
-                 (if (= system :postgres) " FETCH FIRST ? ROWS ONLY" " LIMIT ?"))
+                 (if (= system :postgres) " FETCH FIRST ? ROWS ONLY"
+                   " LIMIT ?"))
       :insert (str "INSERT INTO " table " (YCSB_KEY," columns ") VALUES(?"
                    (apply str (repeat (count fields) ",?")) ")")
-      :update (str "UPDATE " table " SET " (nth fields (second operation)) "=? WHERE YCSB_KEY = ?")
+      :update (str "UPDATE " table " SET " (nth fields (second operation))
+                   "=? WHERE YCSB_KEY = ?")
       :count (str "SELECT count(*) FROM " table))))
 
 (defn- statement ^PreparedStatement
@@ -113,7 +123,8 @@
   ;; JdbcDBClient. The load/validation thread uses worker zero between phases.
   (let [^HashMap statements statements]
     (or (.get statements operation)
-        (let [stmt (.prepareStatement ^Connection connection (statement-sql db operation))]
+        (let [stmt (.prepareStatement ^Connection connection
+                                      (statement-sql db operation))]
           (.put statements operation stmt)
           stmt))))
 
@@ -131,7 +142,8 @@
         (doseq [[field value] (map-indexed vector values)]
           (.setString stmt (+ 2 (long field)) value))
         (when-not (= 1 (.executeUpdate stmt))
-          (throw (ex-info "SQL insert did not affect one record" {:key key}))))))
+          (throw (ex-info "SQL insert did not affect one record"
+                          {:key key}))))))
   (read-record [db key]
     (let [stmt (statement db :read)]
       (.setString stmt 1 key)
@@ -152,8 +164,10 @@
         (.setInt stmt 2 (int n))
         (with-open [rs (.executeQuery stmt)]
           (loop [rows (transient [])]
-            (if (and (< (count rows) (long n)) (.next rs))
-              (recur (conj! rows [(.getString rs "YCSB_KEY") (row-values rs fields)]))
+            (if (and (< (count rows) (long n))
+                     (.next rs))
+              (recur (conj! rows [(.getString rs "YCSB_KEY")
+                                  (row-values rs fields)]))
               (persistent! rows)))))
       []))
   (record-count [db]
@@ -166,21 +180,25 @@
 (defn with-store
   "Own a fresh SQLite file or PostgreSQL schema for one benchmark case."
   [{:keys [system field-count threads keep-db? workload] :as opts} f]
-  (let [root (when (= system :sqlite)
-               (str (Files/createTempDirectory "datalevin-ycsb-sqlite-"
-                                              (make-array FileAttribute 0))))
-        schema (when (= system :postgres)
-                 (str "ycsb_" (str/replace (str (UUID/randomUUID)) "-" "")))
-        url (if root (str "jdbc:sqlite:" root "/records.sqlite") (postgres-url opts))
-        connections (atom [])
-        created? (atom false)
+  (let [root    (when (= system :sqlite)
+                  (str (Files/createTempDirectory "datalevin-ycsb-sqlite-"
+                                                 (make-array FileAttribute 0))))
+        schema  (when (= system :postgres)
+                  (str "ycsb_" (str/replace (str (UUID/randomUUID)) "-" "")))
+        url     (if root (str "jdbc:sqlite:" root "/records.sqlite")
+                  (postgres-url opts))
+        connections
+        (atom [])
+        created?
+        (atom false)
         failure (volatile! nil)]
     (try
       (let [open! (fn [] (let [conn (connect url opts)]
                            (swap! connections conj conn)
                            (.setAutoCommit ^Connection conn true)
                            [conn (configure! conn opts)]))
-            [^Connection first-conn configuration] (open!)
+            [^Connection first-conn configuration]
+            (open!)
             table (if schema (str schema ".records") "records")]
         (when schema
           (execute-sql! first-conn (str "CREATE SCHEMA " schema))
@@ -188,50 +206,71 @@
         (execute-sql!
           first-conn
           (str "CREATE TABLE " table " (YCSB_KEY VARCHAR(255) PRIMARY KEY,"
-               (str/join "," (map #(str "field" % " TEXT") (range field-count))) ")"))
+               (str/join "," (map #(str "field" % " TEXT") (range field-count)))
+               ")"))
         (dotimes [_ (dec (long threads))] (open!))
-        (let [metadata (.getMetaData first-conn)
-              info {:layout :sql-row :atomic-rmw? false :rmw-execution :client-read-update
+        (let [metadata
+              (.getMetaData first-conn)
+              info {:layout :sql-row :atomic-rmw? false
+                    :rmw-execution :client-read-update
                     :workload-model (w/workload-model workload)
-                    :binding-model :upstream-jdbc-v1 :upstream-revision upstream-revision
-                    :record-key :YCSB_KEY :key-type :string :key-generator :ycsb-fnv64-decimal
-                    :insert-semantics :reject-duplicates :insert-transaction :per-record
+                    :binding-model :upstream-jdbc-v1
+                    :upstream-revision upstream-revision
+                    :record-key :YCSB_KEY :key-type :string
+                    :key-generator :ycsb-fnv64-decimal
+                    :insert-semantics :reject-duplicates
+                    :insert-transaction :per-record
                     :payload-indexes :none
                     :read-fields :explicit-all :key-collation :database-default
                     :without-rowid? false
-                    :scan-api :prepared-select :scan-selection :attribute-value-range
+                    :scan-api :prepared-select
+                    :scan-selection :attribute-value-range
                     :scan-order :key :scan-start :inclusive
-                    :client-topology {:handles :per-worker :read-connections threads
+                    :client-topology {:handles :per-worker
+                                      :read-connections threads
                                       :transaction-connections :same-worker}
-                    :engine system :engine-version (.getDatabaseProductVersion metadata)
+                    :engine system :engine-version (.getDatabaseProductVersion
+                                                     metadata)
                     :jdbc-driver-version (.getDriverVersion metadata)
                     :connection-count threads
                     :configuration (assoc configuration
-                                          :auto-commit true :batch-update-api false
+                                          :auto-commit true :batch-update-api
+                                          false
                                           :secondary-indexes [])}
               info (cond-> info
                      (= system :postgres)
                      (assoc :server
                             {:placement :separate-process
                              :transport :tcp
-                             :host (scalar first-conn "SELECT inet_server_addr()::text")
-                             :port (parse-long (scalar first-conn "SELECT inet_server_port()"))
+                             :host (scalar first-conn
+                                           "SELECT inet_server_addr()::text")
+                             :port (parse-long
+                                     (scalar first-conn
+                                             "SELECT inet_server_port()"))
                              :configuration
                              (into {}
                                    (map (fn [setting]
-                                          [(keyword (str/replace setting "_" "-"))
-                                           (scalar first-conn (str "SHOW " setting))]))
-                                   ["shared_buffers" "work_mem" "maintenance_work_mem"
-                                    "max_connections" "wal_sync_method" "checkpoint_timeout"
-                                    "max_wal_size" "autovacuum" "max_parallel_workers_per_gather"])}))]
+                                          [(keyword
+                                             (str/replace setting "_" "-"))
+                                           (scalar first-conn
+                                                   (str "SHOW " setting))]))
+                                   ["shared_buffers" "work_mem"
+                                    "maintenance_work_mem"
+                                    "max_connections" "wal_sync_method"
+                                    "checkpoint_timeout"
+                                    "max_wal_size" "autovacuum"
+                                    "max_parallel_workers_per_gather"])}))]
           (cond-> (f (store/->StoreGroup
                        (mapv #(->SQLRecords % (HashMap.) table
-                                             (mapv (fn [n] (str "field" n)) (range field-count))
+                                             (mapv (fn [n] (str "field" n))
+                                                   (range field-count))
                                              system info)
                              @connections)
                        info))
-            (and keep-db? root) (assoc :database-directory root)
-            (and keep-db? schema) (assoc :database-schema schema))))
+            (and keep-db?
+                 root) (assoc :database-directory root)
+            (and keep-db?
+                 schema) (assoc :database-schema schema))))
       (catch Throwable t (vreset! failure t) (throw t))
       (finally
         (cleanup!
@@ -240,13 +279,16 @@
             ;; Release transactions and table locks before dropping the schema.
             (map (fn [^Connection conn] #(.close conn)) @connections)
             [(fn []
-               (when (and schema @created? (not keep-db?))
+               (when (and schema
+                          @created?
+                          (not keep-db?))
                  ;; A failed worker may have lost its connection. Drop only
                  ;; the schema created by this invocation, using a fresh one.
                  (with-open [conn (connect url opts)]
                    (configure! conn opts)
                    (execute-sql! conn (str "DROP SCHEMA " schema " CASCADE")))))
-             #(when (and root (not keep-db?)) (u/delete-files root))]))))))
+             #(when (and root
+                         (not keep-db?)) (u/delete-files root))]))))))
 
 (defn with-stores
   "Use a fresh SQLite file or PostgreSQL schema for each phase callback.

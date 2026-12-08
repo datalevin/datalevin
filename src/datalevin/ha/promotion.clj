@@ -120,10 +120,10 @@
 
 (defn- ha-promotion-delay-ms
   [deps m]
-  (let [base-ms (long (or (:ha-promotion-base-delay-ms m)
-                          c/*ha-promotion-base-delay-ms*))
-        rank-ms (long (or (:ha-promotion-rank-delay-ms m)
-                          c/*ha-promotion-rank-delay-ms*))
+  (let [base-ms  (long (or (:ha-promotion-base-delay-ms m)
+                           c/*ha-promotion-base-delay-ms*))
+        rank-ms  (long (or (:ha-promotion-rank-delay-ms m)
+                           c/*ha-promotion-rank-delay-ms*))
         rank-idx (ha-promotion-rank-index deps m)]
     (when (integer? rank-idx)
       (+ base-ms (* (long rank-idx) rank-ms)))))
@@ -158,11 +158,11 @@
 
            :else
            (fetch-leader-watermark-lsn deps db-name m observed-lease))
-         reachable? (true? (:reachable? leader-watermark))
-         leader-lsn (if reachable?
-                      (long (or (:last-applied-lsn leader-watermark)
-                                authority-lsn))
-                      0)
+         reachable?     (true? (:reachable? leader-watermark))
+         leader-lsn     (if reachable?
+                          (long (or (:last-applied-lsn leader-watermark)
+                                    authority-lsn))
+                          0)
          reachable-member-watermark
          (when (or member-watermarks
                    (not reachable?)
@@ -362,8 +362,9 @@
     (if (:ok? acquire)
       (let [{acquired-lease   :lease
              acquired-version :version
-             :keys            [term authority-now-ms]} acquire
-            observed-at-ms                             (ha-now-ms deps)
+             :keys            [term authority-now-ms]}
+            acquire
+            observed-at-ms (ha-now-ms deps)
             promoted-m
             (-> m
                 clear-ha-candidate-state
@@ -516,7 +517,8 @@
 
       (false? (:ha-authority-read-ok? m))
       (fail-ha-candidate
-        m :authority-read-failed (auth/ha-authority-read-failure-details m now-ms))
+        m :authority-read-failed (auth/ha-authority-read-failure-details
+                                   m now-ms))
 
       :else
       (maybe-promote-after-authority-observation
@@ -550,7 +552,8 @@
                 (ha-now-ms deps))
 
               :else
-              (attempt-ha-candidate-promotion deps db-name m (ha-now-ms deps))))))
+              (attempt-ha-candidate-promotion deps db-name m
+                                              (ha-now-ms deps))))))
       (catch Exception e
         (fail-ha-candidate m :promotion-exception
                            {:message (ex-message e)})))))

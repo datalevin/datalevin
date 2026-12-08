@@ -64,7 +64,8 @@
 
 (defn- request-compatible?
   [request spec]
-  (let [{:keys [engines domains opts]} request
+  (let [{:keys [engines domains opts]}
+        request
         source-width (get-in spec [:projection :source-width])]
     (and (seq domains)
          (every? engines domains)
@@ -76,7 +77,7 @@
   ^long [{:keys [engines domains opts]}]
   (reduce
     (fn [^long total domain]
-      (let [engine (engines domain)
+      (let [engine    (engines domain)
             {:keys [offset limit]}
             (search/search-page opts (get engine :search-opts))
             available (max 0 (- (long (doc-count engine)) (long offset)))]
@@ -115,10 +116,14 @@
             candidate-remaining
             (when (some? max-candidates)
               (max 0 (- (long max-candidates) (long scanned))))
-            page-size                                      (long
-                                                             (if (some? candidate-remaining)
-                                                               (min batch-size (long candidate-remaining))
-                                                               batch-size))]
+            page-size
+            (long
+              (if
+                (some? candidate-remaining)
+                (min
+                  batch-size
+                  (long candidate-remaining))
+                batch-size))]
         (if (zero? page-size)
           (access/->AccessBatch (FastList.) nil false)
           (let [remaining
@@ -131,7 +136,8 @@
                 remaining
                 (loop [n         0
                        remaining remaining]
-                  (if (and (< (long n) page-size) (seq remaining))
+                  (if (and (< (long n) page-size)
+                           (seq remaining))
                     (do
                       (.add batch (first remaining))
                       (recur (unchecked-inc n) (next remaining)))
@@ -140,7 +146,8 @@
                 index       (+ (long index) batch-count)
                 exhausted?  (nil? (seq remaining))
                 boundary
-                (when (and (<= 0 score-idx) (pos? batch-count))
+                (when (and (<= 0 score-idx)
+                           (pos? batch-count))
                   (tuple-score (.get batch (dec (int batch-count)))
                                score-idx))
                 boundary-complete?
@@ -229,9 +236,9 @@
           source  (or source
                       (get-in path [:options :spec :source-value]))
 
-          _ (when-not (instance? DB source)
-              (raise "Fulltext access requires a database source"
-                     {:source source}))
+          _       (when-not (instance? DB source)
+                    (raise "Fulltext access requires a database source"
+                           {:source source}))
 
           resume  (:resume work)
           index   (continuation-index resume)

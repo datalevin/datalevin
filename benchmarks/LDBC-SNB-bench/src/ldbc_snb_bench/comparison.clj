@@ -55,9 +55,9 @@
 
 (defn- independent-processes!
   [warmup measurement]
-  (let [warmup-process (process-identity warmup)
-        measurement-process (process-identity measurement)
-        warmup-instance (:jvm-instance-id warmup-process)
+  (let [warmup-process       (process-identity warmup)
+        measurement-process  (process-identity measurement)
+        warmup-instance      (:jvm-instance-id warmup-process)
         measurement-instance (:jvm-instance-id measurement-process)]
     (when-not (and (string? warmup-instance)
                    (string? measurement-instance))
@@ -114,8 +114,8 @@
    (require-equal! :database-indexes
                    (get-in warmup [:neo4j :server :indexes])
                    (get-in measurement [:neo4j :server :indexes]))
-   (let [processes (independent-processes! warmup measurement)
-         warmup-results (result-index warmup)
+   (let [processes           (independent-processes! warmup measurement)
+         warmup-results      (result-index warmup)
          measurement-results (result-index measurement)]
      (require-equal! :result-keys
                      (set (keys warmup-results))
@@ -124,7 +124,7 @@
            (->> (keys warmup-results)
                 (filter
                   (fn [key]
-                    (let [warmup-result (warmup-results key)
+                    (let [warmup-result      (warmup-results key)
                           measurement-result (measurement-results key)]
                       (or (not= (:result-count warmup-result)
                                 (:result-count measurement-result))
@@ -182,14 +182,15 @@
 
 (defn- positive-latency!
   [system query latency]
-  (when-not (and (number? latency) (pos? latency))
+  (when-not (and (number? latency)
+                 (pos? latency))
     (fail! "Report contains a missing or non-positive median latency"
            {:system system :query query :median-ms latency})))
 
 (defn- comparison-row
   [left-name right-name left-summary right-summary digest-match?]
-  (let [query (:query left-summary)
-        left-median (get-in left-summary [:latency-ms :median])
+  (let [query        (:query left-summary)
+        left-median  (get-in left-summary [:latency-ms :median])
         right-median (get-in right-summary [:latency-ms :median])]
     (positive-latency! left-name query left-median)
     (positive-latency! right-name query right-median)
@@ -221,9 +222,9 @@
 (defn- aggregate
   [rows]
   (when (seq rows)
-    (let [left-sum (reduce + (map :left-median-ms rows))
+    (let [left-sum  (reduce + (map :left-median-ms rows))
           right-sum (reduce + (map :right-median-ms rows))
-          ratios (map :right-over-left-median-ratio rows)]
+          ratios    (map :right-over-left-median-ratio rows)]
       {:query-count (count rows)
        :left-sum-of-medians-ms left-sum
        :right-sum-of-medians-ms right-sum
@@ -240,12 +241,12 @@
    (compare-reports left right {}))
   ([left right {:keys [left-path right-path]}]
    (validate-comparable! left right)
-   (let [left-name (:benchmark-system left)
-         right-name (:benchmark-system right)
-         left-summaries (summary-index left)
+   (let [left-name       (:benchmark-system left)
+         right-name      (:benchmark-system right)
+         left-summaries  (summary-index left)
          right-summaries (summary-index right)
-         left-results (result-index left)
-         right-results (result-index right)
+         left-results    (result-index left)
+         right-results   (result-index right)
          digest-matches
          (into {}
                (map (fn [query]
@@ -258,15 +259,15 @@
                                (:result-sha256 (right-results %)))
                            keys-for-query)])))
                (map :query (:summaries left)))
-         rows (mapv (fn [{:keys [query]}]
-                      (comparison-row
-                        left-name right-name
-                        (left-summaries query)
-                        (right-summaries query)
-                        (digest-matches query)))
-                    (:summaries left))
-         ic-rows (filterv #(str/starts-with? (:query %) "IC") rows)
-         is-rows (filterv #(str/starts-with? (:query %) "IS") rows)]
+         rows            (mapv (fn [{:keys [query]}]
+                                 (comparison-row
+                                   left-name right-name
+                                   (left-summaries query)
+                                   (right-summaries query)
+                                   (digest-matches query)))
+                               (:summaries left))
+         ic-rows         (filterv #(str/starts-with? (:query %) "IC") rows)
+         is-rows         (filterv #(str/starts-with? (:query %) "IS") rows)]
      {:format-version 1
       :benchmark-suite (:benchmark-suite left)
       :official-ldbc-result false
@@ -310,16 +311,17 @@
 (defn markdown
   "Render a compact Markdown report."
   [comparison]
-  (let [left-name (get-in comparison [:systems :left :name])
-        right-name (get-in comparison [:systems :right :name])
-        rows (:rows comparison)
-        aggregates (:aggregates comparison)
-        one-sample? (every? #(= 1 (:sample-count %)) rows)
+  (let [left-name     (get-in comparison [:systems :left :name])
+        right-name    (get-in comparison [:systems :right :name])
+        rows          (:rows comparison)
+        aggregates    (:aggregates comparison)
+        one-sample?   (every? #(= 1 (:sample-count %)) rows)
         latency-label (if one-sample? "measured" "median")
-        sum-label (if one-sample? "sum of measured times" "sum of medians")]
+        sum-label     (if one-sample? "sum of measured times" "sum of medians")]
     (str
       "| Query | " left-name " " latency-label " (ms) | " right-name
-      " " latency-label " (ms) | " right-name " / " left-name " | Lower time |\n"
+      " " latency-label " (ms) | " right-name " / " left-name
+      " | Lower time |\n"
       "|---|---:|---:|---:|---|\n"
       (apply str
              (map (fn [{:keys [query left-median-ms right-median-ms
@@ -377,7 +379,7 @@
 (defn write-csv!
   [path comparison]
   (ensure-parent! path)
-  (let [one-sample? (every? #(= 1 (:sample-count %)) (:rows comparison))
+  (let [one-sample?   (every? #(= 1 (:sample-count %)) (:rows comparison))
         latency-label (if one-sample? "Measured" "Median")]
     (with-open [writer (io/writer path :encoding "UTF-8")]
       (.write writer
@@ -411,8 +413,8 @@
 (defn- parse-args
   [args]
   (loop [remaining args
-         paths []
-         options {}]
+         paths     []
+         options   {}]
     (if-let [arg (first remaining)]
       (case arg
         "--edn" (if-let [value (second remaining)]
@@ -462,8 +464,8 @@
           (fail! "Both --left-warmup and --right-warmup are required together"
                  {:left-warmup left-warmup :right-warmup right-warmup}))
         (let [[left-path right-path] paths
-              left-report (edn/read-string (slurp left-path))
-              right-report (edn/read-string (slurp right-path))
+              left-report            (edn/read-string (slurp left-path))
+              right-report           (edn/read-string (slurp right-path))
               comparison-base
               (compare-reports
                 left-report

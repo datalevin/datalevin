@@ -28,7 +28,8 @@
 (def ^:const reference-budget (- c/+max-key-size+ 6))
 
 (defn custom-type? [t]
-  (and (qualified-keyword? t) (not (c/datalog-value-types t))))
+  (and (qualified-keyword? t)
+       (not (c/datalog-value-types t))))
 
 (def ^:private ^Map custom-schema-cache
   ;; Schema maps are stable per open store; key on identity rather than value so
@@ -100,7 +101,8 @@
 (defn- context-for
   [kv]
   (let [^ReadContext context (.get read-context)]
-    (when (and context (not (l/writing? kv))
+    (when (and context
+               (not (l/writing? kv))
                (identical? (i/kv-info kv) (.-info context)))
       context)))
 
@@ -110,7 +112,8 @@
         generation     (when registry (udf/generation registry))
         ^HashMap types (.-types context)
         cached         (.get types type-name)]
-    (if (and cached (identical? registry (:registry cached))
+    (if (and cached
+             (identical? registry (:registry cached))
              (= generation (:generation cached)))
       (:type cached)
       (let [type (custom/resolve-type-at kv type-name (.-rtx context))]
@@ -163,11 +166,13 @@
 
 (defn- snapshot-reader
   [kv aid ^ReadContext context]
-  (let [registry         (get-in @(.-info context) [:runtime-opts :udf-registry])
+  (let [registry         (get-in @(.-info context)
+                                 [:runtime-opts :udf-registry])
         generation       (when registry (udf/generation registry))
         ^HashMap readers (.-readers context)
         cached           (.get readers aid)]
-    (if (and cached (identical? registry (:registry cached))
+    (if (and cached
+             (identical? registry (:registry cached))
              (= generation (:generation cached)))
       (:read cached)
       (let [rtx  (.-rtx context)
@@ -204,9 +209,9 @@
     (i/list-range-some
      kv c/eav
      (fn [entry]
-       (let [^Retrieved r (b/read-buffer (l/v entry) :avg)
+       (let [^Retrieved r       (b/read-buffer (l/v entry) :avg)
              ^CustomReference v (.-v r)
-             ref (.-reference v)]
+             ref                (.-reference v)]
          (when (= value (cv/read-value kv (current-type) ref)) ref)))
      [:closed e e] :id
      [:closed (indexable nil aid (cv/reference prefix cv/min-id))
@@ -245,13 +250,13 @@
 (defn exact-entities
   "Resolve exact AV matches across all IDs in the value's order bucket."
   [kv aid descriptor value]
-  (let [type (:custom/type descriptor)
+  (let [type   (:custom/type descriptor)
         prefix (cv/order-prefix type value reference-budget)]
     (i/list-range-keep
      kv c/ave
      (fn [entry]
-       (let [e (b/read-buffer (l/v entry) :id)
-             ^Retrieved r (b/read-buffer (l/k entry) :avg)
+       (let [e                  (b/read-buffer (l/v entry) :id)
+             ^Retrieved r       (b/read-buffer (l/k entry) :avg)
              ^CustomReference v (.-v r)]
          (when (= value (cv/read-value kv type (.-reference v))) e)))
      [:closed (indexable nil aid (cv/reference prefix cv/min-id))
@@ -261,7 +266,8 @@
 (defn order-comparator
   "Compare range endpoints by order bucket, without complete-value tie breaks.
   The comparator belongs to a transaction overlay or a single range operation.
-  Immutable type definitions and stable values need resolving/encoding only once;
+  Immutable type definitions and stable values need resolving/encoding only
+  once;
   new UDF bindings or a replaced native writer invalidate the cached keys.
   resolver-kv can supply a member-scoped handle without discarding order keys.
   compare-built-in supplies ordering for non-custom attributes."
@@ -309,7 +315,8 @@
                      entry
                      (let [entry (assoc entry
                                         :kv scoped-kv
-                                        :type (custom/resolve-type scoped-kv t))]
+                                        :type
+                                        (custom/resolve-type scoped-kv t))]
                        (.put types t entry)
                        entry))
                    type                  (:type entry)
@@ -341,7 +348,10 @@
                             n))))]
      (fn [a x y]
        (let [n (long (order a x y))]
-         (if (and (zero? n) (some? x) (some? y) (not= x y)
+         (if (and (zero? n)
+                  (some? x)
+                  (some? y)
+                  (not= x y)
                   (custom-type? (:db/valueType ((schema-fn) a))))
            (Long/compare (long (ordinal a x)) (long (ordinal a y)))
            n))))))

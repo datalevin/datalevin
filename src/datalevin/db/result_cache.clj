@@ -66,7 +66,8 @@
           (if (= i n)
             copy
             (let [value (aget copy i)
-                  item  (if (and (< (long depth) 128) (immutable-leaf? value))
+                  item  (if (and (< (long depth) 128)
+                                 (immutable-leaf? value))
                           value
                           (copy-value value (inc (long depth))))]
               (cond
@@ -74,14 +75,15 @@
                 unsupported
                 (identical? value item)
                 (recur (inc i))
-                (and (some? item) (not (.isInstance component item)))
+                (and (some? item)
+                     (not (.isInstance component item)))
                 unsupported
                 :else
                 (do (aset copy i item) (recur (inc i)))))))))))
 
 (defn- copy-tuple-list
   [^FastList xs depth]
-  (let [n (.size xs)
+  (let [n    (.size xs)
         copy (FastList. n)]
     (loop [i 0]
       (if (= i n)
@@ -112,7 +114,8 @@
               (cond
                 (identical? unsupported v) unsupported
                 (identical? v (.-v x))     x
-                :else                      (d/datom (.-e x) (.-a x) v (.-tx x))))
+                :else                      (d/datom (.-e x) (.-a x) v
+                                                    (.-tx x))))
 
             (bytes? x)                             (aclone ^bytes x)
             (u/array? x)                           (copy-array x depth)
@@ -144,7 +147,7 @@
   (let [copy (copy-value result 0)]
     (when-not (identical? unsupported copy)
       (Entry. copy (and (not (identical? copy result))
-                       (not (remote-cache/immutable-data? copy)))))))
+                        (not (remote-cache/immutable-data? copy)))))))
 
 (defn restore
   "Return an owned result from a cache entry. Immutable results stay shared."

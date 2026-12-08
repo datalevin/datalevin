@@ -16,7 +16,8 @@
    [datalevin.parser :as dp]
    [datalevin.query.shape :as shape]
    [datalevin.rules.clause
-    :refer [clause->pattern clause-bound-vars clause-free-vars clause-required-vars
+    :refer [clause->pattern clause-bound-vars clause-free-vars
+            clause-required-vars
             clause-source context-bound-vars rule-call? values-for-var]]
    [datalevin.util :refer [concatv]])
   (:import
@@ -35,8 +36,10 @@
    iteration."
   [context clause]
   (when (rule-call? context clause)
-    (when-let [rel (or (get-in context [:rule-totals (shape/clause-head clause)])
-                       (get-in context [:magic-seeds (shape/clause-head clause)]))]
+    (when-let [rel (or (get-in context
+                               [:rule-totals (shape/clause-head clause)])
+                       (get-in context
+                               [:magic-seeds (shape/clause-head clause)]))]
       (rel-size rel))))
 
 (defn- unbound-eav-pattern?
@@ -89,20 +92,21 @@
   "Estimate an EAV clause from small value domains already materialized in
    the rule context. Returns nil when the domains are too large to probe."
   [^DB source clause context]
-  (let [[e a v]   (shape/pattern-form clause)
-        a          (if (or (shape/free-var? a) (= a '_)) nil a)
-        e-values   (context-values-for-term context e)
-        v-values   (context-values-for-term context v)
-        fixed-e    (when-not (or (shape/free-var? e) (= e '_)) e)
-        fixed-v    (when-not (or (shape/free-var? v) (= v '_)) v)
-        from-e     (when (some? e-values)
-                     (bounded-pattern-count-sum
-                       source e-values #(vector % a fixed-v)))
-        from-v     (when (some? v-values)
-                     (bounded-pattern-count-sum
-                       source v-values #(vector fixed-e a %)))]
+  (let [[e a v]  (shape/pattern-form clause)
+        a        (if (or (shape/free-var? a) (= a '_)) nil a)
+        e-values (context-values-for-term context e)
+        v-values (context-values-for-term context v)
+        fixed-e  (when-not (or (shape/free-var? e) (= e '_)) e)
+        fixed-v  (when-not (or (shape/free-var? v) (= v '_)) v)
+        from-e   (when (some? e-values)
+                   (bounded-pattern-count-sum
+                     source e-values #(vector % a fixed-v)))
+        from-v   (when (some? v-values)
+                   (bounded-pattern-count-sum
+                     source v-values #(vector fixed-e a %)))]
     (cond
-      (and (some? from-e) (some? from-v))
+      (and (some? from-e)
+           (some? from-v))
       (min (long from-e) (long from-v))
       (some? from-e) from-e
       (some? from-v) from-v)))
@@ -163,7 +167,7 @@
 
               ^long best-idx (ffirst (sort-by second scored-candidates))
 
-              best-clause (nth remaining best-idx)]
+              best-clause    (nth remaining best-idx)]
 
           (vswap! bound set/union (clause-bound-vars best-clause context))
           (recur (concatv (take best-idx remaining)

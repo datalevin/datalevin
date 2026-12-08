@@ -29,7 +29,8 @@
    [datalevin.cpp Util]
    [datalevin.utl WriterContext]
    [clojure.lang IPersistentVector]
-   [java.io Writer PushbackReader FileOutputStream FileInputStream DataOutputStream
+   [java.io Writer PushbackReader FileOutputStream FileInputStream
+    DataOutputStream
     DataInputStream IOException]
    [java.lang RuntimeException]
    [java.nio ByteBuffer]
@@ -38,7 +39,8 @@
 
 (defprotocol IWriterContext
   (^WriterContext writer-context [view]
-    "Return the native writer's owned mutable context, or nil for other views."))
+    "Return the native writer's owned mutable context, or nil for other
+  views."))
 
 (extend-protocol IWriterContext
   Object
@@ -139,7 +141,8 @@
 
 (defprotocol ICompress
   (key-bf [this] "return the working buffer for key compression")
-  (val-bf [this] [this size] "Return value scratch, growing on demand to size."))
+  (val-bf [this] [this size]
+          "Return value scratch, growing on demand to size."))
 
 (defprotocol IDB
   (dbi [this] "Return the underlying dbi")
@@ -156,7 +159,8 @@
     "Get the rank (0-based position) of the key given in `put-key` of rtx.
      Returns nil if the key does not exist.")
   (get-key-by-rank [this rtx rank]
-    "Get the key-value at the given rank. Returns [key-buffer value-buffer] or nil.")
+    "Get the key-value at the given rank. Returns [key-buffer value-buffer] or
+  nil.")
   (iterate-kv [this rtx cur k-range k-type v-type]
     "Return an Iterable of key-values, given the key range")
   (iterate-key [this rtx cur k-range k-type]
@@ -290,19 +294,23 @@
    native batches preserve the same index participation. Inline the five-arg
    constructor call to keep the indexed entity ID primitive at call sites."
   [e avg added? no-overwrite? noindex?]
-  `(let [e# ~e avg# ~avg added?# ~added?
-         no-overwrite?# ~no-overwrite? noindex?# ~noindex?]
+  `(let [e#             ~e
+         avg#           ~avg
+         added?#        ~added?
+         no-overwrite?# ~no-overwrite?
+         noindex?#      ~noindex?]
      (if noindex?#
        (if added?#
          (kv-tx :put c/eav e# avg# :id :raw)
          (kv-tx :del-list c/eav e# [avg#] :id :raw))
-       (DatomKVTxData. (long e#) avg# (boolean added?#) (boolean no-overwrite?#)))))
+       (DatomKVTxData. (long e#) avg# (boolean added?#)
+                       (boolean no-overwrite?#)))))
 
 (defn ^:no-doc datom-kv-txs?
   [txs]
   (if (instance? java.util.List txs)
     (let [^java.util.List tx-list txs
-          n (.size tx-list)]
+          n                       (.size tx-list)]
       (loop [i 0]
         (cond
           (= i n) false
@@ -416,7 +424,8 @@
     (let [names (:custom-dbis @info)]
       (if dbi
         (or (contains? names dbi)
-            (and (#{c/eav c/ave c/schema} dbi) (dbi-opts lmdb c/custom-values)))
+            (and (#{c/eav c/ave c/schema} dbi)
+                 (dbi-opts lmdb c/custom-values)))
         (or (seq names) (dbi-opts lmdb c/custom-values))))))
 
 (defn- custom-dump-call [operation & args]
@@ -485,10 +494,12 @@
                         ;; scalar metadata does not contain DBI declarations.
                         (try (b/read-buffer (ByteBuffer/wrap raw) :data)
                              (catch Exception _ nil)))]
-              (when (and (vector? key) (= 2 (count key))
+              (when (and (vector? key)
+                         (= 2 (count key))
                          (= :dbis (first key)))
                 [(second key)
-                 (b/read-buffer (ByteBuffer/wrap (b/decode-base64 v)) :data)]))))
+                 (b/read-buffer (ByteBuffer/wrap (b/decode-base64 v))
+                                :data)]))))
         pairs))
 
 (defn load-dbi-section
@@ -518,7 +529,8 @@
              {:keys [entries opts] :as header} (read-form)]
          (if (:datalevin.dump/custom header)
            (custom-dump-call
-             :restore! lmdb (custom-dump-call :read-bundle header read-form) dbi)
+             :restore! lmdb (custom-dump-call :read-bundle header read-form)
+             dbi)
            (do (open-dbi lmdb dbi opts)
                (transact-kv lmdb (->> (repeatedly read-form)
                                       (take-while #(not= ::EOF %))
@@ -563,10 +575,12 @@
   [lmdb forms]
   (if (:datalevin.dump/custom (first forms))
     (let [remaining (volatile! (rest forms))
-          read-form #(let [form (first @remaining)] (vswap! remaining rest) form)
+          read-form #(let [form (first @remaining)] (vswap! remaining rest)
+                      form)
           bundle    (custom-dump-call :read-bundle (first forms) read-form)]
       (when (seq @remaining)
-        (raise "Trailing forms after custom KV dump" {:error :custom-type/dump}))
+        (raise "Trailing forms after custom KV dump"
+               {:error :custom-type/dump}))
       (custom-dump-call :restore! lmdb bundle nil))
     (let [saved-opts (volatile! {})
           load-dbi   (fn [[ms vs]]
@@ -628,7 +642,8 @@
   [timeout-ms]
   (cond
     (nil? timeout-ms) nil
-    (and (integer? timeout-ms) (pos? ^long timeout-ms)) (long timeout-ms)
+    (and (integer? timeout-ms)
+         (pos? ^long timeout-ms)) (long timeout-ms)
     :else (raise "Explicit transaction timeout must be nil or a positive "
                    "integer of milliseconds"
                    {:timeout-ms timeout-ms})))
@@ -749,9 +764,11 @@
 
 (defmacro ^:no-doc with-compatibility-transaction-kv
   "Evaluate body within the context of a single new read/write transaction,
-  ensuring atomicity of key-value operations. Works with synchronous `transact-kv`.
+  ensuring atomicity of key-value operations. Works with synchronous
+  `transact-kv`.
 
-  `db` is a new identifier of the kv database with a new read/write transaction attached,
+  `db` is a new identifier of the kv database with a new read/write transaction
+  attached,
   and `orig-db` is the original kv database.
 
   `body` should refer to `db`.
@@ -776,7 +793,8 @@
      (locking (write-txn orig-db#)
        (let [writing#   (writing? orig-db#)
              opened?#   (volatile! false)
-             condition# (fn [~'e] (and (resized? ~'e) (not writing#)))]
+             condition# (fn [~'e] (and (resized? ~'e)
+                                       (not writing#)))]
          (u/repeat-try-catch
            ~c/+in-tx-overflow-times+
            condition#
@@ -806,11 +824,13 @@
                      (finally
                        (cancel-explicit-transaction-watchdog!
                          @watchdog#)))]
-               (when (and (not writing#) @opened?#)
+               (when (and (not writing#)
+                          @opened?#)
                  (close-transact-kv orig-db#))
                res#)
              (catch Throwable t#
-               (when (and (not writing#) @opened?#)
+               (when (and (not writing#)
+                          @opened?#)
                  (abort-open-transaction-kv! orig-db# t#))
                (throw t#))))))))
 
@@ -821,7 +841,7 @@
   :timeout-ms bounds the body."
   [[db orig-db opts] & body]
   `(let [orig-db# ~orig-db
-         opts# ~opts]
+         opts#    ~opts]
      (if-let [control# (some-> (kv-info orig-db#) deref :independent-control)]
        (do (datalevin.interface/check-ready orig-db#)
            (cond

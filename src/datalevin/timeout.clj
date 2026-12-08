@@ -47,6 +47,7 @@
   "Throw when the active or supplied deadline has passed."
   ([] (assert-time-left *deadline*))
   ([deadline]
-   (when (and deadline (<= (long deadline) (System/currentTimeMillis)))
+   (when (and deadline
+              (<= (long deadline) (System/currentTimeMillis)))
      (raise "Query and/or pull expression took too long to run."
             {:type :query/timeout :deadline deadline}))))

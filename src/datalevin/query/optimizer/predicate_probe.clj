@@ -25,7 +25,8 @@
 
 (defn- entity-merge-on?
   [step attr]
-  (and (= :merge (plan/step-type step)) (= 0 (:index step))
+  (and (= :merge (plan/step-type step))
+       (= 0 (:index step))
        (nil? (:result step))
        (some #(= attr (first %)) (:attrs-v step))))
 
@@ -33,7 +34,8 @@
   "Prove the AVE scan visits each allowed value once and that membership of
   the decoded EAV value implements the same equality as the index."
   [value-type ranges]
-  (when (and (vector? ranges) (seq ranges))
+  (when (and (vector? ranges)
+             (seq ranges))
     (let [valid? (case value-type
                    :db.type/string
                    (let [encoder (.newEncoder StandardCharsets/UTF_8)]
@@ -43,7 +45,9 @@
                    nil)]
       (when valid?
         (reduce (fn [values [[edge value :as lo] hi]]
-                  (if (and (= :closed edge) (= lo hi) (valid? value)
+                  (if (and (= :closed edge)
+                           (= lo hi)
+                           (valid? value)
                            (not (contains? values value)))
                     (conj values value)
                     (reduced nil)))
@@ -62,10 +66,12 @@
 
 (defn- posting-lookup
   [database tgt-steps attr]
-  (when (and (instance? DB database) (instance? Store (:store database))
+  (when (and (instance? DB database)
+             (instance? Store (:store database))
              (= 2 (count tgt-steps)))
     (let [[init merge-step] tgt-steps]
-      (when (and (not= attr (:attr init)) (plan/projected-init-key init)
+      (when (and (not= attr (:attr init))
+                 (plan/projected-init-key init)
                  (entity-merge-on? merge-step attr))
         (let [schema (db/-schema database)
               key    (schema attr)

@@ -1,6 +1,7 @@
 (ns bulk-load.core-test
-  (:require [clojure.test :refer :all]
-            [bulk-load.core :refer :all]))
+  (:require
+   [clojure.test :refer :all]
+   [bulk-load.core :refer :all]))
 
 (deftest a-test
   (testing "FIXME, I fail."

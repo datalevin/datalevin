@@ -56,7 +56,8 @@
         ;; [x y z] -> (collect pred z (collect pred y (collect pred x acc)))
         ~(reduce #(list 'datalevin.parser/collect pred %2 %1) acc fields))
        (~'-collect-vars [_# ~acc]
-        ;; [x y z] -> (collect-vars-acc (collect-vars-acc (collect-vars-acc acc x) y) z)
+        ;; [x y z] -> (collect-vars-acc (collect-vars-acc (collect-vars-acc acc
+        ;; x) y) z)
         ~(reduce #(list 'datalevin.parser/collect-vars-acc %1 %2) acc fields))
 
        Traversable
@@ -181,16 +182,19 @@
                             [nil form])
           required*       (parse-seq parse-var-required required)
           free*           (parse-seq parse-var-required rest)]
-      (when (and (empty? required*) (empty? free*))
+      (when (and (empty? required*)
+                 (empty? free*))
         (raise
-          "Cannot parse rule-vars, expected [ variable+ | ([ variable+ ] variable*) ]"
+          "Cannot parse rule-vars, expected [ variable+ | ([ variable+ ] "
+          "variable*) ]"
           {:error :parser/rule-vars, :form form}))
       (when-not (distinct? (u/concatv required* free*))
         (raise "Rule variables should be distinct"
                {:error :parser/rule-vars, :form form}))
       (RuleVars. required* free*))
     (raise
-      "Cannot parse rule-vars, expected [ variable+ | ([ variable+ ] variable*) ]"
+      "Cannot parse rule-vars, expected [ variable+ | ([ variable+ ] "
+      "variable*) ]"
       {:error :parser/rule-vars, :form form})))
 
 (defn flatten-rule-vars
@@ -297,7 +301,8 @@
   (mapcat (fn [arg]
             (cond
               (instance? Aggregate arg) (-find-vars arg)
-              (and (map? arg) (:args arg)) (collect-expr-vars (:args arg))
+              (and (map? arg)
+                   (:args arg)) (collect-expr-vars (:args arg))
               :else []))
           args))
 
@@ -353,7 +358,8 @@
     (let [[fn & args] form
           fn*         (parse-plain-symbol fn)
           args*       (parse-seq parse-fn-arg args)]
-      (when (and fn* args*)
+      (when (and fn*
+                 args*)
         (Aggregate. fn* args*)))))
 
 (defn parse-aggregate-custom
@@ -364,13 +370,16 @@
       (let [[_ fn & args] form
             fn*           (parse-variable fn)
             args*         (parse-seq parse-fn-arg args)]
-        (if (and fn* args*)
+        (if (and fn*
+                 args*)
           (Aggregate. fn* args*)
           (raise
-            "Cannot parse custom aggregate call, expect ['aggregate' variable fn-arg+]"
+            "Cannot parse custom aggregate call, expect ['aggregate' "
+            "variable fn-arg+]"
             {:error :parser/find, :fragment form})))
       (raise
-        "Cannot parse custom aggregate call, expect ['aggregate' variable fn-arg+]"
+        "Cannot parse custom aggregate call, expect ['aggregate' variable "
+        "fn-arg+]"
         {:error :parser/find, :fragment form}))))
 
 (defn parse-pull-expr
@@ -386,13 +395,17 @@
             pattern*      (or (parse-variable pattern)
                               (parse-plain-variable pattern)
                               (parse-constant pattern))]
-        (if (and src* var* pattern*)
+        (if (and src*
+                 var*
+                 pattern*)
           (Pull. src* var* pattern*)
           (raise
-            "Cannot parse pull expression, expect ['pull' src-var? variable (constant | variable | plain-symbol)]"
+            "Cannot parse pull expression, expect ['pull' src-var? variable "
+            "(constant | variable | plain-symbol)]"
             {:error :parser/find, :fragment form})))
       (raise
-        "Cannot parse pull expression, expect ['pull' src-var? variable (constant | variable | plain-symbol)]"
+        "Cannot parse pull expression, expect ['pull' src-var? variable "
+        "(constant | variable | plain-symbol)]"
         {:error :parser/find, :fragment form}))))
 
 (defn parse-find-elem
@@ -453,7 +466,8 @@
       (parse-find-tuple-scalar form)
       (parse-find-tuple form)
       (raise
-        "Cannot parse :find, expected: (find-rel | find-coll | find-tuple | find-scalar)"
+        "Cannot parse :find, expected: (find-rel | find-coll | find-tuple | "
+        "find-scalar)"
         {:error :parser/find, :fragment form})))
 
 ;; return-map  = (return-keys | return-syms | return-strs)
@@ -488,7 +502,8 @@
 (deftrecord HavingPred [fn args])
 
 (defn- parse-having-arg
-  "Parse an argument in a having predicate - can be aggregate, find-expr, or constant."
+  "Parse an argument in a having predicate - can be aggregate, find-expr, or
+  constant."
   [form]
   (or (parse-find-expr form)
       (parse-aggregate form)
@@ -503,7 +518,8 @@
     (let [[fn-sym & args] (first form)
           fn*             (parse-plain-symbol fn-sym)
           args*           (parse-seq parse-having-arg args)]
-      (when (and fn* args*)
+      (when (and fn*
+                 args*)
         (HavingPred. fn* args*)))))
 
 (defn parse-having
@@ -527,10 +543,12 @@
   (or
     (parse-seq parse-in-binding form)
     (raise
-      "Cannot parse :in clause, expected (src-var | % | plain-symbol | bind-scalar | bind-tuple | bind-coll | bind-rel)"
+      "Cannot parse :in clause, expected (src-var | % | plain-symbol | "
+      "bind-scalar | bind-tuple | bind-coll | bind-rel)"
       {:error :parser/in, :form form})))
 
-;; clause          = (data-pattern | pred-expr | fn-expr | rule-expr | not-clause | not-join-clause | or-clause | or-join-clause)
+;; clause          = (data-pattern | pred-expr | fn-expr | rule-expr |
+;; not-clause | not-join-clause | or-clause | or-join-clause)
 ;; data-pattern    = [ src-var? (variable | constant | '_')+ ]
 ;; pred-expr       = [ [ pred fn-arg+ ] ]
 ;; pred            = (plain-symbol | variable)
@@ -546,20 +564,25 @@
 (deftrecord Pattern   [source pattern])
 (deftrecord Predicate [fn args])
 (deftrecord Function  [fn args binding])
-(deftrecord RuleExpr  [source name args]) ;; TODO rule with constant or '_' as argument
+(deftrecord RuleExpr  [source name args])
+;; TODO rule with constant or '_' as argument
 (deftrecord Not       [source vars clauses])
 (deftrecord Or        [source rule-vars clauses])
 (deftrecord And       [clauses])
 
 (defn variable-attribute-pattern
-  "Return the existing terms of a default-source [?entity :attribute ?value] pattern."
+  "Return the existing terms of a default-source [?entity :attribute ?value]
+  pattern."
   [clause]
-  (when (and (instance? Pattern clause) (instance? DefaultSrc (:source ^Pattern clause)))
+  (when (and (instance? Pattern clause)
+             (instance? DefaultSrc (:source ^Pattern clause)))
     (let [terms (:pattern ^Pattern clause)]
       (when (= 3 (count terms))
         (let [[e a v] terms]
-          (when (and (instance? Variable e) (instance? Constant a)
-                     (keyword? (:value ^Constant a)) (instance? Variable v))
+          (when (and (instance? Variable e)
+                     (instance? Constant a)
+                     (keyword? (:value ^Constant a))
+                     (instance? Variable v))
             terms))))))
 
 (defn parse-pattern-el
@@ -592,7 +615,8 @@
           fn*         (or (parse-plain-symbol fn)
                           (parse-variable fn))
           args*       (parse-seq parse-fn-arg args)]
-      (when (and fn* args*)
+      (when (and fn*
+                 args*)
         [fn* args*]))))
 
 (defn parse-pred
@@ -624,7 +648,8 @@
                  {:error :parser/where, :form form})
           (nil? args*)
           (raise
-            "Cannot parse rule-expr arguments, expected [ (variable | constant | '_')+ ]"
+            "Cannot parse rule-expr arguments, expected [ (variable | "
+            "constant | '_')+ ]"
             {:error :parser/where, :form form})
           :else
           (RuleExpr. source* name* args*)
@@ -646,7 +671,8 @@
 
 (defn- validate-join-vars
   [required free form]
-  (when (and (empty? required) (empty? free))
+  (when (and (empty? required)
+             (empty? free))
     (raise "Join variables should not be empty"
            {:error :parser/where, :form form})))
 
@@ -675,12 +701,14 @@
       (when (u/sym-name-eqs sym "not-join")
         (let [vars*    (parse-seq parse-variable vars)
               clauses* (parse-clauses clauses)]
-          (if (and vars* clauses*)
+          (if (and vars*
+                   clauses*)
             (-> (Not. source* vars* clauses*)
                 (with-source form)
                 (validate-not form))
             (raise
-              "Cannot parse 'not-join' clause, expected [ src-var? 'not-join' [variable+] clause+ ]"
+              "Cannot parse 'not-join' clause, expected [ src-var? "
+              "'not-join' [variable+] clause+ ]"
               {:error :parser/where, :form form})))))))
 
 (defn validate-or
@@ -723,12 +751,14 @@
       (when (u/sym-name-eqs sym "or-join")
         (let [vars*    (parse-rule-vars vars)
               clauses* (parse-seq (some-fn parse-and parse-clause) clauses)]
-          (if (and vars* clauses*)
+          (if (and vars*
+                   clauses*)
             (-> (Or. source* vars* clauses*)
                 (with-source form)
                 (validate-or form))
             (raise
-              "Cannot parse 'or-join' clause, expected [ src-var? 'or-join' [variable+] clause+ ]"
+              "Cannot parse 'or-join' clause, expected [ src-var? 'or-join' "
+              "[variable+] clause+ ]"
               {:error :parser/where, :form form})))))))
 
 (defn parse-clause
@@ -743,7 +773,8 @@
     (parse-rule-expr form)
     (parse-pattern   form)
     (raise
-      "Cannot parse clause, expected (data-pattern | pred-expr | fn-expr | rule-expr | not-clause | not-join-clause | or-clause | or-join-clause)"
+      "Cannot parse clause, expected (data-pattern | pred-expr | fn-expr | r"
+      "ule-expr | not-clause | not-join-clause | or-clause | or-join-clause)"
       {:error :parser/where, :form form} )))
 
 (defn parse-clauses [clauses] (parse-seq parse-clause clauses))
@@ -766,7 +797,8 @@
   (if (sequential? form)
     (let [[head & clauses] form]
       (if (sequential? head)
-        (let [[name & vars] head
+        (let [[name & vars]
+              head
 
               name*    (or (parse-plain-symbol name)
                            (raise
@@ -817,7 +849,9 @@
 
 (defn query->map
   [query]
-  (loop [parsed {}, key nil, qs query]
+  (loop [parsed {},
+         key    nil,
+         qs     query]
     (if-let [q (first qs)]
       (if (keyword? q)
         (recur parsed q (next qs))
@@ -975,7 +1009,9 @@
 
 (defn- parse-order-vec
   [ob]
-  (loop [res [] in? false vs ob]
+  (loop [res []
+         in? false
+         vs  ob]
     (if (seq vs)
       (let [cv (first vs)]
         (cond

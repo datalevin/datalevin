@@ -18,11 +18,13 @@
    [datalevin.utl QueryKey$KeySet QueryKey$KeyAccumulator]))
 
 (def ^{:dynamic true
-       :doc     "List of symbols in current pattern that might potentiall be resolved to refs"}
+       :doc     "List of symbols in current pattern that might potentiall be
+  resolved to refs"}
   *lookup-attrs* nil)
 
 (def ^{:dynamic true
-       :doc     "Default pattern source. Lookup refs, patterns, rules will be resolved with it"}
+       :doc     "Default pattern source. Lookup refs, patterns, rules will be
+  resolved with it"}
   *implicit-source* nil)
 
 (defn intersect-keys
@@ -59,7 +61,8 @@
         v))))
 
 (defn replace-blanks
-  "Replace all _ (blank) placeholders in a pattern with unique gensym'd variables.
+  "Replace all _ (blank) placeholders in a pattern with unique gensym'd
+  variables.
    This ensures that _ in different patterns (or different positions) are not
    incorrectly unified."
   [pattern]

@@ -71,7 +71,8 @@
         arena                (.-arena batch)
         ^ByteBuffer previous @arena
         ^ByteBuffer buffer
-        (if (and previous (>= (.remaining previous) needed))
+        (if (and previous
+                 (>= (.remaining previous) needed))
           previous
           (let [capacity
                 (loop [capacity (long (if previous (.capacity previous) 8192))]

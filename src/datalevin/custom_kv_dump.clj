@@ -45,7 +45,8 @@
         (fn [owners [k v]]
           (let [[avg eid] (cond (= dbi c/eav) [v k]
                                 (= dbi c/ave) [k v])
-                custom?   (and avg (>= (alength ^bytes avg) 5)
+                custom?   (and avg
+                               (>= (alength ^bytes avg) 5)
                                (= c/type-custom (aget ^bytes avg 4)))
                 r         (when custom?
                             (b/read-buffer (ByteBuffer/wrap ^bytes avg) :avg))
@@ -118,7 +119,8 @@
                 [{:dbi c/custom-values :opts (i/dbi-opts raw c/custom-values)}
                  (mapv
                    (fn [id]
-                     (let [payload (i/get-value raw c/custom-values id :id :raw)]
+                     (let [payload (i/get-value raw c/custom-values id :id
+                                                :raw)]
                        (when-not payload
                          (raise "Missing custom payload while dumping"
                                 {:error :custom-type/missing-payload :id id}))
@@ -152,13 +154,16 @@
 (defn read-bundle
   [header read-form]
   (let [n (:section-count header)]
-    (when-not (and (int? n) (<= 2 (long n)))
+    (when-not (and (int? n)
+                   (<= 2 (long n)))
       (raise "Invalid custom dump section count"
              {:error :custom-type/dump}))
     {:datalevin/custom-kv-dump 1
      :root-dbi                 (:root-dbi header)
      :sections
-     (loop [i 0 header header sections []]
+     (loop [i        0
+            header   header
+            sections []]
        (if (= i n)
          sections
          (let [cnt (:entries header)]
@@ -185,18 +190,20 @@
   [a b]
   (and (= (count a) (count b))
        (every? true? (map (fn [[ak av] [bk bv]]
-                            (and (byte-equal? ak bk) (byte-equal? av bv)))
+                            (and (byte-equal? ak bk)
+                                 (byte-equal? av bv)))
                           a b))))
 
 (defn- preflight
   [db raw sections]
-  (let [names (mapv (comp :dbi first) sections)
+  (let [names           (mapv (comp :dbi first) sections)
 
-        _ (when (or (not= [c/kv-info c/custom-values] (vec (take 2 names)))
-                    (not= (count names) (count (set names))))
-            (conflict!
-              "Custom dump dependencies must come first, without duplicate DBIs"
-              {}))
+        _
+        (when (or (not= [c/kv-info c/custom-values] (vec (take 2 names)))
+                  (not= (count names) (count (set names))))
+          (conflict!
+            "Custom dump dependencies must come first, without duplicate DBIs"
+            {}))
 
         metadata
         (into {}
@@ -209,9 +216,11 @@
               (second (first sections)))
         definitions
         (into {} (keep (fn [[k v]]
-                         (when (and (vector? k) (= :types (first k)))
+                         (when (and (vector? k)
+                                    (= :types (first k)))
                            [(second k) v]))) metadata)
-        {:keys [revision types]} (custom/registry db)
+        {:keys [revision types]}
+        (custom/registry db)
 
         id-bytes        (fn [k] (b/read-buffer (ByteBuffer/wrap ^bytes k) :id))
         payload-rows    (second (second sections))
@@ -220,8 +229,8 @@
                               payload-rows)
         incoming-owners (owners (drop 2 sections))
 
-        _ (when-not (= (count payloads) (count payload-rows))
-            (conflict! "Duplicate custom payload IDs in dump" {}))
+        _               (when-not (= (count payloads) (count payload-rows))
+                          (conflict! "Duplicate custom payload IDs in dump" {}))
 
         existing-sections
         (mapv #(section raw %)
@@ -249,9 +258,11 @@
           (conflict! "Conflicting DBI declaration" {:dbi dbi}))
         (when (or (custom-options? opts) (#{c/eav c/ave c/schema} dbi))
           (let [old (second (section raw dbi))]
-            (when (and (seq old) (not (rows-equal? old rows)))
-              (conflict! "Custom target DBI must be empty or identical to the dump"
-                         {:dbi dbi})))))
+            (when (and (seq old)
+                       (not (rows-equal? old rows)))
+              (conflict!
+                "Custom target DBI must be empty or identical to the dump"
+                {:dbi dbi})))))
       (doseq [[k v] rows field [:key-type :value-type] :when (get opts field)]
         (let [ref (if (= field :key-type) k v)
               id  (:id (cv/decode-reference ref))]
@@ -298,13 +309,16 @@
                        (= (get existing-owners id) (get incoming-owners id)))
           (conflict! "Conflicting custom payload ID or owner" {:id id}))))
     (let [incoming-id (get metadata cv/id-key 0)
-          old-id      (or (i/get-value raw c/kv-info cv/id-key :keyword :data) 0)
+          old-id      (or (i/get-value raw c/kv-info cv/id-key :keyword :data)
+                          0)
           highest     (when (i/dbi-opts raw c/custom-values)
                         (first (i/get-first
                                  raw c/custom-values [:all-back] :id :ignore
                                  false)))]
       (doseq [id [incoming-id old-id]]
-        (when-not (and (int? id) (<= 0 (long id)) (< (long id) cv/max-id))
+        (when-not (and (int? id)
+                       (<= 0 (long id))
+                       (< (long id) cv/max-id))
           (conflict! "Invalid custom allocation state" {:id id})))
       {:last-id  (reduce max
                          (max (long old-id)
@@ -318,7 +332,8 @@
   [db bundle root]
   (when-not (= 1 (:datalevin/custom-kv-dump bundle))
     (conflict! "Unsupported custom dump version" {}))
-  (when (and root (not= root (:root-dbi bundle)))
+  (when (and root
+             (not= root (:root-dbi bundle)))
     (conflict! "Custom single-DBI restore must retain its DBI name"
                {:dbi root}))
   (let [raw (kv/raw-lmdb db)

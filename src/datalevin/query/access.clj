@@ -10,6 +10,7 @@
 (ns ^:no-doc datalevin.query.access
   "Logical and physical abstractions for query access methods."
   (:require
+   [datalevin.inline :as inl]
    [datalevin.parser]
    [datalevin.query-util :as qu]
    [datalevin.util :refer [raise]])
@@ -203,7 +204,7 @@
    (open-access path demand (source-bounds) work source bindings))
   ([^AccessPath path demand bounds work source bindings]
    (let [method (:implementation path)]
-     (if (satisfies? ICorrelatedAccessMethod method)
+     (if (inl/implements-protocol? ICorrelatedAccessMethod method)
        (-open-correlated-access method path demand bounds work source bindings)
        (if (seq bindings)
          (raise "Access method does not support correlated bindings"

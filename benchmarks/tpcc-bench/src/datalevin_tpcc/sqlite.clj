@@ -88,8 +88,8 @@
 (defn- load-table!
   [^Connection conn table rows]
   (let [{:keys [columns types]} (c/table-specs table)
-        cnt (atom 0)
-        t0  (System/nanoTime)]
+        cnt                     (atom 0)
+        t0                      (System/nanoTime)]
     (with-open [ps (.prepareStatement conn (insert-sql table columns))]
       (doseq [row rows]
         (dotimes [i (count columns)]
@@ -151,57 +151,85 @@
   [^Connection conn {:keys [w d c ol]}]
   (.setAutoCommit conn false)
   (try
-    (let [w-tax   (double (first (q1 conn
-                                     "SELECT w_tax FROM warehouse WHERE w_id = ?"
-                                     w)))
-          drow    (q1 conn
-                      "SELECT d_tax, d_next_o_id FROM district WHERE d_w_id = ? AND d_id = ?"
-                      w d)
-          _       (when (nil? drow)
-                    (throw (ex-info "No such district" {:w w :d d})))
-          d-tax   (double (nth drow 0))
-          o-id    (long (nth drow 1))
+    (let [w-tax     (double (first (q1 conn
+                                       (clojure.core/str
+                                         "SELECT w_tax FROM warehouse WHERE "
+                                         "w_id = ?")
+                                       w)))
+          drow      (q1 conn
+                        (clojure.core/str
+                          "SELECT d_tax, d_next_o_id FROM district WHERE "
+                          "d_w_id = ? AND d_id = ?")
+                        w d)
+          _         (when (nil? drow)
+                      (throw (ex-info "No such district" {:w w :d d})))
+          d-tax     (double (nth drow 0))
+          o-id      (long (nth drow 1))
           [c-disc c-last c-credit]
-          (q1 conn "SELECT c_discount, c_last, c_credit FROM customer WHERE c_w_id = ? AND c_d_id = ? AND c_id = ?"
-              w d c)
-          entry (now-str)
+          (q1
+            conn (clojure.core/str
+                   "SELECT c_discount, c_last, c_credit FROM customer WHERE "
+                   "c_w_id = ? AND c_d_id = ? AND c_id = ?")
+            w d c)
+          entry     (now-str)
           all-local (long (if (every? #(= w (:supply-w %)) ol) 1 0))]
       (exec! conn
              "UPDATE district SET d_next_o_id = ? WHERE d_w_id = ? AND d_id = ?"
              (inc o-id) w d)
       (exec! conn
-             "INSERT INTO orders (o_id, o_d_id, o_w_id, o_c_id, o_entry_d, o_carrier_id, o_ol_cnt, o_all_local) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+             (clojure.core/str
+               "INSERT INTO orders (o_id, o_d_id, o_w_id, o_c_id, "
+               "o_entry_d, o_carrier_id, o_ol_cnt, o_all_local) VALUES (?, ?"
+               ", ?, ?, ?, ?, ?, ?)")
              o-id d w c entry nil (count ol) all-local)
       (exec! conn
-             "INSERT INTO new_order (no_o_id, no_d_id, no_w_id) VALUES (?, ?, ?)"
+             (clojure.core/str
+               "INSERT INTO new_order (no_o_id, no_d_id, no_w_id) VALUES "
+               "(?, ?, ?)")
              o-id d w)
       ;; Process and write each valid line before looking up the next item,
       ;; including when the final item will require a rollback (TPC-C 2.4.2.3).
-      (loop [lines (seq ol) number 1 results []]
+      (loop [lines   (seq ol)
+             number  1
+             results []]
         (if-let [{:keys [i-id supply-w qty]} (first lines)]
           (if-let [[price item-name item-data]
-                   (q1 conn "SELECT i_price, i_name, i_data FROM item WHERE i_id = ?" i-id)]
+                   (q1 conn
+                       "SELECT i_price, i_name, i_data FROM item WHERE i_id = ?"
+                       i-id)]
             (let [[dist-info stock-data & srow]
                   (q1 conn
                       (str "SELECT " (c/stock-dist-column d)
-                           ", s_data, s_quantity, s_ytd, s_order_cnt, s_remote_cnt FROM stock WHERE s_w_id = ? AND s_i_id = ?")
+                           (clojure.core/str
+                             ", s_data, s_quantity, s_ytd, s_order_cnt, "
+                             "s_remote_cnt FROM stock WHERE s_w_id = ? AND s"
+                             "_i_id = ?"))
                       supply-w i-id)
                   [quantity ytd ocnt rcnt]
                   (c/stock-after-lines srow [qty] (not= supply-w w))
                   result (c/new-order-line-result
-                          number i-id supply-w qty item-name (first srow) price item-data stock-data)]
+                          number i-id supply-w qty item-name (first srow) price
+                           item-data stock-data)]
               (exec! conn
-                     "UPDATE stock SET s_quantity = ?, s_ytd = ?, s_order_cnt = ?, s_remote_cnt = ? WHERE s_w_id = ? AND s_i_id = ?"
+                     (clojure.core/str
+                       "UPDATE stock SET s_quantity = ?, s_ytd = ?, "
+                       "s_order_cnt = ?, s_remote_cnt = ? WHERE s_w_id = ? A"
+                       "ND s_i_id = ?")
                      quantity ytd ocnt rcnt supply-w i-id)
               (exec! conn
-                     "INSERT INTO order_line (ol_o_id, ol_d_id, ol_w_id, ol_number, ol_i_id, ol_supply_w_id, ol_delivery_d, ol_quantity, ol_amount, ol_dist_info) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                     (clojure.core/str
+                       "INSERT INTO order_line (ol_o_id, ol_d_id, ol_w_id, o"
+                       "l_number, ol_i_id, ol_supply_w_id, ol_delivery_d, "
+                       "ol_quantity, ol_amount, ol_dist_info) VALUES (?, ?, "
+                       "?, ?, ?, ?, ?, ?, ?, ?)")
                      o-id d w number i-id supply-w nil qty
                      (:amount result) dist-info)
               (recur (next lines) (inc number) (conj results result)))
             (do
               (.rollback conn)
               (c/new-order-rollback-result w d c o-id i-id c-last c-credit)))
-          (let [result (c/new-order-result w d c o-id entry c-last c-credit c-disc w-tax d-tax results)]
+          (let [result (c/new-order-result w d c o-id entry c-last c-credit
+                                           c-disc w-tax d-tax results)]
             (.commit conn)
             result))))
     (catch Exception e
@@ -214,48 +242,78 @@
   [^Connection conn w d last-name]
   (first (c/middle-customer
           (qall conn
-                "SELECT c_id FROM customer WHERE c_w_id = ? AND c_d_id = ? AND c_last = ? ORDER BY c_first, c_id"
+                (clojure.core/str
+                  "SELECT c_id FROM customer WHERE c_w_id = ? AND c_d_id = ?"
+                  " AND c_last = ? ORDER BY c_first, c_id")
                 w d last-name))))
 
 (defn payment!
   [^Connection conn {:keys [w d c c-w c-d last-name amount by-name?]}]
   (.setAutoCommit conn false)
   (try
-    (let [c-w (or c-w w)
-          c-d (or c-d d)
+    (let [c-w  (or c-w w)
+          c-d  (or c-d d)
           [w-ytd & warehouse]
-          (q1 conn "SELECT w_ytd, w_name, w_street_1, w_street_2, w_city, w_state, w_zip FROM warehouse WHERE w_id = ?" w)
+          (q1
+            conn (clojure.core/str
+                   "SELECT w_ytd, w_name, w_street_1, w_street_2, w_city, "
+                   "w_state, w_zip FROM warehouse WHERE w_id = ?") w)
           [d-ytd & district]
-          (q1 conn "SELECT d_ytd, d_name, d_street_1, d_street_2, d_city, d_state, d_zip FROM district WHERE d_w_id = ? AND d_id = ?" w d)
+          (q1
+            conn (clojure.core/str
+                   "SELECT d_ytd, d_name, d_street_1, d_street_2, d_city, "
+                   "d_state, d_zip FROM district WHERE d_w_id = ? AND d_id ="
+                   " ?") w d)
           c-id (if by-name? (customer-by-name conn c-w c-d last-name) c)
-          row (when c-id
-                (q1 conn "SELECT c_id, c_first, c_middle, c_last, c_street_1, c_street_2, c_city, c_state, c_zip, c_phone, c_since, c_credit, c_credit_lim, c_discount, c_balance, c_ytd_payment, c_payment_cnt FROM customer WHERE c_w_id = ? AND c_d_id = ? AND c_id = ?"
-                    c-w c-d c-id))]
+          row  (when c-id
+                 (q1
+                   conn (clojure.core/str
+                          "SELECT c_id, c_first, c_middle, c_last, "
+                          "c_street_1, c_street_2, c_city, c_state, c_zip, "
+                          "c_phone, c_since, c_credit, c_credit_lim, "
+                          "c_discount, c_balance, c_ytd_payment, "
+                          "c_payment_cnt FROM customer WHERE c_w_id = ? AND c"
+                          "_d_id = ? AND c_id = ?")
+                   c-w c-d c-id))]
       (if-not row
         (do (.rollback conn)
             {:type :payment :status :no-customer :w w :d d})
         (let [customer (zipmap c/payment-customer-fields row)
-              c-id (long (:id customer))
-              date (now-str)
+              c-id     (long (:id customer))
+              date     (now-str)
               new-data (when (= "BC" (:credit customer))
                          (c/bad-credit-data
                           c-id c-d c-w d w amount
-                          (first (q1 conn "SELECT c_data FROM customer WHERE c_w_id = ? AND c_d_id = ? AND c_id = ?"
-                                     c-w c-d c-id))))]
+                          (first
+                            (q1
+                              conn (clojure.core/str
+                                     "SELECT c_data FROM customer WHERE "
+                                     "c_w_id = ? AND c_d_id = ? AND c_id = ?")
+                              c-w c-d c-id))))]
           (exec! conn "UPDATE warehouse SET w_ytd = ? WHERE w_id = ?"
                  (+ (double w-ytd) (double amount)) w)
-          (exec! conn "UPDATE district SET d_ytd = ? WHERE d_w_id = ? AND d_id = ?"
+          (exec! conn
+                 "UPDATE district SET d_ytd = ? WHERE d_w_id = ? AND d_id = ?"
                  (+ (double d-ytd) (double amount)) w d)
           (exec! conn
-                 "UPDATE customer SET c_balance = ?, c_ytd_payment = ?, c_payment_cnt = ? WHERE c_w_id = ? AND c_d_id = ? AND c_id = ?"
+                 (clojure.core/str
+                   "UPDATE customer SET c_balance = ?, c_ytd_payment = ?, "
+                   "c_payment_cnt = ? WHERE c_w_id = ? AND c_d_id = ? AND "
+                   "c_id = ?")
                  (- (double (:balance customer)) (double amount))
                  (+ (double (:ytd-payment customer)) (double amount))
                  (inc (long (:payment-cnt customer))) c-w c-d c-id)
           (when new-data
-            (exec! conn "UPDATE customer SET c_data = ? WHERE c_w_id = ? AND c_d_id = ? AND c_id = ?"
-                   new-data c-w c-d c-id))
+            (exec!
+              conn (clojure.core/str
+                     "UPDATE customer SET c_data = ? WHERE c_w_id = ? AND "
+                     "c_d_id = ? AND c_id = ?")
+              new-data c-w c-d c-id))
           (exec! conn
-                 "INSERT INTO history (h_c_id, h_c_d_id, h_c_w_id, h_d_id, h_w_id, h_date, h_amount, h_data) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+                 (clojure.core/str
+                   "INSERT INTO history (h_c_id, h_c_d_id, h_c_w_id, "
+                   "h_d_id, h_w_id, h_date, h_amount, h_data) VALUES (?, ?, "
+                   "?, ?, ?, ?, ?, ?)")
                  c-id c-d c-w d w date (double amount)
                  (c/payment-history-data (first warehouse) (first district)))
           (.commit conn)
@@ -273,20 +331,33 @@
   (let [cust (if by-name?
                (c/middle-customer
                 (qall conn
-                      "SELECT c_id, c_balance, c_first, c_middle, c_last FROM customer WHERE c_w_id = ? AND c_d_id = ? AND c_last = ? ORDER BY c_first, c_id"
+                      (clojure.core/str
+                        "SELECT c_id, c_balance, c_first, c_middle, c_last F"
+                        "ROM customer WHERE c_w_id = ? AND c_d_id = ? AND "
+                        "c_last = ? ORDER BY c_first, c_id")
                       w d last-name))
                (q1 conn
-                   "SELECT c_id, c_balance, c_first, c_middle, c_last FROM customer WHERE c_w_id = ? AND c_d_id = ? AND c_id = ?"
+                   (clojure.core/str
+                     "SELECT c_id, c_balance, c_first, c_middle, c_last "
+                     "FROM customer WHERE c_w_id = ? AND c_d_id = ? AND "
+                     "c_id = ?")
                    w d c))]
     (if (nil? cust)
       {:type :order-status :status :no-customer}
       (let [orow (q1 conn
-                     "SELECT o_id, o_entry_d, o_carrier_id FROM orders WHERE o_w_id = ? AND o_d_id = ? AND o_c_id = ? ORDER BY o_id DESC LIMIT 1"
+                     (clojure.core/str
+                       "SELECT o_id, o_entry_d, o_carrier_id FROM orders "
+                       "WHERE o_w_id = ? AND o_d_id = ? AND o_c_id = ? "
+                       "ORDER BY o_id DESC LIMIT 1")
                      w d (first cust))]
         (if orow
           (let [o-id  (long (first orow))
                 lines (qall conn
-                            "SELECT ol_number, ol_i_id, ol_supply_w_id, ol_quantity, ol_amount, ol_delivery_d FROM order_line WHERE ol_w_id = ? AND ol_d_id = ? AND ol_o_id = ? ORDER BY ol_number"
+                            (clojure.core/str
+                              "SELECT ol_number, ol_i_id, ol_supply_w_id, "
+                              "ol_quantity, ol_amount, ol_delivery_d FROM "
+                              "order_line WHERE ol_w_id = ? AND ol_d_id = ? "
+                              "AND ol_o_id = ? ORDER BY ol_number")
                             w d o-id)]
             (c/order-status-result cust orow lines))
           {:type :order-status :status :no-order})))))
@@ -308,11 +379,16 @@
   (try
     (let [dids  (mapv (fn [row] (long (first row)))
                       (qall conn
-                            "SELECT d_id FROM district WHERE d_w_id = ? ORDER BY d_id"
+                            (clojure.core/str
+                              "SELECT d_id FROM district WHERE d_w_id = ? "
+                              "ORDER BY d_id")
                             w))
           plans (vec (for [did dids
                            :let [no (first (q1 conn
-                                               "SELECT MIN(no_o_id) FROM new_order WHERE no_w_id = ? AND no_d_id = ?"
+                                               (clojure.core/str
+                                                 "SELECT MIN(no_o_id) FROM n"
+                                                 "ew_order WHERE no_w_id = ?"
+                                                 " AND no_d_id = ?")
                                                w did))]
                            :when no]
                        [did (long no)]))]
@@ -323,27 +399,45 @@
         (let [now (now-str)]
           (doseq [[did no] plans]
             (exec! conn
-                   "DELETE FROM new_order WHERE no_w_id = ? AND no_d_id = ? AND no_o_id = ?"
+                   (clojure.core/str
+                     "DELETE FROM new_order WHERE no_w_id = ? AND no_d_id = "
+                     "? AND no_o_id = ?")
                    w did no)
             (exec! conn
-                   "UPDATE orders SET o_carrier_id = ? WHERE o_w_id = ? AND o_d_id = ? AND o_id = ?"
+                   (clojure.core/str
+                     "UPDATE orders SET o_carrier_id = ? WHERE o_w_id = ? "
+                     "AND o_d_id = ? AND o_id = ?")
                    carrier w did no)
             (exec! conn
-                   "UPDATE order_line SET ol_delivery_d = ? WHERE ol_w_id = ? AND ol_d_id = ? AND ol_o_id = ?"
+                   (clojure.core/str
+                     "UPDATE order_line SET ol_delivery_d = ? WHERE ol_w_id "
+                     "= ? AND ol_d_id = ? AND ol_o_id = ?")
                    now w did no)
             (let [total (double (first (q1 conn
-                                           "SELECT COALESCE(SUM(ol_amount), 0) FROM order_line WHERE ol_w_id = ? AND ol_d_id = ? AND ol_o_id = ?"
+                                           (clojure.core/str
+                                             "SELECT COALESCE(SUM(ol_amount)"
+                                             ", 0) FROM order_line WHERE "
+                                             "ol_w_id = ? AND ol_d_id = ? "
+                                             "AND ol_o_id = ?")
                                            w did no)))
                   c-id  (long (first (q1 conn
-                                         "SELECT o_c_id FROM orders WHERE o_w_id = ? AND o_d_id = ? AND o_id = ?"
+                                         (clojure.core/str
+                                           "SELECT o_c_id FROM orders WHERE "
+                                           "o_w_id = ? AND o_d_id = ? AND "
+                                           "o_id = ?")
                                          w did no)))
                   crow  (q1 conn
-                            "SELECT c_balance, c_delivery_cnt FROM customer WHERE c_w_id = ? AND c_d_id = ? AND c_id = ?"
+                            (clojure.core/str
+                              "SELECT c_balance, c_delivery_cnt FROM "
+                              "customer WHERE c_w_id = ? AND c_d_id = ? AND "
+                              "c_id = ?")
                             w did c-id)
                   c-bal (double (nth crow 0))
                   c-dc  (long (nth crow 1))]
               (exec! conn
-                     "UPDATE customer SET c_balance = ?, c_delivery_cnt = ? WHERE c_w_id = ? AND c_d_id = ? AND c_id = ?"
+                     (clojure.core/str
+                       "UPDATE customer SET c_balance = ?, c_delivery_cnt = "
+                       "? WHERE c_w_id = ? AND c_d_id = ? AND c_id = ?")
                      (+ c-bal total) (inc c-dc) w did c-id)))
           (.commit conn)
           {:type :delivery :status :ok :delivered (count plans)})))
@@ -356,13 +450,21 @@
 (defn stock-level!
   [^Connection conn {:keys [w d threshold]}]
   (let [next-id (long (first (q1 conn
-                                 "SELECT d_next_o_id FROM district WHERE d_w_id = ? AND d_id = ?"
+                                 (clojure.core/str
+                                   "SELECT d_next_o_id FROM district WHERE d"
+                                   "_w_id = ? AND d_id = ?")
                                  w d)))
         ;; TPC-C 2.8: examine the last 20 orders, [d_next_o_id - 20,
         ;; d_next_o_id), including orders already delivered.
         low     (long (first
                        (q1 conn
-                           "SELECT COUNT(DISTINCT s.s_i_id) FROM stock s WHERE s.s_w_id = ? AND s.s_quantity < ? AND s.s_i_id IN (SELECT ol.ol_i_id FROM order_line ol WHERE ol.ol_w_id = ? AND ol.ol_d_id = ? AND ol.ol_o_id >= ? AND ol.ol_o_id < ?)"
+                           (clojure.core/str
+                             "SELECT COUNT(DISTINCT s.s_i_id) FROM stock s W"
+                             "HERE s.s_w_id = ? AND s.s_quantity < ? AND "
+                             "s.s_i_id IN (SELECT ol.ol_i_id FROM "
+                             "order_line ol WHERE ol.ol_w_id = ? AND "
+                             "ol.ol_d_id = ? AND ol.ol_o_id >= ? AND "
+                             "ol.ol_o_id < ?)")
                            w threshold w d (- next-id 20) next-id)))]
     {:type :stock-level :status :ok :low-stock low}))
 
@@ -371,7 +473,9 @@
 
 (defn- district-next-o-id [^Connection conn w d]
   (long (first (q1 conn
-                   "SELECT d_next_o_id FROM district WHERE d_w_id = ? AND d_id = ?"
+                   (clojure.core/str
+                     "SELECT d_next_o_id FROM district WHERE d_w_id = ? AND "
+                     "d_id = ?")
                    w d))))
 
 (defn- order-count [^Connection conn w d]
@@ -435,7 +539,8 @@
   connections open the file."
   [path]
   (with-open [conn (DriverManager/getConnection
-                    (str "jdbc:sqlite:" (.getPath (io/file (c/local-path path)))))]
+                    (str "jdbc:sqlite:"
+                         (.getPath (io/file (c/local-path path)))))]
     (with-open [stmt (.createStatement conn)]
       (.execute stmt "PRAGMA journal_mode=WAL")
       (.execute stmt "PRAGMA busy_timeout=60000"))))
@@ -446,7 +551,7 @@
   :warmup is per terminal and :txns is the total measured count."
   ([opts] (bench opts {}))
   ([{:keys [path] :or {path "sqlite.db"} :as opts} dependencies]
-   (let [open (or (:open-conn dependencies) open-conn)
+   (let [open     (or (:open-conn dependencies) open-conn)
          transact (or (:do-txn dependencies) do-txn)
          generate (or (:gen-input dependencies) gen-input)]
      ((or (:enable-wal! dependencies) enable-wal!) path)
@@ -458,10 +563,11 @@
               dependencies
               {:open-conn #(open path)
                :do-txn (fn [conn rng options type]
-                         (let [input (generate rng options type)
-                               t0 (System/nanoTime)
+                         (let [input  (generate rng options type)
+                               t0     (System/nanoTime)
                                result (transact conn input type)]
-                           [type input result (/ (- (System/nanoTime) t0) 1e6)]))})))))
+                           [type input result (/ (- (System/nanoTime) t0)
+                                                 1e6)]))})))))
 
 (defn -main [& _args]
   (bench {})

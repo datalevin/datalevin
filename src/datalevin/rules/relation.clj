@@ -8,7 +8,8 @@
 ;; You must not remove this notice, or any other, from this software.
 ;;
 (ns ^:no-doc datalevin.rules.relation
-  "Rule-result projection, argument unification, delta bindings, and seed relations."
+  "Rule-result projection, argument unification, delta bindings, and seed
+  relations."
   (:require
    [datalevin.constants :as c]
    [datalevin.query.shape :as shape]
@@ -100,7 +101,8 @@
       (if (< i n)
         (if (let [idx (aget idxs i)]
               (if (neg? idx)
-                (QueryKey/equiv (aget tuple (bit-and idx Integer/MAX_VALUE)) (aget values i))
+                (QueryKey/equiv (aget tuple (bit-and idx Integer/MAX_VALUE))
+                                (aget values i))
                 (= (aget tuple idx) (aget values i))))
           (recur (unchecked-inc-int i))
           false)
@@ -152,9 +154,11 @@
   (let [n (alength left)]
     (loop [i 0]
       (if (< i n)
-        (if (let [a (aget tuple (aget left i)) b (aget tuple (aget right i))]
+        (if (let [a (aget tuple (aget left i))
+                  b (aget tuple (aget right i))]
               (or (= a b)
-                  (and (QueryKey/containsBytes b) (QueryKey/equiv a b))))
+                  (and (QueryKey/containsBytes b)
+                       (QueryKey/equiv a b))))
           (recur (unchecked-inc-int i))
           false)
         true))))
@@ -250,14 +254,17 @@
         res
         (reduce
           (fn [acc clause]
-            (if (and (sequential? clause) (rule-call? context clause))
-              (let [rname     (shape/clause-head clause)
-                    rel       (get (:rule-rels context) rname)
-                    branches  (get (:rules context) rname)
-                    head-vars (when branches (rest (ffirst branches)))
-                    call-args (shape/clause-args clause)
+            (if (and (sequential? clause)
+                     (rule-call? context clause))
+              (let [rname        (shape/clause-head clause)
+                    rel          (get (:rule-rels context) rname)
+                    branches     (get (:rules context) rname)
+                    head-vars    (when branches (rest (ffirst branches)))
+                    call-args    (shape/clause-args clause)
                     ^List tuples (:tuples rel)]
-                (if (and tuples (pos? (.size tuples)) (seq head-vars))
+                (if (and tuples
+                         (pos? (.size tuples))
+                         (seq head-vars))
                   (reduce
                     (fn [acc [head-var arg]]
                       (if (shape/binding-var? arg)

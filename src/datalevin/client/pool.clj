@@ -19,9 +19,10 @@
 (defn claim-slot
   "Prefer the worker's last slot without reserving it between requests."
   [^objects slots ^ThreadLocal preferred try-claim!]
-  (let [index (.get preferred)
+  (let [index    (.get preferred)
         previous (when index (aget slots (int index)))]
-    (if (and previous (try-claim! previous))
+    (if (and previous
+             (try-claim! previous))
       previous
       (loop [i 0]
         (when (< i (alength slots))
@@ -57,7 +58,8 @@
 (defn close!
   "Retire all transports after closing admission and waking pool waiters."
   [pool ^AtomicBoolean closed? ^AtomicInteger waiters slots
-   ^ConcurrentHashMap owners ^ThreadLocal preferred take-connection! close-connection!]
+   ^ConcurrentHashMap owners ^ThreadLocal preferred take-connection!
+   close-connection!]
   (locking pool
     (when (.compareAndSet closed? false true)
       (locking waiters (.notifyAll waiters))

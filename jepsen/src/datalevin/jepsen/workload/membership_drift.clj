@@ -85,16 +85,17 @@
             (recur snapshot))
 
           :else
-          (throw (ex-info "Timed out waiting for membership-drift register convergence"
-                          {:logical-nodes logical-nodes
-                           :timeout-ms timeout-ms
-                           :expected-values expected-values
-                           :snapshot snapshot
-                           :previous-snapshot last-snapshot})))))))
+          (throw (ex-info
+                   "Timed out waiting for membership-drift register convergence"
+                   {:logical-nodes logical-nodes
+                    :timeout-ms timeout-ms
+                    :expected-values expected-values
+                    :snapshot snapshot
+                    :previous-snapshot last-snapshot})))))))
 
 (defn- wait-for-register-values-on-at-least-nodes!
   [test logical-nodes expected-values required-count timeout-ms key-count]
-  (let [deadline (+ (System/currentTimeMillis) (long timeout-ms))
+  (let [deadline       (+ (System/currentTimeMillis) (long timeout-ms))
         required-count (long required-count)]
     (loop [last-snapshot nil]
       (let [snapshot (into {}
@@ -298,7 +299,9 @@
               (Thread/sleep 250)
               (recur state))
             (throw (ex-info
-                    "Timed out waiting for replacement leader after membership drift"
+                    (clojure.core/str
+                      "Timed out waiting for replacement leader after "
+                      "membership drift")
                     {:old-leader old-leader
                      :timeout-ms timeout-ms
                      :last-state state}))))
@@ -307,7 +310,9 @@
             (Thread/sleep 250)
             (recur last-state))
           (throw (ex-info
-                  "Timed out waiting for replacement leader after membership drift"
+                  (clojure.core/str
+                    "Timed out waiting for replacement leader after "
+                    "membership drift")
                   {:old-leader old-leader
                    :timeout-ms timeout-ms
                    :last-state last-state})))))))
@@ -315,43 +320,44 @@
 (defn- run-scenario!
   [test key-count]
   (ensure-registers-initialized! test key-count)
-  (let [cluster-id (:datalevin/cluster-id test)
-        leader-before (:leader (local/wait-for-single-leader!
-                                cluster-id
-                                live-converge-timeout-ms))
-        live-before (-> (local/cluster-state cluster-id)
-                        :live-nodes
-                        sort
-                        vec)
-        drifted-node (first (remove #{leader-before} live-before))
-        drifted-node-id (get-in (local/cluster-state cluster-id)
-                                [:node-by-name drifted-node :node-id])
-        original-members (get-in (local/cluster-state cluster-id)
-                                 [:base-opts :ha-members])
-        _ (write-register-pairs-on-leader!
-           test
-           baseline-writes
-           live-converge-timeout-ms)
-        baseline-target-lsn (local/effective-local-lsn cluster-id leader-before)
-        _ (local/wait-for-live-nodes-at-least-lsn!
-           cluster-id
-           baseline-target-lsn
-           live-converge-timeout-ms)
+  (let [cluster-id        (:datalevin/cluster-id test)
+        leader-before     (:leader (local/wait-for-single-leader!
+                                    cluster-id
+                                    live-converge-timeout-ms))
+        live-before       (-> (local/cluster-state cluster-id)
+                              :live-nodes
+                              sort
+                              vec)
+        drifted-node      (first (remove #{leader-before} live-before))
+        drifted-node-id   (get-in (local/cluster-state cluster-id)
+                                  [:node-by-name drifted-node :node-id])
+        original-members  (get-in (local/cluster-state cluster-id)
+                                  [:base-opts :ha-members])
+        _                 (write-register-pairs-on-leader!
+                           test
+                           baseline-writes
+                           live-converge-timeout-ms)
+        baseline-target-lsn
+        (local/effective-local-lsn cluster-id leader-before)
+        _                 (local/wait-for-live-nodes-at-least-lsn!
+                           cluster-id
+                           baseline-target-lsn
+                           live-converge-timeout-ms)
         baseline-expected (leader-register-values test key-count)
-        _ (wait-for-register-values-on-nodes!
-           test
-           live-before
-           baseline-expected
-           live-converge-timeout-ms
-           key-count)
-        _ (local/stop-node! cluster-id drifted-node)
-        drifted-members (drifted-ha-members original-members drifted-node-id)]
+        _                 (wait-for-register-values-on-nodes!
+                           test
+                           live-before
+                           baseline-expected
+                           live-converge-timeout-ms
+                           key-count)
+        _                 (local/stop-node! cluster-id drifted-node)
+        drifted-members   (drifted-ha-members original-members drifted-node-id)]
     (try
       (local/override-node-ha-opts! cluster-id drifted-node
                                     {:ha-members drifted-members})
-      (let [_ (restart-node-with-retry! test
-                                        drifted-node
-                                        converge-timeout-ms)
+      (let [_              (restart-node-with-retry! test
+                                                     drifted-node
+                                                     converge-timeout-ms)
             mismatch-state (wait-for-membership-hash-mismatch!
                             test
                             drifted-node
@@ -361,32 +367,32 @@
                 :live-nodes
                 sort
                 vec)
-            _ (local/stop-node! cluster-id drifted-node)
-            _ (local/clear-node-ha-opts-override!
-               cluster-id drifted-node)
-            _ (restart-node-with-retry! test
-                                        drifted-node
-                                        converge-timeout-ms)
-            leader-after (:leader (local/wait-for-single-leader!
-                                   cluster-id
-                                   converge-timeout-ms))
+            _              (local/stop-node! cluster-id drifted-node)
+            _              (local/clear-node-ha-opts-override!
+                            cluster-id drifted-node)
+            _              (restart-node-with-retry! test
+                                                     drifted-node
+                                                     converge-timeout-ms)
+            leader-after   (:leader (local/wait-for-single-leader!
+                                     cluster-id
+                                     converge-timeout-ms))
             live-after-restart
             (-> (local/cluster-state cluster-id)
                 :live-nodes
                 sort
                 vec)
-            _ (local/wait-for-live-nodes-at-least-lsn!
-               cluster-id
-               baseline-target-lsn
-               converge-timeout-ms)
-            expected baseline-expected
-            nodes (wait-for-register-values-on-nodes!
-                   test
-                   live-after-restart
-                   expected
-                   converge-timeout-ms
-                   key-count)
-            _ (local/node-diagnostics cluster-id drifted-node)]
+            _              (local/wait-for-live-nodes-at-least-lsn!
+                            cluster-id
+                            baseline-target-lsn
+                            converge-timeout-ms)
+            expected       baseline-expected
+            nodes          (wait-for-register-values-on-nodes!
+                            test
+                            live-after-restart
+                            expected
+                            converge-timeout-ms
+                            key-count)
+            _              (local/node-diagnostics cluster-id drifted-node)]
         {:leader-before leader-before
          :leader-after leader-after
          :drifted-node drifted-node
@@ -406,37 +412,38 @@
 (defn- run-live-scenario!
   [test key-count]
   (ensure-registers-initialized! test key-count)
-  (let [cluster-id (:datalevin/cluster-id test)
-        remote? (true? (:remote? (local/cluster-state cluster-id)))
-        leader-before (:leader (local/wait-for-single-leader!
-                                cluster-id
-                                converge-timeout-ms))
-        live-before (-> (local/cluster-state cluster-id)
-                        :live-nodes
-                        sort
-                        vec)
-        drifted-node leader-before
-        drifted-node-id (get-in (local/cluster-state cluster-id)
-                                [:node-by-name drifted-node :node-id])
-        original-members (get-in (local/cluster-state cluster-id)
-                                 [:base-opts :ha-members])
-        _ (write-register-pairs-on-leader!
-           test
-           baseline-writes
-           converge-timeout-ms)
-        baseline-target-lsn (local/effective-local-lsn cluster-id leader-before)
-        _ (local/wait-for-live-nodes-at-least-lsn!
-           cluster-id
-           baseline-target-lsn
-           converge-timeout-ms)
+  (let [cluster-id        (:datalevin/cluster-id test)
+        remote?           (true? (:remote? (local/cluster-state cluster-id)))
+        leader-before     (:leader (local/wait-for-single-leader!
+                                    cluster-id
+                                    converge-timeout-ms))
+        live-before       (-> (local/cluster-state cluster-id)
+                              :live-nodes
+                              sort
+                              vec)
+        drifted-node      leader-before
+        drifted-node-id   (get-in (local/cluster-state cluster-id)
+                                  [:node-by-name drifted-node :node-id])
+        original-members  (get-in (local/cluster-state cluster-id)
+                                  [:base-opts :ha-members])
+        _                 (write-register-pairs-on-leader!
+                           test
+                           baseline-writes
+                           converge-timeout-ms)
+        baseline-target-lsn
+        (local/effective-local-lsn cluster-id leader-before)
+        _                 (local/wait-for-live-nodes-at-least-lsn!
+                           cluster-id
+                           baseline-target-lsn
+                           converge-timeout-ms)
         baseline-expected (leader-register-values test key-count)
-        _ (wait-for-register-values-on-nodes!
-           test
-           live-before
-           baseline-expected
-           converge-timeout-ms
-           key-count)
-        drifted-members (drifted-ha-members original-members drifted-node-id)]
+        _                 (wait-for-register-values-on-nodes!
+                           test
+                           live-before
+                           baseline-expected
+                           converge-timeout-ms
+                           key-count)
+        drifted-members   (drifted-ha-members original-members drifted-node-id)]
     (try
       (let [drift-error (try
                           (local/assoc-opt-on-node-store!
@@ -459,11 +466,11 @@
                                     cluster-id
                                     drifted-node
                                     drifted-members))
-              demotion-state (when demotion-injection
-                               (wait-for-membership-hash-demotion!
-                                test
-                                drifted-node
-                                live-converge-timeout-ms))]
+              demotion-state     (when demotion-injection
+                                   (wait-for-membership-hash-demotion!
+                                    test
+                                    drifted-node
+                                    live-converge-timeout-ms))]
         ;; Restore the drifted node's persisted membership offline so we don't
         ;; race the live node's own restart path after the mismatch.
         (local/stop-node! cluster-id drifted-node)
@@ -481,34 +488,35 @@
         (restart-node-with-retry! test
                                   drifted-node
                                   live-converge-timeout-ms)
-        (let [leader-after-restart (:leader (local/wait-for-single-leader!
-                                             cluster-id
-                                             live-converge-timeout-ms))
-              _ (local/wait-for-nodes-at-least-lsn!
-                 cluster-id
-                 (distinct [leader-after-restart drifted-node])
-                 baseline-target-lsn
-                 live-converge-timeout-ms)
-              _ (write-register-pairs-on-leader!
-                 test
-                 recovered-writes
-                 live-converge-timeout-ms)
+        (let [leader-after-restart
+              (:leader (local/wait-for-single-leader!
+                        cluster-id
+                        live-converge-timeout-ms))
+              _            (local/wait-for-nodes-at-least-lsn!
+                            cluster-id
+                            (distinct [leader-after-restart drifted-node])
+                            baseline-target-lsn
+                            live-converge-timeout-ms)
+              _            (write-register-pairs-on-leader!
+                            test
+                            recovered-writes
+                            live-converge-timeout-ms)
               leader-after (:leader (local/wait-for-single-leader!
                                      cluster-id
                                      live-converge-timeout-ms))
-              target-lsn (local/effective-local-lsn cluster-id leader-after)
+              target-lsn   (local/effective-local-lsn cluster-id leader-after)
               live-after-restore
               (-> (local/cluster-state cluster-id)
                   :live-nodes
                   sort
                   vec)
-              _ (local/wait-for-at-least-nodes-at-least-lsn!
-                 cluster-id
-                 live-after-restore
-                 target-lsn
-                 2
-                 live-converge-timeout-ms)
-              expected (node-register-values test leader-after key-count)
+              _            (local/wait-for-at-least-nodes-at-least-lsn!
+                            cluster-id
+                            live-after-restore
+                            target-lsn
+                            2
+                            live-converge-timeout-ms)
+              expected     (node-register-values test leader-after key-count)
               {:keys [snapshot matched-nodes]}
               (wait-for-register-values-on-at-least-nodes!
                test
@@ -517,7 +525,7 @@
                2
                live-converge-timeout-ms
                key-count)
-              _ (local/node-diagnostics cluster-id drifted-node)]
+              _            (local/node-diagnostics cluster-id drifted-node)]
           {:leader-before leader-before
            :leader-after-drift leader-after-drift
            :leader-after leader-after
@@ -613,13 +621,13 @@
   []
   (reify checker/Checker
     (check [_ _test history _opts]
-      (let [oks (->> history
-                     (filter (fn [{:keys [type f value]}]
-                               (and (= :ok type)
-                                    (= :exercise f)
-                                    (map? value))))
-                     (map :value)
-                     vec)
+      (let [oks      (->> history
+                          (filter (fn [{:keys [type f value]}]
+                                    (and (= :ok type)
+                                         (= :exercise f)
+                                         (map? value))))
+                          (map :value)
+                          vec)
             failures (->> history
                           (filter (fn [{:keys [type f]}]
                                     (and (= :exercise f)
@@ -690,13 +698,13 @@
   []
   (reify checker/Checker
     (check [_ _test history _opts]
-      (let [oks (->> history
-                     (filter (fn [{:keys [type f value]}]
-                               (and (= :ok type)
-                                    (= :exercise f)
-                                    (map? value))))
-                     (map :value)
-                     vec)
+      (let [oks      (->> history
+                          (filter (fn [{:keys [type f value]}]
+                                    (and (= :ok type)
+                                         (= :exercise f)
+                                         (map? value))))
+                          (map :value)
+                          vec)
             failures (->> history
                           (filter (fn [{:keys [type f]}]
                                     (and (= :exercise f)

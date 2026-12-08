@@ -39,7 +39,8 @@
     :parse-fn parse-long
     :validate [pos? "Must be a positive integer"]]
 
-   [nil "--account-balance NUM" "Initial per-account balance for the bank workload"
+   [nil "--account-balance NUM"
+    "Initial per-account balance for the bank workload"
     :default 100
     :parse-fn parse-long
     :validate [pos? "Must be a positive integer"]]
@@ -67,7 +68,8 @@
    ["-w" "--workload NAME" "Workload whose schema/runtime opts should be used"
     :parse-fn keyword
     :default :append
-    :validate [core/workloads (str "Supported workloads: " supported-workloads)]]
+    :validate [core/workloads (str "Supported workloads: "
+                                   supported-workloads)]]
 
    ["-v" "--verbose" "Enable verbose Datalevin server logging"]
 
@@ -93,8 +95,12 @@
     ""
     "Examples:"
     "  script/jepsen/start-local-cluster"
-    "  script/jepsen/start-local-cluster --workload register --db-name dev-register"
-    "  script/jepsen/start-local-cluster --workload witness-topology --keep-work-dir"
+    (clojure.core/str
+      "  script/jepsen/start-local-cluster --workload register --db-name "
+      "dev-register")
+    (clojure.core/str
+      "  script/jepsen/start-local-cluster --workload witness-topology "
+      "--keep-work-dir")
     ""
     "Press Ctrl-C to stop the cluster and tear it down."
     ""
@@ -125,21 +131,21 @@
 
 (defn- cluster-summary
   [test-map]
-  (let [cluster-id          (:datalevin/cluster-id test-map)
-        cluster             (local/cluster-state cluster-id)
-        data-nodes          (:nodes cluster)
-        control-node-map    (into {}
-                                  (map (juxt :logical-node identity))
-                                  (:control-nodes cluster))
-        control-node-names  (set (:control-node-names cluster))
-        data-node-names     (set (:data-node-names cluster))
-        control-only-names  (->> control-node-names
-                                 (remove data-node-names)
-                                 sort)
-        leader              (some-> (local/maybe-wait-for-single-leader
-                                      cluster-id
-                                      5000)
-                                    :leader)]
+  (let [cluster-id         (:datalevin/cluster-id test-map)
+        cluster            (local/cluster-state cluster-id)
+        data-nodes         (:nodes cluster)
+        control-node-map   (into {}
+                                 (map (juxt :logical-node identity))
+                                 (:control-nodes cluster))
+        control-node-names (set (:control-node-names cluster))
+        data-node-names    (set (:data-node-names cluster))
+        control-only-names (->> control-node-names
+                                (remove data-node-names)
+                                sort)
+        leader             (some-> (local/maybe-wait-for-single-leader
+                                     cluster-id
+                                     5000)
+                                   :leader)]
     {:cluster-id         cluster-id
      :db-name            (:db-name test-map)
      :workload           (:workload test-map)

@@ -49,8 +49,11 @@
                           :db/valueType :db.type/string}
           :database/type {:db/doc       "Database type, :datalog or :key-value"
                           :db/valueType :db.type/keyword}
-          :database/retired? {:db/doc "Retain dropped catalog IDs so maintenance identities cannot be reused"
-                             :db/valueType :db.type/boolean}
+          :database/retired?
+            {:db/doc (clojure.core/str
+                       "Retain dropped catalog IDs so maintenance "
+                       "identities cannot be reused")
+            :db/valueType :db.type/boolean}
 
           :role/key {:db/doc       "Role name, a keyword, must be unique"
                      :db/valueType :db.type/keyword
@@ -132,12 +135,12 @@
 
 (defn- with-password-hashing-capacity
   [^PasswordHashingCapacity capacity memory-kib f]
-  (let [memory-bytes (* 2048 (long memory-kib))
-        ^Semaphore slots (.-slots capacity)
+  (let [memory-bytes         (* 2048 (long memory-kib))
+        ^Semaphore slots     (.-slots capacity)
         ^AtomicLong reserved (.-reserved capacity)]
     (locking capacity
       (let [required (+ (.get reserved) memory-bytes)
-            budget (quot (long ((.-heap-limit-fn capacity))) 2)]
+            budget   (quot (long ((.-heap-limit-fn capacity))) 2)]
         (when-not (and (<= required budget)
                        (.tryAcquire slots))
           (raise (if (> memory-bytes budget)
@@ -167,7 +170,8 @@
             out-length  32
             parallelism 1}}]
    (doseq [[option value] [[:mem-limit mem-limit] [:parallelism parallelism]]]
-     (when-not (and (pos-int? value) (<= (long value) Integer/MAX_VALUE))
+     (when-not (and (pos-int? value)
+                    (<= (long value) Integer/MAX_VALUE))
        (raise "Password hashing parameter must be a positive 32-bit integer"
               {:error :server/invalid-password-hashing-option
                :option option :value value})))
@@ -176,7 +180,8 @@
      ;; Argon2 raises its allocation to at least eight blocks per lane.
      (max (long mem-limit) (* 8 (long parallelism)))
      (fn []
-       (let [builder (doto (Argon2Parameters$Builder. Argon2Parameters/ARGON2_id)
+       (let [builder (doto (Argon2Parameters$Builder.
+                             Argon2Parameters/ARGON2_id)
                        (.withVersion Argon2Parameters/ARGON2_VERSION_13)
                        (.withIterations ops-limit)
                        (.withMemoryAsKB mem-limit)
@@ -319,7 +324,8 @@
 
 (defn user-role-eid
   [sys-conn uid rid]
-  (when (and uid rid)
+  (when (and uid
+             rid)
     (d/q '[:find ?ur .
            :in $ ?u ?r
            :where
@@ -354,7 +360,8 @@
 
 (defn role-permission-eid
   [sys-conn rid pid]
-  (when (and rid pid)
+  (when (and rid
+             pid)
     (d/q '[:find ?rp .
            :in $ ?r ?p
            :where

@@ -99,7 +99,8 @@
 
 (defn- safe-read-edn-file
   [path]
-  (when (and (string? path) (u/file-exists path))
+  (when (and (string? path)
+             (u/file-exists path))
     (try
       (-> path slurp edn/read-string)
       (catch Throwable _
@@ -118,12 +119,14 @@
 
 (defn- remote-runtime-link-fault
   [runtime endpoint]
-  (let [{:keys [logical-node endpoint->node]} runtime
+  (let [{:keys [logical-node endpoint->node]}
+        runtime
         dest-logical-node (get endpoint->node endpoint)
         state             (safe-read-edn-file (:network-state-file runtime))
         blocked-endpoints (set (:blocked-endpoints state))
         profile           (get (:endpoint-profiles state) endpoint)]
-    (when (and logical-node dest-logical-node)
+    (when (and logical-node
+               dest-logical-node)
       {:src-logical-node logical-node
        :dest-logical-node dest-logical-node
        :blocked? (contains? blocked-endpoints endpoint)
@@ -136,7 +139,8 @@
           normalize-storage-fault))
 
 (defn- active-remote-storage-fault-target
-  [{:keys [remote-runtime-node]} {:keys [db-identity ha-db-identity ha-node-id]}]
+  [{:keys [remote-runtime-node]} {:keys [db-identity ha-db-identity
+                                         ha-node-id]}]
   (let [db-identity (or ha-db-identity db-identity)]
     (when-let [runtime (and (string? db-identity)
                             (some? ha-node-id)
@@ -179,7 +183,8 @@
   (get-in @clusters [cluster-id :storage-faults logical-node]))
 
 (defn- active-storage-fault-target
-  [{:keys [cluster-entry-for-db-identity] :as deps} {:keys [db-identity ha-node-id]}]
+  [{:keys [cluster-entry-for-db-identity] :as deps}
+   {:keys [db-identity ha-node-id]}]
   (when (and (string? db-identity)
              (some? ha-node-id))
     (when-let [[cluster-id cluster] (cluster-entry-for-db-identity db-identity)]
@@ -226,8 +231,8 @@
 
 (defn- normalized-link-profile
   [profile]
-  (let [delay-ms (long (max 0 (or (:delay-ms profile) 0)))
-        jitter-ms (long (max 0 (or (:jitter-ms profile) 0)))
+  (let [delay-ms         (long (max 0 (or (:delay-ms profile) 0)))
+        jitter-ms        (long (max 0 (or (:jitter-ms profile) 0)))
         drop-probability (double (max 0.0
                                       (min 1.0
                                            (double
@@ -239,7 +244,8 @@
 
 (defn- active-link-profile
   [{:keys [clusters]} cluster-id src-logical-node dest-logical-node]
-  (get-in @clusters [cluster-id :link-behaviors [src-logical-node dest-logical-node]]))
+  (get-in @clusters [cluster-id :link-behaviors
+                     [src-logical-node dest-logical-node]]))
 
 (defn- blocked-link-exception
   [src-logical-node dest-logical-node endpoint]
@@ -261,11 +267,13 @@
                                  endpoint)
       (let [dest-logical-node (get-in @(-> deps :clusters)
                                       [cluster-id :endpoint->node endpoint])]
-        (when (and logical-node dest-logical-node)
+        (when (and logical-node
+                   dest-logical-node)
           {:cluster-id cluster-id
            :src-logical-node logical-node
            :dest-logical-node dest-logical-node
-           :blocked? (blocked-link? deps cluster-id logical-node dest-logical-node)
+           :blocked? (blocked-link? deps cluster-id logical-node
+                                    dest-logical-node)
            :profile (active-link-profile deps
                                          cluster-id
                                          logical-node
@@ -454,11 +462,11 @@
 
 (defn apply-network-shape!
   [{:keys [clusters sync-remote-network-state!]} cluster-id nodes behavior]
-  (let [nodes' (->> nodes
-                    (filter some?)
-                    distinct
-                    sort
-                    vec)
+  (let [nodes'         (->> nodes
+                            (filter some?)
+                            distinct
+                            sort
+                            vec)
         link-behaviors (behavior->link-behaviors nodes' behavior)
         network-state  (behavior->network-state nodes'
                                                 behavior
@@ -505,7 +513,7 @@
 
 (defn apply-network-grudge!
   [{:keys [clusters sync-remote-network-state!] :as deps} cluster-id grudge]
-  (let [grudge' (normalized-grudge grudge)
+  (let [grudge'       (normalized-grudge grudge)
         dropped-links (grudge->dropped-links grudge')]
     (heal-network! deps cluster-id)
     (doseq [[src-logical-node dest-logical-node] dropped-links]
@@ -594,12 +602,12 @@
 (defn- fallback-graph-cut
   [nodes]
   (let [[src & rest-nodes] nodes
-        groups            [(vector src) (vec rest-nodes)]
-        pair-cuts         [{:left-group 0
-                            :right-group 1
-                            :mode :left->right}]
-        grudge            (normalized-grudge
-                           (pair-cut->grudge {} groups (first pair-cuts)))]
+        groups             [(vector src) (vec rest-nodes)]
+        pair-cuts          [{:left-group 0
+                             :right-group 1
+                             :mode :left->right}]
+        grudge             (normalized-grudge
+                            (pair-cut->grudge {} groups (first pair-cuts)))]
     {:groups groups
      :pair-cuts pair-cuts
      :grudge grudge
@@ -613,16 +621,16 @@
         (loop [attempt 0]
           (if (>= attempt 32)
             (fallback-graph-cut live-nodes)
-            (let [groups         (random-node-groups live-nodes)
-                  pair-cuts      (random-pair-cuts (count groups))
-                  grudge         (normalized-grudge
-                                  (reduce (fn [grudge' pair-cut]
-                                            (pair-cut->grudge grudge'
-                                                              groups
-                                                              pair-cut))
-                                          {}
-                                          pair-cuts))
-                  dropped-links  (grudge->dropped-links grudge)]
+            (let [groups        (random-node-groups live-nodes)
+                  pair-cuts     (random-pair-cuts (count groups))
+                  grudge        (normalized-grudge
+                                 (reduce (fn [grudge' pair-cut]
+                                           (pair-cut->grudge grudge'
+                                                             groups
+                                                             pair-cut))
+                                         {}
+                                         pair-cuts))
+                  dropped-links (grudge->dropped-links grudge)]
               (if (and (seq dropped-links)
                        (< (count dropped-links) total-links))
                 {:groups groups
@@ -636,7 +644,9 @@
   (loop [attempt 0]
     (let [link-profiles (into (sorted-map)
                               (map (fn [link]
-                                     [link (rand-nth degraded-network-profile-templates)]))
+                                     [link
+                                      (rand-nth
+                                        degraded-network-profile-templates)]))
                               links)]
       (if (or (<= (count links) 1)
               (> (count (set (vals link-profiles))) 1)
@@ -663,19 +673,23 @@
   (slow! [_ _test]
     (apply-network-shape! deps
                           cluster-id
-                          (-> ((:cluster-state deps) cluster-id) :live-nodes sort vec)
+                          (-> ((:cluster-state deps) cluster-id) :live-nodes
+                            sort vec)
                           default-slow-link-profile))
   (slow! [_ _test opts]
-    (let [nodes (or (:nodes opts)
-                    (-> ((:cluster-state deps) cluster-id) :live-nodes sort vec))
+    (let [nodes   (or (:nodes opts)
+                      (-> ((:cluster-state deps) cluster-id) :live-nodes sort
+                        vec))
           profile (merge default-slow-link-profile
                          (select-keys opts
-                                      [:delay-ms :jitter-ms :drop-probability]))]
+                                      [:delay-ms :jitter-ms
+                                       :drop-probability]))]
       (apply-network-shape! deps cluster-id nodes profile)))
   (flaky! [_ _test]
     (apply-network-shape! deps
                           cluster-id
-                          (-> ((:cluster-state deps) cluster-id) :live-nodes sort vec)
+                          (-> ((:cluster-state deps) cluster-id) :live-nodes
+                            sort vec)
                           default-flaky-link-profile))
   (fast! [_ _test]
     (heal-network! deps cluster-id))
@@ -771,12 +785,13 @@
                           :faulted-at-ms (now-ms))]
         (when (:remote? cluster)
           (let [{:keys [ssh node-by-name]} cluster
-                node (get node-by-name logical-node)]
+                node                       (get node-by-name logical-node)]
             (write-remote-content! ssh
                                    node
                                    (remote/storage-fault-state-file node)
                                    (pr-str fault*))))
-        (swap! clusters assoc-in [cluster-id :storage-faults logical-node] fault*)
+        (swap! clusters assoc-in [cluster-id :storage-faults logical-node]
+               fault*)
         fault*))))
 
 (defn heal-node-storage!
@@ -789,7 +804,8 @@
             (delete-remote-path! ssh
                                  node
                                  (remote/storage-fault-state-file node)))))
-      (swap! clusters update-in [cluster-id :storage-faults] dissoc logical-node)
+      (swap! clusters update-in [cluster-id :storage-faults] dissoc
+             logical-node)
       fault)))
 
 (defn set-node-snapshot-failpoint!
@@ -815,7 +831,8 @@
 
 (defn set-fencing-hook-mode!
   [{:keys [clusters write-remote-content!]} cluster-id mode]
-  (when-let [{:keys [remote? ssh nodes node-by-name]} (get @clusters cluster-id)]
+  (when-let [{:keys [remote? ssh nodes node-by-name]} (get @clusters
+                                                           cluster-id)]
     (when remote?
       (doseq [logical-node (map :logical-node nodes)
               :let [node (get node-by-name logical-node)]

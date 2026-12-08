@@ -10,6 +10,7 @@
 (ns ^:no-doc datalevin.custom-data
   "Database-wide custom type definitions and runtime function materialization."
   (:require
+   [datalevin.inline :as inl]
    [datalevin.bits :as b]
    [datalevin.constants :as c]
    [datalevin.interface :as i]
@@ -76,22 +77,26 @@
            {:error :custom-type/function :kind kind})))
 
 (defn normalize-definition
-  "Validate and detach a definition, retaining function source and UDF descriptors."
+  "Validate and detach a definition, retaining function source and UDF
+  descriptors."
   [type-name definition]
   (when-not (and (qualified-keyword? type-name)
                  (not (contains? c/datalog-value-types type-name)))
-    (raise "Custom type name must be a namespaced keyword distinct from built-in types"
+    (raise "Custom type name must be a namespaced keyword distinct from "
+           "built-in types"
            {:error :custom-type/name :type-name type-name}))
   (check-keys! definition #{:version :index :payload} :definition)
   (let [{:keys [version index] :or {version 1}} definition
         payload                                 (get definition :payload :nippy)
         backing                                 (:type index)]
-    (when-not (and (int? version) (pos? (long version)))
+    (when-not (and (int? version)
+                   (pos? (long version)))
       (raise "Custom type version must be a positive integer"
              {:error :custom-type/version :version version}))
     (check-keys! index #{:type :order-fn} :index)
     (when-not (if (vector? backing)
-                (and (seq backing) (every? tuple-types backing))
+                (and (seq backing)
+                     (every? tuple-types backing))
                 (contains? scalar-types backing))
       (raise "Unsupported custom type backing type " backing
              {:error :custom-type/backing-type :backing-type backing}))
@@ -120,29 +125,38 @@
   [a b]
   (cond
     (identical? a b) true
-    (and (inter-fn? a) (inter-fn? b))
+    (and (inter-fn? a)
+         (inter-fn? b))
     (same-source? (function-source a) (function-source b))
-    (and (map? a) (map? b))
+    (and (map? a)
+         (map? b))
     (and (or (not (or (record? a) (record? b))) (= (class a) (class b)))
          (= (set (keys a)) (set (keys b)))
          (every? (fn [[k v]] (same-source? v (get b k))) a))
-    (and (sequential? a) (sequential? b))
+    (and (sequential? a)
+         (sequential? b))
     (and (= (vector? a) (vector? b))
-         (= (count a) (count b)) (every? true? (map same-source? a b)))
-    (and (set? a) (set? b))
+         (= (count a) (count b))
+         (every? true? (map same-source? a b)))
+    (and (set? a)
+         (set? b))
     (and (= (count a) (count b))
          (every? (fn [x] (some #(same-source? x %) b)) a))
-    (and (some? a) (some? b) (.isArray ^Class (class a))
+    (and (some? a)
+         (some? b)
+         (.isArray ^Class (class a))
          (= (class a) (class b)))
     (same-source? (seq a) (seq b))
-    (and (instance? Pattern a) (instance? Pattern b))
+    (and (instance? Pattern a)
+         (instance? Pattern b))
     (and (= (.pattern ^Pattern a) (.pattern ^Pattern b))
          (= (.flags ^Pattern a) (.flags ^Pattern b)))
     :else (= a b)))
 
 (defn- same-callable?
   [a b]
-  (if (and (:inter-fn/source a) (:inter-fn/source b))
+  (if (and (:inter-fn/source a)
+           (:inter-fn/source b))
     (or (Arrays/equals ^bytes (:inter-fn/source a) ^bytes (:inter-fn/source b))
         (do
           ;; A restore may compare captures before the interpreter is loaded.
@@ -165,7 +179,7 @@
 
 (defn- local-info
   [kv]
-  (when-not (satisfies? i/ILMDB kv)
+  (when-not (inl/implements-protocol? i/ILMDB kv)
     (raise "Expected a KV handle"
            {:error :custom-type/handle}))
   (i/check-ready kv)
@@ -182,9 +196,10 @@
   [kv]
   (let [cache (runtime-cache kv)]
     (if (l/writing? kv)
-      (let [txn @(l/write-txn kv)
+      (let [txn    @(l/write-txn kv)
             writer (:writer @cache)]
-        (if (and writer (identical? txn (.get ^WeakReference (:txn writer))))
+        (if (and writer
+                 (identical? txn (.get ^WeakReference (:txn writer))))
           (:cache writer)
           (let [local (atom {:registry (:registry @cache)})]
             ;; Do not retain a closed native transaction through this cache.
@@ -210,8 +225,8 @@
         (with-open [^AutoCloseable iter (.iterator ^Iterable rows)]
           (loop [result (transient [])]
             (if (.hasNext ^Iterator iter)
-              (let [row (.next ^Iterator iter)
-                    key (b/read-buffer (l/k row) key-type)
+              (let [row   (.next ^Iterator iter)
+                    key   (b/read-buffer (l/k row) key-type)
                     value (b/read-buffer (l/v row) :data)]
                 (recur (conj! result [key value])))
               (persistent! result)))))
@@ -224,7 +239,8 @@
   [kv rtx]
   (let [cache    (type-cache kv)
         revision (long
-                   (or (metadata-value-at kv rtx c/kv-info revision-key :keyword)
+                   (or (metadata-value-at kv rtx c/kv-info revision-key
+                                          :keyword)
                        0))
         cached   (:registry @cache)]
     (if (= revision (:revision cached))
@@ -232,7 +248,8 @@
       (let [snapshot
             {:revision revision
              :types    (into {}
-                             (map (fn [[[_ name] definition]] [name definition]))
+                             (map (fn [[[_ name] definition]]
+                                    [name definition]))
                              (metadata-range-at
                                kv rtx c/kv-info
                                [:closed [:types c/v0] [:types c/vmax]]
@@ -280,8 +297,9 @@
                 (let [snapshot {:revision revision :types types}]
                   (swap! cache
                          (fn [state]
-                           (if (<= (long (get-in state [:registry :revision] -1))
-                                   revision)
+                           (if
+                             (<= (long (get-in state [:registry :revision] -1))
+                                 revision)
                              {:registry snapshot}
                              state)))
                   snapshot)
@@ -310,7 +328,7 @@
 (defn register-type
   "Atomically register a database-wide type; return its name."
   [kv type-name definition]
-  (if (satisfies? i/ICustomTypes kv)
+  (if (inl/implements-protocol? i/ICustomTypes kv)
     (do
       ;; Validate before transport; the server validates again after decoding.
       (normalize-definition type-name definition)
@@ -333,7 +351,8 @@
   (try
     (and (if (vector? backing)
            ;; A type vector declares a fixed arity, including a one-slot tuple.
-           (and (vector? value) (= (count backing) (count value)))
+           (and (vector? value)
+                (= (count backing) (count value)))
            (some? value))
          (b/valid-data? value backing))
     (catch Exception _ false)))
@@ -372,7 +391,8 @@
   (let [backing        (get-in definition [:index :type])
         order
         (delay (materialize kv type-name :order-fn
-                            (get-in definition [:index :order-fn]) runtime-opts))
+                            (get-in definition [:index :order-fn])
+                            runtime-opts))
         payload        (:payload definition)
         serialize
         (delay (if (= :nippy payload) b/serialize
@@ -419,7 +439,8 @@
      :deserialize-bf
      (if (= :nippy payload)
        (fn [buffer]
-         (let [value (invoke-function deserialize-bf type-name :deserializer buffer)]
+         (let [value (invoke-function deserialize-bf type-name :deserializer
+                                      buffer)]
            (check-native-type! type-name value)
            value))
        (fn [buffer] (deserialize-value (b/get-bytes buffer))))}))
@@ -433,7 +454,8 @@
                    {:error :custom-type/not-found :type-name type-name}))
         udf-registry             (:udf-registry runtime-opts)
         ;; Resolved functions can capture their context's writer handle. Batch
-        ;; members share a native transaction but their handles expire separately.
+        ;; members share a native transaction but their handles expire
+        ;; separately.
         token
         [revision udf-registry (udf/generation udf-registry)
          (when (l/writing? kv) kv)]
@@ -447,7 +469,8 @@
         compiled))))
 
 (defn resolve-type
-  "Resolve a type for an operation. Optional runtime opts supply its UDF registry.
+  "Resolve a type for an operation. Optional runtime opts supply its UDF
+  registry.
   Functions materialize on first use and are cached per registry revision and
   UDF generation, separately for committed readers and each native writer view.
   Call again for each operation to observe new bindings."
@@ -472,7 +495,7 @@
           cached (volatile! [@native type])]
       (fn []
         (let [[txn type] @cached
-              current @native]
+              current    @native]
           (if (identical? txn current)
             type
             (let [type (resolve-type kv (:type-name type))]

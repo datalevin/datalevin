@@ -1,6 +1,7 @@
 (ns datalevin.rules.magic-test
-  (:require [clojure.test :refer [deftest is testing]]
-            [datalevin.rules.magic :as magic]))
+  (:require
+   [clojure.test :refer [deftest is testing]]
+   [datalevin.rules.magic :as magic]))
 
 (deftest stable-bindings-do-not-need-magic-propagation
   (let [rules '{path [[(path ?type ?from ?to) (edge ?type ?from ?to)]

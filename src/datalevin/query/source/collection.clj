@@ -30,18 +30,12 @@
 
 (defn- retain! [runtime token] (rt/own! runtime #(control/release! token)))
 
-(defn- containers!
-  [runtime ^long rows ^long width]
-  (when (> rows Integer/MAX_VALUE)
-    (fail! :query-source/limit :inputs))
+(defn- row-bytes ^long [^long width] (+ 1024 192 (* 32 width)))
+
+(defn- reserve-container! [runtime ^long bytes]
   (retain!
     runtime
-    (control/reserve!
-      (:control runtime)
-      {:retained-bytes (value/add-charge
-                         1024
-                         (value/multiply-charge
-                           rows (+ 192 (* 32 width))))})))
+    (control/reserve! (:control runtime) {:retained-bytes bytes})))
 
 (defn check!
   "An owned source is usable only within its capturing invocation."
@@ -60,23 +54,24 @@
   [runtime input]
   (if (owned? input)
     (do (check! runtime input) input)
-    (let [check! #(control/check-active! (:control runtime))
-          read!  (inputs/item-reader input) closed? (atom false)
-          _      (containers! runtime 0 0)
-          rows   (FastList.)]
+    (let [check!  #(control/check-active! (:control runtime))
+          read!   (inputs/item-reader input)
+          closed? (atom false)
+          _       (reserve-container! runtime 1024)
+          rows    (FastList.)]
       (rt/own! runtime #(do (reset! closed? true) (.clear rows)))
       (loop []
         (check!)
         (when-let [[input-row] (read!)]
           (when (= (.size rows) Integer/MAX_VALUE)
             (fail! :query-source/limit :inputs))
-          (containers! runtime 1 0)
+          (reserve-container! runtime (row-bytes 0))
           (let [read-value! (inputs/item-reader input-row)
                 row
                 (loop [row []]
                   (check!)
                   (if-let [[x] (read-value!)]
-                    (do (containers! runtime 1 1)
+                    (do (reserve-container! runtime (row-bytes 1))
                         (retain! runtime (rt/charge-copy! runtime x))
                         (value/execution-value! x check!)
                         (recur (conj row (value/owned-copy x check!)))) row))]
@@ -91,7 +86,8 @@
   (let [seen (IdentityHashMap.)]
     (mapv
       (fn [entry]
-        (if (and (contains? entry :native) (not (db/db? (:native entry))))
+        (if (and (contains? entry :native)
+                 (not (db/db? (:native entry))))
           (let [input    (:native entry)
                 captured (or (.get seen input)
                              (let [source (capture! runtime input)]
@@ -105,7 +101,9 @@
   (let [^List tuples (:tuples rel)]
     (mapv
       (fn [[v index]]
-        (loop [i 0 type nil nullable? false]
+        (loop [i         0
+               type      nil
+               nullable? false]
           (check!)
           (if (= i (.size tuples))
             {:variable v :type (or type :data) :nullable? nullable?}
@@ -126,12 +124,13 @@
   ([runtime terms rows check!] (match! runtime terms rows check! nil))
   ([runtime terms rows check! {:keys [positions key-values key-equalities]}]
    (check!)
-   (let [_ (containers! runtime 1 (count terms))
-         _ (when-not (every?
-                       #(or (instance? Constant %) (instance? Variable %)
-                            (instance? Placeholder %))
-                       terms)
-             (fail! :query-source/unsupported :planning))
+   (let [_         (reserve-container! runtime (row-bytes (count terms)))
+         _
+         (when-not (every?
+                     #(or (instance? Constant %) (instance? Variable %)
+                          (instance? Placeholder %))
+                     terms)
+           (fail! :query-source/unsupported :planning))
 
          variables (vec (distinct
                           (keep #(when (instance? Variable %) (:symbol %))
@@ -159,7 +158,7 @@
                              :else                  '_))
                      (range)
                      terms)
-         emitted   (volatile! 0)
+         bytes     (row-bytes (count variables))
          rel       (pattern/lookup-pattern-coll-controlled
                      rows raw
                      {:check!         check!
@@ -169,12 +168,7 @@
                       :key-values     key-values
                       :key-equalities key-equalities
                       :invalid!       #(fail! :query-source/invalid :inputs)
-                      :admit-row!
-                      #(do
-                         (vswap! emitted (fn [n] (inc (long n))))
-                         (when (> (long @emitted) Integer/MAX_VALUE)
-                           (fail! :query-source/limit :inputs))
-                         (containers! runtime 1 (count variables)))})]
+                      :admit-row!     #(reserve-container! runtime bytes)})]
      (check!) rel)))
 
 (defn spec!

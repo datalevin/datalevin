@@ -35,18 +35,21 @@
 
 (declare normalize-pulled-entity)
 
-(defn- many-values [v] (if (and (coll? v) (not (map? v))) v [v]))
+(defn- many-values [v] (if (and (coll? v)
+                                (not (map? v))) v [v]))
 
 (defn- normalize-ref-value
   [types v]
   (if (map? v) (normalize-pulled-entity types v) v))
 
 (defn- normalize-pulled-value
-  [{:keys [ref-attrs many-attrs ref-many-rattrs component-rattrs] :as types} k v]
+  [{:keys [ref-attrs many-attrs ref-many-rattrs component-rattrs] :as types} k
+   v]
   (cond
     (nil? v) nil
 
-    (or (and (many-attrs k) (ref-attrs k))
+    (or (and (many-attrs k)
+             (ref-attrs k))
         (ref-many-rattrs k))
     (into #{} (map #(normalize-ref-value types %)) (many-values v))
 
@@ -70,12 +73,14 @@
 (defn- navize-pulled-entity
   [db-val pulled-entity]
   (let [{:keys [ref-attrs many-attrs ref-many-rattrs component-rattrs]
-         :as   types} (attr-types db-val)
+         :as   types}
+        (attr-types db-val)
         pulled-entity (normalize-pulled-entity types pulled-entity)]
     (with-meta pulled-entity
       {`cp/nav (fn [_coll k v]
                  (cond
-                   (or (and (many-attrs k) (ref-attrs k))
+                   (or (and (many-attrs k)
+                            (ref-attrs k))
                        (ref-many-rattrs k))
                    (datafy-entity-seq db-val v)
                    (component-rattrs k)

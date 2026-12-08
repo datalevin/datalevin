@@ -42,9 +42,9 @@
   [^String x]
   (let [^HashSet punctuations c/*en-punctuations-set*
         ^HashSet stop-words   c/*en-stop-words-set*
-        len                  (.length x)
-        len-1                (dec len)
-        res                  (FastList.)]
+        len                   (.length x)
+        len-1                 (dec len)
+        res                   (FastList.)]
     (loop [i     0
            pos   0
            in?   false
@@ -95,7 +95,9 @@
   (let [filters (vec token-filters)]
     (fn [rf]
       ;; Install downstream filters first so tokens retain the configured order.
-      (loop [i (dec (count filters)) rf rf english-xf nil]
+      (loop [i          (dec (count filters))
+             rf         rf
+             english-xf nil]
         (if (neg? i)
           rf
           (let [f (nth filters i)]
@@ -113,7 +115,8 @@
            token-filters []}}]
   (fn [s]
     (let [tokens     (tokenizer s)
-          filters-tx (if (and english-filters (empty? english-filters))
+          filters-tx (if (and english-filters
+                              (empty? english-filters))
                        (apply comp (map #(mapcat %) token-filters))
                        (token-filters-xf token-filters english-filters))]
       (sequence filters-tx tokens))))

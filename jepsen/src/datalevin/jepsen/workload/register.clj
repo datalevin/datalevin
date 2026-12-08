@@ -83,7 +83,7 @@
                                 (map (fn [[k v]]
                                        [(long k) (long v)]))
                                 rows)
-            values       (mapv values-by-key (range (long key-count)))]
+            values        (mapv values-by-key (range (long key-count)))]
         {:values values
          :node-diagnostics (local/node-diagnostics cluster-id logical-node)
          :ready? (and (= (long key-count) (count values))
@@ -93,8 +93,8 @@
   [cluster-id key-count]
   (let [timeout-ms (local/workload-setup-timeout-ms cluster-id
                                                     default-setup-timeout-ms)
-        deadline (+ (System/currentTimeMillis) timeout-ms)
-        expected (vec (repeat (long key-count) (long initial-value)))]
+        deadline   (+ (System/currentTimeMillis) timeout-ms)
+        expected   (vec (repeat (long key-count) (long initial-value)))]
     (loop [last-snapshot nil]
       (let [live-nodes (-> (local/cluster-state cluster-id) :live-nodes sort)
             snapshot   (into {}
@@ -118,12 +118,13 @@
             (recur snapshot))
 
           :else
-          (throw (ex-info "Timed out waiting for register seed state on live nodes"
-                          {:cluster-id cluster-id
-                           :timeout-ms timeout-ms
-                           :expected-values expected
-                           :snapshot snapshot
-                           :previous-snapshot last-snapshot})))))))
+          (throw
+            (ex-info "Timed out waiting for register seed state on live nodes"
+                     {:cluster-id cluster-id
+                      :timeout-ms timeout-ms
+                      :expected-values expected
+                      :snapshot snapshot
+                      :previous-snapshot last-snapshot})))))))
 
 (defn- ensure-registers-initialized!
   [test key-count]
@@ -161,7 +162,7 @@
 
 (defn- cas-register!
   [conn k [expected new-value]]
-  (let [expected (long expected)
+  (let [expected  (long expected)
         new-value (long new-value)
         k         (long k)]
     (if-some [[entid _] (first (d/q register-state-query @conn k))]
@@ -208,17 +209,17 @@
 
 (defn- follower-read-node
   [test]
-  (let [cluster-id  (:datalevin/cluster-id test)
-        leader      (:leader (local/wait-for-single-leader! cluster-id))
-        live-nodes  (-> (local/cluster-state cluster-id) :live-nodes sort vec)
-        followers   (->> live-nodes
-                         (remove #{leader})
-                         (filter (fn [logical-node]
-                                   (= :follower
-                                      (:ha-role
-                                       (local/node-diagnostics cluster-id
-                                                               logical-node)))))
-                         vec)]
+  (let [cluster-id (:datalevin/cluster-id test)
+        leader     (:leader (local/wait-for-single-leader! cluster-id))
+        live-nodes (-> (local/cluster-state cluster-id) :live-nodes sort vec)
+        followers  (->> live-nodes
+                        (remove #{leader})
+                        (filter (fn [logical-node]
+                                  (= :follower
+                                     (:ha-role
+                                      (local/node-diagnostics cluster-id
+                                                              logical-node)))))
+                        vec)]
     (or (when (seq followers)
           (rand-nth followers))
         leader)))
@@ -345,10 +346,10 @@
 
 (defn- build-workload
   [opts client-factory]
-  (let [key-count (long (:key-count opts 8))
-        worker-count (long (or (:concurrency opts)
-                               (count (or (seq (:nodes opts))
-                                          local/default-nodes))))
+  (let [key-count     (long (:key-count opts 8))
+        worker-count  (long (or (:concurrency opts)
+                                (count (or (seq (:nodes opts))
+                                           local/default-nodes))))
         per-key-limit (long (or (:max-writes-per-key opts) 32))]
     {:client (client-factory key-count)
      :generator (register-generator key-count worker-count per-key-limit)

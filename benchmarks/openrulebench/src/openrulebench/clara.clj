@@ -20,13 +20,13 @@
 (def ^:private seen-sg (atom #{}))
 
 (defn- insert-tc-once! [from to]
-  (let [pair [from to]
+  (let [pair      [from to]
         [old new] (swap-vals! seen-tc conj pair)]
     (when (not= old new)
       (insert-unconditional! (->TC from to)))))
 
 (defn- insert-sg-once! [x y]
-  (let [pair [x y]
+  (let [pair      [x y]
         [old new] (swap-vals! seen-sg conj pair)]
     (when (not= old new)
       (insert-unconditional! (->SG x y)))))
@@ -69,7 +69,9 @@
   (insert-sg-once! ?x ?y))
 
 (defrule sg-recursive
-  "Recursive case: nodes with same-generation par-successors are same-generation."
+  (clojure.core/str
+    "Recursive case: nodes with same-generation par-successors are "
+    "same-generation.")
   [Par (= ?x from) (= ?z to)]
   [SG (= ?z x) (= ?z1 y)]
   [Par (= ?y from) (= ?z1 to)]
@@ -90,7 +92,7 @@
   "Create a Clara session with edge facts."
   [edges]
   (reset! seen-tc #{})
-  (let [facts (mapv (fn [[from to]] (->Edge from to)) edges)
+  (let [facts   (mapv (fn [[from to]] (->Edge from to)) edges)
         session (mk-session 'openrulebench.clara :cache false)]
     (apply insert session facts)))
 
@@ -98,8 +100,8 @@
   "Create a Clara session with par/sib facts."
   [{:keys [par sib]}]
   (reset! seen-sg #{})
-  (let [facts (into (mapv (fn [[from to]] (->Par from to)) par)
-                    (map (fn [[from to]] (->Sib from to)) sib))
+  (let [facts   (into (mapv (fn [[from to]] (->Par from to)) par)
+                      (map (fn [[from to]] (->Sib from to)) sib))
         session (mk-session 'openrulebench.clara :cache false)]
     (apply insert session facts)))
 
@@ -109,7 +111,8 @@
 
 (defn run-portable-benchmark
   [{:keys [family binding spec] :as task}]
-  (when-not (and (#{:tc :sg} family) (= :ff binding))
+  (when-not (and (#{:tc :sg} family)
+                 (= :ff binding))
     (throw (ex-info "Clara supports only free/free TC and SG tasks"
                     {:task task})))
   (let [task-data (core/generate-task-data task)
@@ -136,13 +139,13 @@
 (defn run-tc-benchmark
   "Run TC benchmark on an OpenRuleBench instance. Returns result map."
   [instance-name]
-  (let [edges (data/generate-tc-instance (keyword instance-name))
+  (let [edges            (data/generate-tc-instance (keyword instance-name))
         ;; Session construction and base-fact insertion are benchmark setup.
-        session (create-tc-session edges)
-        _ (System/gc)
+        session          (create-tc-session edges)
+        _                (System/gc)
         [result time-ms] (core/time-once
                            (query (fire-rules session) get-all-tc))
-        result-count (count result)]
+        result-count     (count result)]
     {:system "clara"
      :benchmark (str "tc:" instance-name)
      :time-ms time-ms
@@ -152,13 +155,13 @@
 (defn run-sg-benchmark
   "Run SG benchmark on an OpenRuleBench instance. Returns result map."
   [instance-name]
-  (let [relations (data/generate-sg-instance (keyword instance-name))
+  (let [relations        (data/generate-sg-instance (keyword instance-name))
         ;; Match Datalevin's boundary: time rule evaluation and querying only.
-        session (create-sg-session relations)
-        _ (System/gc)
+        session          (create-sg-session relations)
+        _                (System/gc)
         [result time-ms] (core/time-once
                            (query (fire-rules session) get-all-sg))
-        result-count (count result)]
+        result-count     (count result)]
     {:system "clara"
      :benchmark (str "sg:" instance-name)
      :time-ms time-ms

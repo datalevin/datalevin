@@ -1,12 +1,15 @@
 (ns ^:no-doc datalevin.query.source.runtime
-  "Query-scoped ownership and redacted calls across the trusted source boundary."
-  (:require [datalevin.query.source :as source]
-            [datalevin.query.source.control :as control]
-            [datalevin.query.source.value :as value]
-            [datalevin.timeout :as timeout])
-  (:import [datalevin.utl QueryKey QueryKey$Budget QueryKey$Workspace]
-           [java.util UUID]
-           [java.util.concurrent.atomic AtomicReference]))
+  "Query-scoped ownership and redacted calls across the trusted source
+  boundary."
+  (:require
+   [datalevin.query.source :as source]
+   [datalevin.query.source.control :as control]
+   [datalevin.query.source.value :as value]
+   [datalevin.timeout :as timeout])
+  (:import
+   [datalevin.utl QueryKey QueryKey$Budget QueryKey$Workspace]
+   [java.util UUID]
+   [java.util.concurrent.atomic AtomicReference]))
 
 (def ^:dynamic *runtime* nil)
 (def ^:dynamic ^:private *context-control* nil)
@@ -14,14 +17,17 @@
 
 (def categories
   #{:query-source/version :query-source/unsupported :query-source/invalid
-    :query-source/unauthorized :query-source/stale-definition :query-source/snapshot-lost
+    :query-source/unauthorized :query-source/stale-definition
+    :query-source/snapshot-lost
     :query-source/limit :query-source/cancelled :query-source/provider
     :query-source/incomplete :query/timeout})
 
 (def ^:private phases
   #{:descriptor :inputs :clauses :projection :window :execution-mode :context
-    :types :native-view :native-type :native-value :equality :acquisition :session
-    :planning :open :fetch :batch :values :reserve :execution :metrics :close :syntax :explain})
+    :types :native-view :native-type :native-value :equality :acquisition
+    :session
+    :planning :open :fetch :batch :values :reserve :execution :metrics :close
+    :syntax :explain})
 
 (defn redacted-error [runtime phase error]
   ;; Only errors redacted by this invocation may retain diagnostic context.
@@ -31,17 +37,22 @@
     (let [data (ex-data error)
           error
           (ex-info "Query-source operation failed"
-             (merge {:error (cond (instance? InterruptedException error) :query-source/cancelled
+             (merge {:error (cond (instance? InterruptedException error)
+                              :query-source/cancelled
                                   (categories (:error data)) (:error data)
                                   :else :query-source/provider)
-                     :phase (if (phases phase) phase :execution) :query-id (:query-id runtime)}
+                     :phase (if (phases phase) phase :execution)
+                     :query-id (:query-id runtime)}
                     (:location runtime)
                     (when (= :query/timeout (:error data))
                       (cond-> {:type :query/timeout}
-                        (= :statement-timeout (:limit data)) (assoc :limit :statement-timeout)))
+                        (= :statement-timeout (:limit data))
+                        (assoc :limit :statement-timeout)))
                     (when (= :closed (:state data)) {:state :closed})
-                    (when (and (contains? control/default-limits (:category data))
-                               (integer? (:maximum data)) (integer? (:attempted data)))
+                    (when (and (contains? control/default-limits
+                                          (:category data))
+                               (integer? (:maximum data))
+                               (integer? (:attempted data)))
                       (select-keys data [:category :maximum :attempted]))))]
       (swap! (:redacted-errors runtime) conj error)
       error)))
@@ -63,21 +74,25 @@
   (value/diagnostic-copy identifier #(source/check-active! (:control runtime))))
 
 (defn with-context
-  "Locate failures using core query/plan context, never provider exception data."
+  "Locate failures using core query/plan context, never provider exception
+  data."
   [runtime location f]
   (when (and (contains? location :region-id)
-             (not (and (integer? (:region-id location)) (<= 0 (:region-id location) Long/MAX_VALUE))))
+             (not (and (integer? (:region-id location))
+                       (<= 0 (:region-id location) Long/MAX_VALUE))))
     (value/fail! :query-source/invalid :planning))
   (let [location (into {} (map (fn [[k v]]
                                 [k (cond (= :clause-ids k) (with-meta v nil)
                                          (symbol? v) (with-meta v nil)
                                          (coll? v) (diagnostic-copy! runtime v)
                                          :else v)]))
-                       (select-keys location [:source-symbol :region-id :clause-ids :alternative-id]))
-        runtime (update runtime :location merge location)]
+                       (select-keys location [:source-symbol :region-id
+                                              :clause-ids :alternative-id]))
+        runtime  (update runtime :location merge location)]
     (try (f runtime)
          (catch Throwable e
-           (throw (redacted-error runtime (or (:phase (ex-data e)) :execution) e))))))
+           (throw (redacted-error runtime (or (:phase (ex-data e)) :execution)
+                                  e))))))
 
 (defn invoke [runtime phase f]
   (let [result (try
@@ -89,7 +104,8 @@
                  (catch Throwable e
                    (throw (redacted-error runtime phase e))))]
     ;; A provider may successfully return a resource just as its deadline fires.
-    ;; Callers first attach ownership, then check active before the next operation.
+    ;; Callers first attach ownership, then check active before the next
+    ;; operation.
     result))
 
 (declare with-runtime-context)
@@ -111,7 +127,8 @@
   cleanup entries release their captured resource and runtime references."
   [runtime close]
   (let [cleanup (Cleanup. (AtomicReference. [runtime close]))]
-    (swap! (get *workspace-cleanups* (:cleanup runtime) (:cleanup runtime)) conj cleanup)
+    (swap! (get *workspace-cleanups* (:cleanup runtime) (:cleanup runtime)) conj
+           cleanup)
     (fn [] (cleanup))))
 
 (defn with-workspace
@@ -121,18 +138,28 @@
   owners are captured operator runtimes whose new resources belong here."
   ([runtime f] (with-workspace runtime [] f))
   ([runtime owners f]
-    (let [_ (source/check-active! (:control runtime))
-          _ (when-not (and (vector? owners)
-                           (every? #(and (identical? (:control runtime) (:control %))
-                                         (= (:query-id runtime) (:query-id %))) owners))
-              (value/fail! :query-source/invalid :execution))
-          token (source/reserve! (:control runtime) {:retained-bytes (+ 1024 (* 128 (count owners)))})
-          workspace (assoc runtime :cleanup (atom []))
+    (let [_       (source/check-active! (:control runtime))
+          _
+          (when-not (and (vector? owners)
+                         (every?
+                           #(and (identical? (:control runtime) (:control %))
+                                 (= (:query-id runtime) (:query-id %)))
+                           owners))
+            (value/fail! :query-source/invalid :execution))
+          token   (source/reserve! (:control runtime)
+                                   {:retained-bytes (+ 1024
+                                                       (* 128 (count owners)))})
+          workspace
+          (assoc runtime :cleanup (atom []))
           primary (volatile! nil)]
-      (binding [*runtime* workspace
+      (binding [*runtime*            workspace
                 *workspace-cleanups* (reduce (fn [targets owner]
-                                               (assoc targets (:cleanup owner) (:cleanup workspace)))
-                                             (assoc *workspace-cleanups* (:cleanup runtime) (:cleanup workspace)) owners)]
+                                               (assoc targets (:cleanup owner)
+                                                      (:cleanup workspace)))
+                                             (assoc *workspace-cleanups*
+                                                    (:cleanup runtime)
+                                                    (:cleanup workspace))
+                                             owners)]
         (try
           (invoke workspace :execution #(f workspace))
           (catch Throwable e (vreset! primary e) (throw e))
@@ -150,36 +177,43 @@
               (when-let [error @failure]
                 ;; A deadline first observed during cleanup precedes a close
                 ;; failure, just as it does at the outer invocation boundary.
-                (let [cancelled (try (source/check-active! (:control workspace)) nil
+                (let [cancelled (try (source/check-active! (:control workspace))
+                                  nil
                                      (catch Throwable e
-                                       (redacted-error workspace :execution e)))]
-                  (throw (if cancelled (doto ^Throwable cancelled (.addSuppressed error)) error)))))))))))
+                                       (redacted-error workspace :execution
+                                                       e)))]
+                  (throw (if cancelled (doto ^Throwable cancelled
+                                         (.addSuppressed error))
+                           error)))))))))))
 
 (defn- charge-value! [runtime x size! overhead multiplier result?]
-  (let [control (:control runtime)
-        limits (control/limits control)
-        bytes (volatile! overhead)
+  (let [control      (:control runtime)
+        limits       (control/limits control)
+        bytes        (volatile! overhead)
         check-limit! (fn [usage category charge]
                        (let [maximum (long (get limits category))
-                             used (long (get usage category))]
+                             used    (long (get usage category))]
                          (when-not (value/at-most? charge (- maximum used))
                            (value/fail! :query-source/limit :reserve
                                         {:category category :maximum maximum
-                                         :attempted (value/add-charge used charge)}))))
-        check! (fn []
-                 (source/check-active! control)
-                 ;; Custom size hooks and other owners can reserve during the
-                 ;; walk. Check current headroom before visiting another value.
-                 (let [usage (control/usage control)
-                       charge @bytes]
-                   (check-limit! usage :retained-bytes charge)
-                   (when result? (check-limit! usage :result-bytes charge))))
-        observe! (fn [increment]
-                   (when-not (zero? (long increment))
-                     (vreset! bytes (value/add-charge (long @bytes)
-                                      (if (= 1 multiplier) increment
-                                        (value/multiply-charge multiplier increment)))))
-                   (check!))]
+                                         :attempted (value/add-charge
+                                                      used charge)}))))
+        check!
+        (fn []
+          (source/check-active! control)
+          ;; Custom size hooks and other owners can reserve during the
+          ;; walk. Check current headroom before visiting another value.
+          (let [usage  (control/usage control)
+                charge @bytes]
+            (check-limit! usage :retained-bytes charge)
+            (when result? (check-limit! usage :result-bytes charge))))
+        observe!     (fn [increment]
+                       (when-not (zero? (long increment))
+                         (vreset! bytes (value/add-charge (long @bytes)
+                                          (if (= 1 multiplier) increment
+                                            (value/multiply-charge
+                                              multiplier increment)))))
+                       (check!))]
     ;; Fixed overhead and row limits can reject without visiting any values.
     (check!)
     (when result? (check-limit! (control/usage control) :result-rows 1))
@@ -187,7 +221,8 @@
     ;; Preflight does not mutate the shared ledger. A provider or nested query
     ;; can reserve concurrently; the final atomic reservation checks it again.
     (source/reserve! control (cond-> {:retained-bytes @bytes}
-                              result? (assoc :result-rows 1 :result-bytes @bytes)))))
+                              result? (assoc :result-rows 1 :result-bytes
+                                             @bytes)))))
 
 (defn charge!
   "Check size/cancellation incrementally, then reserve retained values,
@@ -202,7 +237,8 @@
   The caller releases transient envelopes once it no longer retains them."
   ([runtime x phase] (charge-metadata! runtime x phase 256))
   ([runtime x phase overhead]
-   (charge-value! runtime x #(value/metadata-charge %1 phase %2) overhead 1 false)))
+   (charge-value! runtime x #(value/metadata-charge %1 phase %2) overhead 1
+                  false)))
 
 (defn charge-batch-columns!
   "Admit returned column metadata and report its batch byte count. A custom
@@ -210,12 +246,13 @@
   must use its ordinary value walk."
   [runtime columns]
   (let [custom? (volatile! false)
-        size (volatile! nil)
-        token (charge-value! runtime columns
-                (fn [x observe!]
-                  (vreset! size (value/metadata-charge x :batch observe!
-                                  #(when (value/custom-value? %) (vreset! custom? true)))))
-                256 1 false)]
+        size    (volatile! nil)
+        token   (charge-value! runtime columns
+                  (fn [x observe!]
+                    (vreset! size (value/metadata-charge x :batch observe!
+                                    #(when (value/custom-value? %)
+                                      (vreset! custom? true)))))
+                  256 1 false)]
     [token (when-not @custom? @size)]))
 
 (defn charge-copy!
@@ -234,23 +271,27 @@
   invocations inherit this control's limits and deadline. Restore the previous
   thread budget on every exit; the caller retains cleanup ownership."
   [runtime f]
-  (let [ctl (:control runtime)
+  (let [ctl       (:control runtime)
         remaining (control/remaining-time-ms ctl)
-        local (when remaining
-                (try
-                  (Math/addExact (System/currentTimeMillis) (long remaining))
-                  (catch ArithmeticException _ Long/MAX_VALUE)))
+        local
+        (when remaining
+          (try
+            (Math/addExact (System/currentTimeMillis) (long remaining))
+            (catch ArithmeticException _ Long/MAX_VALUE)))
         deadlines (keep identity [timeout/*deadline* (:deadline runtime) local])
-        deadline (when (seq deadlines) (reduce min deadlines))
-        runtime (assoc runtime :deadline deadline)
-        previous (QueryKey/setBudget
-                   (reify QueryKey$Budget
-                     (check [_] (source/check-active! ctl))
-                     (reserve [_ bytes]
-                       (let [token (source/reserve! ctl {:retained-bytes bytes})]
-                         (reify QueryKey$Workspace
-                           (close [_] (source/release! token)))))))]
-    (binding [*runtime* runtime *context-control* ctl timeout/*deadline* deadline]
+        deadline  (when (seq deadlines) (reduce min deadlines))
+        runtime   (assoc runtime :deadline deadline)
+        previous  (QueryKey/setBudget
+                    (reify QueryKey$Budget
+                      (check [_] (source/check-active! ctl))
+                      (reserve [_ bytes]
+                        (let [token (source/reserve! ctl
+                                                     {:retained-bytes bytes})]
+                          (reify QueryKey$Workspace
+                            (close [_] (source/release! token)))))))]
+    (binding [*runtime*          runtime
+              *context-control*  ctl
+              timeout/*deadline* deadline]
       (try (f runtime) (finally (QueryKey/setBudget previous))))))
 
 (defn with-runtime [options f]
@@ -264,10 +305,12 @@
           (source/check-active! control)
           result)
         (catch Throwable e
-          (let [e (active-error runtime e)
-                error (redacted-error runtime (or (:phase (ex-data e)) :execution) e)]
+          (let [e     (active-error runtime e)
+                error (redacted-error runtime (or (:phase (ex-data e))
+                                                  :execution) e)]
             (reset! primary error)
-            (control/cancel! control (select-keys (ex-data error) [:error :phase]))
+            (control/cancel! control (select-keys (ex-data error)
+                                                  [:error :phase]))
             (throw error)))
         (finally
           (let [cleanup-error (atom nil)]
@@ -281,18 +324,24 @@
                                (try (source/check-active! control) nil
                                     (catch Throwable e
                                       (redacted-error runtime
-                                        (or (:phase (ex-data e)) :execution) e)))
+                                        (or (:phase (ex-data e)) :execution)
+                                                      e)))
                                error (if cancelled
-                                       (doto cancelled (.addSuppressed error)) error)]
+                                       (doto cancelled (.addSuppressed error))
+                                       error)]
                            ;; Cancellation can first become visible during
-                           ;; cleanup. Its category still precedes cleanup errors.
+                           ;; cleanup. Its category still precedes cleanup
+                           ;; errors.
                            (reset! cleanup-error error)
-                           (control/cancel! control (select-keys (ex-data error) [:error :phase]))))))))
+                           (control/cancel! control
+                                            (select-keys (ex-data error)
+                                                         [:error :phase]))))))))
             (reset! (:cleanup runtime) [])
             (if (or @primary @cleanup-error)
               (control/close! control)
               (try (control/complete! control)
                    (catch Throwable e
                      (reset! cleanup-error
-                             (redacted-error runtime (or (:phase (ex-data e)) :execution) e)))))
+                             (redacted-error runtime (or (:phase (ex-data e))
+                                                         :execution) e)))))
             (when @cleanup-error (throw @cleanup-error))))))))

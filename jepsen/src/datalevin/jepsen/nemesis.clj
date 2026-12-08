@@ -169,13 +169,15 @@
            follower-rejoin?
            quorum-loss?
            clock-skew?]}]
-  (let [clock-skew-failover? (and failover? clock-skew?)]
+  (let [clock-skew-failover? (and failover?
+                                  clock-skew?)]
     (concat
      (when clock-skew-failover?
        [{:type :info :f :clear-clock-skew}
         {:type :info :f :restart-node}
         {:type :info :f :stabilize-leader}])
-     (when (and failover? (not clock-skew-failover?))
+     (when (and failover?
+                (not clock-skew-failover?))
        [{:type :info :f :restart-node}])
      (when kill?
        [{:type :info :f :restart-killed-node}])
@@ -195,7 +197,8 @@
        [{:type :info :f :restart-follower}])
      (when quorum-loss?
        [{:type :info :f :restore-quorum}])
-     (when (and clock-skew? (not clock-skew-failover?))
+     (when (and clock-skew?
+                (not clock-skew-failover?))
        [{:type :info :f :clear-clock-skew}
         {:type :info :f :stabilize-leader}]))))
 
@@ -287,11 +290,11 @@
 
 (defn- restore-quorum-nodes!
   [cluster-id logical-nodes]
-  (let [logical-nodes    (->> logical-nodes distinct vec)
-        base-timeout-ms  (long (local/workload-setup-timeout-ms cluster-id))
-        deadline         (+ (System/currentTimeMillis)
-                            (* (max 1 (count logical-nodes))
-                               base-timeout-ms))]
+  (let [logical-nodes   (->> logical-nodes distinct vec)
+        base-timeout-ms (long (local/workload-setup-timeout-ms cluster-id))
+        deadline        (+ (System/currentTimeMillis)
+                           (* (max 1 (count logical-nodes))
+                              base-timeout-ms))]
     (loop [pending   logical-nodes
            restarted []
            errors    {}]
@@ -302,7 +305,8 @@
         (let [[pending* restarted* errors*]
               (reduce (fn [[pending-acc restarted-acc errors-acc] logical-node]
                         (let [outcome (try
-                                        (local/restart-node! cluster-id logical-node)
+                                        (local/restart-node!
+                                          cluster-id logical-node)
                                         {:ok? true}
                                         (catch Throwable e
                                           {:ok? false
@@ -349,7 +353,7 @@
 
 (defn- pick-nodes-to-pause
   [cluster-id paused-nodes requested-count]
-  (let [candidates (available-pause-nodes cluster-id paused-nodes)
+  (let [candidates      (available-pause-nodes cluster-id paused-nodes)
         candidate-count (count candidates)
         max-pause-count (max 0 (dec candidate-count))]
     (when (pos? max-pause-count)
@@ -389,16 +393,16 @@
 
 (defn- leader-failover-nemesis
   []
-  (let [stopped-node (atom nil)
-        killed-node (atom nil)
-        paused-nodes (atom #{})
-        rejoin-stopped-node (atom nil)
-        quorum-stopped-nodes (atom [])
-        active-clock-skew (atom nil)
-        active-partition (atom nil)
+  (let [stopped-node                (atom nil)
+        killed-node                 (atom nil)
+        paused-nodes                (atom #{})
+        rejoin-stopped-node         (atom nil)
+        quorum-stopped-nodes        (atom [])
+        active-clock-skew           (atom nil)
+        active-partition            (atom nil)
         active-asymmetric-partition (atom nil)
-        active-degraded-network (atom nil)
-        active-storage-fault (atom nil)]
+        active-degraded-network     (atom nil)
+        active-storage-fault        (atom nil)]
     (reify
       n/Reflection
       (fs [_]
@@ -458,7 +462,8 @@
               (if-let [node @killed-node]
                 (info-op op {:killed node
                              :status :already-stopped})
-                (let [{:keys [live-nodes]} (local/cluster-state cluster-id)
+                (let [{:keys [live-nodes]}
+                      (local/cluster-state cluster-id)
                       candidate (or (get-in op [:value :node])
                                     (when (seq live-nodes)
                                       (rand-nth (vec (sort live-nodes)))))]
@@ -521,7 +526,8 @@
                 (info-op op {:paused-nodes (sort @paused-nodes)
                              :status :already-paused})
                 (if-let [node (or (get-in op [:value :node])
-                                  (pick-node-to-pause cluster-id @paused-nodes))]
+                                  (pick-node-to-pause cluster-id
+                                                      @paused-nodes))]
                   (do
                     (if (some #{node}
                               (available-pause-nodes cluster-id @paused-nodes))
@@ -547,16 +553,16 @@
                 (info-op op {:paused-nodes (sort @paused-nodes)
                              :status :already-paused})
                 (let [requested-nodes (some-> (get-in op [:value :nodes]) vec)
-                      candidates (available-pause-nodes cluster-id
-                                                        @paused-nodes)
-                      nodes (or requested-nodes
-                                (pick-nodes-to-pause
-                                 cluster-id
-                                 @paused-nodes
-                                 (get-in op [:value :count])))
-                      valid-request? (and (seq nodes)
-                                          (< (count nodes) (count candidates))
-                                          (every? (set candidates) nodes))]
+                      candidates      (available-pause-nodes cluster-id
+                                                             @paused-nodes)
+                      nodes           (or requested-nodes
+                                          (pick-nodes-to-pause
+                                           cluster-id
+                                           @paused-nodes
+                                           (get-in op [:value :count])))
+                      valid-request?  (and (seq nodes)
+                                           (< (count nodes) (count candidates))
+                                           (every? (set candidates) nodes))]
                   (if (seq nodes)
                     (if valid-request?
                       (do
@@ -600,8 +606,9 @@
                 (info-op op {:partitioned leader
                              :grudge grudge
                              :status :already-partitioned})
-                (let [{:keys [leader]} (local/wait-for-authority-leader!
-                                        cluster-id)
+                (let [{:keys [leader]}
+                      (local/wait-for-authority-leader!
+                       cluster-id)
                       grudge (local/leader-partition-grudge cluster-id leader)]
                   (if (seq grudge)
                     (do
@@ -722,9 +729,10 @@
                 (info-op op {:wedged leader
                              :fault fault
                              :status :already-wedged})
-                (let [mode (keyword (or (get-in op [:value :mode]) :stall))
-                      {leader :leader} (local/wait-for-authority-leader!
-                                        cluster-id)
+                (let [mode  (keyword (or (get-in op [:value :mode]) :stall))
+                      {leader :leader}
+                      (local/wait-for-authority-leader!
+                       cluster-id)
                       fault (local/wedge-node-storage! cluster-id
                                                        leader
                                                        {:mode mode})]
@@ -753,13 +761,13 @@
               (if-let [node @rejoin-stopped-node]
                 (info-op op {:stopped node
                              :status :already-stopped})
-                (let [{:keys [leader]} (local/wait-for-single-leader!
-                                        cluster-id)
+                (let [{:keys [leader]}     (local/wait-for-single-leader!
+                                            cluster-id)
                       {:keys [live-nodes]} (local/cluster-state cluster-id)
-                      follower (->> live-nodes
-                                    sort
-                                    (remove #{leader})
-                                    first)]
+                      follower             (->> live-nodes
+                                                sort
+                                                (remove #{leader})
+                                                first)]
                   (if follower
                     (do
                       (local/stop-node! cluster-id follower)
@@ -788,22 +796,23 @@
               (if (seq @quorum-stopped-nodes)
                 (info-op op {:stopped @quorum-stopped-nodes
                              :status :already-lost})
-                (let [{:keys [nodes live-nodes]} (local/cluster-state cluster-id)
-                      total-nodes (count nodes)
-                      quorum-size (inc (quot total-nodes 2))
-                      max-live-nodes (dec quorum-size)
-                      stop-needed (max 0 (- (count live-nodes)
-                                            max-live-nodes))]
+                (let [{:keys [nodes live-nodes]} (local/cluster-state
+                                                   cluster-id)
+                      total-nodes                (count nodes)
+                      quorum-size                (inc (quot total-nodes 2))
+                      max-live-nodes             (dec quorum-size)
+                      stop-needed                (max 0 (- (count live-nodes)
+                                                           max-live-nodes))]
                   (if (zero? stop-needed)
                     (info-op op {:stopped []
                                  :status :already-lost})
                     (let [{:keys [leader]} (local/wait-for-single-leader!
                                             cluster-id)
-                          ordered-live (->> live-nodes sort vec)
-                          followers (remove #{leader} ordered-live)
-                          nodes-to-stop (vec (take stop-needed
-                                                   (concat followers
-                                                           [leader])))]
+                          ordered-live     (->> live-nodes sort vec)
+                          followers        (remove #{leader} ordered-live)
+                          nodes-to-stop    (vec (take stop-needed
+                                                      (concat followers
+                                                              [leader])))]
                       (doseq [node nodes-to-stop]
                         (local/stop-node! cluster-id node))
                       (reset! quorum-stopped-nodes nodes-to-stop)
@@ -834,23 +843,25 @@
               :inject-clock-skew
               (if @active-clock-skew
                 (info-op op (assoc @active-clock-skew
-                              :skewed-nodes (vec (keys (:skews @active-clock-skew)))
+                              :skewed-nodes
+                                   (vec (keys (:skews @active-clock-skew)))
                               :status :already-skewed))
                 (if-not (local/clock-skew-enabled? cluster-id)
                   (info-op-error op :clock-skew-not-configured)
-                  (let [{:keys [leader]} (local/wait-for-single-leader!
-                                          cluster-id)
+                  (let [{:keys [leader]}
+                        (local/wait-for-single-leader!
+                         cluster-id)
                         live-nodes (-> (local/cluster-state cluster-id)
                                        :live-nodes
                                        sort
                                        vec)
-                        budget-ms (local/clock-skew-budget-ms cluster-id)
-                        pattern (or (get-in op [:value :pattern])
-                                    (rand-nth legacy-clock-skew-patterns))
-                        plan (clock-skew-plan {:leader leader
-                                               :live-nodes live-nodes
-                                               :budget-ms budget-ms
-                                               :pattern pattern})]
+                        budget-ms  (local/clock-skew-budget-ms cluster-id)
+                        pattern    (or (get-in op [:value :pattern])
+                                       (rand-nth legacy-clock-skew-patterns))
+                        plan       (clock-skew-plan {:leader leader
+                                                     :live-nodes live-nodes
+                                                     :budget-ms budget-ms
+                                                     :pattern pattern})]
                     (doseq [[node skew-ms] (:skews plan)]
                       (local/set-node-clock-skew! cluster-id node skew-ms))
                     (reset! active-clock-skew plan)
@@ -897,22 +908,22 @@
            quorum-restore-delay-s
            clock-skew-interval-s
            clock-skew-apply-delay-s]}]
-  (let [faults (set faults)
-        failover? (contains? faults :leader-failover)
-        kill? (contains? faults :node-kill)
-        leader-pause? (contains? faults :leader-pause)
-        node-pause? (contains? faults :node-pause)
-        multi-node-pause? (contains? faults :multi-node-pause)
-        partition? (contains? faults :leader-partition)
+  (let [faults                (set faults)
+        failover?             (contains? faults :leader-failover)
+        kill?                 (contains? faults :node-kill)
+        leader-pause?         (contains? faults :leader-pause)
+        node-pause?           (contains? faults :node-pause)
+        multi-node-pause?     (contains? faults :multi-node-pause)
+        partition?            (contains? faults :leader-partition)
         asymmetric-partition? (contains? faults :asymmetric-partition)
-        degraded-network? (contains? faults :degraded-network)
-        io-stall? (contains? faults :leader-io-stall)
-        disk-full? (contains? faults :leader-disk-full)
-        follower-rejoin? (contains? faults :follower-rejoin)
-        quorum-loss? (contains? faults :quorum-loss)
-        clock-skew-patterns (active-clock-skew-patterns faults)
-        clock-skew? (seq clock-skew-patterns)
-        restart-delay (or restart-delay-s default-restart-delay-s)
+        degraded-network?     (contains? faults :degraded-network)
+        io-stall?             (contains? faults :leader-io-stall)
+        disk-full?            (contains? faults :leader-disk-full)
+        follower-rejoin?      (contains? faults :follower-rejoin)
+        quorum-loss?          (contains? faults :quorum-loss)
+        clock-skew-patterns   (active-clock-skew-patterns faults)
+        clock-skew?           (seq clock-skew-patterns)
+        restart-delay         (or restart-delay-s default-restart-delay-s)
         pause-resume-delay
         (or pause-resume-delay-s default-pause-resume-delay-s)
         partition-heal-delay
@@ -955,98 +966,99 @@
         (or clock-skew-apply-delay-s default-clock-skew-apply-delay-s)
         clock-skew-interval
         (or clock-skew-interval-s default-clock-skew-interval-s)
-        phases (concat
-                (if (and clock-skew? failover?)
-                  (clock-skew-failover-phase-ops
-                   clock-skew-patterns
-                   clock-skew-apply-delay
-                   restart-delay
-                   failover-interval)
-                  (concat
-                   (when failover?
-                     [{:type :info :f :kill-leader}
-                      (gen/sleep restart-delay)
-                      {:type :info :f :restart-node}
-                      (gen/sleep failover-interval)])
-                   (when kill?
-                     [{:type :info :f :kill-node}
-                      (gen/sleep restart-delay)
-                      {:type :info :f :restart-killed-node}
-                      (gen/sleep kill-interval)])
-                   (when leader-pause?
-                     [{:type :info :f :pause-leader}
-                      (gen/sleep pause-resume-delay)
-                      {:type :info :f :resume-node}
-                      (gen/sleep pause-interval)])
-                   (when node-pause?
-                     [{:type :info :f :pause-node}
-                      (gen/sleep pause-resume-delay)
-                      {:type :info :f :resume-nodes}
-                      (gen/sleep pause-interval)])
-                   (when multi-node-pause?
-                     [{:type :info :f :pause-nodes}
-                      (gen/sleep pause-resume-delay)
-                      {:type :info :f :resume-nodes}
-                      (gen/sleep pause-interval)])
-                   (when partition?
-                     [{:type :info :f :partition-leader}
-                      (gen/sleep partition-heal-delay)
-                      {:type :info :f :heal-partition}
-                      (gen/sleep partition-interval)])
-                   (when asymmetric-partition?
-                     [{:type :info :f :partition-asymmetric}
-                      (gen/sleep asymmetric-heal-delay)
-                      {:type :info :f :heal-asymmetric}
-                      (gen/sleep asymmetric-partition-interval)])
-                   (when degraded-network?
-                     [{:type :info :f :degrade-network}
-                      (gen/sleep degraded-network-restore-delay)
-                      {:type :info :f :restore-network}
-                      (gen/sleep degraded-network-interval)])
-                   (when io-stall?
-                     [{:type :info
-                       :f :wedge-leader-storage
-                       :value {:mode :stall}}
-                      (gen/sleep io-stall-heal-delay)
-                      {:type :info :f :heal-storage}
-                      (gen/sleep io-stall-interval)])
-                   (when disk-full?
-                     [{:type :info
-                       :f :wedge-leader-storage
-                       :value {:mode :disk-full}}
-                      (gen/sleep disk-full-heal-delay)
-                      {:type :info :f :heal-storage}
-                      (gen/sleep disk-full-interval)])
-                   (when clock-skew?
-                     (clock-skew-phase-ops
-                      clock-skew-patterns
-                      clock-skew-apply-delay
-                      clock-skew-interval))))
-                (when follower-rejoin?
-                  [{:type :info :f :stop-follower}
-                   (gen/sleep follower-rejoin-delay)
-                   {:type :info :f :restart-follower}
-                   (gen/sleep follower-rejoin-interval)])
-                (when quorum-loss?
-                  [{:type :info :f :lose-quorum}
-                   (gen/sleep quorum-restore-delay)
-                   {:type :info :f :restore-quorum}
-                   (gen/sleep quorum-loss-interval)]))
-        final-phases (final-phase-ops
-                      {:failover? failover?
-                       :kill? kill?
-                       :leader-pause? leader-pause?
-                       :node-pause? node-pause?
-                       :multi-node-pause? multi-node-pause?
-                       :partition? partition?
-                       :asymmetric-partition? asymmetric-partition?
-                       :degraded-network? degraded-network?
-                       :io-stall? io-stall?
-                       :disk-full? disk-full?
-                       :follower-rejoin? follower-rejoin?
-                       :quorum-loss? quorum-loss?
-                       :clock-skew? clock-skew?})
-        needed? (seq phases)]
+        phases                (concat
+                               (if (and clock-skew?
+                                        failover?)
+                                 (clock-skew-failover-phase-ops
+                                  clock-skew-patterns
+                                  clock-skew-apply-delay
+                                  restart-delay
+                                  failover-interval)
+                                 (concat
+                                  (when failover?
+                                    [{:type :info :f :kill-leader}
+                                     (gen/sleep restart-delay)
+                                     {:type :info :f :restart-node}
+                                     (gen/sleep failover-interval)])
+                                  (when kill?
+                                    [{:type :info :f :kill-node}
+                                     (gen/sleep restart-delay)
+                                     {:type :info :f :restart-killed-node}
+                                     (gen/sleep kill-interval)])
+                                  (when leader-pause?
+                                    [{:type :info :f :pause-leader}
+                                     (gen/sleep pause-resume-delay)
+                                     {:type :info :f :resume-node}
+                                     (gen/sleep pause-interval)])
+                                  (when node-pause?
+                                    [{:type :info :f :pause-node}
+                                     (gen/sleep pause-resume-delay)
+                                     {:type :info :f :resume-nodes}
+                                     (gen/sleep pause-interval)])
+                                  (when multi-node-pause?
+                                    [{:type :info :f :pause-nodes}
+                                     (gen/sleep pause-resume-delay)
+                                     {:type :info :f :resume-nodes}
+                                     (gen/sleep pause-interval)])
+                                  (when partition?
+                                    [{:type :info :f :partition-leader}
+                                     (gen/sleep partition-heal-delay)
+                                     {:type :info :f :heal-partition}
+                                     (gen/sleep partition-interval)])
+                                  (when asymmetric-partition?
+                                    [{:type :info :f :partition-asymmetric}
+                                     (gen/sleep asymmetric-heal-delay)
+                                     {:type :info :f :heal-asymmetric}
+                                     (gen/sleep asymmetric-partition-interval)])
+                                  (when degraded-network?
+                                    [{:type :info :f :degrade-network}
+                                     (gen/sleep degraded-network-restore-delay)
+                                     {:type :info :f :restore-network}
+                                     (gen/sleep degraded-network-interval)])
+                                  (when io-stall?
+                                    [{:type :info
+                                      :f :wedge-leader-storage
+                                      :value {:mode :stall}}
+                                     (gen/sleep io-stall-heal-delay)
+                                     {:type :info :f :heal-storage}
+                                     (gen/sleep io-stall-interval)])
+                                  (when disk-full?
+                                    [{:type :info
+                                      :f :wedge-leader-storage
+                                      :value {:mode :disk-full}}
+                                     (gen/sleep disk-full-heal-delay)
+                                     {:type :info :f :heal-storage}
+                                     (gen/sleep disk-full-interval)])
+                                  (when clock-skew?
+                                    (clock-skew-phase-ops
+                                     clock-skew-patterns
+                                     clock-skew-apply-delay
+                                     clock-skew-interval))))
+                               (when follower-rejoin?
+                                 [{:type :info :f :stop-follower}
+                                  (gen/sleep follower-rejoin-delay)
+                                  {:type :info :f :restart-follower}
+                                  (gen/sleep follower-rejoin-interval)])
+                               (when quorum-loss?
+                                 [{:type :info :f :lose-quorum}
+                                  (gen/sleep quorum-restore-delay)
+                                  {:type :info :f :restore-quorum}
+                                  (gen/sleep quorum-loss-interval)]))
+        final-phases          (final-phase-ops
+                               {:failover? failover?
+                                :kill? kill?
+                                :leader-pause? leader-pause?
+                                :node-pause? node-pause?
+                                :multi-node-pause? multi-node-pause?
+                                :partition? partition?
+                                :asymmetric-partition? asymmetric-partition?
+                                :degraded-network? degraded-network?
+                                :io-stall? io-stall?
+                                :disk-full? disk-full?
+                                :follower-rejoin? follower-rejoin?
+                                :quorum-loss? quorum-loss?
+                                :clock-skew? clock-skew?})
+        needed?               (seq phases)]
     {:generator (when needed?
                   (gen/cycle (apply gen/phases phases)))
      :final-generator (when (seq final-phases)

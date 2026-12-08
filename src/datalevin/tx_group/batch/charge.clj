@@ -96,7 +96,7 @@
   growth must still be charged before allocation."
   ^long [{:keys [declared-bytes row-capacity scratch-bytes result-capacity]
           :or {row-capacity 1 scratch-bytes 0 result-capacity 1}}]
-  (let [rows (long row-capacity)
+  (let [rows    (long row-capacity)
         payload (long declared-bytes)
         scratch (long scratch-bytes)
         results (long result-capacity)]
@@ -104,19 +104,28 @@
     (when (neg? payload) (overflow! :declared-bytes payload))
     (when (neg? scratch) (overflow! :scratch-bytes scratch))
     (when (neg? results) (overflow! :result-capacity results))
-    (let [descriptors (Math/multiplyExact encoded-row-descriptor (Math/addExact rows 1))
+    (let [descriptors
+          (Math/multiplyExact encoded-row-descriptor
+                              (Math/addExact rows 1))
           ;; Separate key/value arrays need headers and alignment even when
           ;; their payloads are empty.
-          arrays (Math/addExact payload (Math/multiplyExact 94 rows))
-          assembled (array-bytes 1 (Math/addExact payload (Math/multiplyExact 2 scratch)))
-          buffers (Math/multiplyExact buffer-wrapper
-                                     (Math/addExact 3 (Math/multiplyExact 2 rows)))
-          carriers (Math/addExact (carriers-bytes rows) (carriers-bytes results))]
+          arrays    (Math/addExact payload (Math/multiplyExact 94 rows))
+          assembled (array-bytes
+                      1 (Math/addExact payload (Math/multiplyExact 2 scratch)))
+          buffers   (Math/multiplyExact buffer-wrapper
+                                       (Math/addExact
+                                         3 (Math/multiplyExact 2 rows)))
+          carriers  (Math/addExact (carriers-bytes rows)
+                                   (carriers-bytes results))]
       (Math/addExact request-control-bundle
                      (Math/addExact descriptors
-                                    (Math/addExact arrays
-                                                   (Math/addExact assembled
-                                                                  (Math/addExact buffers carriers))))))))
+                                    (Math/addExact
+                                      arrays
+                                      (Math/addExact
+                                        assembled
+                                        (Math/addExact
+                                          buffers
+                                          carriers))))))))
 
 (defn rmw-allowance
   "Configured maximum allowance for a body-based request whose output size is
@@ -148,7 +157,8 @@
 (defn- positive-int! [what ^long n]
   (when-not (pos? n)
     (throw (ex-info "New write protocol limits must be positive integers"
-                    {:error :txlog/write-protocol-limits :limit what :value n})))
+                    {:error :txlog/write-protocol-limits :limit what
+                     :value n})))
   n)
 
 (defn resolve-limits
@@ -164,32 +174,40 @@
                  write-batch-size (:batch-limit default-limits)
                  write-batch-max-bytes (:batch-max-bytes default-limits)
                  wal-rmw-max-bytes (:rmw-allowance-bytes default-limits)}}]
-  (let [^long max-requests (positive-int! :wal-pending-max-requests
-                                          (long wal-pending-max-requests))
-        ^long byte-budget (positive-int! :wal-pending-max-bytes (long wal-pending-max-bytes))
-        ^long batch-limit (positive-int! :write-batch-size (long write-batch-size))
-        ^long batch-max-bytes (positive-int! :write-batch-max-bytes (long write-batch-max-bytes))
-        ^long waiter-limit max-requests
-        ^long rmw-max (positive-int! :wal-rmw-max-bytes (long wal-rmw-max-bytes))]
+  (let [^long max-requests    (positive-int! :wal-pending-max-requests
+                                             (long wal-pending-max-requests))
+        ^long byte-budget     (positive-int! :wal-pending-max-bytes
+                                             (long wal-pending-max-bytes))
+        ^long batch-limit     (positive-int! :write-batch-size
+                                             (long write-batch-size))
+        ^long batch-max-bytes (positive-int! :write-batch-max-bytes
+                                             (long write-batch-max-bytes))
+        ^long waiter-limit    max-requests
+        ^long rmw-max         (positive-int! :wal-rmw-max-bytes
+                                             (long wal-rmw-max-bytes))]
     (when (> batch-limit max-requests)
-      (throw (ex-info "Batch request count cannot exceed the admitted request limit"
-                      {:error :txlog/write-protocol-limits
-                       :write-batch-size batch-limit
-                       :wal-pending-max-requests max-requests})))
+      (throw
+        (ex-info "Batch request count cannot exceed the admitted request limit"
+                 {:error :txlog/write-protocol-limits
+                  :write-batch-size batch-limit
+                  :wal-pending-max-requests max-requests})))
     (let [reserved (shared-reserved batch-limit waiter-limit)]
       (when-not (< reserved byte-budget)
-        (throw (ex-info "Shared workspace does not fit the environment byte budget"
-                        {:error :txlog/write-protocol-limits
-                         :shared-reserved reserved :byte-budget byte-budget})))
+        (throw
+          (ex-info "Shared workspace does not fit the environment byte budget"
+                   {:error :txlog/write-protocol-limits
+                    :shared-reserved reserved :byte-budget byte-budget})))
       (when-not (<= min-request-allowance batch-max-bytes)
-        (throw (ex-info "Batch byte cap cannot hold one minimum request allowance"
-                        {:error :txlog/write-protocol-limits
-                         :write-batch-max-bytes batch-max-bytes})))
+        (throw
+          (ex-info "Batch byte cap cannot hold one minimum request allowance"
+                   {:error :txlog/write-protocol-limits
+                    :write-batch-max-bytes batch-max-bytes})))
       (when (> batch-max-bytes (- byte-budget reserved))
-        (throw (ex-info "Batch byte cap exceeds the remaining request-admission budget"
-                        {:error :txlog/write-protocol-limits
-                         :write-batch-max-bytes batch-max-bytes
-                         :remaining (- byte-budget reserved)})))
+        (throw (ex-info
+                 "Batch byte cap exceeds the remaining request-admission budget"
+                 {:error :txlog/write-protocol-limits
+                  :write-batch-max-bytes batch-max-bytes
+                  :remaining (- byte-budget reserved)})))
       (when-not (<= (rmw-allowance rmw-max) batch-max-bytes)
         (throw (ex-info "RMW allowance does not fit the batch byte cap"
                         {:error :txlog/write-protocol-limits

@@ -1,6 +1,7 @@
 (ns ycsb-bench.workload
   "Logical records and seeded YCSB-style request generators."
-  (:import [java.util Random]))
+  (:import
+   [java.util Random]))
 
 (set! *warn-on-reflection* true)
 
@@ -17,13 +18,17 @@
 
 (defn fnvhash64
   "YCSB Utils.fnvhash64: eight low-to-high bytes, signed long overflow, abs.
-  See https://github.com/brianfrankcooper/YCSB/blob/master/core/src/main/java/site/ycsb/Utils.java"
+  See `site.ycsb.Utils` in the YCSB source at
+  https://github.com/brianfrankcooper/YCSB."
   ^long [^long value]
-  (loop [value value, hash -3750763034362895579, i 0]
+  (loop [value value,
+         hash  -3750763034362895579,
+         i     0]
     (if (= i 8)
       (Math/abs (long hash))
       (recur (bit-shift-right value 8)
-             (unchecked-multiply (bit-xor hash (bit-and value 255)) 1099511628211)
+             (unchecked-multiply (bit-xor hash (bit-and value 255))
+                                 1099511628211)
              (inc i)))))
 
 (defn application-key
@@ -63,10 +68,14 @@
                                    zipf-alpha))))))
 
 (defn choose-operation [^Random rng mix]
-  (loop [draw (.nextInt rng 100), [[operation weight] & more] mix]
+  (loop [draw                        (.nextInt rng 100),
+         [[operation weight] & more] mix]
     (when (nil? weight)
-      (throw (ex-info "Invalid operation mix: missing weight or weights do not cover the draw"
-                      {:mix mix :remaining-draw draw})))
+      (throw
+        (ex-info (clojure.core/str
+                   "Invalid operation mix: missing weight or weights do not "
+                   "cover the draw")
+                 {:mix mix :remaining-draw draw})))
     (if (< draw (long weight))
       operation
       (recur (- draw (long weight)) more))))
@@ -89,7 +98,8 @@
   "Finite Zipf weights, exponent 0.99. Setup is outside measured phases."
   [capacity]
   (let [cdf (double-array capacity)]
-    (loop [i 0, total 0.0]
+    (loop [i     0,
+           total 0.0]
       (when (< i (long capacity))
         (let [total (+ total (/ 1.0 (Math/pow (double (inc i)) 0.99)))]
           (aset-double cdf i total)
@@ -107,18 +117,20 @@
       :zipfian
       (let [keyspace (long state)]
         (loop []
-          (let [id (rem (fnvhash64 (scrambled-rank (.nextDouble rng))) keyspace)]
+          (let [id (rem (fnvhash64 (scrambled-rank (.nextDouble rng)))
+                        keyspace)]
             (if (< -1 id n) id (recur)))))
       :latest
       (let [^doubles cdf state
-            draw (* (.nextDouble rng) (aget cdf (dec n)))
-            rank (loop [lo 0, hi (dec n)]
-                   (if (= lo hi)
-                     lo
-                     (let [mid (quot (+ lo hi) 2)]
-                       (if (< draw (aget cdf mid))
-                         (recur lo mid)
-                         (recur (inc mid) hi)))))]
+            draw         (* (.nextDouble rng) (aget cdf (dec n)))
+            rank         (loop [lo 0,
+                                hi (dec n)]
+                           (if (= lo hi)
+                             lo
+                             (let [mid (quot (+ lo hi) 2)]
+                               (if (< draw (aget cdf mid))
+                                 (recur lo mid)
+                                 (recur (inc mid) hi)))))]
         (- n 1 rank)))))
 
 (defn grow-cdf!
@@ -130,14 +142,17 @@
       current
       (locking cdf-ref
         (let [^doubles current @cdf-ref
-              n (alength current)]
+              n                (alength current)]
           (if (<= (long visible) n)
             current
-            (let [capacity (min Integer/MAX_VALUE (max (long visible) (* 2 (long n))))
+            (let [capacity (min Integer/MAX_VALUE
+                                (max (long visible) (* 2 (long n))))
                   expanded (java.util.Arrays/copyOf current (int capacity))]
-              (loop [i n, total (aget current (dec n))]
+              (loop [i     n,
+                     total (aget current (dec n))]
                 (when (< i capacity)
-                  (let [total (+ total (/ 1.0 (Math/pow (double (inc i)) 0.99)))]
+                  (let [total (+ total
+                                 (/ 1.0 (Math/pow (double (inc i)) 0.99)))]
                     (aset-double expanded i total)
                     (recur (inc i) total))))
               (reset! cdf-ref expanded))))))))
@@ -149,7 +164,10 @@
   (:next (first (swap-vals! space update :next
                             (fn [n]
                               (when (>= (long n) Integer/MAX_VALUE)
-                                (throw (ex-info "Benchmark keyspace exceeds the supported range" {})))
+                                (throw
+                                  (ex-info (clojure.core/str
+                                             "Benchmark keyspace exceeds "
+                                             "the supported range") {})))
                               (inc (long n)))))))
 
 (defn acknowledge-key!
@@ -158,7 +176,8 @@
   [space id]
   (swap! space
          (fn [{:keys [visible pending] :as state}]
-           (loop [visible visible, pending (conj pending id)]
+           (loop [visible visible,
+                  pending (conj pending id)]
              (if (contains? pending visible)
                (recur (inc visible) (disj pending visible))
                (assoc state :visible visible :pending pending))))))

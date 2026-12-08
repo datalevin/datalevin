@@ -53,7 +53,8 @@
                               (or (nil? cache)
                                   (.hasDependencyGroup
                                     cache :datalevin.db/attribute-value a)
-                                  (.hasDependencyGroup cache :datalevin.db/value-filter a)))
+                                  (.hasDependencyGroup
+                                    cache :datalevin.db/value-filter a)))
                      (LRUCache/dependencySet))))]
          (when values (.add ^java.util.Set values v))
          (recur (next datoms) (conj! eids e) (conj! attrs a)
@@ -117,23 +118,29 @@
       (boolean? v)
       (symbol? v)
       (uuid? v)
-      (and (vector? v) (every? exact-cache-value? v))))
+      (and (vector? v)
+           (every? exact-cache-value? v))))
 
 (defn- pattern-cache-dependencies
   ([e a v] (pattern-cache-dependencies e a v true))
   ([e a v exact?]
-   (let [unresolved? (unresolved-pattern? e v)
-         value-bucket? (and (not unresolved?) (nil? e) exact? (some? a)
+   (let [unresolved?   (unresolved-pattern? e v)
+         value-bucket? (and (not unresolved?)
+                            (nil? e)
+                            exact?
+                            (some? a)
                             (exact-cache-value? v))
-         deps (cond
-                unresolved? [:datalevin.db/all]
-                (some? e) [[:datalevin.db/entity e]]
-                value-bucket? [[:datalevin.db/attribute-value a v]]
-                (some? a) [[:datalevin.db/attribute a]]
-                :else [:datalevin.db/all])]
+         deps          (cond
+                         unresolved? [:datalevin.db/all]
+                         (some? e) [[:datalevin.db/entity e]]
+                         value-bucket? [[:datalevin.db/attribute-value a v]]
+                         (some? a) [[:datalevin.db/attribute a]]
+                         :else [:datalevin.db/all])]
      ;; These tokens describe precise-filter requirements, not candidates.
      ;; Entity and mutable-value buckets also need values for exact matching.
-     (if (and exact? (not unresolved?) (some? v))
+     (if (and exact?
+              (not unresolved?)
+              (some? v))
        (if (some? a)
          (if value-bucket?
            deps
@@ -146,9 +153,11 @@
   patterns bucket by attribute and value; ranges, unresolved patterns and
   mutable values stay on their coarser attribute/entity/all bucket. Exact
   invalidation still checks the key. Fixed-entity native ranges use the entity
-  index locally; remote range invalidation and broader ranges stay conservative."
+  index locally; remote range invalidation and broader ranges stay
+  conservative."
   [k]
-  (if (and (vector? k) (keyword? (first k)))
+  (if (and (vector? k)
+           (keyword? (first k)))
     (case (first k)
       (:search :search-tuples :first :count)
       (let [[_ e a v] k] (pattern-cache-dependencies e a v))
@@ -176,7 +185,8 @@
       :range-datoms
       (let [[_ index low high] k]
         (if (and (#{:eav :ave} index)
-                 (instance? Datom low) (instance? Datom high)
+                 (instance? Datom low)
+                 (instance? Datom high)
                  (= (.-e ^Datom low) (.-e ^Datom high)))
           [:datalevin.db/native-range [:datalevin.db/entity (.-e ^Datom low)]]
           [:datalevin.db/all]))
@@ -189,12 +199,14 @@
       [[:datalevin.db/attribute (get k 3)]]
 
       :eav-scan-v
-      (mapv (fn [av] [:datalevin.db/attribute (if (sequential? av) (first av) av)])
+      (mapv (fn [av] [:datalevin.db/attribute (if (sequential? av) (first av)
+                                                av)])
             (get k 3))
 
       :query-result
       (let [deps (get k 1)]
-        (if (and (map? deps) (not (:all? deps)))
+        (if (and (map? deps)
+                 (not (:all? deps)))
           (mapv (fn [a] [:datalevin.db/attribute a]) (:attrs deps))
           [:datalevin.db/all]))
 
@@ -224,7 +236,8 @@
 
 (defn tx-affects-cache-key?
   [touches k]
-  (if (and (vector? k) (keyword? (first k)))
+  (if (and (vector? k)
+           (keyword? (first k)))
     (let [{:keys [attrs]} touches
           tag             (first k)]
       (case tag

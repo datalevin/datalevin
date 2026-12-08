@@ -39,7 +39,8 @@
 ;; Entities
 
 (def ^{:arglists '([db eid])
-       :doc      "Retrieves an entity by its id from a Datalog database. Entities
+       :doc
+       "Retrieves an entity by its id from a Datalog database. Entities
   are map-like structures to navigate Datalevin database content.
 
   `db` is a Datalog database.
@@ -87,7 +88,8 @@
     - Creating an entity by id is very cheap, almost no-op
     (attributes are looked up on demand).
     - Comparing entities just compares their ids. Be careful when
-    comparing entities taken from different dbs or from different versions of the
+    comparing entities taken from different dbs or from different versions of
+    the
     same db.
     - Accessed entity attributes are cached on entity itself (except
     backward references).
@@ -106,7 +108,8 @@
   retract de/retract)
 
 (def ^{:arglists '([db eid])
-       :doc      "Given lookup ref `[unique-attr value]`, returns numberic entity id.
+       :doc
+       "Given lookup ref `[unique-attr value]`, returns numberic entity id.
 
   `db` is a Datalog database.
 
@@ -127,7 +130,8 @@ Only usable for debug output.
   Usage:
 
              (entity db 1) ; => {:db/id 1}
-             (touch (entity db 1)) ; => {:db/id 1, :dislikes [:pie], :likes [:pizza]}
+             (touch (entity db 1)) ; => {:db/id 1, :dislikes [:pie], :likes
+        [:pizza]}
              "}
   touch de/touch)
 
@@ -135,16 +139,20 @@ Only usable for debug output.
 
 (def ^{:arglists '([db pattern id opts]
                    [db pattern id])
-       :doc      "Fetches data from a Datalog database using recursive declarative
-  description. See [docs.datomic.com/on-prem/pull.html](https://docs.datomic.com/on-prem/pull.html).
+       :doc
+       "Fetches data from a Datalog database using recursive declarative
+  description. See
+  [Datomic pull reference](https://docs.datomic.com/on-prem/pull.html).
 
   Unlike [[entity]], returns plain Clojure map (not lazy).
 
   Supported opts:
 
-   `:visitor` a fn of 4 arguments, `pattern`, `e`, `a`, and `v`. It will be called for every entity/attribute pull touches, for side effect.
+   `:visitor` a fn of 4 arguments, `pattern`, `e`, `a`, and `v`. It will be
+   called for every entity/attribute pull touches, for side effect.
 
-   `(:db.pull/attr e a nil)` when pulling a normal attribute, no matter if it has value or not
+   `(:db.pull/attr e a nil)` when pulling a normal attribute, no matter if it
+   has value or not
 
    `(:db.pull/wildcard e nil nil)` when pulling every attribute on an entity
 
@@ -208,13 +216,16 @@ Only usable for debug output.
   tx-param write/tx-param)
 
 (def ^{:arglists '([db-or-connection operation])
-       :doc "Prepare an immutable local or remote write operation for composition in
-  several `prepare-tx` programs. Compatible programs share its compiled metadata.
+       :doc
+       "Prepare an immutable local or remote write operation for composition in
+  several `prepare-tx` programs. Compatible programs share its compiled
+  metadata.
   Schema/options changes refresh the operation when its program is refreshed."}
   prepare-tx-op write/prepare-tx-op)
 
 (def ^{:arglists '([connection operations] [connection operations opts])
-       :doc "Prepare a reusable local or remote Datalog transaction. Mark parameters with
+       :doc "Prepare a reusable local or remote Datalog transaction. Mark
+  parameters with
   `tx-param` and execute with a map containing each named parameter:
 
       (def update-age
@@ -254,16 +265,20 @@ Only usable for debug output.
   Prepare from the transaction's KV handle to read transaction-local changes."}
   prepare-get-value kv/prepare-get-value)
 
-(def ^{:arglists '([prepared input] [prepared view input] [prepared connection input tx-meta])
-       :doc "Execute a prepared KV read or update with a key, a prepared pull with an
+(def ^{:arglists '([prepared input] [prepared view input]
+                                    [prepared connection input tx-meta])
+       :doc
+       "Execute a prepared KV read or update with a key, a prepared pull with an
   entity ID or lookup reference, or a prepared query with an input vector.
   Equivalent to invoking the prepared object.
   The three-argument arity supplies an explicit view: pass the current local
   transaction's DB view (`@tx`) for a prepared pull or
-  the transaction KV handle (`tx`) for a prepared KV read or update. A preparation made
+  the transaction KV handle (`tx`) for a prepared KV read or update. A
+  preparation made
   outside a transaction can therefore be reused inside it without re-parsing.
   For a prepared Datalog write, input is a parameter map (or a vector of maps
-  in batch mode), and the explicit target is a local or remote connection such as `tx`.
+  in batch mode), and the explicit target is a local or remote connection such
+  as `tx`.
   The four-argument arity supplies transaction metadata for a prepared write.
   Remote reads and KV updates do not accept an explicit view.
   Prepared reads can be shared across threads; transaction-bound reads retain
@@ -288,19 +303,28 @@ Only usable for debug output.
    * `:validate-data?`, a boolean, instructing the system to validate data
  type during transaction. Default is `false`.
 
-   * `:closed-schema?`, a boolean, instructing the system to only allow entity attributes defined in the schema during transaction. Default is `false`.
+   * `:closed-schema?`, a boolean, instructing the system to only allow entity
+     attributes defined in the schema during transaction. Default is `false`.
 
    * `:auto-entity-time?`, a boolean indicating whether to maintain
  `:db/created-at` and `:db/updated-at` values for each entity. Default
  is `false`.
 
-   * `:search-domains`, an option map from domain names to search option maps of those domains, which will be passed to the corresponding full-text search engines. See [[new-search-engine]]
+   * `:search-domains`, an option map from domain names to search option maps of
+     those domains, which will be passed to the corresponding full-text search
+     engines. See [[new-search-engine]]
 
-   * `:search-opts` is the default options passed to [[fulltext]] function for the default search domains in case `:search-domains` above is not specified.
+   * `:search-opts` is the default options passed to [[fulltext]] function for
+     the default search domains in case `:search-domains` above is not
+     specified.
 
-   * `:idoc-domains`, an option map from idoc domain names to idoc option maps. Supported idoc domain options include `:indexed-paths` and `:excluded-paths`, each a collection of keyword, string, or vector path prefix selectors.
+   * `:idoc-domains`, an option map from idoc domain names to idoc option maps.
+     Supported idoc domain options include `:indexed-paths` and
+     `:excluded-paths`, each a collection of keyword, string, or vector path
+     prefix selectors.
 
-   * `:idoc-opts`, default idoc options applied to idoc domains when `:idoc-domains` does not override them.
+   * `:idoc-opts`, default idoc options applied to idoc domains when
+     `:idoc-domains` does not override them.
 
    * `:kv-opts`, options passed to the underlying KV store. See [[open-kv]]
    for LMDB flags and virtual-thread reads.
@@ -351,9 +375,12 @@ Only usable for debug output.
 
              (empty-db \"/tmp/test-empty-db\")
 
-             (empty-db \"/tmp/test-empty-db\" {:likes {:db/cardinality :db.cardinality/many}})
+             (empty-db \"/tmp/test-empty-db\" {:likes {:db/cardinality
+        :db.cardinality/many}})
 
-             (empty-db \"dtlv://datalevin:secret@example.host/mydb\" {} {:auto-entity-time? true :search-opts {:analyzer blank-space-analyzer}})"}
+             (empty-db \"dtlv://datalevin:secret@example.host/mydb\" {}
+        {:auto-entity-time? true :search-opts {:analyzer
+        blank-space-analyzer}})"}
   empty-db db/empty-db)
 
 (def ^{:arglists '([x])
@@ -367,13 +394,15 @@ Only usable for debug output.
                    [e a v tx added])
        :doc      "Low-level fn to create raw datoms in a Datalog db.
 
-             Optionally with transaction id (number) and `added` flag (`true` for addition, `false` for retraction).
+             Optionally with transaction id (number) and `added` flag (`true`
+        for addition, `false` for retraction).
 
              See also [[init-db]]."}
   datom dd/datom)
 
 (def ^{:arglists '([x])
-       :doc      "Returns `true` if the given value is a datom, `false` otherwise."}
+       :doc
+       "Returns `true` if the given value is a datom, `false` otherwise."}
   datom? dd/datom?)
 
 (def ^{:arglists '([d])
@@ -392,9 +421,13 @@ Only usable for debug output.
                    [datoms dir]
                    [datoms dir schema]
                    [datoms dir schema opts])
-       :doc      "Low-level function for creating a Datalog database quickly from a sequence of trusted datoms, useful for bulk data loading. `dir` could be a local directory path or a dtlv connection URI string. Does no validation on inputs, so `datoms` must be well-formed and match schema.
+       :doc      "Low-level function for creating a Datalog database quickly
+  from a sequence of trusted datoms, useful for bulk data loading. `dir` could
+  be a local directory path or a dtlv connection URI string. Does no validation
+  on inputs, so `datoms` must be well-formed and match schema.
 
- Composite attributes declared with `:db/tupleAttrs` are maintained automatically.
+ Composite attributes declared with `:db/tupleAttrs` are maintained
+ automatically.
  Supplied composite datoms are recomputed from their source attributes.
 
  All datom batches commit in one transaction, for both local and remote loads.
@@ -404,19 +437,31 @@ Only usable for debug output.
 
  `opts` map has keys:
 
-   * `:validate-data?`, a boolean, instructing the system to validate data type during transaction. Default is `false`.
+   * `:validate-data?`, a boolean, instructing the system to validate data type
+     during transaction. Default is `false`.
 
-   * `:closed-schema?`, a boolean, instructing the system to only allow entity attributes defined in the schema during transaction. Default is `false`.
+   * `:closed-schema?`, a boolean, instructing the system to only allow entity
+     attributes defined in the schema during transaction. Default is `false`.
 
-   * `:auto-entity-time?`, a boolean indicating whether to maintain `:db/created-at` and `:db/updated-at` values for each entity. Default is `false`.
+   * `:auto-entity-time?`, a boolean indicating whether to maintain
+     `:db/created-at` and `:db/updated-at` values for each entity. Default is
+     `false`.
 
-   * `:search-domains`, an option map from domain names to search option maps of those domains, which will be passed to the corresponding full-text search engines. See [[new-search-engine]]
+   * `:search-domains`, an option map from domain names to search option maps of
+     those domains, which will be passed to the corresponding full-text search
+     engines. See [[new-search-engine]]
 
-   * `:search-opts` is the default options passed to [[fulltext]] function for the default search domains in case `:search-domains` above is not specified.
+   * `:search-opts` is the default options passed to [[fulltext]] function for
+     the default search domains in case `:search-domains` above is not
+     specified.
 
-   * `:idoc-domains`, an option map from idoc domain names to idoc option maps. Supported idoc domain options include `:indexed-paths` and `:excluded-paths`, each a collection of keyword, string, or vector path prefix selectors.
+   * `:idoc-domains`, an option map from idoc domain names to idoc option maps.
+     Supported idoc domain options include `:indexed-paths` and
+     `:excluded-paths`, each a collection of keyword, string, or vector path
+     prefix selectors.
 
-   * `:idoc-opts`, default idoc options applied to idoc domains when `:idoc-domains` does not override them.
+   * `:idoc-opts`, default idoc options applied to idoc domains when
+     `:idoc-domains` does not override them.
 
    * `:kv-opts`, options passed to the underlying KV store. See [[open-kv]]
    for LMDB flags and virtual-thread reads.
@@ -440,13 +485,17 @@ Only usable for debug output.
   init-db db/init-db)
 
 (def ^{:arglists '([db datoms])
-       :doc      "Low-level function for filling a Datalog database quickly with a sequence of trusted datoms, useful for bulk data loading. Does no validation on inputs, so `datoms` must be well-formed and match schema.
+       :doc      "Low-level function for filling a Datalog database quickly with
+  a sequence of trusted datoms, useful for bulk data loading. Does no validation
+  on inputs, so `datoms` must be well-formed and match schema.
 
- Composite attributes declared with `:db/tupleAttrs` are maintained automatically.
+ Composite attributes declared with `:db/tupleAttrs` are maintained
+ automatically.
  Supplied composite datoms are recomputed from their source attributes.
 
  Supports local and remote databases. Outside an explicit transaction, remote
- loads commit in batches controlled by `datalevin.constants/*fill-db-batch-size*`,
+ loads commit in batches controlled by
+ `datalevin.constants/*fill-db-batch-size*`,
  preserving the server's WAL and durability settings. Earlier batches remain
  committed if a later batch fails.
 
@@ -513,19 +562,22 @@ Only usable for debug output.
 
 (def ^{:arglists '([db]
                    [db n])
-       :doc      "Get or set the index-result cache limit of a Datalog DB. Default is 512.
+       :doc
+       "Get or set the index-result cache limit of a Datalog DB. Default is 512.
    Set to 0 to bypass index-result caching, including its lookup and insertion
    locks. Pull-pattern and query-plan caches remain enabled."}
   datalog-index-cache-limit db/datalog-index-cache-limit)
 
 (def ^{:arglists '([conn])
-       :doc      "Rollback writes of the transaction from inside [[with-transaction]]."}
+       :doc
+       "Rollback writes of the transaction from inside [[with-transaction]]."}
   abort-transact db/abort-transact)
 
 (def ^:no-doc with conn/with)
 
 (def ^{:arglists '([db tx-data])
-       :doc      "Returns a transaction report without side-effects. Useful for obtaining
+       :doc
+       "Returns a transaction report without side-effects. Useful for obtaining
   the would-be db state and the would-be set of datoms."}
   tx-data->simulated-report db/tx-data->simulated-report)
 
@@ -534,7 +586,8 @@ Only usable for debug output.
 ;; Query
 
 (def ^{:arglists '([query & inputs])
-       :doc      "Executes a Datalog query, which supports [Datomic Query Format](https://docs.datomic.com/query/query-data-reference.html).
+       :doc      "Executes a Datalog query, which supports [Datomic Query
+  Format](https://docs.datomic.com/query/query-data-reference.html).
 
   Relation and collection `:find` specs support `:order-by`, followed by a
   single variable, a zero-based column index, or a vector of variables and
@@ -581,7 +634,8 @@ Only usable for debug output.
 
     `opts` is a map, with these keys:
 
-      * `:run?` indicate whether to actually run the query. Default is `false`, so only query plan is produced.
+      * `:run?` indicate whether to actually run the query. Default is `false`,
+        so only query plan is produced.
       * `:intermediate-counts?` controls collection of intermediate result sizes
         when the query is run. Default is `true`. Set it to `false` when timing
         execution without per-tuple counting overhead.
@@ -656,17 +710,23 @@ Only usable for debug output.
   * `:parsing-time` time spent parsing the query.
   * `:build-time` time spent building the query graph.
   * `:planning-time` time spent planning the query.
-  * `:prepare-time` includes all the time spent up to when the plan is generated.
+  * `:prepare-time` includes all the time spent up to when the plan is
+    generated.
   * `:execution-time` is the time between the generated plan and result return.
   * `:actual-result-size` is the number of tuples generated.
   * `:opt-cluases` includes all the clauses that the optimizer worked on.
-  * `:late-clauses` are the clauses that are ignored by the optimizer and are processed afterwards.
-  * `:query-graph` is a graph data structure parsed from the query, annotated with `:count`, i.e. estimated number of datoms matching a query clause. The optimizer builds its plan using this graph.
-  * `:plan` are grouped by data sources, then by the connected component of the query graph.
+  * `:late-clauses` are the clauses that are ignored by the optimizer and are
+    processed afterwards.
+  * `:query-graph` is a graph data structure parsed from the query, annotated
+    with `:count`, i.e. estimated number of datoms matching a query clause. The
+    optimizer builds its plan using this graph.
+  * `:plan` are grouped by data sources, then by the connected component of the
+    query graph.
       - `:steps` are the descriptions of the processing steps planned.
       - `:cost` is the accumulated estimated cost, which determines the plan.
       - `:size` is the estimated number of resulting tuples for the steps.
-      - `:actual-size` is the actual number of resulting tuples after the steps are executed.
+      - `:actual-size` is the actual number of resulting tuples after the steps
+        are executed.
     When `:run?` selects an access path, `:plan` instead describes that access
     root and reports its batches, candidate work, fragment output, residual
     subplans, and any conventional fallback. "}
@@ -679,9 +739,12 @@ Only usable for debug output.
                    [db index c1 c2]
                    [db index c1 c2 c3]
                    [db index c1 c2 c3 n])
-       :doc      "Lookup datoms in specified index of Datalog db. Returns a sequence of datoms (iterator over actual DB index) whose components (e, a, v) match passed arguments.
+       :doc      "Lookup datoms in specified index of Datalog db. Returns a
+  sequence of datoms (iterator over actual DB index) whose components (e, a, v)
+  match passed arguments.
 
-   Datoms are sorted in index sort order. Possible `index` values are: `:eav` or `:ave`.
+   Datoms are sorted in index sort order. Possible `index` values are: `:eav` or
+   `:ave`.
 
    `n` is the number of datoms desired.
 
@@ -701,11 +764,13 @@ Only usable for debug output.
        ; => (#datalevin/Datom [1 :likes \"fries\"]
        ;     #datalevin/Datom [1 :likes \"pizza\"])
 
-       ; find all datoms for entity id == 1, attribute == :likes and value == \"pizza\"
+       ; find all datoms for entity id == 1, attribute == :likes and value ==
+       \"pizza\"
        (datoms db :eav 1 :likes \"pizza\")
        ; => (#datalevin/Datom [1 :likes \"pizza\"])
 
-       ; find all datoms that have attribute == `:likes` and value == `\"pizza\"` (any entity id)
+       ; find all datoms that have attribute == `:likes` and value ==
+       `\"pizza\"` (any entity id)
        (datoms db :ave :likes \"pizza\")
        ; => (#datalevin/Datom [1 :likes \"pizza\"]
        ;     #datalevin/Datom [2 :likes \"pizza\"])
@@ -729,7 +794,11 @@ Only usable for debug output.
   datoms db/-datoms)
 
 (def ^{:arglists '([db e a v])
-       :doc      "Datom lookup in Datalog db. Returns a sequence of datoms matching the passed e, a, v components. When any of the components is `nil`, it is considered a wildcard. This function chooses the most efficient index to look up the datoms. The order of the returned datoms depends on the index chosen.
+       :doc      "Datom lookup in Datalog db. Returns a sequence of datoms
+  matching the passed e, a, v components. When any of the components is `nil`,
+  it is considered a wildcard. This function chooses the most efficient index to
+  look up the datoms. The order of the returned datoms depends on the index
+  chosen.
 
    Usage:
 
@@ -747,18 +816,23 @@ Only usable for debug output.
        ; => (#datalevin/Datom [1 :likes \"fries\"]
        ;     #datalevin/Datom [1 :likes \"pizza\"])
 
-       ; find all datoms for entity id == 1, attribute == :likes and value == \"pizza\"
+       ; find all datoms for entity id == 1, attribute == :likes and value ==
+       \"pizza\"
        (search-datoms db 1 :likes \"pizza\")
        ; => (#datalevin/Datom [1 :likes \"pizza\"])
 
-       ; find all datoms that have attribute == `:likes` and value == `\"pizza\"` (any entity id)
+       ; find all datoms that have attribute == `:likes` and value ==
+       `\"pizza\"` (any entity id)
        (search-datoms db nil :likes \"pizza\")
        ; => (#datalevin/Datom [1 :likes \"pizza\"]
        ;     #datalevin/Datom [2 :likes \"pizza\"]) "}
   search-datoms db/search-datoms)
 
 (def ^{:arglists '([db e a v])
-       :doc      "Count datoms in Datalog db that match the passed e, a, v components. When any of the components is `nil`, it is considered a wildcard. This function is more efficient than calling `count` on `search-datoms` results.
+       :doc      "Count datoms in Datalog db that match the passed e, a, v
+  components. When any of the components is `nil`, it is considered a wildcard.
+  This function is more efficient than calling `count` on `search-datoms`
+  results.
 
    Usage:
 
@@ -770,17 +844,20 @@ Only usable for debug output.
        (count-datoms db 1 :likes nil)
        ; => 4
 
-       ; count datoms for entity id == 1, attribute == :likes and value == \"pizza\"
+       ; count datoms for entity id == 1, attribute == :likes and value ==
+       \"pizza\"
        (count-datoms db 1 :likes \"pizza\")
        ; => 2
 
-       ; count datoms that have attribute == `:likes` and value == `\"pizza\"` (any entity id)
+       ; count datoms that have attribute == `:likes` and value == `\"pizza\"`
+       (any entity id)
        (count-datoms db nil :likes \"pizza\")
        ; => 10 "}
   count-datoms db/count-datoms)
 
 (def ^{:arglists '([db a])
-       :doc      "Count the number of unique values of an attribute in a Datalog db."}
+       :doc
+       "Count the number of unique values of an attribute in a Datalog db."}
   cardinality db/-cardinality)
 
 (def ^{:arglists '([db])
@@ -789,8 +866,10 @@ Only usable for debug output.
 
 (def ^{:arglists '([db]
                    [db attr])
-       :doc      "Collect statistics for an attribute `attr` that are helpful for Datalog query planner.
-  When `attr` is not given, collect statistics for all attributes. Return `:done`.
+       :doc      "Collect statistics for an attribute `attr` that are helpful
+  for Datalog query planner.
+  When `attr` is not given, collect statistics for all attributes. Return
+  `:done`.
 
   Datalevin runs this function in the background periodically. "}
   analyze db/analyze)
@@ -800,9 +879,11 @@ Only usable for debug output.
                    [db index c1 c2]
                    [db index c1 c2 c3]
                    [db index c1 c2 c3 n])
-       :doc      "Similar to [[datoms]], but will return datoms starting from specified components.
+       :doc      "Similar to [[datoms]], but will return datoms starting from
+  specified components.
 
-   If no datom matches passed arguments exactly, iterator will start from first datom that could be considered “greater” in index order.
+   If no datom matches passed arguments exactly, iterator will start from first
+   datom that could be considered “greater” in index order.
 
    If `n` is specified, only up to `n` datoms will be returned.
 
@@ -825,7 +906,8 @@ Only usable for debug output.
        ;     #datalevin/Datom [2 :likes \"pie\"]
        ;     #datalevin/Datom [2 :likes \"pizza\"])
 
-       ; no datom [2 :likes \"fish\"], so starts with one immediately following such in index
+       ; no datom [2 :likes \"fish\"], so starts with one immediately following
+       such in index
        (seek-datoms db :eav 2 :likes \"fish\")
        ; => (#datalevin/Datom [2 :likes \"pie\"]
        ;     #datalevin/Datom [2 :likes \"pizza\"])"}
@@ -845,7 +927,8 @@ Only usable for debug output.
   fulltext-datoms dbq/fulltext-datoms)
 
 (def ^{:arglists '([db attr start end])
-       :doc      "Returns part of `:ave` index between `[_ attr start]` and `[_ attr end]` in AVE sort order.
+       :doc      "Returns part of `:ave` index between `[_ attr start]` and `[_
+  attr end]` in AVE sort order.
 
    Same properties as [[datoms]].
 
@@ -871,36 +954,51 @@ Only usable for debug output.
 
 ;; Conn
 (def ^{:arglists '([conn])
-       :doc      "Returns `true` if this is an open connection to a local Datalog db, `false`
+       :doc      "Returns `true` if this is an open connection to a local
+  Datalog db, `false`
   otherwise."}
   conn? conn/conn?)
 
 (def ^{:arglists '([db])
-       :doc      "Creates a mutable reference to a given Datalog database. See [[create-conn]]."}
+       :doc      "Creates a mutable reference to a given Datalog database. See
+  [[create-conn]]."}
   conn-from-db conn/conn-from-db)
 
 (def ^{:arglists '([datoms]
                    [datoms dir]
                    [datoms dir schema]
                    [datoms dir schema opts])
-       :doc      "Create a mutable reference to a Datalog database with the given datoms added to it.
+       :doc      "Create a mutable reference to a Datalog database with the
+  given datoms added to it.
   `dir` could be a local directory path or a dtlv connection URI string.
 
   `opts` map has keys:
 
-   * `:validate-data?`, a boolean, instructing the system to validate data type during transaction. Default is `false`.
+   * `:validate-data?`, a boolean, instructing the system to validate data type
+     during transaction. Default is `false`.
 
-   * `:closed-schema?`, a boolean, instructing the system to only allow entity attributes defined in the schema during transaction. Default is `false`.
+   * `:closed-schema?`, a boolean, instructing the system to only allow entity
+     attributes defined in the schema during transaction. Default is `false`.
 
-   * `:auto-entity-time?`, a boolean indicating whether to maintain `:db/created-at` and `:db/updated-at` values for each entity. Default is `false`.
+   * `:auto-entity-time?`, a boolean indicating whether to maintain
+     `:db/created-at` and `:db/updated-at` values for each entity. Default is
+     `false`.
 
-   * `:search-domains`, an option map from domain names to search option maps of those domains, which will be passed to the corresponding full-text search engines. See [[new-search-engine]]
+   * `:search-domains`, an option map from domain names to search option maps of
+     those domains, which will be passed to the corresponding full-text search
+     engines. See [[new-search-engine]]
 
-   * `:search-opts` is the default options passed to [[fulltext]] function for the default search domains in case `:search-domains` above is not specified.
+   * `:search-opts` is the default options passed to [[fulltext]] function for
+     the default search domains in case `:search-domains` above is not
+     specified.
 
-   * `:idoc-domains`, an option map from idoc domain names to idoc option maps. Supported idoc domain options include `:indexed-paths` and `:excluded-paths`, each a collection of keyword, string, or vector path prefix selectors.
+   * `:idoc-domains`, an option map from idoc domain names to idoc option maps.
+     Supported idoc domain options include `:indexed-paths` and
+     `:excluded-paths`, each a collection of keyword, string, or vector path
+     prefix selectors.
 
-   * `:idoc-opts`, default idoc options applied to idoc domains when `:idoc-domains` does not override them.
+   * `:idoc-opts`, default idoc options applied to idoc domains when
+     `:idoc-domains` does not override them.
 
    * `:kv-opts`, an option map that will be passed to the underlying kV store
 
@@ -926,7 +1024,8 @@ Only usable for debug output.
                    [dir]
                    [dir schema]
                    [dir schema opts])
-       :doc      "Creates a mutable reference (a “connection”) to a Datalog database at the given
+       :doc      "Creates a mutable reference (a “connection”) to a Datalog
+  database at the given
   location and opens the database. Creates the database if it doesn't
   exist yet. Update the schema if one is given. Return the connection.
 
@@ -934,19 +1033,31 @@ Only usable for debug output.
 
   `opts` map may have keys:
 
-   * `:validate-data?`, a boolean, instructing the system to validate data type during transaction. Default is `false`.
+   * `:validate-data?`, a boolean, instructing the system to validate data type
+     during transaction. Default is `false`.
 
-   * `:closed-schema?`, a boolean, instructing the system to only allow entity attributes defined in the schema during transaction. Default is `false`.
+   * `:closed-schema?`, a boolean, instructing the system to only allow entity
+     attributes defined in the schema during transaction. Default is `false`.
 
-   * `:auto-entity-time?`, a boolean indicating whether to maintain `:db/created-at` and `:db/updated-at` values for each entity. Default is `false`.
+   * `:auto-entity-time?`, a boolean indicating whether to maintain
+     `:db/created-at` and `:db/updated-at` values for each entity. Default is
+     `false`.
 
-   * `:search-domains`, an option map from domain names to search option maps of those domains, which will be passed to the corresponding full-text search engines. [[new-search-engine]]
+   * `:search-domains`, an option map from domain names to search option maps of
+     those domains, which will be passed to the corresponding full-text search
+     engines. [[new-search-engine]]
 
-   * `:search-opts` is the default options passed to [[fulltext]] function for the default search domains in case `:search-domains` above is not specified.
+   * `:search-opts` is the default options passed to [[fulltext]] function for
+     the default search domains in case `:search-domains` above is not
+     specified.
 
-   * `:idoc-domains`, an option map from idoc domain names to idoc option maps. Supported idoc domain options include `:indexed-paths` and `:excluded-paths`, each a collection of keyword, string, or vector path prefix selectors.
+   * `:idoc-domains`, an option map from idoc domain names to idoc option maps.
+     Supported idoc domain options include `:indexed-paths` and
+     `:excluded-paths`, each a collection of keyword, string, or vector path
+     prefix selectors.
 
-   * `:idoc-opts`, default idoc options applied to idoc domains when `:idoc-domains` does not override them.
+   * `:idoc-opts`, default idoc options applied to idoc domains when
+     `:idoc-domains` does not override them.
 
    * `:kv-opts`, an option map that will be passed to the underlying kV store
 
@@ -969,7 +1080,8 @@ Only usable for debug output.
  `:relaxed` mode. Default comes from
  `datalevin.constants/*wal-group-commit-ms*`.
 
-   * `:client-opts` is the option map passed to the client if `dir` is a remote URI string.
+   * `:client-opts` is the option map passed to the client if `dir` is a remote
+     URI string.
 
    * `:ha-mode`, when set to `:consensus-lease`, enables consensus-lease HA
    behavior (server/replica workflows).
@@ -1036,7 +1148,8 @@ Only usable for debug output.
   Application should hold on to the same connection rather than opening
   multiple connections to the same database in the same process.
 
-  Connections are lightweight in-memory structures (atoms). To access underlying DB, call [[db]] on it.
+  Connections are lightweight in-memory structures (atoms). To access underlying
+  DB, call [[db]] on it.
 
   See also [[transact!]], [[db]], [[close]], [[get-conn]], and [[open-kv]].
 
@@ -1048,9 +1161,11 @@ Only usable for debug output.
 
              (create-conn \"/tmp/test-create-conn\")
 
-             (create-conn \"/tmp/test-create-conn\" {:likes {:db/cardinality :db.cardinality/many}})
+             (create-conn \"/tmp/test-create-conn\" {:likes {:db/cardinality
+        :db.cardinality/many}})
 
-             (create-conn \"dtlv://datalevin:secret@example.host/mydb\" {} {:auto-entity-time? true})"}
+             (create-conn \"dtlv://datalevin:secret@example.host/mydb\" {}
+        {:auto-entity-time? true})"}
   create-conn conn/create-conn)
 
 (def ^{:arglists '([conn])
@@ -1058,12 +1173,14 @@ Only usable for debug output.
   close conn/close)
 
 (def ^{:arglists '([conn])
-       :doc      "Return true when the underlying Datalog DB is closed or when `conn` is nil or contains nil"}
+       :doc      "Return true when the underlying Datalog DB is closed or when
+  `conn` is nil or contains nil"}
   closed? conn/closed?)
 
 (def ^{:arglists '([conn tx-data]
                    [conn tx-data tx-meta])
-       :doc      "Synchronously applies transaction to the underlying Datalog database of a
+       :doc      "Synchronously applies transaction to the underlying Datalog
+  database of a
   connection.
 
   Standalone remote calls execute and commit on the server, including reads in
@@ -1080,8 +1197,10 @@ Only usable for debug output.
 
        { :db-before ...
          :db-after  ...
-         :tx-data   [...]     ; plain datoms that were added/retracted from db-before
-         :tempids   {...}     ; map of tempid from tx-data => assigned entid in db-after
+         :tx-data   [...]     ; plain datoms that were added/retracted from
+        db-before
+         :tempids   {...}     ; map of tempid from tx-data => assigned entid in
+        db-after
          :tx-meta   tx-meta } ; the exact value you passed as `tx-meta`
 
   Note! `conn` will be updated in-place and is not returned from [[transact!]].
@@ -1107,7 +1226,8 @@ Only usable for debug output.
       ; that will be replaced with Datalevin to a next unused eid)
       (transact! conn [[:db/add -1 :name \"Ivan\"]])
 
-      ; check assigned id (here `*1` is a result returned from previous `transact!` call)
+      ; check assigned id (here `*1` is a result returned from previous
+      `transact!` call)
       (def report *1)
       (:tempids report) ; => {-1 296}
 
@@ -1141,7 +1261,8 @@ Only usable for debug output.
                         :name   \"Oleg\"
                         :likes  [\"fish\"]}])
 
-      ; ref attributes can be specified as nested map, that will create nested entity as well
+      ; ref attributes can be specified as nested map, that will create nested
+      entity as well
       (transact! conn [{:db/id  -1
                         :name   \"Oleg\"
                         :friend {:db/id -2
@@ -1165,7 +1286,8 @@ Only usable for debug output.
 
   Accepts the same transaction data and optional metadata as [[transact!]],
   with the same validation, uniqueness checks, and durability policy. Updates
-  `conn` in place. Errors throw. Use [[transact!]] when you need datoms or tempids.
+  `conn` in place. Errors throw. Use [[transact!]] when you need datoms or
+  tempids.
 
   Standalone remote calls without transaction listeners persist and return only
   an acknowledgement and DB metadata for retry replay, then clear the client's
@@ -1181,23 +1303,29 @@ Only usable for debug output.
 
 (def ^{:arglists '([conn db]
                    [conn db tx-meta])
-       :doc      "Forces underlying `conn` value to become a Datalog `db`. Will generate a tx-report that will remove everything from old value and insert everything from the new one."}
+       :doc      "Forces underlying `conn` value to become a Datalog `db`. Will
+  generate a tx-report that will remove everything from old value and insert
+  everything from the new one."}
   reset-conn! conn/reset-conn!)
 
 (def ^{:arglists '([conn callback]
                    [conn key callback])
-       :doc      "Listen for changes on the given connection to a Datalog db. Whenever a transaction is applied
-  to the database via [[transact!]] or [[transact-ack!]], the callback is called with the transaction
+       :doc      "Listen for changes on the given connection to a Datalog db.
+  Whenever a transaction is applied
+  to the database via [[transact!]] or [[transact-ack!]], the callback is called
+  with the transaction
   report. `key` is any opaque unique value.
 
   Idempotent. Calling [[listen!]] with the same key twice will override old
   callback with the new value.
 
-   Returns the key under which this listener is registered. See also [[unlisten!]]."}
+   Returns the key under which this listener is registered. See also
+   [[unlisten!]]."}
   listen! conn/listen!)
 
 (def ^{:arglists '([conn key])
-       :doc      "Removes registered listener from connection. See also [[listen!]]."}
+       :doc
+       "Removes registered listener from connection. See also [[listen!]]."}
   unlisten! conn/unlisten!)
 
 (def ^{:arglists '([conn callback] [conn key callback])
@@ -1225,7 +1353,10 @@ Only usable for debug output.
   unlisten-db! conn/unlisten-db!)
 
 (def ^{:arglists '([conn])
-       :doc      "Returns the underlying Datalog database object from a connection. Note that Datalevin does not have \"db as a value\" feature, the returned object is NOT a database value, but a reference to the database object. "}
+       :doc      "Returns the underlying Datalog database object from a
+  connection. Note that Datalevin does not have \"db as a value\" feature, the
+  returned object is NOT a database value, but a reference to the database
+  object. "}
   db conn/db)
 
 (def ^{:arglists '([conn])
@@ -1237,7 +1368,8 @@ Only usable for debug output.
   schema conn/schema)
 
 (def ^{:arglists '([conn])
-       :doc "Return {:schema schema-map :revision token} from one coherent storage
+       :doc
+       "Return {:schema schema-map :revision token} from one coherent storage
   snapshot. The nonnegative revision changes on schema mutations, independently
   of ordinary data writes. Pass it to [[update-schema-if-revision]]."}
   schema-snapshot conn/schema-snapshot)
@@ -1255,18 +1387,22 @@ Only usable for debug output.
   update-schema-if-revision conn/update-schema-if-revision)
 
 (def ^{:arglists '([conn])
-       :doc      "Return async secondary index job status for a local Datalog connection."}
+       :doc
+       "Return async secondary index job status for a local Datalog
+  connection."}
   secondary-index-status conn/secondary-index-status)
 
 (def ^{:arglists '([conn] [conn opts])
-       :doc      "Process pending async secondary index jobs for a local Datalog connection.
+       :doc      "Process pending async secondary index jobs for a local Datalog
+  connection.
 
   `opts` may include `:max-jobs` to bound the number of jobs processed and
   `:retry-failed?` to retry failed jobs."}
   process-secondary-index-jobs! conn/process-secondary-index-jobs!)
 
 (def ^{:arglists '([conn] [conn opts])
-       :doc      "Wait until async secondary index jobs through a target tx are complete.
+       :doc
+       "Wait until async secondary index jobs through a target tx are complete.
 
   `opts` may include `:tx`, `:timeout-ms`, `:poll-ms`, `:type`, `:domain`,
   `:process?`, `:max-jobs`, and `:retry-failed?`."}
@@ -1278,7 +1414,8 @@ Only usable for debug output.
        :doc      "Update the schema of an open connection to a Datalog db.
 
   * `schema-update` is a map from attribute keywords to property patches.
-  New `:db.type/idoc` and `:db.type/vec` attributes default to `:db/noindex true`
+  New `:db.type/idoc` and `:db.type/vec` attributes default to `:db/noindex
+  true`
   unless unique or explicitly declared with `:db/noindex false`. The default is
   stored in the schema; existing attributes keep their indexing policy.
   `:db/noindex true` omits an attribute from AVE while retaining entity/pull
@@ -1287,7 +1424,8 @@ Only usable for debug output.
   directly requires an empty attribute.
   Properties omitted from an existing attribute are preserved. Set a property
   to `:db/retract` to remove it explicitly. For native attributes, the internal
-  `:db/aid` property is ignored when supplied and cannot be changed by an update.
+  `:db/aid` property is ignored when supplied and cannot be changed by an
+  update.
 
   Metadata-only definitions use `:datalevin/definition-kind` with a keyword
   value and exactly one owner-namespaced `definition` key containing a map.
@@ -1295,7 +1433,8 @@ Only usable for debug output.
   preserves unknown kinds without loading their owner; owners validate and
   interpret payloads. Native attributes cannot become definitions in place.
 
-  * `del-attrs` is a set of attributes to be removed from the schema, if there is
+  * `del-attrs` is a set of attributes to be removed from the schema, if there
+    is
   no datoms associated with them, otherwise an exception will be thrown.
   Deleting an attribute that is already absent is a no-op.
 
@@ -1320,7 +1459,8 @@ Only usable for debug output.
   update-schema conn/update-schema)
 
 (def ^{:arglists '([conn attr])
-       :doc "Enable AVE indexing for an attribute declared with `:db/noindex true`.
+       :doc
+       "Enable AVE indexing for an attribute declared with `:db/noindex true`.
   Atomically backfill existing values and remove `:db/noindex` from its schema.
   Subsequent writes maintain AVE normally. Return the updated schema.
   Already indexed attributes are unchanged; unknown attributes throw.
@@ -1329,7 +1469,11 @@ Only usable for debug output.
   index-attr conn/index-attr)
 
 (def ^{:arglists '([dir] [dir schema] [dir schema opts])
-       :doc      "Obtain an open connection to a Datalog database. `dir` could be a local directory path or a dtlv connection URI string. Create the database if it does not exist. Reuse the same connection if a connection to the same database already exists. Open the database if it is closed. Return the connection.
+       :doc      "Obtain an open connection to a Datalog database. `dir` could
+  be a local directory path or a dtlv connection URI string. Create the database
+  if it does not exist. Reuse the same connection if a connection to the same
+  database already exists. Open the database if it is closed. Return the
+  connection.
 
   `opts` accepts the same WAL settings as [[create-conn]], including `:wal?`
   and `:wal-durability-profile`, plus consensus-lease HA options such as
@@ -1341,7 +1485,8 @@ Only usable for debug output.
 (def ^{:arglists '([conn tx-data]
                    [conn tx-data tx-meta]
                    [conn tx-data tx-meta callback])
-       :doc      "Datalog transaction that returns a future immediately. The future will
+       :doc
+       "Datalog transaction that returns a future immediately. The future will
   eventually contain the transaction report when this asynchronous transaction
   successfully commits, otherwise, an exception will be thrown when the future
   is deref'ed.
@@ -1369,7 +1514,8 @@ Only usable for debug output.
   transact-async conn/transact-async)
 
 (def ^{:arglists '([conn tx-data] [conn tx-data tx-meta])
-       :doc      "Datalog transaction that returns an already realized future that contains
+       :doc      "Datalog transaction that returns an already realized future
+  that contains
   the transaction report when the transaction succeeds, otherwise an exception
   will be thrown.
 
@@ -1384,16 +1530,20 @@ Only usable for debug output.
 
 (def ^{:arglists '([part]
                    [part x])
-       :doc      "allocates and returns an unique temporary id (a negative integer). ignores `part`. returns `x` if it is specified.
+       :doc      "allocates and returns an unique temporary id (a negative
+  integer). ignores `part`. returns `x` if it is specified.
 
-   exists for datomic api compatibility. prefer using negative integers directly if possible."}
+   exists for datomic api compatibility. prefer using negative integers
+   directly if possible."}
   tempid u/tempid)
 
 (def ^{:arglists '([_db
                     tempids tempid])
-       :doc      "Does a lookup in tempids map, returning an entity id that tempid was resolved to.
+       :doc      "Does a lookup in tempids map, returning an entity id that
+  tempid was resolved to.
 
-   Exists for Datomic API compatibility. Prefer using map lookup directly if possible."}
+   Exists for Datomic API compatibility. Prefer using map lookup directly if
+   possible."}
   resolve-tempid u/resolve-tempid)
 
 (def ^{:arglists '([]
@@ -1402,7 +1552,8 @@ Only usable for debug output.
   squuid u/squuid)
 
 (def ^{:arglists '([uuid])
-       :doc      "Returns time that was used in [[squuid]] call, in milliseconds,
+       :doc
+       "Returns time that was used in [[squuid]] call, in milliseconds,
   rounded to the closest second."}
   squuid-time-millis u/squuid-time-millis)
 
@@ -1511,7 +1662,8 @@ Only usable for debug output.
   Therefore, a LMDB connection should be managed as a stateful resource.
   Multiple connections to the same DB in the same process are not recommended.
   The recommendation is to use a mutable state management library, for
-  example, in Clojure, use [component](https://github.com/stuartsierra/component),
+  example, in Clojure, use
+  [component](https://github.com/stuartsierra/component),
   [mount](https://github.com/tolitius/mount),
   [integrant](https://github.com/weavejester/integrant), or something similar
   to hold on to and manage the connection. "}
@@ -1587,36 +1739,49 @@ Only usable for debug output.
 
 (def ^{:arglists '([db dbi-name]
                    [db dbi-name opts])
-       :doc      "Open a named DBI (i.e. sub-db) in the key-value store. `opts` is an option map that may have the following keys:
+       :doc      "Open a named DBI (i.e. sub-db) in the key-value store. `opts`
+  is an option map that may have the following keys:
 
-      * `:validate-data?`, a boolean, instructing the system to validate data type during transaction. Default is `false`.
+      * `:validate-data?`, a boolean, instructing the system to validate data
+        type during transaction. Default is `false`.
 
       * `:key-type` names a registered custom type for ordered keys. The default
-        `:data` operation type selects this declaration; explicit types must agree.
+        `:data` operation type selects this declaration; explicit types must
+        agree.
         It is persisted and cannot be changed on an existing DBI.
 
       * `:value-type` names a registered custom type for ordered duplicate items
         in a list/dupsort DBI. It can be combined with a custom `:key-type`.
 
-      * `:closed-schema?`, a boolean, instructing the system to only allow entity attributes defined in the schema during transaction. Default is `false`.
+      * `:closed-schema?`, a boolean, instructing the system to only allow
+        entity attributes defined in the schema during transaction. Default is
+        `false`.
 
-      * `:key-size` is the max size of the key in bytes, cannot be greater than 511, default is 511.
+      * `:key-size` is the max size of the key in bytes, cannot be greater than
+        511, default is 511.
 
-      * `:val-size` is the default size of the value in bytes, Datalevin will automatically increase the size if a larger value is transacted.
+      * `:val-size` is the default size of the value in bytes, Datalevin will
+        automatically increase the size if a larger value is transacted.
 
-      * `:flags` is a set of LMDB Dbi flag keywords, may include `:reversekey`, `:dupsort`, `integerkey`, `dupfixed`, `integerdup`, `reversedup`, or `create`, default is `#{:create}`, see [LMDB documentation](http://www.lmdb.tech/doc/group__mdb__dbi__open.html)."}
+      * `:flags` is a set of LMDB Dbi flag keywords, may include `:reversekey`,
+        `:dupsort`, `integerkey`, `dupfixed`, `integerdup`, `reversedup`, or
+        `create`, default is `#{:create}`, see [LMDB
+        documentation](http://www.lmdb.tech/doc/group__mdb__dbi__open.html)."}
   open-dbi i/open-dbi)
 
 (def ^{:arglists '([db dbi-name])
-       :doc      "Clear data in the DBI (i.e sub-database) of the key-value store, but leave it open"}
+       :doc      "Clear data in the DBI (i.e sub-database) of the key-value
+  store, but leave it open"}
   clear-dbi i/clear-dbi)
 
 (def ^{:arglists '([conn])
-       :doc      "Close the Datalog database, then clear all data, including schema."}
+       :doc
+       "Close the Datalog database, then clear all data, including schema."}
   clear conn/clear)
 
 (def ^{:arglists '([db dbi-name])
-       :doc      "Clear data in the DBI (i.e. sub-database) of the key-value store, then delete it"}
+       :doc      "Clear data in the DBI (i.e. sub-database) of the key-value
+  store, then delete it"}
   drop-dbi i/drop-dbi)
 
 (def ^{:arglists '([db])
@@ -1625,13 +1790,15 @@ Only usable for debug output.
 
 (def ^{:arglists '([db dest]
                    [db dest compact?])
-       :doc      "Copy a Datalog or a key-value database to a destination directory path,
+       :doc
+       "Copy a Datalog or a key-value database to a destination directory path,
   optionally compact while copying, default not compact. "}
   copy dump/copy)
 
 (def ^{:arglists '([db]
                    [db dbi-name])
-       :doc      "Return the statitics of the unnamed top level database or a named DBI (i.e. sub-database) of the key-value store as a map:
+       :doc      "Return the statitics of the unnamed top level database or a
+  named DBI (i.e. sub-database) of the key-value store as a map:
   * `:psize` is the size of database page
   * `:depth` is the depth of the B-tree
   * `:branch-pages` is the number of internal pages
@@ -1641,14 +1808,16 @@ Only usable for debug output.
   stat i/stat)
 
 (def ^{:arglists '([db dbi-name])
-       :doc      "Get the number of data entries in a DBI (i.e. sub-db) of the key-value store"}
+       :doc      "Get the number of data entries in a DBI (i.e. sub-db) of the
+  key-value store"}
   entries i/entries)
 
 (def ^{:arglists '([db txs]
                    [db dbi-name txs]
                    [db dbi-name txs k-type]
                    [db dbi-name txs k-type v-type])
-       :doc      "Synchronously update key-value DB, insert or delete key value pairs.
+       :doc
+       "Synchronously update key-value DB, insert or delete key value pairs.
 
   `txs` is a seq of Clojure vectors, `[op dbi-name k v k-type v-type flags]`
   when `op` is `:put`, for insertion of a key value pair `k` and `v`;
@@ -1662,11 +1831,16 @@ Only usable for debug output.
   of `v`. The allowed data types are described in [[put-buffer]].
 
   When all vectors in the `txs` are updating the same DBI, it can be pulled out
-  of `txs` and passed in as `dbi-name` argument. Similarly, `k-type` and `v-type` can be
-  pulled out and passed in as arguments if the whole `txs` have the same data types.
+  of `txs` and passed in as `dbi-name` argument. Similarly, `k-type` and
+  `v-type` can be
+  pulled out and passed in as arguments if the whole `txs` have the same data
+  types.
 
-  `:flags` is a set of LMDB Write flag keywords, may include `:nooverwrite`, `:nodupdata`, `:current`, `:reserve`, `:append`, `:appenddup`, see [LMDB documentation](http://www.lmdb.tech/doc/group__mdb__put.html).
-       Pass in `:append` when the data is already sorted to gain better write performance.
+  `:flags` is a set of LMDB Write flag keywords, may include `:nooverwrite`,
+  `:nodupdata`, `:current`, `:reserve`, `:append`, `:appenddup`, see [LMDB
+  documentation](http://www.lmdb.tech/doc/group__mdb__put.html).
+       Pass in `:append` when the data is already sorted to gain better write
+       performance.
 
   Example:
 
@@ -1694,7 +1868,8 @@ See also: [[open-kv]], [[sync]]"}
 (def ^{:arglists '([db dbi-name k f]
                   [db dbi-name k f k-type]
                   [db dbi-name k f k-type v-type & args])
-       :doc "Atomically replace the value at `k` with `(apply f old-value args)`.
+       :doc
+       "Atomically replace the value at `k` with `(apply f old-value args)`.
   The key and value types default to `:data`. Missing keys pass nil to `f`.
   Returns `:transacted`. The result must be a valid non-nil value for `v-type`;
   invalid results abort the update.
@@ -1704,7 +1879,8 @@ See also: [[open-kv]], [[sync]]"}
   with [[datalevin.interpret/inter-fn]] so it can execute on the server.
   In embedded mode ordinary Clojure functions are also supported. The function
   must be free of side effects because a map resize or aborted commit group may
-  retry it. Concurrent standalone strict writes may execute on another submitting
+  retry it. Concurrent standalone strict writes may execute on another
+  submitting
   thread, with Clojure dynamic bindings preserved. Every successful caller waits
   for its group's durable commit.
 
@@ -1716,7 +1892,8 @@ See also: [[open-kv]], [[sync]]"}
 (def ^{:arglists '([db dbi-name f]
                   [db dbi-name f k-type]
                   [db dbi-name f k-type v-type & args])
-       :doc "Prepare a reusable atomic update. The function, DBI, types and extra
+       :doc
+       "Prepare a reusable atomic update. The function, DBI, types and extra
   arguments are fixed; invoke the result with a key or use [[execute-prepared]].
   Remote functions must be defined with [[datalevin.interpret/inter-fn]].
   Remote execution reuses the serialized and validated function per connection,
@@ -1733,7 +1910,8 @@ See also: [[open-kv]], [[sync]]"}
                    [this dbi-name txs k-type]
                    [this dbi-name txs k-type v-type]
                    [this dbi-name txs k-type v-type callback])
-       :doc      "Asynchronously update key-value DB, insert or delete key value pairs,
+       :doc
+       "Asynchronously update key-value DB, insert or delete key value pairs,
   return a future. The future eventually contains `:transacted` if transaction
   succeeds, otherwise an exception will be thrown when the future is deref'ed.
 
@@ -1749,7 +1927,9 @@ See also: [[open-kv]], [[sync]]"}
   transact-kv-async l/transact-kv-async)
 
 (def ^{:arglists '([db ks on-off])
-       :doc      "Set LMDB environment flags. `ks` is a set of keywords, when `on-off` is truthy, these flags are set, otherwise, they are cleared. These are the keywords:
+       :doc      "Set LMDB environment flags. `ks` is a set of keywords, when
+  `on-off` is truthy, these flags are set, otherwise, they are cleared. These
+  are the keywords:
 
          * `:fixedmap`, mmap at a fixed address (experimental)
 
@@ -1766,35 +1946,44 @@ See also: [[open-kv]], [[sync]]"}
          * `:mapasync`, defer dirty mapped-page writeback to the operating
          system when `:writemap` is used
 
-         * `:notls`, tie reader locktable slots to txn objects instead of to threads
+         * `:notls`, tie reader locktable slots to txn objects instead of to
+          threads
 
          * `:nolock`, don't do any locking, caller must manage their own locks
 
-         * `:nordahead`, don't do readahead (no effect on Windows), set in Datalevin by default
+         * `:nordahead`, don't do readahead (no effect on Windows), set in
+          Datalevin by default
 
-         * `:nomeminit`, don't initialize malloc'd memory before writing to datafile "}
+         * `:nomeminit`, don't initialize malloc'd memory before writing to
+          datafile "}
   set-env-flags i/set-env-flags)
 
 (def ^{:arglists '([db])
-       :doc      "Get LMDB environment flags that are currently in effect. Return a
+       :doc
+       "Get LMDB environment flags that are currently in effect. Return a
 set of keywords. See [[set-env-flags]] for their meanings."}
   get-env-flags i/get-env-flags)
 
 (def ^{:arglists '([db])
-       :doc      "Force a synchronous flush to disk. Useful when non-default flags for write are included in the `:flags` option when opening the KV store, such as `:nosync`, `:mapasync`, etc. See [[open-kv]]"}
+       :doc      "Force a synchronous flush to disk. Useful when non-default
+  flags for write are included in the `:flags` option when opening the KV
+  store, such as `:nosync`, `:mapasync`, etc. See [[open-kv]]"}
   sync i/sync)
 
 (def ^{:arglists '([db])
-       :doc      "Return WAL watermarks and runtime sync state for a KV store opened with `:wal? true`."}
+       :doc      "Return WAL watermarks and runtime sync state for a KV store
+  opened with `:wal? true`."}
   txlog-watermarks kv/txlog-watermarks)
 
 (def ^{:arglists '([db from-lsn]
                    [db from-lsn upto-lsn])
-       :doc      "Read committed WAL records from `from-lsn` (inclusive), optionally capped at `upto-lsn` (inclusive)."}
+       :doc      "Read committed WAL records from `from-lsn` (inclusive),
+  optionally capped at `upto-lsn` (inclusive)."}
   open-tx-log kv/open-tx-log)
 
 (def ^{:arglists '([db])
-       :doc      "Create/rotate LMDB snapshots (`current`/`previous`) and update WAL snapshot floor bookkeeping."}
+       :doc      "Create/rotate LMDB snapshots (`current`/`previous`) and
+  update WAL snapshot floor bookkeeping."}
   create-snapshot! kv/create-snapshot!)
 
 (def ^{:arglists '([db])
@@ -1804,7 +1993,11 @@ set of keywords. See [[set-env-flags]] for their meanings."}
 (def ^{:arglists '([db]
                    [db retain-floor-lsn]
                    [db retain-floor-lsn opts])
-       :doc      "Run explicit WAL segment GC, ignoring retention age/byte caps. Optional `retain-floor-lsn` keeps records from that floor and newer. Pass `{:dry-run? true}` as the second argument, or as `opts`, to select targets without deleting. Partial failures retain actual deletion counts, per-segment outcomes, errors, and directory-sync status."}
+       :doc      "Run explicit WAL segment GC, ignoring retention age/byte
+  caps. Optional `retain-floor-lsn` keeps records from that floor and newer.
+  Pass `{:dry-run? true}` as the second argument, or as `opts`, to select
+  targets without deleting. Partial failures retain actual deletion counts,
+  per-segment outcomes, errors, and directory-sync status."}
   gc-txlog-segments! kv/gc-txlog-segments!)
 
 (def ^{:arglists '([db dbi-name k]
@@ -1839,7 +2032,8 @@ set of keywords. See [[set-env-flags]] for their meanings."}
 
 (def ^{:arglists '([db dbi-name k]
                    [db dbi-name k k-type])
-       :doc      "Get the rank (0-based position) of the key `k` in the sorted key order
+       :doc
+       "Get the rank (0-based position) of the key `k` in the sorted key order
   of the key-value store.
 
   `k-type` is the data type of `k`. The allowed data types are described
@@ -1865,7 +2059,8 @@ set of keywords. See [[set-env-flags]] for their meanings."}
                    [db dbi-name rank k-type]
                    [db dbi-name rank k-type v-type]
                    [db dbi-name rank k-type v-type ignore-key?])
-       :doc      "Get the key-value pair at the given rank (0-based position) in sorted
+       :doc
+       "Get the key-value pair at the given rank (0-based position) in sorted
   key order of the key-value store.
 
   `rank` is the 0-based position in the sorted key order.
@@ -1900,7 +2095,8 @@ set of keywords. See [[set-env-flags]] for their meanings."}
                    [db dbi-name n k-type]
                    [db dbi-name n k-type v-type]
                    [db dbi-name n k-type v-type ignore-key?])
-       :doc      "Return n random samples of key-value pairs from the key-value store.
+       :doc
+       "Return n random samples of key-value pairs from the key-value store.
 
   `n` is the number of samples to return.
 
@@ -1926,10 +2122,12 @@ set of keywords. See [[set-env-flags]] for their meanings."}
                    [db dbi-name k-range k-type]
                    [db dbi-name k-range k-type v-type]
                    [db dbi-name k-range k-type v-type ignore-key?])
-       :doc      "Return the first kv pair in the specified key range in the key-value store;
+       :doc      "Return the first kv pair in the specified key range in the
+  key-value store;
 
      `k-range` is a vector `[range-type k1 k2]`, `range-type` can be one of
-     `:all`, `:at-least`, `:at-most`, `:closed`, `:closed-open`, `:greater-than`,
+     `:all`, `:at-least`, `:at-most`, `:closed`, `:closed-open`,
+     `:greater-than`,
      `:less-than`, `:open`, `:open-closed`, plus backward variants that put a
      `-back` suffix to each of the above, e.g. `:all-back`;
 
@@ -1966,12 +2164,14 @@ set of keywords. See [[set-env-flags]] for their meanings."}
                    [db dbi-name n k-range k-type]
                    [db dbi-name n k-range k-type v-type]
                    [db dbi-name n k-range k-type v-type ignore-key?])
-       :doc      "Return the first `n` kv pairs in the specified key range in the key-value store;
+       :doc      "Return the first `n` kv pairs in the specified key range in
+  the key-value store;
 
      `n` is a positive natural number.
 
      `k-range` is a vector `[range-type k1 k2]`, `range-type` can be one of
-     `:all`, `:at-least`, `:at-most`, `:closed`, `:closed-open`, `:greater-than`,
+     `:all`, `:at-least`, `:at-most`, `:closed`, `:closed-open`,
+     `:greater-than`,
      `:less-than`, `:open`, `:open-closed`, plus backward variants that put a
      `-back` suffix to each of the above, e.g. `:all-back`;
 
@@ -1995,13 +2195,21 @@ set of keywords. See [[set-env-flags]] for their meanings."}
                    [db dbi-name k-range k-type]
                    [db dbi-name k-range k-type v-type]
                    [db dbi-name k-range k-type v-type ignore-key?])
-       :doc      "Return a seq of kv pairs in the specified key range in the key-value store.
+       :doc      "Return a seq of kv pairs in the specified key range in the
+  key-value store.
 
-This function is eager and attempts to load all data in range into memory. When the memory pressure is high, the remaining data is spilled on to a temporary disk file. The spill-to-disk mechanism is controlled by `:spill-opts` map passed to [[open-kv]]. See [[range-seq]] for a lazy version of this function.
+This function is eager and attempts to load all data in range into memory. When
+the memory pressure is high, the remaining data is spilled on to a temporary
+disk file. The spill-to-disk mechanism is controlled by `:spill-opts` map passed
+to [[open-kv]]. See [[range-seq]] for a lazy version of this function.
 
-`k-range` is a vector `[range-type k1 k2]`, `range-type` can be one of `:all`, `:at-least`, `:at-most`, `:closed`, `:closed-open`, `:greater-than`, `:less-than`, `:open`, `:open-closed`, plus backward variants that put a `-back` suffix to each of the above, e.g. `:all-back`.
+`k-range` is a vector `[range-type k1 k2]`, `range-type` can be one of `:all`,
+`:at-least`, `:at-most`, `:closed`, `:closed-open`, `:greater-than`,
+`:less-than`, `:open`, `:open-closed`, plus backward variants that put a `-back`
+suffix to each of the above, e.g. `:all-back`.
 
-`k-type` and `v-type` are data types of `k` and `v`, respectively. The allowed data types are described in [[read-buffer]].
+`k-type` and `v-type` are data types of `k` and `v`, respectively. The allowed
+data types are described in [[read-buffer]].
 
 Only the value will be returned if `ignore-key?` is `true`, default is `false`.
 
@@ -2029,13 +2237,22 @@ If value is to be ignored, put `:ignore` as `v-type`.
 
 (def ^{:arglists '([db dbi-name k-range]
                    [db dbi-name k-range k-type])
-       :doc      "Returns a seq of keys in the specified key range in the key-value store. This does not read the values, so it is faster than [[get-range]].
+       :doc      "Returns a seq of keys in the specified key range in the
+  key-value store. This does not read the values, so it is faster than
+  [[get-range]].
 
-This function is eager and attempts to load all data in range into memory. When the memory pressure is high, the remaining data is spilled on to a temporary disk file. The spill-to-disk mechanism is controlled by `:spill-opts` map passed to [[open-kv]].
+This function is eager and attempts to load all data in range into memory. When
+the memory pressure is high, the remaining data is spilled on to a temporary
+disk file. The spill-to-disk mechanism is controlled by `:spill-opts` map passed
+to [[open-kv]].
 
-`k-range` is a vector `[range-type k1 k2]`, `range-type` can be one of `:all`, `:at-least`, `:at-most`, `:closed`, `:closed-open`, `:greater-than`, `:less-than`, `:open`, `:open-closed`, plus backward variants that put a `-back` suffix to each of the above, e.g. `:all-back`.
+`k-range` is a vector `[range-type k1 k2]`, `range-type` can be one of `:all`,
+`:at-least`, `:at-most`, `:closed`, `:closed-open`, `:greater-than`,
+`:less-than`, `:open`, `:open-closed`, plus backward variants that put a `-back`
+suffix to each of the above, e.g. `:all-back`.
 
-`k-type` is data type of `k`. The allowed data types are described in [[read-buffer]].
+`k-type` is data type of `k`. The allowed data types are described in
+[[read-buffer]].
 
      Examples:
 
@@ -2046,11 +2263,16 @@ This function is eager and attempts to load all data in range into memory. When 
 (def ^{:arglists '([db dbi-name k-range]
                    [db dbi-name k-range k-type]
                    [db dbi-name k-range k-type cap])
-       :doc      "Returns the number of keys in the specified key range in the key-value store.
+       :doc      "Returns the number of keys in the specified key range in the
+  key-value store.
 
-`k-range` is a vector `[range-type k1 k2]`, `range-type` can be one of `:all`, `:at-least`, `:at-most`, `:closed`, `:closed-open`, `:greater-than`, `:less-than`, `:open`, `:open-closed`, plus backward variants that put a `-back` suffix to each of the above, e.g. `:all-back`.
+`k-range` is a vector `[range-type k1 k2]`, `range-type` can be one of `:all`,
+`:at-least`, `:at-most`, `:closed`, `:closed-open`, `:greater-than`,
+`:less-than`, `:open`, `:open-closed`, plus backward variants that put a `-back`
+suffix to each of the above, e.g. `:all-back`.
 
-`k-type` is data type of key. The allowed data types are described in [[read-buffer]].
+`k-type` is data type of key. The allowed data types are described in
+[[read-buffer]].
 
 `cap` is a number, over which the count will stop.
 
@@ -2062,11 +2284,17 @@ This function is eager and attempts to load all data in range into memory. When 
 
 (def ^{:arglists '([db dbi-name k-range k-type]
                    [db dbi-name k-range k-type cap])
-       :doc      "Returns the number of list items for the specified key range in the key-value store. This function is only applicable for dbi opened with `open-list-dbi`.
+       :doc      "Returns the number of list items for the specified key range
+  in the key-value store. This function is only applicable for dbi opened with
+  `open-list-dbi`.
 
-`k-range` is a vector `[range-type k1 k2]`, `range-type` can be one of `:all`, `:at-least`, `:at-most`, `:closed`, `:closed-open`, `:greater-than`, `:less-than`, `:open`, `:open-closed`, plus backward variants that put a `-back` suffix to each of the above, e.g. `:all-back`.
+`k-range` is a vector `[range-type k1 k2]`, `range-type` can be one of `:all`,
+`:at-least`, `:at-most`, `:closed`, `:closed-open`, `:greater-than`,
+`:less-than`, `:open`, `:open-closed`, plus backward variants that put a `-back`
+suffix to each of the above, e.g. `:all-back`.
 
-`k-type` is data type of key. The allowed data types are described in [[read-buffer]].
+`k-type` is data type of key. The allowed data types are described in
+[[read-buffer]].
 
 `cap` is a number, over which the count will stop."}
   key-range-list-count i/key-range-list-count)
@@ -2074,17 +2302,24 @@ This function is eager and attempts to load all data in range into memory. When 
 (def ^{:arglists '([db dbi-name visitor k-range]
                    [db dbi-name visitor k-range k-type]
                    [db dbi-name visitor k-range k-type raw-pred?])
-       :doc      "Call `visitor` function on each key in the specified key range, presumably for side effects. Return `nil`. If `raw-pred?` is true (default), `visitor` takes a single `ByteBuffer` as the key, otherwise, takes the decoded value of the key.
+       :doc      "Call `visitor` function on each key in the specified key
+  range, presumably for side effects. Return `nil`. If `raw-pred?` is true
+  (default), `visitor` takes a single `ByteBuffer` as the key, otherwise, takes
+  the decoded value of the key.
 
-      If `visitor` function returns a special value `:datalevin/terminate-visit`, the visit will stop immediately.
+      If `visitor` function returns a special value
+      `:datalevin/terminate-visit`, the visit will stop immediately.
 
-      For client/server usage, [[datalevin.interpret/inter-fn]] should be used to define the `visitor` function. For babashka pod usage, `defpodfn` should be used.
+      For client/server usage, [[datalevin.interpret/inter-fn]] should be used
+      to define the `visitor` function. For babashka pod usage, `defpodfn`
+      should be used.
 
     `k-type` indicates data type of `k` and the allowed data types are described
     in [[read-buffer]].
 
      `k-range` is a vector `[range-type k1 k2]`, `range-type` can be one of
-     `:all`, `:at-least`, `:at-most`, `:closed`, `:closed-open`, `:greater-than`,
+     `:all`, `:at-least`, `:at-most`, `:closed`, `:closed-open`,
+     `:greater-than`,
      `:less-than`, `:open`, `:open-closed`, plus backward variants that put a
      `-back` suffix to each of the above, e.g. `:all-back`;"}
   visit-key-range i/visit-key-range)
@@ -2094,13 +2329,24 @@ This function is eager and attempts to load all data in range into memory. When 
                    [db dbi-name k-range k-type v-type]
                    [db dbi-name k-range k-type v-type ignore-key?]
                    [db dbi-name k-range k-type v-type ignore-key? opts])
-       :doc      "Return a seq of kv pairs in the specified key range in the key-value store. This function is similar to `get-range`, but the result is lazy, as it loads the data items in batches into memory. `:batch-size` in `opts` controls the batch size (default 100).
+       :doc      "Return a seq of kv pairs in the specified key range in the
+  key-value store. This function is similar to `get-range`, but the result is
+  lazy, as it loads the data items in batches into memory. `:batch-size` in
+  `opts` controls the batch size (default 100).
 
-The returned data structure implements `Seqable` and `IReduceInit`. It represents only one pass over the data range, and `seq` function needs to be called to obtain a persistent collection.
+The returned data structure implements `Seqable` and `IReduceInit`. It
+represents only one pass over the data range, and `seq` function needs to be
+called to obtain a persistent collection.
 
-Be aware that the returned structure holds an open read transaction. It implements `AutoCloseable`, and `close` should be invoked on it after done with data access, otherwise an open read transaction may blow up the database size and return stale data. It is strongly recommended to use it in `with-open`.
+Be aware that the returned structure holds an open read transaction. It
+implements `AutoCloseable`, and `close` should be invoked on it after done with
+data access, otherwise an open read transaction may blow up the database size
+and return stale data. It is strongly recommended to use it in `with-open`.
 
-`k-range` is a vector `[range-type k1 k2]`, `range-type` can be one of `:all`, `:at-least`, `:at-most`, `:closed`, `:closed-open`, `:greater-than`, `:less-than`, `:open`, `:open-closed`, plus backward variants that put a `-back` suffix to each of the above, e.g. `:all-back`;
+`k-range` is a vector `[range-type k1 k2]`, `range-type` can be one of `:all`,
+`:at-least`, `:at-most`, `:closed`, `:closed-open`, `:greater-than`,
+`:less-than`, `:open`, `:open-closed`, plus backward variants that put a `-back`
+suffix to each of the above, e.g. `:all-back`;
 
 `k-type` and `v-type` are data types of `k` and `v`, respectively.
 
@@ -2114,7 +2360,8 @@ See [[get-range]] for usage of the augments.
 
      Examples:
 
-              (with-open [^AutoCloseable range (range-seq db \"c\" [:at-least 9] :long)]
+              (with-open [^AutoCloseable range (range-seq db \"c\" [:at-least 9]
+        :long)]
                 (doseq [item range]
                   ;; do processing on each item
                   ))"}
@@ -2122,10 +2369,12 @@ See [[get-range]] for usage of the augments.
 
 (def ^{:arglists '([db dbi-name k-range]
                    [db dbi-name k-range k-type])
-       :doc      "Return the number of kv pairs in the specified key range in the key-value store, does not process the kv pairs.
+       :doc      "Return the number of kv pairs in the specified key range in
+  the key-value store, does not process the kv pairs.
 
      `k-range` is a vector `[range-type k1 k2]`, `range-type` can be one of
-     `:all`, `:at-least`, `:at-most`, `:closed`, `:closed-open`, `:greater-than`,
+     `:all`, `:at-least`, `:at-most`, `:closed`, `:closed-open`,
+     `:greater-than`,
      `:less-than`, `:open`, `:open-closed`, plus backward variants that put a
      `-back` suffix to each of the above, e.g. `:all-back`;
 
@@ -2143,17 +2392,22 @@ See [[get-range]] for usage of the augments.
                    [db dbi-name pred k-range k-type]
                    [db dbi-name pred k-range k-type v-type]
                    [db dbi-name pred k-range k-type v-type ignore-key?]
-                   [db dbi-name pred k-range k-type v-type ignore-key? raw-pred?])
+                   [db dbi-name pred k-range k-type v-type ignore-key?
+                    raw-pred?])
        :doc
-       "Return the first kv pair that has logical true value of calling `pred` in
-        the key-value store, where `pred` is a function. When `raw-pred?` is true (default), `pred` takes an `IKV`
+       "Return the first kv pair that has logical true value of calling `pred`
+  in
+        the key-value store, where `pred` is a function. When `raw-pred?` is
+        true (default), `pred` takes an `IKV`
         fetched from the store, with both key and value fields being a
         `ByteBuffer`, otherwise, it takes already decoded `k` and `v`.
 
-      To access store on a server, [[interpret.inter-fn]] should be used to define the `pred`.
+      To access store on a server, [[interpret.inter-fn]] should be used to
+      define the `pred`.
 
      `k-range` is a vector `[range-type k1 k2]`, `range-type` can be one of
-     `:all`, `:at-least`, `:at-most`, `:closed`, `:closed-open`, `:greater-than`,
+     `:all`, `:at-least`, `:at-most`, `:closed`, `:closed-open`,
+     `:greater-than`,
      `:less-than`, `:open`, `:open-closed`, plus backward variants that put a
      `-back` suffix to each of the above, e.g. `:all-back`;
 
@@ -2183,18 +2437,31 @@ See [[get-range]] for usage of the augments.
                    [db dbi-name pred k-range k-type]
                    [db dbi-name pred k-range k-type v-type]
                    [db dbi-name pred k-range k-type v-type ignore-key?]
-                   [db dbi-name pred k-range k-type v-type ignore-key? raw-pred?])
-       :doc      "Return a seq of kv pair in the specified key range in the key-value store, for only those
-     return true value for `pred` call, where `pred` is a function. When `raw-pred?` is true (default), the call is `(pred kv)`, where `kv`
-     is a raw `IKV` object, with both key and value fields being a `ByteBuffer`; otherwise, the call is `(pred k v)`, where `k` and `v` are already decoded key and value.
+                   [db dbi-name pred k-range k-type v-type ignore-key?
+                    raw-pred?])
+       :doc      "Return a seq of kv pair in the specified key range in the
+  key-value store, for only those
+     return true value for `pred` call, where `pred` is a function. When
+     `raw-pred?` is true (default), the call is `(pred kv)`, where `kv`
+     is a raw `IKV` object, with both key and value fields being a `ByteBuffer`;
+     otherwise, the call is `(pred k v)`, where `k` and `v` are already decoded
+     key and value.
 
-This function is eager and attempts to load all matching data in range into memory. When the memory pressure is high, the remaining data is spilled on to a temporary disk file. The spill-to-disk mechanism is controlled by `:spill-opts` map passed to [[open-kv]].
+This function is eager and attempts to load all matching data in range into
+memory. When the memory pressure is high, the remaining data is spilled on to a
+temporary disk file. The spill-to-disk mechanism is controlled by `:spill-opts`
+map passed to [[open-kv]].
 
-To access store on a server, [[interpret.inter-fn]] should be used to define the `pred`.
+To access store on a server, [[interpret.inter-fn]] should be used to define the
+`pred`.
 
-`k-range` is a vector `[range-type k1 k2]`, `range-type` can be one of `:all`, `:at-least`, `:at-most`, `:closed`, `:closed-open`, `:greater-than`, `:less-than`, `:open`, `:open-closed`, plus backward variants that put a `-back` suffix to each of the above, e.g. `:all-back`;
+`k-range` is a vector `[range-type k1 k2]`, `range-type` can be one of `:all`,
+`:at-least`, `:at-most`, `:closed`, `:closed-open`, `:greater-than`,
+`:less-than`, `:open`, `:open-closed`, plus backward variants that put a `-back`
+suffix to each of the above, e.g. `:all-back`;
 
-`k-type` and `v-type` are data types of `k` and `v`, respectively. The allowed data types are described in [[read-buffer]].
+`k-type` and `v-type` are data types of `k` and `v`, respectively. The allowed
+data types are described in [[read-buffer]].
 
 Only the value will be returned if `ignore-key?` is `true`;
 
@@ -2220,15 +2487,26 @@ If value is to be ignored, put `:ignore` as `v-type`
                    [db dbi-name pred k-range k-type]
                    [db dbi-name pred k-range k-type v-type]
                    [db dbi-name pred k-range k-type v-type raw-pred?])
-       :doc      "Return a seq of non-nil results of calling `pred` in the specified key range in the key-value store, where `pred` is a function. If `raw-pred?` is true (default), `pred` takes a single raw KV object, otherwise, takes a pair of decoded `k` and `v` values.
+       :doc      "Return a seq of non-nil results of calling `pred` in the
+  specified key range in the key-value store, where `pred` is a function. If
+  `raw-pred?` is true (default), `pred` takes a single raw KV object, otherwise,
+  takes a pair of decoded `k` and `v` values.
 
-This function is eager and attempts to load all matching data in range into memory. When the memory pressure is high, the remaining data is spilled on to a temporary disk file. The spill-to-disk mechanism is controlled by `:spill-opts` map passed to [[open-kv]].
+This function is eager and attempts to load all matching data in range into
+memory. When the memory pressure is high, the remaining data is spilled on to a
+temporary disk file. The spill-to-disk mechanism is controlled by `:spill-opts`
+map passed to [[open-kv]].
 
-To access store on a server, [[interpret.inter-fn]] should be used to define the `pred`.
+To access store on a server, [[interpret.inter-fn]] should be used to define the
+`pred`.
 
-`k-range` is a vector `[range-type k1 k2]`, `range-type` can be one of `:all`, `:at-least`, `:at-most`, `:closed`, `:closed-open`, `:greater-than`, `:less-than`, `:open`, `:open-closed`, plus backward variants that put a `-back` suffix to each of the above, e.g. `:all-back`;
+`k-range` is a vector `[range-type k1 k2]`, `range-type` can be one of `:all`,
+`:at-least`, `:at-most`, `:closed`, `:closed-open`, `:greater-than`,
+`:less-than`, `:open`, `:open-closed`, plus backward variants that put a `-back`
+suffix to each of the above, e.g. `:all-back`;
 
-`k-type` and `v-type` are data types of `k` and `v`, respectively. The allowed data types are described in [[read-buffer]].
+`k-type` and `v-type` are data types of `k` and `v`, respectively. The allowed
+data types are described in [[read-buffer]].
 
 See also [[range-filter]] "}
   range-keep i/range-keep)
@@ -2237,13 +2515,21 @@ See also [[range-filter]] "}
                    [db dbi-name pred k-range k-type]
                    [db dbi-name pred k-range k-type v-type]
                    [db dbi-name pred k-range k-type v-type raw-pred?])
-       :doc      "Return the first logical true esult of calling `pred` in the specified key range in the key-value store, where `pred` is a function. If `raw-pred?` is true (default), `pred` takes a single raw `IKV` object, otherwise, takes a pair of decoded `k` and `v` values.
+       :doc      "Return the first logical true esult of calling `pred` in the
+  specified key range in the key-value store, where `pred` is a function. If
+  `raw-pred?` is true (default), `pred` takes a single raw `IKV` object,
+  otherwise, takes a pair of decoded `k` and `v` values.
 
-To access store on a server, [[interpret.inter-fn]] should be used to define the `pred`.
+To access store on a server, [[interpret.inter-fn]] should be used to define the
+`pred`.
 
-`k-range` is a vector `[range-type k1 k2]`, `range-type` can be one of `:all`, `:at-least`, `:at-most`, `:closed`, `:closed-open`, `:greater-than`, `:less-than`, `:open`, `:open-closed`, plus backward variants that put a `-back` suffix to each of the above, e.g. `:all-back`;
+`k-range` is a vector `[range-type k1 k2]`, `range-type` can be one of `:all`,
+`:at-least`, `:at-most`, `:closed`, `:closed-open`, `:greater-than`,
+`:less-than`, `:open`, `:open-closed`, plus backward variants that put a `-back`
+suffix to each of the above, e.g. `:all-back`;
 
-`k-type` and `v-type` are data types of `k` and `v`, respectively. The allowed data types are described in [[read-buffer]].
+`k-type` and `v-type` are data types of `k` and `v`, respectively. The allowed
+data types are described in [[read-buffer]].
 
 See also [[range-filter]] "}
   range-some i/range-some)
@@ -2252,15 +2538,22 @@ See also [[range-filter]] "}
                    [db dbi-name pred k-range k-type]
                    [db dbi-name pred k-range k-type v-type]
                    [db dbi-name pred k-range k-type v-type raw-pred?])
-       :doc      "Return the number of kv pairs in the specified key range in the
-key-value store, for only those return true value for `pred` function call. If `raw-pred?` is true (default), `pred` takes a single raw `IKV` object, otherwise, takes a pair of decoded `k` and `v` values.
+       :doc
+       "Return the number of kv pairs in the specified key range in the
+key-value store, for only those return true value for `pred` function call. If
+`raw-pred?` is true (default), `pred` takes a single raw `IKV` object,
+otherwise, takes a pair of decoded `k` and `v` values.
 
-To access store on a server, [[interpret.inter-fn]] should be used to define the `pred`.
+To access store on a server, [[interpret.inter-fn]] should be used to define the
+`pred`.
 
-`k-type` indicates data type of `k` and the allowed data types are described in [[read-buffer]].
+`k-type` indicates data type of `k` and the allowed data types are described in
+[[read-buffer]].
 
-`k-range` is a vector `[range-type k1 k2]`, `range-type` can be one of `:all`, `:at-least`, `:at-most`, `:closed`, `:closed-open`, `:greater-than`,
-`:less-than`, `:open`, `:open-closed`, plus backward variants that put a `-back` suffix to each of the above, e.g. `:all-back`;
+`k-range` is a vector `[range-type k1 k2]`, `range-type` can be one of `:all`,
+`:at-least`, `:at-most`, `:closed`, `:closed-open`, `:greater-than`,
+`:less-than`, `:open`, `:open-closed`, plus backward variants that put a `-back`
+suffix to each of the above, e.g. `:all-back`;
 
      Examples:
 
@@ -2278,17 +2571,25 @@ To access store on a server, [[interpret.inter-fn]] should be used to define the
                    [db dbi-name pred k-range k-type]
                    [db dbi-name visitor k-range k-type v-type]
                    [db dbi-name visitor k-range k-type v-type raw-pred?])
-       :doc      "Call `visitor` function on each kv pairs in the specified key range, presumably for side effects. Return `nil`. Each kv pair is an `IKV`, with both key and value fields being a `ByteBuffer`. If `raw-pred?` is true (default), `visitor` takes a single raw `IKV` object, otherwise, takes a pair of decoded `k` and `v` values.
+       :doc      "Call `visitor` function on each kv pairs in the specified key
+  range, presumably for side effects. Return `nil`. Each kv pair is an `IKV`,
+  with both key and value fields being a `ByteBuffer`. If `raw-pred?` is true
+  (default), `visitor` takes a single raw `IKV` object, otherwise, takes a pair
+  of decoded `k` and `v` values.
 
-      If `visitor` function returns a special value `:datalevin/terminate-visit`, the visit will stop immediately.
+      If `visitor` function returns a special value
+      `:datalevin/terminate-visit`, the visit will stop immediately.
 
-      For client/server usage, [[datalevin.interpret/inter-fn]] should be used to define the `visitor` function. For babashka pod usage, `defpodfn` should be used.
+      For client/server usage, [[datalevin.interpret/inter-fn]] should be used
+      to define the `visitor` function. For babashka pod usage, `defpodfn`
+      should be used.
 
     `k-type` indicates data type of `k` and the allowed data types are described
     in [[read-buffer]].
 
      `k-range` is a vector `[range-type k1 k2]`, `range-type` can be one of
-     `:all`, `:at-least`, `:at-most`, `:closed`, `:closed-open`, `:greater-than`,
+     `:all`, `:at-least`, `:at-most`, `:closed`, `:closed-open`,
+     `:greater-than`,
      `:less-than`, `:open`, `:open-closed`, plus backward variants that put a
      `-back` suffix to each of the above, e.g. `:all-back`;
 
@@ -2363,8 +2664,10 @@ To access store on a server, [[interpret.inter-fn]] should be used to define the
                    [db list-name visitor k k-type v-type]
                    [db list-name visitor k k-type v-type raw-pred?])
        :doc      "Visit the list associated with a key, presumably for
-  side effects. The list items were added by [[put-list-items]]. When `raw-pred?` is true (default), the visitor call is `(visitor v)`, where `v`
-     is a raw `ByteBuffer`; otherwise, the call is `(visitor v)`, where `v` is the decoded value. "}
+  side effects. The list items were added by [[put-list-items]]. When
+  `raw-pred?` is true (default), the visitor call is `(visitor v)`, where `v`
+     is a raw `ByteBuffer`; otherwise, the call is `(visitor v)`, where `v` is
+     the decoded value. "}
   visit-list i/visit-list)
 
 (def ^{:arglists '([db list-name k k-type])
@@ -2417,8 +2720,11 @@ To access store on a server, [[interpret.inter-fn]] should be used to define the
                    [db list-name pred k-range k-type v-range v-type raw-pred?])
        :doc      "Return a seq of key-values in the specified value range
      and the specified key range of a sub-database opened by
-     [[open-list-dbi]], filtered by a predicate `pred`. When `raw-pred?` is true (default), the predicate call is `(pred kv)`, where `kv`
-     is a raw `IKV` object, with both key and value fields being a `ByteBuffer`; otherwise, the call is `(pred k v)`, where `k` and `v` are already decoded key and value.
+     [[open-list-dbi]], filtered by a predicate `pred`. When `raw-pred?` is true
+     (default), the predicate call is `(pred kv)`, where `kv`
+     is a raw `IKV` object, with both key and value fields being a `ByteBuffer`;
+     otherwise, the call is `(pred k v)`, where `k` and `v` are already decoded
+     key and value.
 
      The same range specification as `k-range` in [[get-range]] is
      supported for both `k-range` and `v-range`."}
@@ -2426,11 +2732,18 @@ To access store on a server, [[interpret.inter-fn]] should be used to define the
 
 (def ^{:arglists '([db list-name pred k-range k-type v-range v-type]
                    [db list-name pred k-range k-type v-range v-type raw-pred?])
-       :doc      "Return a seq of logical true results of calling `pred` in the specified value range and the specified key range of a sub-database opened by [[open-list-dbi]]. If `raw-pred?` is true (default), `pred` takes a single raw KV object, otherwise, takes a pair of decoded `k` and `v` values.
+       :doc      "Return a seq of logical true results of calling `pred` in the
+  specified value range and the specified key range of a sub-database opened by
+  [[open-list-dbi]]. If `raw-pred?` is true (default), `pred` takes a single raw
+  KV object, otherwise, takes a pair of decoded `k` and `v` values.
 
-To access store on a server, [[interpret.inter-fn]] should be used to define the `pred`.
+To access store on a server, [[interpret.inter-fn]] should be used to define the
+`pred`.
 
-This function is eager and attempts to load all matching data in range into memory. When the memory pressure is high, the remaining data is spilled on to a temporary disk file. The spill-to-disk mechanism is controlled by `:spill-opts` map passed to [[open-kv]].
+This function is eager and attempts to load all matching data in range into
+memory. When the memory pressure is high, the remaining data is spilled on to a
+temporary disk file. The spill-to-disk mechanism is controlled by `:spill-opts`
+map passed to [[open-kv]].
 
      The same range specification as `k-range` in [[get-range]] is
      supported for both `k-range` and `v-range`."}
@@ -2440,7 +2753,9 @@ This function is eager and attempts to load all matching data in range into memo
                    [db list-name pred k-range k-type v-range v-type raw-pred?])
        :doc      "Return the number of key-values in the specified value range
      and the specified key range of a sub-database opened by
-     [[open-list-dbi]], filtered by a predicate `pred`. If `raw-pred?` is true (default), `pred` takes a single raw KV object, otherwise, takes a pair of decoded `k` and `v` values.
+     [[open-list-dbi]], filtered by a predicate `pred`. If `raw-pred?` is true
+     (default), `pred` takes a single raw KV object, otherwise, takes a pair of
+     decoded `k` and `v` values.
 
      The same range specification as `k-range` in [[get-range]] is
      supported for both `k-range` and `v-range`."}
@@ -2450,16 +2765,21 @@ This function is eager and attempts to load all matching data in range into memo
                    [db list-name pred k-range k-type v-range v-type raw-pred?])
        :doc      "Return the first logical true result of `pred` calls in
        the specified value range and the specified key range of a
-       sub-database opened by [[open-list-dbi]]. If `raw-pred?` is true (default), `pred` takes a single raw KV object, otherwise, takes a pair of decoded `k` and `v` values.
+       sub-database opened by [[open-list-dbi]]. If `raw-pred?` is true
+       (default), `pred` takes a single raw KV object, otherwise, takes a pair
+       of decoded `k` and `v` values.
 
      The same range specification as `k-range` in [[get-range]] is
      supported for both `k-range` and `v-range`."}
   list-range-some i/list-range-some)
 
 (def ^{:arglists '([db list-name visitor k-range k-type v-range v-type]
-                   [db list-name visitor k-range k-type v-range v-type raw-pred?])
+                   [db list-name visitor k-range k-type v-range v-type
+                    raw-pred?])
        :doc      "Visit a list range, presumably for side effects, in a
-     sub-database opened by [[open-list-dbi]]. If `raw-pred?` is true (default), `visitor` function takes a single raw KV object, otherwise, it takes a pair of decoded `k` and `v` values.
+     sub-database opened by [[open-list-dbi]]. If `raw-pred?` is true (default),
+     `visitor` function takes a single raw KV object, otherwise, it takes a pair
+     of decoded `k` and `v` values.
 
      The same range specification as `k-range` in [[get-range]] is
      supported for both `k-range` and `v-range`."}
@@ -2577,25 +2897,30 @@ engine index."}
     <pair>       ::= <key> string
     <key>        ::= :phrase | :term | :prefix | :fuzzy
 
-For example, `[:or [:and \"red\" \"fox\" [:not \"lazy\"]] {:phrase \"jump over\"}]`
+For example, `[:or [:and \"red\" \"fox\" [:not \"lazy\"]] {:phrase \"jump
+over\"}]`
 
-If the query is a string of words, e.g. `\"word1 word2 word3\"`, it is equivalent
+If the query is a string of words, e.g. `\"word1 word2 word3\"`, it is
+equivalent
 to `[:or \"word1\" \"word2\" \"word3\"]` when using the default analyzer.
 
 `{:prefix \"hel\"}` matches indexed tokens beginning with `hel`.
 `{:fuzzy \"helo\" :max-edits 1}` matches indexed tokens within one edit.
 Fuzzy leaves also accept `:transpositions?` and `:max-expansions` below.
-Explicit `:term` leaves and phrases remain exact with query-wide matching options.
+Explicit `:term` leaves and phrases remain exact with query-wide matching
+options.
 
 `opts` map may have these keys:
 
   * `:fuzzy` enables typo tolerance on string query terms. Accepts `true` or an
     option map with `:max-edits` (0..2, default 1), `:transpositions?` (default
-    true), and `:max-expansions` (1..100000, default 50). Adjacent transpositions
+    true), and `:max-expansions` (1..100000, default 50). Adjacent
+    transpositions
     count as one edit when enabled. Distances count Unicode code points.
     Live alternatives are selected by distance, then UTF-8 lexical order.
     Unknown fuzzy option keys are rejected, including in explicit fuzzy leaves.
-  * `:prefix` enables token-prefix matching on string query terms. Default false.
+  * `:prefix` enables token-prefix matching on string query terms. Default
+    false.
     Use explicit leaves to mix prefix and fuzzy matching in one expression.
   * `:max-prefix-expansions` optionally caps live indexed alternatives per
     analyzed prefix token. Default nil (uncapped). Accepts integers from 1 to
@@ -2637,7 +2962,8 @@ Explicit `:term` leaves and phrases remain exact with query-wide matching option
     determines whether or not to include the corresponding document in the
     results (default is `(constantly true)`)
   * `proximity-expansion` can be used to adjust the search quality vs. time
-    trade-off: the bigger the number, the higher is the quality, but the longer is
+    trade-off: the bigger the number, the higher is the quality, but the longer
+    is
     the search time. Default value is `2`. It is only applicable when
     `index-position?` is `true`.
   * `proximity-max-dist`  can be used to control the maximal distance between
@@ -2746,11 +3072,13 @@ Explicit `:term` leaves and phrases remain exact with query-wide matching option
   clear-vector-index i/clear-vecs)
 
 (def ^{:arglists '([index])
-       :doc      "Force vector checkpoint persistence to LMDB (`datalevin/vec-index` and `datalevin/vec-meta`)."}
+       :doc      "Force vector checkpoint persistence to LMDB
+  (`datalevin/vec-index` and `datalevin/vec-meta`)."}
   force-vec-checkpoint! i/persist-vecs)
 
 (defn ^{:arglists '([index])
-        :doc      "Return vector checkpoint metadata from LMDB, including snapshot/replay LSN coverage and chunk statistics."}
+        :doc      "Return vector checkpoint metadata from LMDB, including
+  snapshot/replay LSN coverage and chunk statistics."}
   vector-checkpoint-state
   [index]
   (:checkpoint (i/vecs-info index)))
@@ -2848,7 +3176,8 @@ Explicit `:term` leaves and phrases remain exact with query-wide matching option
   new-embedding-provider emb/init-embedding-provider)
 
 (def ^{:arglists '([provider])
-       :doc      "Return stable metadata describing the embedding space for a provider."}
+       :doc
+       "Return stable metadata describing the embedding space for a provider."}
   embedding-metadata emb/embedding-metadata)
 
 (def ^{:arglists '([provider])
@@ -2862,7 +3191,8 @@ Explicit `:term` leaves and phrases remain exact with query-wide matching option
 
 (def ^{:arglists '([provider texts]
                    [provider texts opts])
-       :doc      "Embed a batch of text strings and return one float array per input, in order."}
+       :doc      "Embed a batch of text strings and return one float array per
+  input, in order."}
   embed-texts emb/embed-texts)
 
 (def ^{:arglists '([provider item]
@@ -2877,16 +3207,19 @@ Explicit `:term` leaves and phrases remain exact with query-wide matching option
 
 (def ^{:arglists '([provider item max-tokens]
                    [provider item max-tokens opts])
-       :doc      "Truncate a single embedding input item so it fits within `max-tokens`."}
+       :doc
+       "Truncate a single embedding input item so it fits within `max-tokens`."}
   truncate-item emb/truncate-item)
 
 (def ^{:arglists '([provider text max-tokens]
                    [provider text max-tokens opts])
-       :doc      "Truncate a single text string so it fits within `max-tokens`."}
+       :doc
+       "Truncate a single text string so it fits within `max-tokens`."}
   truncate-text emb/truncate-text)
 
 (def ^{:arglists '([provider])
-       :doc      "Close an embedding provider and release provider-owned resources. Safe to call more than once."}
+       :doc      "Close an embedding provider and release provider-owned
+  resources. Safe to call more than once."}
   close-embedding-provider emb/close-provider)
 
 ;; -------------------------------------
@@ -2915,7 +3248,8 @@ Explicit `:term` leaves and phrases remain exact with query-wide matching option
   new-llm-provider llm/init-llm-provider)
 
 (def ^{:arglists '([provider])
-       :doc      "Return stable metadata describing the configured llm provider."}
+       :doc
+       "Return stable metadata describing the configured llm provider."}
   llm-metadata llm/llm-metadata)
 
 (def ^{:arglists '([provider])
@@ -2938,7 +3272,8 @@ Explicit `:term` leaves and phrases remain exact with query-wide matching option
   llm-token-count llm/llm-token-count)
 
 (def ^{:arglists '([provider])
-       :doc      "Close an llm provider and release provider-owned resources. Safe to call more than once."}
+       :doc      "Close an llm provider and release provider-owned resources.
+  Safe to call more than once."}
   close-llm-provider llm/close-llm-provider)
 
 ;; -------------------------------------
@@ -2946,15 +3281,19 @@ Explicit `:term` leaves and phrases remain exact with query-wide matching option
 
 (def ^{:arglists '([bf x] [bf x x-type])
        :doc      "Put the given type of data `x` in buffer `bf`. `x-type` can be
-    one of following scalar data types, a vector of these scalars to indicate a heterogeneous tuple data type, or a vector of a single scalar to indicate a homogeneous tuple data type:
+    one of following scalar data types, a vector of these scalars to indicate a
+    heterogeneous tuple data type, or a vector of a single scalar to indicate a
+    homogeneous tuple data type:
 
-    - `:data` (default), arbitrary EDN data. Avoid this as keys for range queries. Further more, `:data` is not permitted in a tuple.
+    - `:data` (default), arbitrary EDN data. Avoid this as keys for range
+      queries. Further more, `:data` is not permitted in a tuple.
     - `:string`, UTF-8 string
     - `:long`, 64 bits integer
     - `:float`, 32 bits IEEE754 floating point number
     - `:double`, 64 bits IEEE754 floating point number
     - `:bigint`, a `java.math.BigInteger` in range `[-2^1015, 2^1015-1]`
-    - `:bigdec`, a `java.math.BigDecimal`, the unscaled value is in range `[-2^1015, 2^1015-1]`
+    - `:bigdec`, a `java.math.BigDecimal`, the unscaled value is in range
+      `[-2^1015, 2^1015-1]`
     - `:bytes`, byte array
     - `:keyword`, EDN keyword
     - `:symbol`, EDN symbol
@@ -2971,7 +3310,9 @@ Explicit `:term` leaves and phrases remain exact with query-wide matching option
 
 (def ^{:arglists '([bf] [bf v-type])
        :doc      "Get the given type of data from buffer `bf`, `v-type` can be
-one of the following scalar data types, a vector of these scalars to indicate a heterogeneous tuple data type, or a vector of a single scalar to indicate a homogeneous tuple data type:
+one of the following scalar data types, a vector of these scalars to indicate a
+heterogeneous tuple data type, or a vector of a single scalar to indicate a
+homogeneous tuple data type:
 
   - `:data` (default), arbitrary serialized EDN data.
   - `:string`, UTF-8 string
@@ -2979,7 +3320,8 @@ one of the following scalar data types, a vector of these scalars to indicate a 
   - `:float`, 32 bits IEEE754 floating point number
   - `:double`, 64 bits IEEE754 floating point number
   - `:bigint`, a `java.math.BigInteger` in range `[-2^1015, 2^1015-1]`,
-  - `:bigdec`, a `java.math.BigDecimal`, the unscaled value is in range `[-2^1015, 2^1015-1]`,
+  - `:bigdec`, a `java.math.BigDecimal`, the unscaled value is in range
+    `[-2^1015, 2^1015-1]`,
   - `:bytes`, an byte array
   - `:keyword`, EDN keyword
   - `:symbol`, EDN symbol
@@ -2991,7 +3333,9 @@ one of the following scalar data types, a vector of these scalars to indicate a 
   read-buffer b/read-buffer)
 
 (def ^{:arglists '([input & opts])
-       :doc      "Reads CSV-data from input (String or java.io.Reader) into a lazy sequence of vectors of strings. This function is faster than clojure.data.csv/read-csv, and is more robust in dealing with quoted data.
+       :doc      "Reads CSV-data from input (String or java.io.Reader) into a
+  lazy sequence of vectors of strings. This function is faster than
+  clojure.data.csv/read-csv, and is more robust in dealing with quoted data.
 
    Valid options are
      :separator (default \\,)
@@ -2999,12 +3343,14 @@ one of the following scalar data types, a vector of these scalars to indicate a 
   read-csv csv/read-csv)
 
 (def ^{:arglists '([writer data & opts])
-       :doc      "Writes data to writer in CSV-format. Same as clojure.data.csv/write-csv.
+       :doc
+       "Writes data to writer in CSV-format. Same as clojure.data.csv/write-csv.
 
    Valid options are
      :separator (Default \\,)
      :quote (Default \\\")
-     :quote? (A predicate function which determines if a string should be quoted. Defaults to quoting only when necessary.)
+     :quote? (A predicate function which determines if a string should be
+     quoted. Defaults to quoting only when necessary.)
      :newline (:lf (default) or :cr+lf)"}
   write-csv csv/write-csv)
 

@@ -184,7 +184,7 @@
 
     (instance? Retrieved existing)
     (let [^Retrieved r existing
-          v (.-v r)]
+          v            (.-v r)]
       (if (instance? CustomReference v)
         (cd/indexable e aid (.-reference ^CustomReference v))
         (let [g              (or (.-g r) c/normal)
@@ -309,7 +309,8 @@
                         (reopen-store m reopen-info)
                         (catch Throwable e
                           (raise
-                            "HA follower schema replay failed to reopen local store"
+                            "HA follower schema replay failed to reopen "
+                            "local store"
                             {:error       :ha/follower-schema-reopen-failed
                              :record-lsn  (:lsn record)
                              :reopen-info reopen-info
@@ -360,7 +361,8 @@
                      nil)))})
             next-state        (if debug?
                                 (assoc next-state
-                                       :ha-follower-last-apply-readback readback)
+                                       :ha-follower-last-apply-readback
+                                       readback)
                                 (dissoc next-state
                                         :ha-follower-last-apply-readback))]
         (ha-replay-debug!
@@ -426,10 +428,14 @@
                   (reduce
                     (fn [[^long gt ^long tx] [op dbi k v]]
                       (cond
-                        (and (= op :put) (= dbi c/giants) (integer? k))
+                        (and (= op :put)
+                             (= dbi c/giants)
+                             (integer? k))
                         [(long-max2 gt (inc (long k))) tx]
-                        (and (= op :put) (= dbi c/meta)
-                             (= k :max-tx) (integer? v))
+                        (and (= op :put)
+                             (= dbi c/meta)
+                             (= k :max-tx)
+                             (integer? v))
                         [gt (long-max2 tx (long v))]
                         :else [gt tx]))
                     [0 0] (mapcat #(or (:rows %) (:ops %)) records))]

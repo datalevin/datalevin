@@ -8,7 +8,8 @@
 ;; You must not remove this notice, or any other, from this software.
 ;;
 (ns ^:no-doc datalevin.query.plan.hash-join
-  "Execute ordinary hash joins, batched probes, and sideways information passing."
+  "Execute ordinary hash joins, batched probes, and sideways information
+  passing."
   (:refer-clojure :exclude [update assoc])
   (:require
    [datalevin.bits :as b]
@@ -31,7 +32,8 @@
 
 (defn- sip-domain-future
   ^CompletableFuture [^ConcurrentHashMap domains domain-id]
-  (when (and domain-id domains)
+  (when (and domain-id
+             domains)
     (or (.get domains domain-id)
         (let [created (CompletableFuture.)]
           (or (.putIfAbsent domains domain-id created) created)))))
@@ -63,11 +65,13 @@
 
 (defn hash-join-execute-into
   ([db in-cols tgt-steps tuples sink execute-steps]
-   (when (and tuples (pos? (.size ^List tuples)))
+   (when (and tuples
+              (pos? (.size ^List tuples)))
      (let [tgt-rel (execute-steps nil db tgt-steps)]
        (hash-join-execute-into in-cols tgt-rel tuples sink))))
   ([in-cols tgt-rel tuples sink]
-   (when (and tuples (pos? (.size ^List tuples)))
+   (when (and tuples
+              (pos? (.size ^List tuples)))
      (let [in-rel (r/relation! (cols/cols->attrs in-cols) tuples)]
        (if (instance? HashJoinCountSink sink)
          (vreset! (:total sink)
@@ -151,7 +155,8 @@
         row-cost   (double c/magic-cost-link-retrieval)
         limit      (/ (* (double initial-rows) row-cost)
                       (double c/sip-ratio-threshold))]
-    (loop [remaining (seq keys) rows 0]
+    (loop [remaining (seq keys)
+           rows      0]
       (let [cost (+ probe-cost (* (double rows) row-cost))]
         (cond
           (> cost limit) (assoc domain :reason :dense-domain
@@ -230,8 +235,10 @@
                (.add input tuple)
                (recur))))
          (p/drain-to src input)))
-     (when (and input (pos? (.size input)))
-       (let [large?   (and limit (>= (.size input) (long limit)))
+     (when (and input
+                (pos? (.size input)))
+       (let [large?   (and limit
+                           (>= (.size input) (long limit)))
              domain   (if large? {:reason :input-limit}
                           (hash-probe-domain input (:index target)))
              decision (if (:reason domain) domain
@@ -240,7 +247,8 @@
                         database tgt-steps target decision
                         step-execute execute-steps)]
          ;; The rest of the input can be produced while the target scan runs.
-         (when (and large? src) (p/drain-to src input))
+         (when (and large?
+                    src) (p/drain-to src input))
          (when explain
            (locking explain
              (vswap! explain update :batched-hash-targets (fnil conj [])
@@ -382,7 +390,8 @@
 (defn sip-hash-join-execute
   "Execute hash join with SIP optimization (for -execute path)"
   [db link link-e in-cols tgt-steps input step-type execute-steps]
-  (when (and input (pos? (.size ^List input)))
+  (when (and input
+             (pos? (.size ^List input)))
     (let [join-attr   (sip-target-attr link)
           col-idx     (cols/find-index (sip-input-var link link-e) in-cols)
           bm          (build-sip-bitmap input col-idx)
@@ -398,7 +407,8 @@
 (defn reusable-sip-hash-join-execute
   "Execute a hash join using a domain captured before input expansion."
   [db target-attr in-cols tgt-steps input bitmap step-type execute-steps]
-  (if (and input (pos? (.size ^List input)))
+  (if (and input
+           (pos? (.size ^List input)))
     (let [modified-tgt-steps
           (apply-sip-to-tgt-steps tgt-steps bitmap target-attr step-type)
           tgt-rel (execute-steps nil db modified-tgt-steps)

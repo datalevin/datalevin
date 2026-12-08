@@ -17,6 +17,32 @@
    [java.util HashMap]
    [org.eclipse.collections.impl.list.mutable FastList]))
 
+(def ordinary-scalar-types
+  "Built-in scalar types eligible for ordinary writes, including untyped
+  attributes."
+  #{nil :db.type/long :db.type/string :db.type/keyword :db.type/symbol
+    :db.type/float :db.type/double :db.type/boolean :db.type/instant
+    :db.type/uuid :db.type/bytes :db.type/bigint :db.type/bigdec})
+
+(def ^:private inert-value-classes
+  #{String Long Integer Short Byte Double Float Boolean
+    clojure.lang.Keyword clojure.lang.Symbol clojure.lang.BigInt
+    clojure.lang.Ratio java.math.BigInteger java.math.BigDecimal
+    java.util.UUID java.util.Date java.sql.Date java.sql.Timestamp
+    java.time.Instant (class (byte-array 0))})
+
+(defn inert-scalar-class?
+  "Check the outer class without inspecting the value."
+  [value]
+  (contains? inert-value-classes (class value)))
+
+(definline plain-map?
+  "Recognize built-in hash and array maps by their exact classes."
+  [value]
+  `(let [class# (class ~value)]
+     (or (identical? clojure.lang.PersistentArrayMap class#)
+         (identical? clojure.lang.PersistentHashMap class#))))
+
 (definline current?
   "Compare a captured preparation context with the current schema and options."
   [captured schema opts]
@@ -32,7 +58,8 @@
   "Attach the maximum concrete EID to the operands and interpretation that
   proved it. Replacing either invalidates the shortcut."
   [plan ^long required-eid]
-  (assoc plan :eid-bound (ScalarEidBound. (:entries plan) (:strategy plan) required-eid)))
+  (assoc plan :eid-bound (ScalarEidBound. (:entries plan) (:strategy plan)
+                                          required-eid)))
 
 (deftype TxParam [key])
 
@@ -110,9 +137,11 @@
   "Assign each E/A one ordered execution slot. Entity operands must already
   have their final identity when different aliases can name the same entity."
   [entries]
-  (let [positions (HashMap.) slots (int-array (count entries))]
+  (let [positions (HashMap.)
+        slots     (int-array (count entries))]
     (dotimes [i (count entries)]
-      (let [entry (nth entries i) key [(nth entry 0) (nth entry 1)]
+      (let [entry (nth entries i)
+            key   [(nth entry 0) (nth entry 1)]
             slot  (or (.get positions key)
                       (let [slot (.size positions)]
                         (.put positions key slot) slot))]
@@ -129,22 +158,21 @@
   [ctx ^FastList entries infos ^boolean identity? ^boolean fuse?])
 
 (deftype AttrInfo
-    ;; One immutable logical binding; schema props remain the authoritative payload.
-    ;; Eligibility is compiler-owned. Physical storage tables copy encoding fields.
+    ;; One immutable logical binding; schema props remain the authoritative
+    ;; payload.
+    ;; Eligibility is compiler-owned. Physical storage tables copy encoding
+    ;; fields.
     [props value-type storage-type tuples
      ^boolean ordinary? ^boolean insert? ^boolean update? ^boolean typed?
-     blind-kinds ^boolean fuse-blind? ^boolean textual?
-     ^boolean scalar-correction? ordered?])
-
-(defn with-ordered-proof
-  "Complete an immutable binding during ordered selection. Nil is unchecked;
-  Boolean results belong only to this compiler attempt and captured context."
-  [^AttrInfo info eligible?]
-  (AttrInfo.
-    (.-props info) (.-value-type info) (.-storage-type info) (.-tuples info)
-    (.-ordinary? info) (.-insert? info) (.-update? info) (.-typed? info)
-    (.-blind-kinds info) (.-fuse-blind? info) (.-textual? info)
-    (.-scalar-correction? info) (boolean eligible?)))
+     ^boolean many? ^boolean component? blind-kinds ^boolean fuse-blind?
+     ^boolean textual?
+     ^boolean scalar-correction? ^boolean scalar? ^boolean literal-scalar?
+     ^boolean literal-scalar-with-refs? ^boolean scalar-program? ^boolean patch?
+     ordinary-add-flags ^boolean ordered? ^boolean ordered-derived-tuple?
+     ordered-upsert-kind
+     ^boolean tuple? ^boolean independent-tuple? mixed-tuple-types
+     ordered-tuple-types
+     ^boolean ordered-homogeneous-tuple?])
 
 (deftype MixedInsert [tempid ^objects attrs])
 
@@ -169,9 +197,11 @@
   "Project owned E/A/value/type scratch into scalar operands. No correction,
   hashing, entity binding or input traversal; values retain their identity."
   [^FastList candidates]
-  (loop [i 0 entries (transient [])]
+  (loop [i       0
+         entries (transient [])]
     (if (< i (.size candidates))
-      (let [e (.get candidates i) attr (.get candidates (+ i 1))
+      (let [e     (.get candidates i)
+            attr  (.get candidates (+ i 1))
             value (.get candidates (+ i 2))
             entry [e attr value]]
         (recur (+ i 4) (conj! entries entry)))
@@ -185,6 +215,7 @@
             (catch IllegalArgumentException _ false))))
 
 (defn reverse-ref-attr?
-  "Recognize a reverse-reference keyword. Attribute validation stays in runtime."
+  "Recognize a reverse-reference keyword. Attribute validation stays in
+  runtime."
   [attr]
   (= \_ (nth (name attr) 0)))

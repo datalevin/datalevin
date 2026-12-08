@@ -52,11 +52,11 @@
          digests)})
 
 (deftest comparable-reports-test
-  (let [left (report "Left" [["IC1" 10.0] ["IS1" 2.0]]
-                     [["IC1" "same"] ["IS1" "left"]])
-        right (report "Right" [["IC1" 5.0] ["IS1" 4.0]]
-                      [["IC1" "same"] ["IS1" "right"]])
-        result (comparison/compare-reports left right)
+  (let [left      (report "Left" [["IC1" 10.0] ["IS1" 2.0]]
+                          [["IC1" "same"] ["IS1" "left"]])
+        right     (report "Right" [["IC1" 5.0] ["IS1" 4.0]]
+                          [["IC1" "same"] ["IS1" "right"]])
+        result    (comparison/compare-reports left right)
         [ic1 is1] (:rows result)]
     (is (= 0.5 (:right-over-left-median-ratio ic1)))
     (is (= "Right" (:lower-median-system ic1)))
@@ -84,11 +84,11 @@
               (update :summaries
                       (fn [summaries]
                         (mapv #(assoc % :sample-count 1) summaries)))))
-        left (one-sample
-               (report "Left" [["IC1" 10.0]] [["IC1" "same"]]))
-        right (one-sample
-                (report "Right" [["IC1" 5.0]] [["IC1" "different"]]))
-        result (comparison/compare-reports left right)
+        left     (one-sample
+                   (report "Left" [["IC1" 10.0]] [["IC1" "same"]]))
+        right    (one-sample
+                   (report "Right" [["IC1" 5.0]] [["IC1" "different"]]))
+        result   (comparison/compare-reports left right)
         markdown (comparison/markdown result)
         csv-file (java.io.File/createTempFile "ldbc-comparison-" ".csv")]
     (is (str/includes? markdown "Left measured (ms)"))
@@ -104,7 +104,7 @@
         (.delete csv-file)))))
 
 (deftest incompatible-reports-test
-  (let [left (report "Left" [["IC1" 10.0]] [["IC1" "same"]])
+  (let [left  (report "Left" [["IC1" 10.0]] [["IC1" "same"]])
         right (report "Right" [["IC1" 5.0]] [["IC1" "same"]])]
     (testing "schedule mismatches are rejected"
       (is (thrown-with-msg?

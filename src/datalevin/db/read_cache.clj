@@ -19,7 +19,7 @@
    [datalevin.db.result-cache :as result-cache]
    [datalevin.db.store :refer [remote-store?]]
    [datalevin.index :as idx]
-   [datalevin.inline :refer [update assoc]]
+   [datalevin.inline :as inl :refer [update assoc]]
    [datalevin.interface :as i :refer [dir kv-info last-modified opts schema]]
    [datalevin.lmdb :as l]
    [datalevin.native-value :as nv]
@@ -55,7 +55,8 @@
   [store]
   (if (instance? Store store)
     (l/writing? (.-lmdb ^Store store))
-    (and (satisfies? l/IWriting store) (l/writing? store))))
+    (and (inl/implements-protocol? l/IWriting store)
+         (l/writing? store))))
 
 (declare stage-invalidation!)
 
@@ -65,7 +66,8 @@
   (loop []
     (if-let [^LRUCache cache (.get ^ConcurrentHashMap caches cache-dir)]
       (let [result (locking (.publicationLock cache)
-                     (if (identical? cache (.get ^ConcurrentHashMap caches cache-dir))
+                     (if (identical? cache (.get ^ConcurrentHashMap caches
+                                                 cache-dir))
                        (f cache)
                        ::retry))]
         (if (identical? result ::retry) (recur) result))
@@ -108,8 +110,10 @@
 
 (defn- mark-remote-schema-revision!
   [store revision]
-  (when (and (remote-store? store) (some? revision))
-    (.put ^ConcurrentHashMap remote-cache-schema-revision (dir store) revision)))
+  (when (and (remote-store? store)
+             (some? revision))
+    (.put ^ConcurrentHashMap remote-cache-schema-revision (dir store)
+          revision)))
 
 (defn- should-check-remote-cache?
   [store cache]
@@ -163,7 +167,7 @@
   ([store target remote-max-tx schema-revision cache-limit]
    (when-not (writing-view? store)
      (let [target        (long (or target 0))
-         cached-max-tx (cached-remote-cache-max-tx store)]
+           cached-max-tx (cached-remote-cache-max-tx store)]
        (if-some [^LRUCache cache (cache-for-store store)]
          (if (or (< ^long (.target cache) ^long target)
                  (remote-schema-changed? store schema-revision)
@@ -208,7 +212,8 @@
   [store]
   (when-not (writing-view? store)
     (if-some [^LRUCache cache (cache-for-store store)]
-      (when (and (pos? (.capacity cache)) (not (.isDisabled cache)))
+      (when (and (pos? (.capacity cache))
+                 (not (.isDisabled cache)))
         (let [target (long (or (last-modified store) 0))]
           (when (< (.target cache) target)
             (refresh-cache store target))))
@@ -223,7 +228,9 @@
   [store]
   (when-not (writing-view? store)
     (let [cache (cache-for-store store)]
-      (and cache (pos? (.capacity cache)) (not (.isDisabled cache))))))
+      (and cache
+           (pos? (.capacity cache))
+           (not (.isDisabled cache))))))
 
 (defn disable-cache
   [store]
@@ -235,19 +242,22 @@
 
 (defn cache-get
   [store k]
-  (when-let [^LRUCache cache (when-not (writing-view? store) (cache-for-store store))]
+  (when-let [^LRUCache cache (when-not (writing-view? store)
+                               (cache-for-store store))]
     (when-some [entry (.get cache k)]
       (result-cache/restore entry))))
 
 (defn cache-put
   [store k v]
-  (when-let [^LRUCache cache (when-not (writing-view? store) (cache-for-store store))]
+  (when-let [^LRUCache cache (when-not (writing-view? store)
+                               (cache-for-store store))]
     (when-some [entry (result-cache/snapshot v)]
       (.put cache k entry))))
 
 (defn ^:no-doc cache-token
   [store]
-  (when-let [^LRUCache cache (when-not (writing-view? store) (cache-for-store store))]
+  (when-let [^LRUCache cache (when-not (writing-view? store)
+                               (cache-for-store store))]
     [cache (.generation cache)]))
 
 (defn- cache-entry-if-current
@@ -275,27 +285,29 @@
   (if-some [entry (result-cache/snapshot result)]
     (do
       (cache-entry-if-current store token k entry)
-      (if (and (instance? Store store) (instance? FastList result)
+      (if (and (instance? Store store)
+               (instance? FastList result)
                (contains? owned-tuple-cache-ops (first k)))
         result
         (result-cache/restore entry)))
     result))
 
 (defn ^:no-doc check-remote-read!
-  "Validate local lifecycle and cancellation before a remote read, without an RPC."
+  "Validate local lifecycle and cancellation before a remote read, without an
+  RPC."
   [store]
   ;; Cache hits may run without a request budget. Do not clear the interrupt.
   (when (.isInterrupted (Thread/currentThread))
     (throw (InterruptedException. "Request interrupted")))
   (cr/check! :request)
-  (when (satisfies? i/IRemoteReadLifecycle store)
+  (when (inl/implements-protocol? i/IRemoteReadLifecycle store)
     (i/check-remote-read-open! store)))
 
 (defn remote-read-cacheable?
   ([store] (remote-read-cacheable? store false))
   ([store prepare?]
    (and (not nv/*wire-reader*)
-        (or (not (satisfies? i/IRemoteReadCache store))
+        (or (not (inl/implements-protocol? i/IRemoteReadCache store))
             (do
               (when prepare? (i/prepare-remote-read-cache! store))
               (i/remote-read-cacheable? store))))))
@@ -304,22 +316,26 @@
   "Retain an RPC result in the DB's bounded read cache. Callers either validate
   freshness before entering or supply a validator, run only for prospective
   hits. All writes invalidate these opaque results. Transaction reads,
-  receiver bindings, and mutable inputs/results bypass retention. Local lifecycle
+  receiver bindings, and mutable inputs/results bypass retention. Local
+  lifecycle
   and cancellation checks apply independently of the freshness interval. Request
   identity uses serialized bytes."
   ([store key read-result] (cached-remote-read store key nil read-result))
   ([store key validate read-result]
    (check-remote-read! store)
-   (when (and validate (nil? (cache-for-store store)))
+   (when (and validate
+              (nil? (cache-for-store store)))
      (validate))
    (if (and (cache-active? store)
             (remote-cache/immutable-data? key)
             (remote-read-cacheable? store true))
      (let [key    [:remote-read (remote-cache/serialized-key key)]
            cached (cache-get store key)
-           _      (when (and validate cached) (validate))
+           _      (when (and validate
+                             cached) (validate))
            token  (cache-token store)
-           cached (if (and validate cached) (cache-get store key) cached)]
+           cached (if (and validate
+                           cached) (cache-get store key) cached)]
        (if-some [cached cached]
          (if (remote-read-cacheable? store)
            (do
@@ -416,10 +432,11 @@
           position (case (first pattern)
                      (:search :search-tuples :first :count) 3
                      :av-datoms                             2
-                     (:datoms :populated?)                  (case (get pattern 1)
-                                                              :ave 3
-                                                              :eav 4
-                                                              nil)
+                     (:datoms :populated?)
+                     (case (get pattern 1)
+                       :ave 3
+                       :eav 4
+                       nil)
                      nil)
           value    (when position (get pattern position))]
       (if (or (number? value) (sequential? value))
@@ -428,17 +445,20 @@
               normalized
               (case vt
                 (:db.type/long :db.type/ref)
-                (if (and (number? value) (not (instance? Long value)))
+                (if (and (number? value)
+                         (not (instance? Long value)))
                   (long value)
                   value)
 
                 :db.type/double
-                (if (and (number? value) (not (instance? Double value)))
+                (if (and (number? value)
+                         (not (instance? Double value)))
                   (double value)
                   value)
 
                 :db.type/float
-                (if (and (number? value) (not (instance? Float value)))
+                (if (and (number? value)
+                         (not (instance? Float value)))
                   (float value)
                   value)
 
@@ -477,7 +497,8 @@
                        key      (conj identity :datalevin.db/storage-key
                                       (remote-cache/serialized-key owned))]
                    ;; Metadata is excluded from key equality and hashing.
-                   (if mutable? (with-meta key {:datalevin.db/index-pattern owned}) key)))
+                   (if mutable?
+                     (with-meta key {:datalevin.db/index-pattern owned}) key)))
                pattern)]
     (storage-cache-dependencies
       store
@@ -485,7 +506,8 @@
                           (get-in @(kv-info (.-lmdb ^Store store))
                                   [:runtime-opts :udf-registry]))]
         (if (cd/custom-schema? (schema store))
-          (conj pattern :datalevin.db/codec [registry (udf/generation registry)])
+          (conj pattern :datalevin.db/codec
+                [registry (udf/generation registry)])
           pattern)
         pattern))))
 
@@ -494,7 +516,8 @@
   `(let [store#      ~store
          remote?#    (remote-store? store#)
          ;; Direct index reads can bypass db?, including on retained DB views.
-         _#          (when (and remote?# (cache-active? store#))
+         _#          (when (and remote?#
+                                (cache-active? store#))
                        (refresh-remote-cache! store#))
          cache#      (when-not (writing-view? store#) (cache-for-store store#))
          cache?#     (and cache#
@@ -512,7 +535,8 @@
          (when remote?# (check-remote-read! store#))
          (result-cache/restore cached#))
        (let [res# ~body]
-         (if (and key# (or (not remote?#) (remote-read-cacheable? store#)))
+         (if (and key#
+                  (or (not remote?#) (remote-read-cacheable? store#)))
            (cache-result store# [cache# generation#] key# res#)
            res#)))))
 
@@ -534,7 +558,8 @@
         (if (or (nil? tx-data) (>= (long n) (invalidation-limit cache)))
           (.clear cache)
           (let [touches (deps/tx-touch-summary tx-data cache)]
-            (deps/remove-affected-cache-entries! store cache touches tx-data)))))
+            (deps/remove-affected-cache-entries! store cache touches
+                                                 tx-data)))))
     (.setTarget cache (long target))))
 
 (deftype ^:private ReadCacheCommit [store ^objects pending]
@@ -548,10 +573,12 @@
         (if cache
           (do
             (locking cache
-              (let [batches (aget pending 3)
+              (let [batches
+                    (aget pending 3)
                     datoms (if batches (eduction cat batches) (aget pending 0))]
                 (invalidate-local! store cache datoms
-                                   (long (aget pending 1)) (long (aget pending 2))))
+                                   (long (aget pending 1))
+                                   (long (aget pending 2))))
               (.beginCommit cache))
             (try (commit!) (finally (.endCommit cache))))
           (commit!))))))
@@ -560,19 +587,22 @@
   [^Store store tx-data target n cache]
   ;; The Store's shared native slot identifies the transaction without borrowing
   ;; the scoped writer or draining a frozen suffix.
-  (let [rtx @(.-write-txn store)
+  (let [rtx              @(.-write-txn store)
         ^ReadCacheCommit boundary
         (or (l/transaction-commit-boundary rtx)
-            (let [boundary (ReadCacheCommit. store (object-array [nil 0 0 nil]))]
+            (let [boundary (ReadCacheCommit. store
+                                             (object-array [nil 0 0 nil]))]
               (l/enlist-commit-boundary! rtx boundary)
               boundary))
         ^objects pending (.-pending boundary)
-        before (long (aget pending 2))
-        total (+ before (long n))]
-    (aset pending 1 (Long/valueOf (max (long (aget pending 1)) (long (or target 0)))))
+        before           (long (aget pending 2))
+        total            (+ before (long n))]
+    (aset pending 1 (Long/valueOf (max (long (aget pending 1))
+                                       (long (or target 0)))))
     (aset pending 2 (Long/valueOf total))
     (when (pos? (long n))
-      (if (and tx-data (< total (invalidation-limit cache)))
+      (if (and tx-data
+               (< total (invalidation-limit cache)))
         (if-let [^FastList batches (aget pending 3)]
           (.add batches tx-data)
           (if (zero? before)
@@ -593,9 +623,11 @@
   ([store tx-data target remote-max-tx]
    (invalidate-cache store tx-data target remote-max-tx nil))
   ([store tx-data target remote-max-tx datom-count]
-   (let [^LRUCache cache (cache-for-store store)
+   (let [^LRUCache cache
+         (cache-for-store store)
          n (long (or datom-count
-                     (when (instance? Collection tx-data) (.size ^Collection tx-data))
+                     (when (instance? Collection tx-data)
+                       (.size ^Collection tx-data))
                      (bounded-count (invalidation-limit cache) tx-data)))]
      (if (writing-view? store)
        (when (instance? Store store)
@@ -610,7 +642,8 @@
                    ;; Reports omit other clients' commits and in-flight reads.
                    (do (.beginInvalidation current (long (or target 0)))
                        (.clear current))
-                   (invalidate-local! store current tx-data (long (or target 0)) n))))
+                   (invalidate-local! store current tx-data (long (or target 0))
+                                      n))))
              (mark-remote-cache-max-tx! store remote-max-tx)))
          (refresh-cache store target remote-max-tx))))))
 

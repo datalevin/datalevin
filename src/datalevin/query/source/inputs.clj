@@ -8,7 +8,8 @@
 ;; You must not remove this notice, or any other, from this software.
 ;;
 (ns ^:no-doc datalevin.query.source.inputs
-  "Bounded item and tuple-prefix readers shared by input and collection capture."
+  "Bounded item and tuple-prefix readers shared by input and collection
+  capture."
   (:require
    [datalevin.query.source :as source]
    [datalevin.query.source.value :refer [fail!]]

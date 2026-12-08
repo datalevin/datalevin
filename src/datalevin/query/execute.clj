@@ -210,10 +210,16 @@
 (defn- terminal-collection-symbols
   [{:keys [parsed-q rels late-clauses result-set]
     :as context}]
-  (when (and *terminal-result-collection?* (nil? result-set) (empty? rels)
-             (empty? late-clauses) (nil? (:post-top-k-enrichment context)))
+  (when (and *terminal-result-collection?*
+             (nil? result-set)
+             (empty? rels)
+             (empty? late-clauses)
+             (nil? (:post-top-k-enrichment context)))
     (let [{:keys [qfind qwith qhaving qreturn-map]} parsed-q]
-      (when (and (instance? FindRel qfind) (nil? qwith) (empty? qhaving) (nil? qreturn-map)
+      (when (and (instance? FindRel qfind)
+                 (nil? qwith)
+                 (empty? qhaving)
+                 (nil? qreturn-map)
                  (seq (:elements qfind)))
         ;; A variable-only projection satisfies the adaptive find restrictions.
         (reduce (fn [vars element]
@@ -224,11 +230,11 @@
 
 (defn- root-access-demand
   [parsed-q]
-  (let [ordering     (:qorder parsed-q)
-        query-limit  (:qlimit parsed-q)
-        finite-limit (when (and (some? query-limit)
-                                (not= -1 query-limit))
-                       query-limit)
+  (let [ordering      (:qorder parsed-q)
+        query-limit   (:qlimit parsed-q)
+        finite-limit  (when (and (some? query-limit)
+                                 (not= -1 query-limit))
+                        query-limit)
         required-vars (set (dp/find-vars (:qfind parsed-q)))]
     (cond
       (and (seq ordering)
@@ -392,7 +398,8 @@
   [context]
   (if-let [plan (::fused/plan context)]
     (let [executed (fused/execute context plan)]
-      (if (and executed (nil? (:fallback executed))) executed
+      (if (and executed
+               (nil? (:fallback executed))) executed
           ;; A schema commit after admission invalidates both the fusion proof
           ;; and the ordinary plan's uniqueness assumptions. Rebuild once using
           ;; the current schema, with the conventional executor in control.
@@ -506,18 +513,23 @@
   [context run?]
   (binding [qu/*implicit-source* (get (:sources context) '$)
             witness/*explain*    qplan/*explain*]
-    (let [{:keys [result-set] :as context} (planning context)
+    (let [{:keys [result-set] :as context}
+          (planning context)
 
-          ordinary?  (and (not= result-set #{}) (nil? (::result-policy context))
+          ordinary?  (and (not= result-set #{})
+                          (nil? (::result-policy context))
                           (= *access-methods* default-access-methods))
-          fused-plan (when (and ordinary? qagg/*unique-group-aggregation?*)
+          fused-plan (when (and ordinary?
+                                qagg/*unique-group-aggregation?*)
                        (fused/plan context))
           context    (cond
                        fused-plan
                        (assoc context ::fused/plan fused-plan
                               :fused-aggregation-plan (:summary fused-plan))
-                       (and ordinary? (nil? result-set))
-                       (-> context live-projection/plan aggregate-plan/plan-local-minima)
+                       (and ordinary?
+                            (nil? result-set))
+                       (-> context live-projection/plan
+                         aggregate-plan/plan-local-minima)
                        :else context)]
       (if (= result-set #{})
         (do (plan-explain) context)
@@ -610,18 +622,18 @@
     ;; columns from an empty intermediate.
     (if (zero? n)
       (r/relation! output-attrs (FastList.))
-      (let [indices (mapv attrs cols)
-            missing (into []
-                          (keep-indexed
-                            (fn [i idx]
-                              (when (nil? idx) (nth cols i))))
-                          indices)
+      (let [indices    (mapv attrs cols)
+            missing    (into []
+                             (keep-indexed
+                               (fn [i idx]
+                                 (when (nil? idx) (nth cols i))))
+                             indices)
 
-            _ (when (seq missing)
-                (raise "Access fragment lost projected columns"
-                       {:missing   missing
-                        :available (keys attrs)
-                        :projected cols}))
+            _          (when (seq missing)
+                         (raise "Access fragment lost projected columns"
+                                {:missing   missing
+                                 :available (keys attrs)
+                                 :projected cols}))
 
             projected  (FastList. n)
             ^ints idxs (int-array indices)
@@ -638,8 +650,9 @@
   [parsed-q source-db relation join output-cols]
   (let [pattern (shape/pattern-form
                   (nth (:qorig-where parsed-q) (:clause-idx join)))
-        ^java.util.List tuples (:tuples relation)
-        joined (FastList.)]
+        ^java.util.List tuples
+        (:tuples relation)
+        joined  (FastList.)]
     (dotimes [i (.size tuples)]
       (let [tuple   (.get tuples i)
             one     (r/relation! (:attrs relation)
@@ -652,8 +665,8 @@
         ;; nil tuple list; it is an empty join result, not an input to
         ;; `prod-rel`.
         (when (some? (:tuples lookup))
-          (let [result (reduce r/prod-rel
-                               (qresolve/collapse-rels [one] lookup))
+          (let [result    (reduce r/prod-rel
+                                  (qresolve/collapse-rels [one] lookup))
                 projected (project-access-relation result output-cols)]
             (.addAll joined ^java.util.Collection (:tuples projected))))))
     (r/relation! (qplan/cols->attrs output-cols) joined)))
@@ -700,7 +713,8 @@
 (defn- past-top-k-boundary?
   [path demand find-vars order rows frontier window-end]
   (let [window-end (long window-end)]
-    (when (and frontier (<= window-end (long (count rows))))
+    (when (and frontier
+               (<= window-end (long (count rows))))
       (let [cmp          (order-comps (tuple-get (first rows)) find-vars order)
             cutoff-row   (nth (sort cmp rows) (unchecked-dec window-end))
             order-var    (first order)
@@ -834,7 +848,8 @@
                                   window-end))
         attempt-work
         (cond-> work
-          (and budgeted? (pos? (long work-budget)))
+          (and budgeted?
+               (pos? (long work-budget)))
           (assoc :batch-size
                  (min (long (or (:batch-size work) work-budget))
                       (long work-budget)))
@@ -844,7 +859,8 @@
                  :emitted sample-scanned))
         fallback-query #(execute-access-fallback fallback inputs %)]
     (cond
-      (and empty-window? (zero? window-end))
+      (and empty-window?
+           (zero? window-end))
       []
 
       sample-done?
@@ -876,7 +892,8 @@
                 (if (zero? (.size ^java.util.List tuples))
                   (if exhausted?
                     (finish rows)
-                    (if (and retry-empty? (pos? batch-work))
+                    (if (and retry-empty?
+                             (pos? batch-work))
                       (recur rows (unchecked-inc-int batches) scanned)
                       (fallback-query :empty-batch)))
                   (let [batch-result
@@ -1001,7 +1018,9 @@
   [find return-map context ordered? tuples]
   (if-let [post-process (:post-process (::result-policy context))]
     (post-process find return-map tuples ordered?)
-    (if (and ordered? return-map (instance? FindRel find))
+    (if (and ordered?
+             return-map
+             (instance? FindRel find))
       (tuples->return-map return-map tuples nil true)
       (-post-process find return-map tuples))))
 
@@ -1021,15 +1040,19 @@
          all-vars      (concatv find-vars (map :symbol with))
          aggregate?    (some #(or (dp/aggregate? %) (dp/find-expr? %))
                              find-elements)
-         count-plan    (when (and aggregate? (nil? options))
+         count-plan    (when (and aggregate?
+                                  (nil? options))
                          (aggregate-plan/distinct-count-plan parsed-q))
          pull?         (some dp/pull? find-elements)
          return-map    (:qreturn-map parsed-q)
          ;; Collection shaping removes the tuple columns, and pull replaces IDs
-         ;; with maps. Select their order/window while the sort keys still exist.
+         ;; with maps. Select their order/window while the sort keys still
+         ;; exist.
          select-before-projection?
          (or (instance? FindColl find)
-             (and (instance? FindRel find) pull? (:qorder parsed-q)))
+             (and (instance? FindRel find)
+                  pull?
+                  (:qorder parsed-q)))
          order
          (when (:qorder parsed-q)
            (result/prepare-order find-vars (:qorder parsed-q)
@@ -1040,21 +1063,25 @@
        (let [simplified         (when (and (seq count-plan)
                                            (nil? (::result-policy context)))
                                   (aggregate-plan/simplify-distinct-counts
-                                    find-elements count-plan (:sources context)))
+                                    find-elements count-plan
+                                    (:sources context)))
              aggregate-elements (or (:elements simplified) find-elements)
 
-             _ (when (and qplan/*explain* simplified)
-                 (vswap! qplan/*explain* assoc :aggregate-count-rewrites
-                         (:rewrites simplified)))
+             _
+             (when (and qplan/*explain*
+                        simplified)
+               (vswap! qplan/*explain* assoc :aggregate-count-rewrites
+                       (:rewrites simplified)))
 
-             context      (if options
-                            (assoc context ::result-policy options)
-                            context)
-             fused-result (:fused-aggregation context)
+             context            (if options
+                                  (assoc context ::result-policy options)
+                                  context)
+             fused-result       (:fused-aggregation context)
              reduced
              (or (when fused-result
                    (cond-> fused-result
-                     (and keep-group? (not (:having-applied? fused-result)))
+                     (and keep-group?
+                          (not (:having-applied? fused-result)))
                      (update :rows #(filter keep-group? %))))
                  (when (and aggregate?
                             (nil? (::result-policy context))
@@ -1073,21 +1100,27 @@
              (cond->> (if reduced (:rows reduced) (:result-set context))
                ;; Find expressions can consume several input columns while
                ;; producing one result column. Remove only the :with columns.
-               (and with (nil? reduced)) (mapv #(subvec % 0 find-width))
+               (and with
+                    (nil? reduced)) (mapv #(subvec % 0 find-width))
 
-               (and aggregate? (nil? reduced))
+               (and aggregate?
+                    (nil? reduced))
                (aggregate-results aggregate-elements context)
 
-               (and keep-group? (nil? reduced))
+               (and keep-group?
+                    (nil? reduced))
                (filter keep-group?)
 
-               (and select-before-projection? order)
-               ;; Return maps can collapse equal pulls or duplicate column names.
+               (and select-before-projection?
+                    order)
+               ;; Return maps can collapse equal pulls or duplicate column
+               ;; names.
                ;; Apply their window after shaping and deduplication.
                (#(order % (when-not return-map (:qlimit parsed-q))
                         (if return-map 0 (:qoffset parsed-q))))
 
-               (and select-before-projection? (nil? order))
+               (and select-before-projection?
+                    (nil? order))
                (#(result-window % (:qlimit parsed-q) (:qoffset parsed-q)))
 
                pull?
@@ -1096,7 +1129,8 @@
                true
                (post-process-results
                  find return-map context
-                 (boolean (and select-before-projection? order))))]
+                 (boolean (and select-before-projection?
+                               order))))]
          (result-explain context result)
          (cond
            select-before-projection?
@@ -1124,12 +1158,14 @@
                      (execute-query outer-query inputs))]
       (when qplan/*explain*
         (vswap! qplan/*explain* assoc :aggregate-enrichment
-                (assoc summary :selected-count (count selected)) :result result))
+                (assoc summary :selected-count (count selected)) :result
+                result))
       result)
     (let [[parsed-q context] (apply-post-top-k-enrichment parsed-q context)
           [original process] *result-processor*
           ;; Rewrites and access subqueries can change the projection. Only the
-          ;; matching result shape may reuse this processor; windows stay dynamic.
+          ;; matching result shape may reuse this processor; windows stay
+          ;; dynamic.
           reusable?
           (and process
                (identical? (:qfind original) (:qfind parsed-q))
@@ -1166,13 +1202,14 @@
       ;; Native tuple plans and their statistics see only the store. Resolve
       ;; simulated changes through the DB's merged datoms instead.
       (let [context (rules/rewrite context)
-            _ (build-explain)
+            _       (build-explain)
             clauses (sort-late-clauses
                       (qresolve/bound-vars context) (:rules context)
-                      (get-in context [:parsed-q :qorig-where]) (:sources context))
+                      (get-in context [:parsed-q :qorig-where])
+                      (:sources context))
             context (assoc context :late-clauses clauses)]
         (plan-explain)
-        (binding [qu/*implicit-source* (get (:sources context) '$)
+        (binding [qu/*implicit-source*              (get (:sources context) '$)
                   qresolve/*singleton-domain-scan?* false]
           (if execute?
             (reduce qresolve/resolve-clause context clauses)
@@ -1218,14 +1255,14 @@
   [parsed-q inputs _access-plans alternative]
   (let [{:keys [mode source outer-query access-plan] :as plan}
         (:plan alternative)
-        adaptive?     (#{:adaptive-top-k :adaptive-limit} mode)
+        adaptive?      (#{:adaptive-top-k :adaptive-limit} mode)
         residual-query (access-batch-query parsed-q access-plan adaptive?)
-        outer-query   (or outer-query
-                          (when (:correlated? access-plan)
-                            (access-outer-query parsed-q access-plan)))
-        plan          (assoc plan
-                             :residual-query residual-query
-                             :outer-query outer-query)]
+        outer-query    (or outer-query
+                           (when (:correlated? access-plan)
+                             (access-outer-query parsed-q access-plan)))
+        plan           (assoc plan
+                              :residual-query residual-query
+                              :outer-query outer-query)]
     (case mode
       :adaptive-top-k
       (top-k-pushdown-query parsed-q inputs plan)
@@ -1299,7 +1336,8 @@
 
 (defn- window-input-index
   [qin sym]
-  (loop [i 0, bindings (seq qin)]
+  (loop [i        0,
+         bindings (seq qin)]
     (when bindings
       (let [binding (first bindings)]
         (if (and (instance? BindScalar binding)
@@ -1320,8 +1358,9 @@
                 (let [idx (window-input-index (:qin parsed-q) v)
                       x   (when idx (nth inputs idx nil))]
                   (when-not idx
-                    (raise "Dynamic window variable must be a scalar :in binding"
-                           {:error :prepared/query-inputs :variable v}))
+                    (raise
+                      "Dynamic window variable must be a scalar :in binding"
+                      {:error :prepared/query-inputs :variable v}))
                   (when-not (and (integer? x)
                                  (if positive?
                                    (pos? (long x))
@@ -1329,7 +1368,8 @@
                     (raise (str "Dynamic " label " must be "
                                 (if positive? "a positive" "a nonnegative")
                                 " integer")
-                           {:error :prepared/query-inputs :variable v :value x}))
+                           {:error :prepared/query-inputs :variable v
+                            :value x}))
                   (long x))
                 v))]
         (assoc parsed-q
@@ -1339,25 +1379,31 @@
 
 (defn- try-ordered-minimum [parsed inputs run?]
   (when (= default-access-methods *access-methods*)
-    (let [explain qplan/*explain*
-          planned! (when explain #(do (vswap! explain assoc :building-time 0) (plan-explain)))]
-      (when-let [{:keys [row] :as trial} (ordered-minimum/probe parsed inputs run? planned!)]
-        (when explain (vswap! explain assoc :ordered-minimum (dissoc trial :row)))
+    (let [explain  qplan/*explain*
+          planned! (when explain #(do (vswap! explain assoc :building-time 0)
+                                   (plan-explain)))]
+      (when-let [{:keys [row] :as trial} (ordered-minimum/probe
+                                           parsed inputs run? planned!)]
+        (when explain (vswap! explain assoc :ordered-minimum
+                              (dissoc trial :row)))
         (when (or row (not run?))
           (let [result (when row (-post-process (:qfind parsed) nil [row]))]
             (when explain
-              (result-explain {:run? run? :graph {} :explain-actual-result-size (if row 1 0)})
+              (result-explain {:run? run? :graph {}
+                               :explain-actual-result-size (if row 1 0)})
               (let [selected {:kind :ordered-minimum}]
                 (vswap! explain assoc :selected-plan-alternative selected
                         :recommended-plan-alternative selected)
-                (when run? (vswap! explain assoc :executed-plan-alternative selected :result result))))
+                (when run? (vswap! explain assoc :executed-plan-alternative
+                                   selected :result result))))
             (if run? result trial)))))))
 
 (defn q*
   ([parsed-q inputs] (q* parsed-q inputs nil))
   ([parsed-q inputs point-reader]
    (binding [probe/*budget*     (probe/query-budget inputs)
-             timeout/*deadline* (timeout/effective-deadline (:qtimeout parsed-q))]
+             timeout/*deadline* (timeout/effective-deadline
+                                  (:qtimeout parsed-q))]
      (let [parsed-q (resolve-window parsed-q inputs)
            point-result
            (if point-reader
@@ -1426,7 +1472,8 @@
                                      (:qtimeout parsed-q))
                 *result-processor* processor]
         (let [parsed-q (resolve-window parsed-q inputs)
-              result   (if (and range-reader (not qplan/*explain*)
+              result   (if (and range-reader
+                                (not qplan/*explain*)
                                 (= default-access-methods *access-methods*))
                          (range-reader parsed-q inputs)
                          point-lookup/unsupported)]
@@ -1443,7 +1490,8 @@
 (defn plan-context*
   [parsed-q inputs]
   (binding [probe/*budget*     (probe/query-budget inputs)
-            timeout/*deadline* (timeout/effective-deadline (:qtimeout parsed-q))]
+            timeout/*deadline* (timeout/effective-deadline
+                                 (:qtimeout parsed-q))]
     (let [parsed-q          (resolve-window parsed-q inputs)
           plans             (discover-access-plans parsed-q inputs)
           [parsed-q inputs] (plugin-inputs parsed-q inputs)]
@@ -1455,7 +1503,8 @@
         database (when shape (point-lookup-projection-db shape inputs))]
     (if database
       (explain-point-lookup-projection-plan! shape)
-      (binding [timeout/*deadline* (timeout/effective-deadline (:qtimeout parsed-q))]
+      (binding [timeout/*deadline* (timeout/effective-deadline
+                                     (:qtimeout parsed-q))]
         (or (try-ordered-minimum parsed-q inputs false)
             (result-explain (plan-context* parsed-q inputs)))))))
 
@@ -1473,8 +1522,9 @@
   cardinality probes do not retain the complete intermediate relation."
   [parsed-q inputs]
   (binding [live-projection/*enabled?* false
-            probe/*budget*     (probe/query-budget inputs)
-            timeout/*deadline* (timeout/effective-deadline (:qtimeout parsed-q))]
+            probe/*budget*             (probe/query-budget inputs)
+            timeout/*deadline*         (timeout/effective-deadline
+                                         (:qtimeout parsed-q))]
     (let [udf-db (first (filter db/-searchable? inputs))]
       (binding [built-ins/*udf-db* udf-db]
         (let [{:keys [plan graph sources late-clauses rels result-set]
@@ -1484,7 +1534,8 @@
               (vec
                 (for [[src components] plan
                       plans            components]
-                  [(sources src) (vec (mapcat :steps plans)) plans (get graph src)]))]
+                  [(sources src) (vec (mapcat :steps plans))
+                   plans (get graph src)]))]
           (cond
             (= result-set #{}) 0
 
@@ -1524,13 +1575,21 @@
               (for [[source steps stages nodes] component-plans]
                 (let [estimates (into {}
                                       (map (fn [{:keys [steps size cost]}]
-                                             [(:out (peek steps)) {:size size :cost cost}]))
+                                             [(:out (peek steps))
+                                              {:size size :cost cost}]))
                                       stages)
-                      anchor (count-anchor/choose-plan source nodes steps estimates)
-                      bitmap (count-bitmap/choose-plan source nodes steps estimates anchor)
-                      bridge (count-bridge/choose-plan source nodes steps estimates anchor)]
-                  (or (when bitmap (plan-count-bitmap/execute source bitmap qplan/step-execute))
+                      anchor    (count-anchor/choose-plan source nodes steps
+                                                          estimates)
+                      bitmap    (count-bitmap/choose-plan source nodes steps
+                                                          estimates anchor)
+                      bridge    (count-bridge/choose-plan source nodes steps
+                                                          estimates anchor)]
+                  (or (when bitmap (plan-count-bitmap/execute
+                                     source bitmap qplan/step-execute))
                       (cond
-                        bridge (plan-count/execute-bridge source bridge qplan/step-execute)
-                        anchor (plan-count/execute-anchored source anchor qplan/step-execute)
-                        :else (qplan/count-steps source steps estimates))))))))))))
+                        bridge (plan-count/execute-bridge source bridge
+                                                          qplan/step-execute)
+                        anchor (plan-count/execute-anchored
+                                 source anchor qplan/step-execute)
+                        :else (qplan/count-steps source steps
+                                                 estimates))))))))))))

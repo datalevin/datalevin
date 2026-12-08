@@ -31,7 +31,8 @@
       (.addSuppressed ^Throwable primary abort-error))))
 
 (defn- publish-local-db
-  "Publish the final writer view when its counters describe the surviving writes."
+  "Publish the final writer view when its counters describe the surviving
+  writes."
   [^DB before ^DB final-db wrote? kv]
   (let [^Store initial-store (.-store before)
         ^Store final-store   (.-store final-db)
@@ -49,7 +50,9 @@
                                    initial-store
                                    final-store)
                                  kv))]
-    (if (and wrote? same-state? (== committed-tx (.-max-tx final-db)))
+    (if (and wrote?
+             same-state?
+             (== committed-tx (.-max-tx final-db)))
       (-> (db/transfer final-db store)
           (db/carry-runtime-opts before)
           db/adopt-current-db!)
@@ -59,7 +62,8 @@
 
 (defn- publish-remote-db
   [^DB before ^DB final-db store info]
-  (if (and final-db (some? (:last-modified info))
+  (if (and final-db
+           (some? (:last-modified info))
            (= (:max-tx info) (.-max-tx final-db))
            (= (:max-eid info) (.-max-eid final-db)))
     (do
@@ -161,6 +165,7 @@
           (local-transaction! conn before timeout-option body))))))
 
 (defmacro ^:no-doc with-compatibility-transaction
-  "Run a compatibility transaction and return its body's result after publication."
+  "Run a compatibility transaction and return its body's result after
+  publication."
   [[conn orig-conn opts] & body]
   `(compatibility-transaction! ~orig-conn ~opts (fn [~conn] ~@body)))

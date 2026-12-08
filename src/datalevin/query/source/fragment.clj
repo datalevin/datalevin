@@ -10,6 +10,7 @@
 (ns ^:no-doc datalevin.query.source.fragment
   "Owned boundaries between a native prefix and one parameterized SQL fragment."
   (:require
+   [datalevin.inline :as inl]
    [clojure.set :as set]
    [datalevin.parser :as parser]
    [datalevin.query.source :as source]
@@ -52,7 +53,8 @@
 
 (defn- fragment-shape
   [compilation input external elements]
-  (let [{:keys [entries compiled prepared]} compilation
+  (let [{:keys [entries compiled prepared]}
+        compilation
 
         parsed        (:parsed compiled)
         [root]        (:regions compiled)
@@ -119,7 +121,8 @@
             (cond
               (nil? out)               (reduced nil)
               (instance? Pattern node) (update out :native conj node)
-              (and (instance? Predicate node) (get exported (+ base (long i))))
+              (and (instance? Predicate node)
+                   (get exported (+ base (long i))))
               (update out :remote conj (get exported (+ base (long i))))
               (and (instance? Predicate node)
                    (set/subset? (vars node) native-vars)
@@ -136,13 +139,15 @@
         with          (mapv :symbol (:qwith parsed))
         boundary-vars (set/union anchors (set/difference parameters bound))
         taken         (set/union native-vars remote-vars)]
-    (when (and (or (and (seq native) (seq native-nodes))
+    (when (and (or (and (seq native)
+                        (seq native-nodes))
                    (and (empty? native)
                         (empty? (:native clauses))
                         (seq parameters)
                         (every? #(= (input-types %) (types %)) shared)))
                (or (empty? parameters) (seq anchors))
-               clauses (seq boundary-vars)
+               clauses
+               (seq boundary-vars)
                (every? taken (concat (map :variable elements) with))
                (every? #(or (not= :aggregate (:kind %))
                             (remote-vars (:variable %)))
@@ -180,7 +185,8 @@
                                :nullable? false)
                     boundary)
                   (cond-> [{:variable group-var :type :long :nullable? false}]
-                    (and aggregate? (seq native-with))
+                    (and aggregate?
+                         (seq native-with))
                     (conj {:variable  witness-var
                            :type      :long
                            :nullable? false})))
@@ -216,14 +222,15 @@
          :request
          (merge
            (:request (first (:groups prepared)))
-           (when (and
-                   (not aggregate?)
-                   (= 1 (count native) (count external))
-                   (true?
-                     (get-in
-                       external
-                       [0 :descriptor
-                        :datalevin.query.source/independent-rows-upper-bound?])))
+           (when
+             (and
+               (not aggregate?)
+               (= 1 (count native) (count external))
+               (true?
+                 (get-in
+                   external
+                   [0 :descriptor
+                    :datalevin.query.source/independent-rows-upper-bound?])))
              {:datalevin.query.source/independent-rows-upper-bound? true})
            {:mode              :relational-fragment
             :semantics-version 1
@@ -261,7 +268,8 @@
                     (:control runtime) {:retained-bytes (+ 8192 (* 8192 n))})]
     (try
       (when-let [shape (shape compilation input external)]
-        (let [token (rt/charge-copy! runtime (dissoc (:request shape) :control))]
+        (let [token (rt/charge-copy! runtime
+                                     (dissoc (:request shape) :control))]
           (try
             (if-let [response (rt/invoke
                                 runtime :planning
@@ -273,18 +281,16 @@
                     (value/plain-map? response)
                     (= #{:plan :columns :constraints}
                        (disj (set (keys response))
-                             :datalevin.query.source/independent-rows-upper-bound))
+                             ::source/independent-rows-upper-bound))
                     (or (not (contains?
-                               response
-                               :datalevin.query.source/independent-rows-upper-bound))
-                        (let [n (:datalevin.query.source/independent-rows-upper-bound
-                                 response)]
-                          (and
-                            (get-in
-                              shape
-                              [:request
-                               :datalevin.query.source/independent-rows-upper-bound?])
-                            (integer? n) (<= 0 n Long/MAX_VALUE))))
+                               response ::source/independent-rows-upper-bound))
+                        (let [n (::source/independent-rows-upper-bound
+                                  response)]
+                          (and (get-in shape
+                                       [:request
+                                        ::source/independent-rows-upper-bound?])
+                               (integer? n)
+                               (<= 0 n Long/MAX_VALUE))))
                     (value/plain-map?
                       (:plan response))
                     (= (:columns (:request shape)) (:columns response))
@@ -310,14 +316,16 @@
                (empty? (:sites compiled))
                (empty? (:rules compiled))
                (empty? (:qhaving parsed))
-               (empty? (:qorder parsed)) (nil? *math-context*))
+               (empty? (:qorder parsed))
+               (nil? *math-context*))
       (let [external (:entries (first groups))]
         (when (and (seq external)
                    (or (seq (:columns input))
                        (< (count external) (count entries)))
                    (seq (:patterns (first regions)))
                    (every?
-                     #(satisfies? source/IRelationalFragmentSource (:source %))
+                     #(inl/implements-protocol? source/IRelationalFragmentSource
+                                                (:source %))
                      external)
                    (every?
                      #(or (instance? Pattern %) (instance? Predicate %))
@@ -326,7 +334,8 @@
 
 (defn- independent-driver
   [runtime shape input snapshots]
-  (let [{:keys [aggregate? native-entries prefix-query request response]} shape
+  (let [{:keys [aggregate? native-entries prefix-query request response]}
+        shape
 
         rows     (:datalevin.query.source/independent-rows-upper-bound response)
         bindings (:bindings input)]
@@ -344,17 +353,20 @@
               (:native (first native-entries))
               (:qwhere prefix-query) bindings keys)]
         ;; Require a margin for native probe work and rough seed counts. The
-        ;; bound is advisory for placement, including when it happens to be zero.
+        ;; bound is advisory for placement, including when it happens to be
+        ;; zero.
         (when (and native-rows
                    (<= (max 1 (long rows)) (quot (long native-rows) 2)))
           (get-in request [:sources 0 :symbol]))))))
 
 (defn- prepare-groups!
   [runtime shape relation]
-  (let [{:keys [prefix-vars native-find native-with aggregate? request]} shape
+  (let [{:keys [prefix-vars native-find native-with aggregate? request]}
+        shape
 
         indices (mapv (:attrs relation) prefix-vars)
-        groups  (QueryKey$KeyMap.) order (atom [])]
+        groups  (QueryKey$KeyMap.)
+        order   (atom [])]
     (doseq [^objects tuple (:tuples relation)]
       (control/check-active! (:control runtime))
       (reserve! runtime 2048)
@@ -367,7 +379,8 @@
                   (value/matches-type? type (row variable)))
                 (take
                   (- (count (:inputs request))
-                     (if (and aggregate? (seq native-with))
+                     (if (and aggregate?
+                              (seq native-with))
                        2
                        1))
                   (:inputs request)))
@@ -414,10 +427,13 @@
         #(and (<= (count %) cap)
               (value/at-most?
                 (source/binding-charge-bytes columns (pack %)) byte-cap))]
-    (loop [groups groups pending [] out []]
+    (loop [groups  groups
+           pending []
+           out     []]
       (control/check-active! (:control request))
       (if-let [group (first groups)]
-        (let [rows @(:bindings group) combined (into pending rows)]
+        (let [rows     @(:bindings group)
+              combined (into pending rows)]
           (cond (not (fits? rows)) nil
                 (fits? combined)   (recur (next groups) combined out)
                 :else              (recur groups [] (conj out (pack pending)))))
@@ -497,7 +513,7 @@
       (let [cursor (rt/invoke
                      runtime :open #(source/-open-relational-fragment-cursor
                                       (:session group) open))]
-        (ensure! (satisfies? source/IQuerySourceCursor cursor))
+        (ensure! (inl/implements-protocol? source/IQuerySourceCursor cursor))
         (let [close (rt/own! runtime #(source/-close-cursor! cursor))
               fetch {:control   (:control runtime)
                      :max-rows  (get-in request [:limits :batch-rows])
@@ -576,7 +592,7 @@
               (let [sessions (session/acquire! runtime (:prepared compilation))
                     session  (first sessions)]
                 (ensure!
-                  (satisfies? source/IRelationalFragmentSession
+                  (inl/implements-protocol? source/IRelationalFragmentSession
                               (:session session)))
                 (describe! runtime compilation shape sessions)
                 (if-not execute?

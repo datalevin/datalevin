@@ -10,6 +10,7 @@
 (ns ^:no-doc datalevin.ha.control
   "Consensus control-plane lease authority."
   (:require
+   [datalevin.inline :as inl]
    [datalevin.bits :as b]
    [datalevin.ha.control.forwarding :as forwarding]
    [datalevin.ha.control.raft :as raft]
@@ -52,7 +53,8 @@
   (read-voters [this]
     "Read authoritative control-plane voter peer IDs.")
   (replace-voters! [this voters]
-    "Replace authoritative control-plane voters using a manual reconfiguration."))
+    "Replace authoritative control-plane voters using a manual
+  reconfiguration."))
 
 ;; Preserve the internal entry points used by the sibling HA tests.
 #_{:clj-kondo/ignore [:unused-private-var]}
@@ -107,8 +109,10 @@
   (let [attempt  (max 0 (int attempt))
         cap-ms   (long (max 1
                             (min (long remaining)
-                                 (long (or rpc-timeout-ms
-                                           raft/max-command-attempt-timeout-ms)))))
+                                 (long
+                                   (or
+                                     rpc-timeout-ms
+                                     raft/max-command-attempt-timeout-ms)))))
         delay-ms (loop [delay-ms (long initial-command-retry-delay-ms)
                         attempt  attempt]
                    (if (or (zero? attempt)
@@ -231,7 +235,8 @@
   [^Node node peer-ids timeout-ms]
   (let [status-p (promise)
         closure  (->StatusClosure status-p)
-        conf     (raft/peer-ids->configuration peer-ids :ha-control-plane-voters)]
+        conf     (raft/peer-ids->configuration peer-ids
+                                               :ha-control-plane-voters)]
     (.changePeers node conf closure)
     (let [outcome (deref status-p (long timeout-ms) ::timeout)]
       (if (= ::timeout outcome)
@@ -326,7 +331,8 @@
                    (raise "HA control readIndex failed"
                           {:error     :ha/control-read-failed
                            :status    (raft/status-data ^Status status)
-                           :authority (authority-diagnostics authority)})))))))))))
+                           :authority (authority-diagnostics
+                                        authority)})))))))))))
 
 (defn ^:redef await-read-state-barrier!
   ([authority]
@@ -411,8 +417,10 @@
                                              {:tag     forward-request-tag
                                               :command cmd})
                     invoke-timeout
-                    (let [rpc-timeout (long (or rpc-timeout-ms
-                                                raft/max-command-attempt-timeout-ms))
+                    (let [rpc-timeout (long
+                                        (or
+                                          rpc-timeout-ms
+                                          raft/max-command-attempt-timeout-ms))
                           cap         (if (< remaining rpc-timeout)
                                         remaining
                                         rpc-timeout)]
@@ -569,7 +577,8 @@
                                        (u/create-dirs d))
                   _                  (reset! fsm-state
                                              (assoc (state/blank-state)
-                                                    :voters (vec (sort peer-ids))))
+                                                    :voters
+                                                    (vec (sort peer-ids))))
                   _                  (reset! leadership-transfer-state nil)
                   fsm                (new-jraft-fsm fsm-state)
                   ^NodeOptions opts  (doto (NodeOptions.)
@@ -844,9 +853,9 @@
      (let [{:keys [group-id running-v]} authority]
        (raft/ensure-running! running-v)
        (lease/validate-lease-key! group-id db-identity)
-       (let [snapshot (await-read-state-barrier-compat!
-                       authority
-                       timeout-ms)
+       (let [snapshot                (await-read-state-barrier-compat!
+                                      authority
+                                      timeout-ms)
              {:keys [lease version]} (state/lease-entry snapshot db-identity)]
          {:lease lease
           :version version
@@ -854,7 +863,7 @@
           :membership-hash (:membership-hash snapshot)
           :voters (:voters snapshot)}))
 
-     (satisfies? ILeaseAuthority authority)
+     (inl/implements-protocol? ILeaseAuthority authority)
      (let [{:keys [lease version]} (read-lease authority db-identity)]
        {:lease lease
         :version version

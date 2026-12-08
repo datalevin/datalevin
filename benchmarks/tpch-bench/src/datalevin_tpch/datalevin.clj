@@ -21,7 +21,8 @@
 
 (def ^:private composite-keys
   {"partsupp" [:partsupp/part+supplier [:partsupp/part :partsupp/supplier]]
-   "lineitem" [:lineitem/order+linenumber [:lineitem/order :lineitem/linenumber]]})
+   "lineitem" [:lineitem/order+linenumber
+               [:lineitem/order :lineitem/linenumber]]})
 
 (def references
   "SQL foreign-key columns mapped to [reference attribute target table]."
@@ -88,13 +89,16 @@
   "Convert a source key (or composite-row ordinal) to its positive entity ID."
   [layout table key]
   (let [{:keys [base maximum]} (get layout table)]
-    (when-not (and base (integer? key) (<= 0 key maximum))
+    (when-not (and base
+                   (integer? key)
+                   (<= 0 key maximum))
       (throw (ex-info "TPC-H key outside allocated entity range"
                       {:table table :key key :range (get layout table)})))
     (+ base key)))
 
 (defn- table-row-datoms
-  "Construct entity IDs and refs directly before passing trusted datoms to fill-db."
+  "Construct entity IDs and refs directly before passing trusted datoms to
+  fill-db."
   [layout table]
   (let [columns                 (c/attrs table)
         attrs                   (mapv attribute columns)
@@ -104,7 +108,8 @@
                                       components)]
     (fn [ordinal row]
       (let [parsed (mapv c/parse-value types row)
-            e (entity-id layout table (if tuple-attr ordinal (first parsed)))
+            e
+            (entity-id layout table (if tuple-attr ordinal (first parsed)))
             values (mapv (fn [a value]
                            (if-let [[_ target] (references a)]
                              (entity-id layout target value)
@@ -127,7 +132,8 @@
          ;; An external counter would assign different IDs on the retry.
          (comp (map-indexed (fn [i row] (row-datoms (inc i) row))) cat)
          rows))))
-    (println (format "  %-9s %10d rows  %6.2fs" table (get-in layout [table :rows])
+    (println (format "  %-9s %10d rows  %6.2fs" table
+                     (get-in layout [table :rows])
                      (/ (- (System/nanoTime) t0) 1.0e9)))))
 
 (defn load-data!
@@ -140,13 +146,15 @@
      layout)))
 
 (defn require-reference-schema!
-  "Reject databases built with the former scalar-key model; they need a rebuild."
+  "Reject databases built with the former scalar-key model; they need a
+  rebuild."
   [conn]
   (let [actual (d/schema conn)]
     (doseq [[_ [a _]] references]
       (when-not (= :db.type/ref (:db/valueType (actual a)))
-        (throw (ex-info "TPC-H reference schema missing; rebuild with :datalevin-db"
-                        {:attribute a}))))))
+        (throw
+          (ex-info "TPC-H reference schema missing; rebuild with :datalevin-db"
+                   {:attribute a}))))))
 
 (defn db
   "Load the selected workload into a fresh Datalevin database.
@@ -158,8 +166,10 @@
     :mapsize  initial map size in MiB (default 100000, as in JOB)"
   [{:keys [dir mapsize] :or {mapsize 100000} :as opts}]
   (when-not (pos-int? mapsize)
-    (throw (ex-info ":mapsize must be a positive number of MiB" {:mapsize mapsize})))
-  (let [{:keys [workload data-dir] :as config} (c/workload opts)
+    (throw (ex-info ":mapsize must be a positive number of MiB"
+                    {:mapsize mapsize})))
+  (let [{:keys [workload data-dir] :as config}
+        (c/workload opts)
         dir (c/project-file (or dir (c/datalevin-dir config)))]
     (c/require-data! config)
     (when (.exists dir)
@@ -204,20 +214,21 @@
   Result caching is disabled in both modes, including nested queries."
   ([db n explain?] (run-one db n explain? (q/datalog n)))
   ([db n explain? query]
-   (binding [query/*cache?* false cache/*cache?* false]
+   (binding [query/*cache?* false
+             cache/*cache?* false]
      (let [t0 (System/nanoTime)]
        (if explain?
          (let [explanation (volatile! {})
                ;; Explain's :result can precede ORDER BY/LIMIT. Retain the
                ;; actual return value while collecting the same phase timings.
-               result     (binding [plan/*explain* explanation
-                                    plan/*intermediate-counts?* false
-                                    plan/*start-time* t0]
-                            (d/q query db))
-               res        @explanation
-               rows       (result-rows result)
-               wall-ms    (/ (- (System/nanoTime) t0) 1.0e6)
-               prepare-ms (some-> (:prepare-time res) str parse-double)]
+               result      (binding [plan/*explain*              explanation
+                                     plan/*intermediate-counts?* false
+                                     plan/*start-time*           t0]
+                             (d/q query db))
+               res         @explanation
+               rows        (result-rows result)
+               wall-ms     (/ (- (System/nanoTime) t0) 1.0e6)
+               prepare-ms  (some-> (:prepare-time res) str parse-double)]
            {:query n
             :rows rows
             :prepare-ms (:prepare-time res)
@@ -249,8 +260,10 @@
         out    (or out (c/timing-file config "datalevin"))
         db-dir (c/project-file (or dir (c/datalevin-dir config)))
         _      (when-not (.isFile (io/file db-dir "data.mdb"))
-                 (throw (ex-info "Benchmark database missing. Run :datalevin-db."
-                                 {:dir (.getPath db-dir) :workload (:workload config)})))
+                 (throw
+                   (ex-info "Benchmark database missing. Run :datalevin-db."
+                            {:dir (.getPath db-dir)
+                             :workload (:workload config)})))
         conn   (d/get-conn (.getPath db-dir))]
     (try
       (require-reference-schema! conn)
@@ -261,7 +274,8 @@
           (doseq [n ids]
             (print (format "  q%-2d ... " n)) (flush)
             (let [{:keys [rows prepare-ms exec-ms wall-ms]}
-                  (run-one (d/db conn) n explain? (or (get forms n) (q/datalog n)))]
+                  (run-one (d/db conn) n explain?
+                           (or (get forms n) (q/datalog n)))]
               (println (format "%,.1f ms" (double wall-ms)))
               (d/write-csv w [[n rows
                                (or prepare-ms "")

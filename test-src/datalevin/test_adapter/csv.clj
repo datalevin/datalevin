@@ -1,6 +1,7 @@
 (ns ^:no-doc datalevin.test-adapter.csv
   "Selected-backend CSV operations over JVM readers and writers."
-  (:require [datalevin.test-adapter :as adapter]))
+  (:require
+   [datalevin.test-adapter :as adapter]))
 
 (defn read-csv [input & options]
   (adapter/call! :csv/read-csv [input options]))

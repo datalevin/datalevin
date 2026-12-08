@@ -45,7 +45,8 @@
 (defn- enrich-cols
   [cols index attr]
   (let [pa (cols index)]
-    (mapv (fn [e] (if (and (= e pa) (set? e)) (conj e attr) e)) cols)))
+    (mapv (fn [e] (if (and (= e pa)
+                           (set? e)) (conj e attr) e)) cols)))
 
 (defn join-output-width
   "Count merge-join-cols' output without constructing merged column sets."
@@ -68,9 +69,12 @@
   must supply no join keys other than the dimension entity itself."
   [base nodes]
   (let [[init merge] (:steps base)
-        links (:links (get nodes (first (:vars init))))]
-    (when (and (seq links) (every? #(= :_ref (:type %)) links)
-               (:mcount init) (seq (:range init)) (nil? (:pred init))
+        links        (:links (get nodes (first (:vars init))))]
+    (when (and (seq links)
+               (every? #(= :_ref (:type %)) links)
+               (:mcount init)
+               (seq (:range init))
+               (nil? (:pred init))
                (not (:know-e? init))
                (every? #(not (:pred (second %))) (:attrs-v merge)))
       (let [rows (or (:result init) (:sample init))]
@@ -82,8 +86,10 @@
   ([bases nodes]
    (update-vals bases
                 (fn [base]
-                  (let [layout (assoc base ::merge-layout (merge-cost-layout (:steps base))
-                                           ::value-columns (value-columns base))]
+                  (let [layout (assoc base ::merge-layout
+                                      (merge-cost-layout (:steps base))
+                                           ::value-columns
+                                      (value-columns base))]
                     (if-let [rows (dimension-range-keys base nodes)]
                       (assoc layout ::filtered-keys rows)
                       layout))))))
@@ -170,15 +176,16 @@
                                   (conj lstrata #{tgt}) lseen)
         tgt-idx (find-index tgt cols)
         step    (cond-> step
-                  (and (#{:_ref :val-eq} type) (some? tgt-idx))
+                  (and (#{:_ref :val-eq} type)
+                       (some? tgt-idx))
                   (assoc :eav-provenance {tgt-idx {attr index}}))]
     [step
      (or fidx (dec (count cols)))]))
 
 (defn- identity-link-step
   [last-step new-key]
-  (let [in   (:out last-step)
-        out  (if (set? in) (set new-key) new-key)]
+  (let [in  (:out last-step)
+        out (if (set? in) (set new-key) new-key)]
     (qplan/->IdentityStep in out (:cols last-step) (:strata last-step)
                       (:seen-or-joins last-step))))
 
@@ -227,7 +234,9 @@
   must already be present. An empty vector admits every prefix."
   [nodes incoming-counts required-vars source target base]
   (let [links (:links (nodes target))]
-    (when (and base (= 1 (count links)) (= source (:tgt (get links 0)))
+    (when (and base
+               (= 1 (count links))
+               (= source (:tgt (get links 0)))
                (= 1 (long (get incoming-counts target 0))))
       (into [] (comp (map col-var) (filter required-vars))
             (:cols (peek (:steps base)))))))
@@ -297,7 +306,8 @@
                 :merge (when owner
                          (when-let [attr (col-attr (nth cols i))]
                            [:value owner attr]))
-                :link  (when (and (:var step) (:attr step))
+                :link  (when (and (:var step)
+                                  (:attr step))
                          [:reverse (:var step) (:attr step)])
                 nil)))
       sources (range (count sources) (count cols)))))
@@ -324,7 +334,8 @@
   (let [source (get (key-sources plan) index)
         old    (.get ratios k)
         prior  (when (instance? RatioEvidence old)
-                 (if (and (:source old) (not= source (:source old)))
+                 (if (and (:source old)
+                          (not= source (:source old)))
                    (assoc (:previous old) (:source old) (:ratio old))
                    (:previous old)))]
     (.put ratios k (->RatioEvidence source ratio guarded prior))))
@@ -335,7 +346,8 @@
     (let [{:keys [source ratio guarded previous]} entry]
       (if (or guarded previous)
         (let [producer (get (key-sources plan) index)]
-          (if (and producer (= source producer))
+          (if (and producer
+                   (= source producer))
             ratio
             (get previous producer (or guarded ratio))))
         ratio))
@@ -374,7 +386,8 @@
               mean            (if (pos? n) (/ sum (double n)) 0.0)
               guarded         (max floor mean)
               ratio
-              (if (and (some? hits) (pos? n))
+              (if (and (some? hits)
+                       (pos? n))
                 (sampled-link-ratio n hits mean matching-degree)
                 guarded)]
           (record-ratio! ratios ratio-key prev-plan index ratio
@@ -408,12 +421,12 @@
 (defn- estimate-or-join-size
   [db sources rules ^ConcurrentHashMap ratios
    ^IdentityHashMap build-cache prev-plan link]
-  (let [prev-size  (:size prev-plan)
-        prev-steps (:steps prev-plan)
-        last-step  (peek prev-steps)
-        bound-idx  (find-index (:bound-var link) (:cols last-step))
-        ratio-key  [:or-join (:bound-var link) (:tgt link)
-                    (:tgt-attr link) (:clause link)]
+  (let [prev-size               (:size prev-plan)
+        prev-steps              (:steps prev-plan)
+        last-step               (peek prev-steps)
+        bound-idx               (find-index (:bound-var link) (:cols last-step))
+        ratio-key               [:or-join (:bound-var link) (:tgt link)
+                                 (:tgt-attr link) (:clause link)]
 
         {:keys [result sample]} last-step
         ^long ssize             (if sample (.size ^List sample) 0)
@@ -458,7 +471,8 @@
           (zero? total)  1.0
           (:result init) (min 1.0 (/ (double sum) total))
           (>= (long hits) min-dimension-hits)
-          (min 1.0 (* (/ (double sum) (long n)) (/ (double (:mcount init)) total)))
+          (min 1.0 (* (/ (double sum) (long n)) (/ (double (:mcount init))
+                                                   total)))
           :else          1.0)))))
 
 (defn- source-posting-prefix?
@@ -468,7 +482,8 @@
   (when-let [step (first (:steps prev-plan))]
     (case (qplan/step-type step)
       :init (= source (first (:vars step)))
-      :link (and (= :_ref (:type step)) (= source (:var step))
+      :link (and (= :_ref (:type step))
+                 (= source (:var step))
                  (= 1 (count (:in step))))
       false)))
 
@@ -477,10 +492,14 @@
   The target scan must have produced its complete, single-entity domain."
   [prev-plan target index]
   (when (and (:value-scan-keys (first (:steps prev-plan)))
-             (= 1 (count target)) (some? index))
+             (= 1 (count target))
+             (some? index))
     (let [^List rows   (:sample (peek (:steps prev-plan)))
           ^List domain (:result (first target))]
-      (when (and rows (<= 16 (.size rows)) domain (= 1 (.size domain)))
+      (when (and rows
+                 (<= 16 (.size rows))
+                 domain
+                 (= 1 (.size domain)))
         (let [key  (aget ^objects (.get domain 0) 0)
               hits (reduce
                      (fn [^long hits row]
@@ -495,8 +514,10 @@
   (let [steps (:steps base)
         size  (estimate-scan-v-size (:size prev-plan) steps)
         rows  (::filtered-keys base)]
-    (if (and rows (source-posting-prefix? prev-plan source))
-      (let [attr     (:attr link) k [::reference-filter attr (:tgt link)]
+    (if (and rows
+             (source-posting-prefix? prev-plan source))
+      (let [attr     (:attr link)
+            k        [::reference-filter attr (:tgt link)]
             fraction (or (.get ratios k)
                          (let [f (covered-reference-fraction
                                    db build-cache attr (first steps) rows)]
@@ -514,11 +535,16 @@
    size]
   (let [root (first (:steps prev-plan))
         init (first (:steps fact))]
-    (if (and (:range root) (:range init) (= :_ref (:type link)) (= 0 index)
-             (= :init (qplan/step-type root)) (qplan/projected-init-key init)
+    (if (and (:range root)
+             (:range init)
+             (= :_ref (:type link))
+             (= 0 index)
+             (= :init (qplan/step-type root))
+             (qplan/projected-init-key init)
              (let [props (get (db/-schema db) (:attr init))]
                (and (not= :db.cardinality/many (:db/cardinality props))
-                    (qr/numeric-interval? (:db/valueType props) (:range init)))))
+                    (qr/numeric-interval? (:db/valueType props)
+                                          (:range init)))))
       ;; The postings cost their full fanout to read. Price the surviving
       ;; rows from the opposite orientation when we have key-coverage data.
       (if (::filtered-keys prev-plan)
@@ -671,7 +697,8 @@
 
 (defn- reusable-domain-sip-candidate?
   [database or-step hash-step domain-var target-attr]
-  (and target-attr (= domain-var (first (:free-vars or-step)))
+  (and target-attr
+       (= domain-var (first (:free-vars or-step)))
        (some? (find-index domain-var (:in-cols hash-step)))
        (= :db.type/ref
           (get-in (db/-schema database) [target-attr :db/valueType]))
@@ -712,7 +739,7 @@
   (if (some nil? plan-trace)
     plan-trace
     (let [trace-vector? (vector? plan-trace)
-          plan-trace   (vec plan-trace)
+          plan-trace    (vec plan-trace)
           positions
           (vec
             (mapcat
@@ -758,7 +785,8 @@
                          :sources sources
                          :used (conj used source-id)})
                       (assoc-in state [:plan plan-index :steps step-index]
-                                (predicate-probe/annotate-target database step)))
+                                (predicate-probe/annotate-target
+                                  database step)))
 
                     state))
                 {:plan plan-trace :sources {} :used #{}}

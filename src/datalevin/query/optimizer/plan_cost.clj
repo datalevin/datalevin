@@ -98,14 +98,18 @@
   [{:keys [val range pred]}]
   (if (some? val)
     val
-    (when (and (nil? pred) (vector? range) (= 1 (count range)))
+    (when (and (nil? pred)
+               (vector? range)
+               (= 1 (count range)))
       (let [[lo hi] (first range)]
-        (when (and (= lo hi) (= :closed (first lo))) (second lo))))))
+        (when (and (= lo hi)
+                   (= :closed (first lo))) (second lo))))))
 
 (defn adjusted-scan-ratio
   ^double
   [^long input-size ^long output-size]
-  (if (and (pos? input-size) (pos? output-size))
+  (if (and (pos? input-size)
+           (pos? output-size))
     (/ (double output-size) input-size)
     (double c/magic-scan-ratio)))
 
@@ -143,22 +147,29 @@
   ^long [init ^long size]
   (let [n (long (or (:sample-input-size init) 0))]
     (if (pos? n)
-      (estimate-round (* size (/ (+ 0.5 (long (:sample-hit-count init))) (inc n))))
+      (estimate-round (* size (/ (+ 0.5 (long (:sample-hit-count init)))
+                                 (inc n))))
       size)))
 
 (defn estimate-base-size
   "Estimate a single predicate root from its observed yield. A partial
   sample receives Jeffreys smoothing, including when no sampled row matched."
   [^long size steps]
-  (let [{:keys [know-e? pred mcount sample-input-size] :as init} (first steps)
-        {:keys [result sample]}                         (peek steps)
-        input-size  (if result mcount sample-input-size)
-        output-size (cond result (.size ^List result)
-                          sample (.size ^List sample))]
-    (if (and (= 1 (count steps)) (not know-e?) pred input-size output-size
+  (let [{:keys [know-e? pred mcount sample-input-size] :as init}
+        (first steps)
+        {:keys [result sample]} (peek steps)
+        input-size              (if result mcount sample-input-size)
+        output-size             (cond result (.size ^List result)
+                                      sample (.size ^List sample))]
+    (if (and (= 1 (count steps))
+             (not know-e?)
+             pred
+             input-size
+             output-size
              (pos? (long input-size)))
       (cond
-        (and (nil? result) (< (long input-size) size)
+        (and (nil? result)
+             (< (long input-size) size)
              (<= (long output-size) (long input-size)))
         (estimate-round (* size (/ (+ (long output-size) 0.5)
                                    (inc (long input-size)))))
@@ -206,7 +217,10 @@
   ^long [init step ^long inputs]
   (let [^List sample (:sample init)
         ^List hits   (:sample step)]
-    (if (and (:filtered-scalar-projection? step) sample hits (<= 16 (.size sample)))
+    (if (and (:filtered-scalar-projection? step)
+             sample
+             hits
+             (<= 16 (.size sample)))
       ;; Every input pays the lookup and predicate cost. Only matches emit
       ;; the projected value. Price their number at the Wilson upper rate.
       (let [n        (.size sample)
@@ -223,13 +237,17 @@
 
 (defn estimate-base-cost
   [{:keys [mcount]} steps]
-  (let [{:keys [pred value-scan-keys] :as init} (first steps)
-        matches   (if value-scan-keys (value-scan-matches init (long mcount)) (long mcount))
+  (let [{:keys [pred value-scan-keys] :as init}
+        (first steps)
+        matches   (if value-scan-keys (value-scan-matches init (long mcount))
+                    (long mcount))
         work      (cond
-                    value-scan-keys (+ matches (* (long value-scan-keys) ^double c/magic-cost-pred))
+                    value-scan-keys (+ matches (* (long value-scan-keys) ^double
+                                                  c/magic-cost-pred))
                     pred            (* (long mcount) ^double c/magic-cost-pred)
                     :else           (double mcount))
-        init-cost (estimate-round (* ^double c/magic-cost-init-scan-e (double work)))]
+        init-cost (estimate-round (* ^double c/magic-cost-init-scan-e
+                                     (double work)))]
     (if (< 1 (count steps))
       (+ ^long init-cost (base-merge-cost init (peek steps) matches))
       init-cost)))

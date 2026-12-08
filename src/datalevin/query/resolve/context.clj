@@ -47,7 +47,8 @@
         available      (when projected-vars
                          (into (set (keys (:attrs new-rel)))
                                (mapcat #(keys (:attrs %))) rels))]
-    (if (and projected-vars (every? available projected-vars))
+    (if (and projected-vars
+             (every? available projected-vars))
       (assoc context :rels
              [(if (seq rels)
                 (j/hash-join-project-distinct

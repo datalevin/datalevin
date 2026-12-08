@@ -11,6 +11,7 @@
   "Wire/message handlers for the Datalevin server."
   (:refer-clojure :exclude [sync])
   (:require
+   [datalevin.inline :as inl]
    [clojure.string :as s]
    [datalevin.bits :as b]
    [datalevin.binding.cpp :as cpp]
@@ -74,13 +75,15 @@
      :disconnect-client* :disconnect-user :get-client :get-db :get-kv-store
      :get-lock :get-store :halt-run :in-use-dbs :lmdb :new-runtime-db
      :open-server-store :open-write-txn-with-retry
-     :remove-client :remove-store :root :acquire-transaction-slot! :search-engine
+     :remove-client :remove-store :root :acquire-transaction-slot!
+     :search-engine
      :store :store->db-name :store-closed?
      :sys-conn
      :update-cached-permission :update-cached-role :update-client :update-db
      :vector-index :with-db-lifecycle-access :with-db-lifecycle-write-access
      :with-db-runtime-store-read-access :with-maintenance-source :write-message
-     :with-index-write-admission :write-txn-runner :transaction-lock-timeout-ms}})
+     :with-index-write-admission :write-txn-runner
+     :transaction-lock-timeout-ms}})
 
 (defn- skey-state
   ^clojure.lang.Volatile [^SelectionKey skey]
@@ -120,12 +123,14 @@
 (defn- with-client-permissions!
   [deps server ^SelectionKey skey f]
   (let [{:keys [client-id write-bf wire-opts]} @(skey-state skey)
-        {:keys [permissions]}                ((:get-client deps) server client-id)]
+        {:keys [permissions]}                  ((:get-client deps)
+                                                 server client-id)]
     (if permissions
       (f permissions)
       (do
         ((:remove-client deps) server client-id)
-        (connection/write-message skey write-bf {:type :reconnect} wire-opts)))))
+        (connection/write-message skey write-bf {:type :reconnect}
+                                  wire-opts)))))
 
 (defn- with-permission!
   [deps server skey req-act req-obj req-tgt denied-message f]
@@ -145,7 +150,9 @@
   (if (privileged-server-option-key? k)
     (with-permission!
       deps server skey control-act server-obj nil
-      "Server control permission is required to configure consensus HA or server-local options"
+      (clojure.core/str
+        "Server control permission is required to configure consensus HA or "
+        "server-local options")
       f)
     (f)))
 
@@ -154,7 +161,9 @@
   (if (some privileged-server-option-key? ks)
     (with-permission!
       deps server skey control-act server-obj nil
-      "Server control permission is required to configure consensus HA or server-local options"
+      (clojure.core/str
+        "Server control permission is required to configure consensus HA or "
+        "server-local options")
       f)
     (f)))
 
@@ -211,7 +220,7 @@
 
 (defn- ha-read-retry-endpoints
   [db-state]
-  (let [owner-node-id (:ha-authority-owner-node-id db-state)
+  (let [owner-node-id  (:ha-authority-owner-node-id db-state)
         owner-endpoint (or (get-in db-state
                                    [:ha-authority-lease :leader-endpoint])
                            (some->> (:ha-members db-state)
@@ -241,7 +250,8 @@
         now-nanos      (when (integer? deadline-nanos) (System/nanoTime))]
     (when (if (some? now-nanos)
             (>= (long now-nanos) (long deadline-nanos))
-            (and (integer? deadline-ms) (>= (long now-ms) (long deadline-ms))))
+            (and (integer? deadline-ms)
+                 (>= (long now-ms) (long deadline-ms))))
       {:reason                     :lease-expired
        :lease-until-ms             (:ha-lease-until-ms state)
        :lease-local-deadline-ms    deadline-ms
@@ -277,9 +287,11 @@
                 :db-name db-name
                 :ha-role role
                 :ha-node-id (:ha-node-id state)
-                :ha-authoritative-leader-node-id (:ha-authority-owner-node-id state)
-                :ha-authoritative-leader-endpoint (get-in state [:ha-authority-lease
-                                                                  :leader-endpoint])
+                :ha-authoritative-leader-node-id (:ha-authority-owner-node-id
+                                                   state)
+                :ha-authoritative-leader-endpoint (get-in state
+                                                          [:ha-authority-lease
+                                                            :leader-endpoint])
                 :ha-retry-endpoints (ha-read-retry-endpoints state)
                 :retryable? true}
                details)))))
@@ -341,7 +353,8 @@
   (let [[db-name token timeout-ms] args]
     (when (or (not (string? db-name)) writing?
               (not (or (nil? token) (uuid? token)))
-              (not (and (integer? timeout-ms) (<= 0 timeout-ms 1000))))
+              (not (and (integer? timeout-ms)
+                        (<= 0 timeout-ms 1000))))
       (raise "Invalid database notification request"
              {:error :notification/invalid-request}))
     (with-permission!
@@ -352,11 +365,12 @@
         (when-not ((:get-store deps) server db-name)
           (raise "Notification database is not open"
                  {:error :notification/database-closed :db-name db-name}))
-        (let [topic (or (:notifications (db-state deps server db-name))
-                        (:notifications
-                         ((:update-db deps) server db-name
-                          #(if (:notifications %) %
-                               (assoc % :notifications (notifications/topic))))))
+        (let [topic  (or (:notifications (db-state deps server db-name))
+                         (:notifications
+                          ((:update-db deps) server db-name
+                           #(if (:notifications %) %
+                                (assoc % :notifications
+                                       (notifications/topic))))))
               result (notifications/await-change topic token timeout-ms)]
           ;; Permissions may have changed while this connection was waiting.
           (with-permission!
@@ -413,24 +427,24 @@
 
 (defn- ha-rejoin-unconfirmed-local-tail
   [db-state txlog-watermarks txlog-lsn]
-  (let [role (:ha-role db-state)
-        local-node-id (:ha-node-id db-state)
+  (let [role               (:ha-role db-state)
+        local-node-id      (:ha-node-id db-state)
         authority-owner-id (:ha-authority-owner-node-id db-state)
-        authority-lsn* (get-in db-state
-                               [:ha-authority-lease
-                                :leader-last-applied-lsn])
-        authority-lsn (long (or authority-lsn* 0))
-        txlog-lsn (long (or txlog-lsn 0))
-        committed-lsn (long (or (:last-committed-lsn txlog-watermarks)
-                                txlog-lsn
-                                0))
-        durable-lsn (long (or (:last-durable-lsn txlog-watermarks)
-                              txlog-lsn
-                              0))
-        applied-lsn (long (or (:last-applied-lsn txlog-watermarks)
-                              txlog-lsn
-                              0))
-        max-local-lsn (max committed-lsn durable-lsn applied-lsn)
+        authority-lsn*     (get-in db-state
+                                   [:ha-authority-lease
+                                    :leader-last-applied-lsn])
+        authority-lsn      (long (or authority-lsn* 0))
+        txlog-lsn          (long (or txlog-lsn 0))
+        committed-lsn      (long (or (:last-committed-lsn txlog-watermarks)
+                                     txlog-lsn
+                                     0))
+        durable-lsn        (long (or (:last-durable-lsn txlog-watermarks)
+                                     txlog-lsn
+                                     0))
+        applied-lsn        (long (or (:last-applied-lsn txlog-watermarks)
+                                     txlog-lsn
+                                     0))
+        max-local-lsn      (max committed-lsn durable-lsn applied-lsn)
         count-from-authority
         (fn [lsn]
           (long (max 0 (- (long lsn) authority-lsn))))
@@ -440,7 +454,7 @@
              (integer? authority-owner-id)
              (not= (long local-node-id) (long authority-owner-id))
              (integer? authority-lsn*))
-        ^long upper-bound (count-from-authority max-local-lsn)]
+        ^long upper-bound  (count-from-authority max-local-lsn)]
     (when (and rejoining-follower?
                (< 0 upper-bound))
       {:ha-rejoin-unconfirmed-local-tail? true
@@ -476,7 +490,7 @@
   (if (< (tx-response-count res) ^long c/+wire-datom-batch-size+)
     (write-result! deps skey res)
     (let [{:keys [tx-data tempids]} res
-          response-meta            (dissoc res :tx-data :tempids)]
+          response-meta             (dissoc res :tx-data :tempids)]
       ((:copy-out deps) skey (into (vec tx-data) tempids)
        c/+wire-datom-batch-size+ nil response-meta))))
 
@@ -525,9 +539,9 @@
   (boolean
     (some
       (fn [cause]
-        (let [message (or (ex-message cause) "")
-              data    (or (ex-data cause) {})
-              err-data (or (:err-data data) {})
+        (let [message   (or (ex-message cause) "")
+              data      (or (ex-data cause) {})
+              err-data  (or (:err-data data) {})
               cause-msg (or (:cause data) (:cause err-data) "")]
           (or (s/includes? message
                            "Please do not open multiple LMDB connections")
@@ -548,7 +562,7 @@
                        :error e}))]
       (if (:ok? outcome)
         (:value outcome)
-        (let [e (:error outcome)
+        (let [e       (:error outcome)
               attempt (long attempt)]
           (if (and (< attempt (long transient-runtime-store-max-attempts))
                    (transient-runtime-store-error? e))
@@ -619,7 +633,8 @@
   ([op direct-write?]
    (fn [deps server skey {:keys [args writing?]}]
      (let [db-name (nth args 0)
-           run #(apply op (kv-store deps server skey db-name writing?) (rest args))]
+           run     #(apply op (kv-store deps server skey db-name writing?)
+                           (rest args))]
        (write-result!
          deps skey
          (if direct-write?
@@ -652,7 +667,8 @@
   ([idx op direct-write?]
    (let [handler (normal-dt-handler op direct-write?)]
      (fn [deps server skey {:keys [args] :as message}]
-       (handler deps server skey (assoc message :args (deserialize-arg args idx)))))))
+       (handler deps server skey (assoc message :args
+                                        (deserialize-arg args idx)))))))
 
 (defn- deserialized-normal-kv-handler
   [idx op]
@@ -704,7 +720,8 @@
 (defn- require-db-alter [handler]
   (fn [deps server skey {:keys [args] :as message}]
     (db-alter-permission!
-      deps server skey (first args) "Don't have permission to alter the database"
+      deps server skey (first args)
+      "Don't have permission to alter the database"
       #(handler deps server skey message))))
 
 (defn- client-op-request
@@ -713,7 +730,8 @@
   (let [present-keys (keep (fn [[k v]] (when (some? v) k))
                            [[:client-op-id client-op-id]
                             [:client-op-hash client-op-hash]
-                            [:client-op-response-kind client-op-response-kind]])]
+                            [:client-op-response-kind
+                             client-op-response-kind]])]
     (cond
       (empty? present-keys)
       nil
@@ -780,21 +798,23 @@
 
 (defn- confirm-client-op-replay!
   [deps server skey db-name writing?]
-  (when (and (not writing?) kvtx/*after-txlog-append-fn*
+  (when (and (not writing?)
+             kvtx/*after-txlog-append-fn*
              (ha-runtime-read-state? (db-state deps server db-name)))
     ;; A locally committed record can be visible while its original caller is
     ;; still confirming. Cover the applied watermark read AFTER the record;
     ;; presence in LMDB alone is not sufficient to acknowledge a replay.
     (let [store (kv-store deps server skey db-name false)
-          lsn (kv/txlog-last-applied-lsn store)]
+          lsn   (kv/txlog-last-applied-lsn store)]
       (kvtx/*after-txlog-append-fn*
         {:operation :client-op-replay :txlog-lsn lsn}))))
 
 (defn- with-idempotent-client-op
   [deps server skey db-name writing? message exec-fn]
   (if-let [request (client-op-request message)]
-    (let [{:keys [client-op-id response-kind]} request
-          cache (client-op-cache deps server db-name)
+    (let [{:keys [client-op-id response-kind]}
+          request
+          cache                          (client-op-cache deps server db-name)
           ^ConcurrentHashMap pending-map (:pending cache)]
       (if-let [record (some->> client-op-id
                                (read-committed-client-op-record
@@ -868,7 +888,8 @@
                                   (p/negotiate-wire-opts wire-capabilities)
                                   (p/default-wire-opts))
                                  :max-message-size
-                                 (p/message-size-limit (:wire-opts @(skey-state skey))))]
+                                 (p/message-size-limit
+                                   (:wire-opts @(skey-state skey))))]
     ;; Preserve the registration reply for expired sessions so the next
     ;; request can trigger normal client renewal. An invented ID cannot
     ;; enable compression or escape anonymous admission or its deadline.
@@ -1021,7 +1042,7 @@
      server db-name
      (fn []
        (let [sys-conn (sys-conn deps server)
-             did (auth/db-eid sys-conn db-name)]
+             did      (auth/db-eid sys-conn db-name)]
          (if did
            (with-permission!
              deps server skey create-act database-obj did
@@ -1403,11 +1424,12 @@
                  (let [{:keys [old-kvs persist-kvs runtime-opts
                                membership-hash voter-peer-ids]}
                        (ha-membership-update-plan deps store db-state spec)
-                       current-hash (ctrl/read-membership-hash authority)
+                       current-hash  (ctrl/read-membership-hash authority)
                        expected-hash (or (:expected-membership-hash spec)
                                          current-hash)]
                    (when-not (= current-hash expected-hash)
-                     (raise "HA membership update expected hash does not match authority"
+                     (raise "HA membership update expected hash does not "
+                            "match authority"
                               {:error :ha/membership-hash-mismatch
                                :db-name db-name
                                :expected expected-hash
@@ -1445,11 +1467,13 @@
                                (throw t)))]
                        (when-not (:ok? update-result)
                          (rollback-ha-membership-local-opts! store old-kvs)
-                         (raise "HA membership update was rejected by the control plane"
+                         (raise "HA membership update was rejected by the "
+                                "control plane"
                                   {:error :ha/membership-update-rejected
                                    :db-name db-name
                                    :result update-result}))
-                       ((:add-store deps) server db-name store true runtime-opts)
+                       ((:add-store deps) server db-name store true
+                                          runtime-opts)
                        (write-result!
                         deps
                         skey
@@ -1471,7 +1495,7 @@
 (defn set-schema
   [deps server skey {:keys [args writing?]}]
   (let [db-name (nth args 0)
-        store (dt-store deps server skey db-name writing?)
+        store   (dt-store deps server skey db-name writing?)
         db-name ((:store->db-name deps) server store)]
     (db-alter-permission!
       deps server skey db-name
@@ -1498,17 +1522,18 @@
                        (with-direct-db-transaction-slot
                          deps server db-name writing?
                          (fn []
-                           (let [store (dt-store deps server skey db-name writing?)
+                           (let [store  (dt-store deps server skey db-name
+                                                  writing?)
                                  result (i/index-attr store attr)]
                              (db/refresh-cache store)
                              result))))))))
 
 (defn- refresh-db-after-resize!
   [deps server db-name writing? previous]
-  (let [wlmdb (when writing?
-                (l/mark-write ((:get-kv-store deps) server db-name)))
-        store ((:get-store deps) server db-name writing?)
-        store (if writing? (st/transfer store wlmdb) store)
+  (let [wlmdb  (when writing?
+                 (l/mark-write ((:get-kv-store deps) server db-name)))
+        store  ((:get-store deps) server db-name writing?)
+        store  (if writing? (st/transfer store wlmdb) store)
         new-db (db/carry-runtime-opts (db/new-db store) previous)]
     ((:update-db deps) server db-name
      (fn [m]
@@ -1526,20 +1551,23 @@
               (with-direct-db-transaction-slot
                 deps server db-name writing?
                 (fn []
-                  (let [store (dt-store deps server skey db-name writing?)
-                        k (if writing? :wdt-db :dt-db)
+                  (let [store    (dt-store deps server skey db-name writing?)
+                        k        (if writing? :wdt-db :dt-db)
                         previous (get (db-state deps server db-name) k)
-                        datoms (case mode
-                                 :copy-in ((:copy-in deps) server skey)
-                                 :request (nth args 1)
-                                 (raise "Missing :mode when loading datoms" {}))]
+                        datoms   (case mode
+                                   :copy-in ((:copy-in deps) server skey)
+                                   :request (nth args 1)
+                                   (raise "Missing :mode when loading datoms"
+                                          {}))]
                     (try
-                      (when (and writing? (seq datoms))
+                      (when (and writing?
+                                 (seq datoms))
                         (kvtx/txlog-spool-pending!
                           (kv/raw-lmdb (.-lmdb ^Store store))))
                       (let [result (i/load-datoms store datoms)]
                         ;; Raw loads bypass transact*, so publish the new entity
-                        ;; counter and invalidate queries before the next request.
+                        ;; counter and invalidate queries before the next
+                        ;; request.
                         (when (seq datoms)
                           (let [target (i/last-modified store)]
                             (st/mark-state-current! store target)
@@ -1566,12 +1594,13 @@
   "Attach one server-owned collector, admitting the physical batch through
   the existing transaction semaphore before taking the native writer lock."
   [deps server db-name store]
-  (let [raw (kv/raw-lmdb store)
-        info (i/kv-info raw)
-        state (db-state deps server db-name)
-        ha? (some? (:ha-mode @info))
+  (let [raw      (kv/raw-lmdb store)
+        info     (i/kv-info raw)
+        state    (db-state deps server db-name)
+        ha?      (some? (:ha-mode @info))
         guarded? (and (= :leader (:ha-role state))
-                      (satisfies? ctrl/ILeaseAuthority (:ha-authority state))
+                      (inl/implements-protocol? ctrl/ILeaseAuthority
+                                                (:ha-authority state))
                       cpp/*before-write-commit-fn*
                       kvtx/*after-txlog-append-fn*
                       kvtx/*commit-payload-ha-term*)]
@@ -1591,12 +1620,14 @@
                                         kvtx/*after-txlog-append-fn*
                                         kvtx/*commit-payload-ha-term*)))
                      (raise "HA collector requires guarded server admission"
-                            {:error :ha/write-rejected :reason :missing-write-guards
+                            {:error :ha/write-rejected
+                             :reason :missing-write-guards
                              :retryable? false})))
                  :wrap-batch!
                  (fn [execute _]
                    (let [^Semaphore lock (db-lock deps server db-name)]
-                     (try (acquire-db-transaction-slot! deps server db-name lock)
+                     (try (acquire-db-transaction-slot! deps server db-name
+                                                        lock)
                           (catch Exception e (batch/cancel-before-dispatch! e)))
                      (try (execute) (finally (.release lock)))))
                  :publish-db!
@@ -1615,9 +1646,10 @@
 
 (defn- server-write-group
   [deps server db-name store kind]
-  (let [state (db-state deps server db-name)
+  (let [state       (db-state deps server db-name)
         ha-guarded? (and (= :leader (:ha-role state))
-                         (satisfies? ctrl/ILeaseAuthority (:ha-authority state))
+                         (inl/implements-protocol? ctrl/ILeaseAuthority
+                                                   (:ha-authority state))
                          (some? cpp/*before-write-commit-fn*)
                          (some? kvtx/*after-txlog-append-fn*))]
     (when (or (not (ha-runtime-read-state? state)) ha-guarded?)
@@ -1630,16 +1662,20 @@
 
 (defn- with-datalog-transaction-slot
   [deps server skey db-name writing? simulated? f]
-  (if-let [control (when (and (not writing?) (not simulated?))
+  (if-let [control (when (and (not writing?)
+                              (not simulated?))
                     (let [store (dt-store deps server skey db-name false)]
                       (when (instance? Store store)
-                        (server-write-control deps server db-name (.-lmdb ^Store store)))))]
+                        (server-write-control deps server db-name
+                                              (.-lmdb ^Store store)))))]
     (binding [*datalog-write-control* control] (f))
-  (if-let [g (when (and (not writing?) (not simulated?))
+  (if-let [g (when (and (not writing?)
+                        (not simulated?))
                (let [store (dt-store deps server skey db-name false)]
                  (when (instance? Store store)
                    (server-write-group deps server db-name
-                                              (.-lmdb ^Store store) :server-datalog))))]
+                                              (.-lmdb ^Store store)
+                                       :server-datalog))))]
     (binding [*datalog-write-group* g] (f))
     (with-direct-db-transaction-slot deps server db-name writing? f))))
 
@@ -1647,7 +1683,7 @@
   ([report ordered?] (commit-stamped-report report ordered? false))
   ([report ordered? independent?]
    (when report
-     (binding [c/*ordered-datom-writes?* ordered?
+     (binding [c/*ordered-datom-writes?*          ordered?
                st/*enforce-blind-unique-inserts?* false]
        (assoc report :db-after
               (db/commit-prepared-tx-data!
@@ -1664,21 +1700,26 @@
                    (db/admit db txs :server-binding)
                    (catch Exception e
                      (db/observe-tx-compiler!
-                       :compiler-exception {:phase :server-binding :exception e})
-                     (log/warn e "Server transaction operand binding failed; retrying under the writer")
+                       :compiler-exception {:phase :server-binding
+                                            :exception e})
+                     (log/warn
+                       e (clojure.core/str
+                           "Server transaction operand binding failed; "
+                           "retrying under the writer"))
                      nil)))]
     (db/observe-tx-compiler! :server-prepared {:db db :forms txs :plan plan})
     [:compiled plan txs request-shape])))
 
 (defn- execute-compiled-request!
   [db prepared forms tx-meta request-shape]
-  (let [report (db/prepare-local-tx-data
-                 db forms tx-meta (System/currentTimeMillis) prepared nil
-                 {:stage? false :route? true :owned-max-eid (:max-eid db)
-                  :request-shape request-shape})
-        ordered? (= :blind-insert (db/compiled-request-route report))
+  (let [report       (db/prepare-local-tx-data
+                       db forms tx-meta (System/currentTimeMillis) prepared nil
+                       {:stage? false :route? true :owned-max-eid (:max-eid db)
+                        :request-shape request-shape})
+        ordered?     (= :blind-insert (db/compiled-request-route report))
         independent? (db/request-storage-independent? report)]
-    (commit-stamped-report (db/clear-compiled-request-route report) ordered? independent?)))
+    (commit-stamped-report (db/clear-compiled-request-route report) ordered?
+                           independent?)))
 
 (defn- ^:redef transact-prepared
   [db [kind prepared forms request-shape] tx-meta]
@@ -1691,17 +1732,21 @@
 (defn- scalar-prepared-request?
   "Use scalar collector bookkeeping for compiled scalar operands."
   [[kind outcome]]
-  (and (identical? kind :compiled) (instance? TxPlan outcome)
-       (contains? #{:scalar :scalar-operations :scalar-aliases} (:strategy outcome))))
+  (and (identical? kind :compiled)
+       (instance? TxPlan outcome)
+       (contains? #{:scalar :scalar-operations :scalar-aliases}
+                  (:strategy outcome))))
 
 (defn- transact*
   ([deps db0 txs tx-meta s? server db-name writing?]
    (let [request-shape (when-not s? (txcompile/stable-request-shape txs))]
      (transact* deps db0 txs tx-meta s? server db-name writing?
-                (when-not s? (prepare-server-tx db0 txs request-shape)) request-shape)))
+                (when-not s? (prepare-server-tx db0 txs request-shape))
+                request-shape)))
   ([deps db0 txs tx-meta s? server db-name writing? prepared]
    (transact* deps db0 txs tx-meta s? server db-name writing? prepared
-              (or (nth prepared 3 nil) (when-not s? (txcompile/stable-request-shape txs)))))
+              (or (nth prepared 3 nil)
+                  (when-not s? (txcompile/stable-request-shape txs)))))
   ([deps db0 txs tx-meta s? server db-name writing? prepared request-shape]
    (try
      ;; Non-simulated paths already supply a private writer DB. Preserve its
@@ -1710,34 +1755,46 @@
      (let [transact (fn [db]
                       (or (when-not s?
                             (or (transact-prepared db prepared (or tx-meta {}))
-                                ;; A declined caller snapshot may become eligible
+                                ;; A declined caller snapshot may become
+                                ;; eligible
                                 ;; under this writer's current schema/options.
                                 (when-let [outcome (db/admit db txs :capture
-                                                             {:request-shape request-shape})]
-                                  (transact-prepared db [:compiled outcome txs request-shape] (or tx-meta {})))))
+                                                             {:request-shape
+                                                                request-shape})]
+                                  (transact-prepared
+                                    db [:compiled outcome txs request-shape]
+                                    (or tx-meta {})))))
                           (db/transact-tx-data
-                            (db/->TxReport db (if s? (db/transfer db (:store db)) db)
-                                           [] {} (or tx-meta {}))
+                            (db/->TxReport
+                              db (if s? (db/transfer db (:store db)) db)
+                              [] {} (or tx-meta {}))
                             txs s? nil request-shape)))]
        (cond
          *datalog-write-control*
-         (let [conn (atom db0)
-               stamp-report (fn [report]
-                              (assoc report ::group-committed? true
-                                            ::group-db-info
-                                            {:max-eid (:max-eid (:db-after report))
-                                             :max-tx (:max-tx (:db-after report))
-                                             :last-modified
-                                             (i/last-modified (:store (:db-after report)))
-                                             :schema-revision
-                                             (metadata/schema-revision
-                                               (.-lmdb ^Store (:store (:db-after report))))}
-                                            ::group-last-modified
-                                            (i/last-modified (:store (:db-after report)))))
-               body (fn [tx]
-                      (let [report (transact @tx)]
-                        (reset! tx (:db-after report))
-                        (stamp-report report)))
+         (let [conn   (atom db0)
+               stamp-report
+               (fn [report]
+                 (assoc report ::group-committed? true
+                               ::group-db-info
+                               {:max-eid (:max-eid
+                                           (:db-after report))
+                                :max-tx (:max-tx
+                                          (:db-after report))
+                                :last-modified
+                                (i/last-modified
+                                  (:store (:db-after report)))
+                                :schema-revision
+                                (metadata/schema-revision
+                                  (.-lmdb ^Store
+                                          (:store
+                                            (:db-after report))))}
+                               ::group-last-modified
+                               (i/last-modified
+                                 (:store (:db-after report)))))
+               body   (fn [tx]
+                        (let [report (transact @tx)]
+                          (reset! tx (:db-after report))
+                          (stamp-report report)))
                report (if (scalar-prepared-request? prepared)
                         ;; Retain pending scalar datoms across requests and
                         ;; freeze the native suffix after resolution, as the
@@ -1746,13 +1803,17 @@
                         (datalog/run-scalar!
                           *datalog-write-control* conn prepared txs tx-meta
                           (fn [_ db prepared tx-meta]
-                            (when-let [report (transact-prepared db prepared tx-meta)]
+                            (when-let [report (transact-prepared
+                                                db prepared tx-meta)]
                               (stamp-report report)))
                           (fn [tx _ _] (body tx)))
                         (datalog/transact!
-                          *datalog-write-control* conn #(stamp-report (transact %))
+                          *datalog-write-control* conn
+                          #(stamp-report (transact %))
                           {:context {:datalog-prepare? true
-                                     :isolated? (st/synchronous-secondary-indexing? (:store db0))}}))]
+                                     :isolated?
+                                       (st/synchronous-secondary-indexing?
+                                         (:store db0))}}))]
            report)
 
          *datalog-write-group*
@@ -1762,13 +1823,14 @@
              (with-direct-db-transaction-slot
                deps server db-name false
                (fn []
-                 (let [conn (atom (:dt-db (db-state deps server db-name)))
-                       outcome (d/with-transaction [tx conn]
-                                 (if (group/batched?)
-                                   (db/execute-write-group tx execute)
-                                   (let [report (execute tx)]
-                                     {:result report
-                                      :changed? (boolean (seq (:tx-data report)))})))
+                 (let [conn     (atom (:dt-db (db-state deps server db-name)))
+                       outcome  (d/with-transaction [tx conn]
+                                  (if (group/batched?)
+                                    (db/execute-write-group tx execute)
+                                    (let [report (execute tx)]
+                                      {:result report
+                                       :changed? (boolean
+                                                   (seq (:tx-data report)))})))
                        db-after @conn]
                    ((:update-db deps) server db-name
                     #(assoc % :dt-db db-after :store (:store db-after)))
@@ -1776,7 +1838,7 @@
                      (database-changed! deps server db-name false))
                    (:result outcome)))))
            (fn [conn]
-             (let [report (transact @conn)
+             (let [report   (transact @conn)
                    db-after (:db-after report)]
                (reset! conn db-after)
                ;; Keep each request's logical counters, matching its persisted
@@ -1784,14 +1846,17 @@
                ;; advances it. Response construction must not read this private
                ;; writing Store after the group's native transaction closes.
                (assoc report ::group-committed? true
-                             ::group-last-modified (i/last-modified (:store db-after))
+                             ::group-last-modified
+                      (i/last-modified (:store db-after))
                              ::group-schema-revision
-                             (metadata/schema-revision (.-lmdb ^Store (:store db-after)))))))
+                             (metadata/schema-revision
+                               (.-lmdb ^Store (:store db-after)))))))
 
          (or writing? s?)
          (transact db0)
          ;; Acquire the native writer before evaluating transaction functions.
-         ;; Publish the new Store/DB only after commit; exceptions also roll back
+         ;; Publish the new Store/DB only after commit; exceptions also roll
+         ;; back
          ;; schema changes and :db/ensure failures within this request.
          :else
          (let [conn   (atom db0)
@@ -1806,27 +1871,35 @@
        (throw e)))))
 
 (defn- build-tx-response
-  [deps server skey db-name txs args writing? tx-meta response-kind prepared request-shape]
-  (let [db0 (get-in (db-state deps server db-name)
-                    [(if writing? :wdt-db :dt-db)])
-        s?  (last args)
-        rp  (transact* deps db0 txs tx-meta s? server db-name writing? prepared request-shape)
-        db1 (:db-after rp)
-        ;; Simulated overlays belong only to the report, never to later requests.
-        _   (when-not (or s? (::group-committed? rp))
-              ((:update-db deps) server db-name
-               (fn [m]
-                 (cond-> (assoc m (if writing? :wdt-db :dt-db) db1)
-                   (and (not writing?) (not s?))
-                   (assoc :store (:store db1))))))
+  [deps server skey db-name txs args writing? tx-meta response-kind prepared
+   request-shape]
+  (let [db0  (get-in (db-state deps server db-name)
+                     [(if writing? :wdt-db :dt-db)])
+        s?   (last args)
+        rp   (transact* deps db0 txs tx-meta s? server db-name writing? prepared
+                        request-shape)
+        db1  (:db-after rp)
+        ;; Simulated overlays belong only to the report, never to later
+        ;; requests.
+        _    (when-not (or s? (::group-committed? rp))
+               ((:update-db deps) server db-name
+                (fn [m]
+                  (cond-> (assoc m (if writing? :wdt-db :dt-db) db1)
+                    (and (not writing?)
+                         (not s?))
+                    (assoc :store (:store db1))))))
         ack? (= response-kind cop/tx-data-ack-response-kind)
-        rp  (if ack? rp (assoc-in rp [:tempids :max-eid]
-                                 (or (:max-eid (::group-db-info rp)) (:max-eid db1))))]
-    (when (and (not s?) (not (::group-committed? rp)) (seq (:tx-data rp)))
+        rp   (if ack? rp (assoc-in rp [:tempids :max-eid]
+                                  (or (:max-eid (::group-db-info rp))
+                                      (:max-eid db1))))]
+    (when (and (not s?)
+               (not (::group-committed? rp))
+               (seq (:tx-data rp)))
       (database-changed! deps server db-name writing?))
     (cond-> (cond-> (if ack? {:result :transacted}
                        (select-keys rp [:tx-data :tempids]))
-              (and (not ack?) (:new-attributes rp))
+              (and (not ack?)
+                   (:new-attributes rp))
               (assoc :new-attributes (:new-attributes rp)))
       (not= response-kind cop/tx-data-response-kind)
       (assoc :db-info
@@ -1843,7 +1916,8 @@
                                 (dt-store deps server skey db-name writing?))
                 :schema-revision
                 (metadata/schema-revision
-                  (.-lmdb ^Store (dt-store deps server skey db-name writing?)))})))))
+                  (.-lmdb ^Store (dt-store deps server skey db-name
+                                           writing?)))})))))
 
 (defn- transact-response
   [deps server skey {:keys [mode args writing?] :as message} response-kind]
@@ -1867,12 +1941,15 @@
                               :copy-in ((:copy-in deps) server skey)
                               :request (nth args 1)
                               (raise "Missing :mode when transact data" {}))
-                        request-shape (when-not (last args) (txcompile/stable-request-shape txs))
+                        request-shape
+                        (when-not (last args)
+                          (txcompile/stable-request-shape txs))
                         prepared
                         (when-not (last args)
                           (prepare-server-tx
                             (get (db-state deps server db-name)
-                                 (if writing? :wdt-db :dt-db)) txs request-shape))]
+                                 (if writing? :wdt-db :dt-db)) txs
+                            request-shape))]
                     (with-datalog-transaction-slot
                       deps server skey db-name writing? (last args)
                       (fn []
@@ -1909,36 +1986,52 @@
 
 (defn tx-data+db-info
   [deps server skey message]
-  (transact-response deps server skey message cop/tx-data+db-info-response-kind))
+  (transact-response deps server skey message
+                     cop/tx-data+db-info-response-kind))
 
 (defn tx-data-prepared
   [deps server skey {:keys [args writing?] :as message}]
-  (let [db-name (nth args 0) {:keys [input tx-meta]} (nth args 2)]
+  (let [db-name                 (nth args 0)
+        {:keys [input tx-meta]} (nth args 2)]
     (db-alter-permission!
       deps server skey db-name "Don't have permission to alter the database"
       (fn []
         (when (and (:client-op-response-kind message)
-                   (not= cop/tx-data+db-info-response-kind (:client-op-response-kind message)))
-          (raise "Invalid prepared transaction response kind" {:error :ha/client-op-invalid-request}))
+                   (not= cop/tx-data+db-info-response-kind
+                         (:client-op-response-kind message)))
+          (raise "Invalid prepared transaction response kind"
+                 {:error :ha/client-op-invalid-request}))
         (let [{:keys [response replay?]}
               (with-idempotent-client-op
                 deps server skey db-name writing? message
                 (fn [client-op]
-                  (let [database (get (db-state deps server db-name) (if writing? :wdt-db :dt-db))
-                        compiled (prepared/write-template! skey message (prepare/make-prepare-ctx database))
-                        rows (template/input-rows compiled input)
-                        outcome (template/bind-template compiled rows)
-                        forms (if outcome (template/request-input compiled rows) (template/materialize compiled rows))
+                  (let [database (get (db-state deps server db-name)
+                                      (if writing? :wdt-db :dt-db))
+                        compiled (prepared/write-template!
+                                   skey message
+                                   (prepare/make-prepare-ctx database))
+                        rows     (template/input-rows compiled input)
+                        outcome  (template/bind-template compiled rows)
+                        forms
+                        (if outcome (template/request-input compiled rows)
+                          (template/materialize compiled rows))
                         metadata (merge (when (map? tx-meta) tx-meta)
                                         (when client-op
-                                          (cop/tx-meta (:client-op-id client-op) (:request-type client-op)
-                                                       (:request-hash client-op) (:response-kind client-op))))]
+                                          (cop/tx-meta (:client-op-id client-op)
+                                                       (:request-type client-op)
+                                                       (:request-hash client-op)
+                                                       (:response-kind
+                                                         client-op))))]
                     (with-datalog-transaction-slot
                       deps server skey db-name writing? false
-                      #(build-tx-response deps server skey db-name forms [db-name nil false] writing?
-                                          metadata cop/tx-data+db-info-response-kind
-                                          (when outcome [:compiled outcome forms]) nil)))))]
-          (if replay? (write-result! deps skey response) (write-tx-response! deps skey response)))))))
+                      #(build-tx-response deps server skey db-name forms
+                                          [db-name nil false] writing?
+                                          metadata
+                                          cop/tx-data+db-info-response-kind
+                                          (when outcome
+                                            [:compiled outcome forms]) nil)))))]
+          (if replay? (write-result! deps skey response)
+            (write-tx-response! deps skey response)))))))
 
 (defn tx-data-ack
   [deps server skey message]
@@ -1971,22 +2064,25 @@
 
 (defn open-dbi
   [deps server ^SelectionKey skey {:keys [args writing?]}]
-  (let [{:keys [client-id]} @(skey-state skey)
+  (let [{:keys [client-id]}     @(skey-state skey)
         [db-name dbi-name opts] args
-        target (auth/db-eid (sys-conn deps server) db-name)]
+        target                  (auth/db-eid (sys-conn deps server) db-name)]
     (with-client-permissions!
       deps server skey
       (fn [permissions]
-        (when-not (auth/has-permission? view-act database-obj target permissions)
+        (when-not (auth/has-permission? view-act database-obj target
+                                        permissions)
           (raise "Don't have permission to open the database" {}))
         (let [kv (kv-store deps server skey db-name writing?)]
           (with-direct-db-transaction-slot
             deps server db-name writing?
             (fn []
-              (if (auth/has-permission? alter-act database-obj target permissions)
+              (if (auth/has-permission? alter-act database-obj target
+                                        permissions)
                 (i/open-dbi kv dbi-name opts)
                 (let [installed (i/dbi-opts kv dbi-name)]
-                  (when-not (and installed (= installed (merge installed opts)))
+                  (when-not (and installed
+                                 (= installed (merge installed opts)))
                     (raise "Don't have permission to alter the database" {}))
                   (i/get-dbi kv dbi-name false))))))
         ((:update-client deps) server client-id
@@ -2002,14 +2098,16 @@
 (defn- visible-stat
   [kv dbi-name]
   (cond-> (i/stat kv dbi-name)
-    (and (nil? dbi-name) (internal-kv-dbi-open? kv c/ha-client-ops))
+    (and (nil? dbi-name)
+         (internal-kv-dbi-open? kv c/ha-client-ops))
     (update :entries dec)))
 
 (defn stat
   [deps server skey {:keys [args writing?]}]
   (let [[db-name dbi-name] args]
     (write-result! deps skey
-                   (visible-stat (kv-store deps server skey db-name writing?) dbi-name))))
+                   (visible-stat (kv-store deps server skey db-name writing?)
+                                 dbi-name))))
 
 (defn- replica-status-value
   [db-name state]
@@ -2019,7 +2117,8 @@
                       :replica-applied-lsn :replica-source-durable-lsn
                       :replica-source-committed-lsn :replica-lag-lsn
                       :replica-last-sync-ms :replica-last-status-ms
-                      :replica-last-floor-report-ms :replica-last-floor-reported-lsn
+                      :replica-last-floor-report-ms
+                      :replica-last-floor-reported-lsn
                       :replica-degraded-reason :replica-last-error])
          :db-name db-name
          :replica-running?
@@ -2030,17 +2129,19 @@
   [deps server db-name catalog runtime?]
   (let [identity {:db-name db-name :db-type (:database/type catalog)
                   :db-id (:db/id catalog)
-                  :admin-capabilities #{:guarded-maintenance :wal-gc-dry-run :standalone-copy}}]
+                  :admin-capabilities #{:guarded-maintenance :wal-gc-dry-run
+                                        :standalone-copy}}]
     (if-not runtime?
       identity
       (try
         (let [store ((:get-store deps) server db-name)
-              raw (when store
-                    (if (instance? Store store) (.-lmdb ^Store store) store))]
+              raw   (when store
+                      (if (instance? Store store) (.-lmdb ^Store store) store))]
           (assoc identity :open? (boolean store)
                  :stat (when raw (visible-stat raw nil))
                  :replica (when store
-                            (replica-status-value db-name (db-state deps server db-name)))
+                            (replica-status-value
+                              db-name (db-state deps server db-name)))
                  :watermarks (when raw (kv/txlog-watermarks raw))))
         (catch Exception e
           ;; A diagnostic must never trigger the client's implicit open.
@@ -2060,19 +2161,22 @@
         (raise "Don't have permission to list databases" {}))
       (when-not (auth/has-permission? view-act server-obj nil permissions)
         (raise "Don't have permission to query system." {}))
-      (let [{:keys [client-id]} @(skey-state skey)
+      (let [{:keys [client-id]}
+            @(skey-state skey)
             ;; These global grants imply view access to every database. Check
             ;; that this request's authorization is still current before each
             ;; runtime read and publication, without rescanning grants N times.
             check-permissions! (fn []
                                  (when-not (identical? permissions
-                                             (:permissions ((:get-client deps) server client-id)))
-                                   (raise "Permissions changed during catalog inspection"
+                                             (:permissions ((:get-client deps)
+                                                             server client-id)))
+                                   (raise "Permissions changed during "
+                                          "catalog inspection"
                                           {:error :admin/permissions-changed})))
-            catalog (d/q '[:find ?name ?type ?id
-                           :where [?id :database/name ?name]
-                                  [?id :database/type ?type]]
-                         @(sys-conn deps server))
+            catalog            (d/q '[:find ?name ?type ?id
+                                      :where [?id :database/name ?name]
+                                             [?id :database/type ?type]]
+                                    @(sys-conn deps server))
             rows
             (mapv
               (fn [[db-name db-type db-id]]
@@ -2087,16 +2191,21 @@
                           server db-name
                           (fn []
                             (check-permissions!)
-                            (let [current (auth/pull-db (sys-conn deps server) db-name)]
+                            (let [current (auth/pull-db (sys-conn deps server)
+                                                        db-name)]
                               (when-not (= [db-id db-type]
-                                           [(:db/id current) (:database/type current)])
-                                (raise "Database identity changed during discovery"
-                                       {:error (if current :admin/identity-mismatch
-                                                   :admin/database-not-found)
-                                        :db-name db-name}))
-                              (admin-status-value deps server db-name current true))))}
+                                           [(:db/id current)
+                                            (:database/type current)])
+                                (raise
+                                  "Database identity changed during discovery"
+                                  {:error (if current :admin/identity-mismatch
+                                              :admin/database-not-found)
+                                   :db-name db-name}))
+                              (admin-status-value deps server db-name current
+                                                  true))))}
                         (catch Exception e
-                          {:error {:message (ex-message e) :data (ex-data e)}}))))))
+                          {:error {:message (ex-message e)
+                                   :data (ex-data e)}}))))))
               (sort-by first catalog))]
         (check-permissions!)
         (write-result! deps skey {:admin-statuses rows})))))
@@ -2104,14 +2213,16 @@
 (defn admin-status
   "Inspect catalog identity and an existing runtime without opening a store."
   [deps server skey {:keys [args]}]
-  (let [[db-name {:keys [runtime?] :or {runtime? true}}] args
-        db-name (u/lisp-case db-name)
-        did (auth/db-eid (sys-conn deps server) db-name)
+  (let [[db-name {:keys [runtime?] :or {runtime? true}}]
+        args
+        db-name        (u/lisp-case db-name)
+        did            (auth/db-eid (sys-conn deps server) db-name)
         denied-message "Don't have permission to view database status"
-        require-db! (fn [did]
-                      (when-not did
-                        (raise "Database does not exist"
-                               {:error :admin/database-not-found :db-name db-name})))]
+        require-db!    (fn [did]
+                         (when-not did
+                           (raise "Database does not exist"
+                                  {:error :admin/database-not-found
+                                   :db-name db-name})))]
     ;; A nil target requires global view permission. Authorize before revealing
     ;; absence, while avoiding permanent lifecycle locks for nonexistent names.
     (with-permission!
@@ -2122,7 +2233,7 @@
          server db-name
          (fn []
            (let [catalog (auth/pull-db (sys-conn deps server) db-name)
-                 did (:db/id catalog)]
+                 did     (:db/id catalog)]
              ;; The catalog or permissions may have changed while acquiring
              ;; lifecycle access, including a drop or replacement of this name.
              (with-permission!
@@ -2130,14 +2241,15 @@
                (fn []
                  (require-db! did)
                  (write-result! deps skey
-                                (admin-status-value deps server db-name catalog runtime?)))))))))))
+                                (admin-status-value deps server db-name catalog
+                                                    runtime?)))))))))))
 
 (defonce ^:private ^Map read-cache-store-ids
   (Collections/synchronizedMap (WeakHashMap.)))
 
 (defn kv-read-cache-token
   [deps server skey {:keys [args]}]
-  (let [kv (kv/raw-lmdb (kv-store deps server skey (first args) false))
+  (let [kv       (kv/raw-lmdb (kv-store deps server skey (first args) false))
         store-id (locking read-cache-store-ids
                    (or (.get read-cache-store-ids kv)
                        (let [id (UUID/randomUUID)]
@@ -2169,21 +2281,24 @@
          (Files/createTempDirectory
            "copy-" (into-array FileAttribute
                               [(PosixFilePermissions/asFileAttribute
-                                 (PosixFilePermissions/fromString "rwx------"))]))
+                                 (PosixFilePermissions/fromString
+                                   "rwx------"))]))
          (catch UnsupportedOperationException _
            (Files/createTempDirectory "copy-" (make-array FileAttribute 0))))))
 
 (defn copy
   [deps server skey {:keys [args standalone? writing?] :as message}]
   (when writing?
-    (raise "Cannot capture an open write transaction" {:error :copy/write-transaction-open}))
-  (let [[db-name compact?] args
-        options (when-let [options (:copy-options deps)] (options server))
+    (raise "Cannot capture an open write transaction"
+           {:error :copy/write-transaction-open}))
+  (let [[db-name compact?]
+        args
+        options    (when-let [options (:copy-options deps)] (options server))
         timeout-ms (long (or (:copy-timeout-ms options) 60000))
-        deadline (+ (System/nanoTime) (* timeout-ms 1000000))
+        deadline   (+ (System/nanoTime) (* timeout-ms 1000000))
         started-ms (System/currentTimeMillis)
         catalog-id (volatile! nil)
-        tf (copy-temp-directory)]
+        tf         (copy-temp-directory)]
     (try
       (let [capture-meta
             (loop []
@@ -2195,44 +2310,62 @@
                      server db-name message
                      (fn [catalog]
                        (vreset! catalog-id (:db/id catalog))
-                       (with-permission! deps server skey view-act database-obj (:db/id catalog)
-                         "Don't have permission to copy the database" (constantly true)))
+                       (with-permission! deps server skey view-act database-obj
+                                         (:db/id catalog)
+                         "Don't have permission to copy the database"
+                                         (constantly true)))
                      (fn [source]
                        (capture/attempt!
                          source tf compact?
                          {:standalone? standalone?
-                          :observer (or (:copy-phase-observer options) (fn [_ _]))
-                          :with-writer #(with-direct-db-transaction-slot deps server db-name false %)
+                          :observer (or (:copy-phase-observer options)
+                                        (fn [_ _]))
+                          :with-writer #(with-direct-db-transaction-slot
+                                         deps server db-name false %)
                           :authorize-write!
                           (fn []
                             (let [{:keys [client-id]} @(skey-state skey)
-                                  permissions (:permissions ((:get-client deps) server client-id))]
-                              (when-not (auth/has-permission? alter-act database-obj @catalog-id permissions)
-                                (raise "Index capture requires database alter permission"
-                                       {:error :copy/alter-required :db-name db-name}))))
+                                  permissions
+                                  (:permissions
+                                    ((:get-client deps) server client-id))]
+                              (when-not (auth/has-permission?
+                                          alter-act database-obj @catalog-id
+                                          permissions)
+                                (raise "Index capture requires database "
+                                       "alter permission"
+                                       {:error :copy/alter-required
+                                        :db-name db-name}))))
                           :admit-write
                           (fn [f]
-                            (try ((:with-index-write-admission deps) server message f)
+                            (try ((:with-index-write-admission deps)
+                                   server message f)
                                  (catch Exception e
-                                   (if (= :replica/read-only (:error (ex-data e)))
-                                     (throw (ex-info "Capture requires writes on a read-only source"
-                                                     {:error :copy/read-only-source} e))
+                                   (if (= :replica/read-only
+                                          (:error (ex-data e)))
+                                     (throw
+                                       (ex-info (clojure.core/str
+                                                  "Capture requires writes o"
+                                                  "n a read-only source")
+                                                {:error :copy/read-only-source}
+                                                e))
                                      (throw e)))))})))]
                 (if (= :retry result)
                   (do (Thread/sleep 10) (recur))
                   result)))
             completed-ms (System/currentTimeMillis)
-            copy-meta (scopy/finalize-copy!
-                        tf db-name
-                        (merge capture-meta
-                               {:started-ms started-ms :completed-ms completed-ms
-                                :duration-ms (- completed-ms started-ms)}))
-            path (Paths/get tf (into-array String [c/data-file-name]))]
+            copy-meta    (scopy/finalize-copy!
+                           tf db-name
+                           (merge capture-meta
+                                  {:started-ms started-ms
+                                   :completed-ms completed-ms
+                                   :duration-ms (- completed-ms started-ms)}))
+            path         (Paths/get tf (into-array String [c/data-file-name]))]
         ((:copy-server-file-out! deps) skey path copy-meta))
       (finally
         (try ((:cleanup-copy-tmp-dir! deps) tf)
              (catch Throwable e
-               (log/warn e "Unable to delete temporary copy directory" {:path tf})))))))
+               (log/warn e "Unable to delete temporary copy directory"
+                         {:path tf})))))))
 
 (def ^:private kv-ops
   "KV interface ops shared by direct wire dispatch and batch-kv calls."
@@ -2274,21 +2407,23 @@
               (if (enc/copy-required? e)
                 ;; The frame is rolled back and its snapshot released before
                 ;; this fallback. Preserve the ordinary large-result protocol.
-                (write-or-copy-result! deps skey (apply op-fn store (rest args)))
+                (write-or-copy-result! deps skey
+                                       (apply op-fn store (rest args)))
                 (throw e))))
           (write-or-copy-result! deps skey (apply op-fn store (rest args))))))
     (copying-kv-ops op)
     (copying-kv-handler op-fn)
     (= op :get-value)
     (fn [deps server ^SelectionKey skey {:keys [args writing?] :as message}]
-      (let [store (kv-store deps server skey (nth args 0) writing?)
-            reader (prepared/reader! skey message)
+      (let [store    (kv-store deps server skey (nth args 0) writing?)
+            reader   (prepared/reader! skey message)
             encoded? (get-in @(.attachment skey) [:wire-opts :storage-read?])]
         (write-result!
           deps skey
           (cond
             reader (reader store (nth args 2) encoded?)
-            (and (= 6 (count args)) encoded?)
+            (and (= 6 (count args))
+                 encoded?)
             (kv/read-value-result store (nth args 1) (nth args 2)
                                   (nth args 3) (nth args 4) (nth args 5))
             :else (apply op-fn store (rest args))))))
@@ -2330,23 +2465,24 @@
         (try
           (let [^Semaphore lock (db-lock deps server db-name)]
             (acquire-db-transaction-slot! deps server db-name lock)
-            (let [runner* (volatile! nil)
+            (let [runner*   (volatile! nil)
                   kv-store* (volatile! nil)]
               (try
                 (let [{:keys [store kv-store wlmdb]}
                       ((:open-write-txn-with-retry deps) server db-name)
-                      _ (vreset! kv-store* kv-store)
+                      _      (vreset! kv-store* kv-store)
                       tx-state
                       (cond-> {:wlmdb wlmdb :release-slot! release-slot!
                                :notification-dirty? (volatile! false)}
                         datalog?
                         (merge
                           (let [wstore (st/transfer store wlmdb)
-                                opts ((:current-runtime-opts deps)
-                                      ((:db-state deps) server db-name))]
+                                opts   ((:current-runtime-opts deps)
+                                        ((:db-state deps) server db-name))]
                             {:wstore wstore
                              :wdt-db ((:new-runtime-db deps) wstore opts)})))
-                      runner ((:write-txn-runner deps) server db-name skey tx-state)]
+                      runner ((:write-txn-runner deps) server db-name skey
+                                                       tx-state)]
                   (vreset! runner* runner)
                   ;; This thread returns to its own socket read loop. Later
                   ;; transaction calls execute inline on the same native owner.
@@ -2389,9 +2525,11 @@
                              server db-name
                              (st/transfer (:wstore opening-state) kv-store)))
                           (when (and (= :committed status)
-                                     (some-> (:notification-dirty? opening-state) deref))
+                                     (some-> (:notification-dirty?
+                                               opening-state) deref))
                             (database-changed! deps server db-name false))
-                          (if (and return-info? (= :committed status))
+                          (if (and return-info?
+                                   (= :committed status))
                             (let [db (:dt-db (db-state deps server db-name))]
                               {:db-info (store-db-info (:store db) (:max-eid db)
                                                        (:max-tx db))})
@@ -2422,11 +2560,13 @@
 
 (defn close-transact-kv
   [deps server skey {:keys [args]}]
-  (finish-transaction! deps server skey (nth args 0) :close-transact-kv true false))
+  (finish-transaction! deps server skey (nth args 0) :close-transact-kv true
+                       false))
 
 (defn abort-transact-kv
   [deps server skey {:keys [args]}]
-  (finish-transaction! deps server skey (nth args 0) :close-transact-kv false false))
+  (finish-transaction! deps server skey (nth args 0) :close-transact-kv false
+                       false))
 
 (defn open-transact
   [deps server skey {:keys [args]}]
@@ -2439,7 +2579,8 @@
 
 (defn abort-transact
   [deps server skey {:keys [args]}]
-  (finish-transaction! deps server skey (nth args 0) :close-transact false false))
+  (finish-transaction! deps server skey (nth args 0) :close-transact false
+                       false))
 
 (defn sync
   [deps server skey {:keys [args]}]
@@ -2511,7 +2652,8 @@
                            (with-transient-runtime-store-retry
                              (fn []
                                (if probe?
-                                 {:last-applied-lsn (kv/txlog-last-applied-lsn kv-store)}
+                                 {:last-applied-lsn (kv/txlog-last-applied-lsn
+                                                      kv-store)}
                                  (kv/txlog-watermarks kv-store))))
                            (catch Throwable e
                              (when-not (transient-runtime-store-error? e)
@@ -2534,18 +2676,21 @@
         (cond-> {:last-applied-lsn (long (or runtime-lsn txlog-lsn))
                  :txlog-last-applied-lsn txlog-lsn
                  :ha-runtime? (boolean authority)
-                 :ha-authority-owner-node-id (:ha-authority-owner-node-id db-state)
+                 :ha-authority-owner-node-id (:ha-authority-owner-node-id
+                                               db-state)
                  :ha-authority-term (:ha-authority-term db-state)}
           authority
           (merge (ctrl/node-role-status authority)
-                 {:ha-local-last-applied-lsn runtime-lsn :ha-role (:ha-role db-state)}))]
+                 {:ha-local-last-applied-lsn runtime-lsn
+                  :ha-role (:ha-role db-state)}))]
     (write-result!
       deps skey
       (if probe?
         watermark
         (wire-safe-diagnostic
           (merge watermark (ha-watermark-details db-state)
-                 (ha-rejoin-unconfirmed-local-tail db-state txlog-watermarks txlog-lsn)))))))
+                 (ha-rejoin-unconfirmed-local-tail db-state txlog-watermarks
+                                                   txlog-lsn)))))))
 
 (defn force-txlog-sync!
   [deps server skey {:keys [args]}]
@@ -2591,19 +2736,24 @@
 
 (defn gc-txlog-segments!
   [deps server skey {:keys [args] :as message}]
-  (let [db-name          (nth args 0)
-        retain-floor-lsn (nth args 1 nil)
-        opts (merge (when (map? retain-floor-lsn) retain-floor-lsn) (nth args 2 {}))
-        floor (if (map? retain-floor-lsn) (:retain-floor-lsn retain-floor-lsn) retain-floor-lsn)]
+  (let [db-name (nth args 0)
+        retain-floor-lsn
+        (nth args 1 nil)
+        opts    (merge (when (map? retain-floor-lsn) retain-floor-lsn)
+                       (nth args 2 {}))
+        floor   (if (map? retain-floor-lsn) (:retain-floor-lsn retain-floor-lsn)
+                  retain-floor-lsn)]
     (when-not (or (nil? (:dry-run? opts)) (boolean? (:dry-run? opts)))
       (raise "GC dry-run flag must be boolean" {:error :admin/invalid-options}))
     ((:with-maintenance-source deps)
      server db-name message
      (fn [catalog]
-       (with-permission! deps server skey alter-act database-obj (:db/id catalog)
+       (with-permission! deps server skey alter-act database-obj
+                         (:db/id catalog)
          "Don't have permission to alter the database" (constantly true)))
      (fn [source]
-       (let [kv-store (if (instance? Store source) (.-lmdb ^Store source) source)]
+       (let [kv-store (if (instance? Store source) (.-lmdb ^Store source)
+                        source)]
          (write-result!
            deps skey
            (with-direct-db-transaction-slot
@@ -2778,57 +2928,64 @@
               (with-idempotent-client-op
                 deps server skey db-name writing? message
                 (fn [client-op]
-                  (let [txs0 (case mode
-                               :copy-in ((:copy-in deps) server skey)
-                               :request (nth args 2)
-                               (raise "Missing :mode when transacting kv"
-                                        {}))
-                        dbi-name (nth args 1)
-                        k-type   (nth args 3 nil)
-                        v-type   (nth args 4 nil)
+                  (let [txs0   (case mode
+                                 :copy-in ((:copy-in deps) server skey)
+                                 :request (nth args 2)
+                                 (raise "Missing :mode when transacting kv"
+                                          {}))
+                        dbi-name
+                        (nth args 1)
+                        k-type (nth args 3 nil)
+                        v-type (nth args 4 nil)
                         response-kind
                         (or (:response-kind client-op)
                             cop/command-complete-response-kind)
                         response
                         (when (= :request mode)
                           :transacted)
-                        txs (cond-> (if (and client-op dbi-name)
-                                      (mapv
-                                        (fn [tx]
-                                          (let [^datalevin.lmdb.KVTxData row
-                                                (l/->kv-tx-data tx
-                                                                k-type
-                                                                v-type)]
-                                            (datalevin.lmdb.KVTxData.
-                                              (.-op row)
-                                              dbi-name
-                                              (.-k row)
-                                              (.-v row)
-                                              (.-kt row)
-                                              (.-vt row)
-                                              (.-flags row))))
-                                      txs0)
-                                      txs0)
-                              client-op
-                              (conj (cop/committed-record-tx
-                                      (:client-op-id client-op)
-                                      (cop/committed-record
-                                        (:request-type client-op)
-                                        (:request-hash client-op)
-                                        response-kind
-                                        response))))]
+                        txs    (cond-> (if (and client-op
+                                                dbi-name)
+                                         (mapv
+                                           (fn [tx]
+                                             (let [^datalevin.lmdb.KVTxData row
+                                                   (l/->kv-tx-data tx
+                                                                   k-type
+                                                                   v-type)]
+                                               (datalevin.lmdb.KVTxData.
+                                                 (.-op row)
+                                                 dbi-name
+                                                 (.-k row)
+                                                 (.-v row)
+                                                 (.-kt row)
+                                                 (.-vt row)
+                                                 (.-flags row))))
+                                         txs0)
+                                         txs0)
+                                 client-op
+                                 (conj (cop/committed-record-tx
+                                         (:client-op-id client-op)
+                                         (cop/committed-record
+                                           (:request-type client-op)
+                                           (:request-hash client-op)
+                                           response-kind
+                                           response))))]
                     (let [op (fn [tx]
                                (if client-op
                                  (i/transact-kv tx txs)
-                                 (i/transact-kv tx dbi-name txs k-type v-type)))]
-                      (if (when (and (not writing?) (= :request mode))
+                                 (i/transact-kv tx dbi-name txs k-type
+                                                v-type)))]
+                      (if (when (and (not writing?)
+                                     (= :request mode))
                             (server-write-control deps server db-name kv-store))
                         ;; Attach server admission, then use the public local
-                        ;; write entry point, including its custom-type fallback.
+                        ;; write entry point, including its custom-type
+                        ;; fallback.
                         (op kv-store)
-                      (if-let [g (when (and (not writing?) (= :request mode))
+                      (if-let [g (when (and (not writing?)
+                                            (= :request mode))
                                    (server-write-group deps server db-name
-                                                              kv-store :server-kv))]
+                                                              kv-store
+                                                       :server-kv))]
                         (group/submit!
                           g
                           (fn [execute]
@@ -2849,7 +3006,7 @@
 (defn clear-dbi
   [deps server skey {:keys [args writing?]}]
   (let [[db-name dbi-name] args
-        store (kv-store deps server skey db-name writing?)]
+        store              (kv-store deps server skey db-name writing?)]
     ;; Attach before taking the server slot; the admin path uses that slot
     ;; directly and serializes with the collector through the native lock.
     (when-not writing? (server-write-control deps server db-name store))
@@ -2873,7 +3030,8 @@
                     (let [store (kv-store deps server skey db-name writing?)
                           f     (prepared/update-function! skey message)
                           op    (fn [tx]
-                                  (apply kv/update-kv tx dbi-name k f k-type v-type f-args)
+                                  (apply kv/update-kv tx dbi-name k f k-type
+                                         v-type f-args)
                                   (when client-op
                                     (i/transact-kv
                                       tx [(cop/committed-record-tx
@@ -2885,7 +3043,8 @@
                                               :transacted))]))
                                   :transacted)]
                       (if-let [control (when-not writing?
-                                         (server-write-control deps server db-name store))]
+                                         (server-write-control
+                                           deps server db-name store))]
                         (if-let [update-op
                                  (when (:update! control)
                                    (kv/update-request
@@ -2902,7 +3061,8 @@
                           ((:body! control) op nil))
                       (if-let [g (when-not writing?
                                    (server-write-group deps server db-name
-                                                              store :server-kv))]
+                                                              store
+                                                       :server-kv))]
                         (group/submit!
                           g
                           (fn [execute]
@@ -3129,7 +3289,8 @@
    :datalog-register-type register-type
    :init-max-eid (normal-dt-handler i/init-max-eid)
    :max-tx (normal-dt-handler i/max-tx)
-   :swap-attr (require-db-alter (deserialized-normal-dt-handler 2 i/swap-attr true))
+   :swap-attr (require-db-alter (deserialized-normal-dt-handler
+                                  2 i/swap-attr true))
    :del-attr (require-db-alter (normal-dt-handler i/del-attr true))
    :rename-attr (require-db-alter (normal-dt-handler i/rename-attr true))
    :datom-count (normal-dt-handler i/datom-count)

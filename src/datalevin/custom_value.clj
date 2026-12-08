@@ -59,14 +59,14 @@
      (raise "Invalid custom reference size budget"
             {:error :custom-type/reference-size :max-size max-size}))
    (let [buffer (ByteBuffer/allocate (- (long max-size) Long/BYTES))
-         limit (- (.capacity buffer) 2)
-         n (alength order-bytes)]
+         limit  (- (.capacity buffer) 2)
+         n      (alength order-bytes)]
      (.put buffer (byte c/type-custom))
      (loop [offset 0]
        (if (= offset n)
          (do (.putShort buffer (short 0))
              (Arrays/copyOf (.array buffer) (.position buffer)))
-         (let [v (aget order-bytes offset)
+         (let [v     (aget order-bytes offset)
                width (if (zero? v) 2 1)]
            (if (> (+ (.position buffer) width) limit)
              (do (.putShort buffer (short 1))
@@ -78,7 +78,8 @@
 (defn reference
   "Append a nonnegative ID, including the two reserved range sentinels."
   ^bytes [^bytes prefix id]
-  (when-not (and (int? id) (<= min-id id max-id))
+  (when-not (and (int? id)
+                 (<= min-id id max-id))
     (raise "Invalid custom value ID" {:error :custom-type/value-id :id id}))
   (let [buffer (ByteBuffer/allocate (+ (alength prefix) Long/BYTES))]
     (.put buffer prefix)
@@ -159,10 +160,11 @@
   Native DBI opening owns a transaction, so initialization cannot be nested."
   [kv]
   (i/check-ready kv)
-  (let [info (i/kv-info kv)
+  (let [info          (i/kv-info kv)
         check-writer! #(when (and (not (:custom-payload-dbi-open? @info))
                                   (some? @(l/write-txn kv)))
-                         (raise "Open custom payload storage before starting a transaction"
+                         (raise "Open custom payload storage before "
+                                "starting a transaction"
                                 {:error :custom-type/storage-not-open}))]
     ;; Check before waiting: a writer must never wait for initialization that
     ;; needs its native write lock. Use a separate monitor, because open-dbi
@@ -184,8 +186,8 @@
 (defn- with-snapshot [kv f]
   (require-store! kv)
   (let [payload-dbi (i/get-dbi kv c/custom-values false)
-        writing? (l/writing? kv)
-        rtx (if writing? @(l/write-txn kv) (i/get-rtx kv))]
+        writing?    (l/writing? kv)
+        rtx         (if writing? @(l/write-txn kv) (i/get-rtx kv))]
     (try (f payload-dbi rtx)
          (finally (when-not writing? (i/return-rtx kv rtx))))))
 
@@ -201,7 +203,8 @@
   [kv type ref]
   (with-snapshot kv
     (fn [payload-dbi rtx]
-      (read-payload payload-dbi rtx (reference-id ref) (:deserialize-bf type)))))
+      (read-payload payload-dbi rtx (reference-id ref)
+                    (:deserialize-bf type)))))
 
 (defn read-value-at
   "Resolve a reference using a caller-owned index snapshot."
@@ -214,22 +217,25 @@
   must be consumed on that snapshot's thread before the snapshot is released."
   [kv type rtx]
   (require-store! kv)
-  (let [dbi (i/get-dbi kv c/custom-values false)
+  (let [dbi         (i/get-dbi kv c/custom-values false)
         deserialize (:deserialize-bf type)]
     (fn [ref] (read-payload dbi rtx (reference-id ref) deserialize))))
 
 (defn- check-index! [kv {:keys [dbi position key]}]
   (when (or (not (string? dbi)) (= dbi c/custom-values) (= dbi c/kv-info)
             (not (#{:key :item} position))
-            (and (= position :item) (not (bytes? key))))
+            (and (= position :item)
+                 (not (bytes? key))))
     (raise "Invalid custom index descriptor" {:error :custom-type/index}))
-  (let [opts (i/dbi-opts kv dbi)
+  (let [opts  (i/dbi-opts kv dbi)
         flags (set (:flags opts))]
     (when (or (nil? opts)
-              (some flags [:reversekey :integerkey :reversedup :integerdup :dupfixed]))
+              (some flags [:reversekey :integerkey :reversedup :integerdup
+                           :dupfixed]))
       (raise "Custom index requires an opened DBI with ordinary byte ordering"
              {:error :custom-type/index :dbi dbi :flags flags})))
-  (when (and (= position :item) (not (i/list-dbi? kv dbi)))
+  (when (and (= position :item)
+             (not (i/list-dbi? kv dbi)))
     (raise "Custom index position disagrees with DBI duplicate flags"
            {:error :custom-type/index :dbi dbi :position position})))
 
@@ -238,7 +244,7 @@
   [kv {:keys [dbi position key] :as index} ref-range f init payload-dbi rtx]
   (check-index! kv index)
   (let [index-dbi (i/get-dbi kv dbi false)
-        cur (l/get-cursor index-dbi rtx)]
+        cur       (l/get-cursor index-dbi rtx)]
     (try
       (let [iterable (if (= position :key)
                        (l/iterate-kv index-dbi rtx cur ref-range :raw :raw)
@@ -247,13 +253,13 @@
         (with-open [^AutoCloseable iter (.iterator ^Iterable iterable)]
           (loop [acc init]
             (if (.hasNext ^Iterator iter)
-              (let [row (.next ^Iterator iter)
-                    k (b/read-buffer (l/k row) :raw)
-                    v (b/read-buffer (l/v row) :raw)
+              (let [row   (.next ^Iterator iter)
+                    k     (b/read-buffer (l/k row) :raw)
+                    v     (b/read-buffer (l/v row) :raw)
                     entry (if (= position :key)
                             {:reference k :associated v}
                             {:reference v})
-                    res (f acc entry payload-dbi rtx)]
+                    res   (f acc entry payload-dbi rtx)]
                 (if (reduced? res) @res (recur res)))
               acc))))
       (finally
@@ -283,7 +289,8 @@
   writer before the caller borrowed this snapshot."
   ([kv index type value rtx]
    (find-value-at kv index type value rtx
-                  (order-prefix type value (or (:max-size index) c/+max-key-size+))))
+                  (order-prefix type value (or (:max-size index)
+                                               c/+max-key-size+))))
   ([kv index type value rtx prefix]
    (require-store! kv)
    (find-prefix-at kv index type value prefix
@@ -299,14 +306,15 @@
   A prepared prefix avoids evaluating and encoding the same order key again."
   ([kv index type value]
    (let [current-type (custom/operation-type kv type)
-         prefix (order-prefix (current-type) value
-                              (or (:max-size index) c/+max-key-size+))]
+         prefix       (order-prefix (current-type) value
+                                    (or (:max-size index) c/+max-key-size+))]
      (find-value kv index (current-type) value prefix)))
   ([kv index type value prefix]
    (find-prefix kv index type value prefix)))
 
 (defn- require-writer! [kv]
-  (when-not (and (l/writing? kv) (Thread/holdsLock (l/write-txn kv)))
+  (when-not (and (l/writing? kv)
+                 (Thread/holdsLock (l/write-txn kv)))
     (raise "Custom payload changes require the coordinated write transaction"
            {:error :custom-type/write-transaction})))
 
@@ -320,7 +328,8 @@
   (when-not (bytes? payload)
     (raise "Custom payload must be raw bytes" {:error :custom-type/payload}))
   (let [last-id (or (i/get-value kv c/kv-info id-key :keyword :data) 0)]
-    (when-not (and (int? last-id) (<= 0 (long last-id))
+    (when-not (and (int? last-id)
+                   (<= 0 (long last-id))
                    (< (long last-id) (dec max-id)))
       (raise "Custom value ID allocation is exhausted or invalid"
              {:error :custom-type/value-id :last-id last-id}))
@@ -365,20 +374,23 @@
   [kv index type value associated]
   (require-store! kv)
   (check-index! kv index)
-  (when (and (= (:position index) :key) (not (bytes? associated)))
+  (when (and (= (:position index) :key)
+             (not (bytes? associated)))
     (raise "Associated index value must be raw bytes"
            {:error :custom-type/index-value}))
   (let [current-type (custom/operation-type kv type)
-        prefix (order-prefix (current-type) value (or (:max-size index) c/+max-key-size+))
-        payload ((:serialize (current-type)) value)]
+        prefix       (order-prefix (current-type) value
+                                   (or (:max-size index) c/+max-key-size+))
+        payload      ((:serialize (current-type)) value)]
     (l/with-transaction-kv [tx kv]
       (let [match (find-prefix tx index (current-type) value prefix)
             {:keys [id txs]}
             (if match
               (let [id (reference-id (:reference match))]
-                {:id id :txs [(l/kv-tx :put c/custom-values id payload :id :raw)]})
+                {:id id :txs [(l/kv-tx :put c/custom-values id payload :id
+                                       :raw)]})
               (allocate-payload tx payload))
-            ref (if match (:reference match) (reference prefix id))]
+            ref   (if match (:reference match) (reference prefix id))]
         (transact! tx (conj txs (put-index-tx index ref associated)))
         ref))))
 
@@ -388,7 +400,8 @@
   (require-store! kv)
   (check-index! kv index)
   (let [current-type (custom/operation-type kv type)
-        prefix (order-prefix (current-type) value (or (:max-size index) c/+max-key-size+))]
+        prefix       (order-prefix (current-type) value
+                                   (or (:max-size index) c/+max-key-size+))]
     (l/with-transaction-kv [tx kv]
       (when-let [match (find-prefix tx index (current-type) value prefix)]
         (let [ref (:reference match)]
@@ -403,7 +416,8 @@
   (check-index! kv index)
   (l/with-transaction-kv [tx kv]
     (let [refs (reduce-index tx index [:all]
-                             (fn [refs entry _ _] (conj refs (:reference entry)))
+                             (fn [refs entry _ _]
+                               (conj refs (:reference entry)))
                              [])]
       (transact! tx (into [] (mapcat #(vector (delete-index-tx index %)
                                               (delete-payload-tx %))) refs))

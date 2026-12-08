@@ -1,12 +1,14 @@
 (ns datalevin.admin-test
-  (:require [clojure.test :refer [deftest is]]
-            [datalevin.command :as command]
-            [datalevin.main :as main]))
+  (:require
+   [clojure.test :refer [deftest is]]
+   [datalevin.command :as command]
+   [datalevin.main :as main]))
 
 (deftest admin-command-line-smoke
   (let [parsed (main/validate-args ["admin" "status" "--database" "Orders_DB"
                                    "--database" "users" "--database" "orders-db"
-                                   "--timeout-ms" "1250" "--status-concurrency" "4"])]
+                                   "--timeout-ms" "1250" "--status-concurrency"
+                                    "4"])]
     (is (= "admin" (:command parsed)))
     (is (= ["orders-db" "users"] (get-in parsed [:options :database])))
     (is (= 1250 (get-in parsed [:options :timeout-ms])))

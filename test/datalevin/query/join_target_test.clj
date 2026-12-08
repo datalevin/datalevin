@@ -1,18 +1,20 @@
 (ns datalevin.query.join-target-test
-  (:require [clojure.test :refer [deftest is]]
-            [datalevin.constants :as c]
-            [datalevin.core :as d]
-            [datalevin.query.optimizer.estimates :as estimates]
-            [datalevin.query.optimizer.plan-build :as build]
-            [datalevin.query.optimizer.plan-build.join :as join]
-            [datalevin.query.optimizer.plan-cost :as cost]))
+  (:require
+   [clojure.test :refer [deftest is]]
+   [datalevin.constants :as c]
+   [datalevin.core :as d]
+   [datalevin.query.optimizer.estimates :as estimates]
+   [datalevin.query.optimizer.plan-build :as build]
+   [datalevin.query.optimizer.plan-build.join :as join]
+   [datalevin.query.optimizer.plan-cost :as cost]))
 
 (deftest prepared-target-cost-depends-on-the-prefix
   (let [init   {:vars '[?target ?key] :val false :cols '[?target #{:key ?key}]}
         merge  {:cols '[?target #{:key ?key} #{:a ?a} #{:b ?b}]
                 :attrs-v [[:a {:pred identity :range-pred? true}]
                           [:b {:skip? true :pred identity}]]}
-        target (:target (join/prepare-join-targets {:target {:steps [init merge]}}))]
+        target (:target (join/prepare-join-targets
+                          {:target {:steps [init merge]}}))]
     (doseq [[cols vars bound] [['[?source] 3 0]
                                ['[?source #{:other ?a}] 2 1]
                                ['[?source ?a ?b] 1 2]]
@@ -25,12 +27,14 @@
   (with-open [conn (d/create-conn nil {:a {:db/valueType :db.type/long}}
                                   {:background-sampling? false})]
     (d/transact! conn (mapv (fn [n] {:a n}) (range 4)))
-    (let [base {:steps [{:cols '[?target #{:key ?key} #{:a ?a} #{:a ?a}]}]}
+    (let [base   {:steps [{:cols '[?target #{:key ?key} #{:a ?a} #{:a ?a}]}]}
           target (:target (join/prepare-join-targets {:target base}))
-          link {:type :val-eq :var '?key}]
-      (doseq [[cols expected] [['[?source ?key] 400] ['[?source ?key #{:other ?a}] 100]]]
+          link   {:type :val-eq :var '?key}]
+      (doseq [[cols expected] [['[?source ?key] 400]
+                               ['[?source ?key #{:other ?a}] 100]]]
         (is (= expected (join/multi-key-result-size @conn '?source link
-                                                   {:steps [{:cols cols}]} target 400)))))))
+                                                   {:steps [{:cols cols}]}
+                                                    target 400)))))))
 
 (deftest bounded-hash-cost-matches-materialized-width
   (doseq [input  ['[?a] '[#{:a ?a} ?b]]
@@ -48,11 +52,12 @@
 (deftest prepared-edges-preserve-link-order-and-prefix-eligibility
   (let [first-link  {:type :ref :attr :a :tgt '?t}
         second-link {:type :val-eq :var '?v :tgt '?t}
-        nodes {'?s {:links [first-link {:type :ref :tgt '?empty} second-link]}
-               '?t {:mcount 4 :links [{:type :_ref :tgt '?s}]}
-               '?empty {:mcount 0}}
-        base  {:steps [{:cols '[?t #{:a ?v}]}]}
-        pairs '[[?s ?empty] [?s ?group] [?s ?t]]
+        nodes
+        {'?s {:links [first-link {:type :ref :tgt '?empty} second-link]}
+         '?t {:mcount 4 :links [{:type :_ref :tgt '?s}]}
+         '?empty {:mcount 0}}
+        base        {:steps [{:cols '[?t #{:a ?v}]}]}
+        pairs       '[[?s ?empty] [?s ?group] [?s ?t]]
         [group edge :as edges]
         (#'build/prepare-edges pairs nil nodes {['?t] base} {'?t 1} '#{?v}
                                {'?group {:owner '?s}})]

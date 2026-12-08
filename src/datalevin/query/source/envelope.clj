@@ -19,7 +19,8 @@
    [datalevin.query.source.permissions :as permissions]
    [datalevin.query.source.runtime :as rt]
    [datalevin.query.source.value :as value :refer [fail!]])
-  (:import [datalevin.utl QueryKey]))
+  (:import
+   [datalevin.utl QueryKey]))
 
 (def ^:private common-fields
   #{:spi-version :features :query-id :authorization :consistency :control
@@ -49,13 +50,18 @@
          (every? #(or (required %) (optional %) (qualified-keyword? %))
                  (keys m)))))
 
-(defn- variable? [x] (and (symbol? x) (.startsWith (name x) "?")))
+(defn- variable? [x] (and (symbol? x)
+                          (.startsWith (name x) "?")))
 
-(defn- id? [x] (or (and (keyword? x) (seq (name x))) (and (string? x) (seq x))))
+(defn- id? [x] (or (and (keyword? x)
+                        (seq (name x))) (and (string? x)
+                                             (seq x))))
 
-(defn- nonnegative? [x] (and (integer? x) (<= 0 x Long/MAX_VALUE)))
+(defn- nonnegative? [x] (and (integer? x)
+                             (<= 0 x Long/MAX_VALUE)))
 
-(defn- positive? [x] (and (nonnegative? x) (pos? (long x))))
+(defn- positive? [x] (and (nonnegative? x)
+                          (pos? (long x))))
 
 (defn- columns!
   [columns check!]
@@ -91,11 +97,13 @@
         types))
     {} clauses))
 
-(defn- source-symbol? [x] (and (symbol? x) (.startsWith (name x) "$")))
+(defn- source-symbol? [x] (and (symbol? x)
+                               (.startsWith (name x) "$")))
 
 (defn- region-descriptors!
   [sources source-symbol primary descriptor! check!]
-  (ensure! (and (vector? sources) (<= 2 (count sources) 32)))
+  (ensure! (and (vector? sources)
+                (<= 2 (count sources) 32)))
   (let [by-symbol
         (reduce
           (fn [by-symbol {:keys [symbol descriptor] :as entry}]
@@ -138,13 +146,16 @@
       visible columns)))
 
 (defn- predicate-vars!
-  [needed {:keys [operator semantics-version args] :as clause} descriptor check!]
+  [needed {:keys [operator semantics-version args] :as clause} descriptor
+   check!]
   (fields! clause #{:id :kind :operator :semantics-version :args} #{})
-  (when-not (and (#{:= :not= :< :<= :> :>= :like :not-like :like-any :in :not-in}
+  (when-not (and (#{:= :not= :< :<= :> :>= :like :not-like :like-any :in
+                    :not-in}
                    operator)
                  (= 1 semantics-version))
     (fail! :query-source/unsupported :planning))
-  (ensure! (and (vector? args) (= 2 (count args))))
+  (ensure! (and (vector? args)
+                (= 2 (count args))))
   (when (= :like-any operator)
     (ensure!
       (contains? (:datalevin.query.source/predicate-prefilters descriptor)
@@ -152,7 +163,8 @@
   (reduce
     (fn [needed term]
       (check!)
-      (ensure! (and (vector? term) (= 2 (count term))))
+      (ensure! (and (vector? term)
+                    (= 2 (count term))))
       (let [[tag x] term]
         (case tag
           :var   (do (ensure! (variable? x)) (conj needed x))
@@ -170,9 +182,11 @@
          predicate-vars #{}
          pattern?       false]
     (if (< i (count clauses))
-      (let [clause (nth clauses i) id (:id clause)]
+      (let [clause (nth clauses i)
+            id     (:id clause)]
         (check!)
-        (ensure! (and (nonnegative? id) (not (contains? by-id id))))
+        (ensure! (and (nonnegative? id)
+                      (not (contains? by-id id))))
         (let [by-id (assoc by-id id clause)]
           (case (:kind clause)
             :pattern
@@ -188,7 +202,8 @@
             (fail! :query-source/invalid :planning))))
       (do
         ;; A predicate can precede the pattern that supplies its variables.
-        (ensure! (and pattern? (set/subset? required-vars visible)
+        (ensure! (and pattern?
+                      (set/subset? required-vars visible)
                       (set/subset? predicate-vars visible)))
         (doseq [[variable x] bindings]
           (ensure! (contains? visible variable))
@@ -219,11 +234,14 @@
            (positive? (:max-alternatives request))
            (= {:quality :exact :ordering [] :offset 0 :limit nil}
               (:demand request))))
-    (ensure! (and (vector? clauses) (pos? (count clauses))
-                  (value/plain-map? bindings) (set? required-vars)))
+    (ensure! (and (vector? clauses)
+                  (pos? (count clauses))
+                  (value/plain-map? bindings)
+                  (set? required-vars)))
     (descriptor! source-descriptor check!)
     (ensure! (and (set/subset? features (:features source-descriptor))
-                  (set/subset? (:required-features source-descriptor) features)))
+                  (set/subset? (:required-features source-descriptor)
+                               features)))
     (let [by-symbol
           (when-let [sources (:datalevin.query.source/region-sources request)]
             (region-descriptors!
@@ -306,9 +324,11 @@
            (some? (:plan alternative))
            (= (:scope-id request) (:scope-id alternative))
            (= :all-bindings (:completion alternative))
-           (set? covers) (set? prefilters)))
+           (set? covers)
+           (set? prefilters)))
     (ensure! (every? #(contains? clauses %) covers))
-    (ensure! (every? #(and (not (contains? covers %)) (= :predicate (:kind (clauses %))))
+    (ensure! (every? #(and (not (contains? covers %))
+                           (= :predicate (:kind (clauses %))))
                      prefilters))
     (columns! requires check!)
     (columns! columns check!)
@@ -327,7 +347,8 @@
     (fields! access #{:kind :anchor-clause} #{})
     (let [patterns     (filterv #(= :pattern (:kind %)) (map clauses covers))
           anchor       (clauses (:anchor-clause access))
-          required     (by-variable requires) output (by-variable columns)
+          required     (by-variable requires)
+          output       (by-variable columns)
           types        (pattern-types request patterns check!)
           supplied     (into (into bound-vars (keys required)) (keys output))
           covered-vars (into #{}
@@ -340,7 +361,8 @@
                                   (mapcat contract/variables))
                                (vals clauses)))]
       (ensure!
-        (and (contains? covers (:anchor-clause access)) (= :pattern (:kind anchor))
+        (and (contains? covers (:anchor-clause access))
+             (= :pattern (:kind anchor))
              (#{:entity-lookup :value-lookup :attribute-enumeration :join}
                (:kind access))))
       (when (= :join (:kind access))
@@ -348,7 +370,8 @@
           (and (:datalevin.query.source/region-sources request)
                (seq requires)
                (> (count (set (map :source-symbol patterns))) 1))))
-      (when (and (not= :join (:kind access)) (> (count patterns) 1))
+      (when (and (not= :join (:kind access))
+                 (> (count patterns) 1))
         (let [[tag x] (first (:terms anchor))
               entity-type
               (:type (first
@@ -433,7 +456,8 @@
                (<= (count alternatives) (long (:max-alternatives request)))))
         (admit! (dissoc response :alternatives) 512)
         ;; A subvector's hidden alternatives remain reachable until capture.
-        ;; Inspect every retained parent; only each explicit plan slot is opaque.
+        ;; Inspect every retained parent; only each explicit plan slot is
+        ;; opaque.
         (loop [items alternatives]
           (admit! (meta items) (+ 320 (* 64 (count items))))
           (doseq [alternative items]
@@ -512,7 +536,8 @@
 
 (defn select!
   "Retain only selected envelopes and release discarded candidates. Selection
-  is final; all response validation and complete-query audits precede this call."
+  is final; all response validation and complete-query audits precede this
+  call."
   [runtime captured selected-ids]
   (let [candidates (alternatives runtime captured)
         state      (:state captured)

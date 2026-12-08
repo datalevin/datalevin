@@ -40,7 +40,8 @@
                                         (instance? Store (:store database))
                                         (not (db/pending-tx-cache? database)))
                                (get (db/-schema database) attr))]
-                (when (and (:db/aid props) (not (:db/noindex props))
+                (when (and (:db/aid props)
+                           (not (:db/noindex props))
                            (not= :db.cardinality/many (:db/cardinality props)))
                   (assoc pattern :idx idx :form form
                          :unique?
@@ -61,11 +62,14 @@
                   (cond-> [(assoc pattern :from entity :to value)]
                     unique? (conj (assoc pattern :from value :to entity))))
                 patterns)]
-    (loop [known (set seeds) proofs {} ordered []]
+    (loop [known   (set seeds)
+           proofs  {}
+           ordered []]
       (let [[next-known next-proofs next-ordered]
             (reduce
               (fn [[known proofs ordered] {:keys [from to] :as edge}]
-                (if (and (known from) (not (known to)))
+                (if (and (known from)
+                         (not (known to)))
                   [(conj known to) (assoc proofs to edge) (conj ordered edge)]
                   [known proofs ordered]))
               [known proofs ordered] edges)]
@@ -75,7 +79,8 @@
 
 (defn- dependency-frontier
   [{:keys [proofs ordered]} outputs]
-  (let [needed (loop [pending (seq outputs) seen #{}]
+  (let [needed (loop [pending (seq outputs)
+                      seen    #{}]
                  (if-let [v (first pending)]
                    (if (seen v)
                      (recur (next pending) seen)
@@ -99,23 +104,27 @@
   projection-only attributes. Keep their EAV existence tests before aggregation;
   ordinary bound lookups reconstruct the selected rows after the result window."
   [{:keys [parsed-q sources] :as context}]
-  (let [find (:qfind parsed-q)
-        limit (:qlimit parsed-q)
+  (let [find     (:qfind parsed-q)
+        limit    (:qlimit parsed-q)
         elements (:elements find)
-        groups (when (and *aggregate-enrichment?* (instance? FindRel find)
-                          (seq (:qorder parsed-q)) (some? limit) (pos? (long limit))
-                          (not (:aggregate-enrichment context)))
-                 (reduce (fn [groups element]
-                           (cond
-                             (dp/aggregate? element) groups
-                             (and (instance? Variable element)
-                                  (not (contains? groups (:symbol element))))
-                             (conj groups (:symbol element))
-                             :else (reduced nil)))
-                         #{} elements))]
+        groups   (when (and *aggregate-enrichment?*
+                            (instance? FindRel find)
+                            (seq (:qorder parsed-q))
+                            (some? limit)
+                            (pos? (long limit))
+                            (not (:aggregate-enrichment context)))
+                   (reduce (fn [groups element]
+                             (cond
+                               (dp/aggregate? element) groups
+                               (and (instance? Variable element)
+                                    (not (contains? groups (:symbol element))))
+                               (conj groups (:symbol element))
+                               :else (reduced nil)))
+                           #{} elements))]
     ;; Each non-aggregate element contributed one distinct grouping variable.
-    (if (and (seq groups) (< (count groups) (count elements)))
-      (let [find-vars (vec (dp/find-vars find))
+    (if (and (seq groups)
+             (< (count groups) (count elements)))
+      (let [find-vars   (vec (dp/find-vars find))
             order-indices
             (mapv (fn [[v direction]]
                     [(if (integer? v) v
@@ -148,7 +157,8 @@
                 forms
                 (mapv
                   (fn [form]
-                    (if-let [{:keys [value]} (shape/variable-eav-pattern-parts form '$)]
+                    (if-let [{:keys [value]} (shape/variable-eav-pattern-parts
+                                               form '$)]
                       (if (deferred value)
                         (assoc form (dec (count form))
                                (qu/placeholder-sym value)) form)
@@ -208,17 +218,22 @@
 (defn- post-top-k-enrichment-entry
   [clause]
   (let [clause (shape/strip-clause-source clause)]
-    (when (and (vector? clause) (= 2 (count clause)))
+    (when (and (vector? clause)
+               (= 2 (count clause)))
       (let [[call output] clause
-            f (when (sequential? call) (first call))]
+            f             (when (sequential? call) (first call))]
         (when (contains? built-ins/post-top-k-enrichment-fns f)
           (let [[_ source entity else-val & attrs] call]
-            (when (and (shape/source? source) (shape/binding-var? entity)
-                       (not (shape/binding-var? else-val)) (seq attrs) (every? keyword? attrs)
+            (when (and (shape/source? source)
+                       (shape/binding-var? entity)
+                       (not (shape/binding-var? else-val))
+                       (seq attrs)
+                       (every? keyword? attrs)
                        (instance? BindTuple (dp/parse-binding output)))
               ;; shape/clause-deps returns distinct sets of inputs and outputs.
               (let [{:keys [requires provides]} (shape/clause-deps clause)]
-                (when (and (every? #{entity} requires) (seq provides))
+                (when (and (every? #{entity} requires)
+                           (seq provides))
                   {:clause clause :function f :source source :entity entity
                    :requires requires :provides provides})))))))))
 
@@ -228,7 +243,8 @@
     ;; Every output is introduced by exactly this one where clause.
     (every?
       (fn [v]
-        (= 1 (count (filter #(contains? (shape/collect-vars %) v) qorig-where))))
+        (= 1 (count (filter #(contains? (shape/collect-vars %) v)
+                            qorig-where))))
       provides)
     ;; Find projection is the only legal consumer. In particular, ordering or
     ;; a later predicate would make enrichment part of row selection.

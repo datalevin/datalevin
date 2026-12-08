@@ -45,7 +45,8 @@
   ["urgent" "todo" "followup" "meeting" "project" "customer" "issue"
    "feature" "blocker" "idea" "note" "action" "bug" "enhancement" "question"
    "help" "wontfix" "duplicate" "invalid" "documentation" "security" "test"
-   "refactor" "performance" "ux" "backend" "frontend" "mobile" "api" "database"])
+   "refactor" "performance" "ux" "backend" "frontend" "mobile" "api"
+   "database"])
 
 (def langs
   ["en" "es" "fr" "de" "zh" "ja" "ko" "pt" "ru" "it" "nl" "pl" "sv" "da"
@@ -193,14 +194,15 @@
 
 (defn- rmw-doc-patch
   [doc {:keys [last-seen] :as operation}]
-  (let [score     (double ((fnil #(+ % 0.01) 0.0) (get-in doc [:stats :score])))
-        doc'      (rmw-doc doc operation)]
+  (let [score (double ((fnil #(+ % 0.01) 0.0) (get-in doc [:stats :score])))
+        doc'  (rmw-doc doc operation)]
     [doc' [[:set [:stats :score] score]
            [:set [:stats :last_seen] last-seen]]]))
 
 (defn- rand-id
   [^Random r records hotset]
-  (let [max-id (if (and hotset (< hotset 1.0))
+  (let [max-id (if (and hotset
+                        (< hotset 1.0))
                  (max 1 (int (* records hotset)))
                  records)]
     (inc (.nextInt r max-id))))
@@ -214,7 +216,8 @@
    (case query-type
     :nested {:type :nested :value (rand-choice r langs)}
     :range (let [lo (double (* 0.1 (.nextInt r 8)))      ;; 0.0 to 0.7
-                 hi (double (+ lo 0.1 (* 0.1 (.nextInt r 3))))] ;; lo+0.1 to lo+0.3
+                 hi (double (+ lo 0.1 (* 0.1 (.nextInt r 3))))]
+             ;; lo+0.1 to lo+0.3
              {:type :range :lo lo :hi (min hi 1.0)})
     :wildcard-one {:type :wildcard-one :value (rand-choice r cities)}
     :wildcard-depth {:type :wildcard-depth :value (rand-choice r entities)}
@@ -231,8 +234,8 @@
 
 (defn- build-selector
   [weights]
-  (let [table (loop [acc []
-                     sum 0
+  (let [table (loop [acc             []
+                     sum             0
                      [[op w] & more] weights]
                 (if op
                   (recur (conj acc [op (+ sum w)])
@@ -333,7 +336,7 @@
 
 (defn- accumulate-idoc-trace
   [m event]
-  (let [m (or m empty-idoc-trace)
+  (let [m            (or m empty-idoc-trace)
         cand-count   (long (or (:candidate-count event) 0))
         verify-count (long (or (:verify-count event) 0))
         doc-fetches  (long (or (:doc-fetch-count event) 0))
@@ -351,16 +354,19 @@
 
 (defn- update-idoc-trace!
   [trace spec event]
-  (when (and trace (= (:event event) :idoc-match-domain))
+  (when (and trace
+             (= (:event event) :idoc-match-domain))
     (let [k (trace-key spec event)]
       (swap! trace update k accumulate-idoc-trace event))))
 
 (defn- print-idoc-trace
   [trace]
-  (when (and trace (seq @trace))
+  (when (and trace
+             (seq @trace))
     (println)
     (println "idoc trace")
-    (println "type\tcount\tavg-cand\tavg-verify\tavg-docs\tavg-match\tavg-ms\texact%")
+    (println
+      "type\tcount\tavg-cand\tavg-verify\tavg-docs\tavg-match\tavg-ms\texact%")
     (doseq [[k {:keys [count cand-sum verify-sum doc-fetch-sum
                        match-sum elapsed-ns-sum exact-count]}]
             (sort-by key @trace)]
@@ -458,8 +464,9 @@
                             conn ["SHOW synchronous_commit"]
                             {:builder-fn rs/as-unqualified-lower-maps})))]
         (when-not (= mode actual)
-          (throw (ex-info "PostgreSQL did not enter the requested durability mode"
-                          {:expected mode :actual actual}))))
+          (throw
+            (ex-info "PostgreSQL did not enter the requested durability mode"
+                     {:expected mode :actual actual}))))
       conn
       (catch Throwable t
         (.close conn)
@@ -478,9 +485,11 @@
 (defn- sql-read-doc
   [conn table id]
   (let [row (jdbc/execute-one! conn
-                               [(str "SELECT doc FROM " table " WHERE id = ?") id]
+                               [(str "SELECT doc FROM " table " WHERE id = ?")
+                                id]
                                {:builder-fn rs/as-unqualified-lower-maps})
-        doc-json (sql-doc->json (:doc row))]
+        doc-json
+        (sql-doc->json (:doc row))]
     (when doc-json
       (decode-json doc-json))))
 
@@ -492,7 +501,9 @@
                    [(encode-json {:profile {:lang (:value spec)}})]]
     :range        [(str "SELECT id FROM " table
                         " WHERE (doc->'stats'->>'score')::double precision"
-                        " > ? AND (doc->'stats'->>'score')::double precision < ?")
+                        (clojure.core/str
+                          " > ? AND (doc->'stats'->>'score')::double "
+                          "precision < ?"))
                    [(:lo spec) (:hi spec)]]
     :wildcard-one [(str "SELECT id FROM " table
                         " WHERE doc @> ?::jsonb OR doc @> ?::jsonb")
@@ -537,8 +548,12 @@
                         " WHERE json_extract(doc, '$.profile.lang') = ?")
                    [(:value spec)]]
     :range        [(str "SELECT id FROM " table
-                        " WHERE CAST(json_extract(doc, '$.stats.score') AS REAL)"
-                        " > ? AND CAST(json_extract(doc, '$.stats.score') AS REAL) < ?")
+                        (clojure.core/str
+                          " WHERE CAST(json_extract(doc, '$.stats.score') "
+                          "AS REAL)")
+                        (clojure.core/str
+                          " > ? AND CAST(json_extract(doc, '$.stats.score') "
+                          "AS REAL) < ?"))
                    [(:lo spec) (:hi spec)]]
     :wildcard-one [(str "SELECT id FROM " table
                         " WHERE json_extract(doc, '$.facts.city') = ?"
@@ -582,7 +597,9 @@
     conn
     [(str "UPDATE " table
           " SET doc = jsonb_set("
-          "jsonb_set(doc, '{stats,score}', to_jsonb(?::double precision), true),"
+          (clojure.core/str
+            "jsonb_set(doc, '{stats,score}', to_jsonb(?::double precision), "
+            "true),")
           "'{stats,last_seen}', to_jsonb(?::bigint), true)"
           " WHERE id = ?")
      score
@@ -735,7 +752,8 @@
 (defn- datalevin-handlers
   [opts docs]
   (let [{:keys [batch-size env-flags keep-db? idoc-trace?
-                dtlv-uri durability-profile]} opts
+                dtlv-uri durability-profile]}
+        opts
 
         dir    (when-not dtlv-uri
                  (or (:dir opts)
@@ -765,7 +783,8 @@
         (fn [spec trace?]
           (let [q   (spec->idoc-query spec)
                 db  (d/db conn)
-                res (if (and trace trace?)
+                res (if (and trace
+                             trace?)
                       (binding [idoc/*trace* (tracer spec)]
                         (d/q q-idoc db q))
                       (d/q q-idoc db q))]
@@ -812,14 +831,16 @@
      :trace-data   (when trace #(into {} @trace))
      :reset-trace! (when trace #(reset! trace {}))
      :cleanup!     (fn []
-                     (when (and (not keep-db?) dir)
+                     (when (and (not keep-db?)
+                                dir)
                        (when-not (u/windows?)
                          (u/delete-files dir))))}))
 
 (defn- postgres-handlers
   [opts docs]
   (let [{:keys [batch-size keep-db? pg-url pg-user
-                pg-password pg-table durability-profile]} opts
+                pg-password pg-table durability-profile]}
+        opts
 
         ds       (jdbc/get-datasource
                    (cond-> {:jdbcUrl pg-url}
@@ -830,7 +851,9 @@
         init!    (fn []
                    (jdbc/execute! ds [(str "DROP TABLE IF EXISTS " pg-table)])
                    (jdbc/execute! ds [(str "CREATE TABLE " pg-table
-                                           " (id BIGINT PRIMARY KEY, doc JSONB NOT NULL)")]))
+                                           (clojure.core/str
+                                             " (id BIGINT PRIMARY KEY, doc J"
+                                             "SONB NOT NULL)"))]))
         load!    (fn []
                    (jdbc/with-transaction [tx ds]
                      (doseq [batch (partition-all
@@ -888,7 +911,8 @@
 
 (defn- sqlite-handlers
   [opts docs]
-  (let [{:keys [batch-size keep-db? sqlite-path durability-profile]} opts
+  (let [{:keys [batch-size keep-db? sqlite-path durability-profile]}
+        opts
 
         default-dir  (str (u/tmp-dir
                             (str "idoc-bench-sqlite-" (UUID/randomUUID))))
@@ -904,7 +928,8 @@
         (fn []
           (let [conn (sqlite-conn ds durability-profile)]
             (try
-              (jdbc/execute! conn [(str "DROP TABLE IF EXISTS idoc_bench_docs")])
+              (jdbc/execute! conn
+                             [(str "DROP TABLE IF EXISTS idoc_bench_docs")])
               (jdbc/execute!
                 conn [(str "CREATE TABLE idoc_bench_docs"
                            " (id INTEGER PRIMARY KEY, doc TEXT NOT NULL)")])
@@ -1088,10 +1113,10 @@
 
 (defn- verify-handlers!
   [handlers docs]
-  (let [ctx       ((:make-thread handlers) :verification)
-        record-n  (count docs)
-        read-ids  (vec (distinct [1 (inc (quot (dec record-n) 2)) record-n]))
-        specs     (verification-specs docs)]
+  (let [ctx      ((:make-thread handlers) :verification)
+        record-n (count docs)
+        read-ids (vec (distinct [1 (inc (quot (dec record-n) 2)) record-n]))
+        specs    (verification-specs docs)]
     (try
       (doseq [id read-ids]
         (let [expected (canonical-doc (nth docs (dec id)))
@@ -1132,16 +1157,27 @@
                   (when-not (= expected actual)
                     (throw
                       (ex-info "Idoc query correctness check failed"
-                               {:system     (:system handlers)
-                                :spec       spec
+                               {:system (:system handlers)
+                                :spec spec
                                 :expected-count (count expected)
-                                :actual-count   (count actual)
-                                :missing    (vec (take 20
-                                                       (sort (remove actual
-                                                                     expected))))
-                                :unexpected (vec (take 20
-                                                       (sort (remove expected
-                                                                     actual))))})))
+                                :actual-count (count actual)
+                                :missing
+                                (vec
+                                  (take
+                                    20
+                                    (sort
+                                      (remove
+                                        actual
+                                        expected))))
+
+                                :unexpected
+                                (vec
+                                  (take
+                                    20
+                                    (sort
+                                      (remove
+                                        expected
+                                        actual))))})))
                   {:spec spec :result-count (count actual)}))
               specs)]
         (println "Correctness:"
@@ -1223,7 +1259,7 @@
 
 (defn- run-workers
   [handlers schedule thread-count record-locks]
-  (let [executor (Executors/newFixedThreadPool (int thread-count))
+  (let [executor   (Executors/newFixedThreadPool (int thread-count))
         partitions (split-schedule schedule thread-count)]
     (try
       (let [futures
@@ -1233,7 +1269,8 @@
                          ^Callable
                          (reify Callable
                            (call [_]
-                             (run-thread handlers operations tid record-locks)))))
+                             (run-thread handlers operations tid
+                                         record-locks)))))
               (range thread-count)
               partitions)]
         (vec
@@ -1256,16 +1293,16 @@
 
 (defn- run-bench
   [system opts base-docs warmup-schedule schedule]
-  (let [docs     (atom (vec base-docs))
-        handlers (build-handlers system opts docs)
+  (let [docs                          (atom (vec base-docs))
+        handlers                      (build-handlers system opts docs)
         {:keys [records ops threads]} opts
-        record-locks (vec (repeatedly records #(Object.)))
-        warmup-ops (:warmup opts)]
+        record-locks                  (vec (repeatedly records #(Object.)))
+        warmup-ops                    (:warmup opts)]
     (println)
     (println "System:" (name system))
     (println "Loading" records "documents into" (:label handlers) "...")
     (try
-      (let [[_ load-ms]       (timed-call #((:load! handlers)))
+      (let [[_ load-ms] (timed-call #((:load! handlers)))
             [correctness verification-ms]
             (timed-call #(if (:verify? opts)
                            (verify-handlers! handlers base-docs)
@@ -1278,14 +1315,14 @@
           (println "Running workload" (:workload opts)
                    "with idoc weight" (:idoc-ratio opts)
                    "on" threads "threads ...")
-          (let [start       (System/nanoTime)
-                samples     (run-workers handlers schedule threads record-locks)
-                elapsed-ms  (/ (- (System/nanoTime) start) 1e6)
-                actual-ops  (count samples)
-                summary     (summarize-samples samples)
-                throughput  (if (pos? elapsed-ms)
-                              (/ actual-ops (/ elapsed-ms 1000.0))
-                              0.0)]
+          (let [start      (System/nanoTime)
+                samples    (run-workers handlers schedule threads record-locks)
+                elapsed-ms (/ (- (System/nanoTime) start) 1e6)
+                actual-ops (count samples)
+                summary    (summarize-samples samples)
+                throughput (if (pos? elapsed-ms)
+                             (/ actual-ops (/ elapsed-ms 1000.0))
+                             0.0)]
             (when-not (= ops actual-ops)
               (throw
                 (ex-info "Benchmark did not complete every scheduled operation"
@@ -1368,22 +1405,28 @@
         "--workload"   (recur (assoc opts :workload
                                      (keyword (str/upper-case (second more))))
                               (nnext more))
-        "--records"    (recur (assoc opts :records (Long/parseLong (second more)))
-                              (nnext more))
+        "--records"
+        (recur (assoc opts :records (Long/parseLong (second more)))
+               (nnext more))
         "--ops"        (recur (assoc opts :ops (Long/parseLong (second more)))
                               (nnext more))
-        "--warmup"     (recur (assoc opts :warmup (Long/parseLong (second more)))
-                              (nnext more))
-        "--threads"    (recur (assoc opts :threads (Long/parseLong (second more)))
-                              (nnext more))
-        "--batch"      (recur (assoc opts :batch-size (Long/parseLong (second more)))
-                              (nnext more))
-        "--idoc"       (recur (assoc opts :idoc-ratio (Long/parseLong (second more)))
-                              (nnext more))
+        "--warmup"
+        (recur (assoc opts :warmup (Long/parseLong (second more)))
+               (nnext more))
+        "--threads"
+        (recur (assoc opts :threads (Long/parseLong (second more)))
+               (nnext more))
+        "--batch"
+        (recur (assoc opts :batch-size (Long/parseLong (second more)))
+               (nnext more))
+        "--idoc"
+        (recur (assoc opts :idoc-ratio (Long/parseLong (second more)))
+               (nnext more))
         "--idoc-trace" (recur (assoc opts :idoc-trace? true) (next more))
         "--no-verify"  (recur (assoc opts :verify? false) (next more))
-        "--hotset"     (recur (assoc opts :hotset (Double/parseDouble (second more)))
-                              (nnext more))
+        "--hotset"
+        (recur (assoc opts :hotset (Double/parseDouble (second more)))
+               (nnext more))
         "--output"     (recur (assoc opts :output (second more))
                               (nnext more))
         "--dir"        (recur (assoc opts :dir (second more))
@@ -1418,7 +1461,9 @@
         "--repetitions"
         (throw
           (ex-info
-            "--repetitions is not supported; run one warmup JVM pass and one measurement JVM pass"
+            (clojure.core/str
+              "--repetitions is not supported; run one warmup JVM pass and o"
+              "ne measurement JVM pass")
             {:argument arg :value (second more)}))
         "--help"       (recur (assoc opts :help? true) (next more))
         (throw (ex-info (str "Unrecognized argument: " arg)
@@ -1427,7 +1472,8 @@
 
 (defn- usage []
   (println "idoc-bench options:")
-  (println "  --system datalevin|postgres|sqlite|mongo|all  (default datalevin)")
+  (println
+    "  --system datalevin|postgres|sqlite|mongo|all  (default datalevin)")
   (println "  --workload A|C|F   Workload type (default C)")
   (println "  --records N        Number of documents (default 10000)")
   (println "  --ops N            Number of operations (default 10000)")
@@ -1436,10 +1482,15 @@
   (println "  --batch N          Load batch size (default 1000)")
   (println "  --idoc N           Weight for idoc queries (default 30)")
   (println "  --idoc-trace       Trace idoc candidate sizes and match stats")
-  (println "  --no-verify        Skip correctness checks (not for published results)")
+  (println
+    "  --no-verify        Skip correctness checks (not for published results)")
   (println "  --hotset P         Hotset fraction (0-1, default 1.0)")
-  (println "  --output PATH      Write host metadata, summaries, and raw samples as EDN")
-  (println "  --dir PATH         Datalevin DB directory (default /tmp/idoc-bench-<uuid>)")
+  (println (clojure.core/str
+             "  --output PATH      Write host metadata, summaries, and raw s"
+             "amples as EDN"))
+  (println (clojure.core/str
+             "  --dir PATH         Datalevin DB directory (default "
+             "/tmp/idoc-bench-<uuid>)"))
   (println "  --dtlv-uri URI     Datalevin server URI (e.g. dtlv://host:port)")
   (println "  --sqlite-path PATH SQLite DB file path")
   (println "  --pg-url URL       Postgres JDBC URL")
@@ -1450,8 +1501,10 @@
   (println "  --mongo-db NAME    MongoDB database")
   (println "  --mongo-coll NAME  MongoDB collection")
   (println "  --seed N           RNG seed (default 42)")
-  (println "  --durability strict|relaxed  Acknowledgment profile (default strict)")
-  (println "  --run-role warmup|measurement  Complete-pass role (default measurement)")
+  (println
+    "  --durability strict|relaxed  Acknowledgment profile (default strict)")
+  (println
+    "  --run-role warmup|measurement  Complete-pass role (default measurement)")
   (println "  --keep             Keep DB artifacts after run")
   (println "  --help             Show this help"))
 
@@ -1501,7 +1554,8 @@
     (str "unsupported durability profile: " durability-profile)
     (not (contains? run-roles run-role))
     (str "unsupported run role: " run-role)
-    (not (< 0.0 hotset 1.0000000001)) "--hotset must be greater than 0 and at most 1"
+    (not (< 0.0 hotset 1.0000000001))
+    "--hotset must be greater than 0 and at most 1"
     (not (re-matches #"[A-Za-z_][A-Za-z0-9_]*" pg-table))
     "--pg-table must be an unqualified SQL identifier"
     :else opts))
@@ -1525,14 +1579,14 @@
    and have identical benchmark configuration, schedules, host controls, and
    correctness status."
   [warmup-report measurement-report]
-  (let [warmup-role       (get-in warmup-report [:protocol :run-role])
-        measurement-role  (get-in measurement-report [:protocol :run-role])
-        warmup-jvm        (get-in warmup-report [:host :jvm-instance-id])
-        measurement-jvm   (get-in measurement-report [:host :jvm-instance-id])
-        correctness-ok?   (fn [report]
-                            (every? #(= :passed
-                                        (get-in % [:correctness :status]))
-                                    (:results report)))
+  (let [warmup-role      (get-in warmup-report [:protocol :run-role])
+        measurement-role (get-in measurement-report [:protocol :run-role])
+        warmup-jvm       (get-in warmup-report [:host :jvm-instance-id])
+        measurement-jvm  (get-in measurement-report [:host :jvm-instance-id])
+        correctness-ok?  (fn [report]
+                           (every? #(= :passed
+                                       (get-in % [:correctness :status]))
+                                   (:results report)))
         mismatches
         (cond-> []
           (not= :warmup warmup-role)
@@ -1614,7 +1668,8 @@
                               :same-process-pass-count 1
                               :jvm-instance-id jvm-instance-id}
                              :host host
-                             :configuration (select-keys opts report-config-keys)
+                             :configuration (select-keys
+                                              opts report-config-keys)
                              :schedule schedule-info
                              :results results
                              :summary summary}]

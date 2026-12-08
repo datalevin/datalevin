@@ -1,26 +1,29 @@
 (ns datalevin.remote-index-cache-test
-  (:require [clojure.test :refer [deftest is testing use-fixtures]]
-            [datalevin.bits :as bits]
-            [datalevin.client :as client]
-            [datalevin.constants :as c]
-            [datalevin.core :as d]
-            [datalevin.datom :as datom]
-            [datalevin.db :as db]
-            [datalevin.interface :as i]
-            [datalevin.server :as server]
-            [datalevin.test.core :refer [db-fixture server-port]]
-            [datalevin.udf :as udf]
-            [datalevin.util :as u])
-  (:import [datalevin.server Server]
-           [datalevin.storage Store]))
+  (:require
+   [clojure.test :refer [deftest is testing use-fixtures]]
+   [datalevin.bits :as bits]
+   [datalevin.client :as client]
+   [datalevin.constants :as c]
+   [datalevin.core :as d]
+   [datalevin.datom :as datom]
+   [datalevin.db :as db]
+   [datalevin.interface :as i]
+   [datalevin.server :as server]
+   [datalevin.test.core :refer [db-fixture server-port]]
+   [datalevin.udf :as udf]
+   [datalevin.util :as u])
+  (:import
+   [datalevin.server Server]
+   [datalevin.storage Store]))
 
 (def ^:dynamic *server* nil)
 
 (use-fixtures :once db-fixture
   (fn [f]
     (let [root (u/tmp-dir (str "index-cache-codec-" (random-uuid)))
-          srv (server/create {:root root :port 0})]
-      (binding [*server* srv client/*default-port* (server-port srv)]
+          srv  (server/create {:root root :port 0})]
+      (binding [*server*              srv
+                client/*default-port* (server-port srv)]
         (try
           (server/start srv)
           (f)
@@ -33,9 +36,9 @@
 
 (defn- install-runtime! [db-name registry]
   (let [^java.util.Map dbs (.-dbs ^Server *server*)
-        state (get dbs db-name)
-        ^Store store (:store state)
-        runtime {:udf-registry registry}]
+        state              (get dbs db-name)
+        ^Store store       (:store state)
+        runtime            {:udf-registry registry}]
     (.put dbs db-name (assoc state :runtime-opts runtime))
     (vswap! (i/kv-info (.-lmdb store)) assoc :runtime-opts runtime)))
 
@@ -55,36 +58,41 @@
 (deftest remote-index-reads-observe-server-decoder-rebindings
   (doseq [interval [0 60000]]
     (testing (str "freshness interval " interval)
-      (let [db-name (str "index-decoder-" (random-uuid))
-            uri (str "dtlv://datalevin:datalevin@localhost/" db-name)
+      (let [db-name  (str "index-decoder-" (random-uuid))
+            uri      (str "dtlv://datalevin:datalevin@localhost/" db-name)
             registry (udf/create-registry)
-            decode (descriptor :deserializer)]
+            decode   (descriptor :deserializer)]
         (with-open [^java.io.Closeable conn
                     (d/create-conn uri {} {:background-sampling? false
-                                          :client-opts {:pool-size 1 :time-out 5000}})]
+                                          :client-opts {:pool-size 1
+                                                        :time-out 5000}})]
           (install-runtime! db-name registry)
           (udf/register! registry (descriptor :order-fn) :rank)
           (udf/register! registry (descriptor :serializer) bits/serialize)
           (udf/register! registry decode bits/deserialize)
           (d/register-type conn :test/index-value
-                           {:index {:type :long :order-fn (descriptor :order-fn)}
+                           {:index {:type :long
+                                    :order-fn (descriptor :order-fn)}
                             :payload {:serialize (descriptor :serializer)
                                       :deserialize decode}})
           (d/update-schema conn {:value {:db/valueType :test/index-value}})
           (d/transact! conn [{:db/id 1 :value {:rank 1}}])
           (binding [c/*remote-db-last-modified-check-interval-ms* interval]
             ;; Clear transaction overlays so range reads exercise the cache.
-            (let [view (db/transfer @conn (:store @conn))
-                  store (:store view)
+            (let [view     (db/transfer @conn (:store @conn))
+                  store    (:store view)
                   revision #(select-keys (i/db-info store)
-                                         [:max-tx :last-modified :schema-revision])
-                  before (revision)]
+                                         [:max-tx :last-modified
+                                          :schema-revision])
+                  before   (revision)]
               (doseq [[operation read] index-reads]
                 (testing (str "warm " operation)
                   (dotimes [_ 2] (is (= [{:rank 1}] (mapv :v (read view)))))))
-              (udf/register! registry decode #(assoc (bits/deserialize %) :decoder :new))
+              (udf/register! registry decode #(assoc (bits/deserialize %)
+                                                     :decoder :new))
               (is (= before (revision)))
-              (is (= {:rank 1 :decoder :new} (:v (i/ea-first-datom store 1 :value))))
+              (is (= {:rank 1 :decoder :new}
+                     (:v (i/ea-first-datom store 1 :value))))
               (doseq [[operation read] index-reads]
                 (testing (str "rebound " operation)
                   (dotimes [_ 2]

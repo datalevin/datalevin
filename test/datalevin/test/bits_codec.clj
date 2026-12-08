@@ -26,7 +26,7 @@
 
 (deftest empty-homogeneous-tuple-test
   (is (not (b/valid-data? [] [:string])))
-  (let [bf    (ByteBuffer/allocate 16)
+  (let [bf               (ByteBuffer/allocate 16)
         ^Throwable error (try
                 (b/put-buffer bf [] [:string])
                 nil
@@ -43,9 +43,10 @@
     (Arrays/copyOf (.array bf) (.position bf))))
 
 (deftest int-tuple-codec-test
-  (let [ints [Integer/MIN_VALUE -65536 -1 0 127 128 256 Integer/MAX_VALUE]
+  (let [ints
+        [Integer/MIN_VALUE -65536 -1 0 127 128 256 Integer/MAX_VALUE]
         heterogeneous (vec (for [i (cons nil ints), s ["" "a" "aa" "b"]] [i s]))
-        homogeneous (vec (for [a ints, b ints] [a b]))]
+        homogeneous   (vec (for [a ints, b ints] [a b]))]
     (doseq [[values types] [[heterogeneous [:int :string]]
                             [homogeneous [:int]]]]
       (let [encoded (mapv #(vector % (tuple-bytes % types)) values)]

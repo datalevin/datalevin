@@ -103,7 +103,8 @@
           requested-at (:grant/requested-at ent)]
       {:grant-id     (long grant-id)
        :status       (cond
-                       (and approved-at denied-at) :invalid
+                       (and approved-at
+                            denied-at) :invalid
                        approved-at                 :approved
                        denied-at                   :denied
                        requested-at                :pending
@@ -253,9 +254,12 @@
 (defn- invalid-state-reason
   [{:keys [status amount requested-at approved-at denied-at]}]
   (cond
-    (and approved-at denied-at)                :double-decision
-    (and (not= status :missing) (nil? amount)) :missing-amount
-    (and (not= status :missing) (nil? requested-at))
+    (and approved-at
+         denied-at)                :double-decision
+    (and (not= status :missing)
+         (nil? amount)) :missing-amount
+    (and (not= status :missing)
+         (nil? requested-at))
     :missing-request
     (not (contains? #{:missing :pending :approved :denied :invalid} status))
     :unknown-status
@@ -268,7 +272,8 @@
       (let [op-states       (->> history
                                  (filter (fn [{:keys [type f value]}]
                                            (and (= :ok type)
-                                                (contains? #{:create :approve :deny :read} f)
+                                                (contains? #{:create :approve
+                                                             :deny :read} f)
                                                 (map? value))))
                                  (map :value))
             final-snapshots (->> history
@@ -281,7 +286,8 @@
             observed-states (concat op-states (mapcat identity final-snapshots))
             invalid         (->> observed-states
                                  (keep (fn [state]
-                                         (when-let [reason (invalid-state-reason state)]
+                                         (when-let [reason (invalid-state-reason
+                                                             state)]
                                            (assoc state :error reason))))
                                  vec)]
         {:valid?               (empty? invalid)

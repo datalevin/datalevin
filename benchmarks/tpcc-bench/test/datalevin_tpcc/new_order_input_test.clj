@@ -6,7 +6,8 @@
    [datalevin-tpcc.generate :as g]
    [datalevin-tpcc.postgres :as postgres]
    [datalevin-tpcc.sqlite :as sqlite])
-  (:import [java.util Random]))
+  (:import
+   [java.util Random]))
 
 (def ^:private drivers
   [#'datalevin/gen-input #'sqlite/gen-input #'postgres/gen-input])
@@ -59,20 +60,22 @@
 
 (deftest new-order-inputs-match-across-drivers
   (doseq [warehouses [1 3]]
-    (let [opts {:warehouses warehouses :c-item 751 :c-cust 127 :c-last 37}
+    (let [opts    {:warehouses warehouses :c-item 751 :c-cust 127 :c-last 37}
           samples (mapv (fn [generate]
                           (let [r (Random. 42)]
-                            (vec (repeatedly 1000 #(generate r opts :new-order)))))
+                            (vec (repeatedly 1000
+                                             #(generate r opts :new-order)))))
                         drivers)]
       (is (apply = samples) "the same seed produces the same order stream"))))
 
 (deftest new-order-remote-supply-distribution
   (doseq [generate drivers
           warehouses [1 3]]
-    (let [r (Random. 42)
-          opts (g/terminal-options {:warehouses warehouses :c-item 751 :c-cust 127} 1)
+    (let [r      (Random. 42)
+          opts   (g/terminal-options {:warehouses warehouses :c-item 751
+                                      :c-cust 127} 1)
           orders (vec (repeatedly 10000 #(generate r opts :new-order)))
-          lines (mapcat :ol orders)
+          lines  (mapcat :ol orders)
           remote (filter #(not= (:home-w opts) (:supply-w %)) lines)]
       (is (every? #(= (:home-w opts) (:w %)) orders))
       (is (every? #(<= 1 (:supply-w %) warehouses) lines))

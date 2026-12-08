@@ -8,8 +8,10 @@
 ;; You must not remove this notice, or any other, from this software.
 ;;
 (ns ^:no-doc datalevin.query.source.estimation
-  "Cost-aware, bounded provider estimate acquisition before pure access planning."
+  "Cost-aware, bounded provider estimate acquisition before pure access
+  planning."
   (:require
+   [datalevin.inline :as inl]
    [datalevin.query.source :as source]
    [datalevin.query.source.control :as control]
    [datalevin.query.source.runtime :as rt]
@@ -26,7 +28,8 @@
   fetch work among substantial relations when base sizes are supplied. Tiny
   dimensions cannot price the whole join. This is opportunity, not savings."
   [infos]
-  (when (and (seq infos) (every? some? infos))
+  (when (and (seq infos)
+             (every? some? infos))
     (let [known (filter #(some? (:rows %)) infos)
           substantial
           (remove
@@ -73,7 +76,7 @@
 
 (defn- quote!
   [runtime provider session request]
-  (when (satisfies? source/IQuerySourceEstimation provider)
+  (when (inl/implements-protocol? source/IQuerySourceEstimation provider)
     (when-let [info (rt/invoke
                       runtime :planning
                       #(source/-estimation-info provider session request))]
@@ -82,13 +85,17 @@
       (when-not (and (value/plain-map? info)
                      (= (count info) (if (contains? info :relation-rows) 6 5))
                      (let [{:keys [batch-rows probe-requests]} info]
-                       (and (integer? batch-rows) (<= 1 batch-rows Long/MAX_VALUE)
-                            (integer? probe-requests) (<= 0 probe-requests (:max-alternatives request))))
+                       (and (integer? batch-rows)
+                            (<= 1 batch-rows Long/MAX_VALUE)
+                            (integer? probe-requests)
+                            (<= 0 probe-requests (:max-alternatives request))))
                      (every? (fn [k]
                                (when-let [entry (find info k)]
-                                 (let [v (val entry)] (or (nil? v) (finite-nonnegative? v)))))
+                                 (let [v (val entry)]
+                                   (or (nil? v) (finite-nonnegative? v)))))
                              [:rows :request-ns :estimated-ns])
-                     (let [v (:relation-rows info)] (or (nil? v) (finite-nonnegative? v))))
+                     (let [v (:relation-rows info)]
+                       (or (nil? v) (finite-nonnegative? v))))
         (fail! :query-source/invalid :planning))
 
       (let [token (rt/charge-copy! runtime info)]
@@ -110,10 +117,12 @@
 
 (defn prepare!
   "Price optional probes using acquired-session observations. The configured
-  time/request caps are shared across regions. Soft time caps are checked between
+  time/request caps are shared across regions. Soft time caps are checked
+  between
   calls; the invocation deadline bounds an individual slow provider request."
   [runtime regions by-alias planning]
-  (let [ctl          (:control runtime) started (System/nanoTime)
+  (let [ctl          (:control runtime)
+        started      (System/nanoTime)
         maximum      (millis->nanos (get planning :estimate-budget-ms 100))
         maximum      (if-let [remaining (source/remaining-time-ms ctl)]
                        (min maximum (millis->nanos remaining))
@@ -159,7 +168,8 @@
                                    :session  (:session group)
                                    :request  request
                                    :info
-                                   (when (< (- (System/nanoTime) started) maximum)
+                                   (when (< (- (System/nanoTime) started)
+                                            maximum)
                                      (quote!
                                        runtime (:source entry) (:session group)
                                        request))})) requests)
@@ -206,9 +216,10 @@
                                   budget
                                   (request-budget info remaining (long @left))]
                               (if budget
-                                (let [before (long
-                                               (:external-requests
-                                                (control/usage ctl)))
+                                (let [before
+                                      (long
+                                        (:external-requests
+                                         (control/usage ctl)))
 
                                       _ (rt/invoke
                                           runtime :acquisition

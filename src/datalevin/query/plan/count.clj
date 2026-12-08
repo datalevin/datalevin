@@ -30,7 +30,7 @@
 (defn- key-counts
   ^QueryKey$KeyMap [^List rows key-fn]
   (let [counts (QueryKey$KeyMap.)
-        n (if rows (.size rows) 0)]
+        n      (if rows (.size rows) 0)]
     (dotimes [i n]
       (when (zero? (bit-and i 4095)) (timeout/assert-time-left))
       (let [key (key-fn (.get rows i))
@@ -41,7 +41,7 @@
 (defn- dense-counts
   ^LongLongHashMap [^List rows ^long index]
   (let [counts (LongLongHashMap.)
-        n (if rows (.size rows) 0)]
+        n      (if rows (.size rows) 0)]
     (dotimes [i n]
       (when (zero? (bit-and i 4095)) (timeout/assert-time-left))
       (.addToValue counts (long (aget ^objects (.get rows i) index)) 1))
@@ -54,7 +54,8 @@
                    (db/-init-tuples-list
                      database attr [[[:closed c/v0] [:closed c/vmax]]]
                      nil true))]
-    (if (and postings (seq attrs-v))
+    (if (and postings
+             (seq attrs-v))
       (db/-eav-scan-v-list database postings (if keys 1 0) attrs-v)
       postings)))
 
@@ -150,7 +151,8 @@
     (dotimes [i (alength matches)]
       (when-not (.isEmpty live)
         (aset matches i (branch-multiplicities database branches i rows live))))
-    (loop [i (.nextSetBit live 0) total total]
+    (loop [i     (.nextSetBit live 0)
+           total total]
       (if (neg? i)
         total
         (let [product (areduce
@@ -162,7 +164,8 @@
 
 (defn- count-hash-batch
   ^long [^QueryKey$KeyMap counts ^long index ^long total ^List rows]
-  (loop [i 0 total total]
+  (loop [i     0
+         total total]
     (if (< i (.size rows))
       (let [key (aget ^objects (.get rows i) index)
             n   (long (or (.get counts key) 0))]
@@ -179,7 +182,8 @@
         (let [choice @access]
           (if (instance? QueryKey$KeyMap choice)
             (count-hash-batch choice index total rows)
-            (let [[^List keys :as batch] (terminal/posting-batch-keys index rows)]
+            (let [[^List keys :as batch] (terminal/posting-batch-keys
+                                           index rows)]
               (if (and (every? #(int? (aget ^objects % 0)) keys)
                        (or (= :indexed choice)
                            (optimizer/hash-postings-cheaper?
@@ -247,7 +251,8 @@
 
 (defn- anchored-branch-counts
   [database {:keys [access steps index] :as branch} ^List keys scan]
-  (if (and keys (.isEmpty keys))
+  (if (and keys
+           (.isEmpty keys))
     (LongLongHashMap.)
     (let [access (if keys
                    (optimizer/refine-anchor-access database branch keys)
@@ -268,21 +273,21 @@
 
 (defn- anchored-inputs
   [database {:keys [steps branches]} scan]
-  (let [probes (into #{}
-                     (comp (filter #(= :probe (:access %)))
-                        (map :anchor-index))
-                     branches)
-        anchor (delay (scan steps))
-        keys   (delay (anchor-keys @anchor probes))
-        jobs   (into
-                 [#(deref anchor)]
-                 (map (fn [{:keys [access anchor-index] :as branch}]
-                        #(anchored-branch-counts
-                           database branch
-                           (when (= :probe access)
-                             (get @keys anchor-index))
-                           scan)))
-                 branches)
+  (let [probes          (into #{}
+                              (comp (filter #(= :probe (:access %)))
+                                 (map :anchor-index))
+                              branches)
+        anchor          (delay (scan steps))
+        keys            (delay (anchor-keys @anchor probes))
+        jobs            (into
+                          [#(deref anchor)]
+                          (map (fn [{:keys [access anchor-index] :as branch}]
+                                 #(anchored-branch-counts
+                                    database branch
+                                    (when (= :probe access)
+                                      (get @keys anchor-index))
+                                    scan)))
+                          branches)
 
         [rows & counts] (run-builds jobs)]
     [rows
@@ -297,7 +302,8 @@
         (anchored-inputs database plan scan)
         matches (long-array (alength counts))
         n       (long (if rows (.size rows) 0))]
-    (loop [i 0 total 0]
+    (loop [i     0
+           total 0]
       (if (< i n)
         (do
           (when (zero? (bit-and i 4095))
@@ -329,7 +335,7 @@
 
 (defn- count-keys
   ^List [^LongLongHashMap counts]
-  (let [keys (FastList. (.size counts))
+  (let [keys               (FastList. (.size counts))
         ^LongIterator iter (.longIterator (.keySet counts))]
     (while (.hasNext iter)
       (.add keys (object-array [(.next iter)])))
@@ -356,7 +362,8 @@
             ^List rows
             (checked-postings database (directions index) (domains index))
             n                                  (long (if rows (.size rows) 0))]
-        (loop [i 0 total 0]
+        (loop [i     0
+               total 0]
           (if (< i n)
             (let [^objects row (.get rows i)
                   a            (.get input (long (aget row 0)))

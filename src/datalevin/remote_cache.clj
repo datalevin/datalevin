@@ -2,11 +2,13 @@
 ;; Distributed under the Eclipse Public License 2.0.
 (ns ^:no-doc datalevin.remote-cache
   "Bounded client read results, validated against committed store revisions."
-  (:require [clojure.string :as str]
-            [datalevin.bits :as bits]
-            [datalevin.client.request :as cr])
-  (:import [datalevin.utl LRUCache]
-           [java.nio ByteBuffer]))
+  (:require
+   [clojure.string :as str]
+   [datalevin.bits :as bits]
+   [datalevin.client.request :as cr])
+  (:import
+   [datalevin.utl LRUCache]
+   [java.nio ByteBuffer]))
 
 (def ^:private immutable-collection-types
   ;; IPersistentCollection also covers mutable spillable collections. Generic
@@ -32,7 +34,8 @@
            (and (immutable-collection? x)
                 (if (map? x)
                   (every? (fn [[k v]]
-                            (and (immutable-data? k) (immutable-data? v))) x)
+                            (and (immutable-data? k)
+                                 (immutable-data? v))) x)
                   (every? immutable-data? x))))
        (if-some [metadata (meta x)]
          (immutable-data? metadata)
@@ -63,13 +66,16 @@
 
 (defn read-cache
   [limit interval-ms]
-  (when-not (and (integer? limit) (<= 0 limit Integer/MAX_VALUE))
+  (when-not (and (integer? limit)
+                 (<= 0 limit Integer/MAX_VALUE))
     (throw (ex-info "read-cache-limit must be a non-negative integer"
                     {:read-cache-limit limit})))
   (when-not (or (nil? interval-ms)
-                (and (integer? interval-ms) (<= 0 interval-ms Long/MAX_VALUE)))
-    (throw (ex-info "read-cache-check-interval-ms must be a non-negative integer"
-                    {:read-cache-check-interval-ms interval-ms})))
+                (and (integer? interval-ms)
+                     (<= 0 interval-ms Long/MAX_VALUE)))
+    (throw
+      (ex-info "read-cache-check-interval-ms must be a non-negative integer"
+               {:read-cache-check-interval-ms interval-ms})))
   (->ReadCache (LRUCache. (int limit))
                (atom {:token nil :checked-ns 0 :writers 0 :legacy? false})
                interval-ms))
@@ -94,16 +100,19 @@
 
 (defn- check-revision!
   [^ReadCache cache revision]
-  (let [^LRUCache entries (:entries cache)
+  (let [^LRUCache entries
+        (:entries cache)
         generation (.generation entries)
-        started (System/nanoTime)
-        token (try (revision)
-                   (catch clojure.lang.ExceptionInfo e
-                     (if (str/includes? (or (:server-message (ex-data e))
-                                            (ex-message e) "")
-                                        "Unknown message type :kv-read-cache-token")
-                       ::legacy
-                       (throw e))))]
+        started    (System/nanoTime)
+        token      (try (revision)
+                        (catch clojure.lang.ExceptionInfo e
+                          (if (str/includes? (or (:server-message (ex-data e))
+                                                 (ex-message e) "")
+                                             (clojure.core/str
+                                               "Unknown message type "
+                                               ":kv-read-cache-token"))
+                            ::legacy
+                            (throw e))))]
     (locking entries
       (when (= generation (.generation entries))
         (when (not= token (:token @(:state cache)))
@@ -123,26 +132,29 @@
 
 (defn read-result
   "Validate hits; unique misses avoid repeated revision RPCs. Positive intervals
-  allow hits without an RPC. Identity follows serialized request bytes, preserving
+  allow hits without an RPC. Identity follows serialized request bytes,
+  preserving
   distinctions such as vector/list :data keys. Mutable data, custom DBIs whose
-  codecs can change independently of commits, and older servers bypass retention."
+  codecs can change independently of commits, and older servers bypass
+  retention."
   [^ReadCache cache key interval-ms revision execute]
   (let [^LRUCache entries (:entries cache)
-        state @(:state cache)]
+        state             @(:state cache)]
     (if (or (zero? (.capacity entries)) (:legacy? state)
             (pos? (long (:writers state))) (not (immutable-data? key)))
       (execute)
       (let [cache-key (serialized-key key)
-            cached (.get entries cache-key)
-            interval (long (or (:interval-ms cache) interval-ms))]
+            cached    (.get entries cache-key)
+            interval  (long (or (:interval-ms cache) interval-ms))]
         (when (or (nil? (:token state))
                   (and cached
-                       (>= (quot (- (System/nanoTime) (long (:checked-ns state)))
-                                 1000000)
-                           interval)))
+                       (>=
+                         (quot (- (System/nanoTime) (long (:checked-ns state)))
+                               1000000)
+                         interval)))
           (check-revision! cache revision))
         (let [generation (.generation entries)
-              state @(:state cache)]
+              state      @(:state cache)]
           (if (or (:legacy? state) (pos? (long (:writers state)))
                   (custom-type-read? (:token state) key))
             (execute)

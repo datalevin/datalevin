@@ -18,7 +18,8 @@
 (defn read-csv
   [input & options]
   (let [{:keys [separator quote]
-         :or   {separator \, quote \"}} options
+         :or   {separator \, quote \"}}
+        options
         ^Reader reader (cond
                          (string? input) (StringReader. input)
                          (instance? Reader input) input
@@ -43,7 +44,7 @@
 
 (defn- write-cell [^Writer writer obj quote quote?]
   (let [string     (str obj)
-	      must-quote (quote? string)]
+        must-quote (quote? string)]
     (when must-quote (.write writer (int quote)))
     (.write writer (if must-quote
 		                 (s/escape string {quote (str quote quote)})

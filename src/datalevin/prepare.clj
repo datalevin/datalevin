@@ -15,6 +15,7 @@
    [datalevin.index :as idx]
    [datalevin.custom-datalog :as cd]
    [datalevin.datom :as d]
+   [datalevin.db.tx.plan :as plan]
    [datalevin.util :refer [raise instant?]]
    [datalevin.bits :as b])
   (:import
@@ -71,20 +72,64 @@
     :db.type/tuple               (vec v)
     v))
 
+(defn inert-scalar-value?
+  "Reject host numeric subclasses, including ones wrapped by a Clojure number."
+  [value]
+  (or (instance? Long value) (string? value)
+      (and (plan/inert-scalar-class? value)
+           (cond
+             (identical? clojure.lang.BigInt (class value))
+             (identical? java.math.BigInteger
+                         (class (.toBigInteger ^clojure.lang.BigInt value)))
+
+             (identical? clojure.lang.Ratio (class value))
+             (and (identical? java.math.BigInteger
+                              (class (.-numerator ^clojure.lang.Ratio value)))
+                  (identical? java.math.BigInteger
+                              (class (.-denominator ^clojure.lang.Ratio
+                                                    value))))
+
+             (identical? java.math.BigDecimal (class value))
+             (identical? java.math.BigInteger
+                         (class (.unscaledValue ^java.math.BigDecimal value)))
+
+             :else true))))
+
+(defn canonical-scalar-value?
+  "Prove an inert value is already in its storage representation."
+  [validate? vt value]
+  (if (identical? vt :db.type/long)
+    (instance? Long value)
+    (case vt
+      (nil :data) (inert-scalar-value? value)
+      :db.type/string (string? value)
+      :db.type/ref (and (instance? Long value)
+                        (pos? (long value)))
+      :db.type/keyword (keyword? value)
+      :db.type/symbol (identical? clojure.lang.Symbol (class value))
+      :db.type/boolean (boolean? value)
+      :db.type/uuid (uuid? value)
+      :db.type/instant (and (instance? Date value)
+                            (inert-scalar-value? value))
+      :db.type/bytes (bytes? value)
+      :db.type/bigint (and (identical? java.math.BigInteger (class value))
+                           (or (not validate?) (b/valid-data? value vt)))
+      :db.type/bigdec (and (instance? java.math.BigDecimal value)
+                           (inert-scalar-value? value)
+                           (or (not validate?) (b/valid-data? value vt)))
+      :db.type/float (and (instance? Float value)
+                          (or (not validate?) (Float/isFinite (float value))))
+      :db.type/double (and (instance? Double value)
+                           (or (not validate?)
+                               (Double/isFinite (double value))))
+      false)))
+
 (defn- valid-prepared-value?
-  "Check canonical scalar classes directly; other values retain full validation."
+  "Fast-path canonical primitive values; validate other input before coercion."
   [v vt]
   (case vt
-    :db.type/string (string? v)
-    (:db.type/long :db.type/ref)
-    (or (instance? Long v) (b/valid-data? v vt))
-    ;; These classes also contain NaN and infinities, which validation rejects.
-    :db.type/float (if (instance? Float v)
-                     (Float/isFinite (float v))
-                     (b/valid-data? v vt))
-    :db.type/double (if (instance? Double v)
-                      (Double/isFinite (double v))
-                      (b/valid-data? v vt))
+    (:db.type/string :db.type/long :db.type/ref :db.type/float :db.type/double)
+    (or (canonical-scalar-value? true vt v) (b/valid-data? v vt))
     (b/valid-data? v vt)))
 
 (defn correct-datom*
@@ -128,7 +173,8 @@
 
 (defn ^:no-doc correct-scalar-value
   "Validate and coerce a non-nil value after preparation has excluded
-  tuples, unresolved references, idoc and custom types. `vt` is the built-in type
+  tuples, unresolved references, idoc and custom types. `vt` is the built-in
+  type
   or nil for untyped attributes; value-dependent validation is never cached."
   [validate? vt v]
   (let [vt (or vt :data)]

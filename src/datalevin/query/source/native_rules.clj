@@ -86,7 +86,8 @@
         (map #(nth (:args node) %) positions)))))
 
 (defn reference-spec
-  "Emit a relation-reference interface only in an explicit body compiler context."
+  "Emit a relation-reference interface only in an explicit body compiler
+  context."
   [compiled node source]
   (let [key [source (get-in node [:name :symbol])]]
     (when-let [{:keys [head-vars input-positions observable-positions]}
@@ -120,7 +121,8 @@
                (:observable-positions spec)))))
 
 (defn reference!
-  "Borrow the current complete relation on the serial iteration's owning thread."
+  "Borrow the current complete relation on the serial iteration's owning
+  thread."
   [runtime key node input-cols tuples]
   (control/check-active! (:control runtime))
   (let [iteration *iteration*
@@ -221,7 +223,8 @@
                     key  [source name]
                     rule (get rules name)
                     head (head-vars (first (:branches rule)))]
-                (when-not (and rule (= (count head) (count (:args node))))
+                (when-not (and rule
+                               (= (count head) (count (:args node))))
                   (fail! :query-source/invalid :planning))
                 (when-not (contains? @graph key)
                   (containers! runtime (count (:branches rule)) (count head))
@@ -230,7 +233,8 @@
                                 (count (set (head-vars branch))))
                       (fail! :query-source/unsupported :planning)))
                   (swap! graph assoc key {:head-vars head})
-                  (let [calls (volatile! #{}) negatives (volatile! #{})]
+                  (let [calls     (volatile! #{})
+                        negatives (volatile! #{})]
                     (doseq [branch (:branches rule) clause (:clauses branch)]
                       (visit-node!
                         clause source (inc (long depth)) calls negatives false))
@@ -392,7 +396,8 @@
     (loop [inputs initial]
       (check!)
       (let [[known pending]
-            (loop [known inputs pending operations]
+            (loop [known   inputs
+                   pending operations]
               (check!)
               (if-let [ready (some #(when (set/subset? (:requires %) known)
                                       %)
@@ -476,7 +481,8 @@
   [runtime ids graph]
   (containers! runtime (* 2 (count ids)) 2)
   (let [check! #(control/check-active! (:control runtime))]
-    (loop [levels (zipmap ids (repeat 0)) round 0]
+    (loop [levels (zipmap ids (repeat 0))
+           round  0]
       (check!)
       (let [next (reduce
                    (fn [levels id]
@@ -527,9 +533,12 @@
   Required inputs are producers; comparison proofs also follow negative facts
   and copied values without claiming that those facts produce outer values."
   [runtime ids headers programs]
-  (let [check! #(control/check-active! (:control runtime))
-        seeds  (volatile! {}) inputs           (volatile! {}) constraints (volatile! {})
-        edges  (volatile! []) constraint-edges (volatile! [])
+  (let [check!           #(control/check-active! (:control runtime))
+        seeds            (volatile! {})
+        inputs           (volatile! {})
+        constraints      (volatile! {})
+        edges            (volatile! [])
+        constraint-edges (volatile! [])
         union-column
         (fn [a b]
           (cond
@@ -671,11 +680,12 @@
   (check!)
   (cond
     (number? x)                            false
-    (satisfies? value/IQuerySourceValue x) false
+    (value/custom-value? x) false
     (map? x)
     (every?
       (fn [[k v]]
-        (and (literal-key-safe? k check!) (literal-key-safe? v check!)))
+        (and (literal-key-safe? k check!)
+             (literal-key-safe? v check!)))
       x)
     (or (vector? x) (list? x) (set? x))
     (every? #(literal-key-safe? % check!) x)
@@ -688,10 +698,12 @@
     (doseq [i     (:input-positions (get headers id))
             :let  [arg (nth (:args node) i)]
             :when (instance? Constant arg)]
-      (let [x (:value arg) column (get-in producers [id i])]
+      (let [x      (:value arg)
+            column (get-in producers [id i])]
         (value/execution-value! x check!)
         (when-not (or (nil? column) (literal-key-safe? x check!)
-                      (and (= :long (:type column)) (int? x)))
+                      (and (= :long (:type column))
+                           (int? x)))
           (fail! :query-source/unsupported :planning))))))
 
 (defn- requests!
@@ -795,7 +807,8 @@
   (let [pending (requests! runtime headers)]
     (try
       (let [demand-id        #(vector ::demand %)
-            demand-ids       (mapv demand-id ids) all-ids (into ids demand-ids)
+            demand-ids       (mapv demand-id ids)
+            all-ids          (into ids demand-ids)
             ;; A body can discover new demands without producing any answers.
             ;; Drain all requests after each active round, including that case.
             all-dependencies (set all-ids)
@@ -977,23 +990,27 @@
                              :input-positions
                              (vec (sort (set/union
                                           (set (:input-positions header))
-                                          (set (:observable-positions header))))))]))
+                                          (set (:observable-positions
+                                                 header))))))]))
               reference-headers)
 
-        _ (check-literal-seeds! runtime literal-headers comparisons node source)
-        _ (doseq [id                            ids
-                  {:keys [program]}             (get programs id)
-                  {:keys [node default-source]} (program-clauses program)
-                  :when                         (instance? RuleExpr node)]
-            (check-literal-seeds!
-              runtime literal-headers comparisons node
-              (source-symbol node default-source)))
+        _
+        (check-literal-seeds! runtime literal-headers comparisons node source)
+        _
+        (doseq [id                            ids
+                {:keys [program]}             (get programs id)
+                {:keys [node default-source]} (program-clauses program)
+                :when                         (instance? RuleExpr node)]
+          (check-literal-seeds!
+            runtime literal-headers comparisons node
+            (source-symbol node default-source)))
 
         call-columns
         (reduce
           (fn [columns [arg column]]
             (if (instance? Variable arg)
-              (let [v      (:symbol arg) before (get columns v)
+              (let [v      (:symbol arg)
+                    before (get columns v)
                     column (or column {:type :data :nullable? true})]
                 (assoc columns v
                        {:variable  v
@@ -1011,7 +1028,8 @@
                   [id
                    (into #{}
                          (for [{:keys [program]}        (get programs id)
-                               {:keys [node rule-spec]} (program-clauses program)
+                               {:keys [node rule-spec]} (program-clauses
+                                                          program)
 
                                :when
                                (and
@@ -1019,7 +1037,8 @@
                                  (some? (:selected-input-positions rule-spec)))]
                            (do (containers! runtime 1 2)
                                (conj (:rule-reference rule-spec)
-                                     (:selected-input-positions rule-spec)))))]))
+                                     (:selected-input-positions
+                                       rule-spec)))))]))
               ids)
         run-rule!
         (fn [workspace tables id seeds request! complete!]
@@ -1033,7 +1052,8 @@
                 (check!)
                 (let [input (when seeds
                               (assoc seeds :attrs (zipmap inputs (range))))
-                      body  ((:run! program) input) width (count head-vars)]
+                      body  ((:run! program) input)
+                      width (count head-vars)]
                   (containers! workspace (.size ^List (:tuples body)) width)
                   (let [projected (rule-relation/project-rule-result
                                     (checked check! body) head-vars)
@@ -1044,14 +1064,15 @@
                     (containers! workspace n width)
                     (relation/sum-rel acc projected))))
               (get empty-tables id) (get programs id))))
-        seeded?     (some #(seq (:input-positions %)) (vals headers))
-        stratified? (some #(seq (:negative-dependencies %)) (vals graph))
+        seeded?        (some #(seq (:input-positions %)) (vals headers))
+        stratified?    (some #(seq (:negative-dependencies %)) (vals graph))
         strata
         (when stratified?
           (into {}
                 (map
                   (fn [[level members]]
-                    (let [members (vec members) included (set members)]
+                    (let [members  (vec members)
+                          included (set members)]
                       [level {:ids     members
                               :headers (select-keys headers members)
                               :empty   (select-keys empty-tables members)
@@ -1085,7 +1106,8 @@
            (letfn [(solve!
                      [root node input-cols tuples]
                      (check!)
-                     (let [level (get levels root) stratum (get strata level)]
+                     (let [level   (get levels root)
+                           stratum (get strata level)]
                        (solve-seeded!
                          runtime (:headers stratum) (:ids stratum)
                          (:empty stratum) (:dependencies stratum)

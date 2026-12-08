@@ -11,10 +11,19 @@
 (t/use-fixtures :once tdc/no-namespace-maps)
 
 (deftest test-components-1
-  (is (thrown-msg? "Bad attribute specification for :profile: {:db/isComponent true} should also have {:db/valueType :db.type/ref}"
-                   (d/empty-db nil {:profile {:db/isComponent true}})))
-  (is (thrown-msg? "Bad attribute specification for {:profile {:db/isComponent \"aaa\"}}, expected one of #{true false}"
-                   (d/empty-db nil {:profile {:db/isComponent "aaa" :db/valueType :db.type/ref}})))
+  (is
+    (thrown-msg? (clojure.core/str
+                   "Bad attribute specification for :profile: "
+                   "{:db/isComponent true} should also have {:db/valueType :"
+                   "db.type/ref}")
+                 (d/empty-db nil {:profile {:db/isComponent true}})))
+  (is
+    (thrown-msg? (clojure.core/str
+                   "Bad attribute specification for {:profile "
+                   "{:db/isComponent \"aaa\"}}, expected one of #{true "
+                   "false}")
+                 (d/empty-db nil {:profile {:db/isComponent "aaa"
+                                            :db/valueType :db.type/ref}})))
 
   (let [dir     (u/tmp-dir (str "query-or-" (UUID/randomUUID)))
         db      (d/db-with
@@ -55,10 +64,19 @@
 
 
 (deftest test-components-2
-  (is (thrown-msg? "Bad attribute specification for :profile: {:db/isComponent true} should also have {:db/valueType :db.type/ref}"
-                   (d/empty-db nil {:profile {:db/isComponent true}})))
-  (is (thrown-msg? "Bad attribute specification for {:profile {:db/isComponent \"aaa\"}}, expected one of #{true false}"
-                   (d/empty-db nil {:profile {:db/isComponent "aaa" :db/valueType :db.type/ref}})))
+  (is
+    (thrown-msg? (clojure.core/str
+                   "Bad attribute specification for :profile: "
+                   "{:db/isComponent true} should also have {:db/valueType :"
+                   "db.type/ref}")
+                 (d/empty-db nil {:profile {:db/isComponent true}})))
+  (is
+    (thrown-msg? (clojure.core/str
+                   "Bad attribute specification for {:profile "
+                   "{:db/isComponent \"aaa\"}}, expected one of #{true "
+                   "false}")
+                 (d/empty-db nil {:profile {:db/isComponent "aaa"
+                                            :db/valueType :db.type/ref}})))
 
   (let [dir     (u/tmp-dir (str "query-or-" (UUID/randomUUID)))
         db      (d/db-with

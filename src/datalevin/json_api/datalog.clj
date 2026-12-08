@@ -100,7 +100,8 @@
     (vector? x)
     (mapv normalize-pull-selector x)
 
-    (and (string? x) (= "*" x))
+    (and (string? x)
+         (= "*" x))
     '*
 
     :else

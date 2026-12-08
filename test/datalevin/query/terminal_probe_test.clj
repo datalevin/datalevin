@@ -1,12 +1,14 @@
 (ns datalevin.query.terminal-probe-test
-  (:require [clojure.string :as str]
-            [clojure.test :refer [deftest is use-fixtures]]
-            [datalevin.core :as d]
-            [datalevin.db :as db]
-            [datalevin.query :as q]
-            [datalevin.query.optimizer.terminal-probe :as probe]
-            [datalevin.util :as u])
-  (:import [datalevin.utl LRUCache]))
+  (:require
+   [clojure.string :as str]
+   [clojure.test :refer [deftest is use-fixtures]]
+   [datalevin.core :as d]
+   [datalevin.db :as db]
+   [datalevin.query :as q]
+   [datalevin.query.optimizer.terminal-probe :as probe]
+   [datalevin.util :as u])
+  (:import
+   [datalevin.utl LRUCache]))
 
 (def ^:private chain
   '[:find ?a ?b ?c :in $ ?group :where
@@ -29,10 +31,12 @@
 
 (defn- fixture-datoms []
   (mapcat (fn [i]
-            (let [a (inc i) b (+ n a)]
+            (let [a (inc i)
+                  b (+ n a)]
               (concat [(d/datom a :a/group (group-id i)) (d/datom b :b/a a)]
                       (mapcat (fn [j c]
-                                [(d/datom c :c/b b) (d/datom c :c/keep (zero? (mod j 64)))])
+                                [(d/datom c :c/b b)
+                                 (d/datom c :c/keep (zero? (mod j 64)))])
                               (range) (children i)))))
           (range n)))
 
@@ -49,14 +53,16 @@
   (get-in (d/explain {} chain database group) [:plan '$ 0 0 :steps 0]))
 
 (deftest terminal-probe-selection
-  (let [on *database*
-        off (db/with-runtime-opts on {:terminal-join-probe? false})
+  (let [on       *database*
+        off      (db/with-runtime-opts on {:terminal-join-probe? false})
         explicit (db/with-runtime-opts on {:terminal-join-probe? true})]
-    (binding [q/*cache?* false q/*plan-cache* (LRUCache. 20)
+    (binding [q/*cache?*                  false
+              q/*plan-cache*              (LRUCache. 20)
               u/*reservoir-sampling-seed* 396]
       (is (nil? (probe/query-budget [off])))
       (doseq [[view g attr] [[off 1 :a/group] [on 1 :c/keep] [on 2 :a/group]
-                             [off 1 :a/group] [explicit 1 :c/keep] [on 1 :c/keep]]]
+                             [off 1 :a/group] [explicit 1 :c/keep]
+                             [on 1 :c/keep]]]
         (is (str/includes? (str (init-step view g)) (str attr)))
         (is (= (into #{} (for [i (range n) :when (= g (group-id i))
                                c (take-nth 64 (children i))]
@@ -64,10 +70,12 @@
                (d/q chain view g)))))))
 
 (deftest terminal-probe-cache-and-budget
-  (let [on *database*
+  (let [on     *database*
         budget (probe/query-budget [1 on])]
-    (binding [probe/*budget* budget q/*cache?* false
-              q/*plan-cache* (LRUCache. 20) u/*reservoir-sampling-seed* 396]
+    (binding [probe/*budget*              budget
+              q/*cache?*                  false
+              q/*plan-cache*              (LRUCache. 20)
+              u/*reservoir-sampling-seed* 396]
       (is (identical? budget (probe/query-budget [on])))
       (d/explain {} '[:find ?a ?b :where [?a :a/group 1] [?b :b/a ?a]] on)
       (is (.get ^java.util.concurrent.atomic.AtomicBoolean budget))

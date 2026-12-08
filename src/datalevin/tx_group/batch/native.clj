@@ -10,10 +10,11 @@
   the calling leader thread; `before-commit` blocks on the executor's
   WAL-policy gate, so a WAL failure aborts the native transaction before it
   commits."
-  (:require [datalevin.binding.cpp :as cpp]
-            [datalevin.tx-group.batch :as batch]
-            [datalevin.tx-group.batch.executor :as executor]
-            [datalevin.tx-group.phase :as phase]))
+  (:require
+   [datalevin.binding.cpp :as cpp]
+   [datalevin.tx-group.batch :as batch]
+   [datalevin.tx-group.batch.executor :as executor]
+   [datalevin.tx-group.phase :as phase]))
 
 (defn branch
   "Adapt a raw native store to the executor's `INativeBranch`.
@@ -36,12 +37,14 @@
            (apply-fn raw
                      (fn [wdb]
                        ;; Iterate owned regions in FIFO order. A flattened row
-                       ;; list would grow with row count outside shared capacity.
+                       ;; list would grow with row count outside shared
+                       ;; capacity.
                        (let [apply-rows! (if transact!
                                            #(transact! wdb %)
                                            (cpp/prepared-row-applier wdb))]
                          (dotimes [i n]
-                           (when-let [rows (:rows (batch/data (batch/batch-at batch i)))]
+                           (when-let [rows (:rows (batch/data
+                                                    (batch/batch-at batch i)))]
                              (apply-rows! rows))))
                        (phase/phase! :native-applied batch))
                      (fn [wdb _context]

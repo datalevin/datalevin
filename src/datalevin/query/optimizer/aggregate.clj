@@ -9,10 +9,12 @@
 ;;
 (ns ^:no-doc datalevin.query.optimizer.aggregate
   "Prove when collection already supplies distinct aggregate inputs."
-  (:require [clojure.set :as set]
-            [datalevin.db :as db]
-            [datalevin.parser :as dp])
-  (:import [datalevin.parser Pattern PlainSymbol Variable]))
+  (:require
+   [clojure.set :as set]
+   [datalevin.db :as db]
+   [datalevin.parser :as dp])
+  (:import
+   [datalevin.parser Pattern PlainSymbol Variable]))
 
 (def ^:private exact-count-types
   ;; Query tuple keys and count-distinct use different equality for decimal
@@ -47,7 +49,8 @@
                              (instance? Variable (first (:args element))))
                     (let [variable (:symbol (first (:args element)))]
                       (when (set/subset? inputs (conj groups variable))
-                        {:index index :variable variable :patterns patterns})))))
+                        {:index index :variable variable
+                         :patterns patterns})))))
               elements)))))
 
 (defn- native-value-domain?
@@ -55,7 +58,7 @@
   (some
     (fn [{:keys [source pattern]}]
       (let [[_ attr value] pattern
-            database (get sources (or (:symbol source) '$))]
+            database       (get sources (or (:symbol source) '$))]
         (and (= variable (:symbol value))
              (db/db? database)
              (contains? exact-count-types
@@ -68,8 +71,10 @@
   [element]
   (when (dp/aggregate? element)
     (let [{f :fn args :args} element]
-      (when (and (instance? PlainSymbol f) (= 'min (:symbol f))
-                 (= 1 (count args)) (instance? Variable (first args)))
+      (when (and (instance? PlainSymbol f)
+                 (= 'min (:symbol f))
+                 (= 1 (count args))
+                 (instance? Variable (first args)))
         (:symbol (first args))))))
 
 (def ^:dynamic *local-minimum-min-rows*
@@ -82,20 +87,29 @@
   [{:keys [parsed-q plan sources] :as context}]
   (let [elements (dp/find-elements (:qfind parsed-q))]
     (or
-      (when (and *local-minimum-min-rows* (minimum-var (first elements)))
+      (when (and *local-minimum-min-rows*
+                 (minimum-var (first elements)))
         (let [components (get plan '$)
               stage      (peek (first components))]
-          (when (and (= 1 (count plan)) (= 1 (count components))
-                     (>= (long (or (:size stage) 0)) (long *local-minimum-min-rows*))
+          (when (and (= 1 (count plan))
+                     (= 1 (count components))
+                     (>= (long (or (:size stage) 0))
+                         (long *local-minimum-min-rows*))
                      (not-any? seq [(:rels context) (:late-clauses context)
-                                    (:access-plans context) (:qwith parsed-q) (:qhaving parsed-q)])
-                     (not-any? some? [(:aggregate-enrichment context) (:post-top-k-enrichment context)
-                                      (:qorder parsed-q) (:qlimit parsed-q) (:qoffset parsed-q)]))
+                                    (:access-plans context) (:qwith parsed-q)
+                                    (:qhaving parsed-q)])
+                     (not-any? some? [(:aggregate-enrichment context)
+                                      (:post-top-k-enrichment context)
+                                      (:qorder parsed-q) (:qlimit parsed-q)
+                                      (:qoffset parsed-q)]))
             (let [variables (mapv minimum-var elements)
                   patterns  (filterv #(instance? Pattern %) (:qwhere parsed-q))]
-              ;; Only regroup comparisons over a known, uniformly ordered domain.
-              (when (every? #(and % (native-value-domain? sources % patterns)) variables)
-                (assoc context :local-minimum-vars (vec (distinct variables))))))))
+              ;; Only regroup comparisons over a known, uniformly ordered
+              ;; domain.
+              (when (every? #(and % (native-value-domain? sources % patterns))
+                            variables)
+                (assoc context :local-minimum-vars
+                       (vec (distinct variables))))))))
       context)))
 
 (defn simplify-distinct-counts

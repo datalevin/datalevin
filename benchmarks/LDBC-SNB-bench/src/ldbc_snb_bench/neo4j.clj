@@ -128,13 +128,14 @@
           value)
 
     (instance? List value) (mapv result-value value)
-    (and value (.isArray (class value))) (mapv result-value (seq value))
+    (and value
+         (.isArray (class value))) (mapv result-value (seq value))
     :else value))
 
 (defn- record->row
   [query-name columns ^Map record]
   (let [values (mapv #(result-value (.get record %)) columns)
-        label (first values)]
+        label  (first values)]
     (when-not (= query-name label)
       (throw (ex-info "Cypher query returned the wrong query label"
                       {:expected query-name :actual label})))
@@ -143,19 +144,20 @@
 (defn run-query
   [^GraphDatabaseService db cypher-queries query-def params]
   (let [query-name (:name query-def)
-        query (get cypher-queries query-name)]
+        query      (get cypher-queries query-name)]
     (when-not query
       (throw (ex-info (str "Missing Cypher query: " query-name)
                       {:query query-name})))
-    (let [query (if (= :measurement harness/*benchmark-phase*)
-                  (str "CYPHER cache=skip\n" query)
-                  query)
+    (let [query      (if (= :measurement harness/*benchmark-phase*)
+                       (str "CYPHER cache=skip\n" query)
+                       query)
           parameters (neo4j-parameters params)
-          start (System/nanoTime)
+          start      (System/nanoTime)
           output
           (with-open [^Transaction tx (.beginTx db)
-                      ^Result result (.execute tx query ^Map parameters)]
-            (let [all-columns (vec (.columns result))
+                      ^Result result  (.execute tx query ^Map parameters)]
+            (let [all-columns
+                  (vec (.columns result))
                   rows (loop [rows []]
                          (if (.hasNext result)
                            (recur (conj rows
@@ -165,7 +167,7 @@
               (.commit tx)
               {:columns (vec (rest all-columns))
                :rows rows}))
-          elapsed (/ (- (System/nanoTime) start) 1000000.0)]
+          elapsed    (/ (- (System/nanoTime) start) 1000000.0)]
       {:name query-name
        :planning-time 0.0
        :execution-time elapsed
@@ -183,17 +185,19 @@
 
 (defn- index-info
   [^IndexDefinition index]
-  (let [node-index? (.isNodeIndex index)
+  (let [node-index?         (.isNodeIndex index)
         relationship-index? (.isRelationshipIndex index)]
     {:name (.getName index)
      :type (str (.getIndexType index))
      :entity-type (if node-index? "NODE" "RELATIONSHIP")
      :labels-or-types
      (cond
-       (and node-index? (not (.isMultiTokenIndex index)))
+       (and node-index?
+            (not (.isMultiTokenIndex index)))
        (not-empty (label-names (.getLabels index)))
 
-       (and relationship-index? (not (.isMultiTokenIndex index)))
+       (and relationship-index?
+            (not (.isMultiTokenIndex index)))
        (not-empty
          (relationship-type-names (.getRelationshipTypes index)))
 
@@ -297,8 +301,8 @@
 
 (defn parse-args
   [args]
-  (loop [remaining args
-         connection (connection-options)
+  (loop [remaining    args
+         connection   (connection-options)
          harness-args ["--db" default-data-path
                        "--results" default-results-path
                        "--perf" default-perf-path
@@ -323,7 +327,9 @@
     "  clj -M:neo4j-bench [NEO4J OPTIONS] [HARNESS OPTIONS] [IC1 IS1 ...]\n\n"
     "Embedded Neo4j options:\n"
     "  --database NAME        Database (default neo4j)\n"
-    "  --home PATH            Embedded home (default neo4j/runtime/embedded-home)\n"
+    (clojure.core/str
+      "  --home PATH            Embedded home (default "
+      "neo4j/runtime/embedded-home)\n")
     "  --page-cache SIZE      Page cache (default 4g)\n"
     "  --cypher PATH          Query file (default neo4j/queries.cypher)\n\n"
     (harness/usage)))
@@ -333,7 +339,7 @@
   (when (:query-cache? benchmark-options)
     (throw (ex-info "Neo4j has no equivalent application result-cache mode"
                     {:option "--query-cache"})))
-  (let [cypher-path (:cypher-path connection-options)
+  (let [cypher-path    (:cypher-path connection-options)
         cypher-queries (load-cypher-queries cypher-path)
         expected-names (mapv :name (concat ic/all-queries is/all-queries))]
     (when-not (= (set expected-names) (set (keys cypher-queries)))

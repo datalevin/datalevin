@@ -82,7 +82,8 @@
 (defn ^:export init []
   (let [datoms (into []
                      (for [p     core/people20k
-                           :let  [id (#?(:clj Integer/parseInt :cljs js/parseInt) (:db/id p))]
+                           :let  [id (#?(:clj Integer/parseInt :cljs
+                                              js/parseInt) (:db/id p))]
                            [k v] p
                            :when (not= k :db/id)]
                        (d/datom id k v)))]

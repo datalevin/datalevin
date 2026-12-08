@@ -1,12 +1,14 @@
 (ns datalevin.test.subsystems
   "Public API smoke coverage for the native release runner."
-  (:require [clojure.test :refer [deftest is testing use-fixtures]]
-            [datalevin.built-ins :as bi]
-            [datalevin.core :as d]
-            [datalevin.test.core :refer [db-fixture]]
-            [datalevin.util :as u])
-  (:import [datalevin.storage Store]
-           [java.lang AutoCloseable]))
+  (:require
+   [clojure.test :refer [deftest is testing use-fixtures]]
+   [datalevin.built-ins :as bi]
+   [datalevin.core :as d]
+   [datalevin.test.core :refer [db-fixture]]
+   [datalevin.util :as u])
+  (:import
+   [datalevin.storage Store]
+   [java.lang AutoCloseable]))
 
 (use-fixtures :each db-fixture)
 
@@ -22,7 +24,7 @@
 (deftest kv-transactions-lists-prepared-operations-and-reopen
   (doseq [wal? [false true]]
     (testing (str "WAL=" wal?)
-      (let [dir (u/tmp-dir (str "kv-smoke-" (random-uuid)))
+      (let [dir  (u/tmp-dir (str "kv-smoke-" (random-uuid)))
             opts {:wal? wal?}]
         (try
           (let [db (d/open-kv dir opts)]
@@ -30,7 +32,7 @@
               (d/open-dbi db "counts")
               (d/open-list-dbi db "lists")
               (d/transact-kv db "counts" [[:put 1 10] [:put 2 20]] :long :long)
-              (let [read! (d/prepare-get-value db "counts" :long :long)
+              (let [read!   (d/prepare-get-value db "counts" :long :long)
                     update! (d/prepare-update-kv db "counts" + :long :long 5)]
                 (is (= 10 (read! 1)))
                 (update! 1)
@@ -63,17 +65,17 @@
           (finally (u/delete-files dir)))))))
 
 (deftest datalog-wal-upsert-prepared-query-and-reopen
-  (let [dir (u/tmp-dir (str "datalog-smoke-" (random-uuid)))
+  (let [dir    (u/tmp-dir (str "datalog-smoke-" (random-uuid)))
         schema {:person/id {:db/valueType :db.type/long
                             :db/unique :db.unique/identity}
                 :person/name {:db/valueType :db.type/string}}
-        query '[:find ?name . :in $ ?id
-                :where [?e :person/id ?id] [?e :person/name ?name]]]
+        query  '[:find ?name . :in $ ?id
+                 :where [?e :person/id ?id] [?e :person/name ?name]]]
     (try
       (let [conn (d/create-conn dir schema {:wal? true})]
         (try
           (d/transact! conn [{:person/id 1 :person/name "before"}])
-          (let [eid (d/entid @conn [:person/id 1])
+          (let [eid   (d/entid @conn [:person/id 1])
                 read! (d/prepare-q @conn query)]
             (is (= "before" (read! [1])))
             (d/transact! conn [{:person/id 1 :person/name "after"}])
@@ -88,9 +90,9 @@
       (finally (u/delete-files dir)))))
 
 (deftest fulltext-index-follows-datalog-updates
-  (let [dir (u/tmp-dir (str "search-smoke-" (random-uuid)))
-        conn (d/create-conn dir {:text {:db/valueType :db.type/string
-                                       :db/fulltext true}})
+  (let [dir   (u/tmp-dir (str "search-smoke-" (random-uuid)))
+        conn  (d/create-conn dir {:text {:db/valueType :db.type/string
+                                        :db/fulltext true}})
         query '[:find ?e :in $ ?query
                 :where [(fulltext $ ?query) [[?e _ _]]]]]
     (try
@@ -108,7 +110,8 @@
                     :text {:db/valueType :db.type/string :db/fulltext true}}
             opts   {:wal? wal?}
             dir    (u/tmp-dir (str "search-writer-views-" (random-uuid)))
-            hits   (fn [conn] (into #{} (map first) (bi/fulltext @conn "common")))]
+            hits   (fn [conn] (into #{} (map first)
+                                    (bi/fulltext @conn "common")))]
         (try
           (with-open [^AutoCloseable conn   (d/create-conn dir schema opts)
                       ^AutoCloseable reader (d/create-conn dir nil opts)]
@@ -116,7 +119,8 @@
             (is (= #{1} (hits conn) (hits reader)))
             (let [engines (.-search-engines ^Store (:store @conn))]
               (d/transact! conn [[:db/cas 1 :n 0 1]])
-              (is (identical? engines (.-search-engines ^Store (:store @conn)))))
+              (is (identical? engines
+                              (.-search-engines ^Store (:store @conn)))))
             (d/with-transaction [tx conn]
               (d/transact! tx [{:db/id 2 :text "second common"}])
               (is (= #{1 2} (hits tx))))
@@ -129,8 +133,8 @@
           (finally (u/delete-files dir)))))))
 
 (deftest idoc-map-and-vector-storage-and-matching
-  (let [dir (u/tmp-dir (str "idoc-smoke-" (random-uuid)))
-        conn (d/create-conn dir {:doc {:db/valueType :db.type/idoc}})
+  (let [dir   (u/tmp-dir (str "idoc-smoke-" (random-uuid)))
+        conn  (d/create-conn dir {:doc {:db/valueType :db.type/idoc}})
         query '[:find ?e :in $ ?query
                 :where [(idoc-match $ :doc ?query) [[?e _ _]]]]]
     (try
@@ -146,7 +150,7 @@
 
 (deftest vector-add-search-remove-and-reopen
   (let [dir (u/tmp-dir (str "vector-smoke-" (random-uuid)))
-        db (d/open-kv dir)]
+        db  (d/open-kv dir)]
     (try
       (let [index (d/new-vector-index db {:dimensions 2})]
         (try

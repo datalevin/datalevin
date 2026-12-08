@@ -29,9 +29,11 @@
    [datalevin.query.source.session :as session]
    [datalevin.query.source.union-selection :as unions]
    [datalevin.query.source.value :as value :refer [fail!]])
-  (:import [java.util IdentityHashMap]))
+  (:import
+   [java.util IdentityHashMap]))
 
-(defrecord ^:private Compilation [runtime entries compiled prepared state close])
+(defrecord ^:private Compilation [runtime entries compiled prepared state
+                                  close])
 (defrecord ^:private Planned [compilation groups schedules])
 
 (defn- ensure! [ok] (when-not ok (fail! :query-source/invalid :planning)))
@@ -40,9 +42,10 @@
   [runtime syntax]
   ;; Parser nodes and their :source metadata can both retain caller-owned
   ;; constants. Own them before the first descriptor/acquisition callback.
-  (let [tokens (volatile! []) success? (volatile! false)
-        check! #(control/check-active! (:control runtime))
-        own!   #(do (vswap! tokens conj %) %)]
+  (let [tokens   (volatile! [])
+        success? (volatile! false)
+        check!   #(control/check-active! (:control runtime))
+        own!     #(do (vswap! tokens conj %) %)]
     (try
       (letfn [(copy [x depth]
                 (check!)
@@ -61,7 +64,8 @@
                           metadata (meta x)]
                       (own! (rt/charge-copy! runtime metadata))
                       (with-meta node (value/owned-copy metadata check!))))
-                  (and (vector? x) (some parser/-traversable? x))
+                  (and (vector? x)
+                       (some parser/-traversable? x))
                   (do
                     (own! (control/reserve!
                             (:control runtime)
@@ -103,7 +107,8 @@
   ([runtime entries parsed rules bindings input-vars options]
    (capture! runtime entries parsed rules bindings input-vars options nil))
   ([runtime entries parsed rules bindings input-vars options compiler-context]
-   (let [child (assoc runtime :cleanup (atom [])) state (atom :capturing)
+   (let [child (assoc runtime :cleanup (atom []))
+         state (atom :capturing)
          close (rt/own!
                  runtime #(do
                             (when (= :planning @state)
@@ -126,8 +131,8 @@
      (try
        (control/check-active! (:control runtime))
        (ensure! (vector? entries))
-       (let [parsed (own-syntax! child parsed)
-             rules  (own-syntax! child rules)
+       (let [parsed   (own-syntax! child parsed)
+             rules    (own-syntax! child rules)
              compiler-context
              (when compiler-context
                (let [token (rt/charge-metadata!
@@ -141,16 +146,16 @@
                (:control runtime)
                {:retained-bytes (+ 2048 (* 1024 (count entries)))})
 
-             _ (rt/own! child #(control/release! token))
-             _ (doseq [entry entries]
-                 (ensure!
-                   (and (value/plain-map? entry)
-                        (= #{:symbol (if (contains? entry :source)
-                                       :source
-                                       :native)}
-                           (set (keys entry)))
-                        (symbol? (:symbol entry))
-                        (.startsWith (name (:symbol entry)) "$"))))
+             _        (rt/own! child #(control/release! token))
+             _        (doseq [entry entries]
+                        (ensure!
+                          (and (value/plain-map? entry)
+                               (= #{:symbol (if (contains? entry :source)
+                                              :source
+                                              :native)}
+                                  (set (keys entry)))
+                               (symbol? (:symbol entry))
+                               (.startsWith (name (:symbol entry)) "$"))))
 
              entries  (collection/capture-entries! child entries)
              seen     (IdentityHashMap.)
@@ -193,7 +198,8 @@
   [runtime compilation boundaries]
   (ensure!
     (and (instance? Compilation compilation)
-         (identical? (:control runtime) (get-in compilation [:runtime :control]))
+         (identical? (:control runtime) (get-in compilation
+                                                [:runtime :control]))
          (= (:query-id runtime) (get-in compilation [:runtime :query-id]))
          (= :captured @(:state compilation))))
   (let [{:keys [runtime compiled close]} compilation]
@@ -221,13 +227,13 @@
     (control/check-active! (:control runtime))
     (ensure! (compare-and-set! state :captured :planning))
     (try
-      (let [live       (filterv :live? (:regions compiled))
-            interfaces (interfaces! runtime compiled)
+      (let [live           (filterv :live? (:regions compiled))
+            interfaces     (interfaces! runtime compiled)
 
-            _ (ensure!
-                (and (value/plain-map? interfaces)
-                     (= (set (map :region-id live))
-                        (set (keys interfaces)))))
+            _              (ensure!
+                             (and (value/plain-map? interfaces)
+                                  (= (set (map :region-id live))
+                                     (set (keys interfaces)))))
 
             ;; Build and validate all requests while acquisition is still pure.
             prepared-groups
@@ -241,12 +247,12 @@
                 (let [{:keys [inputs operators core] :as interface}
                       (interfaces (:region-id r))
 
-                      _ (ensure!
-                          (and (value/plain-map? interface)
-                               (= #{:inputs :operators :core}
-                                  (set (keys interface)))
-                               (value/plain-map? core)
-                               (vector? operators)))
+                      _     (ensure!
+                              (and (value/plain-map? interface)
+                                   (= #{:inputs :operators :core}
+                                      (set (keys interface)))
+                                   (value/plain-map? core)
+                                   (vector? operators)))
 
                       token (rt/charge-metadata! runtime core :planning)
                       _     (rt/own! runtime #(control/release! token))
@@ -257,9 +263,10 @@
                                  (map :path))
                               (:sites compiled))
 
-                      _ (when-not (= paths (set (keys core)))
-                          (fail! :query-source/unsupported :planning))
-                      _ (ensure! (every? (set (map :id operators)) (vals core)))
+                      _     (when-not (= paths (set (keys core)))
+                              (fail! :query-source/unsupported :planning))
+                      _
+                      (ensure! (every? (set (map :id operators)) (vals core)))
 
                       available
                       (access/available-inputs! runtime r inputs operators)
@@ -275,7 +282,8 @@
                                     (:requires operator)
                                     (:columns operator)
                                     (get-in operator
-                                            [:step :scope-bindings :columns])))))
+                                            [:step :scope-bindings
+                                             :columns])))))
                             operators)
                       requests
                       (region/requests!
@@ -283,7 +291,8 @@
                         #(:request (prepared-groups (:symbol %))) available
                         (get-in prepared [:planning :max-alternatives]))
                       indexes
-                      (mapv #(envelope/captured-request-index! runtime % entries)
+                      (mapv #(envelope/captured-request-index!
+                              runtime % entries)
                             requests)]
                   {:region          r
                    :inputs          inputs
@@ -370,9 +379,11 @@
             (mapv
               (fn [schedule w]
                 (-> schedule
-                    (assoc :estimation (get estimate-work (:region-id schedule)))
+                    (assoc :estimation
+                           (get estimate-work (:region-id schedule)))
                     (update :planning-time-ms
-                            + (/ (double (:provider-planning-ns w)) 1000000.0))))
+                            + (/ (double (:provider-planning-ns w))
+                                 1000000.0))))
               (if (scopes/needed? work)
                 (scopes/select! runtime work (:planning prepared))
                 (unions/select!

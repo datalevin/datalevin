@@ -42,10 +42,12 @@
    {:keys [get-pool checkout release-connection send-n-receive close copy-out
            renew! open-database admin-support-for-pool? ensure-admin-support!]}]
   (let [success? (volatile! false)
-        read?    (and (not (:writing? req)) (cmd/read-only? (:type req)))]
+        read?    (and (not (:writing? req))
+                      (cmd/read-only? (:type req)))]
     (loop [busy-delay-ms 25]
       (cr/check! :request)
-      (when (and file-copy/*receiver* (= :copy (:type req)))
+      (when (and file-copy/*receiver*
+                 (= :copy (:type req)))
         (file-copy/reset-before-request! file-copy/*receiver*))
       (when (:admin-required-capabilities req)
         (ensure-admin-support! client req))
@@ -191,7 +193,8 @@
         (retryable-server-busy? result)
         (recur (wait-server-busy-retry busy-delay-ms))
 
-        (and conn (not (::retry-unexecuted? result)))
+        (and conn
+             (not (::retry-unexecuted? result)))
         result
 
         :else
@@ -292,7 +295,8 @@
                         (close-pool pool)))
                     (finally
                       (finish-recovery-transports! attempt @failure)
-                      (complete-recovery! client reference attempt @result)))))))
+                      (complete-recovery! client reference attempt
+                                          @result)))))))
           ;; Cancellation and expiry abandon only the owner's attempt. A live
           ;; caller can claim the next attempt on its ordinary request loop.
           (when-let [failure (wait-for-recovery! client attempt)]
@@ -344,7 +348,8 @@
       (let [session  (admin-session client)
             db-name  (or (:db-name req) (first (:args req)))
             response (request client {:type     :admin-status
-                                             :args     [db-name {:runtime? false}]
+                                             :args     [db-name
+                                                        {:runtime? false}]
                                              :writing? false})
             result   (:result response)]
         (when (and (= :error-response (:type response))
@@ -358,8 +363,11 @@
                        (set? (:admin-capabilities result))
                        (every? #(contains? (:admin-capabilities result) %)
                                (:admin-required-capabilities req)))
-          (raise "Server does not support the required administration capabilities"
-                 {:error    :admin/unsupported-server
-                  :required (:admin-required-capabilities req)}))
+          (raise
+            "Server does not support the required administration capabilities"
+            {:error    :admin/unsupported-server
+             :required (:admin-required-capabilities req)}))
         (remember-admin-support! client session result)
-        (if (and session (not= session (admin-session client))) (recur) true)))))
+        (if (and session
+                 (not= session (admin-session client))) (recur)
+          true)))))

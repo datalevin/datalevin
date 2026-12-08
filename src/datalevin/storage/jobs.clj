@@ -51,7 +51,7 @@
 (defn add-job-to-secondary-index-status
   [status job]
   (let [status (update status :total-count (fnil inc 0))
-        tx (:job/tx job)
+        tx     (:job/tx job)
         status (maybe-update-stat status :last-enqueued-tx max-long-value tx)]
     (case (:job/status job)
       :pending
@@ -89,8 +89,8 @@
 
 (defn finalize-secondary-index-status
   [now-ms status]
-  (let [failed-job (:latest-failed-job status)
-        oldest-ms (:oldest-pending-ms status)
+  (let [failed-job        (:latest-failed-job status)
+        oldest-ms         (:oldest-pending-ms status)
         oldest-running-ms (:oldest-running-ms status)]
     (cond-> (dissoc status :latest-failed-job)
       failed-job

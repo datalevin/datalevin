@@ -48,7 +48,8 @@
                 (and (not= :data (value/inferred-type x))
                      (value/disjoint-constant? :long x (fn []))))
     (unsupported!))
-  (when (and (integer? x) (<= Long/MIN_VALUE x Long/MAX_VALUE))
+  (when (and (integer? x)
+             (<= Long/MIN_VALUE x Long/MAX_VALUE))
     (long x)))
 
 (defn spec!
@@ -59,9 +60,10 @@
   (native/validate! database)
   (let [snapshot (get snapshots (.-store ^DB database))
 
-        _ (native/check-view! (:control runtime) snapshot)
+        _        (native/check-view! (:control runtime) snapshot)
 
-        [entity attribute v :as pattern] (:pattern node)]
+        [entity attribute v :as pattern]
+        (:pattern node)]
     (when-not (and (= 3 (count pattern))
                    (or (instance? Variable entity)
                        (instance? Constant entity)
@@ -76,14 +78,16 @@
           _          (when (instance? Constant entity)
                        (constant-entity (:value entity)))
           unindexed? (get-in snapshot [:schema attribute :db/noindex])
-          _          (when (and unindexed? (instance? Placeholder entity))
+          _          (when (and unindexed?
+                                (instance? Placeholder entity))
                        (unsupported!))
           type       (when-not (instance? Placeholder v)
                        (native/logical-type! snapshot attribute))]
       ;; A value bound is not an access path without AVE. Require an actual
       ;; entity supplier so scheduling cannot start with an unindexed scan.
       {:requires
-       (if (and unindexed? (instance? Variable entity))
+       (if (and unindexed?
+                (instance? Variable entity))
          [{:variable (:symbol entity) :type :data :nullable? true}]
          [])
        :value-type type
@@ -98,7 +102,8 @@
        (cond-> []
          (instance? Variable entity)
          (conj {:variable (:symbol entity) :type :long :nullable? false})
-         (and (instance? Variable v) (not= (:symbol entity) (:symbol v)))
+         (and (instance? Variable v)
+              (not= (:symbol entity) (:symbol v)))
          (conj {:variable (:symbol v) :type type :nullable? false}))})))
 
 (defn- bound-value
@@ -127,9 +132,11 @@
 
 (defn prefix-seed-rows
   "Estimate the cheapest independent native seed if a remote key can instead
-  drive an indexed native read. Use existing index counts without decoding rows."
+  drive an indexed native read. Use existing index counts without decoding
+  rows."
   [runtime snapshots database nodes bindings join-vars]
-  (when (and (instance? DB database) (every? #(instance? Pattern %) nodes))
+  (when (and (instance? DB database)
+             (every? #(instance? Pattern %) nodes))
     (let [store    (.-store ^DB database)
           snapshot (get snapshots store)
           ctl      (:control runtime)
@@ -184,19 +191,19 @@
                   #(or (instance? Constant %)
                        (and (instance? Variable %)
                             (contains? bindings (:symbol %))))
-                  first?   (and (instance? Variable a)
-                                (= v (:symbol a))
-                                (fixed? b))
-                  last?    (and (fixed? a)
-                                (instance? Variable b)
-                                (= v (:symbol b)))
-                  term     (when (or first? last?)
-                             (if first? b a))
-                  bound    (if (instance? Constant term)
-                             (:value term)
-                             (get bindings (:symbol term)))
-                  physical (when (#{'= '< '<= '> '>=} operator)
-                             (bound-value props bound (= '= operator)))]
+                  first?         (and (instance? Variable a)
+                                      (= v (:symbol a))
+                                      (fixed? b))
+                  last?          (and (fixed? a)
+                                      (instance? Variable b)
+                                      (= v (:symbol b)))
+                  term           (when (or first? last?)
+                                   (if first? b a))
+                  bound          (if (instance? Constant term)
+                                   (:value term)
+                                   (get bindings (:symbol term)))
+                  physical       (when (#{'= '< '<= '> '>=} operator)
+                                   (bound-value props bound (= '= operator)))]
               (when (and (instance? Predicate node)
                          (= 2 (count args))
                          (or first? last?)
@@ -229,14 +236,15 @@
   (native/check-view! (:control runtime) snapshot)
   ;; Admission covers the output list, visitor closures, and native range/key
   ;; scratch before creating a scan. Each row/value has its own prior admission.
-  (let [tokens (volatile! [(control/reserve!
-                             (:control runtime)
-                             {:retained-bytes 8192})])
-        own!   #(do (vswap! tokens conj %) %)
+  (let [tokens         (volatile! [(control/reserve!
+                                     (:control runtime)
+                                     {:retained-bytes 8192})])
+        own!           #(do (vswap! tokens conj %) %)
 
-        _ (rt/own! runtime #(let [held @tokens]
-                              (vreset! tokens [])
-                              (doseq [token held] (control/release! token))))
+        _
+        (rt/own! runtime #(let [held @tokens]
+                            (vreset! tokens [])
+                            (doseq [token held] (control/release! token))))
 
         attribute      (if (instance? MergeScanStep step)
                          (ffirst (:attrs-v step))
@@ -292,8 +300,10 @@
                          (apply query-range/intersect-ranges
                                 (mapv (comp vector :range) constraints))))
                      empty?
-                     (or (and fixed? (nil? x))
-                         (and (seq bounds) (empty? ranges))
+                     (or (and fixed?
+                              (nil? x))
+                         (and (seq bounds)
+                              (empty? ranges))
                          (and literal?
                               (value/disjoint-constant? value-type x check!))
                          (and
@@ -302,7 +312,8 @@
                            (integer? x)
                            (not (<= Long/MIN_VALUE x Long/MAX_VALUE))))
                      index-range
-                     (when (and (:db/aid props) (seq ranges))
+                     (when (and (:db/aid props)
+                                (seq ranges))
                        ;; Closed candidate endpoints retain complete buckets;
                        ;; the original shared predicates decide strictness.
                        [(scans/ave-key-range
@@ -334,7 +345,8 @@
   (let [entity? (not= mode :value)
         value?  (#{:value :entity-value} mode)
         fixed?  (instance? Constant entity)
-        n       (long (if (and fixed? (not value?))
+        n       (long (if (and fixed?
+                               (not value?))
                         (min 1 (.size tuples))
                         (.size tuples)))
         token   (control/reserve! (:control runtime) {:retained-bytes
@@ -382,44 +394,45 @@
   [runtime snapshots database node
    {:keys [requires columns value-type source-symbol region-id]}
    core-clauses bindings check! join!]
-  (let [snapshot (get snapshots (.-store ^DB database))
+  (let [snapshot        (get snapshots (.-store ^DB database))
 
-        _     (native/check-view! (:control runtime) snapshot)
-        token (rt/charge!
-                runtime (mapv :variable columns)
-                (+ 16384 (* 1024 (count core-clauses))) 1)
-        _     (rt/own! runtime #(control/release! token))
+        _               (native/check-view! (:control runtime) snapshot)
+        token           (rt/charge!
+                          runtime (mapv :variable columns)
+                          (+ 16384 (* 1024 (count core-clauses))) 1)
+        _               (rt/own! runtime #(control/release! token))
 
         [e attribute v] (:pattern node)
 
-        repeated?    (and (instance? Variable e)
-                          (instance? Variable v)
-                          (= (:symbol e) (:symbol v)))
-        variables    (mapv :variable columns)
-        entity       (if (instance? Variable e)
-                       (:symbol e)
-                       (private-variable
-                         "?native_entity__" (set variables) check!))
-        value-var    (when-not (instance? Placeholder v)
-                       (if (and (instance? Variable v) (not repeated?))
-                         (:symbol v)
-                         (private-variable
-                           "?native_value__" (conj (set variables) entity)
-                           check!)))
+        repeated?       (and (instance? Variable e)
+                             (instance? Variable v)
+                             (= (:symbol e) (:symbol v)))
+        variables       (mapv :variable columns)
+        entity          (if (instance? Variable e)
+                          (:symbol e)
+                          (private-variable
+                            "?native_entity__" (set variables) check!))
+        value-var       (when-not (instance? Placeholder v)
+                          (if (and (instance? Variable v)
+                                   (not repeated?))
+                            (:symbol v)
+                            (private-variable
+                              "?native_value__" (conj (set variables) entity)
+                              check!)))
         ;; Reuse the native planner's pure single-pattern emitter. Mutable
         ;; Store metadata, global plan caches and installed access methods
         ;; cannot change this plan after its schema was captured in the view.
-        init         (plan-build/initialization-step
-                       entity (:value attribute) value-var)
-        lookup       (plan-build/entity-lookup-step
-                       entity (:value attribute) value-var)
-        value-lookup (when value-var
-                       (plan-build/value-lookup-step
-                         entity (:value attribute) value-var))
-        constraints  (predicate-constraints
-                       node core-clauses
-                       (get-in snapshot [:schema (:value attribute)])
-                       bindings check!)]
+        init            (plan-build/initialization-step
+                          entity (:value attribute) value-var)
+        lookup          (plan-build/entity-lookup-step
+                          entity (:value attribute) value-var)
+        value-lookup    (when value-var
+                          (plan-build/value-lookup-step
+                            entity (:value attribute) value-var))
+        constraints     (predicate-constraints
+                          node core-clauses
+                          (get-in snapshot [:schema (:value attribute)])
+                          bindings check!)]
     (assoc (->NativeFactory
              (set (map :variable requires))
              variables
@@ -431,7 +444,8 @@
                                        (not repeated?)
                                        (some #{value-var} input-cols))
                      mode         (cond
-                                    (and lookup? value-bound?) :entity-value
+                                    (and lookup?
+                                         value-bound?) :entity-value
                                     lookup?                    :entity
                                     value-bound?               :value)
                      step         (case mode
@@ -483,7 +497,8 @@
                              (= output-cols
                                 (mapv key (sort-by val (:attrs result)))))
                            (:tuples result)))))))))
-           ;; An independent mapped producer can bound this read before decoding.
+           ;; An independent mapped producer can bound this read before
+           ;; decoding.
            ;; These preferences never supply bindings; spec! requires the entity
            ;; independently for unindexed attributes.
            :binding-bound? (or (instance? Constant e)

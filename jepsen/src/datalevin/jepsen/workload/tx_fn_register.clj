@@ -75,7 +75,7 @@
 
 (defn- make-txreg-write
   []
-  (let [padding      tx-fn-padding
+  (let [padding     tx-fn-padding
         entid-query '[:find ?e .
                       :in $ ?k
                       :where
@@ -96,7 +96,7 @@
 
 (defn- make-txreg-cas
   []
-  (let [padding      tx-fn-padding
+  (let [padding       tx-fn-padding
         version-query '[:find ?e ?version
                         :in $ ?k
                         :where
@@ -246,11 +246,11 @@
                                                               payload-bytes))
                                          :payload-bytes  (count payload)}]))
                                 rows)
-            values       (mapv values-by-key (range (long key-count)))
-            tx-fns       (into {}
-                                (map (fn [[ident fun]]
-                                       [ident (tx-fn-value? fun)]))
-                                tx-fn-rows)
+            values        (mapv values-by-key (range (long key-count)))
+            tx-fns        (into {}
+                                 (map (fn [[ident fun]]
+                                        [ident (tx-fn-value? fun)]))
+                                 tx-fn-rows)
             tx-fns-ready? (and (= (count tx-fn-entities) (count tx-fns))
                                (every? true? (vals tx-fns)))]
         {:values values
@@ -292,19 +292,19 @@
    (let [timeout-ms (long timeout-ms)
          deadline   (+ (System/currentTimeMillis) timeout-ms)]
      (loop [last-snapshot nil]
-       (let [leader    (try
-                         (:leader (local/wait-for-single-leader!
-                                    cluster-id
-                                    (max 1 (- deadline
-                                              (System/currentTimeMillis)))))
-                         (catch Throwable _
-                           nil))
-             snapshot  (leader-txreg-snapshot
-                         local-node-txreg-state
-                         cluster-id
-                         leader
-                         key-count
-                         payload-bytes)]
+       (let [leader   (try
+                        (:leader (local/wait-for-single-leader!
+                                   cluster-id
+                                   (max 1 (- deadline
+                                             (System/currentTimeMillis)))))
+                        (catch Throwable _
+                          nil))
+             snapshot (leader-txreg-snapshot
+                        local-node-txreg-state
+                        cluster-id
+                        leader
+                        key-count
+                        payload-bytes)]
          (cond
            (ready-txreg-snapshot? snapshot)
            snapshot

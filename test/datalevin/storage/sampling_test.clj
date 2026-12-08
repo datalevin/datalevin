@@ -1,12 +1,14 @@
 (ns datalevin.storage.sampling-test
-  (:require [clojure.test :refer [deftest is]]
-            [datalevin.constants :as c]
-            [datalevin.core :as d]
-            [datalevin.interface :as i]
-            [datalevin.storage :as storage]
-            [datalevin.txlog :as wal]
-            [datalevin.util :as u])
-  (:import [datalevin.storage Store]))
+  (:require
+   [clojure.test :refer [deftest is]]
+   [datalevin.constants :as c]
+   [datalevin.core :as d]
+   [datalevin.interface :as i]
+   [datalevin.storage :as storage]
+   [datalevin.txlog :as wal]
+   [datalevin.util :as u])
+  (:import
+   [datalevin.storage Store]))
 
 (deftest writer-contention-does-not-fence-sampling-writes
   (let [dir (u/tmp-dir (str "sampling-writer-contention-" (random-uuid)))]
@@ -19,10 +21,10 @@
                                   :background-sampling? false})]
         (d/transact! conn [{:value 1}])
         (let [^Store store (:store (d/db conn))
-              kv       (.-lmdb store)
-              aid      (get-in (i/schema store) [:value :db/aid])
-              next-lsn (:next-lsn (wal/state kv))
-              before   @next-lsn]
+              kv           (.-lmdb store)
+              aid          (get-in (i/schema store) [:value :db/aid])
+              next-lsn     (:next-lsn (wal/state kv))
+              before       @next-lsn]
           ;; The explicit begin/abort API can hold a native writer without
           ;; holding its JVM monitor between calls.
           (d/begin-kv-transaction kv)

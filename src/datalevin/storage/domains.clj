@@ -14,7 +14,7 @@
    [datalevin.constants :as c]
    [datalevin.embedding :as emb]
    [datalevin.idoc :as idoc]
-   [datalevin.inline :refer [assoc]]
+   [datalevin.inline :as inl :refer [assoc]]
    [datalevin.search :as s]
    [datalevin.util :as u :refer [raise]]
    [datalevin.vector :as v]))
@@ -38,7 +38,8 @@
                         dir
                         runtime-providers
                         domain
-                        (apply dissoc domain-opts persisted-embedding-space-keys))]
+                        (apply dissoc domain-opts
+                               persisted-embedding-space-keys))]
     (emb/provider-space provider-spec)))
 
 (defn- vector-dim
@@ -139,7 +140,8 @@
           (listed-vector-domains dms domains vector-opts vector-domains)
           (let [domain (v/attr-domain attr)]
             (assoc dms domain (assoc (merge (get dms domain)
-                                             (get vector-domains domain vector-opts))
+                                             (get vector-domains domain
+                                                  vector-opts))
                                      :domain domain))))
         dms))
     (or vector-domains0 {}) schema))
@@ -200,7 +202,7 @@
   (let [provider-id (or provider :default)
         runtime     (get runtime-providers provider-id)]
     (cond
-      (satisfies? emb/IEmbeddingProvider runtime)
+      (inl/implements-protocol? emb/IEmbeddingProvider runtime)
       runtime
 
       (or (map? runtime) (keyword? runtime))
@@ -224,31 +226,38 @@
 (defn complete-embedding-space?
   "Whether stored dimensions and metadata identify an existing embedding space."
   [{:keys [dimensions embedding-metadata]}]
-  (and (integer? dimensions) (pos? (long dimensions))
-       (map? embedding-metadata) (seq embedding-metadata)))
+  (and (integer? dimensions)
+       (pos? (long dimensions))
+       (map? embedding-metadata)
+       (seq embedding-metadata)))
 
 (defn- resolve-embedding-domain
   [dir runtime-providers explicit? [domain domain-opts]]
-  (let [domain-opts                 (merge default-embedding-opts domain-opts)
+  (let [domain-opts         (merge default-embedding-opts domain-opts)
         {:keys [dimensions
-                embedding-metadata]} (when (or explicit?
-                                              (not (complete-embedding-space? domain-opts)))
-                                       (runtime-provider-space dir runtime-providers
-                                                               domain domain-opts))
-        provider-dimensions         dimensions
-        provider-metadata           embedding-metadata
-        stored-dimensions           (:dimensions domain-opts)
-        stored-metadata             (:embedding-metadata domain-opts)
-        dimensions                  (or stored-dimensions provider-dimensions)
-        embedding-metadata          (or stored-metadata provider-metadata)]
-    (when (and stored-dimensions provider-dimensions
+                embedding-metadata]}
+        (when (or explicit?
+                 (not (complete-embedding-space?
+                        domain-opts)))
+          (runtime-provider-space
+            dir runtime-providers
+            domain domain-opts))
+        provider-dimensions dimensions
+        provider-metadata   embedding-metadata
+        stored-dimensions   (:dimensions domain-opts)
+        stored-metadata     (:embedding-metadata domain-opts)
+        dimensions          (or stored-dimensions provider-dimensions)
+        embedding-metadata  (or stored-metadata provider-metadata)]
+    (when (and stored-dimensions
+               provider-dimensions
                (not= (long stored-dimensions) (long provider-dimensions)))
       (raise "Embedding domain dimensions do not match the runtime provider"
                {:domain              domain
                 :provider            (:provider domain-opts)
                 :stored-dimensions   stored-dimensions
                 :provider-dimensions provider-dimensions}))
-    (when (and stored-metadata provider-metadata)
+    (when (and stored-metadata
+               provider-metadata)
       (emb/ensure-compatible-metadata stored-metadata provider-metadata))
     (when-not dimensions
       (raise "Embedding domain dimensions could not be resolved"
@@ -260,14 +269,16 @@
                 :embedding-metadata embedding-metadata))]))
 
 (defn- init-embedding-domains
-  [dir embedding-domains0 schema embedding-opts embedding-domains runtime-providers]
+  [dir embedding-domains0 schema embedding-opts embedding-domains
+   runtime-providers]
   (let [domains (init-embedding-domain-refs embedding-domains0 schema
                                             embedding-opts embedding-domains)]
     (into {}
           (map (fn [[domain domain-opts :as entry]]
                  (resolve-embedding-domain
                    dir runtime-providers
-                   (or (contains? runtime-providers (:provider domain-opts :default))
+                   (or (contains? runtime-providers
+                                  (:provider domain-opts :default))
                        (seq embedding-opts)
                        (contains? embedding-domains domain))
                    entry)))
@@ -286,16 +297,19 @@
                      (provider-spec-for-domain
                        dir runtime-providers domain
                        (apply dissoc opts persisted-embedding-space-keys)))
-                   (catch Exception e (throw (unavailable-provider domain opts e))))]
+                   (catch Exception e
+                     (throw (unavailable-provider domain opts e))))]
     (try
       (let [space (try
                     {:dimensions (emb/embedding-dimensions provider)
                      :metadata (emb/embedding-metadata provider)}
-                    (catch Exception e (throw (unavailable-provider domain opts e))))]
+                    (catch Exception e
+                      (throw (unavailable-provider domain opts e))))]
         (when-not (= (:dimensions opts) (:dimensions space))
           (raise "Embedding domain dimensions do not match the runtime provider"
                  {:error :embedding/dimensions-mismatch :domain domain}))
-        (emb/ensure-compatible-metadata (:embedding-metadata opts) (:metadata space))
+        (emb/ensure-compatible-metadata (:embedding-metadata opts)
+                                        (:metadata space))
         provider)
       (catch Throwable e
         (try (emb/close-provider provider)
@@ -310,10 +324,11 @@
         (assoc m domain
                ;; Supplied instances were already validated during domain
                ;; resolution. Own them even when no embeddings are requested.
-               (if (satisfies? emb/IEmbeddingProvider provider)
+               (if (inl/implements-protocol? emb/IEmbeddingProvider provider)
                  provider
                  (emb/lazy-provider opts
-                   (fn [_] (checked-domain-provider dir runtime-providers domain opts)))))))
+                   (fn [_] (checked-domain-provider dir runtime-providers domain
+                                                    opts)))))))
     {} domains))
 
 (defn init-indices
@@ -381,7 +396,8 @@
               (assoc dms domain (merge-idoc-domain-opts prior opts))
               :else
               (assoc dms domain
-                     (merge-idoc-domain-opts prior (assoc opts :format :mixed)))))
+                     (merge-idoc-domain-opts prior
+                                             (assoc opts :format :mixed)))))
           dms))
       {}
       schema)))
@@ -422,17 +438,17 @@
    embedding-providers]
   (let [search-opts (merge (:search-opts opts3) search-opts)
         vector-opts (merge (:vector-opts opts3) vector-opts)
-        s-domains (init-search-domains (:search-domains opts3)
-                                       schema search-opts search-domains)
-        v-domains (init-vector-domains (:vector-domains opts3)
-                                       schema vector-opts vector-domains)
-        e-domains (init-embedding-domains dir
-                                          (:embedding-domains opts3)
-                                          schema
-                                          embedding-opts
-                                          embedding-domains
-                                          embedding-providers)
-        i-domains (init-idoc-domains schema opts3)]
+        s-domains   (init-search-domains (:search-domains opts3)
+                                         schema search-opts search-domains)
+        v-domains   (init-vector-domains (:vector-domains opts3)
+                                         schema vector-opts vector-domains)
+        e-domains   (init-embedding-domains dir
+                                            (:embedding-domains opts3)
+                                            schema
+                                            embedding-opts
+                                            embedding-domains
+                                            embedding-providers)
+        i-domains   (init-idoc-domains schema opts3)]
     {:s-domains s-domains
      :v-domains v-domains
      :e-domains e-domains

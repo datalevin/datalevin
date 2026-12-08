@@ -94,12 +94,12 @@
 
 (defn- fresh-rpc-client
   [rpc-timeout-ms]
-  (let [timeout-ms (long (or rpc-timeout-ms
-                             raft/max-command-attempt-timeout-ms))
+  (let [timeout-ms        (long (or rpc-timeout-ms
+                                    raft/max-command-attempt-timeout-ms))
         ^RpcClient client (.createRpcClient (RpcFactoryHelper/rpcFactory))
-        ^RpcOptions opts (doto (RpcOptions.)
-                           (.setRpcConnectTimeoutMs (int timeout-ms))
-                           (.setRpcDefaultTimeout (int timeout-ms)))]
+        ^RpcOptions opts  (doto (RpcOptions.)
+                            (.setRpcConnectTimeoutMs (int timeout-ms))
+                            (.setRpcDefaultTimeout (int timeout-ms)))]
     (when-not (.init client opts)
       (raise "Failed to initialize HA control rpc client"
                {:error :ha/control-rpc-init-failed}))
@@ -117,7 +117,8 @@
         (try
           (.shutdown fresh-client)
           (catch Exception shutdown-e
-            (log/warn shutdown-e "Failed to stop temporary HA control rpc client"
+            (log/warn shutdown-e
+                      "Failed to stop temporary HA control rpc client"
                       {:leader (raft/peer-id-string leader)})))))))
 
 (defn invoke-forward-request
@@ -139,7 +140,9 @@
           (let [plain-socket (plain-socket-connect-diagnostics
                                leader invoke-timeout)]
             (log/warn
-              e "HA control forward failed with cached rpc client; retrying with fresh client"
+              e (clojure.core/str
+                  "HA control forward failed with cached rpc client; "
+                  "retrying with fresh client")
               {:attempt      attempt
                :leader       leader-str
                :plain-socket plain-socket})
@@ -154,7 +157,8 @@
               (catch Exception fresh-e
                 (let [plain-socket (plain-socket-connect-diagnostics
                                      leader invoke-timeout)]
-                  (log/warn fresh-e "HA control forward with fresh rpc client failed"
+                  (log/warn fresh-e
+                            "HA control forward with fresh rpc client failed"
                             {:attempt      attempt
                              :leader       leader-str
                              :plain-socket plain-socket})

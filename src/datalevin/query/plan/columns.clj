@@ -23,7 +23,8 @@
       (transient {}) cols)))
 
 (defn find-index
-  "Return the first column matching an attribute or variable, including aliases."
+  "Return the first column matching an attribute or variable, including
+  aliases."
   [a-or-v cols]
   (when a-or-v
     (let [n (count cols)]

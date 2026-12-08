@@ -41,7 +41,8 @@
     (fail! :query-source/unsupported :native-view)))
 
 (defn with-views
-  "Pin each native store on the query's platform thread for the whole invocation."
+  "Pin each native store on the query's platform thread for the whole
+  invocation."
   [databases f]
   (doseq [database databases]
     (validate! database))
@@ -50,7 +51,8 @@
               (let [kv (.-lmdb store)]
                 (storage/maybe-ensure-current! store)
                 (custom/with-snapshot kv
-                  (let [schema   (schema/load-schema kv) closed? (atom false)
+                  (let [schema   (schema/load-schema kv)
+                        closed?  (atom false)
                         context  ^datalevin.custom_datalog.ReadContext
                         (.get custom/read-context)
                         snapshot {:kv      kv
@@ -67,9 +69,11 @@
 
 (defn- logical-scalar
   [t]
-  (when (and (keyword? t) (not (custom/custom-type? t)))
+  (when (and (keyword? t)
+             (not (custom/custom-type? t)))
     (let [t (if (= t :db.type/ref) :long (keyword (name t)))]
-      (when (and (value/scalar-types t) (not= :data t))
+      (when (and (value/scalar-types t)
+                 (not= :data t))
         t))))
 
 (defn- attribute-type
@@ -82,19 +86,22 @@
                        (nil? tupleTypes)
                        (nil? tupleType)))
           :data)
-        (when (and (= valueType :db.type/tuple) tupleType)
+        (when (and (= valueType :db.type/tuple)
+                   tupleType)
           (when-let [element (logical-scalar tupleType)]
             ;; Internal decoding contract; the SPI represents varying arities
             ;; as :data, without promising a fixed positional tuple descriptor.
             {:kind :native-homogeneous-tuple :element element}))
-        (when (and (= valueType :db.type/tuple) (<= 2 (count tupleTypes) 255))
+        (when (and (= valueType :db.type/tuple)
+                   (<= 2 (count tupleTypes) 255))
           (let [elements (mapv logical-scalar tupleTypes)]
             (when (every? some? elements)
               {:kind :tuple :elements elements})))
         (when (custom/custom-type? valueType)
           ;; Resolve metadata in the pinned view, without realizing the type's
           ;; delayed order/codec functions. Only portable Nippy payloads have a
-          ;; bounded decoder; arbitrary user deserializers cannot be preflighted.
+          ;; bounded decoder; arbitrary user deserializers cannot be
+          ;; preflighted.
           (when (= :nippy (get-in (custom/descriptor kv valueType)
                                   [:custom/type :definition :payload]))
             {:kind :native-custom-data}))
@@ -142,7 +149,8 @@
     (try
       (let [visit
             (fn [buffer]
-              (let [{:keys [decode retained-bytes]} (prepare buffer)
+              (let [{:keys [decode retained-bytes]}
+                    (prepare buffer)
 
                     decoded (when (pos? (long retained-bytes))
                               (source/reserve!

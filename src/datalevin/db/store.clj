@@ -11,6 +11,7 @@
   "Open Datalog stores and load datoms using the local or remote writer."
   (:refer-clojure :exclude [sync])
   (:require
+   [datalevin.inline :as inl]
    [datalevin.constants :as c]
    [datalevin.interface :as i
     :refer [get-env-flags load-datoms opts schema set-env-flags sync]]
@@ -22,7 +23,6 @@
    [datalevin.validate :as vld])
   (:import
    [datalevin.datom Datom]
-   [datalevin.interface IRemoteDB IRemotePrepared]
    [datalevin.storage Store]
    [org.eclipse.collections.impl.list.mutable FastList]))
 
@@ -30,18 +30,16 @@
   "Fast Datalog routing for built-in stores. Keep protocol extensions available
   to other store implementations without paying their lookup cost locally."
   [store]
-  (cond
-    (instance? Store store) false
-    (instance? IRemoteDB store) true
-    :else (satisfies? i/IRemoteDB store)))
+  (if (instance? Store store)
+    false
+    (inl/implements-protocol? i/IRemoteDB store)))
 
 (defn remote-prepared-store?
   "Whether a Datalog store provides remote prepared reads."
   [store]
-  (cond
-    (instance? Store store) false
-    (instance? IRemotePrepared store) true
-    :else (satisfies? i/IRemotePrepared store)))
+  (if (instance? Store store)
+    false
+    (inl/implements-protocol? i/IRemotePrepared store)))
 
 (defn open-store
   [dir schema opts]
@@ -60,16 +58,16 @@
       (raise "Invalid fill-db batch size" {:batch-size batch-size}))
     (let [;; Remote schema/options are RPCs: fetch them once per load, not
           ;; twice for every datom.
-          correct (if (remote-store? store)
-                    (let [store-opts (opts store)
-                          schema     (schema store)]
-                      (fn [^Datom datom]
-                        (prepare/correct-datom*
-                          datom
-                          (prepare/correct-value-with-props
-                            store-opts (schema (.-a datom))
-                            (.-a datom) (.-v datom)))))
-                    #(correct-datom store %))
+          correct         (if (remote-store? store)
+                            (let [store-opts (opts store)
+                                  schema     (schema store)]
+                              (fn [^Datom datom]
+                                (prepare/correct-datom*
+                                  datom
+                                  (prepare/correct-value-with-props
+                                    store-opts (schema (.-a datom))
+                                    (.-a datom) (.-v datom)))))
+                            #(correct-datom store %))
           ;; Allocate backing storage only as datoms arrive.
           ^FastList batch (FastList.)]
       (doseq [datom datoms]

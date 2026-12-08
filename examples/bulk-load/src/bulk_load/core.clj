@@ -2,10 +2,11 @@
 ;; thx @zachcp
 
 (ns bulk-load.core
-  (:require [datalevin.core :as d]
-            [medley.core :as medley]
-            [clojure.pprint :as pp]
-            [clojure.data.json :as json]))
+  (:require
+   [datalevin.core :as d]
+   [medley.core :as medley]
+   [clojure.pprint :as pp]
+   [clojure.data.json :as json]))
 
 (def np-schema
   {:smiles      {:db/valueType :db.type/string}
@@ -35,7 +36,8 @@
 
 (defn- remove-if-empty [coll ky]
   " if {k []} then {}"
-  (medley/remove-kv  (fn [k v] (and (= k ky) (empty? v)))  coll))
+  (medley/remove-kv  (fn [k v] (and (= k ky)
+                                    (empty? v)))  coll))
 
 (defn- convert-external-id-map [m]
   {:pre  [#(contains? m :external_db_name)
@@ -109,7 +111,8 @@
   (println "par-one-by-one" (with-out-str (time (par-one-by-one))))
   (println "all-at-once" (with-out-str (time (all-at-once))))
   (println "single-txn-one-by-one" (with-out-str (time (with-txn-one-by-one))))
-  (println "single-txn-all-at-once" (with-out-str (time (with-txn-all-at-once)))))
+  (println "single-txn-all-at-once"
+           (with-out-str (time (with-txn-all-at-once)))))
 
 (comment
 

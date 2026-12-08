@@ -9,11 +9,13 @@
 ;;
 (ns ^:no-doc datalevin.query.optimizer.existence
   "Keyed existence rewrites for indexed pattern groups with local witnesses."
-  (:require [clojure.set :as set]
-            [datalevin.db :as db]
-            [datalevin.parser :as dp]
-            [datalevin.query.shape :as shape])
-  (:import [datalevin.parser Constant Not Pattern Predicate]))
+  (:require
+   [clojure.set :as set]
+   [datalevin.db :as db]
+   [datalevin.parser :as dp]
+   [datalevin.query.shape :as shape])
+  (:import
+   [datalevin.parser Constant Not Pattern Predicate]))
 
 (def simple-predicate? shape/scalar-comparison-predicate?)
 
@@ -22,19 +24,25 @@
   For each group, a minimum or maximum suffices to test for a witness."
   [database vars clauses]
   (when (< 1 (count vars))
-    (let [schema (db/-schema database)
-          pattern? (fn [clause]
-                     (and (shape/entity-var-eav-pattern? clause)
-                          (let [{:db/keys [aid noindex]} (schema (second clause))]
-                            (and aid (not noindex)))))
-          [before [comparison & after]] (split-with pattern? clauses)
+    (let [schema     (db/-schema database)
+          pattern?   (fn [clause]
+                       (and (shape/entity-var-eav-pattern? clause)
+                            (let [{:db/keys [aid noindex]} (schema
+                                                             (second clause))]
+                              (and aid
+                                   (not noindex)))))
+          [before [comparison & after]]
+          (split-with pattern? clauses)
           outer-vars (set vars)]
-      (when (and (shape/scalar-comparison-predicate? comparison) (= 3 (count (first comparison)))
+      (when (and (shape/scalar-comparison-predicate? comparison)
+                 (= 3 (count (first comparison)))
                  (#{'< '<= '> '>=} (ffirst comparison))
                  (every? pattern? after))
         (let [[op left right] (first comparison)]
-          (when (and (shape/binding-var? left) (shape/binding-var? right)
-                     (not= (contains? outer-vars left) (contains? outer-vars right)))
+          (when (and (shape/binding-var? left)
+                     (shape/binding-var? right)
+                     (not= (contains? outer-vars left)
+                           (contains? outer-vars right)))
             (let [left-local? (not (contains? outer-vars left))
                   witness     (if left-local? left right)
                   threshold   (if left-local? right left)
@@ -43,7 +51,8 @@
                   [source]    (filter #(= witness (nth % 2)) before)
                   value-type  (get-in schema [(second source) :db/valueType])
                   body-vars   (shape/collect-vars body)]
-              (when (and (#{:db.type/long :db.type/double :db.type/float} value-type)
+              (when (and (#{:db.type/long :db.type/double :db.type/float}
+                           value-type)
                          (= 1 (count (filter #(some #{witness} %) body)))
                          (not= witness (first source))
                          (not (contains? body-vars threshold))
@@ -53,7 +62,8 @@
                                      (if (some known vars) (into known vars)
                                          (reduced nil))))
                                  (set keys) body))
-                {:keys keys :threshold threshold :witness witness :value-type value-type
+                {:keys keys :threshold threshold :witness witness
+                 :value-type value-type
                  :body body :comparison comparison
                  :minimum? (= left-local? (boolean (#{'< '<=} op)))}))))))))
 
@@ -70,7 +80,8 @@
   (when (instance? Pattern clause)
     (let [attr   (second (:pattern clause))
           source (get sources (pattern-source clause))]
-      (and source (db/-searchable? source)
+      (and source
+           (db/-searchable? source)
            (= 3 (count (:pattern clause)))
            (instance? Constant attr)
            (keyword? (:value attr))
@@ -79,15 +90,18 @@
 (defn- keyed-not [keys body] (list* 'not-join (vec (sort keys)) body))
 
 (defn- key-negations [{:keys [parsed-q rels] :as context}]
-  (let [forms (:qorig-where parsed-q)
+  (let [forms      (:qorig-where parsed-q)
         plain-not? #(and (seq? %) (= 'not (first %)))]
     (if (some plain-not? forms)
       (let [outer (into (into #{} (mapcat (comp keys :attrs)) rels)
-                        (comp (filter #(instance? Pattern %)) (mapcat shape/collect-vars))
+                        (comp (filter #(instance? Pattern %))
+                              (mapcat shape/collect-vars))
                         (:qwhere parsed-q))
             keyed (mapv (fn [form]
                           (if (plain-not? form)
-                            (let [keys (set/intersection outer (shape/collect-vars (rest form)))]
+                            (let [keys (set/intersection
+                                         outer
+                                         (shape/collect-vars (rest form)))]
                               (if (seq keys) (keyed-not keys (rest form)) form))
                             form))
                         forms)]
@@ -97,51 +111,65 @@
 (defn- witness-group [forms sources available? locals predicates patterns]
   (let [used (filterv (fn [[_ vars]] (some locals vars)) predicates)]
     (when (and (seq used)
-               (every? #(shape/scalar-comparison-predicate? (forms (first %))) used)
+               (every? #(shape/scalar-comparison-predicate? (forms (first %)))
+                       used)
                (every? (fn [[_ pattern]]
-                         (and (= '$ (pattern-source pattern)) (indexed-pattern? sources pattern)))
+                         (and (= '$ (pattern-source pattern))
+                              (indexed-pattern? sources pattern)))
                        patterns))
       (let [indices (into (mapv first patterns) (map first) used)
             body    (mapv forms indices)
             keys    (set/difference (shape/collect-vars body) locals)]
-        (when (and (every? available? keys) (some (fn [[_ vars]] (some keys vars)) used))
-          {:idxs (set indices) :form (keyed-not keys [(keyed-not keys body)])})))))
+        (when (and (every? available? keys)
+                   (some (fn [[_ vars]] (some keys vars)) used))
+          {:idxs (set indices) :form (keyed-not keys
+                                                [(keyed-not keys body)])})))))
 
 (defn- rewrite-witness [{:keys [parsed-q rels sources] :as context}]
-  (let [parsed (:qwhere parsed-q)
-        forms  (:qorig-where parsed-q)
-        groups (->> parsed (map-indexed vector) (filter #(instance? Pattern (second %)))
-                    (group-by #(get-in (second %) [:pattern 0 :symbol])))
+  (let [parsed     (:qwhere parsed-q)
+        forms      (:qorig-where parsed-q)
+        groups     (->> parsed (map-indexed vector)
+                     (filter #(instance? Pattern (second %)))
+                        (group-by #(get-in (second %) [:pattern 0 :symbol])))
         candidates (filter (fn [[entity patterns]]
-                             (and (shape/binding-var? entity) (< 1 (count patterns)))) groups)]
+                             (and (shape/binding-var? entity)
+                                  (< 1 (count patterns)))) groups)]
     (if (seq candidates)
-      (let [bound (into #{} (mapcat (comp keys :attrs)) rels)
+      (let [bound      (into #{} (mapcat (comp keys :attrs)) rels)
             ;; One occurrence per entity group. A variable owned by several
             ;; groups must stay visible even when it is absent from :find.
             group-vars (update-vals groups #(shape/collect-vars (map second %)))
-            owners (frequencies (mapcat identity (vals group-vars)))
-            shared (into #{} (keep (fn [[v n]] (when (< 1 (long n)) v))) owners)
-            protected (into (into (into bound (dp/find-vars (:qfind parsed-q)))
-                                  (map :symbol) (:qwith parsed-q))
-                            (comp (filter #(instance? Not (parsed %)))
-                                  (mapcat #(shape/collect-vars (forms %))))
-                            (range (count parsed)))
+            owners     (frequencies (mapcat identity (vals group-vars)))
+            shared
+            (into #{} (keep (fn [[v n]] (when (< 1 (long n)) v))) owners)
+            protected  (into (into (into bound (dp/find-vars (:qfind parsed-q)))
+                                   (map :symbol) (:qwith parsed-q))
+                             (comp (filter #(instance? Not (parsed %)))
+                                   (mapcat #(shape/collect-vars (forms %))))
+                             (range (count parsed)))
             predicates (into [] (keep-indexed (fn [i clause]
-                                                (when (instance? Predicate clause)
-                                                  [i (shape/collect-vars clause)]))) parsed)
-            candidate (some (fn [[entity patterns]]
-                              ;; Only bindings and variables supplied outside this
-                              ;; group may be used as correlation keys.
-                              (when-not (or (protected entity) (shared entity))
-                                (let [own (group-vars entity)
-                                      external? #(or (bound %) (shared %)
-                                                     (and (contains? owners %) (not (own %))))]
-                                  (witness-group forms sources external? (set/difference own protected shared)
-                                                 predicates patterns))))
-                            (sort-by (comp str key) candidates))]
+                                                (when
+                                                  (instance? Predicate clause)
+                                                  [i (shape/collect-vars
+                                                       clause)]))) parsed)
+            candidate  (some (fn [[entity patterns]]
+                               ;; Only bindings and variables supplied outside
+                               ;; this
+                               ;; group may be used as correlation keys.
+                               (when-not (or (protected entity) (shared entity))
+                                 (let [own       (group-vars entity)
+                                       external? #(or (bound %) (shared %)
+                                                      (and (contains? owners %)
+                                                           (not (own %))))]
+                                   (witness-group forms sources external?
+                                                  (set/difference
+                                                    own protected shared)
+                                                  predicates patterns))))
+                             (sort-by (comp str key) candidates))]
         (if-let [{:keys [idxs form]} candidate]
           (replace-where context
-                         (conj (into [] (keep-indexed #(when-not (idxs %1) %2)) forms) form))
+                         (conj (into [] (keep-indexed #(when-not (idxs %1) %2))
+                                     forms) form))
           context))
       context)))
 
@@ -151,7 +179,9 @@
   [{:keys [parsed-q] :as context}]
   (let [parsed (:qwhere parsed-q)]
     (if (and (some #(or (instance? Predicate %) (instance? Not %)) parsed)
-             (every? #(or (instance? Pattern %) (instance? Predicate %) (instance? Not %)) parsed))
+             (every? #(or (instance? Pattern %) (instance? Predicate %)
+                          (instance? Not %)) parsed))
       (let [context (key-negations context)]
-        (if (some #(instance? Predicate %) parsed) (rewrite-witness context) context))
+        (if (some #(instance? Predicate %) parsed) (rewrite-witness context)
+          context))
       context)))

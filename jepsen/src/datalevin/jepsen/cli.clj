@@ -27,7 +27,10 @@
    [nil "--db-name NAME" "Database name to create for the workload"
     :default "jepsen-append"]
 
-   [nil "--remote-config PATH" "Run against a real remote Jepsen cluster described by this shared EDN config"]
+   [nil
+    "--remote-config PATH" (clojure.core/str
+                             "Run against a real remote Jepsen cluster "
+                             "described by this shared EDN config")]
 
    [nil "--work-dir DIR" "Base work directory for local cluster data"]
 
@@ -38,7 +41,8 @@
     :parse-fn parse-long
     :validate [pos? "Must be a positive integer"]]
 
-   [nil "--account-balance NUM" "Initial per-account balance for the bank workload"
+   [nil "--account-balance NUM"
+    "Initial per-account balance for the bank workload"
     :default 100
     :parse-fn parse-long
     :validate [pos? "Must be a positive integer"]]
@@ -63,13 +67,17 @@
     :parse-fn parse-long
     :validate [pos? "Must be a positive integer"]]
 
-   [nil "--nemesis FAULTS" "Comma-separated faults. Supported faults and aliases are shown in the validation error."
+   [nil
+    "--nemesis FAULTS" (clojure.core/str
+                         "Comma-separated faults. Supported faults and "
+                         "aliases are shown in the validation error.")
     :parse-fn core/parse-nemesis-spec
     :default []
     :validate [(partial every? core/supported-nemeses)
                (str "Supported faults: " supported-nemesis-labels)]]
 
-   [nil "--pause-resume-delay-s SECONDS" "Seconds to leave pause nemeses active before resuming nodes"
+   [nil "--pause-resume-delay-s SECONDS"
+    "Seconds to leave pause nemeses active before resuming nodes"
     :parse-fn parse-long
     :validate [pos? "Must be a positive integer"]]
 
@@ -95,10 +103,10 @@
   (when-let [level (some-> (System/getenv "DTLV_JEPSEN_LOG_LEVEL")
                            str/trim
                            not-empty)]
-    (let [level* (-> level
-                     (str/replace-first #"^:" "")
-                     str/lower-case
-                     keyword)
+    (let [level*      (-> level
+                          (str/replace-first #"^:" "")
+                          str/lower-case
+                          keyword)
           slf4j-level (ch.qos.logback.classic.Level/toLevel
                        (str/upper-case (name level*)))]
       (log/set-min-level! level*)

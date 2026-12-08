@@ -26,7 +26,8 @@
 
 (defn- resolved-ref
   [tempids value]
-  (if (and (integer? value) (not (neg? (long value))))
+  (if (and (integer? value)
+           (not (neg? (long value))))
     value
     (get tempids value)))
 
@@ -39,7 +40,8 @@
          (and (vector? v)
               (every? (fn [[t x]]
                         (or (not= :db.type/ref t)
-                            (and (integer? x) (not (neg? (long x))))))
+                            (and (integer? x)
+                                 (not (neg? (long x))))))
                       (map vector (or (:db/tupleTypes props)
                                       (repeat (:db/tupleType props))) v)))
          true)))
@@ -47,7 +49,8 @@
 (defn- append-new-attribute!
   [^ArrayList additions tempids eid tx values a v ^AttrInfo info]
   (let [props (.-props info)]
-    (when (and (.-insert? info) (resolved-value? props tempids v))
+    (when (and (.-insert? info)
+               (resolved-value? props tempids v))
       (let [value (if (= :db.type/ref (:db/valueType props))
                     (resolved-ref tempids v) v)]
         (.add additions (datom eid a value tx))
@@ -83,7 +86,8 @@
 (defn- append-mixed-entity!
   "Bind canonical attributes and emit their resolved logical additions."
   [^ArrayList additions ^HashMap infos options tempids eid tx ^objects attrs]
-  (loop [offset 0 values {}]
+  (loop [offset 0
+         values {}]
     (if (< offset (alength attrs))
       (when-let [values (append-new-attribute!
                          additions tempids eid tx values
@@ -95,7 +99,7 @@
 (defn- append-mixed-update!
   "Emit one canonical replacement from the compiler plan."
   [^ArrayList additions tx ^MixedUpdate entry]
-  (let [a (.-attr entry)
+  (let [a     (.-attr entry)
         value (.-value entry)]
     (.add additions
           (datom (.-e entry) a value tx))))
@@ -111,14 +115,17 @@
   "Bind indexed compiler operands and emit their resolved logical additions."
   [^MixedOperands operands ctx max-eid tx ^HashMap infos]
   (let [^ArrayList entries (.-entries operands)
-        options (:opts ctx)
-        additions (ArrayList.)]
-    (loop [index 0 eid (long max-eid) tempids {}]
+        options            (:opts ctx)
+        additions          (ArrayList.)]
+    (loop [index   0
+           eid     (long max-eid)
+           tempids {}]
       (if (< index (.size entries))
         (let [entry (.get entries index)]
           (if (instance? MixedInsert entry)
-            (let [^MixedInsert entry entry
-                  tempid (.-tempid entry)
+            (let [^MixedInsert entry
+                  entry
+                  tempid   (.-tempid entry)
                   next-eid (inc eid)
                   tempids' (cond-> tempids tempid (assoc tempid next-eid))]
               (when (append-mixed-entity! additions infos options tempids'
@@ -127,7 +134,8 @@
             (do
               (append-mixed-update! additions tx entry)
               (recur (unchecked-inc index) eid tempids))))
-        (cond-> {:additions additions :max-eid eid :tempids tempids :infos infos}
+        (cond-> {:additions additions :max-eid eid :tempids tempids
+                 :infos infos}
           (.-prepare-reader? operands) (assoc :prepare-reader? true))))))
 
 (defn- unique-additions-available?
@@ -135,13 +143,14 @@
   request duplicates nor native/pending owners can enter the mixed report."
   [db ^ArrayList additions ^HashMap infos]
   (or (not (compile/ordinary-unique-attrs-present? infos))
-      (loop [index 0 seen nil]
+      (loop [index 0
+             seen  nil]
         (if (< index (.size additions))
           (let [^Datom addition (.get additions index)
-                a (.-a addition)
-                ^AttrInfo info (.get infos a)]
+                a               (.-a addition)
+                ^AttrInfo info  (.get infos a)]
             (if (:db/unique (.-props info))
-              (let [v (.-v addition)
+              (let [v             (.-v addition)
                     ^HashSet seen (or seen (HashSet.))]
                 (when (and (.add seen (plan/unique-av-key [a v]))
                            (nil? (common/av-first-e db a v)))
@@ -151,29 +160,34 @@
 
 (defn- finish-mixed-report
   [report db store before tx plan]
-  (let [before               (long before) tx (long tx)
+  (let [before               (long before)
+        tx                   (long tx)
         ^ArrayList additions (:additions plan)]
     (when (unique-additions-available? db additions (:infos plan))
       (let [read-old (when (:prepare-reader? plan)
                        (storage/ea-first-v-reader
                          store idx/avg-buffer->prepared-value))
-            pending? (and read-old (pending-values? db))
+            pending? (and read-old
+                          (pending-values? db))
             datoms
-            (loop [index 0 out (transient [])]
+            (loop [index 0
+                   out   (transient [])]
               (if (< index (.size additions))
                 (let [^Datom addition (.get additions index)
                       e               (.-e addition)
                       a               (.-a addition)
                       old
                       (when (<= e before)
-                        (if (and read-old (not pending?))
+                        (if (and read-old
+                                 (not pending?))
                           (read-old e a)
                           (common/preparation-first-v db e a read-old)))]
                   (recur (unchecked-inc index)
                          (common/emit-transition conj! out old addition)))
                 (persistent! out)))]
         (common/stamped-report report (assoc db :max-eid (:max-eid plan)) tx
-                               datoms (assoc (:tempids plan) :db/current-tx tx))))))
+                               datoms (assoc (:tempids plan) :db/current-tx
+                                             tx))))))
 
 (defn execute-current-additions
   "Execute mixed operands after the caller has established the plan epoch."
@@ -183,7 +197,8 @@
           store                   (:store db)
           ^MixedOperands operands (:entries plan)
           before                  (max (long (:max-eid db))
-                                       (long (or owned-max-eid (i/init-max-eid store))))
+                                       (long (or owned-max-eid
+                                                 (i/init-max-eid store))))
           tx                      (inc (long (:max-tx db)))]
       (when (<= (.-required-eid operands) before)
         (when-let [bound (bind-mixed-additions

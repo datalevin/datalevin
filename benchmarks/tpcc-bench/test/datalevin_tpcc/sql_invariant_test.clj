@@ -30,18 +30,20 @@
   ([driver actions warmup threads]
    (run-benchmark driver actions warmup threads future-call))
   ([driver actions warmup threads start-terminal]
-   (let [state (atom (into {} (for [w [1 2] d (range 1 11)]
-                                [[w d] {:district-next-o-id 3001 :order-count 3000}])))
-         calls (atom 0)
-         opened (atom 0)
-         closed (atom [])
-         open (fn [& _]
-                (let [id (swap! opened inc)]
-                  (reify java.sql.Connection
-                    (close [_] (swap! closed conj id)))))
+   (let [state      (atom (into {} (for [w [1 2] d (range 1 11)]
+                                     [[w d] {:district-next-o-id 3001
+                                             :order-count 3000}])))
+         calls      (atom 0)
+         opened     (atom 0)
+         closed     (atom [])
+         open       (fn [& _]
+                      (let [id (swap! opened inc)]
+                        (reify java.sql.Connection
+                          (close [_] (swap! closed conj id)))))
          transact
          (fn [& _]
-           (let [{:keys [type status changes error before]} (nth actions (dec (swap! calls inc)))]
+           (let [{:keys [type status changes error before]}
+                 (nth actions (dec (swap! calls inc)))]
              (when before (before))
              (when error (throw error))
              (doseq [[k deltas] changes [invariant delta] deltas]
@@ -50,7 +52,7 @@
                (if (= driver 'datalevin-tpcc.sqlite)
                  res
                  [type {:w 1 :d 1} res 1.0]))))
-         read-next (fn [_ w d] (get-in @state [[w d] :district-next-o-id]))
+         read-next  (fn [_ w d] (get-in @state [[w d] :district-next-o-id]))
          read-count (fn [_ w d] (get-in @state [[w d] :order-count]))
          dependencies
          {:do-txn transact
@@ -62,7 +64,7 @@
           :gen-input (constantly {:w 1 :d 1})
           :district-next-o-id read-next :order-count read-count
           :payment-state (constantly {}) :payment-errors (constantly [])}
-         outcome (atom nil)
+         outcome    (atom nil)
          output
          (with-out-str
            (reset! outcome
@@ -82,8 +84,10 @@
     (is (instance? clojure.lang.ExceptionInfo error))
     (is (= expected (:errors (ex-data error))))
     (is (nil? result) "corrupt runs do not return benchmark metrics")
-    (is (not (str/includes? output "tpmC:")) "corrupt runs do not publish throughput")
-    (is (not (str/includes? output "p95=")) "corrupt runs do not publish latency")
+    (is (not (str/includes? output "tpmC:"))
+        "corrupt runs do not publish throughput")
+    (is (not (str/includes? output "p95="))
+        "corrupt runs do not publish latency")
     (is (not (str/includes? output "invariant: OK")))))
 
 (deftest active-district-invariant-failures-abort-all-drivers
@@ -118,13 +122,16 @@
           [actions warmup completed committed rolled-back]
           [[[successful-order] 0 1 1 0]
            [[rolled-back-order] 0 1 0 1]
-           [(conj (vec (repeat 99 successful-order)) rolled-back-order) 0 100 99 1]
-           [[successful-order rolled-back-order successful-order rolled-back-order]
+           [(conj (vec (repeat 99 successful-order)) rolled-back-order) 0 100 99
+            1]
+           [[successful-order rolled-back-order successful-order
+             rolled-back-order]
             2 2 1 1]
            [[successful-order rolled-back-order] 2 0 0 0]
            [[{:type :payment :status :ok}] 0 0 0 0]
            [[{:type :order-status :status :invalid-item}] 0 0 0 0]
-           [[{:type :new-order :status :error} {:type :new-order :status :not-found}]
+           [[{:type :new-order :status :error} {:type :new-order
+                                                :status :not-found}]
             0 0 0 0]
            [[] 0 0 0 0]]]
     (testing (str driver " warmup=" warmup " committed=" committed)
@@ -137,15 +144,17 @@
         (is (= (- (count actions) warmup)
                (reduce + 0 (map :count (vals (:stats result))))))
         (is (= (/ (* 60.0 completed) (:elapsed result)) (:tpmc result)))
-        (is (str/includes? output (format "New-Orders: %d (%d committed, %d rolled back)"
-                                          completed committed rolled-back)))
+        (is (str/includes?
+              output (format "New-Orders: %d (%d committed, %d rolled back)"
+                             completed committed rolled-back)))
         (is (str/includes? output "district next_o_id invariant: OK"))
         (is (str/includes? output "order count invariant: OK"))))))
 
 (deftest completed-new-orders-are-combined-across-terminals
   (doseq [driver drivers]
     (let [actions (vec (take 400 (cycle [successful-order rolled-back-order])))
-          {:keys [result error]} (run-benchmark driver actions 0 4)]
+          {:keys [result error]}
+          (run-benchmark driver actions 0 4)]
       (testing (str driver)
         (is (nil? error))
         (is (= 400 (:new-orders result)))
@@ -158,7 +167,9 @@
   (doseq [driver drivers]
     (let [{:keys [result error output]}
           (run-benchmark driver [{:type :new-order
-                                  :error (ex-info "Unexpected transaction failure" {})}] 0)]
+                                  :error (ex-info
+                                           "Unexpected transaction failure"
+                                           {})}] 0)]
       (testing (str driver)
         (is (some? error))
         (is (nil? result))
@@ -168,12 +179,12 @@
   (doseq [driver '[datalevin-tpcc.sqlite datalevin-tpcc.postgres]]
     (testing (str driver)
       (let [failed-started (promise)
-            other-started (promise)
-            other-active (promise)
-            release-other (promise)
-            failure (ex-info "Terminal failed" {})
-            start-future clojure.core/future-call
-            workers (atom [])
+            other-started  (promise)
+            other-active   (promise)
+            release-other  (promise)
+            failure        (ex-info "Terminal failed" {})
+            start-future   clojure.core/future-call
+            workers        (atom [])
             start-terminal
             (fn [f]
               (let [first? (empty? @workers)
@@ -182,12 +193,15 @@
                                               (f)))]
                 (swap! workers conj worker)
                 worker))
-            actions [{:type :payment :error failure
-                      :before #(do (deliver failed-started true)
-                                   (is (= true (deref other-started 5000 ::timeout))))}
-                     {:type :payment :status :ok
-                      :before #(do (deliver other-active true) @release-other)}]
-            runner (start-future #(run-benchmark driver actions 0 2 start-terminal))]
+            actions
+            [{:type :payment :error failure
+              :before #(do (deliver failed-started true)
+                           (is (= true (deref other-started 5000
+                                              ::timeout))))}
+             {:type :payment :status :ok
+              :before #(do (deliver other-active true) @release-other)}]
+            runner         (start-future #(run-benchmark driver actions 0 2
+                                                         start-terminal))]
         (try
           (is (= true (deref other-active 5000 ::timeout)))
           (is (= ::pending (deref runner 250 ::pending))

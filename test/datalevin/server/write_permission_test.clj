@@ -1,31 +1,39 @@
 (ns datalevin.server.write-permission-test
-  (:require [clojure.test :refer [deftest is testing]]
-            [datalevin.client :as client]
-            [datalevin.core :as d]
-            [datalevin.ha.client-cache :as ha-client]
-            [datalevin.server :as server]
-            [datalevin.server.auth :as auth]
-            [datalevin.server.handlers :as handlers]
-            [datalevin.test.core :refer [server-fixture]]
-            [datalevin.util :as u])
-  (:import [java.nio.channels SelectionKey]))
+  (:require
+   [clojure.test :refer [deftest is testing]]
+   [datalevin.client :as client]
+   [datalevin.core :as d]
+   [datalevin.ha.client-cache :as ha-client]
+   [datalevin.server :as server]
+   [datalevin.server.auth :as auth]
+   [datalevin.server.handlers :as handlers]
+   [datalevin.test.core :refer [server-fixture]]
+   [datalevin.util :as u])
+  (:import
+   [java.nio.channels SelectionKey]))
 
 (deftest write-handlers-authorize-before-processing-input
-  (with-open [catalog (d/create-conn nil {:database/name {:db/unique :db.unique/identity}})]
+  (with-open [catalog (d/create-conn
+                        nil {:database/name {:db/unique :db.unique/identity}})]
     (d/transact! catalog [{:database/name "fixture"} {:database/name "other"}])
     (let [target (auth/db-eid catalog "fixture")
           other  (auth/db-eid catalog "other")
           key    (doto (proxy [SelectionKey] [])
                    (.attach (volatile! {:client-id ::reader})))
           deps   {:sys-conn (constantly catalog)
-                  :get-client (constantly {:permissions [{:permission/act auth/view-act
-                                                          :permission/obj auth/database-obj
-                                                          :permission/tgt {:db/id target}}
-                                                         {:permission/act auth/alter-act
-                                                          :permission/obj auth/database-obj
-                                                          :permission/tgt {:db/id other}}]})}]
+                  :get-client (constantly
+                                {:permissions [{:permission/act auth/view-act
+                                                :permission/obj
+                                                  auth/database-obj
+                                                :permission/tgt {:db/id target}}
+                                               {:permission/act auth/alter-act
+                                                :permission/obj
+                                                  auth/database-obj
+                                                :permission/tgt
+                                                  {:db/id other}}]})}]
       ;; No storage callbacks or operation payloads: denial must precede either.
-      (doseq [op [:clear-dbi :drop-dbi :del-attr :rename-attr :swap-attr :set-env-flags]
+      (doseq [op [:clear-dbi :drop-dbi :del-attr :rename-attr :swap-attr
+                  :set-env-flags]
               writing? [false true]]
         (testing (str op ", writing? " writing?)
           (is (thrown-with-msg? Exception #"permission to alter"
@@ -35,11 +43,11 @@
 (deftest read-only-database-opens
   (server-fixture
     (fn []
-      (let [admin-uri "dtlv://datalevin:datalevin@localhost"
+      (let [admin-uri  "dtlv://datalevin:datalevin@localhost"
             reader-uri "dtlv://reader:reader-pass@localhost"
-            admin (client/new-client admin-uri)
-            schema {:book/title {:db/valueType :db.type/string}}
-            writer (d/open-kv (str admin-uri "/books-kv"))]
+            admin      (client/new-client admin-uri)
+            schema     {:book/title {:db/valueType :db.type/string}}
+            writer     (d/open-kv (str admin-uri "/books-kv"))]
         (try
           (with-open [conn (d/create-conn (str admin-uri "/books") schema)]
             (d/open-dbi writer "titles" {:key-size 64})
@@ -59,7 +67,8 @@
                       (d/open-dbi reader "missing")))
                 (is (not (some #{"missing"} (d/list-dbis writer))))
                 (client/grant-permission admin (auth/user-role-key "reader")
-                                         auth/alter-act auth/database-obj "books-kv")
+                                         auth/alter-act auth/database-obj
+                                         "books-kv")
                 (d/open-dbi reader "scratch")
                 (d/transact-kv reader "scratch" [[:put 1 "test"]] :long :string)
                 (d/clear-dbi reader "scratch")
@@ -68,7 +77,8 @@
                 (is (not (some #{"scratch"} (d/list-dbis writer))))
                 (finally (d/close-kv reader))))
             (with-open [reader (d/create-conn (str reader-uri "/books") schema)]
-              (is (= :db.type/string (get-in (d/schema reader) [:book/title :db/valueType]))))
+              (is (= :db.type/string (get-in (d/schema reader)
+                                             [:book/title :db/valueType]))))
             (is (thrown-with-msg? Exception #"permission to alter"
                   (d/create-conn (str reader-uri "/books") {:book/author {}})))
             (is (nil? (:book/author (d/schema conn)))))
@@ -99,10 +109,11 @@
 (deftest ha-peer-open-requires-a-provisioned-database
   (server-fixture
     (fn []
-      (let [name "joining"
-            uri (str "dtlv://datalevin:datalevin@localhost/" name)
+      (let [name  "joining"
+            uri   (str "dtlv://datalevin:datalevin@localhost/" name)
             error (try
-                    (ha-client/close-ha-client! (ha-client/open-ha-client uri name nil))
+                    (ha-client/close-ha-client! (ha-client/open-ha-client
+                                                  uri name nil))
                     nil
                     (catch clojure.lang.ExceptionInfo e e))]
         (is (= :ha/peer-database-not-found (:error (ex-data error))))
@@ -111,20 +122,23 @@
             (is (not (some #{name} (client/list-databases admin))))
             (finally (client/disconnect admin))))
         (with-open [^java.io.Closeable conn
-                    (d/create-conn uri {:book/title {:db/valueType :db.type/string}})]
+                    (d/create-conn
+                      uri {:book/title {:db/valueType :db.type/string}})]
           (let [peer (ha-client/open-ha-client uri name nil)]
             (try
               (d/transact! conn [{:book/title "Example"}])
-              (is (= #{["Example"]} (d/q '[:find ?title :where [_ :book/title ?title]]
-                                           (d/db conn))))
+              (is (= #{["Example"]}
+                     (d/q '[:find ?title :where [_ :book/title ?title]]
+                            (d/db conn))))
               (finally (ha-client/close-ha-client! peer)))))))))
 
 (deftest datalog-open-rejects-an-existing-key-value-database
   (server-fixture
     (fn []
       (let [uri "dtlv://datalevin:datalevin@localhost/existing-kv"
-            kv (d/open-kv uri)]
+            kv  (d/open-kv uri)]
         (try
-          (is (thrown-with-msg? Exception #"Datalog open requires a Datalog database"
+          (is (thrown-with-msg? Exception
+                                #"Datalog open requires a Datalog database"
                 (d/close (d/create-conn uri))))
           (finally (d/close-kv kv)))))))

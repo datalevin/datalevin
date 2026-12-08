@@ -34,18 +34,24 @@
 
 (def rdf-type (iri "http://www.w3.org/1999/02/22-rdf-syntax-ns#type"))
 (def rdfs-subclass (iri "http://www.w3.org/2000/01/rdf-schema#subClassOf"))
-(def rdfs-subproperty (iri "http://www.w3.org/2000/01/rdf-schema#subPropertyOf"))
+(def rdfs-subproperty
+  (iri "http://www.w3.org/2000/01/rdf-schema#subPropertyOf"))
 (def rdfs-domain (iri "http://www.w3.org/2000/01/rdf-schema#domain"))
 (def rdfs-range (iri "http://www.w3.org/2000/01/rdf-schema#range"))
 
 (def owl-equivalent-class (iri "http://www.w3.org/2002/07/owl#equivalentClass"))
-(def owl-equivalent-property (iri "http://www.w3.org/2002/07/owl#equivalentProperty"))
+(def owl-equivalent-property
+  (iri "http://www.w3.org/2002/07/owl#equivalentProperty"))
 (def owl-sameas (iri "http://www.w3.org/2002/07/owl#sameAs"))
 (def owl-inverse-of (iri "http://www.w3.org/2002/07/owl#inverseOf"))
-(def owl-symmetric-property (iri "http://www.w3.org/2002/07/owl#SymmetricProperty"))
-(def owl-transitive-property (iri "http://www.w3.org/2002/07/owl#TransitiveProperty"))
-(def owl-functional-property (iri "http://www.w3.org/2002/07/owl#FunctionalProperty"))
-(def owl-inverse-functional-property (iri "http://www.w3.org/2002/07/owl#InverseFunctionalProperty"))
+(def owl-symmetric-property
+  (iri "http://www.w3.org/2002/07/owl#SymmetricProperty"))
+(def owl-transitive-property
+  (iri "http://www.w3.org/2002/07/owl#TransitiveProperty"))
+(def owl-functional-property
+  (iri "http://www.w3.org/2002/07/owl#FunctionalProperty"))
+(def owl-inverse-functional-property
+  (iri "http://www.w3.org/2002/07/owl#InverseFunctionalProperty"))
 
 (defn- escape-lit [^String s]
   (-> s
@@ -57,8 +63,8 @@
     (instance? IRI v) (iri (.stringValue ^IRI v))
     (instance? BNode v) (str "bnode|" (.getID ^BNode v))
     (instance? Literal v)
-    (let [lit ^Literal v
-          dt  (some-> (.getDatatype lit) .stringValue)
+    (let [lit  ^Literal v
+          dt   (some-> (.getDatatype lit) .stringValue)
           lang (when (.isPresent (.getLanguage lit))
                  (.getLanguage lit))]
       (str "lit|" (or dt "") "|" (or lang "") "|" (escape-lit (.getLabel lit))))
@@ -76,7 +82,7 @@
 (defn- load-ontology
   "Load an ontology using OWLAPI."
   [^File f]
-  (let [manager (OWLManager/createOWLOntologyManager)
+  (let [manager  (OWLManager/createOWLOntologyManager)
         ontology (.loadOntologyFromOntologyDocument manager f)]
     {:manager manager
      :ontology ontology}))
@@ -95,9 +101,9 @@
   [^File f]
   (try
     (let [{:keys [manager ontology]} (load-ontology f)
-          axioms (.getAxiomCount ^OWLOntology ontology)
-          report (.checkOntology (OWL2RLProfile.) ontology)
-          rl? (.isInProfile report)]
+          axioms                     (.getAxiomCount ^OWLOntology ontology)
+          report                     (.checkOntology (OWL2RLProfile.) ontology)
+          rl?                        (.isInProfile report)]
       (.removeOntology manager ontology)
       {:path (.getPath f) :axioms axioms :rl? rl?})
     (catch Exception e
@@ -121,7 +127,8 @@
 
 (defn- bin-for [axioms]
   (some (fn [{:keys [name min max]}]
-          (when (and (<= min axioms) (<= axioms max)) name))
+          (when (and (<= min axioms)
+                     (<= axioms max)) name))
         bins))
 
 (defn- shuffle-with [^Random rng coll]
@@ -135,30 +142,34 @@
 
 (defn- stratified-sample
   [items total seed]
-  (let [rng (Random. seed)
-        grouped (->> items
-                     (group-by :bin)
-                     (into {} (map (fn [[k v]] [k (shuffle-with rng v)]))))
-        counts (into {} (map (fn [[k v]] [k (count v)]) grouped))
+  (let [rng             (Random. seed)
+        grouped
+        (->> items
+             (group-by :bin)
+             (into {} (map (fn [[k v]] [k (shuffle-with rng v)]))))
+        counts          (into {} (map (fn [[k v]] [k (count v)]) grouped))
         total-available (reduce + (vals counts))
-        desired (min total total-available)
-        targets (reduce (fn [acc {:keys [name]}]
-                          (let [n (get counts name 0)
-                                share (if (pos? total-available)
-                                        (int (Math/round (* desired (/ n total-available))))
-                                        0)]
-                            (assoc acc name (min n (max 0 share)))))
-                        {}
-                        bins)
-        initial (mapcat (fn [[k v]]
-                          (take (get targets k 0) v))
-                        grouped)
-        taken (count initial)
-        remaining (- desired taken)
-        remainder-pool (vec (mapcat (fn [[k v]]
-                                      (drop (get targets k 0) v))
-                                    grouped))
-        remainder (take remaining (shuffle-with rng remainder-pool))]
+        desired         (min total total-available)
+        targets
+        (reduce (fn [acc {:keys [name]}]
+                  (let [n     (get counts name 0)
+                        share (if (pos? total-available)
+                                (int
+                                  (Math/round
+                                    (* desired (/ n total-available))))
+                                0)]
+                    (assoc acc name (min n (max 0 share)))))
+                {}
+                bins)
+        initial         (mapcat (fn [[k v]]
+                                  (take (get targets k 0) v))
+                                grouped)
+        taken           (count initial)
+        remaining       (- desired taken)
+        remainder-pool  (vec (mapcat (fn [[k v]]
+                                       (drop (get targets k 0) v))
+                                     grouped))
+        remainder       (take remaining (shuffle-with rng remainder-pool))]
     (vec (concat initial remainder))))
 
 (defn- list-ontology-files [dir]
@@ -167,29 +178,31 @@
          (filter #(.isFile ^File %))
          (filter (fn [^File f]
                    (let [name (.getName f)
-                         idx (.lastIndexOf name ".")]
+                         idx  (.lastIndexOf name ".")]
                      (when (pos? idx)
-                       (contains? exts (str/lower-case (subs name (inc idx)))))))))))
+                       (contains? exts
+                                  (str/lower-case (subs name (inc idx)))))))))))
 
 (defn- ensure-manifest
   [{:keys [data-dir manifest-path total seed refresh?]}]
   (let [manifest-file (io/file manifest-path)]
-    (if (and (.exists manifest-file) (not refresh?))
+    (if (and (.exists manifest-file)
+             (not refresh?))
       (edn/read-string (slurp manifest-file))
-      (let [files (list-ontology-files data-dir)
-            infos (->> files
-                       (map ontology-info)
-                       (filter :rl?)
-                       (filter :axioms)
-                       (map (fn [m]
-                              (assoc m :bin (bin-for (:axioms m)))))
-                       (filter :bin)
-                       (sort-by :path))
-            sample (stratified-sample infos total seed)
-            rel (fn [path]
-                  (let [base (.toPath (io/file data-dir))
-                        p (.toPath (io/file path))]
-                    (str (.relativize base p))))
+      (let [files    (list-ontology-files data-dir)
+            infos    (->> files
+                          (map ontology-info)
+                          (filter :rl?)
+                          (filter :axioms)
+                          (map (fn [m]
+                                 (assoc m :bin (bin-for (:axioms m)))))
+                          (filter :bin)
+                          (sort-by :path))
+            sample   (stratified-sample infos total seed)
+            rel      (fn [path]
+                       (let [base (.toPath (io/file data-dir))
+                             p    (.toPath (io/file path))]
+                         (str (.relativize base p))))
             manifest {:source "ore2015"
                       :seed seed
                       :total total
@@ -334,7 +347,7 @@
 ;; =============================================================================
 
 (defn- create-conn [triples]
-  (let [dir (str "/tmp/ore-rl-" (UUID/randomUUID))
+  (let [dir  (str "/tmp/ore-rl-" (UUID/randomUUID))
         conn (d/create-conn dir triple-schema)]
     (d/transact! conn (triples->datoms triples))
     {:conn conn :dir dir}))
@@ -346,26 +359,27 @@
 (defn- run-queries [db]
   (reduce (fn [acc {:keys [name query]}]
             (let [[result time-ms] (core/time-once (d/q query db))
-                  count (if (number? result) result (first result))]
+                  count            (if (number? result) result (first result))]
               (assoc acc name {:count count :time-ms time-ms})))
           {}
           query-specs))
 
 (defn- run-ontology
   [{:keys [data-dir path axioms]}]
-  (let [file (io/file data-dir path)
-        {:keys [manager ontology]} (load-ontology file)
-        triples (ontology->triples {:manager manager :ontology ontology})
-        base-count (count triples)
-        base-conn (create-conn triples)
-        db (d/db (:conn base-conn))
-        start (core/now-ms)
-        inferred (infer-triples db)
+  (let [file           (io/file data-dir path)
+        {:keys [manager ontology]}
+        (load-ontology file)
+        triples        (ontology->triples {:manager manager :ontology ontology})
+        base-count     (count triples)
+        base-conn      (create-conn triples)
+        db             (d/db (:conn base-conn))
+        start          (core/now-ms)
+        inferred       (infer-triples db)
         inferred-count (count inferred)
-        inferred-conn (create-conn inferred)
+        inferred-conn  (create-conn inferred)
         materialize-ms (- (core/now-ms) start)
-        queries (run-queries (d/db (:conn inferred-conn)))
-        query-ms (reduce + 0 (map (comp :time-ms val) queries))]
+        queries        (run-queries (d/db (:conn inferred-conn)))
+        query-ms       (reduce + 0 (map (comp :time-ms val) queries))]
     (.removeOntology manager ontology)
     (cleanup-conn! base-conn)
     (cleanup-conn! inferred-conn)
@@ -380,13 +394,16 @@
 (defn- write-results-csv [results path]
   (io/make-parents path)
   (with-open [w (io/writer path)]
-    (.write w "ontology,axioms,base_triples,inferred_triples,materialize_ms,query_ms")
+    (.write
+      w "ontology,axioms,base_triples,inferred_triples,materialize_ms,query_ms")
     (doseq [{:keys [name]} query-specs]
       (.write w (str "," (name name) "_count," (name name) "_ms")))
     (.write w "\n")
-    (doseq [{:keys [ontology axioms base-triples inferred-triples materialize-ms query-ms queries]} results]
+    (doseq [{:keys [ontology axioms base-triples inferred-triples materialize-ms
+                    query-ms queries]} results]
       (.write w (format "%s,%d,%d,%d,%.2f,%.2f"
-                        ontology axioms base-triples inferred-triples materialize-ms query-ms))
+                        ontology axioms base-triples inferred-triples
+                        materialize-ms query-ms))
       (doseq [{:keys [name]} query-specs]
         (let [{:keys [count time-ms]} (get queries name)]
           (.write w (format ",%d,%.2f" (long count) (double time-ms)))))
@@ -398,13 +415,13 @@
 
 (defn- parse-args [args]
   (loop [remaining args
-         opts {:data-dir default-data-dir
-               :manifest-path default-manifest
-               :total default-total
-               :seed default-seed
-               :refresh? false
-               :limit nil
-               :out "out/ore-rl-small.csv"}]
+         opts      {:data-dir default-data-dir
+                    :manifest-path default-manifest
+                    :total default-total
+                    :seed default-seed
+                    :refresh? false
+                    :limit nil
+                    :out "out/ore-rl-small.csv"}]
     (if (empty? remaining)
       opts
       (let [arg (first remaining)]
@@ -413,22 +430,27 @@
                      (recur (nnext remaining)
                             (assoc opts
                                    :data-dir val
-                                   :manifest-path (str val "/ore-rl-small.edn"))))
-          "--manifest" (recur (nnext remaining) (assoc opts :manifest-path (second remaining)))
-          "--limit" (recur (nnext remaining) (assoc opts :limit (parse-long (second remaining))))
-          "--seed" (recur (nnext remaining) (assoc opts :seed (parse-long (second remaining))))
+                                   :manifest-path
+                                   (str val "/ore-rl-small.edn"))))
+          "--manifest" (recur (nnext remaining)
+                              (assoc opts :manifest-path (second remaining)))
+          "--limit" (recur (nnext remaining)
+                           (assoc opts :limit (parse-long (second remaining))))
+          "--seed" (recur (nnext remaining)
+                          (assoc opts :seed (parse-long (second remaining))))
           "--refresh" (recur (rest remaining) (assoc opts :refresh? true))
           "--out" (recur (nnext remaining) (assoc opts :out (second remaining)))
           (recur (rest remaining) opts))))))
 
 (defn -main [& args]
-  (let [{:keys [data-dir manifest-path total seed refresh? limit out]} (parse-args args)
+  (let [{:keys [data-dir manifest-path total seed refresh? limit out]}
+        (parse-args args)
         manifest (ensure-manifest {:data-dir data-dir
                                    :manifest-path manifest-path
                                    :total total
                                    :seed seed
                                    :refresh? refresh?})
-        files (:files manifest)
+        files    (:files manifest)
         selected (if limit (take limit files) files)]
     (println "ORE 2015 OWL RL benchmark")
     (println "Data dir:" data-dir)

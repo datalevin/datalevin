@@ -45,17 +45,21 @@
   (into []
         (keep
           (fn [[parsed form]]
-            (when (and (instance? Pattern parsed) (vector? form))
-              (let [src (dp/source-symbol (:source parsed))
+            (when (and (instance? Pattern parsed)
+                       (vector? form))
+              (let [src    (dp/source-symbol (:source parsed))
                     source (get sources src)
-                    [e a v :as pattern] (shape/pattern-form form)
+                    [e a v :as pattern]
+                    (shape/pattern-form form)
                     schema (when (and (instance? DB source)
                                       (instance? Store (:store source))
                                       (not (db/pending-tx-cache? source)))
                              (get (db/-schema source) a))]
                 (when (and (= 3 (count pattern))
-                           (shape/binding-var? e) (keyword? a)
-                           (:db/aid schema) (not (:db/noindex schema))
+                           (shape/binding-var? e)
+                           (keyword? a)
+                           (:db/aid schema)
+                           (not (:db/noindex schema))
                            (#{:db.type/long :db.type/ref :db.type/string
                               :db.type/keyword :db.type/boolean}
                              (:db/valueType schema))
@@ -73,7 +77,8 @@
   (reduce
     (fn [classes group]
       (let [vars (mapv :value (filter #(shape/binding-var? (:value %)) group))
-            members (into #{} (mapcat #(get classes % #{%})) vars)]
+            members
+            (into #{} (mapcat #(get classes % #{%})) vars)]
         (reduce #(assoc %1 %2 members) classes members)))
     {} (vals (group-by (juxt :src :entity :attr)
                        (remove :many? patterns)))))
@@ -103,7 +108,9 @@
                 patterns)
         edges (group-by :from edges)
         start (canon start)]
-    (loop [pending [[start []]] seen #{start} result []]
+    (loop [pending [[start []]]
+           seen    #{start}
+           result  []]
       (if (or (empty? pending) (<= max-paths (count result)))
         result
         (let [[v path]   (first pending)
@@ -136,8 +143,10 @@
                trace      (get-in context [:plan src])
                anchor     ps
                :when      (not (shape/binding-var? (:value anchor)))
-               :let       [anchor-idx (first-bound-index trace (:entity anchor))]
-               :when      (and anchor-idx (< 1 (long anchor-idx)))
+               :let       [anchor-idx
+                           (first-bound-index trace (:entity anchor))]
+               :when      (and anchor-idx
+                               (< 1 (long anchor-idx)))
                [key path] (paths-from ps classes (:entity anchor))
                target     ps
                :when      (and (shape/binding-var? (:value target))
@@ -150,9 +159,9 @@
                                (< (inc (long idx)) (long anchor-idx))
                                (= idx
                                   (first-bound-index trace (:entity target))))
-               :let       [idx (long idx)
+               :let       [idx        (long idx)
                            anchor-idx (long anchor-idx)
-                           rows (long (or (:size (nth trace idx)) 0))
+                           rows       (long (or (:size (nth trace idx)) 0))
                            before
                            (final-plan-cost (subvec (vec trace) 0 (inc idx)))
                            downstream
@@ -181,12 +190,17 @@
 (defn- bounded-values
   [source direction attr inputs budget]
   (let [budget (long budget)]
-    (loop [inputs (seq inputs) values #{} rows 0 probes 0]
+    (loop [inputs (seq inputs)
+           values #{}
+           rows   0
+           probes 0]
       (if (seq inputs)
         (let [input (first inputs)]
-          (when (and (< rows budget) (index-value? input)
+          (when (and (< rows budget)
+                     (index-value? input)
                      (or (= direction :ave)
-                         (and (int? input) (not (neg? (long input))))))
+                         (and (int? input)
+                              (not (neg? (long input))))))
             (let [limit  (inc (min max-domain-size (- budget rows)))
                   datoms (if (= direction :ave)
                            (db/-datoms source :ave attr input nil limit)
@@ -194,7 +208,8 @@
                   n      (count datoms)
                   values
                   (into values (map (if (= direction :ave) :e :v)) datoms)]
-              (when (and (< n limit) (<= (count values) max-domain-size)
+              (when (and (< n limit)
+                         (<= (count values) max-domain-size)
                          (every? index-value? values))
                 (recur (next inputs) values (+ rows n) (inc probes))))))
         {:values (vec (sort values)) :rows rows :probes probes}))))
@@ -205,7 +220,9 @@
   [{:keys [anchor path] :as candidate}]
   (let [{:keys [source attr value]} anchor]
     (when-let [seed (bounded-values source :ave attr [value] max-producer-rows)]
-      (loop [values (:values seed) steps path rows (long (:rows seed))
+      (loop [values (:values seed)
+             steps  path
+             rows   (long (:rows seed))
              cost   (+ (double (estimate-link-cost (:probes seed) (:rows seed)))
                        (materialized-output-cost (:rows seed) 1))
              stages [(assoc (dissoc seed :values) :pattern (:form anchor))]]

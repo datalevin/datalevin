@@ -9,7 +9,8 @@
 ;;
 (ns ^:no-doc datalevin.query.optimizer.parallel
   "Admission and worker budgets for independent read partitions."
-  (:import [java.util.concurrent ForkJoinPool ForkJoinWorkerThread]))
+  (:import
+   [java.util.concurrent ForkJoinPool ForkJoinWorkerThread]))
 
 (def ^:dynamic *max-workers*
   "Maximum participants including the caller; 1 keeps these read paths serial."
@@ -22,7 +23,7 @@
   serial; operators supply the size of their independent units of work."
   ^long [rows minimum]
   (let [minimum (long minimum)
-        rows (long rows)]
+        rows    (long rows)]
     (if (or (< (long *max-workers*) 2) (not (pos? minimum))
             (< rows (* 2 minimum))
             (instance? ForkJoinWorkerThread (Thread/currentThread)))

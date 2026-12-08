@@ -131,25 +131,25 @@
 
 (defn batch-writer
   [out encode-entry]
-  (let [batch (volatile! (transient []))
-        state (long-array 3)
-        flush! (fn []
-                 (when (pos? (aget state 1))
-                   (nippy/freeze-to-out! out (persistent! @batch))
-                   (vreset! batch (transient []))
-                   (aset state 0 0)
-                   (aset state 1 0)))
-        add! (fn [item]
-               (let [item-size (raw-size item)]
-                 (when (and (pos? (aget state 1))
-                            (or (= (aget state 1) max-kv-batch-entries)
-                                (> (+ (aget state 0) item-size)
-                                   max-kv-batch-bytes)))
-                   (flush!))
-                 (vreset! batch (conj! @batch (encode-entry item)))
-                 (aset state 0 (+ (aget state 0) item-size))
-                 (aset state 1 (inc (aget state 1)))
-                 (aset state 2 (inc (aget state 2)))))
+  (let [batch   (volatile! (transient []))
+        state   (long-array 3)
+        flush!  (fn []
+                  (when (pos? (aget state 1))
+                    (nippy/freeze-to-out! out (persistent! @batch))
+                    (vreset! batch (transient []))
+                    (aset state 0 0)
+                    (aset state 1 0)))
+        add!    (fn [item]
+                  (let [item-size (raw-size item)]
+                    (when (and (pos? (aget state 1))
+                               (or (= (aget state 1) max-kv-batch-entries)
+                                   (> (+ (aget state 0) item-size)
+                                      max-kv-batch-bytes)))
+                      (flush!))
+                    (vreset! batch (conj! @batch (encode-entry item)))
+                    (aset state 0 (+ (aget state 0) item-size))
+                    (aset state 1 (inc (aget state 1)))
+                    (aset state 2 (inc (aget state 2)))))
         finish! (fn []
                   (flush!)
                   (aget state 2))]
@@ -162,7 +162,8 @@
 (defn write-kv-dbi
   [out kv {:keys [dbi entries] :as expected} overrides]
   (nippy/freeze-to-out! out (assoc expected :frame :dbi))
-  (let [[add! finish!] (batch-writer out (codec/entry-encoder (:opts expected) overrides))
+  (let [[add! finish!] (batch-writer out (codec/entry-encoder
+                                           (:opts expected) overrides))
         opts           (:opts expected)
         dupsort?       (dupsort-dbi? opts)
         _              (if dupsort?
@@ -205,7 +206,8 @@
       (if (zero? size)
         written
         (let [last-eid     (.-e ^Datom (.get found (dec size)))
-              suffix-size  (loop [i (dec size), n 0]
+              suffix-size  (loop [i (dec size),
+                                  n 0]
                              (if (and (not (neg? i))
                                       (= last-eid
                                          (.-e ^Datom (.get found i))))
@@ -213,21 +215,23 @@
                                n))
               ^List entity (db/-e-datoms db last-eid)
               entity-size  (.size entity)
-              batch         (persistent!
-                              (loop [i 0, batch (transient [])]
-                                (if (< i size)
-                                  (recur
-                                    (inc i)
-                                    (conj! batch
-                                           (datom-row (.get found i))))
-                                  (loop [i suffix-size, batch batch]
-                                    (if (< i entity-size)
-                                      (recur
-                                        (inc i)
-                                        (conj! batch
-                                               (datom-row (.get entity i))))
-                                      batch)))))
-              batch-size    (count batch)]
+              batch        (persistent!
+                             (loop [i     0,
+                                    batch (transient [])]
+                               (if (< i size)
+                                 (recur
+                                   (inc i)
+                                   (conj! batch
+                                          (datom-row (.get found i))))
+                                 (loop [i     suffix-size,
+                                        batch batch]
+                                   (if (< i entity-size)
+                                     (recur
+                                       (inc i)
+                                       (conj! batch
+                                              (datom-row (.get entity i))))
+                                     batch)))))
+              batch-size   (count batch)]
           (when (> suffix-size entity-size)
             (throw
               (ex-info "EAV page contains more datoms than its last entity"
@@ -242,17 +246,17 @@
 
 (binding [*out* *err*]
   (let [[dir types-edn] *command-line-args*
-        kv-types     (when types-edn (edn/read-string types-edn))
-        all-kv-dbis  (read-kv-dbis dir)
-        conn         (volatile! (d/get-conn dir))
-        datom-count  (volatile! 0)
-        kv-count     (volatile! 0)]
+        kv-types        (when types-edn (edn/read-string types-edn))
+        all-kv-dbis     (read-kv-dbis dir)
+        conn            (volatile! (d/get-conn dir))
+        datom-count     (volatile! 0)
+        kv-count        (volatile! 0)]
     (try
-      (let [db           (d/db @conn)
-            source-count (d/count-datoms db nil nil nil)
-            opts         (d/opts @conn)
-            schema       (d/schema @conn)
-            kv-dbis      (user-kv-dbis all-kv-dbis schema opts)
+      (let [db              (d/db @conn)
+            source-count    (d/count-datoms db nil nil nil)
+            opts            (d/opts @conn)
+            schema          (d/schema @conn)
+            kv-dbis         (user-kv-dbis all-kv-dbis schema opts)
             kv-source-count (reduce + 0 (map :entries kv-dbis))]
         (d/datalog-index-cache-limit db 0)
         (with-open [out (DataOutputStream.
@@ -279,7 +283,8 @@
           (let [kv (d/open-kv dir)]
             (try
               (doseq [dbi kv-dbis]
-                (vswap! kv-count + (write-kv-dbi out kv dbi (get kv-types (:dbi dbi)))))
+                (vswap! kv-count + (write-kv-dbi out kv dbi
+                                                 (get kv-types (:dbi dbi)))))
               (when-not (= kv-source-count @kv-count)
                 (throw
                   (ex-info "Exported KV entry count does not match source"

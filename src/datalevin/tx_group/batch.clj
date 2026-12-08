@@ -10,22 +10,25 @@
 
   - callers do their own state-independent preparation, then publish one ready
     descriptor;
-  - the elected leader selects a bounded FIFO prefix, and only one batch executes
+  - the elected leader selects a bounded FIFO prefix, and only one batch
+    executes
     per environment until it joins;
   - native application can collect more ready members within the same caps;
     membership freezes before WAL dispatch, and later arrivals queue;
   - after its own result joins, the leader wakes a queued successor and returns;
   - request bodies and confirmations run on execution threads, never with
     submitting-caller binding affinity."
-  (:require [datalevin.tx-group.phase :as phase]
-            [datalevin.tx-group.batch.charge :as charge])
-  (:import [datalevin.utl PendingBudget PendingBudget$Usage]
-           [java.util.concurrent ConcurrentLinkedQueue TimeUnit]
-           [java.util.concurrent.atomic AtomicBoolean AtomicInteger AtomicLong
-            AtomicLongArray AtomicLongFieldUpdater]
-           [java.util.concurrent.locks Condition LockSupport ReentrantLock]
-           [java.util.function LongBinaryOperator]
-           [org.eclipse.collections.impl.list.mutable FastList]))
+  (:require
+   [datalevin.tx-group.phase :as phase]
+   [datalevin.tx-group.batch.charge :as charge])
+  (:import
+   [datalevin.utl PendingBudget PendingBudget$Usage]
+   [java.util.concurrent ConcurrentLinkedQueue TimeUnit]
+   [java.util.concurrent.atomic AtomicBoolean AtomicInteger AtomicLong
+    AtomicLongArray AtomicLongFieldUpdater]
+   [java.util.concurrent.locks Condition LockSupport ReentrantLock]
+   [java.util.function LongBinaryOperator]
+   [org.eclipse.collections.impl.list.mutable FastList]))
 
 (def ^:private ^LongBinaryOperator max-long
   "Joined-prefix advance is monotonic and allocates nothing per batch."
@@ -68,7 +71,8 @@
   (not (zero? (bit-and (.get ^AtomicInteger (.flags descriptor)) bit))))
 
 (defn- claim-flag!
-  "Set one monotonic lifecycle bit, preserving concurrent updates to other bits."
+  "Set one monotonic lifecycle bit, preserving concurrent updates to other
+  bits."
   [^Descriptor descriptor ^long bit]
   (let [^AtomicInteger flags (.flags descriptor)]
     (loop []
@@ -132,7 +136,8 @@
                     ^ConcurrentLinkedQueue ready
                     ^AtomicInteger queued
                     ;; Maintained with the queue under coordination. A bounded
-                    ;; prefix need not visit an unbounded tail without deadlines.
+                    ;; prefix need not visit an unbounded tail without
+                    ;; deadlines.
                     ^AtomicInteger queued-deadlines
                     ^AtomicBoolean active
                     ^AtomicBoolean serving
@@ -195,7 +200,8 @@
 
 (defn cancellation-error
   "Construct a clean pre-dispatch cancellation so its batch is rejected and the
-  slot released without fencing the runtime. An unexpected executor or coordinator
+  slot released without fencing the runtime. An unexpected executor or
+  coordinator
   failure is not tagged and still fences."
   ^Throwable [cause]
   (let [cause (if (= :not-committed (:outcome (ex-data cause)))
@@ -221,7 +227,8 @@
   "Whether this failure is a clean pre-dispatch cancellation of its whole batch.
 
   Ordered preparation uses it to keep expiry, fencing and interruption
-  batch-level instead of turning an engine failure into one request's rejection."
+  batch-level instead of turning an engine failure into one request's
+  rejection."
   [^Throwable t]
   (pre-dispatch-cancel? t))
 
@@ -336,7 +343,8 @@
 
 (defn wal-bodies
   "WAL body references in request order; immutable after dispatch.
-  Allocate after final collection. Pre-dispatch observers may request the carrier
+  Allocate after final collection. Pre-dispatch observers may request the
+  carrier
   early; final preparation reuses it when the accepted count is unchanged."
   ^objects [^Batch batch]
   (when (nil? (.walBodies batch)) (refresh-wal-bodies! batch))
@@ -346,12 +354,14 @@
   "Sealed member count; mutable before dispatch.
 
   Native body execution lowers it to the number of write-bearing members;
-  conditional no-ops need no WAL body. The collector and both branches read it only after dispatch."
+  conditional no-ops need no WAL body. The collector and both branches read it
+  only after dispatch."
   ^long [^Batch batch]
   (.acceptedCount batch))
 
 (defn freeze-schedule!
-  "Fix the WAL schedule after collection. Overlap only when native work remains."
+  "Fix the WAL schedule after collection. Overlap only when native work
+  remains."
   ([batch accepted-weight] (freeze-schedule! batch accepted-weight true))
   ([batch accepted-weight native-work?]
    (freeze-schedule! batch accepted-weight native-work? false))
@@ -381,15 +391,17 @@
   Conditional no-ops have no WAL body but share the whole batch's outcome."
   [^Batch batch]
   (let [^FastList descriptors (.descriptors batch)
-        accepted (.acceptedCount batch)
-        total (.size descriptors)
-        ^objects previous (.walBodies batch)
-        ^objects bodies (if (and previous (== accepted (alength previous)))
-                          previous (object-array (int accepted)))]
+        accepted              (.acceptedCount batch)
+        total                 (.size descriptors)
+        ^objects previous     (.walBodies batch)
+        ^objects bodies       (if (and previous
+                                       (== accepted (alength previous)))
+                                previous (object-array (int accepted)))]
     (if (== accepted total)
       (dotimes [idx total]
         (aset bodies idx (:wal-body (data (.get descriptors idx)))))
-      (loop [idx 0 out 0]
+      (loop [idx 0
+             out 0]
         (if (< idx total)
           (let [body (:wal-body (data (.get descriptors idx)))]
             (if (nil? body)
@@ -398,7 +410,9 @@
                   (recur (inc idx) (inc out)))))
           (when-not (== out accepted)
             (throw (IllegalStateException.
-                     "Accepted WAL body count does not match the accepted members"))))))
+                     (clojure.core/str
+                       "Accepted WAL body count does not match the accepted "
+                       "members")))))))
     (.setWalBodies batch bodies)
     batch))
 
@@ -412,7 +426,8 @@
   Collection maintains this cutoff; dispatch and commit need no member scan."
   [^Batch batch]
   (let [cutoff (.cutoffNanos batch)]
-    (and (pos? cutoff) (<= cutoff (System/nanoTime)))))
+    (and (pos? cutoff)
+         (<= cutoff (System/nanoTime)))))
 
 (defn batch-schedule
   "The schedule fixed for this sealed batch: `:inline` or `:parallel`."
@@ -461,7 +476,7 @@
   "Notify registered progress waiters while holding collector coordination."
   [^Collector collector]
   (let [^AtomicLongArray waiters (.waiters collector)
-        n (+ (.get waiters 0) (.get waiters 1))]
+        n                        (+ (.get waiters 0) (.get waiters 1))]
     (when (pos? n)
       (if (= n 1)
         (.signal ^Condition (.progress collector))
@@ -543,8 +558,8 @@
   steal it or release its resources. Each wait rechecks, so a missed
   notification cannot hang close."
   [^Collector collector ^long timeout-ms]
-  (let [deadline (+ (System/nanoTime) (* 1000000 timeout-ms))
-        ^ReentrantLock lock (.lock collector)
+  (let [deadline                 (+ (System/nanoTime) (* 1000000 timeout-ms))
+        ^ReentrantLock lock      (.lock collector)
         ^AtomicLongArray waiters (.waiters collector)]
     (.lock lock)
     (try
@@ -602,8 +617,9 @@
   Reservations still delivering an earlier result may also be counted. Never
   use this estimate to select members or to wait for a particular caller."
   [^Batch batch]
-  (let [^Collector collector (.collector batch)
-        ^PendingBudget$Usage usage (.snapshot ^PendingBudget (.budget collector))]
+  (let [^Collector collector       (.collector batch)
+        ^PendingBudget$Usage usage (.snapshot ^PendingBudget
+                                              (.budget collector))]
     (> (.requests usage)
        (+ (batch-count batch) (.get ^AtomicInteger (.queued collector))))))
 
@@ -643,7 +659,9 @@
     (let [durable? (= :durable status)]
       (ex-info (if durable?
                  "WAL durability confirmed but local completion failed"
-                 "WAL append policy-complete but local completion failed; durability unconfirmed")
+                 (clojure.core/str
+                   "WAL append policy-complete but local completion failed; "
+                   "durability unconfirmed"))
                {:error (if durable? :txlog/write-committed
                            :txlog/write-indeterminate)
                 :outcome (if durable? :committed :indeterminate)
@@ -675,7 +693,7 @@
   `mark-dispatched!`."
   [^Batch batch]
   (let [^Collector collector (.collector batch)
-        ^ReentrantLock lock (.lock collector)]
+        ^ReentrantLock lock  (.lock collector)]
     (.lock lock)
     (try
       (when-not (.get ^AtomicBoolean (.serving collector))
@@ -710,10 +728,11 @@
   still prepare."
   [^Batch batch]
   (let [^Collector collector (.collector batch)
-        cutoff (long (.cutoffNanos batch))]
+        cutoff               (long (.cutoffNanos batch))]
     (when-not (.get ^AtomicBoolean (.serving collector))
       (throw (cancellation-error (fenced-error collector))))
-    (when (and (pos? cutoff) (> (System/nanoTime) cutoff))
+    (when (and (pos? cutoff)
+               (> (System/nanoTime) cutoff))
       (throw (cancellation-error (expired-error "ordered preparation" cutoff))))
     (when (.isInterrupted (Thread/currentThread))
       (throw (cancellation-error (interrupted-error))))
@@ -729,7 +748,7 @@
   Planned prepaid allocations never re-enter this path; dynamic RMW storage
   and unplanned growth do. A fully prepaid blind request rejects any growth."
   ^long [^Descriptor descriptor ^long extra]
-  (let [allowance (long (.allowance descriptor))
+  (let [allowance                       (long (.allowance descriptor))
         ^AtomicLongFieldUpdater charged descriptor-charge-updater]
     (loop []
       (let [current (.get charged descriptor)]
@@ -738,7 +757,8 @@
                                 {:error :txlog/pending-budget-exceeded
                                  :outcome :not-committed
                                  :retryable? false
-                                 :reason (if (.op descriptor) :rmw-allowance :blind-growth)
+                                 :reason (if (.op descriptor) :rmw-allowance
+                                           :blind-growth)
                                  :phase :preparation
                                  :limit-bytes allowance
                                  :charged-bytes current
@@ -762,18 +782,21 @@
 (defn create
   "Create one additive collector for a new-protocol environment.
 
-  `executor` receives the selected batch and returns one value per final member in
+  `executor` receives the selected batch and returns one value per final member
+  in
   batch order. Any preparation failure aborts the whole batch. The
   executor owns ordered state-dependent work, branch dispatch, join and local
   publication; this collector owns admission, sealing, activation, result
   delivery and cleanup."
   ([executor] (create executor nil))
   ([executor opts]
-   (let [{:keys [limits preparation-timeout-ms collection-delay-nanos check-prepared! on-failure!]} opts
-         limits (or limits (charge/resolve-limits nil))
+   (let [{:keys [limits preparation-timeout-ms collection-delay-nanos
+                 check-prepared! on-failure!]}
+         opts
+         limits   (or limits (charge/resolve-limits nil))
          ;; A selecting leader must not barge ahead of publishers already
          ;; waiting to enqueue their prepared requests.
-         lock (ReentrantLock. true)
+         lock     (ReentrantLock. true)
          progress (.newCondition lock)]
      (->Collector lock progress (ConcurrentLinkedQueue.) (AtomicInteger. 0)
                   (AtomicInteger. 0)
@@ -783,7 +806,8 @@
                                   (long (:max-requests limits)))
                   (long (:max-requests limits)) (long (:batch-limit limits))
 (long (:batch-max-bytes limits)) (long (:shared-reserved limits))
-                   (long (or preparation-timeout-ms default-preparation-timeout-ms))
+                   (long (or preparation-timeout-ms
+                             default-preparation-timeout-ms))
                    (long (or collection-delay-nanos 0))
                    (long (:rmw-allowance-bytes limits))
                    (AtomicLong. 0) (AtomicLong. 0) executor check-prepared!
@@ -858,7 +882,8 @@
             (when (flag? descriptor batch-done-bit)
               (release-reservation! collector descriptor))
             (do
-              (when (.remove ^ConcurrentLinkedQueue (.ready collector) descriptor)
+              (when (.remove ^ConcurrentLinkedQueue (.ready collector)
+                             descriptor)
                 (queued-removed! collector descriptor))
               (release-reservation! collector descriptor)))
           (finally (.unlock lock)))))))
@@ -869,11 +894,11 @@
   batch is executing and has not yet been dispatched to its branches."
   ^long [^Collector collector ^long own-deadline]
   (let [^Batch batch @(.active-batch collector)
-        cutoff (if (and batch
-                        (.get ^AtomicBoolean (.active collector))
-                        (not (.get ^AtomicBoolean (.dispatched? batch))))
-                 (.cutoffNanos batch)
-                 0)]
+        cutoff       (if (and batch
+                              (.get ^AtomicBoolean (.active collector))
+                              (not (.get ^AtomicBoolean (.dispatched? batch))))
+                       (.cutoffNanos batch)
+                       0)]
     (cond
       (zero? own-deadline) cutoff
       (zero? cutoff) own-deadline
@@ -908,7 +933,7 @@
   cutoff so the waiter can fail now. It never cancels or steals anything from
   the active owner."
   [^Collector collector ^long allowance ^long deadline-nanos]
-  (let [^ReentrantLock lock (.lock collector)
+  (let [^ReentrantLock lock      (.lock collector)
         ^AtomicLongArray waiters (.waiters collector)]
     (.lock lock)
     (try
@@ -927,7 +952,8 @@
             (observe-cutoff! collector)
             (throw (fenced-error collector))
 
-            (and (pos? deadline-nanos) (<= deadline-nanos (System/nanoTime)))
+            (and (pos? deadline-nanos)
+                 (<= deadline-nanos (System/nanoTime)))
             (throw (expired-error "admission" deadline-nanos))
 
             ;; Claim a release that arrived before this waiter parked.
@@ -935,7 +961,7 @@
             (admitted! collector allowance)
 
             :else
-            (let [bound (bound-deadline collector deadline-nanos)
+            (let [bound     (bound-deadline collector deadline-nanos)
                   remaining (if (zero? bound)
                               Long/MAX_VALUE
                               (- bound (System/nanoTime)))]
@@ -955,7 +981,8 @@
 
 (defn- expire-queued!
   "Caller holds coordination; the iterator still owns this queue entry."
-  [^Collector collector ^java.util.Iterator it ^Descriptor descriptor ^long deadline]
+  [^Collector collector ^java.util.Iterator it ^Descriptor descriptor ^long
+   deadline]
   (.remove it)
   (queued-removed! collector descriptor)
   (deliver! descriptor [false (expired-error "collection" deadline)])
@@ -972,45 +999,57 @@
              (volatile! nil) collector taken taken false)))
 
 (defn- take-prefix!
-  "Gather the bounded FIFO prefix and its cutoff while expiring queued deadlines.
+  "Gather the bounded FIFO prefix and its cutoff while expiring queued
+  deadlines.
   Stop at a boundary once no unvisited queue entries have deadlines.
   Keep ownership with callers until all sealed storage has been allocated. An
   expired elected owner returns its rejection without executing a successor."
   ^Batch [^Collector collector ^Descriptor own]
   (let [^ConcurrentLinkedQueue queue (.ready collector)
-        limit (.batch-limit collector)
-        cap (.batch-max-bytes collector)
-        descriptors (FastList. (int (min limit (.get ^AtomicInteger (.queued collector)))))
-        now (System/nanoTime)
-        ^java.util.Iterator it (.iterator queue)]
-    (loop [bytes (long 0) cutoff (long 0) blocked? false
-           remaining-deadlines (long (.get ^AtomicInteger (.queued-deadlines collector)))]
-      (if (and (or (and (not blocked?) (< (.size descriptors) limit) (< bytes cap))
+        limit                        (.batch-limit collector)
+        cap                          (.batch-max-bytes collector)
+        descriptors
+        (FastList. (int (min limit (.get ^AtomicInteger (.queued collector)))))
+        now                          (System/nanoTime)
+        ^java.util.Iterator it       (.iterator queue)]
+    (loop [bytes               (long 0)
+           cutoff              (long 0)
+           blocked?            false
+           remaining-deadlines (long (.get ^AtomicInteger
+                                           (.queued-deadlines collector)))]
+      (if (and (or (and (not blocked?)
+                        (< (.size descriptors) limit)
+                        (< bytes cap))
                    (pos? remaining-deadlines))
                (.hasNext it))
         (let [^Descriptor descriptor (.next it)
-              deadline (.deadline-nanos descriptor)
-              remaining-deadlines (if (pos? deadline)
-                                   (dec remaining-deadlines) remaining-deadlines)]
+              deadline               (.deadline-nanos descriptor)
+              remaining-deadlines    (if (pos? deadline)
+                                      (dec remaining-deadlines)
+                                       remaining-deadlines)]
           (cond
-            (and (pos? deadline) (<= deadline now))
+            (and (pos? deadline)
+                 (<= deadline now))
             (do (expire-queued! collector it descriptor deadline)
                 (recur bytes cutoff blocked? remaining-deadlines))
 
             (or blocked? (>= (.size descriptors) limit)
-                (and (pos? (.size descriptors)) (:isolated? (.context descriptor)))
+                (and (pos? (.size descriptors))
+                     (:isolated? (.context descriptor)))
                 (> (+ bytes (.allowance descriptor)) cap))
             (recur bytes cutoff true remaining-deadlines)
 
             :else
             (do (.add descriptors descriptor)
                 (recur (+ bytes (.allowance descriptor))
-                       (if (and (pos? deadline) (or (zero? cutoff) (< deadline cutoff)))
+                       (if (and (pos? deadline)
+                                (or (zero? cutoff) (< deadline cutoff)))
                          deadline cutoff)
                        (boolean (:isolated? (.context descriptor)))
                        remaining-deadlines))))
         (let [taken (.size descriptors)]
-          (when (and (pos? taken) (nil? @(.result own)))
+          (when (and (pos? taken)
+                     (nil? @(.result own)))
             (let [batch (sealed-batch collector descriptors bytes cutoff)]
               (try
                 (dotimes [_ taken]
@@ -1036,33 +1075,38 @@
   cover the whole growing batch, including every newly selected member. Once
   full, leave tail expiry to queued callers and the next batch's sealing."
   [^Batch batch]
-  (let [^Collector collector (.collector batch)
-        ^ReentrantLock lock (.lock collector)
-        ^FastList descriptors (.descriptors batch)
+  (let [^Collector collector         (.collector batch)
+        ^ReentrantLock lock          (.lock collector)
+        ^FastList descriptors        (.descriptors batch)
         ^ConcurrentLinkedQueue queue (.ready collector)]
     (.lock lock)
     (try
       (when (dispatched? batch)
         (throw (IllegalStateException. "Cannot collect after WAL dispatch")))
       (check-preparation! batch)
-      (let [before (.size descriptors)
-            limit (.batch-limit collector)
-            cap (.batch-max-bytes collector)
-            now (System/nanoTime)
+      (let [before                 (.size descriptors)
+            limit                  (.batch-limit collector)
+            cap                    (.batch-max-bytes collector)
+            now                    (System/nanoTime)
             ^java.util.Iterator it (.iterator queue)]
         (loop [blocked? (:isolated? (.context ^Descriptor (.get descriptors 0)))
-               remaining-deadlines (long (.get ^AtomicInteger (.queued-deadlines collector)))]
+               remaining-deadlines
+               (long (.get ^AtomicInteger
+                           (.queued-deadlines collector)))]
           (when (and (< (.size descriptors) limit)
-                     (or (and (not blocked?) (< (.reservedBytes batch) cap))
+                     (or (and (not blocked?)
+                              (< (.reservedBytes batch) cap))
                          (pos? remaining-deadlines))
                      (.hasNext it))
-            (let [^Descriptor d (.next it)
-                  deadline (.deadline-nanos d)
+            (let [^Descriptor d       (.next it)
+                  deadline            (.deadline-nanos d)
                   remaining-deadlines (if (pos? deadline)
-                                       (dec remaining-deadlines) remaining-deadlines)
-                  next-bytes (+ (.reservedBytes batch) (.allowance d))]
+                                       (dec remaining-deadlines)
+                                        remaining-deadlines)
+                  next-bytes          (+ (.reservedBytes batch) (.allowance d))]
               (cond
-                (and (pos? deadline) (<= deadline now))
+                (and (pos? deadline)
+                     (<= deadline now))
                 (do (expire-queued! collector it d deadline)
                     (recur blocked? remaining-deadlines))
 
@@ -1071,16 +1115,19 @@
 
                 :else
                 (do
-                  ;; Grow storage before transferring this descriptor's ownership.
+                  ;; Grow storage before transferring this descriptor's
+                  ;; ownership.
                   (.add descriptors d)
                   (claim-flag! d selected-bit)
                   (.remove it)
                   (queued-removed! collector d)
                   (.setReservedBytes batch next-bytes)
                   (let [current (.cutoffNanos batch)]
-                    (when (and (pos? deadline) (or (zero? current) (< deadline current)))
+                    (when (and (pos? deadline)
+                               (or (zero? current) (< deadline current)))
                       (.setCutoffNanos batch deadline)
-                      (when (pos? (.get ^AtomicLongArray (.waiters collector) 0))
+                      (when (pos? (.get ^AtomicLongArray (.waiters collector)
+                                        0))
                         (signal-progress-under-lock! collector))))
                   (recur false remaining-deadlines))))))
         (- (.size descriptors) before))
@@ -1100,14 +1147,16 @@
       (finally (.unlock lock)))))
 
 (defn- reset-active-batch!
-  "Unconditionally clear the active batch slot. Callers hold the collector lock."
+  "Unconditionally clear the active batch slot. Callers hold the collector
+  lock."
   [^Collector collector]
   (vreset! ^clojure.lang.IDeref (.active-batch collector) nil))
 
 (defn- wake-successor!
   "Wake the queue head to claim a free slot. Caller holds coordination."
   [^Collector collector]
-  (when-let [^Descriptor descriptor (.peek ^ConcurrentLinkedQueue (.ready collector))]
+  (when-let [^Descriptor descriptor (.peek ^ConcurrentLinkedQueue
+                                           (.ready collector))]
     (notify-descriptor! descriptor)))
 
 (defn- release-slot-under-lock!
@@ -1134,7 +1183,8 @@
       (if (.get ^AtomicBoolean (.serving collector))
         (let [_ (when (pos? (long (.get ^AtomicInteger (.queued collector))))
                   (phase/phase! :selection-start nil))
-              batch (take-prefix! collector own)]
+              batch
+              (take-prefix! collector own)]
           (when (nil? batch)
             (release-slot-under-lock! collector))
           batch)
@@ -1159,18 +1209,22 @@
   [^Collector collector ^Descriptor descriptor]
   ;; An active owner or an earlier queue member will deliver our result or wake
   ;; us as successor. The concurrent queue permits this fast check; election
-  ;; still rechecks under coordination. The park predicate is checked again after
+  ;; still rechecks under coordination. The park predicate is checked again
+  ;; after
   ;; any lock wait, which could consume a thread-level unpark permit.
   (when (and (not (.get ^AtomicBoolean (.active collector)))
-             (identical? descriptor (.peek ^ConcurrentLinkedQueue (.ready collector))))
+             (identical? descriptor (.peek ^ConcurrentLinkedQueue
+                                           (.ready collector))))
     (let [^ReentrantLock lock (.lock collector)]
       (.lock lock)
       (try
         (when (and (nil? @(.result descriptor))
                    (.get ^AtomicBoolean (.serving collector))
                    (identical? descriptor
-                               (.peek ^ConcurrentLinkedQueue (.ready collector)))
-                   (.compareAndSet ^AtomicBoolean (.active collector) false true))
+                               (.peek ^ConcurrentLinkedQueue
+                                      (.ready collector)))
+                   (.compareAndSet ^AtomicBoolean (.active collector) false
+                                   true))
           true)
         (finally (.unlock lock))))))
 
@@ -1205,16 +1259,17 @@
   cannot publish success. Returns true when it fenced."
   [^Collector collector]
   (let [^Batch batch @(.active-batch collector)
-        now (System/nanoTime)]
+        now          (System/nanoTime)]
     (if (and batch
              (not (.get ^AtomicBoolean (.dispatched? batch)))
-             (let [c (.cutoffNanos batch)] (and (pos? c) (<= c now))))
+             (let [c (.cutoffNanos batch)] (and (pos? c)
+                                                (<= c now))))
       (let [^ReentrantLock lock (.lock collector)]
         (.lock lock)
         (try
           (let [current @(.active-batch collector)
-                c (when (identical? current batch) (.cutoffNanos batch))
-                now (System/nanoTime)]
+                c       (when (identical? current batch) (.cutoffNanos batch))
+                now     (System/nanoTime)]
             (if (and (identical? current batch)
                      (.get ^AtomicBoolean (.active collector))
                      (not (.get ^AtomicBoolean (.dispatched? batch)))
@@ -1234,15 +1289,16 @@
   "Publish the prefix and results while holding collector coordination."
   [^Batch batch values]
   (let [^Collector collector (.collector batch)
-        descriptors ^FastList (.descriptors batch)]
+        descriptors          ^FastList (.descriptors batch)]
     ;; P is an absolute joined prefix, not a running sum of group lengths.
     (.accumulateAndGet ^AtomicLong (.published collector)
                        (.get ^AtomicLong (.lsn batch))
                        max-long)
     (dotimes [idx (.size descriptors)]
       (let [^Descriptor descriptor (.get descriptors idx)
-            value [true (aget ^objects values idx)]]
-        (if (and (first value) (:confirm! (.context descriptor)))
+            value                  [true (aget ^objects values idx)]]
+        (if (and (first value)
+                 (:confirm! (.context descriptor)))
           ;; Both branches have finished using the prepared data. Reuse this
           ;; already charged slot for a confirmation's result; leave the caller
           ;; parked until confirmation finishes after execution handoff.
@@ -1260,7 +1316,7 @@
     (let [^Descriptor descriptor (batch-at batch idx)]
       (when (nil? @(.result descriptor))
         (when-let [confirm! (:confirm! (.context descriptor))]
-          (let [value @(.data descriptor)
+          (let [value   @(.data descriptor)
                 outcome (try
                           (confirm! (.context descriptor) (second value))
                           value
@@ -1295,7 +1351,7 @@
   ;; here must preserve the WAL result just like an execution failure.
   (phase/phase! :joint-publication batch)
   (let [^Collector collector (.collector batch)
-        ^ReentrantLock lock (.lock collector)]
+        ^ReentrantLock lock  (.lock collector)]
     (.lock lock)
     (try
       (if-let [failure @(.failure collector)]
@@ -1321,7 +1377,7 @@
   recording belong to this collector."
   [^Batch batch]
   (let [^Collector collector (.collector batch)
-        descriptors ^FastList (.descriptors batch)]
+        descriptors          ^FastList (.descriptors batch)]
     (phase/phase! :ordered-work batch)
     (when (expired? batch)
       (throw (cancellation-error
@@ -1338,7 +1394,8 @@
       (when-not (= (batch-count batch) (alength ^objects values))
         (throw (ex-info "Batch executor returned the wrong number of values"
                         {:error :txlog/batch-executor-mismatch
-                         :expected (batch-count batch) :actual (alength ^objects values)})))
+                         :expected (batch-count batch)
+                         :actual (alength ^objects values)})))
       (join-or-reject! batch values))))
 
 (defn- fail-batch!
@@ -1393,7 +1450,8 @@
 (defn- release-batch-charges!
   "Drop the batch's ownership of every sealed member's retained reservation.
 
-  The batch owns a sealed request's reservation until both branches stop, but the
+  The batch owns a sealed request's reservation until both branches stop, but
+  the
   reservation stays charged until the caller has also delivered the result, so a
   paused caller cannot refund storage it still retains. Each descriptor's
   `batch-done?` CAS keeps this path idempotent for the partial-selection failure
@@ -1423,7 +1481,8 @@
       (fail-batch! batch t))
     (finally
       ;; Successful publication already retired under the same lock. Failures
-      ;; before or during publication still need cleanup after both branches stop.
+      ;; before or during publication still need cleanup after both branches
+      ;; stop.
       (when-not (.retired batch)
         (let [^ReentrantLock lock (.lock collector)]
           (.lock lock)
@@ -1456,7 +1515,8 @@
       (throw ^Throwable (nth slot 1)))))
 
 (defn- unlink!
-  "Remove one descriptor from the ready queue, so an expired caller does not wait
+  "Remove one descriptor from the ready queue, so an expired caller does not
+  wait
   for a batch that may never select it."
   [^Collector collector ^Descriptor descriptor]
   (let [^ReentrantLock lock (.lock collector)]
@@ -1482,7 +1542,8 @@
   (when (and (nil? @(.result descriptor))
              (or (.get ^AtomicBoolean (.active collector))
                  (not (identical? descriptor
-                                  (.peek ^ConcurrentLinkedQueue (.ready collector))))))
+                                  (.peek ^ConcurrentLinkedQueue
+                                         (.ready collector))))))
     (if (zero? nanos)
       (LockSupport/park descriptor)
       (LockSupport/parkNanos descriptor nanos))))
@@ -1496,23 +1557,26 @@
     (try
       (if (zero? deadline)
         (park-for-progress! collector descriptor 0)
-        (let [bound (bound-deadline collector deadline)
+        (let [bound     (bound-deadline collector deadline)
               remaining (- bound (System/nanoTime))]
           (if (pos? remaining)
-            ;; Completion and handoff unpark this caller. Poll only to discover a
+            ;; Completion and handoff unpark this caller. Poll only to discover
+            ;; a
             ;; preparation cutoff published after it parked; waking every 100 us
             ;; burned CPU throughout WAL I/O.
             (park-for-progress! collector descriptor (min remaining 1000000))
             (do (observe-cutoff! collector)
                 ;; Removal and selection share coordination. If selection won,
                 ;; only the batch may decide this request's outcome.
-                (when (and (nil? @result) (unlink! collector descriptor))
+                (when (and (nil? @result)
+                           (unlink! collector descriptor))
                   (deliver! descriptor
                             [false (expired-error "execution" deadline)]))
                 (park-for-progress! collector descriptor 0)))))
       (finally
         ;; park returns on interruption without clearing it. Clear and remember
-        ;; it before this waiter can take leadership; restore it on submit return.
+        ;; it before this waiter can take leadership; restore it on submit
+        ;; return.
         (when (Thread/interrupted)
           (vreset! interrupted? true))))))
 
@@ -1525,7 +1589,7 @@
   still merely queued, it is definitively rejected; a selected request keeps its
   execution deadline with its elected owner."
   [^Collector collector ^Descriptor descriptor ^long deadline-nanos]
-  (let [result (.result descriptor)
+  (let [result       (.result descriptor)
         interrupted? (volatile! false)]
     (try
       (loop []
@@ -1548,7 +1612,8 @@
         (when @interrupted? (.interrupt (Thread/currentThread)))))))
 
 (defn- publish-and-elect!
-  "Publish one ready descriptor and elect this caller when the environment is idle.
+  "Publish one ready descriptor and elect this caller when the environment is
+  idle.
 
   Publication and election are a single coordination step, so a terminal fence
   can neither strand an already published request nor let it activate a batch
@@ -1564,16 +1629,19 @@
       (when-not (.get ^AtomicBoolean (.serving collector))
         (throw (fenced-error collector)))
       (let [^ConcurrentLinkedQueue queue (.ready collector)
-            ^AtomicBoolean active (.active collector)]
-        (if (and seal-idle? (not (.get active)) (.isEmpty queue)
+            ^AtomicBoolean active        (.active collector)]
+        (if (and seal-idle?
+                 (not (.get active))
+                 (.isEmpty queue)
                  (zero? (.deadline-nanos descriptor))
                  (or (not (pos? (.collection-delay-nanos collector)))
                      (== 1 (.batch-limit collector)))
                  ;; Queue observers rely on the actual enqueue/selection seam.
                  (not (phase/observed?)))
           (let [descriptors (FastList. (int 1))
-                _ (.add descriptors descriptor)
-                batch (sealed-batch collector descriptors (.allowance descriptor) 0)]
+                _           (.add descriptors descriptor)
+                batch       (sealed-batch collector descriptors
+                                          (.allowance descriptor) 0)]
             ;; The carrier is complete before transferring ownership. Native
             ;; preparation can still grow it if another caller publishes.
             (claim-flag! descriptor selected-bit)
@@ -1597,14 +1665,16 @@
   A full batch, close or an explicit deadline ends collection early."
   [^Collector collector ^long deadline]
   (let [delay (.collection-delay-nanos collector)]
-    (when (and (pos? delay) (> (.batch-limit collector) 1))
+    (when (and (pos? delay)
+               (> (.batch-limit collector) 1))
       (let [cutoff (+ (System/nanoTime) delay)
             cutoff (if (pos? deadline) (min cutoff deadline) cutoff)]
         (loop []
           (let [remaining (- cutoff (System/nanoTime))]
             (when (and (pos? remaining)
                        (.get ^AtomicBoolean (.serving collector))
-                       (< (.get ^AtomicInteger (.queued collector)) (.batch-limit collector))
+                       (< (.get ^AtomicInteger (.queued collector))
+                          (.batch-limit collector))
                        (not (.isInterrupted (Thread/currentThread))))
               (LockSupport/parkNanos (min remaining 50000))
               (recur))))))))
@@ -1626,10 +1696,10 @@
   (let [;; A body-based request produces writes whose encoding this engine
         ;; cannot know before the body runs, so it reserves the configured
         ;; allowance up front. An explicit allowance stays authoritative.
-        allowance (long (or allowance
-                           (when op (.rmw-allowance collector))
-                           charge/request-control-bundle))
-        prep-timeout-ms (long (.preparation-timeout-ms collector))
+        allowance            (long (or allowance
+                                      (when op (.rmw-allowance collector))
+                                      charge/request-control-bundle))
+        prep-timeout-ms      (long (.preparation-timeout-ms collector))
         ;; Admission and caller preparation are bounded from submission even
         ;; when the caller supplies no `:timeout-ms`; an explicit request
         ;; timeout only tightens that bound.
@@ -1638,18 +1708,21 @@
                                  (min (long timeout-ms) prep-timeout-ms)
                                  (long timeout-ms))
                                prep-timeout-ms)
-        deadline (if (pos? effective-timeout-ms)
-                   (+ (System/nanoTime) (long (* 1000000 effective-timeout-ms))) 0)
-        batch-max-bytes (.batch-max-bytes collector)]
+        deadline
+        (if (pos? effective-timeout-ms)
+          (+ (System/nanoTime) (long (* 1000000 effective-timeout-ms)))
+          0)
+        batch-max-bytes      (.batch-max-bytes collector)]
     ;; Every admitted request must cover at least its own control bundle; an
     ;; allowance above the batch byte cap could never be selected. Both are
     ;; rejected before admission, encoding or body evaluation.
     (when (< allowance (long charge/request-control-bundle))
-      (throw (not-committed "Request allowance is below the minimum control bundle"
-                            {:error :txlog/pending-budget-exceeded
-                             :retryable? false
-                             :allowance allowance
-                             :min-allowance charge/request-control-bundle})))
+      (throw
+        (not-committed "Request allowance is below the minimum control bundle"
+                       {:error :txlog/pending-budget-exceeded
+                        :retryable? false
+                        :allowance allowance
+                        :min-allowance charge/request-control-bundle})))
     (when (> allowance batch-max-bytes)
       (throw (not-committed "Request allowance exceeds the batch byte cap"
                             {:error :txlog/pending-budget-exceeded
@@ -1661,7 +1734,8 @@
           (try
             (Descriptor. op (volatile! data) context allowance deadline
                          (if op charge/request-control-bundle allowance)
-                         (AtomicInteger. 0) (volatile! nil) (Thread/currentThread))
+                         (AtomicInteger. 0) (volatile! nil)
+                         (Thread/currentThread))
             (catch Throwable t
               (release-allowance! collector allowance)
               (throw t)))]
@@ -1690,7 +1764,8 @@
           (result! (.result descriptor))
           (await-result! collector descriptor deadline))
         (finally
-          ;; Sealed storage belongs to batch cleanup; unselected storage to caller.
+          ;; Sealed storage belongs to batch cleanup; unselected storage to
+          ;; caller.
           (release-descriptor! collector descriptor))))))
 
 (defn admitted-usage

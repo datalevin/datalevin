@@ -22,7 +22,8 @@
    [datalevin.txlog :as txlog]
    [datalevin.txlog.segment :as segment]
    [datalevin.util :as u :refer [raise]])
-  (:import [java.nio.file Files Paths NoSuchFileException]))
+  (:import
+   [java.nio.file Files Paths NoSuchFileException]))
 
 (defn- local-dir?
   [dir]
@@ -48,7 +49,8 @@
         watermarks    (txlog-watermarks db)
         txlog?        (:wal? watermarks)
         dir           (:dir watermarks)]
-    (when (and txlog? (local-dir? dir))
+    (when (and txlog?
+               (local-dir? dir))
       (let [info              (or (i/env-opts db) {})
             retention-bytes   (long (or (:wal-retention-bytes info)
                                         c/*wal-retention-bytes*))
@@ -76,7 +78,8 @@
                (some-> marker :txlog-record-offset long)
                :min-retained-fallback
                (long (or (:next-lsn watermarks) 0))})
-            has-records?      (boolean (some (comp pos? :record-count) segments))
+            has-records?      (boolean (some (comp pos? :record-count)
+                                             segments))
             {:keys [valid-marker applied-lsn]}
             (txlog/resolve-applied-lsn
               {:commit-marker?        (:commit-marker? watermarks)

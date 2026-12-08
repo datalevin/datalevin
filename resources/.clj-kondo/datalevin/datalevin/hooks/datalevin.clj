@@ -1,5 +1,6 @@
 (ns hooks.datalevin
-  (:require [clj-kondo.hooks-api :as api]))
+  (:require
+   [clj-kondo.hooks-api :as api]))
 
 (def ^:private extended-query-clauses
   #{:having :limit :offset :order-by :timeout})
@@ -25,7 +26,9 @@
 
 (defn- query-vector->map
   [query]
-  (loop [parsed {} key nil xs query]
+  (loop [parsed {}
+         key    nil
+         xs     query]
     (if-let [x (first xs)]
       (if (keyword? x)
         (recur parsed x (next xs))
@@ -83,10 +86,12 @@
 
     (vector? binding)
     (cond
-      (and (= 2 (count binding)) (= '... (second binding)))
+      (and (= 2 (count binding))
+           (= '... (second binding)))
       [(dummy-binding-value (first binding))]
 
-      (and (= 1 (count binding)) (sequential? (first binding)))
+      (and (= 1 (count binding))
+           (sequential? (first binding)))
       [(dummy-binding-value (first binding))]
 
       :else
@@ -169,10 +174,10 @@
 
 (defn- rewrite-q-like-call
   [node query-index]
-  (let [children    (:children node)
-        query-node  (nth children query-index nil)
-        inputs      (drop (inc query-index) children)
-        query-form  (some-> query-node api/sexpr normalize-query-form)]
+  (let [children   (:children node)
+        query-node (nth children query-index nil)
+        inputs     (drop (inc query-index) children)
+        query-form (some-> query-node api/sexpr normalize-query-form)]
     {:node
      (api/list-node
        (concat

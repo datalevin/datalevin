@@ -22,9 +22,10 @@
                            (mapv (fn [tx]
                                    (if (dd/datom? tx) tx (apply dd/datom tx)))
                                  tx-data))
-        response-meta (select-keys response [:db-info :new-attributes])]
+        response-meta    (select-keys response [:db-info :new-attributes])]
     (cond
-      (and (map? result) (contains? result :tx-data))
+      (and (map? result)
+           (contains? result :tx-data))
       (merge (update result :tx-data normalize-datoms) response-meta)
 
       (sequential? result)

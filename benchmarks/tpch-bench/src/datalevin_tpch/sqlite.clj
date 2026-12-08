@@ -38,7 +38,8 @@
 
 (defn- load-table!
   [^Connection conn data-dir table]
-  (let [{:keys [columns types]} (c/table-specs table)
+  (let [{:keys [columns types]}
+        (c/table-specs table)
         n            (count columns)
         placeholders (s/join "," (repeat n "?"))
         sql          (str "INSERT INTO " table " VALUES (" placeholders ")")
@@ -66,7 +67,8 @@
     :data-dir directory containing generated tables
     :path     database file (default \"jcch.sqlite.db\" for JCC-H)"
   [{:keys [path] :as opts}]
-  (let [{:keys [data-dir] :as config} (c/workload opts)
+  (let [{:keys [data-dir] :as config}
+        (c/workload opts)
         f (c/project-file (or path (c/sqlite-name config)))]
     (c/require-data! config)
     (when (.exists f)
@@ -115,14 +117,14 @@
   [{:keys [path queries out timeout]
     :or   {timeout 120} :as opts}]
   (let [config (c/workload opts)
-        out (or out (c/timing-file config "sqlite"))
-        f (c/project-file (or path (c/sqlite-name config)))]
+        out    (or out (c/timing-file config "sqlite"))
+        f      (c/project-file (or path (c/sqlite-name config)))]
     (when-not (.isFile f)
       (throw (ex-info "Benchmark database missing. Run :sqlite-db."
                       {:path (.getPath f) :workload (:workload config)})))
     (host/with-paused-media
       (with-open [conn (DriverManager/getConnection (db-url f))
-                w    (io/writer (c/project-file out))]
+                  w    (io/writer (c/project-file out))]
       (with-open [stmt (.createStatement conn)]
         (.execute stmt "PRAGMA journal_mode=WAL")
         (.execute stmt "PRAGMA mmap_size=1073741824")
@@ -134,16 +136,18 @@
         (try
           (d/write-csv w [["Query" "Rows" "Wall (ms)"]])
           (doseq [n (query-numbers queries)]
-            (let [sql   (c/query-sql config :sqlite n)
-                  stmt  (.createStatement conn)
-                  fut   (.submit pool
-                                 ^Callable
-                                 (fn []
-                                   (let [t0 (System/nanoTime)
-                                         rs (.executeQuery stmt sql)
-                                         rows (loop [k 0] (if (.next rs) (recur (inc k)) k))]
-                                     (.close rs)
-                                     [rows (/ (- (System/nanoTime) t0) 1.0e6)])))]
+            (let [sql  (c/query-sql config :sqlite n)
+                  stmt (.createStatement conn)
+                  fut  (.submit pool
+                                ^Callable
+                                (fn []
+                                  (let [t0   (System/nanoTime)
+                                        rs   (.executeQuery stmt sql)
+                                        rows (loop [k 0] (if (.next rs)
+                                                           (recur (inc k)) k))]
+                                    (.close rs)
+                                    [rows (/ (- (System/nanoTime) t0)
+                                             1.0e6)])))]
               (print (format "  q%-2d ... " n)) (flush)
               (try
                 (let [[rows ms] (.get fut timeout TimeUnit/SECONDS)]

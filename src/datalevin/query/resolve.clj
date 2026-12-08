@@ -16,7 +16,7 @@
    [clojure.string :as str]
    [datalevin.built-ins :as built-ins]
    [datalevin.db :as db]
-   [datalevin.inline :refer [update assoc]]
+   [datalevin.inline :as inl :refer [update assoc]]
    [datalevin.join :as j]
    [datalevin.parser :as dp]
    [datalevin.pipe :as p]
@@ -165,7 +165,8 @@
 
          (not (u/seqable? coll))
          (raise "Cannot bind value " coll " to collection " (dp/source binding)
-                {:error :query/binding, :value coll, :binding (dp/source binding)})
+                {:error :query/binding, :value coll,
+                 :binding (dp/source binding)})
 
          (empty? coll)
          (empty-rel binding deadline)
@@ -174,7 +175,8 @@
          (r/relation! {(get-in item-binding [:variable :symbol]) 0}
                       (r/vertical-tuples coll) deadline)
 
-         (and (instance? List coll) (instance? BindTuple item-binding))
+         (and (instance? List coll)
+              (instance? BindTuple item-binding))
          (if-let [projection (qtuple/tuple-binding-projection item-binding)]
            (tuple-list->rel binding coll projection deadline)
            (bind-collection-items item-binding coll deadline))
@@ -189,12 +191,14 @@
      (cond
        (not (u/seqable? coll))
        (raise "Cannot bind value " coll " to tuple " (dp/source binding)
-              {:error :query/binding, :value coll, :binding (dp/source binding)})
+              {:error :query/binding, :value coll,
+               :binding (dp/source binding)})
 
        (< (count coll) (count (:bindings binding)))
        (raise "Not enough elements in a collection " coll " to bind tuple "
               (dp/source binding)
-              {:error :query/binding, :value coll, :binding (dp/source binding)})
+              {:error :query/binding, :value coll,
+               :binding (dp/source binding)})
 
        :else
        (reduce #(j/hash-join %1 %2 deadline)
@@ -239,7 +243,8 @@
       (refresh-query-schemas context))))
 
 (defn dot-form [f]
-  (when (and (symbol? f) (str/starts-with? (name f) "."))
+  (when (and (symbol? f)
+             (str/starts-with? (name f) "."))
     f))
 
 (defn- dot-call
@@ -285,7 +290,7 @@
   "Prepare a call with known static argument positions. Constant LIKE matchers
   are resolved lazily, preserving errors for predicates that actually run."
   [f ^objects args dynamic-positions]
-  (let [n (alength args)
+  (let [n    (alength args)
         opts (when (= n 3) (aget args 2))]
     (if (and (or (identical? f built-ins/like)
                  (identical? f built-ins/not-like))
@@ -298,7 +303,7 @@
                           (char? (:escape opts)))))
              (string? (aget args 1)))
       (let [pattern (aget args 1)
-            not? (identical? f built-ins/not-like)
+            not?    (identical? f built-ins/not-like)
             matcher (delay (built-ins/like-matcher pattern opts not?))]
         (fn [^objects values] (@matcher (aget values 0))))
       (make-call f))))
@@ -328,7 +333,8 @@
 
 (defn- validate-server-safe-apply!
   [f args]
-  (when (and (server-safe-resolver?) (= 'apply f))
+  (when (and (server-safe-resolver?)
+             (= 'apply f))
     (let [target (first args)]
       (when-not (and (symbol? target)
                      (not= 'apply target)
@@ -430,7 +436,8 @@
            (into []
                  (keep-indexed
                    (fn [i tuple-arg]
-                     (when (and (some? tuple-arg) (not (fn? tuple-arg)))
+                     (when (and (some? tuple-arg)
+                                (not (fn? tuple-arg)))
                        [i tuple-arg])))
                  tuples-args)
            nested-bindings
@@ -472,7 +479,9 @@
         size         (.size tuples)
         initial-res  (FastList. size)
         deadline     timeout/*deadline*]
-    (loop [i 0, ^objects product-plan nil, ^List res initial-res]
+    (loop [i                     0,
+           ^objects product-plan nil,
+           ^List res             initial-res]
       (if (< i size)
         (let [tuple ^objects (.get tuples i)
               val   (tuple-fn tuple)]
@@ -483,7 +492,8 @@
                     needed
                     (r/relation! (:attrs projection) val deadline)
 
-                    (and projection (instance? java.util.List val))
+                    (and projection
+                         (instance? java.util.List val))
                     (tuple-list->rel binding val projection deadline)
 
                     :else
@@ -649,11 +659,13 @@
          domain-pattern :pattern
          owner          :entity
          value          :value
-         owner-rel      :entity-rel} domain
+         owner-rel      :entity-rel}
+        domain
         {consumer-source :source
          consumer-pattern :pattern
          entity            :entity
-         entity-values     :entity-values} consumer
+         entity-values     :entity-values}
+        consumer
         owner-rel      (r/project-distinct owner-rel [owner])
         domain-context (binding [qu/*implicit-source* domain-source]
                          (resolve-clause (assoc context :rels [owner-rel])
@@ -716,7 +728,8 @@
                       (contiguous-entity-presence-clauses
                         context expansion pending producer-idx))]
       (when (seq presence)
-        (let [{:keys [source pattern]} expansion
+        (let [{:keys [source pattern]}
+              expansion
               pattern      (resolve-pattern-lookup-refs source pattern)
               producer-rel (lookup-pattern context source pattern)
               isolated     (binding [qu/*implicit-source* source]
@@ -773,7 +786,8 @@
                    (fn [i clause]
                      (when (clause-bindings-ready? bound clause) i))))
                pending)
-             selected          (when (and selector (seq ready))
+             selected          (when (and selector
+                                          (seq ready))
                                  (selector context pending ready))
              idx               (if (some #{selected} ready)
                                  selected
@@ -869,9 +883,9 @@
      '[or *]
      (let [[_ & branches] clause
 
-           _ (check-free-same (bound-vars context) branches clause)
+           _              (check-free-same (bound-vars context) branches clause)
 
-           contexts (map #(resolve-clause context %) branches)]
+           contexts       (map #(resolve-clause context %) branches)]
        (assoc (first contexts) :rels
               [(transduce
                  (map #(-> (reduce j/hash-join (:rels %))
@@ -880,7 +894,8 @@
                  contexts)]))
 
      '[or-join [[*] *] *]
-     (let [[_ [req-vars & vars] & branches] clause
+     (let [[_ [req-vars & vars] & branches]
+           clause
 
            req-vars (into #{} (filter shape/binding-var?)
                           req-vars)
@@ -924,7 +939,8 @@
      '[not-join [*] *]
      (let [[_ vars & clauses] clause
            vars               (into []
-                                    (comp (filter shape/binding-var?) (distinct))
+                                    (comp (filter shape/binding-var?)
+                                          (distinct))
                                     vars)
            var-set            (set vars)
            bound              (bound-vars context)
@@ -935,7 +951,8 @@
            neg-rel            (or (witness/resolve-existence
                                     context outer-rel vars clauses -call-fn)
                                   (witness/resolve-ordered-witness
-                                    context outer-rel vars clauses resolve-clause filter-by-pred)
+                                    context outer-rel vars clauses
+                                    resolve-clause filter-by-pred)
                                   (resolve-not-join-prefix
                                     context1 outer-rel vars clauses)
                                   (resolve-not-join-negation
@@ -949,7 +966,7 @@
      (let [source   qu/*implicit-source*
            pattern' (resolve-pattern-lookup-refs source clause)]
        (if-let [filtered-context
-                (when (satisfies? db/ITuples source)
+                (when (inl/implements-protocol? db/ITuples source)
                   (filter-bound-entity-presence context source pattern'))]
          filtered-context
          (let [relation (lookup-pattern context source pattern')]
@@ -968,7 +985,8 @@
                 (FastList.))])
       (if (qu/rule? context clause)
         (if (shape/source? (first clause))
-          (binding [qu/*implicit-source* (get (:sources context) (first clause))]
+          (binding [qu/*implicit-source* (get (:sources context)
+                                              (first clause))]
             (resolve-clause context (next clause)))
           (update context :rels collapse-rels (solve-rule context clause)))
         (-resolve-clause context clause)))))

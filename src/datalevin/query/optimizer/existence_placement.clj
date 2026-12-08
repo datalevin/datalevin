@@ -61,8 +61,10 @@
 (defn- sampled-props
   [database attr]
   (let [props (get (db/-schema database) attr)]
-    (when-not (and props (not (:db/noindex props))
-                   (#{:db.type/long :db.type/ref :db.type/boolean :db.type/string
+    (when-not (and props
+                   (not (:db/noindex props))
+                   (#{:db.type/long :db.type/ref :db.type/boolean
+                      :db.type/string
                       :db.type/instant :db.type/double :db.type/float}
                      (:db/valueType props)))
       (unsupported! :unsupported-attribute))
@@ -72,9 +74,11 @@
   "Controlled cursors admit each row before decoding. Giant/custom values and
   oversized fanout abandon the estimate and unwind the native reader."
   [database attr values entity? budget]
-  (let [schema (db/-schema database) props (sampled-props database attr)
+  (let [schema (db/-schema database)
+        props  (sampled-props database attr)
 
-        _ (when (some #(and (string? %) (> (count %) 128)) values) (unsupported!))
+        _      (when (some #(and (string? %) (> (count %) 128)) values)
+                 (unsupported!))
 
         keys   (FastList.
                  ^Collection (mapv #(object-array [%]) (distinct values)))
@@ -108,7 +112,8 @@
 (defn- lookup
   [database rel entity attr value budget]
   (let [_           (sampled-props database attr)
-        attrs       (:attrs rel) tuples ^List (:tuples rel)
+        attrs       (:attrs rel)
+        tuples      ^List (:tuples rel)
         entity?     (contains? attrs entity)
         key         (if entity? entity value)
         _           (when-not (contains? attrs key)
@@ -119,7 +124,8 @@
         n
         (long (if entity?
                 (.size tuples)
-                (loop [n 0 total 0]
+                (loop [n     0
+                       total 0]
                   (if (< n (.size tuples))
                     (let [cnt (long (i/av-size
                                       (:store database) attr (nth keys n)))]
@@ -189,7 +195,8 @@
 
 (defn- filter-existence
   [database outer clause budget]
-  (let [[head vars & clauses] clause
+  (let [[head vars & clauses]
+        clause
 
         _        (when-not (= head 'not-join) (unsupported!))
         semi?    (and (= 1 (count clauses))
@@ -236,7 +243,8 @@
         (fn [{:keys [rel work input]} [attr opts]]
           (let [entity     (nth (names (:cols previous)) (:index physical))
                 v          (some
-                             #(when (and (set? %) (contains? % attr))
+                             #(when (and (set? %)
+                                         (contains? % attr))
                                 (some
                                   (fn [x] (when (symbol? x) x))
                                   %))
@@ -277,13 +285,14 @@
                                       found))]
         {:rel  (r/relation! {entity 0} (bounded rows))
          :rows (.size rows)})
-      (let [props (get (db/-schema database) attr)
-            _     (when-not (#{:db.type/long :db.type/ref :db.type/boolean
-                               :db.type/instant :db.type/double :db.type/float}
-                              (:db/valueType props))
-                    (unsupported! :unsupported-initialization))
+      (let [props  (get (db/-schema database) attr)
+            _      (when-not (#{:db.type/long :db.type/ref :db.type/boolean
+                                :db.type/instant :db.type/double :db.type/float}
+                               (:db/valueType props))
+                     (unsupported! :unsupported-initialization))
 
-            _ (charge! budget (min (long *sample-size*) (long (:mcount physical))))
+            _      (charge! budget (min (long *sample-size*)
+                                        (long (:mcount physical))))
 
             tuples (binding [c/init-exec-size-threshold *sample-size*]
                      (plan/step-sample
@@ -342,10 +351,10 @@
                           state
                           (reduce
                             (fn [{:keys [rel rows work previous]} s]
-                              (let [n (.size ^List (:tuples rel))
+                              (let [n      (.size ^List (:tuples rel))
 
-                                    _ (when (zero? n)
-                                        (unsupported! :empty-prefix))
+                                    _      (when (zero? n)
+                                             (unsupported! :empty-prefix))
 
                                     result (step database rel previous s budget)
                                     input  (long (or (:input result) n))
@@ -375,11 +384,12 @@
               alternatives
               (mapv
                 (fn [site]
-                  (let [{:keys [rel rows work]} (snapshots site)
-                        n                       (.size ^List (:tuples rel))
+                  (let [{:keys [rel rows work]}
+                        (snapshots site)
+                        n          (.size ^List (:tuples rel))
 
-                        _ (when (< n 24)
-                            (unsupported! :thin-sample))
+                        _          (when (< n 24)
+                                     (unsupported! :thin-sample))
 
                         result     (filters database rel clauses budget)
                         survivors  (.size ^List (:tuples (:rel result)))
@@ -399,7 +409,7 @@
                                         check-cost
                                         (* yield suffix))}))
                 sites)
-              chosen (choose-placement alternatives)]
+              chosen     (choose-placement alternatives)]
           {:site         (:site chosen)
            :strategy     :cost
            :alternatives alternatives

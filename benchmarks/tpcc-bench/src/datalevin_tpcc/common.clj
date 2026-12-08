@@ -51,8 +51,10 @@
     (nth customers (quot (dec (count customers)) 2))))
 
 (defn new-order-line-result
-  "Materialize each line's retrieved stock quantity, item fields and brand flag."
-  [number item supply quantity item-name stock-quantity price item-data stock-data]
+  "Materialize each line's retrieved stock quantity, item fields and brand
+  flag."
+  [number item supply quantity item-name stock-quantity price item-data
+   stock-data]
   {:number number :i-id item :supply-w-id supply :quantity quantity
    :item-name item-name :stock-quantity stock-quantity :price (double price)
    :brand (if (and (s/includes? (or item-data "") "ORIGINAL")
@@ -62,10 +64,12 @@
 (defn new-order-result
   [w d customer o-id entry c-last credit discount w-tax d-tax lines]
   {:type :new-order :status :ok :w w :d d :o-id o-id :entry-d entry
-   :customer {:id customer :last c-last :credit credit :discount (double discount)}
+   :customer {:id customer :last c-last :credit credit
+              :discount (double discount)}
    :w-tax (double w-tax) :d-tax (double d-tax) :ol-cnt (count lines)
    :order-lines lines
-   :amount (new-order-total (reduce + 0.0 (map :amount lines)) discount w-tax d-tax)})
+   :amount (new-order-total (reduce + 0.0 (map :amount lines)) discount w-tax
+                            d-tax)})
 
 (defn new-order-rollback-result [w d customer o-id item c-last credit]
   {:type :new-order :status :invalid-item :w w :d d :o-id o-id :i-id item
@@ -88,13 +92,15 @@
     {:type :payment :status :ok :w w :d d :c (:id customer)
      :c-w c-w :c-d c-d :amount amount :date date :credit (:credit customer)
      :warehouse (-> warehouse (assoc :id w) (update :zip #(some-> % s/trimr)))
-     :district (-> district (assoc :id d :w-id w) (update :zip #(some-> % s/trimr)))
+     :district (-> district (assoc :id d :w-id w)
+                 (update :zip #(some-> % s/trimr)))
      :customer (cond-> (-> customer
                            (assoc :w-id c-w :d-id c-d)
                            (update :balance - (double amount))
                            (update :ytd-payment + (double amount))
                            (update :payment-cnt inc))
-                 new-data (assoc :data (subs new-data 0 (min 200 (count new-data)))))}))
+                 new-data
+                 (assoc :data (subs new-data 0 (min 200 (count new-data)))))}))
 
 (defn order-status-result
   "Materialize the TPC-C 2.6.2.2 fields in the same shape for every backend.
@@ -121,7 +127,8 @@
   customer warehouse, payment district, and payment warehouse, in that order."
   [c-id c-d-id c-w-id d-id w-id amount old-data]
   (let [prefix (String/format Locale/ROOT "%d %d %d %d %d %.2f | "
-                              (to-array [c-id c-d-id c-w-id d-id w-id (double amount)]))
+                              (to-array [c-id c-d-id c-w-id d-id w-id
+                                         (double amount)]))
         data   (str prefix old-data)]
     (subs data 0 (min 500 (count data)))))
 
@@ -131,7 +138,8 @@
   (str warehouse-name "    " district-name))
 
 (defn stock-after-lines
-  "Apply TPC-C 2.4.2 stock updates in order to [quantity ytd order-cnt remote-cnt].
+  "Apply TPC-C 2.4.2 stock updates in order to [quantity ytd order-cnt
+  remote-cnt].
   `quantities` contains the order-line quantities for one supplying warehouse
   and item. Replenishment and both counters apply separately to every line."
   [stock quantities remote?]
@@ -243,7 +251,8 @@
 (defn stock-dist-column
   "The S_DIST_xx column for the ordering district, restricted to the schema."
   [district]
-  (when-not (and (integer? district) (<= 1 district districts-per-warehouse))
+  (when-not (and (integer? district)
+                 (<= 1 district districts-per-warehouse))
     (throw (ex-info "Invalid stock district" {:district district})))
   (nth (:columns (table-specs "stock")) (+ 2 district)))
 
@@ -269,8 +278,10 @@
 (defn close-enough?
   ([a b] (close-enough? a b 1.0e-9))
   ([a b tol]
-   (if (and (number? a) (number? b))
-     (let [a (double a) b (double b)
+   (if (and (number? a)
+            (number? b))
+     (let [a     (double a)
+           b     (double b)
            scale (max 1.0 (Math/abs a) (Math/abs b))]
        (<= (Math/abs (- a b)) (* tol scale)))
      (= a b))))

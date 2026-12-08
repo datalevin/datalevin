@@ -1,13 +1,15 @@
 (ns datalevin.cache-mutability-test
-  (:require [clojure.test :refer [deftest is testing use-fixtures]]
-            [datalevin.constants :as c]
-            [datalevin.core :as d]
-            [datalevin.datom :as datom]
-            [datalevin.db :as db]
-            [datalevin.interface :as i]
-            [datalevin.test.core :refer [server-fixture]])
-  (:import [java.util Date]
-           [org.eclipse.collections.impl.list.mutable FastList]))
+  (:require
+   [clojure.test :refer [deftest is testing use-fixtures]]
+   [datalevin.constants :as c]
+   [datalevin.core :as d]
+   [datalevin.datom :as datom]
+   [datalevin.db :as db]
+   [datalevin.interface :as i]
+   [datalevin.test.core :refer [server-fixture]])
+  (:import
+   [java.util Date]
+   [org.eclipse.collections.impl.list.mutable FastList]))
 
 (use-fixtures :once server-fixture)
 
@@ -22,18 +24,20 @@
                        :data (with-meta {:nested [(byte-array [1 2])]}
                                {:bytes (byte-array [1 2])})
                        :instant (Date. 1234)}])
-    (let [view @conn
-          store (:store view)
-          query '[:find ?v . :where [1 :bytes ?v]]
+    (let [view           @conn
+          store          (:store view)
+          query          '[:find ?v . :where [1 :bytes ?v]]
           prepared-query (d/prepare-q view query)
-          prepared-pull (d/prepare-pull view [:bytes])]
+          prepared-pull  (d/prepare-pull view [:bytes])]
       (d/datoms view :eav 1 :bytes)
       (is (some? (db/cache-get store
-                              (db/index-cache-key store [:datoms :eav 1 :bytes nil]))))
+                              (db/index-cache-key
+                                store [:datoms :eav 1 :bytes nil]))))
       (doseq [[operation read]
               [[:datoms #(:v (first (d/datoms view :eav 1 :bytes)))]
                [:datoms-all #(:v (first (d/datoms view :ave :bytes)))]
-               [:datoms-limited #(:v (first (d/datoms view :eav 1 :bytes nil 1)))]
+               [:datoms-limited
+                #(:v (first (d/datoms view :eav 1 :bytes nil 1)))]
                [:search #(:v (first (d/search-datoms view 1 :bytes nil)))]
                [:seek #(:v (first (d/seek-datoms view :eav 1 :bytes)))]
                [:rseek #(:v (first (d/rseek-datoms view :eav 1 :bytes)))]
@@ -43,7 +47,8 @@
                [:prepared-pull #(:bytes (prepared-pull 1))]
                [:query #(d/q query view)]
                [:prepared-query #(prepared-query [])]]]
-        (when-not (and (= operation :datoms-limited) (db/remote-store? store))
+        (when-not (and (= operation :datoms-limited)
+                       (db/remote-store? store))
           (testing (name operation)
             ;; Exercise both the returned miss and subsequent cache hits.
             (dotimes [_ 3]
@@ -54,8 +59,8 @@
                 (is (= [1 2] (vec (:v (i/ea-first-datom store 1 :bytes))))))))))
       (testing "mutable values nested in data and metadata"
         (dotimes [_ 3]
-          (let [result (:v (first (d/datoms view :eav 1 :data)))
-                ^bytes nested (first (:nested result))
+          (let [result          (:v (first (d/datoms view :eav 1 :data)))
+                ^bytes nested   (first (:nested result))
                 ^bytes metadata (:bytes (meta result))]
             (is (= [1 2] (vec nested) (vec metadata)))
             (aset-byte nested 0 (byte 9))
@@ -81,11 +86,11 @@
           read #(db/-search-tuples view [1 :value nil])]
       (dotimes [_ 3]
         (let [^FastList rows (read)
-              ^objects row (.get rows 0)]
+              ^objects row   (.get rows 0)]
           (is (= [1 2] (aget row 0)))
           (aset row 0 :changed)
           (.clear rows))))
-    (let [store (:store @conn)
+    (let [store  (:store @conn)
           result (object-array [(long-array [1 2])
                                 (datom/datom 1 :value (byte-array [1 2]))])]
       (db/cache-put store ::arrays result)
@@ -96,24 +101,25 @@
           (is (= [1 2] (vec (:v (aget cached 1)))))
           (aset-long ^longs (aget cached 0) 0 9)
           (aset-byte ^bytes (:v (aget cached 1)) 0 (byte 9)))))
-    (testing "immutable results retain identity and opaque values bypass caching"
-      (let [store (:store @conn)
+    (testing
+      "immutable results retain identity and opaque values bypass caching"
+      (let [store     (:store @conn)
             immutable {:nested [1 #{2 3}]}
-            opaque (atom :mutable)]
+            opaque    (atom :mutable)]
         (db/cache-put store ::immutable immutable)
         (is (identical? immutable (db/cache-get store ::immutable)))
         (is (false? (db/cache-put-if-current store (db/cache-token store)
                                            ::opaque {:nested opaque})))
         (is (nil? (db/cache-get store ::opaque)))))
     (testing "immutable metadata survives copies of mutable contents"
-      (let [store (:store @conn)
+      (let [store  (:store @conn)
             result (with-meta [(byte-array [1 2])] {:label :retained})]
         (db/cache-put store ::metadata result)
         (let [cached (db/cache-get store ::metadata)]
           (is (= {:label :retained} (meta cached)))
           (is (not (identical? (first result) (first cached)))))))
     (testing "cyclic mutable containers bypass retention"
-      (let [store (:store @conn)
+      (let [store  (:store @conn)
             cyclic (object-array 1)]
         (aset cyclic 0 cyclic)
         (is (false? (db/cache-put-if-current store (db/cache-token store)

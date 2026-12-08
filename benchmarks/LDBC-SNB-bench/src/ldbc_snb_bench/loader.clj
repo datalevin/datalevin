@@ -1,14 +1,16 @@
 (ns ldbc-snb-bench.loader
   "CSV data loader for LDBC SNB benchmark.
    Loads data from LDBC SNB Datagen Spark output into Datalevin."
-  (:require [datalevin.csv :as csv]
-            [clojure.java.io :as io]
-            [clojure.string :as str]
-            [datalevin.core :as d]
-            [ldbc-snb-bench.schema :as schema])
-  (:import [java.time Instant LocalDate ZoneOffset]
-           [java.time.format DateTimeFormatter]
-           [java.util Date]))
+  (:require
+   [datalevin.csv :as csv]
+   [clojure.java.io :as io]
+   [clojure.string :as str]
+   [datalevin.core :as d]
+   [ldbc-snb-bench.schema :as schema])
+  (:import
+   [java.time Instant LocalDate ZoneOffset]
+   [java.time.format DateTimeFormatter]
+   [java.util Date]))
 
 ;; ============================================================
 ;; Parsing utilities
@@ -21,16 +23,19 @@
   (DateTimeFormatter/ofPattern "yyyy-MM-dd"))
 
 (defn parse-datetime
-  "Parse datetime string to java.util.Date (required by Datalevin's :db.type/instant)"
+  "Parse datetime string to java.util.Date (required by Datalevin's
+  :db.type/instant)"
   [s]
   (when-not (str/blank? s)
     (Date/from (Instant/from (.parse datetime-formatter s)))))
 
 (defn parse-date
-  "Parse date string to java.util.Date (required by Datalevin's :db.type/instant)"
+  "Parse date string to java.util.Date (required by Datalevin's
+  :db.type/instant)"
   [s]
   (when-not (str/blank? s)
-    (Date/from (.toInstant (.atStartOfDay (LocalDate/parse s date-formatter) ZoneOffset/UTC)))))
+    (Date/from (.toInstant (.atStartOfDay (LocalDate/parse s date-formatter)
+                                          ZoneOffset/UTC)))))
 
 (defn parse-long*  [s]
   (when-not (str/blank? s)
@@ -49,7 +54,8 @@
   "Return true when explicitlyDeleted is set to true."
   [s]
   (let [v (not-blank s)]
-    (and v (= "true" (str/lower-case v)))))
+    (and v
+         (= "true" (str/lower-case v)))))
 
 ;; ============================================================
 ;; CSV reading utilities for Spark partitioned output
@@ -72,7 +78,7 @@
    Returns a lazy sequence of rows (vectors), skipping header."
   [filepath]
   (let [reader (io/reader filepath)
-        rows (csv/read-csv reader :separator \|)]
+        rows   (csv/read-csv reader :separator \|)]
     (rest rows)))  ; Skip header
 
 (defn read-all-parts
@@ -111,7 +117,9 @@
                          (d/datom eid :place/url url)
                          (d/datom eid :place/type type)]
                   (not-blank part-of-id)
-                  (conj (d/datom eid :place/isPartOf (schema/place-eid (parse-long*  part-of-id)))))))
+                  (conj (d/datom eid :place/isPartOf
+                                 (schema/place-eid
+                                   (parse-long*  part-of-id)))))))
             rows)))
 
 (defn load-organizations
@@ -126,7 +134,8 @@
                  (d/datom eid :organization/type type)
                  (d/datom eid :organization/name name)
                  (d/datom eid :organization/url url)
-                 (d/datom eid :organization/isLocatedIn (schema/place-eid (parse-long*  place-id)))]))
+                 (d/datom eid :organization/isLocatedIn
+                          (schema/place-eid (parse-long*  place-id)))]))
             rows)))
 
 (defn load-tagclasses
@@ -141,7 +150,9 @@
                          (d/datom eid :tagclass/name name)
                          (d/datom eid :tagclass/url url)]
                   (not-blank subclass-id)
-                  (conj (d/datom eid :tagclass/isSubclassOf (schema/tagclass-eid (parse-long*  subclass-id)))))))
+                  (conj (d/datom eid :tagclass/isSubclassOf
+                                 (schema/tagclass-eid
+                                   (parse-long*  subclass-id)))))))
             rows)))
 
 (defn load-tags
@@ -155,7 +166,8 @@
                 [(d/datom eid :tag/id (parse-long*  id))
                  (d/datom eid :tag/name name)
                  (d/datom eid :tag/url url)
-                 (d/datom eid :tag/hasType (schema/tagclass-eid (parse-long*  type-id)))]))
+                 (d/datom eid :tag/hasType
+                          (schema/tagclass-eid (parse-long*  type-id)))]))
             rows)))
 
 ;; ============================================================
@@ -164,26 +176,35 @@
 
 (defn load-persons
   "Load Person entities.
-   Columns: creationDate|deletionDate|explicitlyDeleted|id|firstName|lastName|gender|birthday|locationIP|browserUsed|LocationCityId|language|email"
+   Columns:
+   creationDate|deletionDate|explicitlyDeleted|id|firstName|lastName|gender|
+   birthday|locationIP|browserUsed|LocationCityId|language|email"
   [data-dir]
   (println "  Loading persons...")
   (let [rows (read-all-parts (dynamic-path data-dir "Person"))]
-    (mapcat (fn [[creation-date _deletion-date explicitly-deleted id first-name last-name
-                  gender birthday location-ip browser-used city-id languages emails]]
+    (mapcat (fn [[creation-date _deletion-date explicitly-deleted id first-name
+                  last-name
+                  gender birthday location-ip browser-used city-id languages
+                  emails]]
               (when-not (explicitly-deleted? explicitly-deleted)
-                (let [eid (schema/person-eid (parse-long*  id))
-                      base-datoms [(d/datom eid :person/id (parse-long*  id))
-                                   (d/datom eid :person/firstName first-name)
-                                   (d/datom eid :person/lastName last-name)
-                                   (d/datom eid :person/gender gender)
-                                   (d/datom eid :person/birthday (parse-date birthday))
-                                   (d/datom eid :person/creationDate (parse-datetime creation-date))
-                                   (d/datom eid :person/locationIP location-ip)
-                                   (d/datom eid :person/browserUsed browser-used)
-                                   (d/datom eid :person/isLocatedIn (schema/place-eid (parse-long*  city-id)))]
+                (let [eid          (schema/person-eid (parse-long*  id))
+                      base-datoms  [(d/datom eid :person/id (parse-long*  id))
+                                    (d/datom eid :person/firstName first-name)
+                                    (d/datom eid :person/lastName last-name)
+                                    (d/datom eid :person/gender gender)
+                                    (d/datom eid :person/birthday
+                                             (parse-date birthday))
+                                    (d/datom eid :person/creationDate
+                                             (parse-datetime creation-date))
+                                    (d/datom eid :person/locationIP location-ip)
+                                    (d/datom eid :person/browserUsed
+                                             browser-used)
+                                    (d/datom eid :person/isLocatedIn
+                                             (schema/place-eid
+                                               (parse-long*  city-id)))]
                       ;; Add multi-valued languages
-                      lang-datoms (for [lang (split-multi languages)]
-                                    (d/datom eid :person/speaks lang))
+                      lang-datoms  (for [lang (split-multi languages)]
+                                     (d/datom eid :person/speaks lang))
                       ;; Add multi-valued emails
                       email-datoms (for [email (split-multi emails)]
                                      (d/datom eid :person/email email))]
@@ -207,27 +228,37 @@
    Columns: creationDate|deletionDate|explicitlyDeleted|Person1Id|Person2Id"
   [data-dir]
   (println "  Loading person knows relationships...")
-  (let [rows (read-all-parts (dynamic-path data-dir "Person_knows_Person"))
+  (let [rows    (read-all-parts (dynamic-path data-dir "Person_knows_Person"))
         counter (atom 0)]
-    (mapcat (fn [[creation-date _deletion-date explicitly-deleted person1-id person2-id]]
+    (mapcat (fn [[creation-date _deletion-date explicitly-deleted person1-id
+                  person2-id]]
               (when-not (explicitly-deleted? explicitly-deleted)
-                (let [p1 (parse-long* person1-id)
-                      p2 (parse-long* person2-id)
+                (let [p1       (parse-long* person1-id)
+                      p2       (parse-long* person2-id)
                       creation (parse-datetime creation-date)]
-                  (when (and p1 p2)
-                    ;; Datagen outputs undirected edges once (person1 < person2).
-                    ;; Expand to both directions so queries can use a single direction.
-                    (let [edge-eid (+ 900000000 (swap! counter inc))
-                          rev-eid (+ 900000000 (swap! counter inc))
-                          base-datoms [(d/datom edge-eid :knows/person1 (schema/person-eid p1))
-                                       (d/datom edge-eid :knows/person2 (schema/person-eid p2))
-                                       (d/datom edge-eid :knows/creationDate creation)]]
+                  (when (and p1
+                             p2)
+                    ;; Datagen outputs undirected edges once (person1 <
+                    ;; person2).
+                    ;; Expand to both directions so queries can use a single
+                    ;; direction.
+                    (let [edge-eid    (+ 900000000 (swap! counter inc))
+                          rev-eid     (+ 900000000 (swap! counter inc))
+                          base-datoms [(d/datom edge-eid :knows/person1
+                                                (schema/person-eid p1))
+                                       (d/datom edge-eid :knows/person2
+                                                (schema/person-eid p2))
+                                       (d/datom edge-eid :knows/creationDate
+                                                creation)]]
                       (if (= p1 p2)
                         base-datoms
                         (concat base-datoms
-                                [(d/datom rev-eid :knows/person1 (schema/person-eid p2))
-                                 (d/datom rev-eid :knows/person2 (schema/person-eid p1))
-                                 (d/datom rev-eid :knows/creationDate creation)])))))))
+                                [(d/datom rev-eid :knows/person1
+                                          (schema/person-eid p2))
+                                 (d/datom rev-eid :knows/person2
+                                          (schema/person-eid p1))
+                                 (d/datom rev-eid :knows/creationDate
+                                          creation)])))))))
             rows)))
 
 (defn load-person-study-at
@@ -235,13 +266,17 @@
    Columns: creationDate|deletionDate|PersonId|UniversityId|classYear"
   [data-dir]
   (println "  Loading person studyAt relationships...")
-  (let [rows (read-all-parts (dynamic-path data-dir "Person_studyAt_University"))
+  (let [rows    (read-all-parts (dynamic-path data-dir
+                                              "Person_studyAt_University"))
         counter (atom 0)]
     (mapcat (fn [[_creation-date _deletion-date person-id org-id class-year]]
               (let [edge-eid (+ 910000000 (swap! counter inc))]
-                [(d/datom edge-eid :studyAt/person (schema/person-eid (parse-long*  person-id)))
-                 (d/datom edge-eid :studyAt/organization (schema/organization-eid (parse-long*  org-id)))
-                 (d/datom edge-eid :studyAt/classYear (parse-long*  class-year))]))
+                [(d/datom edge-eid :studyAt/person
+                          (schema/person-eid (parse-long*  person-id)))
+                 (d/datom edge-eid :studyAt/organization
+                          (schema/organization-eid (parse-long*  org-id)))
+                 (d/datom edge-eid :studyAt/classYear
+                          (parse-long*  class-year))]))
             rows)))
 
 (defn load-person-work-at
@@ -249,28 +284,34 @@
    Columns: creationDate|deletionDate|PersonId|CompanyId|workFrom"
   [data-dir]
   (println "  Loading person workAt relationships...")
-  (let [rows (read-all-parts (dynamic-path data-dir "Person_workAt_Company"))
+  (let [rows    (read-all-parts (dynamic-path data-dir "Person_workAt_Company"))
         counter (atom 0)]
     (mapcat (fn [[_creation-date _deletion-date person-id org-id work-from]]
               (let [edge-eid (+ 920000000 (swap! counter inc))]
-                [(d/datom edge-eid :workAt/person (schema/person-eid (parse-long*  person-id)))
-                 (d/datom edge-eid :workAt/organization (schema/organization-eid (parse-long*  org-id)))
+                [(d/datom edge-eid :workAt/person
+                          (schema/person-eid (parse-long*  person-id)))
+                 (d/datom edge-eid :workAt/organization
+                          (schema/organization-eid (parse-long*  org-id)))
                  (d/datom edge-eid :workAt/workFrom (parse-long*  work-from))]))
             rows)))
 
 (defn load-forums
   "Load Forum entities.
-   Columns: creationDate|deletionDate|explicitlyDeleted|id|title|ModeratorPersonId"
+   Columns:
+   creationDate|deletionDate|explicitlyDeleted|id|title|ModeratorPersonId"
   [data-dir]
   (println "  Loading forums...")
   (let [rows (read-all-parts (dynamic-path data-dir "Forum"))]
-    (mapcat (fn [[creation-date _deletion-date explicitly-deleted id title moderator-id]]
+    (mapcat (fn [[creation-date _deletion-date explicitly-deleted id title
+                  moderator-id]]
               (when-not (explicitly-deleted? explicitly-deleted)
                 (let [eid (schema/forum-eid (parse-long*  id))]
                   [(d/datom eid :forum/id (parse-long*  id))
                    (d/datom eid :forum/title title)
-                   (d/datom eid :forum/creationDate (parse-datetime creation-date))
-                   (d/datom eid :forum/hasModerator (schema/person-eid (parse-long*  moderator-id)))])))
+                   (d/datom eid :forum/creationDate
+                            (parse-datetime creation-date))
+                   (d/datom eid :forum/hasModerator
+                            (schema/person-eid (parse-long*  moderator-id)))])))
             rows)))
 
 (defn load-forum-tags
@@ -291,37 +332,55 @@
   [data-dir]
   (println "  Loading forum members...")
   (let [rows (read-all-parts (dynamic-path data-dir "Forum_hasMember_Person"))
-        counter (atom 0)]
-    (mapcat (fn [[creation-date _deletion-date explicitly-deleted forum-id person-id]]
+        counter
+        (atom 0)]
+    (mapcat (fn [[creation-date _deletion-date explicitly-deleted forum-id
+                  person-id]]
               (when-not (explicitly-deleted? explicitly-deleted)
                 (let [edge-eid (+ 930000000 (swap! counter inc))]
-                  [(d/datom edge-eid :hasMember/forum (schema/forum-eid (parse-long*  forum-id)))
-                   (d/datom edge-eid :hasMember/person (schema/person-eid (parse-long*  person-id)))
-                   (d/datom edge-eid :hasMember/joinDate (parse-datetime creation-date))])))
+                  [(d/datom edge-eid :hasMember/forum
+                            (schema/forum-eid (parse-long*  forum-id)))
+                   (d/datom edge-eid :hasMember/person
+                            (schema/person-eid (parse-long*  person-id)))
+                   (d/datom edge-eid :hasMember/joinDate
+                            (parse-datetime creation-date))])))
             rows)))
 
 (defn load-posts
   "Load Post entities into Message attributes.
-   Columns: creationDate|deletionDate|explicitlyDeleted|id|imageFile|locationIP|browserUsed|language|content|length|CreatorPersonId|ContainerForumId|LocationCountryId"
+   Columns:
+   creationDate|deletionDate|explicitlyDeleted|id|imageFile|locationIP|
+   browserUsed|language|content|length|CreatorPersonId|ContainerForumId|
+   LocationCountryId"
   [data-dir]
   (println "  Loading posts...")
   (let [rows (read-all-parts (dynamic-path data-dir "Post"))]
-    (mapcat (fn [[creation-date _deletion-date explicitly-deleted id image-file location-ip
-                  browser-used language content length creator-id forum-id country-id]]
+    (mapcat (fn [[creation-date _deletion-date explicitly-deleted id image-file
+                  location-ip
+                  browser-used language content length creator-id forum-id
+                  country-id]]
               (when-not (explicitly-deleted? explicitly-deleted)
-                (let [eid (schema/message-eid (parse-long*  id))
+                (let [eid       (schema/message-eid (parse-long*  id))
                       forum-eid (schema/forum-eid (parse-long* forum-id))]
                   (cond-> [(d/datom eid :message/id (parse-long*  id))
-                           (d/datom eid :message/creationDate (parse-datetime creation-date))
+                           (d/datom eid :message/creationDate
+                                    (parse-datetime creation-date))
                            (d/datom eid :message/locationIP location-ip)
                            (d/datom eid :message/browserUsed browser-used)
                            (d/datom eid :message/length (parse-long*  length))
-                           (d/datom eid :message/hasCreator (schema/person-eid (parse-long*  creator-id)))
+                           (d/datom eid :message/hasCreator
+                                    (schema/person-eid
+                                      (parse-long*  creator-id)))
                            (d/datom eid :message/isContainedIn forum-eid)
-                           (d/datom eid :message/isLocatedIn (schema/place-eid (parse-long*  country-id)))]
-                    (not-blank image-file) (conj (d/datom eid :message/imageFile image-file))
-                    (not-blank language)   (conj (d/datom eid :message/language language))
-                    (not-blank content)    (conj (d/datom eid :message/content content))))))
+                           (d/datom eid :message/isLocatedIn
+                                    (schema/place-eid
+                                      (parse-long*  country-id)))]
+                    (not-blank image-file)
+                    (conj (d/datom eid :message/imageFile image-file))
+                    (not-blank language)
+                    (conj (d/datom eid :message/language language))
+                    (not-blank content)
+                    (conj (d/datom eid :message/content content))))))
             rows)))
 
 (defn load-post-tags
@@ -338,26 +397,40 @@
 
 (defn load-comments
   "Load Comment entities into Message attributes.
-   Columns: creationDate|deletionDate|explicitlyDeleted|id|locationIP|browserUsed|content|length|CreatorPersonId|LocationCountryId|ParentPostId|ParentCommentId"
+   Columns:
+   creationDate|deletionDate|explicitlyDeleted|id|locationIP|browserUsed|
+   content|length|CreatorPersonId|LocationCountryId|ParentPostId|
+   ParentCommentId"
   [data-dir]
   (println "  Loading comments...")
   (let [rows (read-all-parts (dynamic-path data-dir "Comment"))]
-    (mapcat (fn [[creation-date _deletion-date explicitly-deleted id location-ip browser-used
-                  content length creator-id country-id parent-post-id parent-comment-id]]
+    (mapcat (fn [[creation-date _deletion-date explicitly-deleted id location-ip
+                  browser-used
+                  content length creator-id country-id parent-post-id
+                  parent-comment-id]]
               (when-not (explicitly-deleted? explicitly-deleted)
                 (let [eid (schema/message-eid (parse-long*  id))]
                   (cond-> [(d/datom eid :message/id (parse-long*  id))
-                           (d/datom eid :message/creationDate (parse-datetime creation-date))
+                           (d/datom eid :message/creationDate
+                                    (parse-datetime creation-date))
                            (d/datom eid :message/locationIP location-ip)
                            (d/datom eid :message/browserUsed browser-used)
                            (d/datom eid :message/content content)
                            (d/datom eid :message/length (parse-long*  length))
-                           (d/datom eid :message/hasCreator (schema/person-eid (parse-long*  creator-id)))
-                           (d/datom eid :message/isLocatedIn (schema/place-eid (parse-long*  country-id)))]
+                           (d/datom eid :message/hasCreator
+                                    (schema/person-eid
+                                      (parse-long*  creator-id)))
+                           (d/datom eid :message/isLocatedIn
+                                    (schema/place-eid
+                                      (parse-long*  country-id)))]
                     (not-blank parent-post-id)
-                    (conj (d/datom eid :message/replyOf (schema/message-eid (parse-long*  parent-post-id))))
+                    (conj (d/datom eid :message/replyOf
+                                   (schema/message-eid
+                                     (parse-long*  parent-post-id))))
                     (not-blank parent-comment-id)
-                    (conj (d/datom eid :message/replyOf (schema/message-eid (parse-long*  parent-comment-id))))))))
+                    (conj (d/datom eid :message/replyOf
+                                   (schema/message-eid
+                                     (parse-long*  parent-comment-id))))))))
             rows)))
 
 (defn load-comment-tags
@@ -377,14 +450,18 @@
    Columns: creationDate|deletionDate|explicitlyDeleted|PersonId|PostId"
   [data-dir]
   (println "  Loading post likes...")
-  (let [rows (read-all-parts (dynamic-path data-dir "Person_likes_Post"))
+  (let [rows    (read-all-parts (dynamic-path data-dir "Person_likes_Post"))
         counter (atom 0)]
-    (mapcat (fn [[creation-date _deletion-date explicitly-deleted person-id post-id]]
+    (mapcat (fn [[creation-date _deletion-date explicitly-deleted person-id
+                  post-id]]
               (when-not (explicitly-deleted? explicitly-deleted)
                 (let [edge-eid (+ 940000000 (swap! counter inc))]
-                  [(d/datom edge-eid :likes/person (schema/person-eid (parse-long*  person-id)))
-                   (d/datom edge-eid :likes/message (schema/message-eid (parse-long*  post-id)))
-                   (d/datom edge-eid :likes/creationDate (parse-datetime creation-date))])))
+                  [(d/datom edge-eid :likes/person
+                            (schema/person-eid (parse-long*  person-id)))
+                   (d/datom edge-eid :likes/message
+                            (schema/message-eid (parse-long*  post-id)))
+                   (d/datom edge-eid :likes/creationDate
+                            (parse-datetime creation-date))])))
             rows)))
 
 (defn load-likes-comment
@@ -392,14 +469,18 @@
    Columns: creationDate|deletionDate|explicitlyDeleted|PersonId|CommentId"
   [data-dir]
   (println "  Loading comment likes...")
-  (let [rows (read-all-parts (dynamic-path data-dir "Person_likes_Comment"))
+  (let [rows    (read-all-parts (dynamic-path data-dir "Person_likes_Comment"))
         counter (atom 0)]
-    (mapcat (fn [[creation-date _deletion-date explicitly-deleted person-id comment-id]]
+    (mapcat (fn [[creation-date _deletion-date explicitly-deleted person-id
+                  comment-id]]
               (when-not (explicitly-deleted? explicitly-deleted)
                 (let [edge-eid (+ 950000000 (swap! counter inc))]
-                  [(d/datom edge-eid :likes/person (schema/person-eid (parse-long*  person-id)))
-                   (d/datom edge-eid :likes/message (schema/message-eid (parse-long*  comment-id)))
-                   (d/datom edge-eid :likes/creationDate (parse-datetime creation-date))])))
+                  [(d/datom edge-eid :likes/person
+                            (schema/person-eid (parse-long*  person-id)))
+                   (d/datom edge-eid :likes/message
+                            (schema/message-eid (parse-long*  comment-id)))
+                   (d/datom edge-eid :likes/creationDate
+                            (parse-datetime creation-date))])))
             rows)))
 
 ;; ============================================================
@@ -415,9 +496,9 @@
    Returns the final database value."
   [db-path data-dir]
   (let [start-time (System/currentTimeMillis)
-        show (fn [db label]
-               (println label)
-               db)]
+        show       (fn [db label]
+                     (println label)
+                     db)]
     (println "Starting LDBC SNB data load from:" data-dir)
     (println "================================================")
 

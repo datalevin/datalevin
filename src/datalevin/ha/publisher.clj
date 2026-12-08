@@ -64,7 +64,7 @@
 
 (defn- submit
   [m lsn timeout-ms start-nanos]
-  (let [start-ms    (System/currentTimeMillis)
+  (let [start-ms (System/currentTimeMillis)
         result
         (ctrl/renew-lease
           (:ha-authority m)
@@ -88,7 +88,8 @@
   Higher LSNs coalesce into the next command. Each waiter keeps its own timeout;
   timing out does not cancel another caller's publication. Periodic callers may
   reuse a successful result younger than reuse-ms, measured from request start.
-  current-state-fn, when provided, must return the live runtime without blocking.
+  current-state-fn, when provided, must return the live runtime without
+  blocking.
   A caller that already sampled its lease budget may supply caller-start-nanos.
   Return the result with its original local request timestamps."
   ([m lsn timeout-ms] (renew! m lsn timeout-ms nil))
@@ -102,22 +103,26 @@
        (loop []
          (let [{:keys [completed pending owner?]}
                (locking publisher
-                 (let [current (if current-state-fn (current-state-fn) m)
+                 (let [current   (if current-state-fn (current-state-fn) m)
 
-                       _ (when (or (not= ctx (context current))
-                                   (not= :leader (:ha-role current)))
-                           (raise "HA publication context changed"
-                                  {:error :ha/publication-context-changed}))
+                       _
+                       (when (or (not= ctx (context current))
+                                 (not= :leader (:ha-role current)))
+                         (raise "HA publication context changed"
+                                {:error :ha/publication-context-changed}))
 
                        latest-lsn
                        (max (long lsn)
                             (long (or (:ha-leader-last-applied-lsn current) 0))
-                            (long (or (get-in current [:ha-authority-lease
-                                                       :leader-last-applied-lsn]) 0)))
-                       state  (if (= ctx (:context @publisher))
-                                @publisher {:context ctx})
-                       wanted (max latest-lsn (long (or (:wanted-lsn state) 0)))
-                       state  (assoc state :wanted-lsn wanted)
+                            (long (or (get-in
+                                        current
+                                        [:ha-authority-lease
+                                         :leader-last-applied-lsn]) 0)))
+                       state     (if (= ctx (:context @publisher))
+                                   @publisher {:context ctx})
+                       wanted
+                       (max latest-lsn (long (or (:wanted-lsn state) 0)))
+                       state     (assoc state :wanted-lsn wanted)
                        now-nanos (System/nanoTime)]
                    (remaining-ms deadline now-nanos)
                    (cond
@@ -126,9 +131,11 @@
 
                      (or (let [done (:completed state)]
                            (and done
-                                (>= (long (:publication-start-nanos done)) caller-start)
+                                (>= (long (:publication-start-nanos done))
+                                    caller-start)
                                 (>= (long (:published-lsn done)) (long lsn))))
-                         (reusable? current (:completed state) latest-lsn reuse-ms
+                         (reusable? current (:completed state) latest-lsn
+                                    reuse-ms
                                     now-nanos))
                      {:completed (:completed state)}
 

@@ -22,7 +22,8 @@
    [java.util Arrays Collection List]))
 
 (defn filter-id-int-prefix!
-  [lmdb ^datalevin.lmdb.ICompress rtx ^BufVal start-kp ^BufVal start-vp k-comp-bf
+  [lmdb ^datalevin.lmdb.ICompress rtx ^BufVal start-kp ^BufVal start-vp
+   k-comp-bf
    cur in id-idx prefix out]
   (let [^Cursor cur      cur
         ^List in         in
@@ -43,7 +44,8 @@
         (let [^objects tuple (.get in (int i))
               id             (long (aget tuple id-idx))
               found?
-              (if (and have-last? (== id last-id))
+              (if (and have-last?
+                       (== id last-id))
                 last-found?
                 (do
                   (buffer/put-id-bufval start-kp id key-compressor k-comp-bf)
@@ -102,7 +104,8 @@
                 :else
                 (do
                   ;; A nested giant scan may reuse seek buffers.
-                  (when (and last-key (b/giant? last-key))
+                  (when (and last-key
+                             (b/giant? last-key))
                     (buffer/put-id-bufval
                       start-vp bound-id value-compressor v-comp-bf))
                   (buffer/put-bufval
@@ -147,16 +150,20 @@
               same-value?    (and have-last?
                                   (or (identical? value last-value)
                                       (= value last-value)))
-              same-id?       (and have-last? (== id last-id))
-              same-probe?    (and same-value? same-id?)
+              same-id?       (and have-last?
+                                  (== id last-id))
+              same-probe?    (and same-value?
+                                  same-id?)
               key            (if same-value? last-key
                                  (b/indexable nil aid value value-type c/g0))
               giant?         (b/giant? key)]
-          (when (and (not giant?) (not same-value?))
+          (when (and (not giant?)
+                     (not same-value?))
             (buffer/put-bufval start-kp key :avg key-compressor k-comp-bf))
           (when (and (not giant?)
                      (or (not same-id?)
-                         (and last-key (b/giant? last-key))))
+                         (and last-key
+                              (b/giant? last-key))))
             (buffer/put-id-bufval start-vp id value-compressor v-comp-bf))
           (let [found? (cond
                          same-probe? last-found?

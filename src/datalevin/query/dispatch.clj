@@ -19,7 +19,8 @@
   (datalevin.utl.QuerySourceDispatch/install
     predicate (:on-interface protocol)
     (into-array Class
-                (keep (fn [[type methods]] (when (and type methods) type))
+                (keep (fn [[type methods]] (when (and type
+                                                      methods) type))
                       (:impls protocol)))
     (boolean (get-in protocol [:impls nil])))
   nil)

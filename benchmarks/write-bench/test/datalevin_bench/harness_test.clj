@@ -87,7 +87,7 @@
     (is (:pass? result) (pr-str result))))
 
 (deftest async-run-awaits-every-callback
-  (let [executor (Executors/newSingleThreadExecutor)
+  (let [executor  (Executors/newSingleThreadExecutor)
         completed (atom 0)]
     (try
       (let [result
@@ -115,10 +115,10 @@
         (.awaitTermination executor 5 TimeUnit/SECONDS)))))
 
 (deftest async-run-enforces-the-in-flight-limit
-  (let [executor  (Executors/newFixedThreadPool 2)
-        started   (CountDownLatch. 2)
-        release   (promise)
-        active    (atom 0)
+  (let [executor   (Executors/newFixedThreadPool 2)
+        started    (CountDownLatch. 2)
+        release    (promise)
+        active     (atom 0)
         max-active (atom 0)]
     (try
       (let [result
@@ -234,7 +234,8 @@
                 #(run-sync
                    {:tx-fn (fn [_ callback]
                              (callback :ok)
-                             (throw (ex-info "after callback" {:type :test})))}))]
+                             (throw (ex-info "after callback"
+                                             {:type :test})))}))]
     (is (= "Benchmark write failed" (ex-message error)))
     (is (= "after callback" (ex-message (ex-cause error))))))
 

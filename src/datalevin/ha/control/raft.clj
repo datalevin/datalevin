@@ -77,7 +77,9 @@
                    message "leader has not committed any log entry at its term")
                  (s/includes?
                    message
-                   "current node's apply index between leader's commit index over maxReadIndexLag"))))))
+                   (clojure.core/str
+                     "current node's apply index between leader's commit "
+                     "index over maxReadIndexLag")))))))
 
 (defn read-index-attempt-timeout-ms
   [remaining]
@@ -106,7 +108,8 @@
   [raft-dir group-id local-peer-id]
   (when-not (u/non-blank-string? raft-dir)
     (raise
-      "HA control-plane :raft-dir is required for :sofa-jraft; use a durable directory outside tmp"
+      "HA control-plane :raft-dir is required for :sofa-jraft; use a "
+      "durable directory outside tmp"
       {:error         :ha/control-missing-raft-dir
        :group-id      group-id
        :local-peer-id local-peer-id
@@ -163,12 +166,14 @@
 (defn leader-peer-id
   [^Node node]
   (let [p (.getLeaderId node)]
-    (when (and p (not (.isEmpty p)))
+    (when (and p
+               (not (.isEmpty p)))
       p)))
 
 (defn peer-id-string
   [^PeerId p]
-    (when (and p (not (.isEmpty p)))
+    (when (and p
+               (not (.isEmpty p)))
       (.toString p)))
 
 (defn peer-ids->configuration
@@ -216,7 +221,7 @@
 
 (defn running-runtime!
   [{:keys [node-v rpc-client-v]}]
-  (let [^Node node @node-v
+  (let [^Node node            @node-v
         ^RpcClient rpc-client @rpc-client-v]
     (when-not node
       (raise "HA control-plane node is unavailable"
@@ -273,7 +278,7 @@
                (every? #(< margin (- (long (:lease-until-ms %))
                                     (long now-ms)))
                        active-leases))
-      (let [owner (first owners)
+      (let [owner   (first owners)
             targets (filter #(and (= owner (:ha-node-id %))
                                   (true? (:promotable? %))) voters)]
         (when (= 1 (count targets))
@@ -283,7 +288,8 @@
   [authority clock-ms]
   (let [{:keys [node-v running-v local-peer-id election-timeout-ms
                 leadership-transfer-state]} authority]
-    (when (and leadership-transfer-state (running? running-v))
+    (when (and leadership-transfer-state
+               (running? running-v))
       (try
         (when-let [^Node node @node-v]
           (when (.isLeader node)

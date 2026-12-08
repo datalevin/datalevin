@@ -85,7 +85,8 @@
 
 (defn- qualify-static-class-call
   [f]
-  (when-let [class-part (and (symbol? f) (namespace f))]
+  (when-let [class-part (and (symbol? f)
+                             (namespace f))]
     (let [resolved (resolve (symbol class-part))]
       (when (instance? Class resolved)
         (symbol (.getName ^Class resolved) (name f))))))
@@ -123,7 +124,8 @@
   (sci/eval-form ctx (qualify-code form)))
 
 (defn load-edn
-  "Same as [`clojure.core/load-file`](https://clojuredocs.org/clojure.core/load-file),
+  "Same as
+  [`clojure.core/load-file`](https://clojuredocs.org/clojure.core/load-file),
    useful for e.g. loading schema from a file"
   [f]
   (let [f (io/file f)
@@ -528,7 +530,8 @@
   src)
 
 (def ^:dynamic ^:no-doc *inter-fn-cache*
-  "Optional connection-owned compiler cache. Only compiled templates are retained;
+  "Optional connection-owned compiler cache. Only compiled templates are
+  retained;
   deserialized capture values are supplied afresh on every call."
   nil)
 
@@ -549,10 +552,12 @@
                     src)
         ;; A redefined Var is dereferenced by SCI at invocation. Replacing or
         ;; hiding the Var itself must instead resolve a new interpreter context.
-        host-vars (mapv resolve-public-host-var (sort (host-var-symbols template)))
+        host-vars (mapv resolve-public-host-var
+                        (sort (host-var-symbols template)))
         cache-key [template host-vars]
         compiled  (or (.get cache cache-key)
-                      (let [f (sci/eval-form (inter-fn-context template) template)]
+                      (let [f (sci/eval-form (inter-fn-context template)
+                                             template)]
                         (.put cache cache-key f)
                         (when (> (.size cache) 64)
                           (let [entries (.iterator (.keySet cache))]

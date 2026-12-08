@@ -29,7 +29,8 @@
    #{:cleanup-connection-transactions-fn :clients-fn :close-conn-fn
      :close-store-fn :consensus-ha-opts-fn :current-runtime-opts-fn
      :ensure-ha-runtime-fn :get-ip-fn :idle-timeout-fn :new-runtime-db-fn
-     :needs-migration-fn :now-ms-fn :open-store-fn :password-matches?-fn :perm-tgt-name-fn
+     :needs-migration-fn :now-ms-fn :open-store-fn :password-matches?-fn
+     :perm-tgt-name-fn
      :pull-user-fn :resolved-runtime-opts-fn :connection-keys-fn :sys-conn-fn
      :user-eid-fn :user-permissions-fn :user-roles-fn}})
 
@@ -54,7 +55,8 @@
                           (activity-checkpoint-ms deps server)))]
     (d/transact-kv
       (session-lmdb ((:sys-conn-fn deps) server))
-      [(l/kv-tx :put session-dbi client-id (with-meta session nil) :uuid :data)])
+      [(l/kv-tx :put session-dbi client-id (with-meta session nil) :uuid
+                :data)])
     session))
 
 (defn touch-client
@@ -67,7 +69,8 @@
       (when-let [current (.get clients client-id)]
         (let [now-ms (long ((:now-ms-fn deps)))]
           (if (and (= now-ms (:last-active current))
-                   (< now-ms (long (or (:last-active-checkpoint-until current) 0)))
+                   (< now-ms (long (or (:last-active-checkpoint-until current)
+                                       0)))
                    (not (::restored? (meta current))))
             current
             (.computeIfPresent
@@ -76,11 +79,12 @@
                 (apply [_ _ current]
                   ;; Re-read the clock and session under the key lock, retaining
                   ;; concurrent permission updates and checkpoint ordering.
-                  (let [now-ms (long ((:now-ms-fn deps)))
+                  (let [now-ms  (long ((:now-ms-fn deps)))
                         session (-> current
                                     (assoc :last-active now-ms)
                                     (vary-meta dissoc ::restored?))]
-                    (if (>= now-ms (long (or (:last-active-checkpoint-until current) 0)))
+                    (if (>= now-ms (long (or (:last-active-checkpoint-until
+                                               current) 0)))
                       (persist-session! deps server client-id session)
                       session)))))))))))
 
@@ -138,7 +142,8 @@
 
 (defn load-sessions
   "Restore activity windows without renewing them on each restart. Legacy
-  records have unbounded timestamp lag, so migrate them once to the current time."
+  records have unbounded timestamp lag, so migrate them once to the current
+  time."
   ([sys-conn] (load-sessions sys-conn (System/currentTimeMillis)))
   ([sys-conn now-ms]
    (let [lmdb (session-lmdb sys-conn)]
@@ -146,14 +151,19 @@
      (let [sessions (d/get-range lmdb session-dbi [:all] :uuid :data)
            migrated (into {}
                           (keep (fn [[id session]]
-                                  (when-not (:last-active-checkpoint-until session)
-                                    [id (assoc session :last-active now-ms
-                                                       :last-active-checkpoint-until now-ms)])))
+                                  (when-not (:last-active-checkpoint-until
+                                              session)
+                                    [id (assoc
+                                          session
+                                          :last-active now-ms
+                                          :last-active-checkpoint-until
+                                          now-ms)])))
                           sessions)]
        (when (seq migrated)
          (d/transact-kv lmdb
                         (mapv (fn [[id session]]
-                                (l/kv-tx :put session-dbi id session :uuid :data))
+                                (l/kv-tx :put session-dbi id session :uuid
+                                         :data))
                               migrated)))
        (ConcurrentHashMap.
          ^Map (into {}
@@ -190,46 +200,50 @@
    :consensus-ha? (or (:consensus-ha? a) (:consensus-ha? b))})
 
 (defn- reopen-store!
-  [deps root ^ConcurrentHashMap dbs [db-name {:keys [dbis datalog? consensus-ha?]}]]
+  [deps root ^ConcurrentHashMap dbs
+   [db-name {:keys [dbis datalog? consensus-ha?]}]]
   (if consensus-ha?
     ;; HA runtime identity is node-local and must come from an explicit open.
     (log/info "Skipping automatic reopen of consensus HA database"
               {:db-name db-name :root root})
     (resources/with-acquired
       (fn [own!]
-        (let [m (get dbs db-name {})
+        (let [m       (get dbs db-name {})
               dt-db-v (volatile! nil)
-              store (own! ((:open-store-fn deps) root db-name dbis datalog?)
-                          #(if-let [dt-db @dt-db-v]
-                             (db/close-db dt-db)
-                             ((:close-store-fn deps) %)))]
-          (if (and datalog? (some? ((:consensus-ha-opts-fn deps) store)))
+              store   (own! ((:open-store-fn deps) root db-name dbis datalog?)
+                            #(if-let [dt-db @dt-db-v]
+                               (db/close-db dt-db)
+                               ((:close-store-fn deps) %)))]
+          (if (and datalog?
+                   (some? ((:consensus-ha-opts-fn deps) store)))
             (do
               ;; Legacy sessions may lack the saved HA flag.
               ((:close-store-fn deps) store)
               (log/info "Skipping automatic reopen of consensus HA database"
                         {:db-name db-name :root root}))
-            (let [opts ((:resolved-runtime-opts-fn deps) nil db-name store m)
+            (let [opts  ((:resolved-runtime-opts-fn deps) nil db-name store m)
                   state (cond-> (assoc m :store store :runtime-opts opts)
                           datalog? (assoc :dt-db
                                           (vreset! dt-db-v
                                                    ((:new-runtime-db-fn deps)
                                                     store opts))))]
               (.put dbs db-name
-                    ((:ensure-ha-runtime-fn deps) root db-name state store)))))))))
+                    ((:ensure-ha-runtime-fn deps) root db-name state
+                                                  store)))))))))
 
 (defn- reopen-migrations!
   [open! stores threads]
   (if (<= (min (long threads) (count stores)) 1)
     (run! open! stores)
-    (let [failure (atom nil)
+    (let [failure  (atom nil)
           migrate! (bound-fn [store]
                      (when-not @failure
                        (try
                          (open! store)
                          (catch Throwable t
                            (let [[prior _] (swap-vals! failure #(or % t))]
-                             (when (and prior (not (identical? prior t)))
+                             (when (and prior
+                                        (not (identical? prior t)))
                                (.addSuppressed ^Throwable prior t)))))))]
       (with-open [pool (Executors/newFixedThreadPool
                          (int (min (long threads) (count stores))))]
@@ -248,9 +262,10 @@
    (reopen-dbs deps root clients dbs 1))
   ([deps root clients ^ConcurrentHashMap dbs migration-threads]
    (let [sessions (vals clients)
-         stores (reduce #(merge-with merge-saved-store %1 (:stores %2)) {} sessions)
-         open! #(reopen-store! deps root dbs %)
-         pending (remove #(get-in dbs [(key %) :store]) stores)
+         stores   (reduce #(merge-with merge-saved-store %1 (:stores %2)) {}
+                          sessions)
+         open!    #(reopen-store! deps root dbs %)
+         pending  (remove #(get-in dbs [(key %) :store]) stores)
          {ordinary false migrations true}
          (group-by (fn [[db-name {:keys [consensus-ha?]}]]
                      (boolean (and (> (long migration-threads) 1)
@@ -261,7 +276,8 @@
      (reopen-migrations! open! migrations migration-threads)
      (doseq [db-name (into #{} (mapcat :dt-dbs) sessions)
              :let [m (get dbs db-name)]
-             :when (and (:store m) (not (:dt-db m)))]
+             :when (and (:store m)
+                        (not (:dt-db m)))]
        (.put dbs db-name
              (assoc m :dt-db
                     ((:new-runtime-db-fn deps)
@@ -298,7 +314,8 @@
   (resources/close-all!
     (for [^SelectionKey k ((:connection-keys-fn deps) server)
           :let [state (.attachment k)]
-          :when (and state (= client-id (@state :client-id)))]
+          :when (and state
+                     (= client-id (@state :client-id)))]
       #(try
          ((:cleanup-connection-transactions-fn deps) server k)
          (finally ((:close-conn-fn deps) k))))))
@@ -378,10 +395,10 @@
   a malformed session or failed delete preventing cleanup of other clients."
   [deps server]
   (let [^long timeout ((:idle-timeout-fn deps) server)
-        clients ((:clients-fn deps) server)
-        now-ms  (long ((:now-ms-fn deps)))
-        failure (volatile! nil)
-        failed-count (volatile! 0)]
+        clients       ((:clients-fn deps) server)
+        now-ms        (long ((:now-ms-fn deps)))
+        failure       (volatile! nil)
+        failed-count  (volatile! 0)]
     (doseq [[client-id snapshot] clients]
       (try
         ;; Do not wait on persistence for active sessions. Keep even this

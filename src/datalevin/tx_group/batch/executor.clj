@@ -10,18 +10,21 @@
   The `txlog` and `cpp` adapters implement the production branches; tests also
   drive deterministic fakes.
 
-  The native branch runs on the calling leader thread so native transactions stay
+  The native branch runs on the calling leader thread so native transactions
+  stay
   on their owning thread; the WAL branch runs on the supplied executor (one task
   per environment in production). Neither branch waits for the other's I/O
   except at the gated native commit, and a late branch return cannot publish
   success after the collector fences."
-  (:require [datalevin.tx-group.batch :as batch]
-            [datalevin.tx-group.phase :as phase]
-            [datalevin.txlog.append :as append])
-  (:import [datalevin.utl WalPosition]
-           [java.util.concurrent Executor]
-           [java.util.concurrent.atomic AtomicBoolean]
-           [java.util.concurrent.locks LockSupport]))
+  (:require
+   [datalevin.tx-group.batch :as batch]
+   [datalevin.tx-group.phase :as phase]
+   [datalevin.txlog.append :as append])
+  (:import
+   [datalevin.utl WalPosition]
+   [java.util.concurrent Executor]
+   [java.util.concurrent.atomic AtomicBoolean]
+   [java.util.concurrent.locks LockSupport]))
 
 (defprotocol IWalBranch
   (append-group!
@@ -32,7 +35,8 @@
     "Block until the record's configured policy completes, or throw on failure.
      Returns true when the record is durable at the configured strength and
      false when the policy is complete but durability is not yet confirmed
-     (relaxed append with the force still deferred). `deadline-ns` is the batch's
+     (relaxed append with the force still deferred). `deadline-ns` is the
+     batch's
      absolute preparation cutoff, or zero."))
 
 (defprotocol INativeBranch
@@ -121,7 +125,7 @@
   (run [_]
     (try
       (phase/phase! :wal-start current-batch)
-      (let [value (append-group! wal current-batch lsn)
+      (let [value    (append-group! wal current-batch lsn)
             durable? (boolean (complete-policy!
                                wal value (batch/batch-cutoff current-batch)))]
         (batch/record-wal-policy! current-batch durable?)
@@ -154,16 +158,21 @@
     receipt))
 
 (defn adaptive-policy-runner
-  "Let the native writer read the WAL position while strict durability is pending.
-  A pending gate owns the handoff until the native commit or its retries finish."
+  "Let the native writer read the WAL position while strict durability is
+  pending.
+  A pending gate owns the handoff until the native commit or its retries
+  finish."
   [wal ^Executor worker ^WalPosition position]
-  (let [handoff (ParallelHandoff. wal (AtomicBoolean. false) nil 0 nil nil nil false)
-        ^AtomicBoolean done (completion-flag handoff)
-        clear! #(do (.clear position) (clear-handoff! handoff))
-        drain! #(try
-                  (drain-handoff! handoff)
-                  (when-let [error (handoff-error handoff)] (throw ^Throwable error))
-                  (finally (clear!)))]
+  (let [handoff (ParallelHandoff. wal (AtomicBoolean. false) nil 0 nil nil nil
+                                  false)
+        ^AtomicBoolean done
+        (completion-flag handoff)
+        clear!  #(do (.clear position) (clear-handoff! handoff))
+        drain!  #(try
+                   (drain-handoff! handoff)
+                   (when-let [error (handoff-error handoff)]
+                     (throw ^Throwable error))
+                   (finally (clear!)))]
     (fn [batch lsn apply-suffix!]
       (start-handoff! handoff batch lsn)
       (.start position)
@@ -187,7 +196,8 @@
                 (let [receipt (complete-strict! handoff batch)]
                   (when-not (= record (append/commit-info receipt lsn))
                     (throw (ex-info "WAL position changed before publication"
-                                    {:error :txlog/commit-position-mismatch :lsn lsn})))
+                                    {:error :txlog/commit-position-mismatch
+                                     :lsn lsn})))
                   receipt))
               drain! nil)))
         (catch Throwable t (drain!) (throw t))))))
@@ -197,7 +207,8 @@
   concurrently, then drain WAL before the native transaction may commit. One
   reusable handoff serves the environment; bodies must finish before this call."
   [wal ^Executor wal-executor wake!]
-  (let [handoff (ParallelHandoff. wal (AtomicBoolean. false) nil 0 nil nil nil false)]
+  (let [handoff (ParallelHandoff. wal (AtomicBoolean. false) nil 0 nil nil nil
+                                  false)]
     (fn [batch lsn apply-suffix!]
       (if (= :parallel (batch/batch-schedule batch))
         (do
@@ -209,15 +220,17 @@
               (apply-suffix!)
               (finally
                 (drain-handoff! handoff)
-                (when-let [error (handoff-error handoff)] (throw ^Throwable error))))
+                (when-let [error (handoff-error handoff)]
+                  (throw ^Throwable error))))
             (phase/phase! :before-commit-wait batch)
             (let [token (handoff)]
               (phase/phase! :before-commit-ready batch)
               token)
             (finally (clear-handoff! handoff))))
-        (let [_ (phase/phase! :inline-execution batch)
-              token (append-group! wal batch lsn)
-              durable? (boolean (complete-policy! wal token (batch/batch-cutoff batch)))]
+        (let [_        (phase/phase! :inline-execution batch)
+              token    (append-group! wal batch lsn)
+              durable? (boolean (complete-policy! wal token
+                                                  (batch/batch-cutoff batch)))]
           (batch/record-wal-policy! batch durable?)
           (when-not durable? (wake!))
           (phase/phase! :wal-complete batch)
@@ -239,8 +252,8 @@
   on the worker's own loop."
   [wal native batch lsn wake!]
   (phase/phase! :inline-execution batch)
-  (let [cutoff (batch/batch-cutoff batch)
-        token (append-group! wal batch lsn)
+  (let [cutoff   (batch/batch-cutoff batch)
+        token    (append-group! wal batch lsn)
         durable? (boolean (complete-policy! wal token cutoff))]
     (batch/record-wal-policy! batch durable?)
     (phase/phase! :wal-complete batch)
@@ -287,9 +300,11 @@
   (fn [batch]
     (let [plan (when prepare-batch! (prepare-batch! batch))]
       (when check-batch! (check-batch! batch))
-      (batch/freeze-schedule! batch (long (or (:weight plan) (batch/batch-count batch))) false)
+      (batch/freeze-schedule!
+        batch (long (or (:weight plan) (batch/batch-count batch))) false)
       (batch/begin-dispatch! batch)
-      (if (and plan (zero? (long (:weight plan))))
+      (if (and plan
+               (zero? (long (:weight plan))))
         (:values plan)
         (let [values (apply-rows! native batch #(check-commit-gate! batch))]
           (phase/phase! :execution-complete batch)
@@ -304,7 +319,8 @@
 - `:prepare-batch!` runs on the leader before dispatch (`begin-dispatch!`); it
   finalizes ordered state-dependent preparation and returns the frozen plan: nil
   when every member stayed blind, `{:weight w}` when accepted writes exist, or
-  `{:weight 0 :values values}` when the batch owns no write at all. Blind batches
+  `{:weight 0 :values values}` when the batch owns no write at all. Blind
+  batches
   omit it. The transition rechecks serving status and the batch deadline, so
   preparation that overruns the deadline cancels instead of committing.
   - `:schedule-fn` selects the schedule from the sealed batch; defaults to the
@@ -313,16 +329,19 @@
   - `:wake-maintenance!` nudges the maintenance worker after inline work arms a
   relaxed threshold; defaults to a no-op.
 
-  The fixed schedule is read from the sealed batch: weight-one batches run inline
+  The fixed schedule is read from the sealed batch: weight-one batches run
+  inline
   on the leader, larger batches run the two branches in parallel. Both schedules
   share the same WAL policy and native-commit gate."
   ([wal native next-lsn!]
    (create wal native next-lsn! nil))
-  ([wal native next-lsn! {:keys [wal-executor prepare-batch! check-batch! schedule-fn
+  ([wal native next-lsn! {:keys [wal-executor prepare-batch! check-batch!
+                                 schedule-fn
                                  wake-maintenance!]
                           :or {schedule-fn batch/batch-schedule
                                wake-maintenance! (constantly nil)}}]
-   (let [^Executor wal-executor (or wal-executor clojure.lang.Agent/soloExecutor)
+   (let [^Executor wal-executor
+         (or wal-executor clojure.lang.Agent/soloExecutor)
          ;; One reusable task, completion flag, result slot and commit gate per
          ;; environment executor. The collector serializes its batches.
          handoff (ParallelHandoff. wal (AtomicBoolean. false)
@@ -330,24 +349,25 @@
      (fn [^datalevin.tx_group.batch.Batch batch]
        ;; Ordered preparation runs first and returns the frozen plan, because a
        ;; batch that owns no accepted write must not be given an LSN.
-       (let [plan (when prepare-batch! (prepare-batch! batch))
+       (let [plan     (when prepare-batch! (prepare-batch! batch))
              planned? (some? plan)
              ;; Accepted write weight. A hook that classified nothing leaves
              ;; every member blind, so the batch still owns an LSN and a group.
-             weight (if planned?
-                      (long (:weight plan))
-                      (long (batch/batch-count batch)))
-             lsn (when-not (zero? weight)
-                   (let [lsn (long (next-lsn!))]
-                     (batch/set-lsn! batch lsn)
-                     lsn))]
+             weight   (if planned?
+                        (long (:weight plan))
+                        (long (batch/batch-count batch)))
+             lsn      (when-not (zero? weight)
+                        (let [lsn (long (next-lsn!))]
+                          (batch/set-lsn! batch lsn)
+                          lsn))]
          ;; Ordered preparation publishes the accepted member count, the final
          ;; schedule and the WAL bodies of every accepted member.
          (batch/set-write-count! batch weight)
          (when-not (zero? weight)
            (batch/refresh-wal-bodies! batch)
            (when check-batch! (check-batch! batch)))
-         ;; Preparation is complete. Recheck serving/deadlines and mark the batch
+         ;; Preparation is complete. Recheck serving/deadlines and mark the
+         ;; batch
          ;; dispatched atomically: an overrun preparation phase must cancel here
          ;; rather than commit.
          (let [schedule (schedule-fn batch)]
@@ -355,13 +375,15 @@
            (batch/begin-dispatch! batch)
          (if (zero? weight)
            ;; Nothing accepted, nothing to persist: no LSN, no WAL record and no
-           ;; native write transaction. Each member completes from the result its
+           ;; native write transaction. Each member completes from the result
+           ;; its
            ;; own preparation already produced.
            (do (phase/phase! :zero-write-complete batch)
                ^objects (:values plan))
            (let [values (if (= :inline schedule)
                           (run-inline! wal native batch lsn wake-maintenance!)
-                          (run-parallel! native batch lsn wal-executor handoff))]
+                          (run-parallel! native batch lsn wal-executor
+                                         handoff))]
              ;; Both branches have stopped and the WAL outcome is settled; the
              ;; collector's join/publication now follows.
              (phase/phase! :execution-complete batch)

@@ -41,7 +41,8 @@
                    (case (step-type s)
                      :init     (nil? (:pred s))
                      :merge    (every?
-                                 (comp terminal/independent-scan-predicate? second)
+                                 (comp terminal/independent-scan-predicate?
+                                       second)
                                  (:attrs-v s))
                      :identity true
                      false))
@@ -56,13 +57,16 @@
 
 (defn- long-range-filter
   [range]
-  (let [[[[lower lo :as lower-bound] [upper hi :as upper-bound]]] range
+  (let [[[[lower lo :as lower-bound] [upper hi :as upper-bound]]]
+        range
 
         unbounded-low?  (= lower-bound [:closed c/v0])
         unbounded-high? (= upper-bound [:closed c/vmax])]
     (when (and (= 1 (count range))
-               (or unbounded-low? (and (#{:closed :open} lower) (int? lo)))
-               (or unbounded-high? (and (#{:closed :open} upper) (int? hi))))
+               (or unbounded-low? (and (#{:closed :open} lower)
+                                       (int? lo)))
+               (or unbounded-high? (and (#{:closed :open} upper)
+                                        (int? hi))))
       (let [lo         (if unbounded-low? Long/MIN_VALUE (long lo))
             hi         (if unbounded-high? Long/MAX_VALUE (long hi))
             open-low?  (= :open lower)
@@ -94,9 +98,11 @@
                (nil? (:val init))
                (nil? (:result init))
                (nil? (:result merge-step))
-               (#{:db.type/long :db.type/ref} (:db/valueType (schema init-attr)))
+               (#{:db.type/long :db.type/ref}
+                 (:db/valueType (schema init-attr)))
                (apply distinct? init-attr (map first attrs-v))
-               (every? #(scalar-attr? schema %) (cons init-attr (map first attrs-v)))
+               (every? #(scalar-attr? schema %)
+                       (cons init-attr (map first attrs-v)))
                (every? (comp nil? :fidx second) attrs-v))
       (let [target-cols  (:cols merge-step)
             target-index (cols/find-index key target-cols)]
@@ -115,13 +121,16 @@
                 (let [checks
                       (into [[init-attr {:skip? true :pred pred}]]
                             (comp (remove #(= attr (first %)))
-                               (map (fn [[a opts]] [a (assoc opts :skip? true)])))
+                               (map (fn [[a opts]]
+                                      [a (assoc opts :skip? true)])))
                             attrs-v)
                       check-cost (* (count checks)
                                     (double c/magic-cost-merge-scan-v))
                       tuple-cost (+ (double c/magic-cost-hash-join-output-tuple)
-                                    (double c/magic-cost-hash-join-output-cell))]
-                  (assoc branch :access :hash-postings :attr attr :attrs-v checks
+                                    (double
+                                      c/magic-cost-hash-join-output-cell))]
+                  (assoc branch :access :hash-postings :attr attr :attrs-v
+                         checks
                          :input-size size
                          :posting-cost (+ (double c/magic-cost-link-retrieval)
                                           tuple-cost check-cost)
@@ -136,9 +145,9 @@
   [database steps step-type]
   (when-let [{:keys [prefix index] :as branch}
              (terminal/posting-count-plan database steps step-type)]
-    (let [input (:cols (peek prefix))
+    (let [input  (:cols (peek prefix))
           output (:cols (peek steps))
-          link (peek (pop steps))]
+          link   (peek (pop steps))]
       (when (and (< (long index) (count input))
                  (not (contains? (cols/cols->attrs input) (:var link)))
                  (= (mapv cols/column-var input)
@@ -185,15 +194,18 @@
                  (let [sample (FastList. (int posting-sample-size))]
                    (dotimes [i posting-sample-size]
                      (.add sample
-                           (.get keys (int (quot (* i n) posting-sample-size)))))
+                           (.get keys
+                                 (int (quot (* i n) posting-sample-size)))))
                    sample))]
     (when-let [summary (storage/long-key-fanout-summary
                          (.-store database) attr sample 0)]
       (/ (double (:sum summary)) (long (:n summary))))))
 
 (defn hash-postings-cheaper?
-  "Price the first batch's actual distinct keys and sample their posting lengths."
-  [database {:keys [attr input-size scan-cost] :as branch} ^List keys batch-size]
+  "Price the first batch's actual distinct keys and sample their posting
+  lengths."
+  [database {:keys [attr input-size scan-cost] :as branch} ^List keys
+   batch-size]
   (when-let [degree (sample-degree database attr keys)]
     (let [batches (if (< (long batch-size) (long c/query-pipe-batch-size))
                     1.0
@@ -205,7 +217,8 @@
   "Price one branch over the complete set of anchor keys."
   [database {:keys [attr scan-access scan-cost] :as branch} ^List keys]
   (let [degree (when (pos? (.size keys)) (sample-degree database attr keys))]
-    (if (and degree (<= (* (.size keys) (double degree)) max-scan-rows)
+    (if (and degree
+             (<= (* (.size keys) (double degree)) max-scan-rows)
              (< (indexed-cost branch (.size keys) (double degree))
                 (double scan-cost)))
       :probe
@@ -226,7 +239,8 @@
    ^List keys batch-size live-size]
   (let [batch-size (long batch-size)
         complete?  (< batch-size (long c/query-pipe-batch-size))]
-    (if (and (pos? (.size keys)) (<= (long target-rows) max-scan-rows)
+    (if (and (pos? (.size keys))
+             (<= (long target-rows) max-scan-rows)
              (or complete? (= :indexed access) (< (long live-size) batch-size)))
       (let [batches  (if complete?
                        1.0
@@ -271,8 +285,10 @@
   "Keep the cheapest exact count over a suffix of independently bound joins.
   A branch may be moved past an earlier expansion only if its key predates it."
   [database steps estimates step-type]
-  (when (and (seq estimates) (< 1 (count steps))
-             (instance? DB database) (instance? Store (.-store ^DB database))
+  (when (and (seq estimates)
+             (< 1 (count steps))
+             (instance? DB database)
+             (instance? Store (.-store ^DB database))
              (not (db/pending-tx-cache? database)))
     (let [last-step (peek steps)
           hash?     (= :hash-join (step-type last-step))
@@ -285,19 +301,24 @@
               first-branch (dissoc terminal :prefix)]
           (when-let [initial (priced-plan
                                database estimates prefix [first-branch])]
-            (loop [t prefix branches [first-branch] best initial]
+            (loop [t        prefix
+                   branches [first-branch]
+                   best     initial]
               (let [{earlier :prefix :as branch}
                     (posting-branch database t step-type)
                     width (count (:cols (peek earlier)))]
-                (if (and branch (every? #(< (long (:index %)) width) branches))
+                (if (and branch
+                         (every? #(< (long (:index %)) width) branches))
                   (let [branches  (into [(dissoc branch :prefix)] branches)
                         candidate (priced-plan
                                     database estimates earlier branches)]
                     (recur earlier
                            branches
                            (if (and candidate
-                                    ;; Counting a hash branch builds its full target.
-                                    ;; Require enough avoided prefix work to pay for it.
+                                    ;; Counting a hash branch builds its full
+                                    ;; target.
+                                    ;; Require enough avoided prefix work to pay
+                                    ;; for it.
                                     (or (not hash?)
                                         (<= (long (:target-rows first-branch))
                                             (- (long (:size initial))
@@ -309,9 +330,12 @@
                           (= :dense (:access (first (:branches best)))))
                     best
                     ;; Reverse-reference targets already have SIP. Comparing
-                    ;; only with a full scan can overvalue repeated probes there.
-                    (when (and hash? (= :val-eq (get-in last-step [:link :type]))
-                               (nil? (:sip-domain-id last-step)))
+                    ;; only with a full scan can overvalue repeated probes
+                    ;; there.
+                    (when
+                      (and hash?
+                           (= :val-eq (get-in last-step [:link :type]))
+                           (nil? (:sip-domain-id last-step)))
                       (when-let [probe (hash-posting-plan
                                          database first-branch (:size initial)
                                          step-type)]

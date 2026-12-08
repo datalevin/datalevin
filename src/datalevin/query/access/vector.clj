@@ -154,7 +154,8 @@
                 remaining
                 (loop [n         0
                        remaining remaining]
-                  (if (and (< (long n) page-size) (seq remaining))
+                  (if (and (< (long n) page-size)
+                           (seq remaining))
                     (do
                       (.add batch (first remaining))
                       (recur (unchecked-inc n) (next remaining)))
@@ -163,7 +164,8 @@
                 index       (+ (long index) batch-count)
                 exhausted?  (nil? (seq remaining))
                 boundary
-                (when (and (<= 0 distance-idx) (pos? batch-count))
+                (when (and (<= 0 distance-idx)
+                           (pos? batch-count))
                   (tuple-distance (.get batch (dec (int batch-count)))
                                   distance-idx))
                 boundary-complete?
@@ -199,15 +201,15 @@
                (instance? Store (.-store ^DB source)))
         (if-let [request (request-for source spec)]
           (if (request-compatible? request spec)
-            (let [range-rows  (request-range-rows request)
+            (let [range-rows   (request-range-rows request)
                   distance-var (request-distance-var request spec)
                   distance-idx
                   (long
                     (if distance-var
                       (.indexOf ^java.util.List (:cols spec) distance-var)
                       -1))
-                  ordered?    (<= 0 distance-idx)
-                  ordering    (when ordered? [[distance-var :asc]])
+                  ordered?     (<= 0 distance-idx)
+                  ordering     (when ordered? [[distance-var :asc]])
                   capabilities
                   (cond-> #{:complete :resumable}
                     ordered?

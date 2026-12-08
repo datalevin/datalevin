@@ -128,18 +128,18 @@
   [access-plans]
   (reduce
     (fn [best {:keys [correlated? estimate]}]
-      (let [sample-rows (long (or (:sample-rows estimate) 0))
+      (let [sample-rows   (long (or (:sample-rows estimate) 0))
             sample-output (long (or (:sample-output estimate) 0))
-            output-rows (qaccess/estimate-output-rows estimate)
-            yield       (:yield estimate)]
+            output-rows   (qaccess/estimate-output-rows estimate)
+            yield         (:yield estimate)]
         (if (and (not correlated?)
                  (= :sampled (:confidence estimate))
                  (pos? sample-rows)
                  (pos? sample-output)
                  (number? yield)
                  (pos? output-rows))
-          (let [rows (estimate-round (* (double output-rows)
-                                        (double yield)))
+          (let [rows      (estimate-round (* (double output-rows)
+                                             (double yield)))
                 candidate {:rows          rows
                            :sample-rows   sample-rows
                            :sample-output sample-output

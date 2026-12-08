@@ -49,7 +49,8 @@
 
 (defn- safe-read-edn-file
   [path]
-  (when (and (string? path) (u/file-exists path))
+  (when (and (string? path)
+             (u/file-exists path))
     (try
       (-> path slurp edn/read-string)
       (catch Throwable _
@@ -57,7 +58,8 @@
 
 (defn- safe-read-long-file
   [path]
-  (when (and (string? path) (u/file-exists path))
+  (when (and (string? path)
+             (u/file-exists path))
     (try
       (some-> path slurp str/trim parse-long)
       (catch Throwable _
@@ -293,8 +295,10 @@
                                node
                                (remote/fencing-mode-file node)
                                "success\n")
-        (delete-remote-path! deps ssh node (remote/storage-fault-state-file node))
-        (delete-remote-path! deps ssh node (remote/snapshot-failpoint-file node))))))
+        (delete-remote-path! deps ssh node (remote/storage-fault-state-file
+                                             node))
+        (delete-remote-path! deps ssh node (remote/snapshot-failpoint-file
+                                             node))))))
 
 (defn- remote-network-node-state
   [{:keys [clusters endpoint-for-node]} cluster-id logical-node]
@@ -324,7 +328,8 @@
     (when-let [{:keys [remote? ssh node-by-name]} (get @clusters cluster-id)]
       (when remote?
         (doseq [[logical-node node] node-by-name
-                :when (get-in @clusters [cluster-id :live-nodes logical-node] true)]
+                :when (get-in @clusters [cluster-id :live-nodes logical-node]
+                              true)]
           (write-remote-content! deps
                                  ssh
                                  node
@@ -355,7 +360,7 @@
   [{:keys [now-ms] :as deps} ssh node timeout-ms]
   (let [deadline (+ (now-ms) (long timeout-ms))]
     (loop [last-state nil]
-      (let [state (remote-node-state* deps ssh (:logical-node node) node)
+      (let [state  (remote-node-state* deps ssh (:logical-node node) node)
             status (:status state)]
         (cond
           (= :running status)
@@ -389,11 +394,13 @@
       (with-control-ssh ssh
         (control/on (:logical-node node)
           (control/exec :mkdir :-p (:root node))
-          (control/upload local-config-path (remote-config-path-for-node node)))))))
+          (control/upload local-config-path (remote-config-path-for-node
+                                              node)))))))
 
 (defn persist-remote-config!
   [{:keys [clusters]} cluster-id]
-  (when-let [{:keys [remote? remote-config remote-config-path]} (get @clusters cluster-id)]
+  (when-let [{:keys [remote? remote-config remote-config-path]}
+             (get @clusters cluster-id)]
     (when remote?
       (spit remote-config-path (pr-str remote-config))
       remote-config-path)))
@@ -407,13 +414,14 @@
     :else
     (if-let [f (:start-launcher remote-launcher-ops)]
       (f ssh repo-root node verbose?)
-      (let [launcher-args (cond-> [(remote-script-path repo-root
-                                                       "start-remote-node")
-                                   "--config"
-                                   (remote-config-path-for-node node)
-                                   "--node"
-                                   (:logical-node node)]
-                            verbose? (conj "--verbose"))
+      (let [launcher-args
+            (cond-> [(remote-script-path repo-root
+                                         "start-remote-node")
+                     "--config"
+                     (remote-config-path-for-node node)
+                     "--node"
+                     (:logical-node node)]
+              verbose? (conj "--verbose"))
             command (str "mkdir -p " (control/escape (:root node))
                          " && python3 "
                          (control/escape
@@ -442,7 +450,8 @@
             (control/exec :bash :-lc
                           (str "script/jepsen/stop-remote-node"
                                " --config "
-                               (control/escape (remote-config-path-for-node node))
+                               (control/escape (remote-config-path-for-node
+                                                 node))
                                " --node "
                                (control/escape (:logical-node node))))))))))
 
@@ -465,14 +474,17 @@
 (defn remote-admin-client!
   [{:keys [clusters admin-uri conn-client-opts]} cluster-id logical-node]
   (locking clusters
-    (let [{:keys [node-by-name]} (get @clusters cluster-id)
+    (let [{:keys [node-by-name]}
+          (get @clusters cluster-id)
           endpoint (get-in node-by-name [logical-node :endpoint])
-          existing (get-in @clusters [cluster-id :remote-admin-clients logical-node])]
+          existing (get-in @clusters [cluster-id :remote-admin-clients
+                                      logical-node])]
       (cond
         (nil? endpoint)
         nil
 
-        (and existing (not (cl/disconnected? existing)))
+        (and existing
+             (not (cl/disconnected? existing)))
         existing
 
         :else
@@ -498,9 +510,11 @@
 
 (defn close-remote-admin-client!
   [{:keys [clusters]} cluster-id logical-node]
-  (when-let [client (get-in @clusters [cluster-id :remote-admin-clients logical-node])]
+  (when-let [client (get-in @clusters [cluster-id :remote-admin-clients
+                                       logical-node])]
     (safe-disconnect-client! client)
-    (swap! clusters assoc-in [cluster-id :remote-admin-clients logical-node] nil)))
+    (swap! clusters assoc-in [cluster-id :remote-admin-clients logical-node]
+           nil)))
 
 (defn safe-stop-remote-launcher!
   [deps ssh repo-root node]
@@ -510,7 +524,8 @@
       nil)))
 
 (defn build-remote-cluster-state
-  [cluster-id config config-path ssh topology workload base-opts setup-timeout-ms
+  [cluster-id config config-path ssh topology workload base-opts
+   setup-timeout-ms
    verbose?]
   (let [data-nodes    (:data-nodes topology)
         control-nodes (:control-nodes topology)
@@ -597,7 +612,8 @@
       (doseq [node all-nodes]
         (upload-remote-config! deps ssh node config-path))
       (doseq [node all-nodes]
-        (safe-stop-remote-launcher! deps ssh (remote-node-repo-root config node) node))
+        (safe-stop-remote-launcher! deps ssh (remote-node-repo-root config node)
+                                    node))
       (doseq [node all-nodes]
         (sync-remote-node-control-defaults! deps ssh node))
       (doseq [nodes launch-stages
@@ -637,7 +653,8 @@
 (defn teardown-remote-cluster!
   [{:keys [clusters] :as deps} cluster-id]
   (when-let [{:keys [node-by-name ssh] :as cluster} (get @clusters cluster-id)]
-    (doseq [logical-node (keys (:remote-admin-clients (get @clusters cluster-id)))]
+    (doseq [logical-node (keys (:remote-admin-clients
+                                 (get @clusters cluster-id)))]
       (close-remote-admin-client! deps cluster-id logical-node))
     (doseq [node (reverse (vals node-by-name))]
       (safe-stop-remote-launcher! deps

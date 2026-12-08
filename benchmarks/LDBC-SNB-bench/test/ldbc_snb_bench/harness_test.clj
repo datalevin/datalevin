@@ -40,20 +40,23 @@
          (harness/latency-summary [4.0 1.0 3.0 2.0]))))
 
 (deftest deterministic-parameter-schedule-test
-  (let [all-defs [{:name "IC1"} {:name "IC2"}]
-        source {:kind :edn
-                :parameters {:ic1 (mapv #(hash-map :person-id %
-                                                   :first-name "A")
-                                        (range 20))
-                             :ic2 (mapv #(hash-map :person-id %
-                                                   :max-date (java.util.Date. 0))
-                                        (range 20))}
-                :origins {:ic1 {:kind :edn} :ic2 {:kind :edn}}}
-        opts {:parameter-count 5 :seed 17 :scale-factor "1"}
+  (let [all-defs       [{:name "IC1"} {:name "IC2"}]
+        source         {:kind :edn
+                        :parameters {:ic1 (mapv #(hash-map :person-id %
+                                                           :first-name "A")
+                                                (range 20))
+                                     :ic2 (mapv #(hash-map :person-id %
+                                                           :max-date
+                                                           (java.util.Date. 0))
+                                                (range 20))}
+                        :origins {:ic1 {:kind :edn} :ic2 {:kind :edn}}}
+        opts           {:parameter-count 5 :seed 17 :scale-factor "1"}
         first-schedule (harness/build-schedule all-defs all-defs source opts {})
-        second-schedule (harness/build-schedule all-defs all-defs source opts {})
-        ic2-only (harness/build-schedule all-defs [(second all-defs)]
-                                         source opts {})]
+        second-schedule
+        (harness/build-schedule all-defs all-defs source opts
+                                {})
+        ic2-only       (harness/build-schedule all-defs [(second all-defs)]
+                                               source opts {})]
     (is (= (mapv #(dissoc % :query-def) first-schedule)
            (mapv #(dissoc % :query-def) second-schedule)))
     (is (= 10 (count first-schedule)))
@@ -62,7 +65,7 @@
     (is (= 5 (count (distinct (map :source-index ic2-only)))))))
 
 (deftest correctness-gated-repetition-test
-  (let [calls (atom 0)
+  (let [calls  (atom 0)
         result (harness/benchmark-parameter
                  entry
                  (fn [_]
@@ -79,7 +82,7 @@
     (is (= :passed (get-in result [:correctness :status])))))
 
 (deftest oracle-failure-stops-before-timing-test
-  (let [calls (atom 0)
+  (let [calls  (atom 0)
         result (harness/benchmark-parameter
                  (assoc entry :expected-count 2)
                  (fn [_]
@@ -94,7 +97,7 @@
     (is (empty? (:samples-ms result)))))
 
 (deftest repeat-digest-failure-test
-  (let [calls (atom 0)
+  (let [calls  (atom 0)
         result (harness/benchmark-parameter
                  (dissoc entry :expected-count)
                  (fn [_]
@@ -108,7 +111,7 @@
     (is (= :measurement (:phase result)))))
 
 (deftest verification-can-be-explicitly-skipped-test
-  (let [calls (atom 0)
+  (let [calls  (atom 0)
         result (harness/benchmark-parameter
                  entry
                  (fn [_]
@@ -123,7 +126,7 @@
     (is (= :skipped (get-in result [:correctness :status])))))
 
 (deftest schedule-runs-complete-passes-test
-  (let [calls (atom [])
+  (let [calls   (atom [])
         entries [entry
                  (assoc entry
                         :query-def {:name "IC2" :description "second"}

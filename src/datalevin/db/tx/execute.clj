@@ -8,8 +8,10 @@
 ;; You must not remove this notice, or any other, from this software.
 ;;
 (ns ^:no-doc datalevin.db.tx.execute
-  "Execute normalized scalar, blind and patch operands against the current writer.
-  Raw-form binding lives in tx.bind; ordered/dynamic attempts live in tx.dynamic."
+  "Execute normalized scalar, blind and patch operands against the current
+  writer.
+  Raw-form binding lives in tx.bind; ordered/dynamic attempts live in
+  tx.dynamic."
   (:require
    [datalevin.constants :as c]
    [datalevin.datom :as d :refer [datom]]
@@ -25,7 +27,8 @@
    [datalevin.validate :as vld])
   (:import
    [datalevin.datom Datom]
-   [datalevin.db.tx.plan BlindEntity ScalarEidBound ScalarEntityRead ScalarMapRows ScalarSequence]
+   [datalevin.db.tx.plan BlindEntity ScalarEidBound ScalarEntityRead
+    ScalarMapRows ScalarSequence]
    [datalevin.utl QueryKey$EquivSet]
    [clojure.lang LazilyPersistentVector]
    [org.eclipse.collections.impl.list.mutable FastList]
@@ -65,7 +68,8 @@
                         (let [pending (.subSet index (datom eid attr nil c/tx0)
                                                (datom eid attr nil c/txmax))]
                           (if (.isEmpty pending) values
-                              (assoc values attr (:v (txcommon/first-added-datom pending))))))
+                              (assoc values attr (:v (txcommon/first-added-datom
+                                                       pending))))))
                       nil names))))))))
 
 (defn- read-overlay-rows
@@ -73,8 +77,8 @@
   stored columns, and omit reads for columns supplied by the pending overlay."
   [read-stored ids ^ScalarEntityRead layout overlay]
   (let [^objects names (.-names layout)
-        ^longs aids (.-aids layout)
-        pending (mapv #(when % (overlay % names)) ids)]
+        ^longs aids    (.-aids layout)
+        pending        (mapv #(when % (overlay % names)) ids)]
     (if-not (some some? pending)
       (read-stored ids layout)
       (let [groups
@@ -83,8 +87,9 @@
                 (if (or (nil? (nth ids i)) (= (count values) (alength names)))
                   groups
                   (let [missing (when values
-                                  (filterv #(not (contains? values (aget names %)))
-                                           (range (alength names))))]
+                                  (filterv
+                                    #(not (contains? values (aget names %)))
+                                    (range (alength names))))]
                     (update groups missing (fnil conj []) i))))
               {} pending)]
         (persistent!
@@ -97,7 +102,8 @@
                              layout)
                     stored (read-stored (mapv #(nth ids %) positions) layout)]
                 (reduce-kv (fn [out j i]
-                             (assoc! out i (merge (nth stored j) (nth pending i))))
+                             (assoc! out i
+                                     (merge (nth stored j) (nth pending i))))
                            out positions)))
             (transient pending) groups))))))
 
@@ -116,15 +122,16 @@
   [read-rows layouts layout-key prepare-layout append init]
   (let [read-group
         (fn [out group]
-          (let [ids (mapv key group)
+          (let [ids    (mapv key group)
                 layout (prepare-layout (val (first group)))
-                rows (read-rows ids layout)]
+                rows   (read-rows ids layout)]
             (reduce-kv (fn [out i entry]
                          (append out (key entry) (val entry) (nth rows i)))
                        out group)))]
     (if (= 1 (count layouts))
       (read-group init [(first layouts)])
-      (reduce read-group init (vals (group-by (comp layout-key val) layouts))))))
+      (reduce read-group init
+              (vals (group-by (comp layout-key val) layouts))))))
 
 (def ^:private projected-absent (Object.))
 
@@ -143,7 +150,8 @@
               (if-let [^ints slots (.-operand-slots layout)]
                 (let [^objects names (.-names layout)]
                   (dotimes [j (alength slots)]
-                    (aset out (int (aget slots j)) (projected-value row (aget names j))))
+                    (aset out (int (aget slots j))
+                          (projected-value row (aget names j))))
                   unindexed)
                 (assoc unindexed eid (or row {}))))
             nil)]
@@ -167,7 +175,8 @@
   "Inline the step in the loop so the operand and output layouts need no
   per-row callback. A scratch cursor is primitive; vector state is not."
   [[index start out initial] size & step]
-  `(loop [~index ~start ~out ~initial]
+  `(loop [~index ~start
+          ~out   ~initial]
      (if (< ~index ~size)
        (recur (unchecked-inc ~index) (do ~@step))
        ~out)))
@@ -185,19 +194,25 @@
         result     (gensym "result")
         datom      (with-meta old {:tag 'datalevin.datom.Datom})
         slots      (when slots (with-meta slots {:tag 'objects}))
-        [opcode match raw-value default-tx] instruction
+        [opcode match raw-value default-tx]
+        instruction
         emit       (if annotations
                      `(txcommon/emit-transition
-                        ~append ~out ~e ~attr ~old-value ~value ~tx-id ~annotations)
+                        ~append ~out ~e ~attr ~old-value ~value ~tx-id
+                        ~annotations)
                      `(txcommon/emit-transition
                         ~append ~out ~e ~attr ~old-value ~value ~tx-id))]
-    `(let [~slot-index ~(when slots `(int ~slot))
-           ~old ~(if slots
-                   `(let [saved# (if ~forward? (aget ~slots ~slot-index) unread-scalar-slot)]
-                      (if (identical? saved# unread-scalar-slot) ~read-old saved#))
-                   read-old)
-           ~old-value ~(if instruction `(idx/datom-prepared-value ~datom) old)
-           ~add? ~(if instruction `(case ~opcode (:add :cas) true false) true)
+    `(let [~slot-index
+           ~(when slots `(int ~slot))
+           ~old    ~(if slots
+                      `(let [saved# (if ~forward? (aget ~slots ~slot-index)
+                                      unread-scalar-slot)]
+                         (if (identical? saved# unread-scalar-slot) ~read-old
+                           saved#))
+                      read-old)
+           ~old-value
+           ~(if instruction `(idx/datom-prepared-value ~datom) old)
+           ~add?   ~(if instruction `(case ~opcode (:add :cas) true false) true)
            ~before ~(when slots `(when ~forward? (count ~out)))
            ~result
            ~(if instruction
@@ -210,8 +225,10 @@
                    (if (and ~old
                             (or (identical? :clear ~opcode)
                                 (nil? ~match)
-                                (zero? (long (d/compare-index-values (.-v ~datom) ~match)))))
-                     (~append ~out (idx/retraction ~e ~attr ~old-value ~default-tx))
+                                (zero? (long (d/compare-index-values
+                                               (.-v ~datom) ~match)))))
+                     (~append ~out (idx/retraction ~e ~attr ~old-value
+                                                   ~default-tx))
                      ~out)))
               emit)]
        ~(when slots
@@ -233,16 +250,21 @@
         e           (gensym "e")
         attr        (gensym "attr")
         annotations (gensym "annotations")]
-    `(let [~entry-sym ~entry
-           ~e (nth ~entry-sym ~entry-offset)
-           ~attr (nth ~entry-sym ~attr-offset)
-           value# (nth ~entry-sym ~value-offset)
-           tx# ~(if stamps? `(long (or (nth ~entry-sym (inc ~value-offset) nil) ~tx-id)) tx-id)
-           ~annotations ~(when stamps? `(nth ~entry-sym (+ ~value-offset 2) nil))]
+    `(let [~entry-sym   ~entry
+           ~e           (nth ~entry-sym ~entry-offset)
+           ~attr        (nth ~entry-sym ~attr-offset)
+           value#       (nth ~entry-sym ~value-offset)
+           tx#
+           ~(if stamps? `(long (or (nth ~entry-sym (inc ~value-offset) nil)
+                                   ~tx-id)) tx-id)
+           ~annotations ~(when stamps? `(nth ~entry-sym (+ ~value-offset 2)
+                                             nil))]
        (stamp-scalar
          ~append ~out [~e ~attr value# tx# ~(when stamps? annotations)]
          ~(if projection
-            `(if-some [v# (when ~projection (aget ~(with-meta projection {:tag 'objects}) ~index))]
+            `(if-some [v# (when ~projection
+                            (aget ~(with-meta projection {:tag 'objects})
+                                  ~index))]
                (when-not (identical? v# projected-absent) v#)
                (~read-old ~db ~e ~attr))
             `(~read-old ~db ~e ~attr))
@@ -261,14 +283,16 @@
   "Check scalar instructions against the active allocation floor. Ad hoc plans
   and replaced operands use the ordinary per-entry check."
   [plan ^long max-eid]
-  (let [operands (:entries plan)
-        strategy (:strategy plan)
+  (let [operands              (:entries plan)
+        strategy              (:strategy plan)
         ^ScalarEidBound bound (:eid-bound plan)]
-    (if (and bound (identical? operands (.-operands bound))
+    (if (and bound
+             (identical? operands (.-operands bound))
              (identical? strategy (.-strategy bound)))
       (<= (.-required-eid bound) max-eid)
       (scalar-entities-within-bound?
-        (if (instance? ScalarSequence operands) (.-entries ^ScalarSequence operands) operands)
+        (if (instance? ScalarSequence operands)
+          (.-entries ^ScalarSequence operands) operands)
         max-eid (if (identical? strategy :scalar-operations) 1 0)))))
 
 (defn execute-scalar-region
@@ -281,21 +305,28 @@
          n            (count entries)
          attr-offset  (inc entry-offset)
          value-offset (+ 2 entry-offset)
-         specialize?  (and specialize? (nil? layouts))]
-     (if (and specialize? (= n 1))
+         specialize?  (and specialize?
+                           (nil? layouts))]
+     (if (and specialize?
+              (= n 1))
        (stamp-scalar-entry conj [] db (nth entries 0)
          [entry-offset attr-offset value-offset] tx-id
          txcommon/preparation-first-v false nil nil nil)
-       (let [preparation txcommon/*batch-prepare*
-             ^objects projected (projected-operand-values db entries layouts attr-offset)
-             read-old (if (and (< 1 n) (nil? projected))
-                        (txcommon/scalar-value-reader db preparation)
-                        txcommon/preparation-first-v)]
+       (let [preparation        txcommon/*batch-prepare*
+             ^objects projected (projected-operand-values db entries layouts
+                                                          attr-offset)
+             read-old           (if (and (< 1 n)
+                                         (nil? projected))
+                                  (txcommon/scalar-value-reader db preparation)
+                                  txcommon/preparation-first-v)]
          (if specialize?
            (if-let [^objects buffer
                     (when (and (<= n 16)
-                               (instance? datalevin.db.tx.common.ScalarDatomBuffer preparation))
-                      (txcommon/acquire-scalar-datom-buffer! preparation (* 2 n)))]
+                               (instance?
+                                 datalevin.db.tx.common.ScalarDatomBuffer
+                                 preparation))
+                      (txcommon/acquire-scalar-datom-buffer!
+                        preparation (* 2 n)))]
              (try
                (let [append (fn [out datom]
                               (let [out (long out)]
@@ -303,23 +334,28 @@
                                 (unchecked-inc out)))
                      used   (long
                               (scalar-loop [i 0 out 0] n
-                                (long (stamp-scalar-entry append out db (nth entries i)
-                                        [entry-offset attr-offset value-offset] tx-id
+                                (long (stamp-scalar-entry append out db
+                                                          (nth entries i)
+                                        [entry-offset attr-offset value-offset]
+                                                          tx-id
                                         read-old false nil nil nil))))]
                  ;; The batch buffer is borrowed, including on retry or abort.
                  (if (zero? used) []
-                     (LazilyPersistentVector/createOwning (Arrays/copyOf buffer (int used)))))
+                     (LazilyPersistentVector/createOwning
+                       (Arrays/copyOf buffer (int used)))))
                (finally
                  (Arrays/fill buffer (int 0) (int (* 2 n)) nil)
                  (txcommon/release-scalar-datom-buffer! preparation buffer)))
              (persistent!
                (scalar-loop [i 0 out (transient [])] n
                  (stamp-scalar-entry conj! out db (nth entries i)
-                   [entry-offset attr-offset value-offset] tx-id read-old false nil nil nil))))
+                   [entry-offset attr-offset value-offset] tx-id read-old false
+                                     nil nil nil))))
            (persistent!
              (scalar-loop [i 0 out (transient [])] n
                (stamp-scalar-entry conj! out db (nth entries i)
-                 [entry-offset attr-offset value-offset] tx-id read-old true projected i nil)))))))))
+                 [entry-offset attr-offset value-offset] tx-id read-old true
+                                   projected i nil)))))))))
 
 (defmacro ^:private slotted-scalar-datoms
   [db operands tx-id read-old program?]
@@ -329,16 +365,18 @@
         i       (gensym "i")
         out     (gensym "out")]
     `(let [operands# ~operands
-           ~entries (.-entries ^ScalarSequence operands#)
-           ~indices (.-slots ^ScalarSequence operands#)
-           ~slots (scalar-slots (.-slot-count ^ScalarSequence operands#))
-           n# (count ~entries)]
+           ~entries  (.-entries ^ScalarSequence operands#)
+           ~indices  (.-slots ^ScalarSequence operands#)
+           ~slots    (scalar-slots (.-slot-count ^ScalarSequence operands#))
+           n#        (count ~entries)]
        (persistent!
          (scalar-loop [~i 0 ~out (transient [])] n#
            ~(if program?
-              `(let [[e# attr# opcode# match# value# tx# annotations# raw-value#]
+              `(let [[e# attr# opcode# match# value# tx# annotations#
+                      raw-value#]
                      (nth ~entries ~i)]
-                 (stamp-scalar conj! ~out [e# attr# value# (long (or tx# ~tx-id)) annotations#]
+                 (stamp-scalar conj! ~out [e# attr# value#
+                                           (long (or tx# ~tx-id)) annotations#]
                    (~read-old ~db e# attr#)
                    {:slots ~slots :slot (aget ~indices ~i)
                     :instruction [opcode# match# raw-value# ~tx-id]}))
@@ -347,7 +385,8 @@
                  {:slots ~slots :slot (aget ~indices ~i)})))))))
 
 (defn execute-scalar-sequence
-  "Run an add-only sequence, forwarding values without mutating the pending view."
+  "Run an add-only sequence, forwarding values without mutating the pending
+  view."
   ([report ^ScalarSequence operands tx-id]
    (execute-scalar-sequence report operands tx-id
      (if (< 1 (count (.-entries operands)))
@@ -373,14 +412,16 @@
 (defn execute-scalar-report
   "Emit already-bound scalar operands into a fresh adapter-owned report.
   Caller retains epoch, ID-bound and alias admission, transaction ID binding
-  and read-layout selection. A nonempty attempt declines before old-value reads."
+  and read-layout selection. A nonempty attempt declines before old-value
+  reads."
   ([report entries layouts tx-id specialize?]
    (execute-scalar-report report entries layouts tx-id specialize? 0))
   ([report entries layouts tx-id specialize? entry-offset]
    (when (txcommon/fresh-report? report)
      (let [db (:db-after report)]
        (txcommon/stamped-report report db tx-id
-         (execute-scalar-region db entries layouts tx-id specialize? entry-offset))))))
+         (execute-scalar-region db entries layouts tx-id specialize?
+                                entry-offset))))))
 
 (defmacro ^:private scalar-map-datoms
   [db rows eids attributes size projected read-old tx-id slots bases]
@@ -390,8 +431,13 @@
     ;; Keep the row and column cursors in one loop. A nested loop used as
     ;; a recur argument compiles to a fresh closure for each map row.
     `(let [width# (alength ~attributes)]
-       (loop [~row-index 0 ~column (long width#) row# nil e# 0
-              projected# nil ~base -1 out# (transient [])]
+       (loop [~row-index 0
+              ~column    (long width#)
+              row#       nil
+              e#         0
+              projected# nil
+              ~base      -1
+              out#       (transient [])]
          (if (== ~column width#)
            (if (< ~row-index ~size)
              (recur (unchecked-inc ~row-index) 0
@@ -400,11 +446,12 @@
                     ~(if bases `(dec (aget ~bases ~row-index)) -1)
                     out#)
              (persistent! out#))
-           (let [attr# (aget ~attributes ~column)
+           (let [attr#  (aget ~attributes ~column)
                  value# (.valAt ^clojure.lang.ILookup row# attr#)]
              (recur ~row-index (unchecked-inc ~column) row# e# projected# ~base
                     (stamp-scalar conj! out# [e# attr# value# ~tx-id nil]
-                      (if projected# (get projected# attr#) (~read-old ~db e# attr#))
+                      (if projected# (get projected# attr#)
+                        (~read-old ~db e# attr#))
                       ~(when slots
                          `{:slots ~slots :slot (+ ~base ~column)
                            :forward? (>= ~base 0)})))))))))
@@ -417,12 +464,14 @@
                (<= (.-max-eid operands) (long (:max-eid db))))
       (let [rows        (.-rows operands)
             ^longs eids (.-eids operands)
-            ^objects attributes (.-attributes operands)
+            ^objects attributes
+            (.-attributes operands)
             size        (count rows)
             layout      (.-read-layout operands)
             projected   (when layout
                           ((projection-reader db) (.-read-ids operands) layout))
-            read-old    (if (and (< 1 size) (nil? projected))
+            read-old    (if (and (< 1 size)
+                                 (nil? projected))
                           (txcommon/scalar-value-reader db)
                           txcommon/preparation-first-v)
             ^ints bases (.-slot-bases operands)]
@@ -435,7 +484,8 @@
                                tx-id nil nil)))))))
 
 (defn execute-blind-inserts
-  "Bind normalized new-entity operands and emit datoms without reading raw forms.
+  "Bind normalized new-entity operands and emit datoms without reading raw
+  forms.
   The caller owns the writer, current allocation maxima and epoch validation."
   [report ^FastList entities auto-entity-time?]
   (when (txcommon/fresh-report? report)
@@ -449,11 +499,12 @@
                  tempids  (transient {})
                  next-eid (long (:max-eid db))]
             (if (< i entity-count)
-              (let [^BlindEntity entity (.get entities i)
-                    eid                 (unchecked-inc next-eid)
-                    tempid              (.-tempid entity)
-                    ^FastList attrs     (.-attrs entity)
-                    attr-count          (.size attrs)
+              (let [^BlindEntity entity
+                    (.get entities i)
+                    eid             (unchecked-inc next-eid)
+                    tempid          (.-tempid entity)
+                    ^FastList attrs (.-attrs entity)
+                    attr-count      (.size attrs)
                     tx-data
                     (cond-> tx-data
                       auto-entity-time?
@@ -472,9 +523,10 @@
                                               (.get attrs (unchecked-inc j))
                                               tx-id 0 nil)))
                         tx-data))
-                    tempids (if (and tempid (not (txprep/auto-tempid? tempid)))
-                              (assoc! tempids tempid eid)
-                              tempids)]
+                    tempids         (if (and tempid
+                                             (not (txprep/auto-tempid? tempid)))
+                                      (assoc! tempids tempid eid)
+                                      tempids)]
                 (recur (unchecked-inc i) tx-data tempids eid))
               [(persistent! tx-data) (persistent! tempids) next-eid]))]
       (txcommon/stamped-report report (assoc db :max-eid max-eid) tx-id
@@ -484,11 +536,13 @@
 
 (defn first-blind-owner
   "Return the first owner visible to this writer. Earlier keys have no owner
-  in this view. Consume the result before any writes or changes to pending state."
+  in this view. Consume the result before any writes or changes to pending
+  state."
   [db ^List avs]
   (when avs
     (let [n          (.size avs)
-          read-owner (if (< 1 n) (txcommon/av-owner-reader db) txcommon/av-first-e)]
+          read-owner (if (< 1 n) (txcommon/av-owner-reader db)
+                       txcommon/av-first-e)]
       (loop [i 0]
         (when (< i n)
           (let [[a v] (.get avs i)]
@@ -506,7 +560,8 @@
 (defn- append-blind-identity-upsert!
   [db ^BlindEntity entity identity-attr eid tx-id old-values tx-data]
   (let [^FastList attrs (.-attrs entity)]
-    (loop [i 0 tx-data tx-data]
+    (loop [i       0
+           tx-data tx-data]
       (if (< i (.size attrs))
         (let [attr  (.get attrs i)
               value (.get attrs (unchecked-inc i))]
@@ -522,22 +577,28 @@
 
 (defn execute-blind-identity-upsert
   "Emit one bound identity upsert into a fresh adapter-owned report. Pending
-  batches retain point reads; other callers may supply the existing read layout."
+  batches retain point reads; other callers may supply the existing read
+  layout."
   [report ^BlindEntity entity identity-attr eid layout]
   (when (txcommon/fresh-report? report)
-    (let [db         (:db-after report)
-          tx-id      (inc (long (:max-tx db)))
-          old-values (when (and layout (not (txcommon/resolver-index-active? db)))
-                       (or (read-scalar-entity (:store db) eid layout) {}))
-          tx-data  (persistent!
-                     (append-blind-identity-upsert!
-                       db entity identity-attr eid tx-id old-values (transient [])))
-          tempid   (.-tempid entity)
-          tempids  (cond-> {:db/current-tx tx-id}
-                     (and tempid (not (txprep/auto-tempid? tempid)))
-                     (assoc tempid eid))
-          db       (cond-> db
-                     (> (long eid) (long (:max-eid db))) (assoc :max-eid eid))]
+    (let [db      (:db-after report)
+          tx-id   (inc (long (:max-tx db)))
+          old-values
+          (when
+            (and layout
+                 (not (txcommon/resolver-index-active? db)))
+            (or (read-scalar-entity (:store db) eid layout) {}))
+          tx-data (persistent!
+                    (append-blind-identity-upsert!
+                      db entity identity-attr eid tx-id old-values
+                      (transient [])))
+          tempid  (.-tempid entity)
+          tempids (cond-> {:db/current-tx tx-id}
+                    (and tempid
+                         (not (txprep/auto-tempid? tempid)))
+                    (assoc tempid eid))
+          db      (cond-> db
+                    (> (long eid) (long (:max-eid db))) (assoc :max-eid eid))]
       (txcommon/stamped-report report db tx-id tx-data tempids))))
 
 (defn- blind-upsert-projections
@@ -552,21 +613,26 @@
           (let [rows ((projection-reader db) ids (first layouts))]
             (fn [i _] (or (nth rows i) {})))))
       (let [entity-layouts
-            (loop [i 0 out (transient {})]
+            (loop [i   0
+                   out (transient {})]
               (if (< i (.size entities))
-                (let [[attr eid stored?] (.get resolutions i)
+                (let [[attr eid stored?]
+                      (.get resolutions i)
                       layout (when stored?
                                (if layouts
                                  (nth layouts (mod i (count layouts)))
-                                 (compile/blind-projection-attrs (.get entities i) attr)))]
+                                 (compile/blind-projection-attrs
+                                   (.get entities i) attr)))]
                   (recur (inc i) (if layout (assoc! out eid layout) out)))
                 (persistent! out)))]
         (when (seq entity-layouts)
           (let [values
                 (persistent!
                   (reduce-projected-rows
-                    (projection-reader db) entity-layouts (if layouts layout-attributes identity)
-                    (if layouts identity #(compile/prepare-scalar-entity-read store-schema %))
+                    (projection-reader db) entity-layouts
+                    (if layouts layout-attributes identity)
+                    (if layouts identity #(compile/prepare-scalar-entity-read
+                                           store-schema %))
                     (fn [out eid _ row] (assoc! out eid (or row {})))
                     (transient {})))]
             (fn [_ eid] (get values eid))))))))
@@ -574,37 +640,47 @@
 (defn execute-blind-upserts
   "Bind every independent identity owner before old-value reads or emission.
   Consume shared normalized operands and optional preproven identity AVs. Return
-  an updated fresh report, or nil for ambiguous AVs/owners without changing state."
+  an updated fresh report, or nil for ambiguous AVs/owners without changing
+  state."
   ([report entities identity-avs store-schema]
    (execute-blind-upserts report entities identity-avs store-schema nil))
   ([report entities identity-avs store-schema layouts]
-   (execute-blind-upserts report entities identity-avs store-schema layouts nil))
+   (execute-blind-upserts report entities identity-avs store-schema layouts
+                          nil))
   ([report entities identity-avs store-schema layouts proof]
-   (execute-blind-upserts report entities identity-avs store-schema layouts proof nil))
-  ([report ^FastList entities ^List identity-avs store-schema layouts proof ^BlindOwnerHit first-owner]
+   (execute-blind-upserts report entities identity-avs store-schema layouts
+                          proof nil))
+  ([report ^FastList entities ^List identity-avs store-schema layouts proof
+    ^BlindOwnerHit first-owner]
    (when (txcommon/fresh-report? report)
      (let [db                    (:db-after report)
-           seen-avs              (when-not (compile/proven-unique-avs? identity-avs proof)
+           seen-avs              (when-not (compile/proven-unique-avs?
+                                             identity-avs proof)
                                    (QueryKey$EquivSet.))
            ;; Only immutable, row-aligned AVs can reuse the absence scan.
-           hit-row               (if (and first-owner (nil? seen-avs)
+           hit-row               (if (and first-owner
+                                          (nil? seen-avs)
                                           (identical? db (.-db first-owner))
-                                          (identical? identity-avs (.-avs first-owner)))
+                                          (identical? identity-avs
+                                                      (.-avs first-owner)))
                                    (.-row first-owner) -1)
            seen-eids             (HashSet.)
            ^FastList resolutions (FastList. (.size entities))
-           read-owner            (if (and identity-avs (< 1 (.size entities)))
+           read-owner            (if (and identity-avs
+                                          (< 1 (.size entities)))
                                    (txcommon/av-owner-reader db)
                                    txcommon/av-first-e)
            max-eid
-           (loop [i 0 max-eid (long (:max-eid db))]
+           (loop [i       0
+                  max-eid (long (:max-eid db))]
              (if (< i (.size entities))
                (when-let [[a v :as av]
                           (if identity-avs
                             (.get identity-avs i)
                             (compile/blind-identity-upsert-av
                               store-schema (.get entities i)))]
-                 (when (or (nil? seen-avs) (.add seen-avs (plan/unique-av-key av)))
+                 (when (or (nil? seen-avs)
+                           (.add seen-avs (plan/unique-av-key av)))
                    (let [stored-eid (cond
                                       (> i hit-row) (read-owner db a v)
                                       (= i hit-row) (.-eid first-owner))
@@ -616,10 +692,13 @@
                        (recur (inc i) (if stored-eid max-eid eid))))))
                max-eid))]
        (when max-eid
-         (let [tx-id (inc (long (:max-tx db)))
-               projected (blind-upsert-projections db entities resolutions store-schema layouts)
+         (let [tx-id     (inc (long (:max-tx db)))
+               projected (blind-upsert-projections db entities resolutions
+                                                   store-schema layouts)
                [tx-data tempids]
-               (loop [i 0 tx-data (transient []) tempids (transient {})]
+               (loop [i       0
+                      tx-data (transient [])
+                      tempids (transient {})]
                  (if (< i (.size entities))
                    (let [^BlindEntity entity         (.get entities i)
                          [identity-attr eid stored?] (.get resolutions i)
@@ -629,16 +708,19 @@
                            (append-blind-identity-upsert!
                              db entity identity-attr eid tx-id
                              (when projected (projected i eid)) tx-data)
-                           (loop [j 0 tx-data tx-data]
+                           (loop [j       0
+                                  tx-data tx-data]
                              (if (< j (.size attrs))
                                (recur (+ j 2)
                                       (conj! tx-data
                                              (d/datom eid (.get attrs j)
-                                                      (.get attrs (inc j)) tx-id)))
+                                                      (.get attrs (inc j))
+                                                      tx-id)))
                                tx-data)))
                          tempid                      (.-tempid entity)]
                      (recur (inc i) tx-data
-                            (if (and tempid (not (txprep/auto-tempid? tempid)))
+                            (if (and tempid
+                                     (not (txprep/auto-tempid? tempid)))
                               (assoc! tempids tempid eid) tempids)))
                    [(persistent! tx-data)
                     (assoc! tempids :db/current-tx tx-id)]))]
@@ -649,7 +731,8 @@
   "Apply one eligible nonempty patch to its known old document. Return the
   validated, corrected addition with patch-path metadata, without document reads
   or publication. A nil source retains dynamic addition-form error context.
-  The standalone adapter retains its live-options checkpoint after patch demand."
+  The standalone adapter retains its live-options checkpoint after patch
+  demand."
   ([ctx entry old-doc tx-id]
    (prepare-patch-addition ctx entry old-doc tx-id nil))
   ([ctx [e attr operations source] old-doc tx-id store]
@@ -692,11 +775,12 @@
   "Execute a single-document patch plan under the current writer. Empty patches
   keep their no-read behavior; report metadata and logical patch paths survive."
   [initial-report prepared]
-  (let [db (:db-after initial-report)
+  (let [db             (:db-after initial-report)
         [eid attr ops] (first (:entries prepared))
-        e (txcommon/entid-strict db eid)
-        before (when-not (empty? ops)
-                 (idx/datom-prepared-value (txcommon/ea-first-datom db e attr)))]
+        e              (txcommon/entid-strict db eid)
+        before         (when-not (empty? ops)
+                         (idx/datom-prepared-value (txcommon/ea-first-datom
+                                                     db e attr)))]
     (execute-patch-document initial-report prepared e before)))
 
 (defn clear-tx-cache
@@ -725,5 +809,6 @@
    (when-not (staged-resolver-trace? report)
      (let [db (:db-after report)]
        (when-not preserve-overlays? (clear-tx-cache db))
-       (txcommon/stage-batch-datoms! db (:tx-data report) txcommon/*batch-prepare*)))
+       (txcommon/stage-batch-datoms! db (:tx-data report)
+                                     txcommon/*batch-prepare*)))
    report))

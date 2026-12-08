@@ -1,18 +1,20 @@
 (ns datalevin.storage.schema-test
-  (:require [clojure.test :refer [deftest is testing]]
-            [datalevin.storage.schema :as schema]
-            [datalevin.validate :as vld]))
+  (:require
+   [clojure.test :refer [deftest is testing]]
+   [datalevin.storage.schema :as schema]
+   [datalevin.validate :as vld]))
 
 (deftest embedding-attributes-in-reverse-schema
   (let [attrs {:embedded {:db/valueType :db.type/string :db/embedding true}
                :disabled {:db/valueType :db.type/string :db/embedding false}
                :ordinary {:db/valueType :db.type/string}}]
     (is (= #{:embedded} (:db/embedding (schema/schema->rschema attrs))))
-    (is (nil? (:db/embedding (schema/schema->rschema (dissoc attrs :embedded)))))))
+    (is (nil?
+          (:db/embedding (schema/schema->rschema (dissoc attrs :embedded)))))))
 
 (deftest new-attribute-indexing-defaults
   (doseq [value-type [:db.type/idoc :db.type/vec]]
-    (let [props {:db/valueType value-type}
+    (let [props   {:db/valueType value-type}
           prepare #(get (schema/prepare-schema-update %1 {:value %2}) :value)]
       (is (= (assoc props :db/noindex true) (prepare {} props)))
       (doseq [noindex [true false]]
@@ -23,7 +25,8 @@
           (is (= indexed (prepare {} indexed)))
           (is (thrown? Exception
                        (vld/validate-schema
-                         {:value (prepare {} (assoc indexed :db/noindex true))})))))
+                         {:value (prepare {} (assoc indexed :db/noindex
+                                                    true))})))))
       (testing "existing attributes keep their effective indexing policy"
         (doseq [existing [props (assoc props :db/noindex true)
                           (assoc props :db/noindex false)]]

@@ -227,7 +227,7 @@
 
 (defn- with-temp-remote-config
   [config f]
-  (let [dir (u/tmp-dir (str "jepsen-remote-config-" (UUID/randomUUID)))
+  (let [dir  (u/tmp-dir (str "jepsen-remote-config-" (UUID/randomUUID)))
         path (str dir u/+separator+ "cluster.edn")]
     (u/create-dirs dir)
     (spit path (pr-str config))
@@ -803,7 +803,8 @@
     (is (string? (get-in failover-op [:value :stopped])))
     (is (string? (get-in stabilize-op [:value :leader])))))
 
-(deftest append-empty-graph-with-uninformative-terminal-history-is-ignorable-test
+(deftest
+  append-empty-graph-with-uninformative-terminal-history-is-ignorable-test
   (let [append-checker
         (workload.util/wrap-empty-graph-checker
          (cycle.append/checker {:max-plot-bytes 0})
@@ -1064,35 +1065,36 @@
 
 (defisolatedtest bank-client-transfer-smoke-test
   (let [cluster-id (str (UUID/randomUUID))
-        test-map {:db-name "bank-smoke"
-                  :control-backend :sofa-jraft
-                  :nodes ["n1" "n2" "n3"]
-                  :verbose false
-                  :datalevin/cluster-id cluster-id}
-        db (local/db cluster-id)
-        client (bank/->Client nil 4 100)]
+        test-map   {:db-name "bank-smoke"
+                    :control-backend :sofa-jraft
+                    :nodes ["n1" "n2" "n3"]
+                    :verbose false
+                    :datalevin/cluster-id cluster-id}
+        db         (local/db cluster-id)
+        client     (bank/->Client nil 4 100)]
     (try
       (doseq [node (:nodes test-map)]
         (jdb/setup! db test-map node))
-      (let [opened (client/open! client test-map "n1")
-            _ (client/setup! opened test-map)
-            write (client/invoke! opened
-                                  test-map
-                                  {:type :invoke
-                                   :f :transfer
-                                   :value {:from 0 :to 1 :amount 5}})
-            noop-write (client/invoke! opened
-                                       test-map
-                                       {:type :invoke
-                                        :f :transfer
-                                        :value {:from 0 :to 1 :amount 500}})
-            read-op (client/invoke! opened
-                                    test-map
-                                    {:type :invoke
-                                     :f :read-all})
+      (let [opened      (client/open! client test-map "n1")
+            _           (client/setup! opened test-map)
+            write       (client/invoke! opened
+                                        test-map
+                                        {:type :invoke
+                                         :f :transfer
+                                         :value {:from 0 :to 1 :amount 5}})
+            noop-write  (client/invoke! opened
+                                        test-map
+                                        {:type :invoke
+                                         :f :transfer
+                                         :value {:from 0 :to 1 :amount 500}})
+            read-op     (client/invoke! opened
+                                        test-map
+                                        {:type :invoke
+                                         :f :read-all})
             write-value (:value write)
-            noop-write-value (:value noop-write)
-            totals (:value read-op)]
+            noop-write-value
+            (:value noop-write)
+            totals      (:value read-op)]
         (is (= :ok (:type write)))
         (is (true? (:applied? write-value)))
         (is (= 95 (:from-balance write-value)))
@@ -1110,39 +1112,41 @@
 
 (defisolatedtest register-client-smoke-test
   (let [cluster-id (str (UUID/randomUUID))
-        test-map {:db-name "register-smoke"
-                  :control-backend :sofa-jraft
-                  :nodes ["n1" "n2" "n3"]
-                  :key-count 4
-                  :verbose false
-                  :datalevin/cluster-id cluster-id}
-        db (local/db cluster-id)
-        client (register/->Client nil 4)]
+        test-map   {:db-name "register-smoke"
+                    :control-backend :sofa-jraft
+                    :nodes ["n1" "n2" "n3"]
+                    :key-count 4
+                    :verbose false
+                    :datalevin/cluster-id cluster-id}
+        db         (local/db cluster-id)
+        client     (register/->Client nil 4)]
     (try
       (doseq [node (:nodes test-map)]
         (jdb/setup! db test-map node))
-      (let [opened (client/open! client test-map "n1")
-            _ (client/setup! opened test-map)
-            read-op (client/invoke! opened
-                                    test-map
-                                    {:type :invoke
-                                     :f :read
-                                     :value (clojure.lang.MapEntry. 0 nil)})
+      (let [opened   (client/open! client test-map "n1")
+            _        (client/setup! opened test-map)
+            read-op  (client/invoke! opened
+                                     test-map
+                                     {:type :invoke
+                                      :f :read
+                                      :value (clojure.lang.MapEntry. 0 nil)})
             write-op (client/invoke! opened
                                      test-map
                                      {:type :invoke
                                       :f :write
                                       :value (clojure.lang.MapEntry. 0 3)})
-            cas-op (client/invoke! opened
-                                   test-map
-                                   {:type :invoke
-                                    :f :cas
-                                    :value (clojure.lang.MapEntry. 0 [3 4])})
-            failed-cas-op (client/invoke! opened
-                                          test-map
-                                          {:type :invoke
-                                           :f :cas
-                                           :value (clojure.lang.MapEntry. 0 [3 9])})
+            cas-op   (client/invoke! opened
+                                     test-map
+                                     {:type :invoke
+                                      :f :cas
+                                      :value (clojure.lang.MapEntry. 0 [3 4])})
+            failed-cas-op
+            (client/invoke! opened
+                            test-map
+                            {:type :invoke
+                             :f :cas
+                             :value (clojure.lang.MapEntry.
+                                      0 [3 9])})
             final-op (client/invoke! opened
                                      test-map
                                      {:type :invoke
@@ -1164,39 +1168,41 @@
 
 (defisolatedtest giant-values-client-smoke-test
   (let [cluster-id (str (UUID/randomUUID))
-        test-map {:db-name "giant-values-smoke"
-                  :control-backend :sofa-jraft
-                  :nodes ["n1" "n2" "n3"]
-                  :key-count 4
-                  :verbose false
-                  :datalevin/cluster-id cluster-id}
-        db (local/db cluster-id)
-        client (giant-values/->Client nil 4 12000)]
+        test-map   {:db-name "giant-values-smoke"
+                    :control-backend :sofa-jraft
+                    :nodes ["n1" "n2" "n3"]
+                    :key-count 4
+                    :verbose false
+                    :datalevin/cluster-id cluster-id}
+        db         (local/db cluster-id)
+        client     (giant-values/->Client nil 4 12000)]
     (try
       (doseq [node (:nodes test-map)]
         (jdb/setup! db test-map node))
-      (let [opened (client/open! client test-map "n1")
-            _ (client/setup! opened test-map)
-            read-op (client/invoke! opened
-                                    test-map
-                                    {:type :invoke
-                                     :f :read
-                                     :value (clojure.lang.MapEntry. 0 nil)})
+      (let [opened   (client/open! client test-map "n1")
+            _        (client/setup! opened test-map)
+            read-op  (client/invoke! opened
+                                     test-map
+                                     {:type :invoke
+                                      :f :read
+                                      :value (clojure.lang.MapEntry. 0 nil)})
             write-op (client/invoke! opened
                                      test-map
                                      {:type :invoke
                                       :f :write
                                       :value (clojure.lang.MapEntry. 0 7)})
-            cas-op (client/invoke! opened
-                                   test-map
-                                   {:type :invoke
-                                    :f :cas
-                                    :value (clojure.lang.MapEntry. 0 [7 9])})
-            failed-cas-op (client/invoke! opened
-                                          test-map
-                                          {:type :invoke
-                                           :f :cas
-                                           :value (clojure.lang.MapEntry. 0 [7 11])})
+            cas-op   (client/invoke! opened
+                                     test-map
+                                     {:type :invoke
+                                      :f :cas
+                                      :value (clojure.lang.MapEntry. 0 [7 9])})
+            failed-cas-op
+            (client/invoke! opened
+                            test-map
+                            {:type :invoke
+                             :f :cas
+                             :value (clojure.lang.MapEntry.
+                                      0 [7 11])})
             final-op (client/invoke! opened
                                      test-map
                                      {:type :invoke
@@ -1222,39 +1228,41 @@
 
 (defisolatedtest tx-fn-register-client-smoke-test
   (let [cluster-id (str (UUID/randomUUID))
-        test-map {:db-name "tx-fn-register-smoke"
-                  :control-backend :sofa-jraft
-                  :nodes ["n1" "n2" "n3"]
-                  :key-count 4
-                  :verbose false
-                  :datalevin/cluster-id cluster-id}
-        db (local/db cluster-id)
-        client (tx-fn-register/->Client nil 4 12000)]
+        test-map   {:db-name "tx-fn-register-smoke"
+                    :control-backend :sofa-jraft
+                    :nodes ["n1" "n2" "n3"]
+                    :key-count 4
+                    :verbose false
+                    :datalevin/cluster-id cluster-id}
+        db         (local/db cluster-id)
+        client     (tx-fn-register/->Client nil 4 12000)]
     (try
       (doseq [node (:nodes test-map)]
         (jdb/setup! db test-map node))
-      (let [opened (client/open! client test-map "n1")
-            _ (client/setup! opened test-map)
-            read-op (client/invoke! opened
-                                    test-map
-                                    {:type :invoke
-                                     :f :read
-                                     :value (clojure.lang.MapEntry. 0 nil)})
+      (let [opened   (client/open! client test-map "n1")
+            _        (client/setup! opened test-map)
+            read-op  (client/invoke! opened
+                                     test-map
+                                     {:type :invoke
+                                      :f :read
+                                      :value (clojure.lang.MapEntry. 0 nil)})
             write-op (client/invoke! opened
                                      test-map
                                      {:type :invoke
                                       :f :write
                                       :value (clojure.lang.MapEntry. 0 7)})
-            cas-op (client/invoke! opened
-                                   test-map
-                                   {:type :invoke
-                                    :f :cas
-                                    :value (clojure.lang.MapEntry. 0 [7 9])})
-            failed-cas-op (client/invoke! opened
-                                          test-map
-                                          {:type :invoke
-                                           :f :cas
-                                           :value (clojure.lang.MapEntry. 0 [7 11])})
+            cas-op   (client/invoke! opened
+                                     test-map
+                                     {:type :invoke
+                                      :f :cas
+                                      :value (clojure.lang.MapEntry. 0 [7 9])})
+            failed-cas-op
+            (client/invoke! opened
+                            test-map
+                            {:type :invoke
+                             :f :cas
+                             :value (clojure.lang.MapEntry.
+                                      0 [7 11])})
             final-op (client/invoke! opened
                                      test-map
                                      {:type :invoke
@@ -1280,55 +1288,56 @@
 
 (defisolatedtest rejoin-bootstrap-client-converges-follower-smoke-test
   (let [cluster-id (str (UUID/randomUUID))
-        workload (rejoin-bootstrap/workload {:key-count 4
-                                             :nodes ["n1" "n2" "n3"]})
-        test-map {:db-name "rejoin-smoke"
-                  :control-backend :sofa-jraft
-                  :nodes ["n1" "n2" "n3"]
-                  :key-count 4
-                  :verbose false
-                  :datalevin/cluster-id cluster-id
-                  :datalevin/nemesis-faults []
-                  :datalevin/cluster-opts (:datalevin/cluster-opts workload)}
-        db (local/db cluster-id)
-        client (:client workload)]
+        workload   (rejoin-bootstrap/workload {:key-count 4
+                                               :nodes ["n1" "n2" "n3"]})
+        test-map   {:db-name "rejoin-smoke"
+                    :control-backend :sofa-jraft
+                    :nodes ["n1" "n2" "n3"]
+                    :key-count 4
+                    :verbose false
+                    :datalevin/cluster-id cluster-id
+                    :datalevin/nemesis-faults []
+                    :datalevin/cluster-opts (:datalevin/cluster-opts workload)}
+        db         (local/db cluster-id)
+        client     (:client workload)]
     (try
       (doseq [node (:nodes test-map)]
         (jdb/setup! db test-map node))
-      (let [opened (client/open! client test-map "n1")
-            _ (client/setup! opened test-map)
-            _ (client/invoke! opened
-                              test-map
-                              {:type :invoke
-                               :f :write
-                               :value (clojure.lang.MapEntry. 0 1)})
-            _ (client/invoke! opened
-                              test-map
-                              {:type :invoke
-                               :f :write
-                               :value (clojure.lang.MapEntry. 1 2)})
-            leader (:leader (local/wait-for-single-leader! cluster-id))
+      (let [opened       (client/open! client test-map "n1")
+            _            (client/setup! opened test-map)
+            _            (client/invoke! opened
+                                         test-map
+                                         {:type :invoke
+                                          :f :write
+                                          :value (clojure.lang.MapEntry. 0 1)})
+            _            (client/invoke! opened
+                                         test-map
+                                         {:type :invoke
+                                          :f :write
+                                          :value (clojure.lang.MapEntry. 1 2)})
+            leader       (:leader (local/wait-for-single-leader! cluster-id))
             stopped-node (->> (get-in (local/cluster-state cluster-id)
                                       [:live-nodes])
                               sort
                               (remove #{leader})
                               first)
-            _ (is (string? stopped-node))
-            _ (local/stop-node! cluster-id stopped-node)
-            _ (client/invoke! opened
-                              test-map
-                              {:type :invoke
-                               :f :write
-                               :value (clojure.lang.MapEntry. 0 3)})
-            _ (client/invoke! opened
-                              test-map
-                              {:type :invoke
-                               :f :cas
-                               :value (clojure.lang.MapEntry. 1 [2 4])})
-            converge-op (client/invoke! opened
-                                        test-map
-                                        {:type :invoke
-                                         :f :converge})]
+            _            (is (string? stopped-node))
+            _            (local/stop-node! cluster-id stopped-node)
+            _            (client/invoke! opened
+                                         test-map
+                                         {:type :invoke
+                                          :f :write
+                                          :value (clojure.lang.MapEntry. 0 3)})
+            _
+            (client/invoke! opened
+                            test-map
+                            {:type :invoke
+                             :f :cas
+                             :value (clojure.lang.MapEntry. 1 [2 4])})
+            converge-op  (client/invoke! opened
+                                         test-map
+                                         {:type :invoke
+                                          :f :converge})]
         (is (= :ok (:type converge-op))
             (pr-str converge-op))
         (let [expected-values (get-in converge-op [:value :expected])]
@@ -1348,22 +1357,22 @@
 (defn- run-degraded-rejoin-exercise!
   [db-name workload]
   (let [cluster-id (str (UUID/randomUUID))
-        test-map {:db-name db-name
-                  :control-backend :sofa-jraft
-                  :nodes ["n1" "n2" "n3"]
-                  :key-count 4
-                  :schema (:schema workload)
-                  :verbose false
-                  :datalevin/cluster-id cluster-id
-                  :datalevin/nemesis-faults []
-                  :datalevin/cluster-opts (:datalevin/cluster-opts workload)}
-        db (local/db cluster-id)
-        client (:client workload)]
+        test-map   {:db-name db-name
+                    :control-backend :sofa-jraft
+                    :nodes ["n1" "n2" "n3"]
+                    :key-count 4
+                    :schema (:schema workload)
+                    :verbose false
+                    :datalevin/cluster-id cluster-id
+                    :datalevin/nemesis-faults []
+                    :datalevin/cluster-opts (:datalevin/cluster-opts workload)}
+        db         (local/db cluster-id)
+        client     (:client workload)]
     (try
       (doseq [node (:nodes test-map)]
         (jdb/setup! db test-map node))
-      (let [opened (client/open! client test-map "n1")
-            _ (client/setup! opened test-map)
+      (let [opened      (client/open! client test-map "n1")
+            _           (client/setup! opened test-map)
             exercise-op (client/invoke! opened
                                         test-map
                                         {:type :invoke
@@ -1375,8 +1384,8 @@
 
 (defn- assert-degraded-rejoin-exercise!
   [exercise-op]
-  (let [value (:value exercise-op)
-        expected (:expected value)
+  (let [value          (:value exercise-op)
+        expected       (:expected value)
         values-by-node (into {}
                              (map (fn [[logical-node {:keys [values]}]]
                                     [logical-node values]))
@@ -1414,7 +1423,8 @@
                                              :nodes ["n1" "n2" "n3"]}))]
     (assert-degraded-rejoin-exercise! exercise-op)))
 
-(defisolatedtest snapshot-manifest-corruption-rejoin-client-recovers-follower-smoke-test
+(defisolatedtest
+  snapshot-manifest-corruption-rejoin-client-recovers-follower-smoke-test
   (let [exercise-op
         (run-degraded-rejoin-exercise!
          "snapshot-manifest-corruption-rejoin-smoke"
@@ -1423,7 +1433,8 @@
            :nodes ["n1" "n2" "n3"]}))]
     (assert-degraded-rejoin-exercise! exercise-op)))
 
-(defisolatedtest snapshot-copy-corruption-rejoin-client-recovers-follower-smoke-test
+(defisolatedtest
+  snapshot-copy-corruption-rejoin-client-recovers-follower-smoke-test
   (let [exercise-op
         (run-degraded-rejoin-exercise!
          "snapshot-copy-corruption-rejoin-smoke"
@@ -1435,24 +1446,24 @@
 (defn- run-membership-drift-exercise!
   [db-name workload]
   (let [cluster-id (str (UUID/randomUUID))
-        test-map {:db-name db-name
-                  :schema (:schema workload)
-                  :control-backend :sofa-jraft
-                  :nodes (vec (or (:nodes workload)
-                                  local/default-nodes))
-                  :verbose false
-                  :datalevin/cluster-id cluster-id
-                  :datalevin/nemesis-faults []
-                  :datalevin/cluster-opts (:datalevin/cluster-opts workload)
-                  :datalevin/control-nodes
-                  (:datalevin/control-nodes workload)}
-        db (local/db cluster-id)
-        client (:client workload)]
+        test-map   {:db-name db-name
+                    :schema (:schema workload)
+                    :control-backend :sofa-jraft
+                    :nodes (vec (or (:nodes workload)
+                                    local/default-nodes))
+                    :verbose false
+                    :datalevin/cluster-id cluster-id
+                    :datalevin/nemesis-faults []
+                    :datalevin/cluster-opts (:datalevin/cluster-opts workload)
+                    :datalevin/control-nodes
+                    (:datalevin/control-nodes workload)}
+        db         (local/db cluster-id)
+        client     (:client workload)]
     (try
       (doseq [node (:nodes test-map)]
         (jdb/setup! db test-map node))
-      (let [opened (client/open! client test-map "n1")
-            _ (client/setup! opened test-map)
+      (let [opened      (client/open! client test-map "n1")
+            _           (client/setup! opened test-map)
             exercise-op (client/invoke! opened
                                         test-map
                                         {:type :invoke
@@ -1464,9 +1475,9 @@
 
 (defn- assert-membership-drift-exercise!
   [exercise-op]
-  (let [value (:value exercise-op)
-        drifted-node (:drifted-node value)
-        expected (:expected value)
+  (let [value          (:value exercise-op)
+        drifted-node   (:drifted-node value)
+        expected       (:expected value)
         mismatch-state (:mismatch-state value)
         values-by-node (into {}
                              (map (fn [[logical-node {:keys [values]}]]
@@ -1498,10 +1509,10 @@
 
 (defn- assert-membership-drift-live-exercise!
   [exercise-op]
-  (let [value (:value exercise-op)
-        drifted-node (:drifted-node value)
-        expected (:expected value)
-        matched-nodes (set (:matched-nodes value))
+  (let [value          (:value exercise-op)
+        drifted-node   (:drifted-node value)
+        expected       (:expected value)
+        matched-nodes  (set (:matched-nodes value))
         demotion-state (:demotion-state value)
         values-by-node (into {}
                              (map (fn [[logical-node {:keys [values]}]]
@@ -1539,23 +1550,23 @@
 (defn- run-witness-topology-exercise!
   [db-name workload]
   (let [cluster-id (str (UUID/randomUUID))
-        test-map {:db-name db-name
-                  :schema (:schema workload)
-                  :control-backend :sofa-jraft
-                  :nodes (:nodes workload)
-                  :verbose false
-                  :datalevin/cluster-id cluster-id
-                  :datalevin/nemesis-faults []
-                  :datalevin/cluster-opts (:datalevin/cluster-opts workload)
-                  :datalevin/control-nodes
-                  (:datalevin/control-nodes workload)}
-        db (local/db cluster-id)
-        client (:client workload)]
+        test-map   {:db-name db-name
+                    :schema (:schema workload)
+                    :control-backend :sofa-jraft
+                    :nodes (:nodes workload)
+                    :verbose false
+                    :datalevin/cluster-id cluster-id
+                    :datalevin/nemesis-faults []
+                    :datalevin/cluster-opts (:datalevin/cluster-opts workload)
+                    :datalevin/control-nodes
+                    (:datalevin/control-nodes workload)}
+        db         (local/db cluster-id)
+        client     (:client workload)]
     (try
       (doseq [node (:nodes test-map)]
         (jdb/setup! db test-map node))
-      (let [opened (client/open! client test-map "n1")
-            _ (client/setup! opened test-map)
+      (let [opened      (client/open! client test-map "n1")
+            _           (client/setup! opened test-map)
             exercise-op (client/invoke! opened
                                         test-map
                                         {:type :invoke
@@ -1567,8 +1578,8 @@
 
 (defn- assert-witness-topology-exercise!
   [exercise-op]
-  (let [value (:value exercise-op)
-        expected (:expected value)
+  (let [value          (:value exercise-op)
+        expected       (:expected value)
         values-by-node (into {}
                              (map (fn [[logical-node {:keys [values]}]]
                                     [logical-node values]))
@@ -1594,23 +1605,23 @@
 (defn- run-fencing-retry-exercise!
   [db-name workload]
   (let [cluster-id (str (UUID/randomUUID))
-        test-map {:db-name db-name
-                  :schema (:schema workload)
-                  :control-backend :sofa-jraft
-                  :nodes (:nodes workload)
-                  :verbose false
-                  :datalevin/cluster-id cluster-id
-                  :datalevin/nemesis-faults []
-                  :datalevin/cluster-opts (:datalevin/cluster-opts workload)
-                  :datalevin/control-nodes
-                  (:datalevin/control-nodes workload)}
-        db (local/db cluster-id)
-        client (:client workload)]
+        test-map   {:db-name db-name
+                    :schema (:schema workload)
+                    :control-backend :sofa-jraft
+                    :nodes (:nodes workload)
+                    :verbose false
+                    :datalevin/cluster-id cluster-id
+                    :datalevin/nemesis-faults []
+                    :datalevin/cluster-opts (:datalevin/cluster-opts workload)
+                    :datalevin/control-nodes
+                    (:datalevin/control-nodes workload)}
+        db         (local/db cluster-id)
+        client     (:client workload)]
     (try
       (doseq [node (:nodes test-map)]
         (jdb/setup! db test-map node))
-      (let [opened (client/open! client test-map "n1")
-            _ (client/setup! opened test-map)
+      (let [opened      (client/open! client test-map "n1")
+            _           (client/setup! opened test-map)
             exercise-op (client/invoke! opened
                                         test-map
                                         {:type :invoke
@@ -1622,8 +1633,8 @@
 
 (defn- assert-fencing-retry-exercise!
   [exercise-op]
-  (let [value (:value exercise-op)
-        expected (:expected value)
+  (let [value          (:value exercise-op)
+        expected       (:expected value)
         values-by-node (into {}
                              (map (fn [[logical-node {:keys [values]}]]
                                     [logical-node values]))
@@ -1651,23 +1662,23 @@
 (defn- run-udf-readiness-exercise!
   [db-name workload]
   (let [cluster-id (str (UUID/randomUUID))
-        test-map {:db-name db-name
-                  :schema (:schema workload)
-                  :control-backend :sofa-jraft
-                  :nodes (:nodes workload)
-                  :verbose false
-                  :datalevin/cluster-id cluster-id
-                  :datalevin/nemesis-faults []
-                  :datalevin/cluster-opts (:datalevin/cluster-opts workload)
-                  :datalevin/server-runtime-opts-fn
-                  (:datalevin/server-runtime-opts-fn workload)}
-        db (local/db cluster-id)
-        client (:client workload)]
+        test-map   {:db-name db-name
+                    :schema (:schema workload)
+                    :control-backend :sofa-jraft
+                    :nodes (:nodes workload)
+                    :verbose false
+                    :datalevin/cluster-id cluster-id
+                    :datalevin/nemesis-faults []
+                    :datalevin/cluster-opts (:datalevin/cluster-opts workload)
+                    :datalevin/server-runtime-opts-fn
+                    (:datalevin/server-runtime-opts-fn workload)}
+        db         (local/db cluster-id)
+        client     (:client workload)]
     (try
       (doseq [node (:nodes test-map)]
         (jdb/setup! db test-map node))
-      (let [opened (client/open! client test-map "n1")
-            _ (client/setup! opened test-map)
+      (let [opened      (client/open! client test-map "n1")
+            _           (client/setup! opened test-map)
             exercise-op (client/invoke! opened
                                         test-map
                                         {:type :invoke
@@ -1684,12 +1695,12 @@
 (defn- invoke-udf-readiness-with-attempt-timeout!
   [test invoke-fn timeout-ms]
   (let [timeout-ms (long timeout-ms)
-        result-f (future
-                   (try
-                     {:value (invoke-fn test)}
-                     (catch Throwable e
-                       {:error e})))
-        result (deref result-f timeout-ms ::timeout)]
+        result-f   (future
+                     (try
+                       {:value (invoke-fn test)}
+                       (catch Throwable e
+                         {:error e})))
+        result     (deref result-f timeout-ms ::timeout)]
     (if (= ::timeout result)
       (do
         (future-cancel result-f)
@@ -1707,10 +1718,10 @@
             attempt-timeout-ms
             (long (min remaining-ms
                        (long udf-readiness-disruption-attempt-timeout-ms)))
-            result (invoke-udf-readiness-with-attempt-timeout!
-                    test
-                    invoke-fn
-                    attempt-timeout-ms)]
+            result       (invoke-udf-readiness-with-attempt-timeout!
+                          test
+                          invoke-fn
+                          attempt-timeout-ms)]
         (if-let [e (:error result)]
           (if (and (< (System/currentTimeMillis) deadline)
                    (udf-readiness-retryable-error? test e))
@@ -1736,7 +1747,7 @@
 
 (defn- udf-readiness-retryable-error?
   [test e]
-  (let [data (or (ex-data e) {})
+  (let [data     (or (ex-data e) {})
         err-data (or (:err-data data) data)]
     (or (local/transport-failure? e)
         (= :udf-readiness-disruption-invoke (:phase data))
@@ -1760,15 +1771,16 @@
                   (= 1 value))
                 values-by-node))))
 
-(deftest rejoin-bootstrap-checker-ignores-invoke-and-validates-converged-values-test
-  (let [checker (:checker (rejoin-bootstrap/workload {:key-count 2}))
-        good-snapshot {:expected [1 2]
-                       :nodes {"n1" {:ready? true
-                                     :values [1 2]
-                                     :node-diagnostics {}}
-                               "n2" {:ready? true
-                                     :values [1 2]
-                                     :node-diagnostics {}}}}
+(deftest
+  rejoin-bootstrap-checker-ignores-invoke-and-validates-converged-values-test
+  (let [checker          (:checker (rejoin-bootstrap/workload {:key-count 2}))
+        good-snapshot    {:expected [1 2]
+                          :nodes {"n1" {:ready? true
+                                        :values [1 2]
+                                        :node-diagnostics {}}
+                                  "n2" {:ready? true
+                                        :values [1 2]
+                                        :node-diagnostics {}}}}
         lagging-snapshot (assoc good-snapshot
                                 :nodes {"n1" {:ready? true
                                               :values [1 2]
@@ -1776,16 +1788,17 @@
                                         "n2" {:ready? true
                                               :values [1 3]
                                               :node-diagnostics {}}})
-        ok-result (checker/check checker
-                                 nil
-                                 [{:type :invoke :f :converge}
-                                  {:type :ok :f :converge :value good-snapshot}]
-                                 nil)
-        lagging-result (checker/check checker
-                                      nil
-                                      [{:type :ok :f :converge
-                                        :value lagging-snapshot}]
-                                      nil)]
+        ok-result
+        (checker/check checker
+                       nil
+                       [{:type :invoke :f :converge}
+                        {:type :ok :f :converge :value good-snapshot}]
+                       nil)
+        lagging-result   (checker/check checker
+                                        nil
+                                        [{:type :ok :f :converge
+                                          :value lagging-snapshot}]
+                                        nil)]
     (is (true? (:valid? ok-result)))
     (is (= 1 (:converge-count ok-result)))
     (is (zero? (:failure-count ok-result)))
@@ -1794,19 +1807,19 @@
 
 (defisolatedtest fencing-client-smoke-test
   (let [cluster-id (str (UUID/randomUUID))
-        test-map {:db-name "fencing-smoke"
-                  :control-backend :sofa-jraft
-                  :nodes ["n1" "n2" "n3"]
-                  :verbose false
-                  :datalevin/cluster-id cluster-id
-                  :datalevin/nemesis-faults []}
-        db (local/db cluster-id)
-        client (fencing/->Client nil)]
+        test-map   {:db-name "fencing-smoke"
+                    :control-backend :sofa-jraft
+                    :nodes ["n1" "n2" "n3"]
+                    :verbose false
+                    :datalevin/cluster-id cluster-id
+                    :datalevin/nemesis-faults []}
+        db         (local/db cluster-id)
+        client     (fencing/->Client nil)]
     (try
       (doseq [node (:nodes test-map)]
         (jdb/setup! db test-map node))
-      (let [opened (client/open! client test-map "n1")
-            _ (client/setup! opened test-map)
+      (let [opened   (client/open! client test-map "n1")
+            _        (client/setup! opened test-map)
             probe-op (client/invoke! opened
                                      test-map
                                      {:type :invoke
@@ -1835,24 +1848,24 @@
           (jdb/teardown! db test-map node))))))
 
 (deftest fencing-checker-handles-indeterminate-confirmation-smoke-test
-  (let [err-data {:error :ha/write-indeterminate
-                  :reason :authority-confirmation-failed}
-        response (#'fencing/write-error-response
-                   "HA write commit confirmation failed" err-data)
+  (let [err-data  {:error :ha/write-indeterminate
+                   :reason :authority-confirmation-failed}
+        response  (#'fencing/write-error-response
+                    "HA write commit confirmation failed" err-data)
         exception (#'fencing/write-exception-result
                     (ex-info "Request to Datalevin server failed"
                              {:err-data err-data}))
-        check (:checker (fencing/workload {}))
-        probe {:probe-id "probe-1"
-               :nodes {"n1" {:status :admitted}}
-               :writes {"n1" response "n2" exception}
-               :survivors {:status :ok :nodes ["n1"]}}
+        check     (:checker (fencing/workload {}))
+        probe     {:probe-id "probe-1"
+                   :nodes {"n1" {:status :admitted}}
+                   :writes {"n1" response "n2" exception}
+                   :survivors {:status :ok :nodes ["n1"]}}
         run-check (fn [snapshot]
                     (checker/check check {}
                                    (history/history [{:type :ok :f :probe
                                                       :value snapshot}]) nil))
-        result (run-check probe)
-        split (run-check (assoc-in probe [:survivors :nodes] ["n1" "n2"]))]
+        result    (run-check probe)
+        split     (run-check (assoc-in probe [:survivors :nodes] ["n1" "n2"]))]
     (is (= :indeterminate (:status response)))
     (is (= :indeterminate (:status exception)))
     (is (not (false? (:valid? result))))
@@ -1862,7 +1875,8 @@
     (is (false? (:valid? split)))
     (is (= 1 (:survivor-split-brain-count split)))
     (is (= :error (:status (#'fencing/write-error-response
-                            "storage failure" {:error :txlog/runtime-fenced}))))))
+                            "storage failure"
+                             {:error :txlog/runtime-fenced}))))))
 
 (deftest fencing-checker-fails-on-write-based-split-brain-smoke-test
   (let [checker (:checker (fencing/workload {}))
@@ -2255,15 +2269,15 @@
 
 (defisolatedtest clock-skew-failover-startup-elects-single-leader-smoke-test
   (let [cluster-id (str (UUID/randomUUID))
-        test-map {:db-name "clock-skew-failover-startup-smoke"
-                  :schema append/schema
-                  :control-backend :sofa-jraft
-                  :nodes ["n1" "n2" "n3"]
-                  :verbose false
-                  :datalevin/cluster-id cluster-id
-                  :datalevin/nemesis-faults [:clock-skew-pause
-                                             :leader-failover]}
-        db (local/db cluster-id)]
+        test-map   {:db-name "clock-skew-failover-startup-smoke"
+                    :schema append/schema
+                    :control-backend :sofa-jraft
+                    :nodes ["n1" "n2" "n3"]
+                    :verbose false
+                    :datalevin/cluster-id cluster-id
+                    :datalevin/nemesis-faults [:clock-skew-pause
+                                               :leader-failover]}
+        db         (local/db cluster-id)]
     (try
       (doseq [node (:nodes test-map)]
         (jdb/setup! db test-map node))

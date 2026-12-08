@@ -8,7 +8,8 @@
 ;; You must not remove this notice, or any other, from this software.
 ;;
 (ns ^:no-doc datalevin.query.resolve.domain
-  "Candidate planning for singleton-domain scans and bound-value presence fusion."
+  "Candidate planning for singleton-domain scans and bound-value presence
+  fusion."
   (:refer-clojure :exclude [update assoc])
   (:require
    [datalevin.constants :as c]
@@ -29,7 +30,8 @@
 (defn- indexed-clause-pattern
   [context clause]
   (cond
-    (and (vector? clause) (= 3 (count clause)))
+    (and (vector? clause)
+         (= 3 (count clause)))
     {:source  qu/*implicit-source*
      :pattern clause}
 
@@ -40,8 +42,12 @@
      :pattern (subvec clause 1)}))
 
 (defn- join-pattern? [source [entity attr value]]
-  (and (keyword? attr) (shape/binding-var? entity) (shape/binding-var? value)
-       (not= entity value) (some? source) (db/-searchable? source)))
+  (and (keyword? attr)
+       (shape/binding-var? entity)
+       (shape/binding-var? value)
+       (not= entity value)
+       (some? source)
+       (db/-searchable? source)))
 
 (defn singleton-domain-candidate-values
   "Return value variables that occur in two indexed patterns with distinct
@@ -123,39 +129,53 @@
           (let [values (qu/relation-distinct-values (:entity-rel consumer)
                                                     (:entity consumer))
                 n      (.size ^java.util.Set values)]
-            (when (and (<= singleton-domain-min-consumer-size n multi-lookup-safety-limit)
+            (when (and (<= singleton-domain-min-consumer-size n
+                           multi-lookup-safety-limit)
                        (<= (* cost (long c/sip-ratio-threshold)) n))
               {:domain domain
                :consumer (assoc consumer :entity-values values :entity-count n)
                :domain-cost cost})))))))
 
 (defn- singleton-domain-pair [selected selected-shape candidate]
-  (let [other (relation-domain-shape (:entity-rel candidate) (:entity candidate))]
+  (let [other (relation-domain-shape (:entity-rel candidate)
+                                     (:entity candidate))]
     (cond
-      (and (= :singleton (:kind selected-shape)) (= :multiple (:kind other)))
+      (and (= :singleton (:kind selected-shape))
+           (= :multiple (:kind other)))
       (cost-domain-pair selected (:value selected-shape) candidate)
-      (and (= :multiple (:kind selected-shape)) (= :singleton (:kind other)))
+      (and (= :multiple (:kind selected-shape))
+           (= :singleton (:kind other)))
       (cost-domain-pair candidate (:value other) selected))))
 
 (defn singleton-domain-plan
   [context pending ^long selected-idx]
   (let [clause (nth pending selected-idx)]
     (when-let [selected (bound-value-scan-pattern context selected-idx clause
-                                                  (indexed-clause-pattern context clause))]
-      (let [shape (delay (relation-domain-shape (:entity-rel selected) (:entity selected)))]
-        (loop [clauses (seq pending) idx 0 best nil]
+                                                  (indexed-clause-pattern
+                                                    context clause))]
+      (let [shape (delay (relation-domain-shape (:entity-rel selected)
+                                                (:entity selected)))]
+        (loop [clauses (seq pending)
+               idx     0
+               best    nil]
           (if-let [[clause & more] clauses]
             (let [{:keys [source pattern] :as indexed}
-                  (when (not= idx selected-idx) (indexed-clause-pattern context clause))
-                  [entity _ value] pattern
+                  (when (not= idx selected-idx)
+                    (indexed-clause-pattern context clause))
+                  [entity _ value]
+                  pattern
                   candidate (when (and (identical? (:source selected) source)
                                        (= (:value selected) value)
                                        (not= (:entity selected) entity))
-                              (bound-value-scan-pattern context idx clause indexed))
-                  pair      (when candidate (singleton-domain-pair selected @shape candidate))]
+                              (bound-value-scan-pattern context idx clause
+                                                        indexed))
+                  pair      (when candidate (singleton-domain-pair
+                                              selected @shape candidate))]
               (recur more (inc idx)
-                     (if (and pair (or (nil? best)
-                                       (< (long (:domain-cost pair)) (long (:domain-cost best)))))
+                     (if (and pair
+                              (or (nil? best)
+                                  (< (long (:domain-cost pair))
+                                     (long (:domain-cost best)))))
                        pair best)))
             best))))))
 
@@ -167,7 +187,8 @@
       (let [[entity _ value] pattern
             bound            (bound-vars context)
             delta-bound      (:delta-bound-values context)]
-        (when (and (not (or (contains? bound entity) (contains? delta-bound entity)))
+        (when (and (not (or (contains? bound entity)
+                            (contains? delta-bound entity)))
                    (or (contains? bound value) (contains? delta-bound value)))
           (assoc indexed :entity entity))))))
 

@@ -1,10 +1,11 @@
 (ns datalevin.query.bound-patterns-test
-  (:require [clojure.test :refer [deftest is testing use-fixtures]]
-            [datalevin.core :as d]
-            [datalevin.parser :as parser]
-            [datalevin.query :as query]
-            [datalevin.query.execute.point-lookup :as point]
-            [datalevin.test.core :refer [db-fixture]]))
+  (:require
+   [clojure.test :refer [deftest is testing use-fixtures]]
+   [datalevin.core :as d]
+   [datalevin.parser :as parser]
+   [datalevin.query :as query]
+   [datalevin.query.execute.point-lookup :as point]
+   [datalevin.test.core :refer [db-fixture]]))
 
 (use-fixtures :each db-fixture)
 
@@ -18,7 +19,7 @@
                              [(assoc query :find '[[?a ?id]]) nil]
                              [(assoc-in query [:where 2 0] '?other) nil]
                              [(assoc-in query [:where 1 0] '?id) nil]]]
-      (let [raw (parser/parse-query form)
+      (let [raw      (parser/parse-query form)
             prepared (point/prepare-query raw)]
         (is (= expected (point/point-lookup-projection-shape raw)
                         (point/point-lookup-projection-shape prepared)))
@@ -43,10 +44,14 @@
                     {:background-sampling? false})]
     (d/transact! conn [{:db/id 1 :order/id "first"}
                       {:db/id 2 :order/id "second"}
-                      {:db/id 10 :stock/item 100 :stock/warehouse 200 :stock/quantity 5}
-                      {:db/id 11 :stock/item 100 :stock/warehouse 201 :stock/quantity 50}
-                      {:db/id 12 :stock/item 101 :stock/warehouse 200 :stock/quantity 50}
-                      {:db/id 13 :stock/item 101 :stock/warehouse 201 :stock/quantity 5}
+                      {:db/id 10 :stock/item 100 :stock/warehouse 200
+                       :stock/quantity 5}
+                      {:db/id 11 :stock/item 100 :stock/warehouse 201
+                       :stock/quantity 50}
+                      {:db/id 12 :stock/item 101 :stock/warehouse 200
+                       :stock/quantity 50}
+                      {:db/id 13 :stock/item 101 :stock/warehouse 201
+                       :stock/quantity 5}
                       {:db/id 20 :line/order 1 :line/stock 11}
                       {:db/id 21 :line/order 1 :line/stock 11}
                       {:db/id 22 :line/order 2 :line/stock 13}
@@ -56,11 +61,12 @@
         (is (= 1 (d/q stock-query @conn 200 [1 1 2 999] 10)))
         (is (nil? (d/q stock-query @conn 200 [2] 10)))
         (is (nil? (d/q stock-query @conn 200 [] 10)))
-        (let [plan (d/explain {:run? true} stock-query @conn 200 [1 2] 10)
+        (let [plan   (d/explain {:run? true} stock-query @conn 200 [1 2] 10)
               stages (:input-bound-eav-groups plan)]
           (is (= 1 (:result plan)))
           (is (= 2 (count (filter #(= :bound-ave (:strategy %)) stages))))
-          (is (= 3 (count (filter #(= :grouped-bound-eav (:strategy %)) stages))))))
+          (is (= 3 (count (filter #(= :grouped-bound-eav (:strategy %))
+                                  stages))))))
       (testing "lookup references keep their input representation"
         (is (= 1 (d/q stock-query @conn 200 [[:order/id "first"]] 10))))
       (testing "pending data follows the merged database view"
@@ -95,7 +101,8 @@
                     @conn [10 11])))
       (is (= 5 (d/q '[:find (count ?tag) . :with ?source ?target
                       :in $ [?source ...]
-                      :where [?source :edge/to ?target] [?target :node/tag ?tag]]
+                      :where [?source :edge/to ?target]
+                      [?target :node/tag ?tag]]
                     @conn [1 2]))))
     (testing "reverse ref probes retain representation-sensitive key equality"
       (is (= #{} (d/q '[:find ?source ?target :in $ [?target ...]
@@ -104,8 +111,10 @@
 
 (deftest correlated-bound-postings-use-the-cheaper-key
   (with-open [conn (d/create-conn nil {:stock/item {:db/valueType :db.type/ref}
-                                     :stock/warehouse {:db/valueType :db.type/ref}
-                                     :stock/period {:db/valueType :db.type/long}}
+                                     :stock/warehouse
+                                         {:db/valueType :db.type/ref}
+                                     :stock/period
+                                         {:db/valueType :db.type/long}}
                                   {:background-sampling? false})]
     (d/transact! conn
       (into [{:db/id 1 :stock/item 100 :stock/warehouse 200 :stock/period -1}
@@ -115,25 +124,27 @@
             (for [i (range 400)]
               {:db/id (+ 1000 i) :stock/item 100 :stock/warehouse (+ 300 i)
                :stock/period -2})))
-    (let [query '[:find ?label ?stock
-                  :in $ [[?item ?warehouse ?period ?label]]
-                  :where [?stock :stock/item ?item]
-                  [?stock :stock/warehouse ?warehouse]
-                  [?stock :stock/period ?period]]
-          inputs (mapv #(vector 100 200 -1 %) (range 256))
+    (let [query    '[:find ?label ?stock
+                     :in $ [[?item ?warehouse ?period ?label]]
+                     :where [?stock :stock/item ?item]
+                     [?stock :stock/warehouse ?warehouse]
+                     [?stock :stock/period ?period]]
+          inputs   (mapv #(vector 100 200 -1 %) (range 256))
           expected (set (for [label (range 256) stock [1 2]] [label stock]))]
       (is (= expected (d/q query @conn inputs)))
       (let [explain (d/explain {:run? true} query @conn inputs)
-            stage (first (:input-bound-eav-groups explain))]
+            stage   (first (:input-bound-eav-groups explain))]
         (is (= expected (:result explain)))
         (is (= {:strategy :bound-posting-hash :bound '?period
-                :distinct-keys 1 :postings 3 :input-tuples 256 :output-tuples 512}
+                :distinct-keys 1 :postings 3 :input-tuples 256
+                :output-tuples 512}
                (select-keys stage [:strategy :bound :distinct-keys :postings
                                    :input-tuples :output-tuples]))))
       (testing "small expansions retain the ordinary bound scan"
         (let [explain (d/explain {:run? true} query @conn (subvec inputs 0 1))]
           (is (= #{[0 1] [0 2]} (:result explain)))
-          (is (= :bound-ave (get-in explain [:input-bound-eav-groups 0 :strategy])))))
+          (is (= :bound-ave (get-in explain [:input-bound-eav-groups 0
+                                             :strategy])))))
       (testing "the chosen key may have no postings"
         (let [missing (mapv #(assoc % 2 -3) inputs)
               explain (d/explain {:run? true} query @conn missing)]

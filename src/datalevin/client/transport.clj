@@ -114,7 +114,8 @@
                             :q         (:prepared-query? wire-opts)
                             true))))
         id          (when enabled? prepared-id)]
-    (loop [register? (and enabled? (nil? (.get prepared-handles id)))]
+    (loop [register? (and enabled?
+                          (nil? (.get prepared-handles id)))]
       (let [wire-msg
             (if enabled?
               (if register?
@@ -135,7 +136,8 @@
                :message  "Prepared writes are not supported by this peer"
                :err-data {:error :prepared/unsupported}}
               (exchange! connection wire-msg wire-opts))]
-        (if (and enabled? (not register?)
+        (if (and enabled?
+                 (not register?)
                  (= :error-response (:type response))
                  (= :prepared/missing
                     (get-in response [:err-data :error])))
@@ -152,7 +154,8 @@
             response))))))
 
 (defn authenticate
-  "Authenticate within one deadline, closing temporary connections before retry."
+  "Authenticate within one deadline, closing temporary connections before
+  retry."
   [host port username password connect-time-out receive-time-out
    open-connection exchange! close-connection!]
   (cr/with-budget (cr/budget receive-time-out 0 nil nil)

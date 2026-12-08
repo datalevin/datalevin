@@ -1,9 +1,11 @@
 (ns datalevin-tpcc.schema
   "Normalized TPC-C entities, reference relationships, and seed entity IDs."
-  (:require [datalevin-tpcc.common :as c]))
+  (:require
+   [datalevin-tpcc.common :as c]))
 
 (def foreign-keys
-  "Reference attribute -> [target table, source SQL-column attributes]. Composite
+  "Reference attribute -> [target table, source SQL-column attributes].
+  Composite
   SQL foreign keys become one reference, not independent references per column."
   {:district/warehouse ["warehouse" [:district/w-id]]
    :customer/district ["district" [:customer/w-id :customer/d-id]]
@@ -12,9 +14,11 @@
    :orders/district ["district" [:orders/w-id :orders/d-id]]
    :orders/customer ["customer" [:orders/w-id :orders/d-id :orders/c-id]]
    :new-order/order ["orders" [:new-order/w-id :new-order/d-id :new-order/o-id]]
-   :order-line/order ["orders" [:order-line/w-id :order-line/d-id :order-line/o-id]]
+   :order-line/order ["orders" [:order-line/w-id :order-line/d-id
+                                :order-line/o-id]]
    :order-line/stock ["stock" [:order-line/supply-w-id :order-line/i-id]]
-   :history/customer ["customer" [:history/c-w-id :history/c-d-id :history/c-id]]
+   :history/customer ["customer" [:history/c-w-id :history/c-d-id
+                                  :history/c-id]]
    :history/district ["district" [:history/w-id :history/d-id]]})
 
 (def foreign-key-columns (set (mapcat (comp second val) foreign-keys)))
@@ -44,7 +48,8 @@
                    [a {:db/valueType :db.type/tuple :db/tupleAttrs attrs
                        :db/unique :db.unique/value}])) primary-keys)
    (into {} (map (fn [[a attrs]]
-                   [a {:db/valueType :db.type/tuple :db/tupleAttrs attrs}])) secondary-keys)
+                   [a {:db/valueType :db.type/tuple :db/tupleAttrs attrs}]))
+         secondary-keys)
    ;; A pending-order entity is identified by its order reference. The explicit
    ;; [district-ref order-number] index preserves ordered queue access without
    ;; retaining the three scalar foreign-key columns on that entity.
@@ -59,13 +64,15 @@
   "Reserve disjoint seed ranges from known TPC-C dimensions, as in JOB. No
   entity lookup map is built. Runtime inserts use ordinary transaction tempids;
   these formulas are only for the initial population. Order-line slots include
-  all 15 possible line numbers, so sparse and differently ordered input is safe."
+  all 15 possible line numbers, so sparse and differently ordered input is
+  safe."
   [warehouses]
   (when-not (pos-int? warehouses)
-    (throw (ex-info ":warehouses must be a positive integer" {:warehouses warehouses})))
-  (let [districts (* warehouses c/districts-per-warehouse)
-        customers (* districts c/customers-per-district)
-        orders (* districts c/initial-orders-per-district)
+    (throw (ex-info ":warehouses must be a positive integer"
+                    {:warehouses warehouses})))
+  (let [districts  (* warehouses c/districts-per-warehouse)
+        customers  (* districts c/customers-per-district)
+        orders     (* districts c/initial-orders-per-district)
         capacities {"item" c/item-count "warehouse" warehouses
                     "stock" (* warehouses c/item-count) "district" districts
                     "customer" customers "history" customers "orders" orders
@@ -73,31 +80,39 @@
     (first
       (reduce (fn [[layout base] table]
                 (let [size (capacities table)]
-                  [(assoc layout table {:base base :size size :warehouses warehouses})
+                  [(assoc layout table {:base base :size size
+                                        :warehouses warehouses})
                    (+ base size)]))
               [{} 1] c/table-order))))
 
 (defn- ordinal
   [keys bounds]
   (when-not (and (= (count keys) (count bounds))
-                 (every? true? (map #(and (integer? %1) (<= 1 %1 %2)) keys bounds)))
-    (throw (ex-info "TPC-C seed key outside its table dimensions" {:key keys :bounds bounds})))
-  (reduce (fn [n [key bound]] (+ (* n bound) (dec key))) 0 (map vector keys bounds)))
+                 (every? true? (map #(and (integer? %1) (<= 1 %1 %2)) keys
+                                    bounds)))
+    (throw (ex-info "TPC-C seed key outside its table dimensions"
+                    {:key keys :bounds bounds})))
+  (reduce (fn [n [key bound]] (+ (* n bound) (dec key))) 0
+          (map vector keys bounds)))
 
 (defn entity-id
   "Compute a seed entity ID from its complete business key; history takes its
   one-based row ordinal. The same calculation constructs every foreign key."
   [layout table key]
-  (let [{:keys [base size warehouses]} (layout table)
+  (let [{:keys [base size warehouses]}
+        (layout table)
         bounds (case table
                  "item" [c/item-count]
                  "warehouse" [warehouses]
                  "stock" [warehouses c/item-count]
                  "district" [warehouses c/districts-per-warehouse]
-                 "customer" [warehouses c/districts-per-warehouse c/customers-per-district]
+                 "customer" [warehouses c/districts-per-warehouse
+                             c/customers-per-district]
                  "history" [size]
-                 ("orders" "new_order") [warehouses c/districts-per-warehouse c/initial-orders-per-district]
-                 "order_line" [warehouses c/districts-per-warehouse c/initial-orders-per-district 15])]
+                 ("orders" "new_order") [warehouses c/districts-per-warehouse
+                                         c/initial-orders-per-district]
+                 "order_line" [warehouses c/districts-per-warehouse
+                               c/initial-orders-per-district 15])]
     (+ base (ordinal key bounds))))
 
 (def ^:private row-keys
@@ -107,14 +122,17 @@
    "customer" [:customer/w-id :customer/d-id :customer/id]
    "orders" [:orders/w-id :orders/d-id :orders/id]
    "new_order" [:new-order/w-id :new-order/d-id :new-order/o-id]
-   "order_line" [:order-line/w-id :order-line/d-id :order-line/o-id :order-line/number]})
+   "order_line" [:order-line/w-id :order-line/d-id :order-line/o-id
+                 :order-line/number]})
 
-(def ^:private table-attributes (into {} (map (juxt identity c/attrs)) c/table-order))
+(def ^:private table-attributes (into {} (map (juxt identity c/attrs))
+                                      c/table-order))
 
 (def ^:private table-references
   (into {} (for [table c/table-order
                  :let [ns (namespace (first (table-attributes table)))]]
-             [table (into {} (filter #(= ns (namespace (key %)))) foreign-keys)])))
+             [table (into {} (filter #(= ns (namespace (key %))))
+                          foreign-keys)])))
 
 (defn normalize-entity
   "Translate a SQL-shaped entity map using an explicit target-ID resolver.
@@ -127,20 +145,29 @@
                      (let [values (mapv raw columns)]
                        (when-not (every? some? values)
                          (throw (ex-info "Incomplete TPC-C foreign key"
-                                         {:attribute attr :columns columns :values values})))
+                                         {:attribute attr :columns columns
+                                          :values values})))
                        (assoc entity attr (resolve-id target values)))
                      entity)) entity (table-references table))]
     (cond-> entity
-      (and (= table "new_order") (contains? raw :new-order/o-id))
-      (assoc :new-order/key [(resolve-id "district" ((juxt :new-order/w-id :new-order/d-id) raw))
-                             (:new-order/o-id raw)]))))
+      (and (= table "new_order")
+           (contains? raw :new-order/o-id))
+      (assoc :new-order/key
+             [(resolve-id "district" ((juxt :new-order/w-id :new-order/d-id)
+                                       raw))
+              (:new-order/o-id raw)]))))
 
 (defn entity-map
   "Translate one generated SQL row to normalized datoms with explicit IDs.
-  Nil SQL columns remain absent. The pending-order queue key is a derived index."
+  Nil SQL columns remain absent. The pending-order queue key is a derived
+  index."
   [layout table row row-number]
-  (let [raw (into {} (keep (fn [[a t v]] (when (some? v) [a (c/parse-value t v)])))
-                  (map vector (table-attributes table) (:types (c/table-specs table)) row))
-        business-key (if (= table "history") [row-number] (mapv raw (row-keys table)))]
+  (let [raw (into {}
+                  (keep (fn [[a t v]] (when (some? v) [a (c/parse-value t v)])))
+                  (map vector (table-attributes table)
+                       (:types (c/table-specs table)) row))
+        business-key
+        (if (= table "history") [row-number]
+          (mapv raw (row-keys table)))]
     (assoc (normalize-entity table raw #(entity-id layout %1 %2))
            :db/id (entity-id layout table business-key))))

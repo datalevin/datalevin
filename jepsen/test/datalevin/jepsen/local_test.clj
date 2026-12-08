@@ -79,7 +79,7 @@
          :output (process-output process)}))))
 
 (deftest timed-out-child-is-reaped-before-cleanup-test
-  (let [events (atom [])
+  (let [events  (atom [])
         process (proxy [Process] []
                   (waitFor
                     ([] (swap! events conj :reaped) 137)
@@ -168,10 +168,11 @@
                  :data {:gap-error
                         {:data {:type :txlog/not-enabled}}}})))
   (is (lcluster/transient-ha-open-failure?
-       (ex-info "Request to Datalevin server failed: \"HA read admission rejected\""
-                {:type :start-sampling
-                 :err-data {:error :ha/read-rejected
-                            :retryable? true}})))
+       (ex-info
+         "Request to Datalevin server failed: \"HA read admission rejected\""
+         {:type :start-sampling
+          :err-data {:error :ha/read-rejected
+                     :retryable? true}})))
   (is (not (lcluster/transient-ha-open-failure?
             (ex-info "retryable but unrelated"
                      {:err-data {:error :unrelated
@@ -180,7 +181,7 @@
             (ex-info "not a HA gap" {:error :unrelated})))))
 
 (deftest connection-open-uses-requested-timeout-test
-  (let [calls (atom [])
+  (let [calls  (atom [])
         schema {:value {:db/valueType :db.type/long}}]
     (with-redefs [d/create-conn
                   (fn [uri schema opts]
@@ -214,7 +215,8 @@
               {:wal? true}
               1000)))
       (is (= 2 (count @attempts)))
-      (let [[first-ms second-ms] (map #(get-in % [:client-opts :time-out]) @attempts)]
+      (let [[first-ms second-ms] (map #(get-in % [:client-opts :time-out])
+                                      @attempts)]
         (is (< 0 second-ms first-ms))
         (is (<= first-ms 1000))))))
 
@@ -246,10 +248,10 @@
    :stopped-node-info {"n1" {:stopped? true}}})
 
 (deftest paused-server-resumes-accepting-connections-test
-  (let [dir (u/tmp-dir (str "jepsen-pause-resume-" (UUID/randomUUID)))
-        port (first (reserve-ports 1))
+  (let [dir    (u/tmp-dir (str "jepsen-pause-resume-" (UUID/randomUUID)))
+        port   (first (reserve-ports 1))
         server (srv/create {:port port :root dir})
-        uri (str "dtlv://datalevin:datalevin@127.0.0.1:" port)]
+        uri    (str "dtlv://datalevin:datalevin@127.0.0.1:" port)]
     (try
       (srv/start server)
       (dotimes [_ 2]
@@ -265,18 +267,19 @@
         (u/delete-files dir)))))
 
 (deftest restart-node-keeps-server-live-after-retryable-admin-open-failure-test
-  (let [dir                 (u/tmp-dir (str "jepsen-restart-retryable-open-"
-                                            (UUID/randomUUID)))
+  (let [dir      (u/tmp-dir (str "jepsen-restart-retryable-open-"
+                                 (UUID/randomUUID)))
         [endpoint-port
-         peer-port]         (reserve-ports 2)
-        node                {:logical-node "n1"
-                             :node-id 1
-                             :port endpoint-port
-                             :endpoint (str "127.0.0.1:" endpoint-port)
-                             :peer-id (str "127.0.0.1:" peer-port)
-                             :root (str dir u/+separator+ "n1")}
-        clusters            (atom {::cluster (restart-node-test-cluster node)})
-        attempts            (atom 0)]
+         peer-port]
+        (reserve-ports 2)
+        node     {:logical-node "n1"
+                  :node-id 1
+                  :port endpoint-port
+                  :endpoint (str "127.0.0.1:" endpoint-port)
+                  :peer-id (str "127.0.0.1:" peer-port)
+                  :root (str dir u/+separator+ "n1")}
+        clusters (atom {::cluster (restart-node-test-cluster node)})
+        attempts (atom 0)]
     (try
       (with-redefs [d/create-conn
                     (fn [& _]
@@ -294,8 +297,10 @@
         (is (nil? (get-in @clusters [::cluster :admin-conns "n1"])))
         (is (contains? (get-in @clusters [::cluster :live-nodes]) "n1"))
         (is (not (contains? (get-in @clusters [::cluster :paused-nodes]) "n1")))
-        (is (not (contains? (get-in @clusters [::cluster :paused-node-info]) "n1")))
-        (is (not (contains? (get-in @clusters [::cluster :stopped-node-info]) "n1")))
+        (is (not (contains? (get-in @clusters [::cluster :paused-node-info])
+                            "n1")))
+        (is (not (contains? (get-in @clusters [::cluster :stopped-node-info])
+                            "n1")))
         (is (<= 1 @attempts)))
       (finally
         (when-let [server (get-in @clusters [::cluster :servers "n1"])]
@@ -303,21 +308,23 @@
         (u/delete-files dir)))))
 
 (deftest restart-node-stops-server-after-nonretryable-admin-open-failure-test
-  (let [dir                 (u/tmp-dir (str "jepsen-restart-nonretryable-open-"
-                                            (UUID/randomUUID)))
+  (let [dir      (u/tmp-dir (str "jepsen-restart-nonretryable-open-"
+                                 (UUID/randomUUID)))
         [endpoint-port
-         peer-port]         (reserve-ports 2)
-        node                {:logical-node "n1"
-                             :node-id 1
-                             :port endpoint-port
-                             :endpoint (str "127.0.0.1:" endpoint-port)
-                             :peer-id (str "127.0.0.1:" peer-port)
-                             :root (str dir u/+separator+ "n1")}
-        clusters            (atom {::cluster (restart-node-test-cluster node)})]
+         peer-port]
+        (reserve-ports 2)
+        node     {:logical-node "n1"
+                  :node-id 1
+                  :port endpoint-port
+                  :endpoint (str "127.0.0.1:" endpoint-port)
+                  :peer-id (str "127.0.0.1:" peer-port)
+                  :root (str dir u/+separator+ "n1")}
+        clusters (atom {::cluster (restart-node-test-cluster node)})]
     (try
       (with-redefs [d/create-conn
                     (fn [& _]
-                      (throw (ex-info "nonretryable admin open" {:error :bad-config})))]
+                      (throw (ex-info "nonretryable admin open"
+                                      {:error :bad-config})))]
         (is (thrown-with-msg?
              clojure.lang.ExceptionInfo
              #"nonretryable admin open"
@@ -409,7 +416,8 @@
     (is (= :lmdb/closed (:type (ex-data error))))))
 
 (deftest rejoin-bootstrap-retries-runtime-store-read-lock-timeout-test
-  (let [dir          (u/tmp-dir (str "jepsen-rejoin-store-lock-" (UUID/randomUUID)))
+  (let [dir          (u/tmp-dir (str "jepsen-rejoin-store-lock-"
+                                     (UUID/randomUUID)))
         db-name      "rejoin-store-lock"
         kv-store     (d/open-kv dir {:wal? true})
         server       (ha-test-server {db-name {:store kv-store}})
@@ -432,7 +440,8 @@
                       (fn [_]
                         (swap! attempts inc)
                         (try
-                          (lops/with-node-kv-store deps :test-cluster "n1" identity)
+                          (lops/with-node-kv-store deps :test-cluster "n1"
+                                                   identity)
                           (catch clojure.lang.ExceptionInfo e
                             (reset! read-error e)
                             (.countDown release-swap)
@@ -514,12 +523,12 @@
 
 (defn- start-clojure-child!
   [form]
-  (let [cmd [(current-java-bin)
-             "-cp"
-             (System/getProperty "java.class.path")
-             "clojure.main"
-             "-e"
-             form]
+  (let [cmd             [(current-java-bin)
+                         "-cp"
+                         (System/getProperty "java.class.path")
+                         "clojure.main"
+                         "-e"
+                         form]
         process-builder (ProcessBuilder. ^java.util.List (mapv str cmd))]
     (.directory process-builder (io/file (System/getProperty "user.dir")))
     (.redirectErrorStream process-builder true)
@@ -550,9 +559,12 @@
                      :where
                      [?e :register/key 0]
                      [?e :register/value ?v]]
-        conn       (d/create-conn dir {:register/key {:db/valueType :db.type/long
-                                                      :db/unique :db.unique/identity}
-                                       :register/value {:db/valueType :db.type/long}})
+        conn       (d/create-conn dir
+                                  {:register/key {:db/valueType :db.type/long
+                                                  :db/unique
+                                                    :db.unique/identity}
+                                   :register/value
+                                     {:db/valueType :db.type/long}})
         _          (d/transact! conn [{:register/key 0 :register/value 0}])
         stale-db   @conn
         store      (.-store ^DB stale-db)
@@ -601,7 +613,8 @@
         (try
           (d/open-dbi db1 "a")
           (is (= :transacted (d/transact-kv db1 [[:put "a" :k1 :v1]])))
-          (let [child (start-clojure-child! (wal-child-shared-open-form dir opts))]
+          (let [child (start-clojure-child! (wal-child-shared-open-form
+                                              dir opts))]
             (try
               (let [{:keys [ok? result output]}
                     (child-process-result child wal-child-process-timeout-ms)]
@@ -615,7 +628,8 @@
           ;; DBI registration precedes the parent's two data transactions;
           ;; the rejected child must not append anything.
           (is (= [1 2 3] (mapv :lsn (kv/open-tx-log db1 1))))
-          (is (= 3 (get-in (kv/read-commit-marker db1) [:current :applied-lsn])))
+          (is (= 3 (get-in (kv/read-commit-marker db1)
+                           [:current :applied-lsn])))
           (is (= :v1 (d/get-value db1 "a" :k1)))
           (is (= :v2 (d/get-value db1 "a" :k2)))
           (is (:ok? (kv/verify-commit-marker! db1)))
@@ -630,13 +644,16 @@
         (when (u/file-exists dir) (u/delete-files dir))))))
 
 (deftest expected-disruption-write-failure-matches-transport-errors-test
-  (let [active-test {:datalevin/nemesis-faults [:clock-skew-pause
-                                                :leader-failover]}
-        inactive-test {:datalevin/nemesis-faults []}
+  (let [active-test     {:datalevin/nemesis-faults [:clock-skew-pause
+                                                    :leader-failover]}
+        inactive-test   {:datalevin/nemesis-faults []}
         transport-error "Unable to connect to server: Connection refused"
-        control-timeout "Request to Datalevin server failed: \"HA control command timed out\""
+        control-timeout
+        "Request to Datalevin server failed: \"HA control command timed out\""
         commit-confirmation-failure
-        "Request to Datalevin server failed: \"HA write commit confirmation failed\""
+        (clojure.core/str
+          "Request to Datalevin server failed: \"HA write commit "
+          "confirmation failed\"")
         missing-transaction
         (str "Request to Datalevin server failed: \"Error Handling "
              "with-transaction message:Cannot confirm a transaction "
@@ -653,7 +670,9 @@
     (is (true? (boolean
                  (local/expected-disruption-write-failure?
                    {:datalevin/nemesis-faults [:node-kill]}
-                   "Request to Datalevin server failed: \"HA write admission rejected\""))))
+                   (clojure.core/str
+                     "Request to Datalevin server failed: \"HA write "
+                     "admission rejected\"")))))
     (is (true? (boolean
                  (local/expected-disruption-write-failure?
                    active-test

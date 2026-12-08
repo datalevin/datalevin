@@ -34,7 +34,8 @@
       (when (instance? Pattern clause)
         (let [source (get (:sources context)
                           (or (get-in clause [:source :symbol]) '$))]
-          (and source (db/-searchable? source)
+          (and source
+               (db/-searchable? source)
                (some #(outputs (:symbol %)) (:pattern clause))))))
     (get-in context [:parsed-q :qwhere])))
 
@@ -49,10 +50,12 @@
     (some
       (fn [clause]
         (when (instance? Pattern clause)
-          (let [[entity attr value] (:pattern clause)
+          (let [[entity attr value]
+                (:pattern clause)
                 source (get (:sources context)
                             (or (get-in clause [:source :symbol]) '$))]
-            (and source (db/-searchable? source)
+            (and source
+                 (db/-searchable? source)
                  (or (outputs (:symbol entity))
                      (and (keyword? (:value attr))
                           (not (get-in (db/-schema source)
@@ -84,12 +87,14 @@
   [relation-var [_ guard extreme expansion equality]]
   (when (and (= guard [(list 'not-empty relation-var)])
              (shape/looks-like?
-               [(list 'apply '#{min max} (list 'map '#{first second last} relation-var))
+               [(list 'apply '#{min max} (list 'map '#{first second last}
+                                               relation-var))
                 shape/binding-var?]
                extreme)
-             (shape/looks-like? [(list 'identity relation-var) '[[*]]] expansion))
+             (shape/looks-like? [(list 'identity relation-var) '[[*]]]
+                                expansion))
     (let [[[_ operator [_ selector]] extreme-var] extreme
-          bindings (first (second expansion))]
+          bindings                                (first (second expansion))]
       (when (and (vector? bindings)
                  (every? shape/binding-var? bindings)
                  (apply distinct? relation-var extreme-var bindings))
@@ -101,7 +106,8 @@
 
 (defn- private-extremum-vars?
   [{:keys [parsed-q] :as context} idxs relation-var extreme-var]
-  (let [{:keys [qfind qwith qorder qhaving qorig-where]} parsed-q
+  (let [{:keys [qfind qwith qorder qhaving qorig-where]}
+        parsed-q
         private-vars #{relation-var extreme-var}]
     (and (not-any? private-vars (qresolve/bound-vars context))
          (not-any? private-vars (dp/find-vars qfind))
@@ -156,7 +162,8 @@
                (some (fn [pred]
                        (and (scalar-comparison? pred output)
                             (native-subquery-output?
-                              context (disj (shape/collect-vars (:args pred)) output))))
+                              context (disj (shape/collect-vars (:args pred))
+                                            output))))
                      clauses))
       (let [find (:qfind (dp/parse-query query))]
         (and (instance? FindScalar find)
@@ -165,16 +172,18 @@
 (defn- independent-subquery
   [context idx parsed clause]
   (let [[[_ query & inputs] output] clause
-        binding (:binding parsed)]
+        binding                     (:binding parsed)]
     (when (and (or (vector? query) (map? query))
                ;; The literal query has its own scope. Only the call's
                ;; arguments can depend on outer tuple bindings.
                (every? #(if (shape/source? %)
                           (contains? (:sources context) %)
-                          (and (not (symbol? %)) (not (list? %))))
+                          (and (not (symbol? %))
+                               (not (list? %))))
                        inputs))
       (cond
-        (and (instance? BindColl binding) (instance? BindTuple (:binding binding)))
+        (and (instance? BindColl binding)
+             (instance? BindTuple (:binding binding)))
         (when (grouped-subquery? context query output)
           {:idxs #{idx} :clauses [clause] :parsed parsed})
 
@@ -182,7 +191,8 @@
         (when (shape/binding-var? output)
           (if (scalar-subquery? context parsed query output)
             {:idxs #{idx} :clauses [clause] :parsed parsed}
-            (independent-extremum-subquery context idx parsed query output)))))))
+            (independent-extremum-subquery context idx parsed query
+                                           output)))))))
 
 (defn- first-independent-subquery
   [{:keys [parsed-q] :as context}]
@@ -192,7 +202,8 @@
         (when (and (instance? Function parsed)
                    (= 'q (get-in parsed [:fn :symbol])))
           (when-let [candidate
-                     (independent-subquery context idx parsed (nth qorig-where idx))]
+                     (independent-subquery context idx parsed
+                                           (nth qorig-where idx))]
             (reduced candidate))))
       nil qwhere)))
 
@@ -205,7 +216,8 @@
               source        (get (:sources context)
                                  (or (get-in pattern [:source :symbol]) '$))]
           (or (not (vars (:symbol term)))
-              (not (and source (db/-searchable? source)))
+              (not (and source
+                        (db/-searchable? source)))
               ;; Do not narrow a fractional mean to an integer/float index
               ;; boundary. Keeping the binding preserves exact comparison.
               (case (get-in (db/-schema source) [(:value attr) :db/valueType])
@@ -221,7 +233,8 @@
   (let [output (get-in parsed [:binding :variable :symbol])
         rel    (first rels)
         tuples ^List (:tuples rel)]
-    (if (and output (= 1 (.size tuples)))
+    (if (and output
+             (= 1 (.size tuples)))
       (let [value (aget ^objects (.get tuples 0) (int ((:attrs rel) output)))]
         (if (number? value)
           (let [forms
@@ -318,7 +331,8 @@
                                   (:value attr-term))
         source                   (get sources (or (:symbol source) '$))]
     (when source
-      (if (and (keyword? attr) (db/-searchable? source))
+      (if (and (keyword? attr)
+               (db/-searchable? source))
         (if (identical? :db.cardinality/many
                         (get-in (db/-schema source) [attr :db/cardinality]))
           :materialize

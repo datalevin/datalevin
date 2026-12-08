@@ -28,9 +28,11 @@
 (def repo-dir (.getCanonicalPath (File. ".")))
 
 (defn sh [& args]
-  (apply println "Running" (if (empty? *env*) "" (str :env " " (sort (keys *env*)))) args)
+  (apply println "Running" (if (empty? *env*) ""
+                             (str :env " " (sort (keys *env*)))) args)
   (let [res (apply sh/sh
-                   (concat args [:env (merge (into {} (System/getenv)) *env*)]))]
+                   (concat args
+                           [:env (merge (into {} (System/getenv)) *env*)]))]
     (if (== 0 (:exit res))
       (do
         (println (:out res))
@@ -125,12 +127,16 @@
 (defn- postgres-test-url! []
   (let [url (System/getenv "POSTGRES_TEST_URL")]
     (when (str/blank? url)
-      (throw (ex-info "Set POSTGRES_TEST_URL to a disposable PostgreSQL database for the release tests" {})))
+      (throw
+        (ex-info (clojure.core/str
+                   "Set POSTGRES_TEST_URL to a disposable PostgreSQL "
+                   "database for the release tests") {})))
     url))
 
 (defn- run-benchmark-and-federation-tests [postgres-url]
   ;; Each test alias loads its own Clojure dependencies.
-  (println "\n\n[ Preparing Java classes for benchmark and federation tests ]\n")
+  (println
+    "\n\n[ Preparing Java classes for benchmark and federation tests ]\n")
   (sh "clojure" "-T:build" "compile-java")
 
   (println "\n\n[ Running TPC-C benchmark tests ]\n")
@@ -150,7 +156,10 @@
   (println "\n\n[ Checking all 480 DSB SPJ bindings against SQL answers ]\n")
   (sh "./scripts/verify-regression.sh" :dir "benchmarks/tpcds-bench")
 
-  (println "\n\n[ Checking all 146 STATS-CEB bindings against published SQL counts ]\n")
+  (println
+    (clojure.core/str
+      "\n\n[ Checking all 146 STATS-CEB bindings against published SQL "
+      "counts ]\n"))
   (sh "./scripts/verify-regression.sh" :dir "benchmarks/stats-ceb")
 
   (println "\n\n[ Running federation tests ]\n")
@@ -231,10 +240,10 @@
                        (take-while #(not (re-matches #"# .+" %)))
                        (remove str/blank?)
                        (str/join "\n"))
-        request  { "tag_name" new-v
-                   "name"     new-v
-                   "target_commitish" "master"
-                   "body" changelog}]
+        request   { "tag_name" new-v
+                    "name"     new-v
+                    "target_commitish" "master"
+                    "body" changelog}]
     (sh "curl" "-u" GITHUB_AUTH
         "-X" "POST"
         "--data" (map->json request)

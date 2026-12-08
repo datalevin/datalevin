@@ -1,18 +1,19 @@
 (ns datalevin.remote-datoms-cache-test
-  (:require [clojure.test :refer [deftest is testing use-fixtures]]
-            [datalevin.constants :as c]
-            [datalevin.core :as d]
-            [datalevin.db :as db]
-            [datalevin.interface :as i]
-            [datalevin.test.core :refer [server-fixture]]))
+  (:require
+   [clojure.test :refer [deftest is testing use-fixtures]]
+   [datalevin.constants :as c]
+   [datalevin.core :as d]
+   [datalevin.db :as db]
+   [datalevin.interface :as i]
+   [datalevin.test.core :refer [server-fixture]]))
 
 (use-fixtures :once server-fixture)
 
 (defn- with-connections [f]
   (let [db-name (str "datoms-cache-" (random-uuid))
-        uri #(str "dtlv://datalevin:datalevin@" % "/" db-name)
-        opts {:background-sampling? false
-              :client-opts {:pool-size 1 :time-out 5000}}]
+        uri     #(str "dtlv://datalevin:datalevin@" % "/" db-name)
+        opts    {:background-sampling? false
+                 :client-opts {:pool-size 1 :time-out 5000}}]
     ;; Separate URIs prevent the writer from invalidating the reader's cache
     ;; in this JVM, as when the writer runs in another process.
     (with-open [^java.io.Closeable reader
@@ -73,7 +74,7 @@
       (d/transact! writer [{:db/id 1 :name "old"}])
       (let [view @reader
             read #(d/datoms view :eav 1 :name)
-            old (read)]
+            old  (read)]
         (binding [c/*remote-db-last-modified-check-interval-ms* 60000]
           (is (identical? old (read)))
           (d/transact! writer [[:db/add 1 :name "new"]])
@@ -90,10 +91,12 @@
         (fn [reader writer]
           (d/transact! reader [{:db/id 1 :name "old"}])
           (binding [c/*remote-db-last-modified-check-interval-ms* interval]
-            (let [view @reader
+            (let [view  @reader
                   query '[:find ?name . :where [1 :name ?name]]
-                  prepared (d/prepare-q view query)
-                  reads [[#(mapv :v (d/datoms view :eav 1 :name)) ["old"] ["new"]]
+                  prepared
+                  (d/prepare-q view query)
+                  reads [[#(mapv :v (d/datoms view :eav 1 :name)) ["old"]
+                          ["new"]]
                          [#(d/pull view [:name] 1) {:name "old"} {:name "new"}]
                          [#(d/q query view) "old" "new"]
                          [#(prepared []) "old" "new"]]]

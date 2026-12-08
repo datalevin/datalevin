@@ -35,7 +35,8 @@
         (catch NumberFormatException _
           {:ok?     false
            :reason  :invalid-output
-           :message "Clock skew hook output must be an integer millisecond value"
+           :message
+             "Clock skew hook output must be an integer millisecond value"
            :output  output})))))
 
 (defn- run-command-with-timeout
@@ -79,7 +80,8 @@
                             c/*ha-clock-skew-budget-ms*))
         {:keys [cmd timeout-ms retries retry-delay-ms]}
         (:ha-clock-skew-hook m)]
-    (if-not (and (vector? cmd) (seq cmd))
+    (if-not (and (vector? cmd)
+                 (seq cmd))
       {:ok?       true
        :skipped?  true
        :paused?   false
@@ -125,7 +127,8 @@
 (defn ha-clock-skew-hook-configured?
   [m]
   (let [cmd (get-in m [:ha-clock-skew-hook :cmd])]
-    (and (vector? cmd) (seq cmd))))
+    (and (vector? cmd)
+         (seq cmd))))
 
 (defn ha-clock-skew-check-fresh?
   [m now-ms]
@@ -169,11 +172,11 @@
 (defn submit-ha-clock-skew-refresh
   [run-ha-clock-skew-hook-fn db-name m budget-ms]
   (let [run-hook-fn (or run-ha-clock-skew-hook-fn run-ha-clock-skew-hook)
-        task (reify Callable
-               (call [_]
-                 (run-ha-clock-skew-hook-safe
-                  run-hook-fn db-name m budget-ms)))
-        executor (:ha-probe-executor m)]
+        task        (reify Callable
+                      (call [_]
+                        (run-ha-clock-skew-hook-safe
+                         run-hook-fn db-name m budget-ms)))
+        executor    (:ha-probe-executor m)]
     (try
       (cond
         (instance? ExecutorService executor)
@@ -194,7 +197,8 @@
          :ha-clock-skew-refresh-future nil
          :ha-clock-skew-refresh-pending? false
          :ha-clock-skew-paused? (true? (:paused? result))
-         :ha-clock-skew-last-check-ms (when-not (:skipped? result) (ha-now-ms-fn))
+         :ha-clock-skew-last-check-ms (when-not (:skipped? result)
+                                        (ha-now-ms-fn))
          :ha-clock-skew-last-observed-ms (:clock-skew-ms result)
          :ha-clock-skew-last-result result))
 
@@ -229,12 +233,13 @@
   [{:keys [demote-ha-leader-fn ha-now-ms-fn run-ha-clock-skew-hook-fn]
     :or {ha-now-ms-fn #(System/currentTimeMillis)}}
    db-name m]
-  (let [budget-ms (long (or (:ha-clock-skew-budget-ms m)
-                            c/*ha-clock-skew-budget-ms*))
-        role (:ha-role m)
+  (let [budget-ms        (long (or (:ha-clock-skew-budget-ms m)
+                                   c/*ha-clock-skew-budget-ms*))
+        role             (:ha-role m)
         hook-configured? (ha-clock-skew-hook-configured? m)
-        applicable? (or (#{:follower :candidate} role)
-                        (and (= :leader role) hook-configured?))]
+        applicable?      (or (#{:follower :candidate} role)
+                             (and (= :leader role)
+                                  hook-configured?))]
     (cond
       (not applicable?)
       (assoc m
@@ -293,11 +298,11 @@
   [m now-ms]
   (let [budget-ms (long (or (:ha-clock-skew-budget-ms m)
                             c/*ha-clock-skew-budget-ms*))
-        result (:ha-clock-skew-last-result m)
-        reason (ha-clock-skew-promotion-block-reason m now-ms)
-        base {:budget-ms budget-ms
-              :last-check-ms (:ha-clock-skew-last-check-ms m)
-              :check result}]
+        result    (:ha-clock-skew-last-result m)
+        reason    (ha-clock-skew-promotion-block-reason m now-ms)
+        base      {:budget-ms budget-ms
+                   :last-check-ms (:ha-clock-skew-last-check-ms m)
+                   :check result}]
     (cond
       (= :clock-skew-paused reason)
       (if (= :clock-skew-budget-breached (:reason result))

@@ -91,15 +91,19 @@
 (defn commit-writing-report!
   [db report ordered? path independent-scalar? fused? observe!]
   (let [proof       (::txexec/staged-resolver-trace report)
-        staged?     (and proof (txexec/staged-resolver-trace? report))
+        staged?     (and proof
+                         (txexec/staged-resolver-trace? report))
         report      (if proof
                       (dissoc report ::txexec/staged-resolver-trace)
                       report)
         preparation txcommon/*batch-prepare*
         ;; Add-only native batches already select ordered index passes. Avoid
         ;; forcing eager encoding when the collector can freeze ordinary datoms.
-        ordered?    (and ordered? (nil? preparation))]
-    (when (and preparation (not fused?) (not staged?))
+        ordered?    (and ordered?
+                         (nil? preparation))]
+    (when (and preparation
+               (not fused?)
+               (not staged?))
       ;; Scalar preparers already established this for every emitted datom.
       (when-not independent-scalar?
         (let [schema (i/schema (:store db))]
@@ -121,7 +125,8 @@
         (db/commit-prepared-tx-data!
           (:db-after report) (:tx-data report) report independent-scalar?)))
     ;; Publish resolver state only after conditional native inserts succeed.
-    (when (and preparation fused?)
+    (when (and preparation
+               fused?)
       (if (txcommon/retain-pending-index? preparation)
         (txcommon/stage-batch-datoms!
           (:db-after report) (:tx-data report) preparation)
@@ -152,7 +157,8 @@
               (write! before database commit!)))]
       (when report
         (let [after (-> (:db-after report)
-                        (db/transfer (s/transfer (:store (:db-after report)) kv))
+                        (db/transfer (s/transfer (:store (:db-after report))
+                                                 kv))
                         (db/carry-runtime-opts before)
                         (db/adopt-current-db!))]
           (reset! conn after)
@@ -165,7 +171,8 @@
       (with-direct-writer
         conn
         (fn [_ db commit!]
-          (when-let [report (db/stamp-direct-blind-insert db prepared tx-meta fused?)]
+          (when-let [report (db/stamp-direct-blind-insert db prepared tx-meta
+                                                          fused?)]
             (commit! report true fused?))))
       (catch clojure.lang.ExceptionInfo e
         (if (l/blind-unique-collision? e)
@@ -180,7 +187,8 @@
                  conn
                  (fn [_ db commit!]
                    (when-let [[report identity-upsert?]
-                              (db/stamp-direct-blind-upsert db prepared tx-meta)]
+                              (db/stamp-direct-blind-upsert
+                                db prepared tx-meta)]
                      (vreset! upsert? identity-upsert?)
                      (commit! report (not identity-upsert?) false))))]
       [report @upsert?])))
@@ -191,30 +199,38 @@
     conn
     (fn [_ db commit!]
       (when-let [report (db/stamp-prepared-request db prepared tx-meta)]
-        (commit! report c/*ordered-datom-writes?* s/*enforce-blind-unique-inserts?*)))))
+        (commit! report c/*ordered-datom-writes?*
+                 s/*enforce-blind-unique-inserts?*)))))
 
 (defn direct-scalar-update!
-  "Resolve a scalar plan through the compiler hook and commit in one native writer."
+  "Resolve a scalar plan through the compiler hook and commit in one native
+  writer."
   [conn prepared tx-meta tx-data]
   (with-direct-writer
     conn
     (fn [_ db commit!]
       (when-let [report (db/prepare-local-tx-data
-                          db tx-data tx-meta (System/currentTimeMillis) prepared nil
+                          db tx-data tx-meta (System/currentTimeMillis) prepared
+                          nil
                           {:stage? false :owned-max-eid (:max-eid db)
                            :request-route :scalar-update})]
-        (commit! report c/*ordered-datom-writes?* s/*enforce-blind-unique-inserts?*)))))
+        (commit! report c/*ordered-datom-writes?*
+                 s/*enforce-blind-unique-inserts?*)))))
 
 (defn commit-blind-insert!
   [db prepared tx-meta fuse-unique? observe!]
-  (let [fused? (boolean (and fuse-unique? (:fuse-unique-inserts? prepared)))]
+  (let [fused? (boolean (and fuse-unique?
+                             (:fuse-unique-inserts? prepared)))]
     (try
-      (when-let [report (db/stamp-direct-blind-insert db prepared tx-meta fused?)]
+      (when-let [report (db/stamp-direct-blind-insert db prepared tx-meta
+                                                      fused?)]
         (commit-writing-report!
           db report true :blind-insert
-          (and (not fused?) (false? (:has-many? prepared))) fused? observe!))
+          (and (not fused?)
+               (false? (:has-many? prepared))) fused? observe!))
       (catch Exception e
-        (when-not (and fused? (l/blind-unique-collision? e)
+        (when-not (and fused?
+                       (l/blind-unique-collision? e)
                        (:unique-inserts-rolled-back? (ex-data e)))
           (throw e))))))
 
@@ -222,7 +238,8 @@
   [^DB db tx-data tx-meta route outcome fuse-unique? request-shape
    identity-upsert? observe!]
   (or (when (and (identical? :blind-insert route)
-                 fuse-unique? (:fuse-unique-inserts? outcome))
+                 fuse-unique?
+                 (:fuse-unique-inserts? outcome))
         (commit-blind-insert! db outcome tx-meta true observe!))
       (let [after        (if (or outcome txcommon/*batch-prepare*)
                            db (db/transfer db (.-store db)))
@@ -259,8 +276,10 @@
                             (txcompile/stable-request-shape tx-data)))
         kind          (or kind request-shape)
         outcome       (db/admit db tx-data :owned
-                                {:outcome outcome :kind kind :request-shape request-shape
-                                 :fuse-unique? fuse-unique? :patch-idoc? patch-idoc?})
+                                {:outcome outcome :kind kind
+                                 :request-shape request-shape
+                                 :fuse-unique? fuse-unique?
+                                 :patch-idoc? patch-idoc?})
         route         (txcompile/request-route outcome identity-upsert?)]
     (execute-local-request!
       db tx-data tx-meta route outcome fuse-unique? request-shape

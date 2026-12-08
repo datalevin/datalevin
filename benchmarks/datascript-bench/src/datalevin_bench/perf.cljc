@@ -1,8 +1,8 @@
 (ns datalevin-bench.perf
   (:require
-    [clojure.string :as str]
-    [datalevin-bench.core :as core]
-    #?(:clj clojure.java.shell))
+   [clojure.string :as str]
+   [datalevin-bench.core :as core]
+   #?(:clj clojure.java.shell))
   #?(:cljs (:require-macros datalevin-bench.perf)))
 
 (def ^:const   enabled? true)
@@ -46,7 +46,8 @@
       (println-frame ch (inc depth)))))
 
 (defn start-frame [time?]
-  (vreset! current-frame (->Frame @current-frame (when time? (core/now)) nil nil [])))
+  (vreset! current-frame (->Frame @current-frame (when time? (core/now)) nil nil
+                                  [])))
 
 (defn end-frame [& msg]
   (let [f ^Frame @current-frame

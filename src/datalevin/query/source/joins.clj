@@ -10,6 +10,7 @@
 (ns ^:no-doc datalevin.query.source.joins
   "Pure, bounded join alternatives across aliases already acquired together."
   (:require
+   [datalevin.inline :as inl]
    [clojure.set :as set]
    [datalevin.query.source :as source]
    [datalevin.query.source.control :as control]
@@ -31,17 +32,18 @@
           requests)
         by-id  (group-by :id clauses)
 
-        _ (when-not (every?
-                      (fn [items]
-                        (or (= 1 (count items))
-                            (and (every? #(= :predicate (:kind %)) items)
-                                 (apply =
-                                        (map
-                                          #(select-keys
-                                             % [:operator :semantics-version])
-                                          items)))))
-                      (vals by-id))
-            (fail! :query-source/invalid :planning))]
+        _
+        (when-not (every?
+                    (fn [items]
+                      (or (= 1 (count items))
+                          (and (every? #(= :predicate (:kind %)) items)
+                               (apply =
+                                      (map
+                                        #(select-keys
+                                           % [:operator :semantics-version])
+                                        items)))))
+                    (vals by-id))
+          (fail! :query-source/invalid :planning))]
     (assoc leader :max-alternatives maximum
            :datalevin.query.source/region-sources
            (mapv
@@ -95,7 +97,8 @@
                 (if (and (empty? (:path region))
                          (<= 2 (count members) 32)
                          (pos? maximum)
-                         (satisfies? source/IQuerySourceJoinPlanning provider))
+                         (inl/implements-protocol?
+                           source/IQuerySourceJoinPlanning provider))
                   (let [scratch (control/reserve!
                                   ctl
                                   {:retained-bytes

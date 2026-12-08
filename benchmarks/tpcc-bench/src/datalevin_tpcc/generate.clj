@@ -20,14 +20,16 @@
   (Random. (+ seed 15)))
 
 (defn load-c-last
-  "Recover C-Load from the first customer-generator draw for the population seed."
+  "Recover C-Load from the first customer-generator draw for the population
+  seed."
   [load-seed]
   (rint (customer-rng load-seed) 0 255))
 
 (defn- run-c-last [^Random r c-load]
   (loop [c-run (rint r 0 255)]
     (let [delta (Math/abs (long (- c-load c-run)))]
-      (if (and (<= 65 delta 119) (not (#{96 112} delta)))
+      (if (and (<= 65 delta 119)
+               (not (#{96 112} delta)))
         c-run
         (recur (rint r 0 255))))))
 
@@ -50,14 +52,15 @@
   per order. Only the final item is replaced for an invalid-item rollback."
   ([r w item-id-fn] (new-order-lines r w 1 item-id-fn))
   ([^Random r w warehouses item-id-fn]
-   (let [n (rint r 5 15)
+   (let [n         (rint r 5 15)
          rollback? (= 1 (rint r 1 100))
-         lines (mapv (fn [_]
-                       {:i-id (item-id-fn)
-                        :supply-w (if (and (> warehouses 1) (= 1 (rint r 1 100)))
-                                    (other-warehouse r w warehouses) w)
-                        :qty (rint r 1 10)})
-                     (range n))]
+         lines     (mapv (fn [_]
+                           {:i-id (item-id-fn)
+                            :supply-w (if (and (> warehouses 1)
+                                               (= 1 (rint r 1 100)))
+                                        (other-warehouse r w warehouses) w)
+                            :qty (rint r 1 10)})
+                         (range n))]
      (if rollback?
        (assoc-in lines [(dec n) :i-id] (inc c/item-count))
        lines))))
@@ -104,7 +107,8 @@
   "Assign a fixed warehouse and Stock-Level district to a terminal."
   [{:keys [warehouses] :as opts} terminal]
   (assoc opts :home-w (inc (mod terminal warehouses))
-         :home-d (inc (mod (quot terminal warehouses) c/districts-per-warehouse))))
+         :home-d
+         (inc (mod (quot terminal warehouses) c/districts-per-warehouse))))
 
 (defn gen-input
   "Shared input stream for all backends. Payment selects a remote customer in
@@ -115,12 +119,14 @@
     (case type
       :new-order
       {:w w :d (rint r 1 10) :c (nurand r 1023 1 3000 c-cust)
-       :ol (new-order-lines r w warehouses #(nurand r 8191 1 c/item-count c-item))}
+       :ol (new-order-lines r w warehouses #(nurand r 8191 1 c/item-count
+                                                    c-item))}
 
       :payment
       (let [by-name? (<= (rint r 1 100) 60)
-            d (rint r 1 10)
-            remote? (and (> warehouses 1) (> (rint r 1 100) 85))]
+            d        (rint r 1 10)
+            remote?  (and (> warehouses 1)
+                          (> (rint r 1 100) 85))]
         {:w w :d d :c-w (if remote? (other-warehouse r w warehouses) w)
          :c-d (if remote? (rint r 1 10) d)
          :c (nurand r 1023 1 3000 c-cust) :by-name? by-name?
@@ -131,7 +137,8 @@
       (let [by-name? (<= (rint r 1 100) 60)]
         {:w w :d (rint r 1 10) :c (nurand r 1023 1 3000 c-cust)
          :by-name? by-name?
-         :last-name (when by-name? (nth last-names (nurand r 255 0 999 c-last)))})
+         :last-name (when by-name?
+                      (nth last-names (nurand r 255 0 999 c-last)))})
 
       :delivery {:w w :carrier (rint r 1 10)}
       :stock-level {:w w :d home-d :threshold (rint r 10 20)})))

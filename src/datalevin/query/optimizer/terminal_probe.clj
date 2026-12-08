@@ -75,11 +75,13 @@
               b    (when (pos? ab)
                      (ranked-entity store (:attr middle) a (.nextLong rng ab)))]
           ;; The root row and then one of its children were chosen uniformly.
-          ;; Weight the observed final degree by both inverse selection probabilities.
-          (when (and b (> (* (double n)
-                             ab
-                             (long (i/av-size store (:attr edge) b)))
-                          (double threshold)))
+          ;; Weight the observed final degree by both inverse selection
+          ;; probabilities.
+          (when (and b
+                     (> (* (double n)
+                           ab
+                           (long (i/av-size store (:attr edge) b)))
+                        (double threshold)))
             (or (= walk 7)
                 (recur (inc walk)))))))))
 
@@ -115,7 +117,8 @@
                 nil finals)
               point         (point-scan-value root)]
           ;; An indexed terminal expansion in the rival is exposed to the same
-          ;; uncertainty. Price only a rival whose last step follows a forward ref.
+          ;; uncertainty. Price only a rival whose last step follows a forward
+          ;; ref.
           (when (and rival
                      (#{:identity :merge}
                        (plan/step-type (first (:steps rival))))
@@ -136,10 +139,13 @@
                          (.compareAndSet budget true false))
                 ;; Each walk needs at most four index operations. The one
                 ;; uncached point count brings the per-query maximum to 33.
-                ;; Require a twofold modeled advantage after a 160-unit allowance.
-                ;; Each independent draw must exceed twice that break-even workload.
+                ;; Require a twofold modeled advantage after a 160-unit
+                ;; allowance.
+                ;; Each independent draw must exceed twice that break-even
+                ;; workload.
                 (let [rival-cost (double (:cost rival))
-                      threshold  (/ (* 2.0 (- (* 2.0 (+ 160.0 rival-cost)) fixed))
+                      threshold  (/ (* 2.0 (- (* 2.0 (+ 160.0 rival-cost))
+                                              fixed))
                                     unit)]
                   (when (all-walks-pass? store root middle edge point threshold)
                     rival))))))))))

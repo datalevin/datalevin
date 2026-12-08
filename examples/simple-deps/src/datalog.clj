@@ -12,13 +12,15 @@
              :name {:db/valueType :db.type/string
                     :db/unique    :db.unique/identity}})
 
-;; Create DB on disk and connect to it, assume write permission to create given dir
+;; Create DB on disk and connect to it, assume write permission to create given
+;; dir
 (def conn (d/get-conn "/tmp/datalevin/mydb" schema))
 ;; or if you have a Datalevin server running on myhost with default port 8898
 ;; (def conn (d/get-conn "dtlv://myname:mypasswd@myhost/mydb" schema))
 
 ;; Transact some data
-;; Notice that :nation is not defined in schema, so it will be treated as an EDN blob
+;; Notice that :nation is not defined in schema, so it will be treated as an EDN
+;; blob
 (d/transact! conn
              [{:name "Frege", :db/id -1, :nation "France", :aka ["foo" "fred"]}
               {:name "Peirce", :db/id -2, :nation "france"}

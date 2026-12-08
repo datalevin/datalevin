@@ -172,9 +172,10 @@
    (touch-ha-client-cache-entry! nil cache-key entry now-ms))
   ([m-or-state cache-key entry now-ms]
    (when entry
-     (let [^AtomicLong last-used-ms (:last-used-ms entry)
+     (let [^AtomicLong last-used-ms
+           (:last-used-ms entry)
            previous-ms (.get last-used-ms)
-           bucket-ms (max 0 (long *ha-client-cache-access-bucket-ms*))]
+           bucket-ms   (max 0 (long *ha-client-cache-access-bucket-ms*))]
        (.set last-used-ms (long now-ms))
        (when (or (zero? previous-ms)
                  (zero? bucket-ms)
@@ -233,9 +234,9 @@
   ([now-ms protected-entry]
    (prune-expired-ha-client-cache-entries! nil now-ms protected-entry))
   ([m-or-state now-ms protected-entry]
-   (let [cache-state (ha-client-cache-state m-or-state)
+   (let [cache-state              (ha-client-cache-state m-or-state)
          ^ConcurrentHashMap cache (:cache cache-state)
-         ^LRUCache lru (:lru cache-state)]
+         ^LRUCache lru            (:lru cache-state)]
      (doseq [cache-key (ha-client-cache-ordered-keys cache-state)]
        (let [entry (.get cache cache-key)]
          (cond
@@ -259,13 +260,14 @@
   ([protected-entry]
    (prune-overflow-ha-client-cache-entries! nil protected-entry))
   ([m-or-state protected-entry]
-   (let [cache-state (ha-client-cache-state m-or-state)
+   (let [cache-state              (ha-client-cache-state m-or-state)
          ^ConcurrentHashMap cache (:cache cache-state)
-         ^LRUCache lru (:lru cache-state)
-         max-size (max 0 (long *ha-client-cache-max-size*))]
+         ^LRUCache lru            (:lru cache-state)
+         max-size                 (max 0 (long *ha-client-cache-max-size*))]
      (loop [[cache-key & remaining] (seq (ha-client-cache-ordered-keys
                                           cache-state))]
-       (when (and (> (.size cache) max-size) cache-key)
+       (when (and (> (.size cache) max-size)
+                  cache-key)
          (let [entry (.get cache cache-key)]
            (cond
              (nil? entry)
@@ -309,7 +311,7 @@
    (schedule-ha-client-cache-prune! nil protected-entry))
   ([m-or-state protected-entry]
    (let [cache-state (ha-client-cache-state m-or-state)
-         generation (.get ^AtomicLong (:prune-generation cache-state))]
+         generation  (.get ^AtomicLong (:prune-generation cache-state))]
      (when (.compareAndSet ^AtomicBoolean (:prune-scheduled? cache-state)
                            false true)
        (try
@@ -382,22 +384,24 @@
   ([uri db-name client-opts]
    (cached-ha-client nil uri db-name client-opts))
   ([m-or-state uri db-name client-opts]
-   (let [cache-state (ha-client-cache-state m-or-state)
-         cache-key   (ha-client-cache-key uri client-opts)
+   (let [cache-state              (ha-client-cache-state m-or-state)
+         cache-key                (ha-client-cache-key uri client-opts)
          ^ConcurrentHashMap cache (:cache cache-state)
-         replaced    (volatile! ::reuse)
+         replaced                 (volatile! ::reuse)
          cache-entry
          (.compute cache cache-key
                    (reify BiFunction
                      (apply [_ _ existing]
                        (let [now-ms (hu/ha-now-ms)
-                             entry (if (reusable-ha-client-cache-entry? existing now-ms)
-                                     existing
-                                     (do (vreset! replaced existing)
-                                         {:future (CompletableFuture.)
-                                          :last-used-ms (AtomicLong. 0)}))]
-                         (touch-ha-client-cache-entry! cache-state cache-key entry now-ms)))))
-         pending? (pending-ha-client-cache-entry? cache-entry)]
+                             entry  (if (reusable-ha-client-cache-entry?
+                                          existing now-ms)
+                                      existing
+                                      (do (vreset! replaced existing)
+                                          {:future (CompletableFuture.)
+                                           :last-used-ms (AtomicLong. 0)}))]
+                         (touch-ha-client-cache-entry! cache-state cache-key
+                                                       entry now-ms)))))
+         pending?                 (pending-ha-client-cache-entry? cache-entry)]
      (try
        (if (identical? ::reuse @replaced)
          (await-ha-client-cache-entry-client! cache-entry)
@@ -416,23 +420,25 @@
        (finally
          (maybe-prune-ha-client-cache!
            cache-state
-           (if pending? (hu/ha-now-ms) (ha-client-cache-entry-last-used-ms cache-entry))
+           (if pending? (hu/ha-now-ms) (ha-client-cache-entry-last-used-ms
+                                         cache-entry))
            cache-entry))))))
 
 (defn- invalidate-cached-ha-client!
   ([uri client-opts client]
    (invalidate-cached-ha-client! nil uri client-opts client))
   ([m-or-state uri client-opts client]
-   (let [cache-state (ha-client-cache-state m-or-state)
-         cache-key (ha-client-cache-key uri client-opts)
+   (let [cache-state              (ha-client-cache-state m-or-state)
+         cache-key                (ha-client-cache-key uri client-opts)
          ^ConcurrentHashMap cache (:cache cache-state)
-         stale-entry-v (volatile! nil)]
+         stale-entry-v            (volatile! nil)]
      (.compute cache cache-key
                (reify BiFunction
                  (apply [_ _ existing]
                    (if (and existing
                             (identical? client
-                                        (ha-client-cache-entry-client existing)))
+                                        (ha-client-cache-entry-client
+                                          existing)))
                      (do
                        (vreset! stale-entry-v existing)
                        nil)
@@ -462,7 +468,7 @@
   ([]
    (clear-ha-client-cache! nil))
   ([m-or-state]
-   (let [cache-state (ha-client-cache-state m-or-state)
+   (let [cache-state              (ha-client-cache-state m-or-state)
          ^ConcurrentHashMap cache (:cache cache-state)]
      (.incrementAndGet ^AtomicLong (:prune-generation cache-state))
      (.set ^AtomicBoolean (:prune-scheduled? cache-state) false)
@@ -471,8 +477,8 @@
        (let [entries (vec (.entrySet cache))]
          (when (seq entries)
            (doseq [entry entries]
-             (let [entry ^java.util.Map$Entry entry
-                   cache-key (.getKey entry)
+             (let [entry       ^java.util.Map$Entry entry
+                   cache-key   (.getKey entry)
                    cache-entry (.getValue entry)]
                (when (.remove cache cache-key cache-entry)
                  (close-ha-client-cache-entry! cache-entry))))

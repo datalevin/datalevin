@@ -14,7 +14,7 @@
            [:sg sqlite/sg-query-for]]
           binding [:ff :bf :fb]]
     (testing (str (name family) " " (name binding))
-      (let [sqlite-sql (builder binding 1)
+      (let [sqlite-sql   (builder binding 1)
             postgres-sql ((case family
                             :tc postgresql/tc-query-for
                             :sg postgresql/sg-query-for)

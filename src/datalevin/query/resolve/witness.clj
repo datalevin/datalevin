@@ -49,22 +49,30 @@
   Admit one bound entity or value and a local witness; leave equality between
   pattern positions, lookup refs and unsupported value domains to the resolver."
   [context outer vars clauses]
-  (when (and *enabled?* (= 1 (count clauses)) (= 1 (count vars)))
+  (when (and *enabled?*
+             (= 1 (count clauses))
+             (= 1 (count vars)))
     (let [clause   (first clauses)
           source   (when (vector? clause) (shape/clause-source clause))
-          database (if source (get (:sources context) source) qu/*implicit-source*)
+          database (if source (get (:sources context) source)
+                     qu/*implicit-source*)
           pattern  (shape/pattern-form clause)
           key-var  (first vars)]
-      (when (and (shape/eav-pattern? pattern) (native-read? context database))
-        (let [[entity attr value] pattern
+      (when (and (shape/eav-pattern? pattern)
+                 (native-read? context database))
+        (let [[entity attr value]
+              pattern
 
               props  (get (db/-schema database) attr)
-              local? #(or (and (shape/binding-var? %) (not= key-var %))
+              local? #(or (and (shape/binding-var? %)
+                               (not= key-var %))
                           (= '_ %) (shape/placeholder? %))
               index  (when (:db/aid props)
                        (cond
-                         (and (= entity key-var) (local? value)) :eav
-                         (and (= value key-var) (local? entity)
+                         (and (= entity key-var)
+                              (local? value)) :eav
+                         (and (= value key-var)
+                              (local? entity)
                               (not (:db/noindex props))
                               (#{:db.type/long :db.type/ref :db.type/string}
                                 (:db/valueType props)))          :ave))]
@@ -142,7 +150,8 @@
     (let [props (schema attr)
           vt    (:db/valueType props)
           kind  (value-kind vt)]
-      (when (and kind (:db/aid props)
+      (when (and kind
+                 (:db/aid props)
                  (not= :db.cardinality/many (:db/cardinality props))
                  (if (shape/binding-var? term)
                    (= kind (get types term kind))
@@ -155,34 +164,46 @@
   (let [[entity anchor-attr anchor-var :as anchor]
         (some #(when (shape/entity-var-eav-pattern? %) %) clauses)
         bound (set vars)]
-    (when (and anchor (contains? bound anchor-var) (not (contains? bound entity)))
+    (when (and anchor
+               (contains? bound anchor-var)
+               (not (contains? bound entity)))
       (let [schema (db/-schema database)
             props  (schema anchor-attr)]
         (when (and (#{:db.type/long :db.type/ref} (:db/valueType props))
                    (not (:db/noindex props)))
-          (loop [remaining (seq clauses) known bound types {entity :number}
-                 patterns [] predicates [] multi-attr? false]
+          (loop [remaining   (seq clauses)
+                 known       bound
+                 types       {entity :number}
+                 patterns    []
+                 predicates  []
+                 multi-attr? false]
             (if-let [[clause & more] remaining]
               (if (shape/entity-var-eav-pattern? clause)
                 (when-let [kind (pattern-kind schema entity types clause)]
                   (let [[_ attr term] clause
-                        variable? (shape/binding-var? term)]
-                    (recur more (cond-> (conj known entity) variable? (conj term))
+                        variable?     (shape/binding-var? term)]
+                    (recur more (cond-> (conj known entity) variable?
+                                  (conj term))
                            (if variable? (assoc types term kind) types)
                            (conj patterns clause) predicates
                            (or multi-attr? (not= attr anchor-attr)))))
                 (when (and (shape/scalar-comparison-predicate? clause)
                            (= 3 (count (first clause)))
                            (set/subset? (shape/collect-vars clause) known))
-                  (recur more known types patterns (conj predicates clause) multi-attr?)))
-              (when (and multi-attr? (every? #(safe-comparison? types %) predicates))
+                  (recur more known types patterns (conj predicates clause)
+                         multi-attr?)))
+              (when (and multi-attr?
+                         (every? #(safe-comparison? types %)
+                                 predicates))
                 {:entity entity :anchor anchor :schema schema
                  :patterns patterns :predicates predicates}))))))))
 
 (defn- prepare
   [shape vars]
-  (let [{:keys [entity anchor schema patterns]} shape
-        [_ anchor-attr anchor-var] anchor
+  (let [{:keys [entity anchor schema patterns]}
+        shape
+        [_ anchor-attr anchor-var]
+        anchor
 
         width      (count vars)
         attributes (->> patterns
@@ -219,18 +240,21 @@
 (defn- partition-matcher
   [{:keys [relation checks predicates]} compile-predicate context]
   ;; Compiled predicates can reuse mutable argument arrays within a worker.
-  (let [preds (mapv #(compile-predicate context relation (ffirst %) (rest (first %)))
+  (let [preds (mapv #(compile-predicate context relation (ffirst %)
+                                        (rest (first %)))
                     predicates)]
     (fn [^objects row]
       (and (every? (fn [[slot value constant?]]
                      (QueryKey/equiv (aget row (int slot))
-                                     (if constant? value (aget row (int value)))))
+                                     (if constant? value
+                                       (aget row (int value)))))
                    checks)
            (every? #(% row) preds)))))
 
 (defn- execute-partition
   [database outer-keys plan matches?]
-  (let [{:keys [anchor schema width attributes attrs-v reader]} plan
+  (let [{:keys [anchor schema width attributes attrs-v reader]}
+        plan
 
         [_ attr anchor-var] anchor
         width               (long width)
@@ -270,7 +294,8 @@
                       (let [^objects witness (.get rows i)
                             value            (aget witness 0)
                             ^List bucket     (.get active value)]
-                        (when (and bucket (not (.isEmpty bucket)))
+                        (when (and bucket
+                                   (not (.isEmpty bucket)))
                           (System/arraycopy
                             witness 1 row width (inc (count attributes)))
                           (let [iterator (.iterator bucket)]
@@ -335,7 +360,8 @@
         run          (fn [keys]
                        (binding [storage/*parallel-list-scan?* false]
                          (execute-partition
-                           database keys plan (partition-matcher plan compile-predicate context))))
+                           database keys plan
+                           (partition-matcher plan compile-predicate context))))
         parts        (when (< 1 participants)
                        (partition-keys outer-keys anchor-var participants))
         results      (when (< 1 (count parts))
@@ -344,7 +370,8 @@
                            (parallel/map-read
                              lmdb (parallel/snapshot-id rtx) run parts)
                            (finally (i/return-rtx lmdb rtx)))))
-        results      (if (and (seq results) (every? some? results))
+        results      (if (and (seq results)
+                              (every? some? results))
                        results
                        [(run outer-keys)])]
     (when (every? some? results)
@@ -379,7 +406,8 @@
   [context outer vars clauses compile-predicate]
   (let [database qu/*implicit-source*]
     (or (resolve-single-pattern context outer vars clauses)
-        (when (and *enabled?* (native-read? context database))
+        (when (and *enabled?*
+                   (native-read? context database))
           (when-let [shape (shape database vars clauses)]
             (execute database outer vars shape compile-predicate context))))))
 
@@ -395,19 +423,19 @@
 (defn- extremum-rows
   [rel {:keys [keys witness minimum?]} ordered-number?]
   (let [^List tuples (:tuples rel)
-        key-fn      (join/tuple-key-fn (:attrs rel) keys)
-        column      (int (get (:attrs rel) witness))
-        extrema     (QueryKey$KeyMap.)
-        better?     (if minimum? built-ins/< built-ins/>)
-        deadline    timeout/*deadline*]
+        key-fn       (join/tuple-key-fn (:attrs rel) keys)
+        column       (int (get (:attrs rel) witness))
+        extrema      (QueryKey$KeyMap.)
+        better?      (if minimum? built-ins/< built-ins/>)
+        deadline     timeout/*deadline*]
     (loop [i 0]
       (if (< i (.size tuples))
         (let [^objects row (.get tuples i)
-              value (aget row column)]
+              value        (aget row column)]
           (when (zero? (bit-and i 4095)) (timeout/assert-time-left deadline))
           ;; Restrict extrema to a consistent ordering, including on old data.
           (when (ordered-number? value)
-            (let [key (key-fn row)
+            (let [key               (key-fn row)
                   ^objects previous (.get extrema key)]
               (when (or (nil? previous) (better? value (aget previous column)))
                 (.put extrema key row)))
@@ -419,34 +447,47 @@
   threshold with the group's extremum. Return matched correlation keys."
   [context outer vars clauses resolve-clause filter-by-pred]
   (let [database qu/*implicit-source*]
-    (when (and *enabled?* (<= min-keys-per-group (.size ^List (:tuples outer)))
+    (when (and *enabled?*
+               (<= min-keys-per-group (.size ^List (:tuples outer)))
                (nil? (:prepare-call context))
                (nil? (:datalevin.rules/distinct-projection-vars context))
                (native-read? context database))
-      (when-let [{:keys [keys threshold witness value-type body comparison] :as plan}
+      (when-let [{:keys [keys threshold witness value-type body comparison]
+                  :as plan}
                  (existence/ordered-witness database vars clauses)]
-        (let [outer-keys (r/project-distinct outer vars)
-              groups     (r/project-distinct outer-keys keys)
-              nkeys      (.size ^List (:tuples outer-keys))
-              ngroups    (.size ^List (:tuples groups))
-              ordered?   (ordered-number-predicate value-type)
+        (let [outer-keys      (r/project-distinct outer vars)
+              groups          (r/project-distinct outer-keys keys)
+              nkeys           (.size ^List (:tuples outer-keys))
+              ngroups         (.size ^List (:tuples groups))
+              ordered?        (ordered-number-predicate value-type)
               threshold-index (int (get (:attrs outer-keys) threshold))]
           (when (and (<= (* min-keys-per-group (long ngroups)) nkeys)
-                     ;; Preserve the ordinary resolver's handling of lookup refs.
-                     (every? (fn [^objects row] (every? int? row)) (:tuples groups))
-                     (every? #(ordered? (aget ^objects % threshold-index)) (:tuples outer-keys)))
-            (let [resolved (reduce resolve-clause (assoc context :rels [groups]) body)
+                     ;; Preserve the ordinary resolver's handling of lookup
+                     ;; refs.
+                     (every? (fn [^objects row] (every? int? row))
+                             (:tuples groups))
+                     (every? #(ordered? (aget ^objects % threshold-index))
+                             (:tuples outer-keys)))
+            (let [resolved (reduce resolve-clause (assoc context :rels [groups])
+                                   body)
                   rows     (reduce join/hash-join
-                                   (:rels (limit-context resolved (conj (set keys) witness))))
-                  extrema  (if (r/rel-empty rows) rows (extremum-rows rows plan ordered?))]
+                                   (:rels
+                                     (limit-context resolved
+                                                    (conj (set keys) witness))))
+                  extrema  (if (r/rel-empty rows) rows
+                             (extremum-rows rows plan ordered?))]
               (when extrema
                 (let [matches (if (r/rel-empty extrema)
                                 (r/relation! (:attrs outer-keys) (FastList.))
                                 (let [joined (join/hash-join outer-keys extrema)
-                                      result (filter-by-pred (assoc context :rels [joined]) comparison)]
-                                  (r/project-distinct (first (:rels result)) vars)))]
+                                      result (filter-by-pred
+                                               (assoc context :rels [joined])
+                                               comparison)]
+                                  (r/project-distinct (first (:rels result))
+                                                      vars)))]
                   (when *explain*
-                    (vswap! *explain* update :existence-witness-plans (fnil conj [])
+                    (vswap! *explain* update :existence-witness-plans
+                            (fnil conj [])
                             {:strategy :grouped-extremum
                              :correlation-vars vars :group-vars keys
                              :input-keys nkeys :groups ngroups

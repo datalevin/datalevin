@@ -23,7 +23,8 @@
    [taoensso.nippy.schema :as nschema])
   (:import
    [datalevin.utl QueryKey QueryKey$KeyMap]
-   [java.util Iterator List UUID NoSuchElementException Map Set Collection AbstractSet HashMap]
+   [java.util Iterator List UUID NoSuchElementException Map Set Collection
+    AbstractSet HashMap]
    [java.io DataInput DataOutput]
    [java.nio ByteBuffer]
    [java.lang.ref Cleaner Cleaner$Cleanable]
@@ -62,12 +63,17 @@
 (defn install-memory-updater []
   (doseq [^NotificationEmitter gcbean
           (ManagementFactory/getGarbageCollectorMXBeans)]
-    (let [^NotificationListener listener
-          (reify NotificationListener
-            (^void handleNotification [_ ^Notification notif _]
-             (when (= (.getType notif)
-                      GarbageCollectionNotificationInfo/GARBAGE_COLLECTION_NOTIFICATION)
-               (set-memory-pressure))))]
+    (let
+      [^NotificationListener listener
+       (reify
+         NotificationListener
+         (^void handleNotification
+          [_ ^Notification notif _]
+          (when
+            (=
+              (.getType notif)
+              GarbageCollectionNotificationInfo/GARBAGE_COLLECTION_NOTIFICATION)
+            (set-memory-pressure))))]
       (vswap! listeners assoc gcbean listener)
       (.addNotificationListener gcbean listener nil nil))))
 
@@ -129,11 +135,13 @@
 (declare ->SVecSeq ->RSVecSeq reduce-spill-vector)
 
 (defn- spill-codec-frame [bindings]
-  (binding [nv/*spill-bindings* bindings nv/*wire-native-value* false]
+  (binding [nv/*spill-bindings*    bindings
+            nv/*wire-native-value* false]
     (Var/getThreadBindingFrame)))
 
 (defn- spill-tx [db bindings txs]
-  (binding [nv/*spill-bindings* bindings nv/*wire-native-value* false]
+  (binding [nv/*spill-bindings*    bindings
+            nv/*wire-native-value* false]
     (i/transact-kv db txs)))
 
 (deftype ^:private SpillWriteScope [bindings
@@ -153,7 +161,8 @@
         (finally (Var/resetThreadBindingFrame frame))))))
 
 (defn- spill-value [db bindings k kt]
-  (binding [nv/*spill-bindings* bindings nv/*wire-native-value* false]
+  (binding [nv/*spill-bindings*    bindings
+            nv/*wire-native-value* false]
     (i/get-value db c/tmp-dbi k kt)))
 
 (definterface ISpillVectorAppend
@@ -189,7 +198,8 @@
 
   (appendItem [this v write-scope]
     (let [mem? (nil? @disk)]
-      (if (and mem? (< ^long @memory-pressure spill-threshold))
+      (if (and mem?
+               (< ^long @memory-pressure spill-threshold))
         (.add memory v)
         (do
           (when mem? (.spill this))
@@ -244,17 +254,22 @@
       (throw (IllegalArgumentException. "Key must be integer"))))
 
   (containsKey [_ k]
-    (and (integer? k) (<= 0 ^long k) (< ^long k ^long @total)))
+    (and (integer? k)
+         (<= 0 ^long k)
+         (< ^long k ^long @total)))
 
   (entryAt [this k]
     (when (.containsKey this k)
       (MapEntry. k (.valAt this k))))
 
   (valAt [_ k nf]
-    (if (and (integer? k) (<= 0 ^long k) (< ^long k ^long @total))
+    (if (and (integer? k)
+             (<= 0 ^long k)
+             (< ^long k ^long @total))
       (cond
         (< ^long k (.size memory)) (.get memory k)
-        @disk                      (first (spill-value @disk native-bindings k :id))
+        @disk                      (first (spill-value @disk native-bindings k
+                                                       :id))
         :else                      nf)
       nf))
   (valAt [this k]
@@ -263,7 +278,8 @@
   (peek [this]
     (if (zero? ^long (disk-count this))
       (.getLast memory)
-      (first (binding [nv/*spill-bindings* native-bindings nv/*wire-native-value* false]
+      (first (binding [nv/*spill-bindings*    native-bindings
+                       nv/*wire-native-value* false]
                (i/get-first @disk c/tmp-dbi [:all-back] :id :data true)))))
 
   (pop [this]
@@ -307,11 +323,13 @@
     (when (< 0 ^long @total) (->RSVecSeq this (dec ^long @total))))
 
   (nth [this i]
-    (if (and (<= 0 i) (< i ^long @total))
+    (if (and (<= 0 i)
+             (< i ^long @total))
       (.valAt this i)
       (throw (IndexOutOfBoundsException.))))
   (nth [this i nf]
-    (if (and (<= 0 i) (< i ^long @total))
+    (if (and (<= 0 i)
+             (< i ^long @total))
       (.nth this i)
       nf))
 
@@ -364,23 +382,28 @@
 (defn- reduce-spill-vector
   [^SpillableVector v rf init start reverse?]
   (let [^FastList memory (.-memory v)
-        total           (.-total v)
-        disk            (.-disk v)
-        caller-frame    (Var/getThreadBindingFrame)
-        no-init         no-reduce-init
-        step            (if reverse? -1 1)]
-    (loop [index (long start) acc init codec-frame nil]
+        total            (.-total v)
+        disk             (.-disk v)
+        caller-frame     (Var/getThreadBindingFrame)
+        no-init          no-reduce-init
+        step             (if reverse? -1 1)]
+    (loop [index       (long start)
+           acc         init
+           codec-frame nil]
       (if (if reverse? (<= 0 index) (< index ^long @total))
         (do
-          (when (and reverse? (>= index ^long @total))
+          (when (and reverse?
+                     (>= index ^long @total))
             (throw (IndexOutOfBoundsException.)))
-          (let [in-memory? (< index (.size memory))
-                db         (when-not in-memory? @disk)
-                codec-frame (or codec-frame (when db (spill-codec-frame (.-native-bindings v))))
-                item       (if in-memory?
-                             (.get memory (int index))
-                             (when db (read-spilled-index db index caller-frame codec-frame)))
-                next-index (+ index step)]
+          (let [in-memory?  (< index (.size memory))
+                db          (when-not in-memory? @disk)
+                codec-frame (or codec-frame (when db (spill-codec-frame
+                                                       (.-native-bindings v))))
+                item        (if in-memory?
+                              (.get memory (int index))
+                              (when db (read-spilled-index db index caller-frame
+                                                           codec-frame)))
+                next-index  (+ index step)]
             ;; Keep reducer callbacks in the caller's binding frame and demand
             ;; the next item only after the current callback has completed.
             (if (identical? no-init acc)
@@ -497,7 +520,7 @@
   nio/IWriteTypedNoMeta
   (write-typed [x buffer dout_]
     (let [^ByteBuffer out buffer
-          n (count x)]
+          n               (count x)]
       (write-custom-header! out vector-type-id)
       (.putLong out n)
       (dotimes [i n] (nio/write-typed+meta (nth x i) out dout_)))))
@@ -544,7 +567,8 @@
     (let [bucket (map-bucket db bindings k)]
       (when-some [idx (bucket-index bucket k)]
         (let [entry (nth bucket idx)
-              rest  (into (subvec bucket 0 idx) (subvec bucket (inc ^long idx)))]
+              rest  (into (subvec bucket 0 idx)
+                          (subvec bucket (inc ^long idx)))]
           (spill-tx db bindings
                     [(if (seq rest)
                        (l/kv-tx :put c/tmp-dbi (QueryKey/hash k) rest :int)
@@ -554,7 +578,8 @@
 
 (defn- disk-map-entries [db bindings]
   (when db
-    (let [buckets (binding [nv/*spill-bindings* bindings nv/*wire-native-value* false]
+    (let [buckets (binding [nv/*spill-bindings*    bindings
+                            nv/*wire-native-value* false]
                     (i/get-range db c/tmp-dbi [:all] :int :data true))]
       (mapcat identity buckets))))
 
@@ -666,7 +691,8 @@
     ;; Keep existing in-memory keys in memory. Once a disk portion exists,
     ;; new keys stay there even when pressure falls, so equal keys cannot
     ;; acquire separate entries in the two portions.
-    (if (or (and (nil? @disk) (< ^long @memory-pressure spill-threshold))
+    (if (or (and (nil? @disk)
+                 (< ^long @memory-pressure spill-threshold))
             (.containsKey memory k))
       (.put memory k v)
       (do
@@ -696,12 +722,12 @@
 
   (iterator [this]
     (locking this
-      (let [i        (volatile! 0)
-            kl       (FastList. (.keySet memory))
-            mn       (.size kl)
-            db       @disk
-            di       (clojure.lang.RT/iter
-                       (disk-map-entries db native-bindings))]
+      (let [i  (volatile! 0)
+            kl (FastList. (.keySet memory))
+            mn (.size kl)
+            db @disk
+            di (clojure.lang.RT/iter
+                 (disk-map-entries db native-bindings))]
         (reify
           Iterator
           (hasNext [_]
@@ -709,11 +735,11 @@
           (next [iter]
             (if (.hasNext iter)
               (let [^long idx @i
-                    res      (if (< idx mn)
-                               (let [k (.get kl idx)]
-                                 (MapEntry. k (.get memory k)))
-                               (let [[k v] (.next di)]
-                                 (MapEntry. k v)))]
+                    res       (if (< idx mn)
+                                (let [k (.get kl idx)]
+                                  (MapEntry. k (.get memory k)))
+                                (let [[k v] (.next di)]
+                                  (MapEntry. k v)))]
                 (vswap! i u/long-inc)
                 res)
               (throw (NoSuchElementException.))))))))

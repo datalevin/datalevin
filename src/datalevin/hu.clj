@@ -123,7 +123,8 @@
         (aset work r nil)
         (cond
           ;; combine 2 terminal nodes, need to merge 3 or 2 seqs
-          (and (leaf? nl) (leaf? nr))
+          (and (leaf? nl)
+               (leaf? nr))
           (let [tl     (aget terminals l)
                 tr     (aget terminals r)
                 ll-seq ^SeqNode (left-seq tl)
@@ -153,7 +154,8 @@
               (.deleteElement ll-seq) (.deleteElement rr-seq)
               (.deleteMin) (.insert sn)))
           ;; combine 2 internal nodes, no seq merge needed
-          (and (not (leaf? nl)) (not (leaf? nr)))
+          (and (not (leaf? nl))
+               (not (leaf? nr)))
           (let [hpq   ^LeftistHeap (.-heap m)
                 n-hpq (doto hpq
                         (.deleteMin) (.deleteMin) (.insert nn))
@@ -216,9 +218,11 @@
   [^long n ^bytes levels]
   (let [cur   (volatile! 0)
         stack (LinkedList.)]
-    (while (not (and (= n @cur) (= 1 (.size stack))))
-      (if (and (<= 2 (.size stack)) (= (.-level ^Node (.get stack 0))
-                                       (.-level ^Node (.get stack 1))))
+    (while (not (and (= n @cur)
+                     (= 1 (.size stack))))
+      (if (and (<= 2 (.size stack))
+               (= (.-level ^Node (.get stack 0))
+                  (.-level ^Node (.get stack 1))))
         (let [top   ^Node (.pop stack)
               top-1 ^Node (.pop stack)
               level (dec ^byte (.-level top))]
@@ -279,7 +283,8 @@
         (when (or (not (<= 1 len 32)) (>= code (bit-shift-left 1 len)))
           (raise "Invalid Hu-Tucker code"
                  {:symbol sym :length len :code code}))
-        (loop [bit (dec len) node root]
+        (loop [bit  (dec len)
+               node root]
           (let [left? (zero? (bit-and 1 (unsigned-bit-shift-right code bit)))
                 child (if left? (left-child node) (right-child node))]
             (if (zero? bit)
@@ -306,7 +311,10 @@
   [root ^ObjectLongHashMap offsets node ^longs outputs ^ints steps
    offset nibble]
   (let [idx (+ (long offset) (long nibble))]
-    (loop [remaining (long 4) cur node packed (long 0) byte-count (long 0)]
+    (loop [remaining  (long 4)
+           cur        node
+           packed     (long 0)
+           byte-count (long 0)]
       (if (zero? remaining)
         (do
           (aset-long outputs idx packed)
@@ -318,7 +326,8 @@
           (if (leaf? next-node)
             (let [sym  (long (.-sym ^DecodeNode next-node))
                   end? (zero? sym)
-                  odd? (and (pos? sym) (zero? (rem (dec sym) 257)))]
+                  odd? (and (pos? sym)
+                            (zero? (rem (dec sym) 257)))]
               (if (or end? odd?)
                 (do
                   (aset-long outputs idx
@@ -353,7 +362,8 @@
                     (raise "Hu-Tucker dictionary is not alphabetic" {}))
                   (vswap! expected u/long-inc))
                 (do
-                  (when-not (and (left-child node) (right-child node))
+                  (when-not (and (left-child node)
+                                 (right-child node))
                     (raise "Incomplete Hu-Tucker dictionary" {}))
                   (.put offsets node (long (* 16 (.size nodes))))
                   (.add nodes node)
@@ -385,13 +395,15 @@
 
 (defn- put-code!
   [^ByteBuffer dst bf ^long code ^long len]
-  (loop [code (bit-and code 0xFFFFFFFF) len len]
+  (loop [code (bit-and code 0xFFFFFFFF)
+         len  len]
     (let [o (- len (long (get-r bf)))
           b (long (get-b bf))]
       (cond
         (pos? o)
         (do
-          (.put dst (unchecked-byte (bit-or b (unsigned-bit-shift-right code o))))
+          (.put dst
+                (unchecked-byte (bit-or b (unsigned-bit-shift-right code o))))
           (set-br bf 0 8)
           (recur (bit-and code (dec (bit-shift-left 1 o))) o))
         (neg? o)
@@ -417,7 +429,8 @@
 
 (defn- put-decoded!
   [^ByteBuffer dst ^long packed ^long n]
-  (loop [shift (* 8 (dec n)) remaining n]
+  (loop [shift     (* 8 (dec n))
+         remaining n]
     (when (pos? remaining)
       (.put dst (unchecked-byte (unsigned-bit-shift-right packed shift)))
       (recur (- shift 8) (dec remaining)))))
@@ -426,8 +439,11 @@
   [^DecodeTables tables ^ByteBuffer src ^ByteBuffer dst]
   (let [^longs outputs (.-outputs tables)
         ^ints steps    (.-steps tables)]
-    (loop [state (long 0) b (long 0) low? false]
-      (when (and (not low?) (not (.hasRemaining src)))
+    (loop [state (long 0)
+           b     (long 0)
+           low?  false]
+      (when (and (not low?)
+                 (not (.hasRemaining src)))
         (raise "Missing Hu-Tucker key terminator" {}))
       (let [b     (if low? b (bit-and 0xFF (.get src)))
             idx   (+ state (if low?
@@ -457,14 +473,16 @@
   (HuTucker. lens codes (create-decode-tables lens codes)))
 
 (defn new-hu-tucker
-  "Build an ordered byte-string dictionary from byte-pair and terminal frequencies."
+  "Build an ordered byte-string dictionary from byte-pair and terminal
+  frequencies."
   [^longs freqs]
   (let [n (alength freqs)]
     (when-not (= n symbol-count)
       (raise "Invalid Hu-Tucker frequency array" {:symbols n}))
     (when (some #(not (pos? (long %))) freqs)
       (raise "Hu-Tucker frequencies must be positive" {}))
-    (let [lens (byte-array n) codes (int-array n)]
+    (let [lens  (byte-array n)
+          codes (int-array n)]
       (create-codes n lens codes freqs)
       (codes->hu-tucker lens codes))))
 
@@ -481,7 +499,8 @@
     (.writeByte out format-version)
     (.writeByte out 0)
     (.writeShort out 0)
-    (let [lens ^bytes (.-lens hu) codes ^ints (.-codes hu)]
+    (let [lens  ^bytes (.-lens hu)
+          codes ^ints (.-codes hu)]
       (.writeInt out (alength lens))
       (.writeInt out (alength codes))
       (.write out lens)

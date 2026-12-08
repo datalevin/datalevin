@@ -5,21 +5,25 @@
 
   Each sealed descriptor carries an owned `:wal-body`, either encoded bytes or
   a frozen encoding plan. Sealing stores those bodies in a flat
-  array. The adapter appends that array as one group record under a single exclusive
+  array. The adapter appends that array as one group record under a single
+  exclusive
   WAL ownership span, so a force cannot claim ownership between the append and
   its policy completion. The WAL runtime must have a bound runtime control
   (`txlog/bind-runtime-control!`)."
-  (:require [datalevin.constants :as c]
-            [datalevin.tx-group.batch :as batch]
-            [datalevin.tx-group.batch.executor :as executor]
-            [datalevin.tx-group.phase :as phase]
-            [datalevin.txlog :as wal]
-            [datalevin.txlog.codec :as codec])
-  (:import [java.util ArrayList List]))
+  (:require
+   [datalevin.constants :as c]
+   [datalevin.tx-group.batch :as batch]
+   [datalevin.tx-group.batch.executor :as executor]
+   [datalevin.tx-group.phase :as phase]
+   [datalevin.txlog :as wal]
+   [datalevin.txlog.codec :as codec])
+  (:import
+   [java.util ArrayList List]))
 
 (defn retention-limit ^long [opts]
   (let [value (get opts :wal-retained-max-bytes
-                   (* 2 (long (get opts :wal-retention-bytes c/*wal-retention-bytes*))))]
+                   (* 2 (long (get opts :wal-retention-bytes
+                                   c/*wal-retention-bytes*))))]
     (when-not (pos-int? value)
       (throw (ex-info "WAL hard retention limit must be positive"
                       {:error :txlog/write-protocol-limits
@@ -48,13 +52,15 @@
    Neither the parts nor their rows may be changed after dispatch."
   ([parts encode-body] (BodyPlan. parts encode-body))
   ([parts encode-body defer?]
-   (if defer? (prepare-body parts encode-body) (encode-parts parts encode-body))))
+   (if defer? (prepare-body parts encode-body)
+     (encode-parts parts encode-body))))
 
 (defn- encoded-bodies
   [b]
   (let [^objects bodies (batch/wal-bodies b)
-        n (alength bodies)]
-    (loop [idx 0 encoded nil]
+        n               (alength bodies)]
+    (loop [idx     0
+           encoded nil]
       (if (< idx n)
         (let [body (aget bodies idx)]
           (if (instance? BodyPlan body)
@@ -74,7 +80,8 @@
 
   `opts`:
   - `:append-fn` overrides the five-argument `txlog/begin-prepared-group!`
-    (state, LSN, body array, absolute deadline, phase context); injected by tests.
+    (state, LSN, body array, absolute deadline, phase context); injected by
+    tests.
   - `:complete-fn` overrides `txlog/finish-prepared-group!`; injected by tests.
   - `:maintenance-deadline-fn` overrides `txlog/maintenance-deadline-ns`.
   - `:service-maintenance-fn` overrides `txlog/service-maintenance!`."
@@ -82,10 +89,10 @@
   ([state {:keys [append-fn complete-fn commit-position
                   maintenance-deadline-fn service-maintenance-fn]}]
    (let [custom-append? (some? append-fn)
-         append-fn (or append-fn wal/begin-prepared-group!)
-         complete-fn (or complete-fn wal/finish-prepared-group!)
-         deadline-fn (or maintenance-deadline-fn wal/maintenance-deadline-ns)
-         service-fn (or service-maintenance-fn wal/service-maintenance!)]
+         append-fn      (or append-fn wal/begin-prepared-group!)
+         complete-fn    (or complete-fn wal/finish-prepared-group!)
+         deadline-fn    (or maintenance-deadline-fn wal/maintenance-deadline-ns)
+         service-fn     (or service-maintenance-fn wal/service-maintenance!)]
      (reify
        executor/IWalBranch
        (append-group! [_ batch lsn]
@@ -94,7 +101,8 @@
              (append-fn state lsn bodies (batch/batch-cutoff batch) batch)
              (wal/begin-prepared-group! state lsn bodies
                                         (batch/batch-cutoff batch) batch
-                                        (batch/write-count batch) commit-position))))
+                                        (batch/write-count batch)
+                                        commit-position))))
        (complete-policy! [_ token deadline-ns]
          (complete-fn state token deadline-ns))
        executor/IWalMaintenance

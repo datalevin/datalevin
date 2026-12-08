@@ -66,7 +66,8 @@
 
 (defn- decode-string
   [x]
-  (if (and (string? x) (str/starts-with? x ":"))
+  (if (and (string? x)
+           (str/starts-with? x ":"))
     (keyword (subs x 1))
     x))
 

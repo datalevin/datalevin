@@ -82,7 +82,7 @@
 (defn- replica-floor-report-due?
   [m leader-endpoint leader-term applied-lsn now-nanos]
   (let [applied-lsn (long applied-lsn)
-        now-nanos (long now-nanos)
+        now-nanos   (long now-nanos)
         {:keys [ttl-ms reported-at-nanos] :as previous}
         (:ha-follower-replica-floor-report m)]
     (or (nil? previous)
@@ -92,12 +92,12 @@
         ;; Older leaders do not advertise their TTL. Keep reporting each poll
         ;; rather than risk expiring a floor under an unknown retention policy.
         (nil? ttl-ms)
-        (let [heartbeat-ms (if (pos? (long ttl-ms))
-                             (max 1 (min 10000 (quot (long ttl-ms) 3)))
-                             10000)
-              interval-ms (if (> applied-lsn (long (:applied-lsn previous)))
-                            (min 1000 heartbeat-ms)
-                            heartbeat-ms)
+        (let [heartbeat-ms  (if (pos? (long ttl-ms))
+                              (max 1 (min 10000 (quot (long ttl-ms) 3)))
+                              10000)
+              interval-ms   (if (> applied-lsn (long (:applied-lsn previous)))
+                              (min 1000 heartbeat-ms)
+                              heartbeat-ms)
               elapsed-nanos (- now-nanos (long reported-at-nanos))]
           (or (neg? elapsed-nanos)
               (>= (quot elapsed-nanos 1000000) interval-ms))))))
@@ -115,7 +115,9 @@
                 (if (ha-replica-floor-reset-required? e)
                   (do
                     (log/info
-                      "HA follower cleared stale leader replica floor after local reset"
+                      (clojure.core/str
+                        "HA follower cleared stale leader replica floor "
+                        "after local reset")
                       {:db-name         db-name
                        :ha-node-id      (:ha-node-id m)
                        :leader-endpoint leader-endpoint
@@ -136,7 +138,9 @@
       (catch Exception e
         (if (remote/transport-failure? e)
           (log/debug
-            "HA follower skipped replica-floor update because the leader endpoint is unavailable"
+            (clojure.core/str
+              "HA follower skipped replica-floor update because the leader e"
+              "ndpoint is unavailable")
             {:db-name         db-name
              :ha-node-id      (:ha-node-id m)
              :leader-endpoint leader-endpoint

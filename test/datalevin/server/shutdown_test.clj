@@ -1,16 +1,18 @@
 (ns datalevin.server.shutdown-test
-  (:require [clojure.test :refer [deftest is testing use-fixtures]]
-            [datalevin.binding.cpp.lifecycle :as kv-lifecycle]
-            [datalevin.constants :as c]
-            [datalevin.core :as d]
-            [datalevin.server :as server]
-            [datalevin.test.core :refer [db-fixture]]
-            [datalevin.util :as u])
-  (:import [datalevin.server Server]
-           [java.nio.channels Selector ServerSocketChannel]
-           [java.util.concurrent ConcurrentHashMap ConcurrentLinkedQueue
-            CountDownLatch ExecutorService Executors TimeUnit]
-           [java.util.concurrent.atomic AtomicBoolean]))
+  (:require
+   [clojure.test :refer [deftest is testing use-fixtures]]
+   [datalevin.binding.cpp.lifecycle :as kv-lifecycle]
+   [datalevin.constants :as c]
+   [datalevin.core :as d]
+   [datalevin.server :as server]
+   [datalevin.test.core :refer [db-fixture]]
+   [datalevin.util :as u])
+  (:import
+   [datalevin.server Server]
+   [java.nio.channels Selector ServerSocketChannel]
+   [java.util.concurrent ConcurrentHashMap ConcurrentLinkedQueue
+    CountDownLatch ExecutorService Executors TimeUnit]
+   [java.util.concurrent.atomic AtomicBoolean]))
 
 (use-fixtures :once db-fixture)
 
@@ -31,20 +33,22 @@
       (recur))))
 
 (defn- check-interrupted-stop! [phase initially-interrupted?]
-  (let [root (u/tmp-dir (str "server-shutdown-" (random-uuid)))
-        conn (d/create-conn root)
-        ^ExecutorService dispatcher (Executors/newSingleThreadExecutor)
-        ^Server srv (server/->Server
-                      (AtomicBoolean. false) 0 root 60000
-                      (ServerSocketChannel/open) (Selector/open)
-                      (ConcurrentLinkedQueue.) dispatcher
-                      (Executors/newSingleThreadExecutor) conn
-                      (ConcurrentHashMap.) (ConcurrentHashMap.))
+  (let [root    (u/tmp-dir (str "server-shutdown-" (random-uuid)))
+        conn    (d/create-conn root)
+        ^ExecutorService dispatcher
+        (Executors/newSingleThreadExecutor)
+        ^Server srv
+        (server/->Server
+          (AtomicBoolean. false) 0 root 60000
+          (ServerSocketChannel/open) (Selector/open)
+          (ConcurrentLinkedQueue.) dispatcher
+          (Executors/newSingleThreadExecutor) conn
+          (ConcurrentHashMap.) (ConcurrentHashMap.))
         release (CountDownLatch. 1)
         entered (promise)
         stopped (promise)
-        owner (Thread. ^Runnable #(do (deliver entered true)
-                                      (await-release! release)))
+        owner   (Thread. ^Runnable #(do (deliver entered true)
+                                        (await-release! release)))
         stopper (Thread.
                   ^Runnable
                   #(do
@@ -54,7 +58,8 @@
                                         (catch Throwable t t))]
                        (deliver stopped
                                 {:failure failure
-                                 :interrupted? (.isInterrupted (Thread/currentThread))}))))]
+                                 :interrupted? (.isInterrupted
+                                                 (Thread/currentThread))}))))]
     (try
       (case phase
         :connection
@@ -71,7 +76,8 @@
         ;; Interrupt the specific wait, after shutdown has begun.
         (await-condition!
           #(some (fn [^StackTraceElement frame]
-                   (= (case phase :connection "join" :dispatcher "awaitTermination")
+                   (= (case phase :connection "join" :dispatcher
+                        "awaitTermination")
                       (.getMethodName frame)))
                  (.getStackTrace stopper)))
         (.interrupt stopper))
@@ -82,7 +88,8 @@
       (let [result (deref stopped 5000 ::timeout)]
         (is (map? result))
         (is (nil? (:failure result)))
-        (is (true? (:interrupted? result)) "stop preserves the caller's interrupt"))
+        (is (true? (:interrupted? result))
+            "stop preserves the caller's interrupt"))
       (is (d/closed? conn))
       (is (.isTerminated dispatcher))
       (finally
@@ -105,23 +112,26 @@
       (check-interrupted-stop! phase true))))
 
 (deftest jvm-hook-waits-for-server-connection-owners
-  (let [root (u/tmp-dir (str "server-jvm-shutdown-" (random-uuid)))
+  (let [root        (u/tmp-dir (str "server-jvm-shutdown-" (random-uuid)))
         ^Server srv (server/create {:root root :port 0})
-        conn (.-sys-conn srv)
-        release (CountDownLatch. 1)
-        owner (Thread. ^Runnable #(await-release! release))
-        hook (get @kv-lifecycle/shutdown-hooks (str root u/+separator+ c/system-dir))
-        stopped (promise)
-        stopper (Thread. ^Runnable
-                         #(deliver stopped (try (.run ^Thread hook) nil
-                                               (catch Throwable t t))))]
+        conn        (.-sys-conn srv)
+        release     (CountDownLatch. 1)
+        owner       (Thread. ^Runnable #(await-release! release))
+        hook        (get @kv-lifecycle/shutdown-hooks
+                         (str root u/+separator+ c/system-dir))
+        stopped     (promise)
+        stopper     (Thread. ^Runnable
+                             #(deliver stopped (try (.run ^Thread hook) nil
+                                                   (catch Throwable t t))))]
     (try
       (server/start srv)
-      (.put ^ConcurrentHashMap (:connection-threads (.-execution srv)) ::owner owner)
+      (.put ^ConcurrentHashMap (:connection-threads (.-execution srv)) ::owner
+            owner)
       (.start owner)
       (.start stopper)
       (await-condition! #(or (realized? stopped)
-                             (not (.isOpen ^ServerSocketChannel (.-server-socket srv)))))
+                             (not (.isOpen ^ServerSocketChannel
+                                           (.-server-socket srv)))))
       (is (= ::pending (deref stopped 200 ::pending)))
       (is (not (d/closed? conn)))
       (.countDown release)

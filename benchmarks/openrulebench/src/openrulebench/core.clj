@@ -1,6 +1,7 @@
 (ns openrulebench.core
   "Core benchmarking utilities for OpenRuleBench.
-   Warmup/measurement pass execution, correctness oracles, and result artifacts."
+   Warmup/measurement pass execution, correctness oracles, and result
+   artifacts."
   (:require
    [clojure.java.io :as io]
    [clojure.pprint :as pprint]
@@ -25,9 +26,9 @@
 (defmacro time-once
   "Run body once and return [result time-ms]."
   [& body]
-  `(let [start# (now-ms)
+  `(let [start#  (now-ms)
          result# (do ~@body)
-         end# (now-ms)]
+         end#    (now-ms)]
      [result# (- end# start#)]))
 
 (defn percentile
@@ -79,10 +80,12 @@
                   (+ total (.cardinality row)))
                 0
                 rows)
-    :bf (if (and (<= 0 bound) (< bound n))
+    :bf (if (and (<= 0 bound)
+                 (< bound n))
           (.cardinality ^BitSet (aget rows (int bound)))
           0)
-    :fb (if (and (<= 0 bound) (< bound n))
+    :fb (if (and (<= 0 bound)
+                 (< bound n))
           (reduce (fn [total ^BitSet row]
                     (if (.get row (int bound)) (inc total) total))
                   0
@@ -211,7 +214,7 @@
    comparison contract."
   [spec]
   (let [[workload instance-name] (parse-benchmark spec)
-        parts (str/split instance-name #"-")
+        parts                    (str/split instance-name #"-")
         task
         (case workload
           "tc"
@@ -302,9 +305,9 @@
                     :join1 (mapv (fn [relation]
                                    [relation (get task-data relation)])
                                  [:d1 :d2 :c2 :c3 :c4]))
-        digest (MessageDigest/getInstance "SHA-256")
-        buffer (ByteBuffer/allocate 16)
-        bytes  (.array buffer)]
+        digest    (MessageDigest/getInstance "SHA-256")
+        buffer    (ByteBuffer/allocate 16)
+        bytes     (.array buffer)]
     (doseq [[relation pairs] relations]
       (.update digest (.getBytes (name relation) StandardCharsets/UTF_8))
       (.update digest (byte 0))
@@ -329,7 +332,7 @@
   [n ^objects left ^objects right]
   (let [result (object-array n)]
     (dotimes [x n]
-      (let [out (BitSet. n)
+      (let [out                   (BitSet. n)
             ^BitSet intermediates (aget left x)]
         (loop [z (.nextSetBit intermediates 0)]
           (when (not= z -1)
@@ -340,19 +343,19 @@
 
 (defn- join1-reference-relations
   [relations]
-  (let [n   (inc (long (reduce max -1 (mapcat identity
-                                                (mapcat #(get relations %)
-                                                        [:d1 :d2 :c2 :c3
-                                                         :c4])))))
-        d1  (pairs->bit-rows n (:d1 relations))
-        d2  (pairs->bit-rows n (:d2 relations))
-        c2  (pairs->bit-rows n (:c2 relations))
-        c3  (pairs->bit-rows n (:c3 relations))
-        c4  (pairs->bit-rows n (:c4 relations))
-        c1  (compose-bit-relations n d1 d2)
-        b2  (compose-bit-relations n c3 c4)
-        b1  (compose-bit-relations n c1 c2)
-        a   (compose-bit-relations n b1 b2)]
+  (let [n  (inc (long (reduce max -1 (mapcat identity
+                                               (mapcat #(get relations %)
+                                                       [:d1 :d2 :c2 :c3
+                                                        :c4])))))
+        d1 (pairs->bit-rows n (:d1 relations))
+        d2 (pairs->bit-rows n (:d2 relations))
+        c2 (pairs->bit-rows n (:c2 relations))
+        c3 (pairs->bit-rows n (:c3 relations))
+        c4 (pairs->bit-rows n (:c4 relations))
+        c1 (compose-bit-relations n d1 d2)
+        b2 (compose-bit-relations n c3 c4)
+        b1 (compose-bit-relations n c1 c2)
+        a  (compose-bit-relations n b1 b2)]
     {:size n :relations {:a a :b1 b1 :b2 b2}}))
 
 (defn join1-reference-count
@@ -502,39 +505,41 @@
 
 (defn- finish-runs
   [system spec runs verify?]
-  (let [task          (benchmark-task spec)
-        counts        (mapv :result-count runs)
-        consistent?   (apply = counts)
-        input-digests (mapv :input-digest runs)
+  (let [task               (benchmark-task spec)
+        counts             (mapv :result-count runs)
+        consistent?        (apply = counts)
+        input-digests      (mapv :input-digest runs)
         inputs-consistent? (apply = input-digests)
-        expected      (when verify? (expected-result-count spec))
-        oracle-ok?    (or (nil? expected)
-                          (every? #(= expected %) counts))
-        times         (mapv :time-ms runs)
-        summary       (latency-summary times)
-        single-pass?  (= 1 (count times))
-        run-metadata  (select-keys (first runs)
-                                   [:timing-scope :base-fact-count
-                                    :engine-version :input-digest])
-        correctness   (assoc
-                        (cond
-                          (not verify?)
-                          {:status :skipped}
+        expected           (when verify? (expected-result-count spec))
+        oracle-ok?         (or (nil? expected)
+                               (every? #(= expected %) counts))
+        times              (mapv :time-ms runs)
+        summary            (latency-summary times)
+        single-pass?       (= 1 (count times))
+        run-metadata       (select-keys (first runs)
+                                        [:timing-scope :base-fact-count
+                                         :engine-version :input-digest])
+        correctness        (assoc
+                             (cond
+                               (not verify?)
+                               {:status :skipped}
 
-                          (some? expected)
-                          {:status (if (and consistent?
-                                            inputs-consistent?
-                                            oracle-ok?)
-                                     :passed :failed)
-                           :oracle :independent-reference
-                           :expected-count expected}
+                               (some? expected)
+                               {:status (if (and consistent?
+                                                 inputs-consistent?
+                                                 oracle-ok?)
+                                          :passed :failed)
+                                :oracle :independent-reference
+                                :expected-count expected}
 
-                          :else
-                          {:status (if consistent? :consistent :failed)
-                           :oracle :none})
-                        :input-status (if inputs-consistent?
-                                        :consistent :failed))]
-    (if (and consistent? inputs-consistent? oracle-ok?)
+                               :else
+                               {:status (if consistent? :consistent :failed)
+                                :oracle :none})
+                             :input-status (if inputs-consistent?
+                                             :consistent :failed))]
+    (if (and consistent?
+             inputs-consistent?
+             oracle-ok?)
       (merge
         {:system system
          :benchmark spec
@@ -559,7 +564,7 @@
 
 (defn- warmup-failures
   [benchmarks run-once passes]
-  (loop [pass 0
+  (loop [pass     0
          failures {}]
     (if (= pass passes)
       failures
@@ -578,8 +583,8 @@
 
 (defn- measurement-runs
   [benchmarks run-once passes excluded]
-  (loop [pass 0
-         runs {}
+  (loop [pass     0
+         runs     {}
          failures {}]
     (if (= pass passes)
       {:runs runs :failures failures}
@@ -645,8 +650,8 @@
 
 (defn parse-run-args
   [args default-benchmarks]
-  (loop [remaining args
-         opts default-run-options
+  (loop [remaining  args
+         opts       default-run-options
          benchmarks []]
     (if-let [arg (first remaining)]
       (case arg
@@ -751,7 +756,8 @@
                      :configuration (select-keys opts
                                                  [:warmup :iterations :verify?])
                      :results results}
-            exit-code (if (some result-failure? results) 1 0)]
+            exit-code
+            (if (some result-failure? results) 1 0)]
         (when-not quiet?
           (print-row system results))
         (when output

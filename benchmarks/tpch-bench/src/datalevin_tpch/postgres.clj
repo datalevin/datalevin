@@ -19,7 +19,8 @@
 (defn- conn-opts
   [{:keys [url user pass]} {:keys [workload]}]
   [(or url (System/getProperty "pg.url")
-       (str "jdbc:postgresql://localhost:5432/" (if (= workload :jcch) "jcch" "postgres")))
+       (str "jdbc:postgresql://localhost:5432/" (if (= workload :jcch) "jcch"
+                                                  "postgres")))
    (or user (System/getProperty "pg.user" (System/getenv "USER")))
    (or pass (System/getProperty "pg.pass" ""))])
 
@@ -36,7 +37,8 @@
       (.executeUpdate stmt ddl))))
 
 (defn- strip-trailing-pipe [^String line]
-  (if (and (pos? (.length line)) (= \| (.charAt line (dec (.length line)))))
+  (if (and (pos? (.length line))
+           (= \| (.charAt line (dec (.length line)))))
     (subs line 0 (dec (.length line)))
     line))
 
@@ -52,13 +54,14 @@
                  " QUOTE E'\\x01', NULL E'\\x02')")
         pr  (PipedReader.)
         pw  (PipedWriter. pr)
-        producer (future
-                   (try
-                     (with-open [rdr (io/reader (c/tbl-file data-dir table))]
-                       (doseq [line (line-seq rdr)]
-                         (.write pw (str (strip-trailing-pipe line) "\n"))))
-                     (finally
-                       (.close pw))))]
+        producer
+        (future
+          (try
+            (with-open [rdr (io/reader (c/tbl-file data-dir table))]
+              (doseq [line (line-seq rdr)]
+                (.write pw (str (strip-trailing-pipe line) "\n"))))
+            (finally
+              (.close pw))))]
     (.copyIn mgr sql pr)
     @producer))
 
@@ -73,7 +76,7 @@
     :pass PostgreSQL password"
   [opts]
   (let [{:keys [data-dir] :as config} (c/workload opts)
-        c-opts (conn-opts opts config)]
+        c-opts                        (conn-opts opts config)]
     (c/require-data! config)
     (with-open [conn (get-connection c-opts)]
       (with-open [stmt (.createStatement conn)]
@@ -127,17 +130,19 @@
                   w    (io/writer (c/project-file out))]
       (d/write-csv w [["Query" "Planning (ms)" "Execution (ms)"]])
       (doseq [n (query-numbers queries)]
-        (let [sql (str "EXPLAIN (ANALYZE, FORMAT JSON) "
-                       (s/replace (s/trim (c/query-sql config :postgres n))
-                                  #";\s*$" ""))
+        (let [sql  (str "EXPLAIN (ANALYZE, FORMAT JSON) "
+                        (s/replace (s/trim (c/query-sql config :postgres n))
+                                   #";\s*$" ""))
               stmt (.createStatement conn)]
           (print (format "  q%-2d ... " n)) (flush)
           (try
             (let [rs (.executeQuery stmt sql)]
               (when (.next rs)
-                (let [json     (.getString rs 1)
-                      plan-time (second (re-find #"\"Planning Time\": ([0-9.]+)" json))
-                      exec-time (second (re-find #"\"Execution Time\": ([0-9.]+)" json))]
+                (let [json      (.getString rs 1)
+                      plan-time (second (re-find #"\"Planning Time\": ([0-9.]+)"
+                                                 json))
+                      exec-time
+                      (second (re-find #"\"Execution Time\": ([0-9.]+)" json))]
                   (println (str plan-time " + " exec-time " ms"))
                   (d/write-csv w [[n plan-time exec-time]])))
               (.close rs))

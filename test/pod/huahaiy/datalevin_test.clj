@@ -1,11 +1,13 @@
 (ns ^:no-doc pod.huahaiy.datalevin-test
-  (:require [datalevin.util :as u]
-            [datalevin.constants :as c]
-            [datalevin.interpret :as i]
-            [babashka.pods :as pods]
-            [datalevin.test.core :as tdc :refer [db-fixture]]
-            [clojure.test :refer [deftest testing is use-fixtures]])
-  (:import [java.util UUID Date Random]))
+  (:require
+   [datalevin.util :as u]
+   [datalevin.constants :as c]
+   [datalevin.interpret :as i]
+   [babashka.pods :as pods]
+   [datalevin.test.core :as tdc :refer [db-fixture]]
+   [clojure.test :refer [deftest testing is use-fixtures]])
+  (:import
+   [java.util UUID Date Random]))
 
 (use-fixtures :each db-fixture)
 
@@ -279,54 +281,54 @@
     (u/delete-files dir)))
 
 (deftest pull-test
-  (let [datoms [[1 :name  "Petr"]
-                [1 :aka   "Devil"]
-                [1 :aka   "Tupen"]
-                [2 :name  "David"]
-                [3 :name  "Thomas"]
-                [4 :name  "Lucy"]
-                [5 :name  "Elizabeth"]
-                [6 :name  "Matthew"]
-                [7 :name  "Eunan"]
-                [8 :name  "Kerri"]
-                [9 :name  "Rebecca"]
-                [1 :child 2]
-                [1 :child 3]
-                [2 :father 1]
-                [3 :father 1]
-                [6 :father 3]
-                [10 :name  "Part A"]
-                [11 :name  "Part A.A"]
-                [10 :part 11]
-                [12 :name  "Part A.A.A"]
-                [11 :part 12]
-                [13 :name  "Part A.A.A.A"]
-                [12 :part 13]
-                [14 :name  "Part A.A.A.B"]
-                [12 :part 14]
-                [15 :name  "Part A.B"]
-                [10 :part 15]
-                [16 :name  "Part A.B.A"]
-                [15 :part 16]
-                [17 :name  "Part A.B.A.A"]
-                [16 :part 17]
-                [18 :name  "Part A.B.A.B"]
-                [16 :part 18]]
-        schema {:aka    { :db/cardinality :db.cardinality/many }
-                :child  { :db/cardinality :db.cardinality/many
-                         :db/valueType    :db.type/ref }
-                :friend { :db/cardinality :db.cardinality/many
-                         :db/valueType    :db.type/ref }
-                :enemy  { :db/cardinality :db.cardinality/many
-                         :db/valueType    :db.type/ref }
-                :father { :db/valueType :db.type/ref }
+  (let [datoms  [[1 :name  "Petr"]
+                 [1 :aka   "Devil"]
+                 [1 :aka   "Tupen"]
+                 [2 :name  "David"]
+                 [3 :name  "Thomas"]
+                 [4 :name  "Lucy"]
+                 [5 :name  "Elizabeth"]
+                 [6 :name  "Matthew"]
+                 [7 :name  "Eunan"]
+                 [8 :name  "Kerri"]
+                 [9 :name  "Rebecca"]
+                 [1 :child 2]
+                 [1 :child 3]
+                 [2 :father 1]
+                 [3 :father 1]
+                 [6 :father 3]
+                 [10 :name  "Part A"]
+                 [11 :name  "Part A.A"]
+                 [10 :part 11]
+                 [12 :name  "Part A.A.A"]
+                 [11 :part 12]
+                 [13 :name  "Part A.A.A.A"]
+                 [12 :part 13]
+                 [14 :name  "Part A.A.A.B"]
+                 [12 :part 14]
+                 [15 :name  "Part A.B"]
+                 [10 :part 15]
+                 [16 :name  "Part A.B.A"]
+                 [15 :part 16]
+                 [17 :name  "Part A.B.A.A"]
+                 [16 :part 17]
+                 [18 :name  "Part A.B.A.B"]
+                 [16 :part 18]]
+        schema  {:aka    { :db/cardinality :db.cardinality/many }
+                 :child  { :db/cardinality :db.cardinality/many
+                          :db/valueType    :db.type/ref }
+                 :friend { :db/cardinality :db.cardinality/many
+                          :db/valueType    :db.type/ref }
+                 :enemy  { :db/cardinality :db.cardinality/many
+                          :db/valueType    :db.type/ref }
+                 :father { :db/valueType :db.type/ref }
 
-                :part { :db/valueType  :db.type/ref
-                       :db/isComponent true
-                       :db/cardinality :db.cardinality/many }
-                :spec { :db/valueType  :db.type/ref
-                       :db/isComponent true
-                       :db/cardinality :db.cardinality/one }}
+                 :part { :db/valueType  :db.type/ref
+                        :db/isComponent true
+                        :db/cardinality :db.cardinality/many }
+                 :spec { :db/valueType  :db.type/ref
+                        :db/isComponent true
+                        :db/cardinality :db.cardinality/one }}
         dir     (u/tmp-dir (str "pod-pull-" (UUID/randomUUID)))
         test-db (pd/init-db datoms dir schema)]
     (is (= {:name "Petr" :aka ["Devil" "Tupen"]}
@@ -457,12 +459,14 @@
     (is (= "Hello, world!" (pd/get-value db misc-table :datalevin)))
     (pd/transact-kv db [[:del misc-table 42]])
     (is (nil? (pd/get-value db misc-table 42)))
-    (is (= [[#inst "1989-11-09T00:00:00.000-00:00" "The fall of the Berlin Wall"]
-            [#inst "1991-12-25T00:00:00.000-00:00" "USSR broke apart"]]
-           (pd/get-range db date-table [:closed (Date. 0) (Date.)] :instant)))
-    (is (= [[#inst "1989-11-09T00:00:00.000-00:00" "The fall of the Berlin Wall"]
-            [#inst "1991-12-25T00:00:00.000-00:00" "USSR broke apart"]]
-           (pd/range-seq db date-table [:closed (Date. 0) (Date.)] :instant)))
+    (is
+      (= [[#inst "1989-11-09T00:00:00.000-00:00" "The fall of the Berlin Wall"]
+          [#inst "1991-12-25T00:00:00.000-00:00" "USSR broke apart"]]
+         (pd/get-range db date-table [:closed (Date. 0) (Date.)] :instant)))
+    (is
+      (= [[#inst "1989-11-09T00:00:00.000-00:00" "The fall of the Berlin Wall"]
+          [#inst "1991-12-25T00:00:00.000-00:00" "USSR broke apart"]]
+         (pd/range-seq db date-table [:closed (Date. 0) (Date.)] :instant)))
     (pd/open-dbi db "scratch")
     (pd/transact-kv db "scratch" [[:put "x" "y"]] :string :string)
     (is (= "y" (pd/get-value db "scratch" "x" :string :string true)))
@@ -771,7 +775,8 @@
       (let [info2 (pd/vector-index-info index1)]
         (is (= 2 (info2 :size))))
       (is (= [:nice] (pd/search-vec index1 v2 {:top 1})))
-      (is (= [[:nice 0.0]] (pd/search-vec index1 v2 {:top 1 :display :refs+dists})))
+      (is (= [[:nice 0.0]] (pd/search-vec index1 v2
+                                          {:top 1 :display :refs+dists})))
       (is (= [:nice :ok] (pd/search-vec index1 v2)))
 
       (pd/remove-vec index1 :ok)

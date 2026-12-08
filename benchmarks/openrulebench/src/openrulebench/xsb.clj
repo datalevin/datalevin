@@ -132,7 +132,8 @@ a(X, Y) :- b1(X, Z), b2(Z, Y).
       (throw (ex-info "XSB query harness failed"
                       {:exit exit :stdout out :stderr err})))
     (let [[count-str time-str] (str/split (str/trim out) #"\s+")]
-      (when-not (and count-str time-str)
+      (when-not (and count-str
+                     time-str)
         (throw (ex-info "XSB query harness returned malformed output"
                         {:stdout out :stderr err})))
       {:result-count (parse-long count-str)
@@ -191,9 +192,9 @@ a(X, Y) :- b1(X, Z), b2(Z, Y).
 (defn run-tc-benchmark
   "Run TC benchmark on an OpenRuleBench instance. Returns result map."
   [instance-name]
-  (let [edges (data/generate-tc-instance (keyword instance-name))
-        dir (str "/tmp/openrulebench-xsb-tc-" (UUID/randomUUID))
-        _ (io/make-parents (str dir "/dummy"))
+  (let [edges     (data/generate-tc-instance (keyword instance-name))
+        dir       (str "/tmp/openrulebench-xsb-tc-" (UUID/randomUUID))
+        _         (io/make-parents (str dir "/dummy"))
         prog-file (write-tc-files edges dir)]
     (try
       (System/gc)
@@ -214,8 +215,8 @@ a(X, Y) :- b1(X, Z), b2(Z, Y).
   "Run SG benchmark on an OpenRuleBench instance. Returns result map."
   [instance-name]
   (let [relations (data/generate-sg-instance (keyword instance-name))
-        dir (str "/tmp/openrulebench-xsb-sg-" (UUID/randomUUID))
-        _ (io/make-parents (str dir "/dummy"))
+        dir       (str "/tmp/openrulebench-xsb-sg-" (UUID/randomUUID))
+        _         (io/make-parents (str dir "/dummy"))
         prog-file (write-sg-files relations dir)]
     (try
       (System/gc)

@@ -470,7 +470,8 @@
                             write-s  (.-store ^DB @c)
                             write-l  (l/mark-write (.-lmdb ^Store write-s))
                             d        (db/transfer outer-db
-                                                  (st/transfer outer-s write-l))]
+                                                  (st/transfer
+                                                    outer-s write-l))]
                         (swap! wdl-dbs assoc conn d)
                         (swap! wdl-conns assoc conn
                                (atom d :meta (meta outer-c))))
@@ -1294,7 +1295,8 @@
 
 (defn close-embedding-provider
   [provider]
-  (let [[old _] (swap-vals! embedding-providers dissoc (::embedding-provider provider))]
+  (let [[old _] (swap-vals! embedding-providers dissoc
+                            (::embedding-provider provider))]
     (when-let [p (get old (::embedding-provider provider))]
       (d/close-embedding-provider p))))
 

@@ -58,7 +58,8 @@
 
 (defn- pattern-value-form-idx
   ^long [form]
-  (+ (if (and (seq form) (shape/source? (first form))) 1 0) 2))
+  (+ (if (and (seq form)
+              (shape/source? (first form))) 1 0) 2))
 
 (defn- value-pattern-for-var?
   [parsed-clause orig-clause sym]
@@ -113,7 +114,8 @@
                    (substitutable-input? parsed-q inputs sym (first values))
                    (not (contains? (find-var-symbols parsed-q) sym))
                    (not (contains? (with-var-symbols parsed-q) sym))
-                   (not (some #(shape/or-join-var? % sym) (:qorig-where parsed-q)))
+                   (not (some #(shape/or-join-var? % sym)
+                              (:qorig-where parsed-q)))
                    (= 1 (variable-ref-count (:qwhere parsed-q) sym)))
           (let [matches (keep-indexed
                           (fn [clause-idx [parsed-clause orig-clause]]
@@ -142,8 +144,8 @@
         owheres (:qorig-where parsed-q)
         to-rm   (keep-indexed
                   (fn [i qin]
-                    (let [v (:variable qin)
-                          s (:symbol v)
+                    (let [v   (:variable qin)
+                          s   (:symbol v)
                           val (nth inputs i)]
                       (when (and (instance? BindScalar qin)
                                  (instance? Variable v)
@@ -311,7 +313,8 @@
 (defn- rewrite-equality-or-join
   [qorig-where anchored pattern-idx orig-pattern e-sym value-sym value-idx
    {:keys [idx source vars branches var-set]}]
-  (when (and (var-set value-sym) (not (var-set e-sym)))
+  (when (and (var-set value-sym)
+             (not (var-set e-sym)))
     (let [rewrites (mapv #(rewrite-equality-branch
                             orig-pattern value-idx value-sym %)
                          branches)]
@@ -328,10 +331,11 @@
                 (apply list 'or-join new-vars new-branches)))))))))
 
 (defn- equality-pushdown-candidate
-  [{:keys [parsed-q sources]} protected anchored joins pattern-idx parsed-pattern]
+  [{:keys [parsed-q sources]} protected anchored joins pattern-idx
+   parsed-pattern]
   (when (instance? Pattern parsed-pattern)
-    (let [where        (:qorig-where parsed-q)
-          orig-pattern (nth where pattern-idx)
+    (let [where                  (:qorig-where parsed-q)
+          orig-pattern           (nth where pattern-idx)
           [e attr v :as pattern] (:pattern parsed-pattern)]
       (when (and (vector? orig-pattern)
                  (= 3 (count pattern))
@@ -339,11 +343,14 @@
                  (keyword? (:value attr)))
         (let [e-sym     (pattern-var-symbol e)
               value-sym (pattern-var-symbol v)]
-          (when (and e-sym value-sym (not= e-sym value-sym)
+          (when (and e-sym
+                     value-sym
+                     (not= e-sym value-sym)
                      (not (anchored e-sym))
                      (not (protected value-sym))
                      (db/-searchable?
-                       (get sources (dp/source-symbol (:source parsed-pattern)))))
+                       (get sources
+                            (dp/source-symbol (:source parsed-pattern)))))
             (let [value-idx (pattern-value-form-idx orig-pattern)]
               (some
                 (fn [{:keys [idx] :as join}]
@@ -517,9 +524,9 @@
         replacements (unused-var-replacements parsed-q rel-vars)]
     (if (empty? replacements)
       context
-      (let [qorig-where  (mapv #(replace-unused-vars-form % replacements)
-                               (:qorig-where parsed-q))
-            qwhere       (dp/parse-where qorig-where)]
+      (let [qorig-where (mapv #(replace-unused-vars-form % replacements)
+                              (:qorig-where parsed-q))
+            qwhere      (dp/parse-where qorig-where)]
         (assoc context :parsed-q
                (assoc parsed-q :qorig-where qorig-where :qwhere qwhere))))))
 

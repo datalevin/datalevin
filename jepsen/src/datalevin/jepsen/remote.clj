@@ -142,10 +142,11 @@
      (let [identity-keys [:logical-node :node-id :endpoint :peer-id :root]]
        (when-not (= (select-keys existing identity-keys)
                     (select-keys node identity-keys))
-         (u/raise "Remote Jepsen node config disagrees for the same logical node"
-                  {:logical-node (:logical-node node)
-                   :existing existing
-                   :incoming node}))
+         (u/raise
+           "Remote Jepsen node config disagrees for the same logical node"
+           {:logical-node (:logical-node node)
+            :existing existing
+            :incoming node}))
        (assoc merged
               (:logical-node node)
               (merge existing node)))
@@ -163,7 +164,8 @@
                 {:config (select-keys config [:db-name :workload])}))
      (doseq [node (vals configured-node-map)]
        (validate-node-entry! node))
-     (ensure-unique! :logical-node (map :logical-node (vals configured-node-map)))
+     (ensure-unique! :logical-node
+                     (map :logical-node (vals configured-node-map)))
      (ensure-unique! :node-id (map :node-id (vals configured-node-map)))
      (ensure-unique! :endpoint (map :endpoint (vals configured-node-map)))
      (ensure-unique! :peer-id (map :peer-id (vals configured-node-map)))
@@ -189,7 +191,8 @@
                   {:ssh ssh-opts})))
      (when-not (= :sofa-jraft (or (:control-backend config) :sofa-jraft))
        (u/raise
-        "Remote Jepsen node launcher currently requires :control-backend :sofa-jraft"
+        "Remote Jepsen node launcher currently requires :control-backend "
+        ":sofa-jraft"
         {:control-backend (:control-backend config)}))
      (assoc config :control-backend :sofa-jraft)))
 
@@ -216,50 +219,53 @@
 
  (defn workload-topology
    [config workload]
-   (let [data-node-names    (vec (or (seq (:nodes workload))
-                                     (map :logical-node (:nodes config))))
-         control-node-names (vec (or (seq (:datalevin/control-nodes workload))
-                                     (map :logical-node
-                                          (configured-control-node-entries
-                                           config))))
-         _                  (validate-cluster-topology!
-                             data-node-names
-                             control-node-names
-                             (:control-backend config))
+   (let [data-node-names     (vec (or (seq (:nodes workload))
+                                      (map :logical-node (:nodes config))))
+         control-node-names  (vec (or (seq (:datalevin/control-nodes workload))
+                                      (map :logical-node
+                                           (configured-control-node-entries
+                                            config))))
+         _                   (validate-cluster-topology!
+                              data-node-names
+                              control-node-names
+                              (:control-backend config))
          configured-node-map (reduce merge-node-entry!
                                      {}
                                      (concat (:nodes config)
                                              (configured-control-node-entries
                                               config)))
-         data-nodes         (mapv
-                             (fn [node-name]
-                               (or (get configured-node-map node-name)
-                                   (u/raise
-                                    "Remote Jepsen data node is missing from config"
-                                    {:node node-name
-                                     :available
-                                     (sort (keys configured-node-map))})))
-                             data-node-names)
-         control-nodes      (mapv
-                             (fn [node-name]
-                               (or (get configured-node-map node-name)
-                                   (u/raise
-                                    "Remote Jepsen control node is missing from config"
-                                    {:node node-name
-                                     :available
-                                     (sort (keys configured-node-map))})))
-                             control-node-names)
-         data-node-set      (set data-node-names)
-         control-only-nodes (->> control-nodes
-                                 (remove #(contains? data-node-set
-                                                     (:logical-node %)))
-                                 vec)]
+         data-nodes          (mapv
+                              (fn [node-name]
+                                (or (get configured-node-map node-name)
+                                    (u/raise
+                                     "Remote Jepsen data node is missing "
+                                     "from config"
+                                     {:node node-name
+                                      :available
+                                      (sort (keys configured-node-map))})))
+                              data-node-names)
+         control-nodes       (mapv
+                              (fn [node-name]
+                                (or (get configured-node-map node-name)
+                                    (u/raise
+                                     "Remote Jepsen control node is missing f"
+                                     "rom config"
+                                     {:node node-name
+                                      :available
+                                      (sort (keys configured-node-map))})))
+                              control-node-names)
+         data-node-set       (set data-node-names)
+         control-only-nodes  (->> control-nodes
+                                  (remove #(contains? data-node-set
+                                                      (:logical-node %)))
+                                  vec)]
      (doseq [node control-only-nodes]
        (when (true? (:promotable? node))
-         (u/raise "Remote Jepsen control-only witness nodes cannot be promotable"
-                  {:node node
-                   :data-nodes data-node-names
-                   :control-nodes control-node-names})))
+         (u/raise
+           "Remote Jepsen control-only witness nodes cannot be promotable"
+           {:node node
+            :data-nodes data-node-names
+            :control-nodes control-node-names})))
      {:data-nodes data-nodes
       :control-nodes control-nodes
       :control-only-nodes control-only-nodes

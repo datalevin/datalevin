@@ -1,10 +1,11 @@
 (ns datalevin.query.source-filtered-negation-test
-  (:require [clojure.test :refer [deftest is]]
-            [datalevin.core :as d]
-            [datalevin.query.source.control :as control]
-            [datalevin.query.source.fake :as fake]
-            [datalevin.query.source.program :as program]
-            [datalevin.query.source.runtime :as rt]))
+  (:require
+   [clojure.test :refer [deftest is]]
+   [datalevin.core :as d]
+   [datalevin.query.source.control :as control]
+   [datalevin.query.source.fake :as fake]
+   [datalevin.query.source.program :as program]
+   [datalevin.query.source.runtime :as rt]))
 
 (defn- provider []
   (fake/source
@@ -16,10 +17,12 @@
     {:mode :both}))
 
 (defn- closed? [s]
-  (let [events @(:events s)
+  (let [events   @(:events s)
         acquired (filter #(= :acquire (first %)) events)]
-    (and (= (count acquired) (count (filter #(= :close-session (first %)) events)))
-         (every? #(every? zero? (vals (control/usage (:control (second %))))) acquired))))
+    (and (= (count acquired) (count (filter #(= :close-session (first %))
+                                            events)))
+         (every? #(every? zero? (vals (control/usage (:control (second %)))))
+                 acquired))))
 
 (deftest absence-means-no-qualifying-fact
   (doseq [body ['[[$s ?e :weight ?weight] [(> ?weight 114)]]
@@ -31,20 +34,22 @@
       (is (closed? s)))))
 
 (deftest keyed-witnesses-use-the-complete-negative-correlation
-  (let [outer (fake/source (fake/info {:late {:entity-type :long :value-type :long}})
+  (let [outer (fake/source
+                (fake/info {:late {:entity-type :long :value-type :long}})
                 [[1 :late 10] [1 :late 20] [2 :late 10] [3 :late 20]])
         facts (fake/info {:supplier {:entity-type :long :value-type :long}})
-        inner (fake/source facts [[1 :supplier 10] [2 :supplier 10] [2 :supplier 20]]
+        inner (fake/source facts [[1 :supplier 10] [2 :supplier 10]
+                                  [2 :supplier 20]]
                            {:mode :lookup :replay :unstable
                             :consumption {:opens :once :max-open-cursors 1}})
-        q '[:find ?order ?supplier ?tag :in $outer $inner [?tag ...]
-            :where [$outer ?order :late ?supplier]
-            (not-join [?order ?supplier]
-              [$inner ?order :supplier ?other] [(not= ?supplier ?other)])]
-        tags [:first :second]
-        plan (d/explain {:run? true} q outer inner tags)
-        step (some #(when (= :witness-lookup (:kind %)) %)
-                   (mapcat :operators (:regions plan)))]
+        q     '[:find ?order ?supplier ?tag :in $outer $inner [?tag ...]
+                :where [$outer ?order :late ?supplier]
+                (not-join [?order ?supplier]
+                  [$inner ?order :supplier ?other] [(not= ?supplier ?other)])]
+        tags  [:first :second]
+        plan  (d/explain {:run? true} q outer inner tags)
+        step  (some #(when (= :witness-lookup (:kind %)) %)
+                    (mapcat :operators (:regions plan)))]
     (is (= 4 (:result-rows plan)))
     ;; One lookup key can have two supplier correlations. Preserve both
     ;; unrelated outer tags for each correlation that has no witness.
@@ -57,22 +62,30 @@
     (is (closed? inner))))
 
 (deftest keyed-witness-still-observes-a-late-fetch-failure
-  (let [outer (fake/source (fake/info {:late {:entity-type :long :value-type :long}}) [[1 :late 10]])
-        pages (atom 0)
-        inner (fake/source (fake/info {:supplier {:entity-type :long :value-type :long}})
-                [[1 :supplier 20] [1 :supplier 30]]
-                {:mode :lookup
-                 :hooks {:fetch (fn [_]
-                                  (when (= 2 (swap! pages inc))
-                                    (throw (ex-info "late fetch failure" {:error :query-source/invalid}))))}})
-        q '[:find ?order :in $outer $inner :query-source {:limits {:batch-rows 1}}
-            :where [$outer ?order :late ?supplier]
-            (not-join [?order ?supplier]
-              [$inner ?order :supplier ?other] [(not= ?supplier ?other)])]
-        plan (d/explain {:run? false} q outer inner)
+  (let [outer   (fake/source (fake/info {:late {:entity-type :long :value-type
+                                                  :long}}) [[1 :late 10]])
+        pages   (atom 0)
+        inner   (fake/source
+                  (fake/info {:supplier {:entity-type :long :value-type :long}})
+                  [[1 :supplier 20] [1 :supplier 30]]
+                  {:mode :lookup
+                   :hooks {:fetch (fn [_]
+                                    (when (= 2 (swap! pages inc))
+                                      (throw
+                                        (ex-info
+                                          "late fetch failure"
+                                          {:error
+                                           :query-source/invalid}))))}})
+        q       '[:find ?order :in $outer $inner :query-source
+                  {:limits {:batch-rows 1}}
+                  :where [$outer ?order :late ?supplier]
+                  (not-join [?order ?supplier]
+                    [$inner ?order :supplier ?other] [(not= ?supplier ?other)])]
+        plan    (d/explain {:run? false} q outer inner)
         failure (try (d/q q outer inner) nil
                      (catch clojure.lang.ExceptionInfo e (ex-data e)))]
-    (is (some #(= :witness-lookup (:kind %)) (mapcat :operators (:regions plan))))
+    (is (some #(= :witness-lookup (:kind %))
+              (mapcat :operators (:regions plan))))
     (is (= 2 @pages))
     (is (= :query-source/invalid (:error failure)))
     (is (closed? inner))))
@@ -82,7 +95,8 @@
         q '[:find ?e ?w ?witness :in $s [[?e ?witness]]
             :where
             (or-join [[?e] ?w]
-              (and [$s ?e :weight ?w] [(> ?w 114)])
+              (and [$s ?e :weight ?w]
+                   [(> ?w 114)])
               (and (not-join [?e] [$s ?e :weight ?weight] [(> ?weight 114)])
                    [(ground [nil]) [?w]]))]]
     (is (= #{[1 nil :a] [2 nil :a] [2 nil :b] [3 115 :a]
@@ -112,7 +126,7 @@
                '[[$s ?e :weight ?w] [(> ?w (inc 114))]]
                '[[$s ?e :weight ?w] [(inc ?w) ?next]]
                '[[$s ?e :weight ?w] (not [$s ?e :tag _])]]]
-    (let [s (provider)
+    (let [s       (provider)
           failure (try (d/q {:find '[?e] :in '[$s [?e ...]]
                             :where [(apply list 'not-join '[?e] body)]} s [1 2])
                        nil (catch clojure.lang.ExceptionInfo e (ex-data e)))]
@@ -121,28 +135,41 @@
 
 (deftest incomplete-filtered-absence-never-produces-an-unmatched-row
   (doseq [failure [:fetch :quota :cancel]]
-    (let [pages (atom 0)
-          s (fake/source (fake/info {:weight {:entity-type :long :value-type :long}})
-              [[1 :weight 100] [2 :weight 120]]
-              (cond-> {:page-requests? true}
-                (not= failure :quota)
-                (assoc :hooks {:fetch (fn [{:keys [control]}]
-                                       (when (= 2 (swap! pages inc))
-                                         (if (= failure :cancel)
-                                           (control/cancel! control {:error :query-source/cancelled})
-                                           (throw (ex-info "incomplete qualification" {:error :query-source/invalid})))))})))
-          saved (atom nil)
+    (let [pages  (atom 0)
+          s
+          (fake/source
+            (fake/info {:weight {:entity-type :long :value-type :long}})
+            [[1 :weight 100] [2 :weight 120]]
+            (cond-> {:page-requests? true}
+              (not= failure :quota)
+              (assoc :hooks {:fetch (fn [{:keys [control]}]
+                                     (when (= 2 (swap! pages inc))
+                                       (if (= failure :cancel)
+                                         (control/cancel!
+                                           control
+                                           {:error
+                                            :query-source/cancelled})
+                                         (throw
+                                           (ex-info
+                                             "incomplete qualification"
+                                             {:error
+                                              :query-source/invalid})))))})))
+          saved  (atom nil)
           result (try
                    (rt/with-runtime
-                     {:limits (cond-> {:batch-rows 1} (= failure :quota) (assoc :external-requests 1))}
+                     {:limits (cond-> {:batch-rows 1} (= failure :quota)
+                                (assoc :external-requests 1))}
                      (fn [runtime]
                        (reset! saved runtime)
                        (program/query! runtime
                          '[:find ?e :in $s [?e ...]
-                           :where (not-join [?e] [$s ?e :weight ?w] [(> ?w 114)])]
+                           :where (not-join [?e] [$s ?e :weight ?w]
+                                            [(> ?w 114)])]
                          [s [1 2 3]])))
                    nil (catch clojure.lang.ExceptionInfo e (ex-data e)))]
-      (is (= (case failure :fetch :query-source/invalid :quota :query-source/limit :cancel :query-source/cancelled)
+      (is (= (case failure :fetch :query-source/invalid :quota
+               :query-source/limit :cancel :query-source/cancelled)
              (:error result)))
       (is (= 1 (count (filter #(= :close-session (first %)) @(:events s)))))
-      (is (every? zero? (vals (dissoc (control/usage (:control @saved)) :external-requests)))))))
+      (is (every? zero? (vals (dissoc (control/usage (:control @saved))
+                                      :external-requests)))))))

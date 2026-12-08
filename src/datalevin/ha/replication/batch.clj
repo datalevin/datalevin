@@ -66,7 +66,8 @@
                          (long ha-follower-adaptive-batch-value-overhead-bytes))
         known-total?   (not= total-count -1)]
     (cond
-      (and known-total? (> total-count sampled-count))
+      (and known-total?
+           (> total-count sampled-count))
       (let [remaining-count (unchecked-subtract total-count sampled-count)]
         (long (+ sample-bytes
                  (* avg-item-bytes remaining-count))))
@@ -214,7 +215,8 @@
   [records]
   (when (seq records)
     (let [sample (vec (take ha-follower-adaptive-batch-sample-limit records))
-          sample-count (count sample)]
+          sample-count
+          (count sample)]
       (when (pos? sample-count)
         (let [sample-bytes (reduce
                             (fn [^long total record]
@@ -224,11 +226,12 @@
                                              record))))
                             0
                             sample)
-              avg-record-bytes (long-max2
-                                1
-                                (long (Math/ceil
-                                       (/ (double sample-bytes)
-                                          (double sample-count)))))]
+              avg-record-bytes
+              (long-max2
+               1
+               (long (Math/ceil
+                      (/ (double sample-bytes)
+                         (double sample-count)))))]
           (long (* avg-record-bytes (long (count records)))))))))
 
 (defn summarize-record

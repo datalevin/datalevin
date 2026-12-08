@@ -29,7 +29,8 @@
   (:import
    [datalevin.client Client]
    [datalevin.interface ICustomTypes ILMDB ITxLog IList IAdmin IStore
-    ISearchEngine IVectorIndex IRemoteDB IRemoteKV IRemoteReadLifecycle IRemoteReadCache
+    ISearchEngine IVectorIndex IRemoteDB IRemoteKV IRemoteReadLifecycle
+    IRemoteReadCache
     IRemotePrepared IRemotePreparedUpdate IRemotePreparedWrite]
    [clojure.lang Seqable IReduceInit]
    [java.lang AutoCloseable]
@@ -49,7 +50,7 @@
   ([client db-name from-lsn upto-lsn]
    (fetch-tx-log-rows client db-name from-lsn upto-lsn cl/normal-request))
   ([client db-name from-lsn upto-lsn request-fn]
-   (let [args [db-name (long from-lsn) (long upto-lsn)]
+   (let [args   [db-name (long from-lsn) (long upto-lsn)]
          legacy #(request-fn client :open-tx-log-rows args false)]
      (if (.containsKey legacy-txlog-clients client)
        (legacy)
@@ -58,7 +59,9 @@
                       (catch clojure.lang.ExceptionInfo e
                         (if (str/includes? (or (:server-message (ex-data e))
                                                (ex-message e) "")
-                                           "Unknown message type :open-tx-log-batch")
+                                           (clojure.core/str
+                                             "Unknown message type "
+                                             ":open-tx-log-batch"))
                           (do (.put legacy-txlog-clients client true) ::legacy)
                           (throw e))))]
          (if (= ::legacy result)
@@ -84,8 +87,8 @@
 
 (defn- expire-chatty-kv-state!
   [^long now-ms]
-  (let [last-ms (.get chatty-kv-last-sweep-ms)
-        window-ms (long *chatty-kv-detect-window-ms*)
+  (let [last-ms     (.get chatty-kv-last-sweep-ms)
+        window-ms   (long *chatty-kv-detect-window-ms*)
         interval-ms (long (max 1 window-ms))]
     (when (and (or (>= (- now-ms last-ms) interval-ms) (< now-ms last-ms))
                (.compareAndSet chatty-kv-last-sweep-ms last-ms now-ms))
@@ -107,7 +110,7 @@
 
 (defn- close-remote-store!
   [client tx-client owns-client? db-name close-request!]
-  (let [failure (volatile! nil)
+  (let [failure  (volatile! nil)
         cleanup! (fn [f]
                    (try
                      (f)
@@ -132,18 +135,19 @@
 
 (defn- open-remote-store!
   [uri-str client opts owns-client? open-db! new-store!]
-  (let [ordinary-client (volatile! client)
+  (let [ordinary-client    (volatile! client)
         transaction-client (volatile! nil)]
     (try
-      (let [uri (URI. uri-str)
-            db-name (or (cl/parse-db uri)
-                        (raise "URI should contain a database name" {}))
-            query (cl/parse-query uri)
-            client (if (and owns-client? (nil? client))
-                     (vreset! ordinary-client
-                              (cl/new-client uri-str (:client-opts opts)))
-                     client)
-            db-info (open-db! client db-name query)
+      (let [uri       (URI. uri-str)
+            db-name   (or (cl/parse-db uri)
+                          (raise "URI should contain a database name" {}))
+            query     (cl/parse-query uri)
+            client    (if (and owns-client?
+                               (nil? client))
+                        (vreset! ordinary-client
+                                 (cl/new-client uri-str (:client-opts opts)))
+                        client)
+            db-info   (open-db! client db-name query)
             tx-client (vreset! transaction-client
                               (cl/dedicated-transaction-client client))]
         (new-store! client tx-client db-name query db-info))
@@ -151,9 +155,11 @@
         ;; Ownership transfers only after the complete store is constructed.
         (doseq [client (cond-> []
                         (and @transaction-client
-                             (not (identical? @transaction-client @ordinary-client)))
+                             (not (identical? @transaction-client
+                                              @ordinary-client)))
                         (conj @transaction-client)
-                        (and owns-client? @ordinary-client)
+                        (and owns-client?
+                             @ordinary-client)
                         (conj @ordinary-client))]
           (try
             (cl/close-client client)
@@ -236,7 +242,8 @@
 
 (defn- retry-ha-transport-failure
   [client req request-fn known-endpoints throwable]
-  (cl/retry-ha-transport-failure client req request-fn known-endpoints throwable))
+  (cl/retry-ha-transport-failure client req request-fn known-endpoints
+                                 throwable))
 
 (defn- request-ha-open
   [client req]
@@ -292,48 +299,76 @@
                  request-datoms))
   ([client db-name datoms datom-type simulated? writing? ha-source send-fn]
    (cl/call-with-request client
-                         {:type (case datom-type :txs :tx-data :txs+info :tx-data+db-info
+                         {:type (case datom-type :txs :tx-data :txs+info
+                                  :tx-data+db-info
                                       :txs-ack :tx-data-ack :load-datoms)
                           :args [db-name] :writing? writing?}
                          (fn []
                            (let [tx? (#{:txs :txs+info :txs-ack} datom-type)
-                                 t   (case datom-type
-                                       :txs      :tx-data
-                                       :txs+info :tx-data+db-info
-                                       :txs-ack  :tx-data-ack
-                                       :load-datoms)
-                                 client-op-id (when (and tx? (not simulated?))
-                                                (cop/new-client-op-id))
-                                 client-op-hash (when client-op-id
-                                                  (cop/request-hash
-                                                   (cop/tx-request-payload t db-name datoms
-                                                                           simulated?)))
-                                 response-kind (case t
-                                                 :tx-data-ack cop/tx-data-ack-response-kind
-                                                 :tx-data+db-info cop/tx-data+db-info-response-kind
-                                                 :tx-data cop/tx-data-response-kind
-                                                 nil)
-                                 req (if (< (count datoms) ^long c/+wire-datom-batch-size+)
-                                       (cond-> {:type     t
-                                                :mode     :request
-                                                :writing? writing?
-                                                :args     (if tx?
-                                                            [db-name datoms simulated?]
-                                                            [db-name datoms])}
-                                         client-op-id
-                                         (assoc :client-op-id client-op-id
-                                                :client-op-hash client-op-hash
-                                                :client-op-response-kind response-kind))
-                                       (cond-> {:type     t
-                                                :mode     :copy-in
-                                                :writing? writing?
-                                                :args     (if tx?
-                                                            [db-name simulated?]
-                                                            [db-name])}
-                                         client-op-id
-                                         (assoc :client-op-id client-op-id
-                                                :client-op-hash client-op-hash
-                                                :client-op-response-kind response-kind)))
+                                 t
+                                 (case datom-type
+                                   :txs      :tx-data
+                                   :txs+info :tx-data+db-info
+                                   :txs-ack  :tx-data-ack
+                                   :load-datoms)
+                                 client-op-id
+                                 (when (and tx?
+                                            (not simulated?))
+                                   (cop/new-client-op-id))
+                                 client-op-hash
+                                 (when client-op-id
+                                   (cop/request-hash
+                                     (cop/tx-request-payload
+                                       t
+                                       db-name
+                                       datoms
+                                       simulated?)))
+                                 response-kind
+                                 (case t
+                                   :tx-data-ack
+                                   cop/tx-data-ack-response-kind
+
+                                   :tx-data+db-info
+                                   cop/tx-data+db-info-response-kind
+
+                                   :tx-data
+                                   cop/tx-data-response-kind
+
+                                   nil)
+                                 req
+                                 (if
+                                   (<
+                                     (count datoms)
+                                     ^long
+                                     c/+wire-datom-batch-size+)
+                                   (cond->
+                                     {:type t
+                                      :mode :request
+                                      :writing? writing?
+                                      :args
+                                      (if tx?
+                                        [db-name datoms simulated?]
+                                        [db-name datoms])}
+                                     client-op-id
+                                     (assoc
+                                       :client-op-id   client-op-id
+                                       :client-op-hash client-op-hash
+                                       :client-op-response-kind
+                                       response-kind))
+                                   (cond->
+                                     {:type t
+                                      :mode :copy-in
+                                      :writing? writing?
+                                      :args
+                                      (if tx?
+                                        [db-name simulated?]
+                                        [db-name])}
+                                     client-op-id
+                                     (assoc
+                                       :client-op-id   client-op-id
+                                       :client-op-hash client-op-hash
+                                       :client-op-response-kind
+                                       response-kind)))
                                  request-fn
                                  (fn [retry-client req]
                                    (send-fn retry-client req datoms))
@@ -341,21 +376,26 @@
                                  (try
                                    (request-fn client req)
                                    (catch Exception e
-                                     (or (and client-op-id
-                                              (retry-ha-transport-failure
-                                               client
-                                               req
-                                               request-fn
-                                               (cached-ha-member-endpoints ha-source)
-                                               e))
-                                         (throw e))))
+                                     (or
+                                       (and
+                                         client-op-id
+                                         (retry-ha-transport-failure
+                                           client
+                                           req
+                                           request-fn
+                                           (cached-ha-member-endpoints
+                                             ha-source)
+                                           e))
+                                       (throw e))))
                                  {:keys [type message result err-data]}
                                  response]
                              (if (= type :error-response)
                                (if (:resized err-data)
                                  (raise message err-data)
-                                 (cl/retry-ha-write-request client req message err-data request-fn))
-                               (if tx? (cl/decode-tx-response response) result)))))))
+                                 (cl/retry-ha-write-request
+                                   client req message err-data request-fn))
+                               (if tx? (cl/decode-tx-response response)
+                                 result)))))))
 
 
 
@@ -414,7 +454,8 @@
   [db-info opts]
   (let [sampling-opts (select-keys opts [:ha-mode :background-sampling?])]
     (cond-> db-info
-      (and (map? db-info) (seq sampling-opts))
+      (and (map? db-info)
+           (seq sampling-opts))
       (update :opts #(merge (or % {}) sampling-opts)))))
 
 (defn- datalog-request
@@ -439,7 +480,8 @@
         wire-op   (or (:op opts) (keyword (name mname)))
         freeze    (:serialize opts)
         frozen    (some-> freeze (as-> f (symbol (str "frozen-" (name f)))))
-        wire-args (mapv #(if (and frozen (= % freeze)) frozen %) (rest args))
+        wire-args (mapv #(if (and frozen
+                                  (= % freeze)) frozen %) (rest args))
         call      (concat request
                           [wire-op (into ['db-name] wire-args) 'writing?])
         call      (if (:chatty opts)
@@ -505,11 +547,13 @@
 ;; The DB result cache has a separate lifetime and freshness policy.
 (defn- fresh-metadata?
   ([state]
-   (and (:db-info state) (fresh-metadata? state :checked-at)))
+   (and (:db-info state)
+        (fresh-metadata? state :checked-at)))
   ([state checked-at-key]
    (let [interval-ms (long c/*remote-db-last-modified-check-interval-ms*)
-         checked-at (get state checked-at-key)]
-     (and checked-at (pos? interval-ms)
+         checked-at  (get state checked-at-key)]
+     (and checked-at
+          (pos? interval-ms)
           (< (quot (- (System/nanoTime) (long checked-at)) 1000000)
              interval-ms)))))
 
@@ -520,7 +564,8 @@
 
 (defn- with-db-info
   [state info]
-  (let [checked-at (System/nanoTime)
+  (let [checked-at
+        (System/nanoTime)
         changed? (if (contains? info :schema-revision)
                    (not= (:schema-revision state) (:schema-revision info))
                    ;; Older servers do not send a schema revision.
@@ -529,7 +574,8 @@
     (cond-> (assoc state :db-info (merge (select-keys state [:opts])
                                         (dissoc info :schema))
                    :checked-at checked-at)
-      (contains? info :opts) (assoc :opts (:opts info) :opts-checked-at checked-at)
+      (contains? info :opts) (assoc :opts (:opts info) :opts-checked-at
+                                    checked-at)
       changed? (dissoc :schema :rschema :schema-revision))))
 
 (defn- new-metadata-cache
@@ -543,9 +589,10 @@
   (dissoc state :schema :rschema :schema-revision :db-info :checked-at))
 
 (defn- read-metadata!
-  "Run the RPC independently. A changed cache rejects this response's publication."
+  "Run the RPC independently. A changed cache rejects this response's
+  publication."
   [cache state execute publish]
-  (let [value (execute)
+  (let [value      (execute)
         next-state (assoc (publish state value) ::generation (Object.))]
     (compare-and-set! cache state next-state)
     {:value value :state next-state}))
@@ -575,9 +622,11 @@
   (let [state @cache
         ;; Direct metadata consumers such as entid do not call db?. Validate
         ;; before reuse, keeping staged metadata on its transaction-local view.
-        state (if (and (not writing?) (:schema state)
+        state (if (and (not writing?)
+                       (:schema state)
                        (not (fresh-metadata? state)))
-                (:state (read-db-info! cache state read-floor-tx client db-name false))
+                (:state (read-db-info! cache state read-floor-tx client db-name
+                                       false))
                 state)]
     (if (:schema state)
       state
@@ -591,9 +640,9 @@
    (metadata-write! cache execute nil false))
   ([cache execute publish discard-opts?]
    (let [generation (Object.)
-         _ (swap! cache assoc ::generation generation)
+         _          (swap! cache assoc ::generation generation)
          completed? (volatile! false)
-         result (volatile! nil)]
+         result     (volatile! nil)]
      (try
        (let [value (execute)]
          (vreset! result value)
@@ -602,8 +651,10 @@
        (finally
          (swap! cache
                 (fn [state]
-                  (let [state (if (and @completed? publish
-                                       (identical? generation (::generation state)))
+                  (let [state (if (and @completed?
+                                       publish
+                                       (identical? generation
+                                                   (::generation state)))
                                 (publish state @result)
                                 (without-metadata state))]
                     (cond-> (assoc state ::generation (Object.))
@@ -616,30 +667,42 @@
                     nil (#{:assoc-opt :assoc-opts} call)))
 
 (defn- prepared-write-request
-  [client db-name ^datalevin.prepared.Request request input tx-meta writing? db-info]
-  (let [args (assoc (.-args request) 2 {:input input :tx-meta tx-meta})
+  [client db-name ^datalevin.prepared.Request request input tx-meta writing?
+   db-info]
+  (let [args      (assoc (.-args request) 2 {:input input :tx-meta tx-meta})
         normalize #(if (contains? % :tx-data) % (cl/decode-tx-response %))]
-    (cl/call-with-request client {:type :tx-data-prepared :args args :writing? writing?}
+    (cl/call-with-request client {:type :tx-data-prepared :args args
+                                  :writing? writing?}
       (fn []
-        (let [req (with-meta {:type :tx-data-prepared :args args :writing? writing?
-                              :client-op-id (cop/new-client-op-id)
-                              :client-op-hash (cop/request-hash
-                                                [:tx-data-prepared db-name
-                                                 (force (::txwire/definition-hash (.-metadata request))) input tx-meta])
-                              :client-op-response-kind cop/tx-data+db-info-response-kind}
-                             (.-metadata request))
+        (let [req  (with-meta {:type :tx-data-prepared :args args
+                               :writing? writing?
+                               :client-op-id (cop/new-client-op-id)
+                               :client-op-hash (cop/request-hash
+                                                 [:tx-data-prepared db-name
+                                                  (force
+                                                    (::txwire/definition-hash
+                                                      (.-metadata request)))
+                                                  input tx-meta])
+                               :client-op-response-kind
+                                 cop/tx-data+db-info-response-kind}
+                              (.-metadata request))
               send (fn [client req] (cl/request client req))
-              response (try (send client req)
-                            (catch Exception e
-                              (or (retry-ha-transport-failure client req send (cached-ha-member-endpoints db-info) e)
-                                  (throw e))))]
+              response
+              (try (send client req)
+                   (catch Exception e
+                     (or (retry-ha-transport-failure
+                           client req send
+                           (cached-ha-member-endpoints db-info) e)
+                         (throw e))))]
           (if (= :error-response (:type response))
             (let [data (:err-data response)]
               (cond
                 (= :prepared/unsupported (:error data))
-                (load-datoms* client db-name (txwire/materialize request input) :txs+info false writing? db-info)
+                (load-datoms* client db-name (txwire/materialize request input)
+                              :txs+info false writing? db-info)
                 (:resized data) (raise (:message response) data)
-                :else (cl/retry-ha-write-request client req (:message response) data send)))
+                :else (cl/retry-ha-write-request client req (:message response)
+                                                 data send)))
             (normalize response)))))))
 
 (deftype+ DatalogStore [^String uri
@@ -658,7 +721,8 @@
   (check-remote-read-open! [_]
     (when (cl/disconnected? client)
       (raise "This client is closed" {:error :client/closed
-                                      :termination-reason :client-disconnected}))
+                                      :termination-reason
+                                        :client-disconnected}))
     (when (.get closed?)
       (raise "Database is closed" {:type :lmdb/closed})))
 
@@ -673,7 +737,8 @@
          ;; Server-side codecs can be rebound without a storage transaction.
          ;; A custom value decoded into an immutable map is still not stable.
          (let [schema (:schema @metadata-cache)]
-           (and (some? schema) (not (cd/custom-schema? schema))))))
+           (and (some? schema)
+                (not (cd/custom-schema? schema))))))
 
   ICustomTypes
   (defremote-forward (metadata-request metadata-cache read-floor-tx client)
@@ -698,7 +763,8 @@
   IStore
   (opts [_]
     (let [state @metadata-cache
-          state (if (and (not writing?) (:opts state)
+          state (if (and (not writing?)
+                         (:opts state)
                          (not (fresh-metadata? state :opts-checked-at)))
                   (:state (read-db-info! metadata-cache state read-floor-tx
                                          client db-name false))
@@ -708,7 +774,8 @@
                                   #(datalog-request read-floor-tx client :opts
                                                     [db-name] writing?)
                                   #(assoc %1 :opts %2
-                                          :opts-checked-at (System/nanoTime)))))))
+                                          :opts-checked-at
+                                          (System/nanoTime)))))))
 
   (defremote-forward (metadata-request metadata-cache read-floor-tx client)
     (assoc-opt [_ k v])
@@ -740,13 +807,16 @@
     (max-tx [_]))
 
   (schema [_]
-    (:schema (schema-state metadata-cache read-floor-tx client db-name writing?)))
+    (:schema (schema-state metadata-cache read-floor-tx client db-name
+                           writing?)))
 
   (schema-snapshot [_]
-    (:value (read-schema! metadata-cache read-floor-tx client db-name writing?)))
+    (:value (read-schema! metadata-cache read-floor-tx client db-name
+                          writing?)))
 
   (rschema [_]
-    (:rschema (schema-state metadata-cache read-floor-tx client db-name writing?)))
+    (:rschema (schema-state metadata-cache read-floor-tx client db-name
+                            writing?)))
 
   (set-schema [this new-schema]
     (.set-schema this new-schema nil nil))
@@ -855,17 +925,22 @@
     (let [request (prepared/request (into [db-name] args))]
       (prepared/prepared-read
         (fn [id]
-          (when (.get closed?) (raise "Database is closed" {:type :lmdb/closed}))
-          (datalog-prepared-request read-floor-tx client operation request id writing?)))))
+          (when (.get closed?) (raise "Database is closed"
+                                      {:type :lmdb/closed}))
+          (datalog-prepared-request read-floor-tx client operation request id
+                                    writing?)))))
 
   IRemotePreparedWrite
   (tx-data-prepared [this request input tx-meta]
     (i/check-remote-read-open! this)
     (when-not (= db-name (first (.-args ^datalevin.prepared.Request request)))
-      (raise "Prepared write target is a different database" {:error :prepared/database-mismatch}))
+      (raise "Prepared write target is a different database"
+             {:error :prepared/database-mismatch}))
     (metadata-write! metadata-cache
-      #(let [result (prepared-write-request client db-name request input tx-meta writing? open-db-info)]
-         (update-read-floor-tx! read-floor-tx (get-in result [:db-info :max-tx])) result)
+      #(let [result (prepared-write-request client db-name request input tx-meta
+                                            writing? open-db-info)]
+         (update-read-floor-tx! read-floor-tx
+                                (get-in result [:db-info :max-tx])) result)
       #(with-db-info %1 (:db-info %2)) false))
 
   IRemoteDB
@@ -880,12 +955,17 @@
     (let [{:keys [state cached?]}
           (locking metadata-cache
             (let [opening @open-db-info
-                  opening? (and opening (not (get opening sampling-open-info?)))
-                  _ (when opening?
-                      (vreset! open-db-info (sampling-open-info opening)))
-                  state @metadata-cache
-                  cached? (or (and opening? (= (dissoc opening :schema) (:db-info state)))
-                              (and (not writing?) (fresh-metadata? state)))]
+                  opening?
+                  (and opening
+                       (not (get opening sampling-open-info?)))
+                  _       (when opening?
+                            (vreset! open-db-info (sampling-open-info opening)))
+                  state   @metadata-cache
+                  cached? (or (and opening?
+                                   (= (dissoc opening :schema)
+                                      (:db-info state)))
+                              (and (not writing?)
+                                   (fresh-metadata? state)))]
               {:state state :cached? cached?}))
           info (if cached? (:db-info state)
                    (:value (read-db-info! metadata-cache state read-floor-tx
@@ -894,9 +974,11 @@
       info))
 
   (tx-data [_ data simulated?]
-    (let [execute #(let [result (load-datoms* client db-name data :txs+info simulated?
+    (let [execute #(let [result (load-datoms* client db-name data :txs+info
+                                              simulated?
                                              writing? open-db-info)]
-                     (update-read-floor-tx! read-floor-tx (get-in result [:db-info :max-tx]))
+                     (update-read-floor-tx! read-floor-tx
+                                            (get-in result [:db-info :max-tx]))
                      result)]
       (if simulated?
         (execute)
@@ -905,9 +987,11 @@
 
   (tx-data-ack [_ data]
     (metadata-write! metadata-cache
-                     #(let [result (load-datoms* client db-name data :txs-ack false
+                     #(let [result (load-datoms* client db-name data :txs-ack
+                                                 false
                                                 writing? open-db-info)]
-                        (update-read-floor-tx! read-floor-tx (get-in result [:db-info :max-tx]))
+                        (update-read-floor-tx!
+                          read-floor-tx (get-in result [:db-info :max-tx]))
                         result)
                      #(with-db-info %1 (:db-info %2)) false))
 
@@ -931,11 +1015,13 @@
 
   (abort-transact [_]
     (metadata-write! metadata-cache
-                     #(abort-ha-transaction! tx-client :abort-transact db-name)))
+                     #(abort-ha-transaction! tx-client :abort-transact
+                                             db-name)))
 
   (close-transact [_]
     (let [result (metadata-write! metadata-cache
-                                  #(close-ha-transaction! tx-client :close-transact db-name))]
+                                  #(close-ha-transaction!
+                                    tx-client :close-transact db-name))]
       ;; Raw imports can commit before the opening counters are consumed.
       ;; The next DB view must fetch committed metadata and advance its floor.
       (vreset! open-db-info (sampling-open-info @open-db-info))
@@ -953,7 +1039,8 @@
   IAdmin
   (re-index [_ schema opts]
     (metadata-write! metadata-cache
-                     #(cl/normal-request client :datalog-re-index [db-name schema opts])
+                     #(cl/normal-request client :datalog-re-index
+                                         [db-name schema opts])
                      nil true)))
 
 (defn writing-db-info
@@ -1075,33 +1162,43 @@
 
 (defn- interval->k-range
   [{:keys [back? lower upper]}]
-  (let [base (cond
-               (and (nil? lower) (nil? upper))
-               :all
+  (let [base       (cond
+                     (and (nil? lower)
+                          (nil? upper))
+                     :all
 
-               (and lower (nil? upper))
-               (if (:incl? lower) :at-least :greater-than)
+                     (and lower
+                          (nil? upper))
+                     (if (:incl? lower) :at-least :greater-than)
 
-               (and (nil? lower) upper)
-               (if (:incl? upper) :at-most :less-than)
+                     (and (nil? lower)
+                          upper)
+                     (if (:incl? upper) :at-most :less-than)
 
-               (and lower upper)
-               (cond
-                 (and (:incl? lower) (:incl? upper))  :closed
-                 (and (:incl? lower) (not (:incl? upper))) :closed-open
-                 (and (not (:incl? lower)) (not (:incl? upper))) :open
-                 :else :open-closed))
+                     (and lower
+                          upper)
+                     (cond
+                       (and (:incl? lower)
+                            (:incl? upper))  :closed
+                       (and (:incl? lower)
+                            (not (:incl? upper))) :closed-open
+                       (and (not (:incl? lower))
+                            (not (:incl? upper))) :open
+                       :else :open-closed))
         range-type (if back?
                      (keyword (str (name base) "-back"))
                      base)]
     (cond
-      (and (nil? lower) (nil? upper))
+      (and (nil? lower)
+           (nil? upper))
       [range-type]
 
-      (and lower (nil? upper))
+      (and lower
+           (nil? upper))
       [range-type (:v lower)]
 
-      (and (nil? lower) upper)
+      (and (nil? lower)
+           upper)
       [range-type (:v upper)]
 
       back?
@@ -1114,8 +1211,10 @@
   [k-range next-key]
   (let [{:keys [back?] :as interval} (k-range->interval k-range)
         interval'                    (if back?
-                                       (assoc interval :upper {:v next-key :incl? true})
-                                       (assoc interval :lower {:v next-key :incl? true}))]
+                                       (assoc interval :upper
+                                              {:v next-key :incl? true})
+                                       (assoc interval :lower
+                                              {:v next-key :incl? true}))]
     (interval->k-range interval')))
 
 (defn- project-range-item
@@ -1148,7 +1247,8 @@
     (let [last-k (first (peek chunk))]
       (loop [i (dec (count chunk))
              n 0]
-        (if (and (>= i 0) (= last-k (first (nth chunk i))))
+        (if (and (>= i 0)
+                 (= last-k (first (nth chunk i))))
           (recur (dec i) (unchecked-inc n))
           n)))
     0))
@@ -1176,27 +1276,33 @@
                                  ;; Grow the bounded fetch and retry instead
                                  ;; of materializing the entire remaining range.
                                  (recur (unchecked-add request-n batch-size))
-                                 (let [tail    (subvec raw
-                                                       (int (unchecked-inc idx*)))
-                                       chunk   (if (> tail-count batch-size)
-                                                 (subvec tail 0 batch-size)
-                                                 tail)
-                                       prefix  (subvec raw 0
-                                                       (int (unchecked-add
-                                                              (unchecked-inc idx*)
-                                                              (count chunk))))
-                                       batch   (project-range-batch
-                                                 chunk ignore-key? v-type)
-                                       more?   (> tail-count batch-size)
-                                       next-k  (when more? (first (peek chunk)))]
+                                 (let [tail   (subvec raw
+                                                      (int
+                                                        (unchecked-inc idx*)))
+                                       chunk  (if (> tail-count batch-size)
+                                                (subvec tail 0 batch-size)
+                                                tail)
+                                       prefix (subvec raw 0
+                                                      (int (unchecked-add
+                                                             (unchecked-inc
+                                                               idx*)
+                                                             (count chunk))))
+                                       batch  (project-range-batch
+                                                chunk ignore-key? v-type)
+                                       more?  (> tail-count batch-size)
+                                       next-k (when more?
+                                                (first (peek chunk)))]
                                    {:batch      batch
                                     :next-state (when next-k
-                                                  {:k-range          (advance-k-range
-                                                                       k-range
-                                                                       next-k)
-                                                   :resume           (peek chunk)
-                                                   :resume-run-count (trailing-run-count
-                                                                       prefix)})})))
+                                                  {:k-range
+                                                     (advance-k-range
+                                                       k-range
+                                                       next-k)
+                                                   :resume
+                                                     (peek chunk)
+                                                   :resume-run-count
+                                                     (trailing-run-count
+                                                       prefix)})})))
                              (if (= raw-count request-n)
                                (recur (unchecked-add request-n batch-size))
                                {:batch [] :next-state nil}))
@@ -1212,8 +1318,9 @@
                                             {:k-range          (advance-k-range
                                                                  k-range next-k)
                                              :resume           (peek chunk)
-                                             :resume-run-count (trailing-run-count
-                                                                 chunk)})})))))
+                                             :resume-run-count
+                                               (trailing-run-count
+                                                 chunk)})})))))
         init-state {:k-range k-range :resume nil :resume-run-count 0}]
     (reify
       Seqable
@@ -1253,23 +1360,30 @@
                                              {:type :update-kv
                                               :writing? writing?
                                               :args args
-                                              :client-op-id (cop/new-client-op-id)
-                                              :client-op-hash (cop/request-hash [:update-kv args])
-                                              :client-op-response-kind cop/kv-result-response-kind}
+                                              :client-op-id
+                                                (cop/new-client-op-id)
+                                              :client-op-hash (cop/request-hash
+                                                                [:update-kv
+                                                                 args])
+                                              :client-op-response-kind
+                                                cop/kv-result-response-kind}
                                              metadata)
-                                request-fn (fn [client req] (cl/request client req))
+                                request-fn (fn [client req]
+                                             (cl/request client req))
                                 {:keys [type message result err-data]}
                                 (try
                                   (request-fn client req)
                                   (catch Exception e
                                     (or (retry-ha-transport-failure
                                          client req request-fn
-                                         (cached-ha-member-endpoints open-db-opts) e)
+                                         (cached-ha-member-endpoints
+                                           open-db-opts) e)
                                         (throw e))))]
                             (if (= type :error-response)
                               (if (:resized err-data)
                                 (raise message err-data)
-                                (cl/retry-ha-write-request client req message err-data request-fn))
+                                (cl/retry-ha-write-request client req message
+                                                           err-data request-fn))
                               result)))))
 
 
@@ -1290,25 +1404,31 @@
     (let [request (prepared/request (into [db-name] args))]
       (prepared/prepared-read
         (fn [key]
-          (when (.get closed?) (raise "Database is closed" {:type :lmdb/closed}))
+          (when (.get closed?) (raise "Database is closed"
+                                      {:type :lmdb/closed}))
           (cl/normal-prepared-request client operation request key writing?)))))
 
   IRemotePreparedUpdate
   (prepare-remote-update [_ dbi-name f k-type v-type args]
     (let [request (prepared/request
-                    [db-name dbi-name nil (b/serialize f) k-type v-type (vec args)])]
+                    [db-name dbi-name nil (b/serialize f) k-type v-type
+                     (vec args)])]
       (prepared/prepared-read
         (fn [key]
-          (when (.get closed?) (raise "Database is closed" {:type :lmdb/closed}))
+          (when (.get closed?) (raise "Database is closed"
+                                      {:type :lmdb/closed}))
           (update-kv-request client open-db-opts writing?
-                             (assoc (.-args ^datalevin.prepared.Request request) 2 key)
-                             (.-metadata ^datalevin.prepared.Request request))))))
+                             (assoc (.-args ^datalevin.prepared.Request request)
+                                    2 key)
+                             (.-metadata ^datalevin.prepared.Request
+                                         request))))))
 
   IRemoteKV
   (remote-kv? [_] true)
   (remote-update-kv [_ dbi-name k f k-type v-type args]
     (update-kv-request client open-db-opts writing?
-                       [db-name dbi-name k (b/serialize f) k-type v-type (vec args)]
+                       [db-name dbi-name k (b/serialize f) k-type v-type
+                        (vec args)]
                        nil))
   (remote-new-search-engine [this opts] (new-search-engine this opts))
   (remote-batch-get-values [this dbi-name ks k-type v-type ignore-key?]
@@ -1356,17 +1476,18 @@
   (copy [db dest] (.copy db dest false))
   (copy [_ dest compact?]
     (u/create-dirs dest)
-    (let [dir  (Paths/get dest (make-array String 0))
-          file (.resolve dir ^String c/data-file-name)
+    (let [dir   (Paths/get dest (make-array String 0))
+          file  (.resolve dir ^String c/data-file-name)
           stage (Files/createTempFile dir "data.mdb." ".incomplete"
                                       (make-array FileAttribute 0))]
       (try
         (let [response (cl/copy-to-file client db-name stage
                                         {:compact? compact? :writing? writing?
                                          :version-file nil})
-              version (file-copy/storage-version response)]
-          (Files/move stage file (into-array CopyOption
-                                            [StandardCopyOption/REPLACE_EXISTING]))
+              version  (file-copy/storage-version response)]
+          (Files/move stage file (into-array
+                                   CopyOption
+                                   [StandardCopyOption/REPLACE_EXISTING]))
           (spit (str dest u/+separator+ c/version-file-name) version)
           (:copy-meta response))
         (catch Exception e
@@ -1417,7 +1538,8 @@
   (transact-kv [this dbi-name txs k-type]
     (.transact-kv this dbi-name txs k-type :data))
   (transact-kv [_ dbi-name txs k-type v-type]
-    (cl/call-with-request client {:type :transact-kv :args [db-name] :writing? writing?}
+    (cl/call-with-request client {:type :transact-kv :args [db-name]
+                                  :writing? writing?}
      (fn []
     (let [txs            (l/expand-datom-kv-txs txs)
           client-op-id   (when writing? (cop/new-client-op-id))
@@ -1434,7 +1556,8 @@
                             :mode     :copy-in
                             :writing? writing?
                             ;; Keep arg positions aligned with :request mode.
-                            ;; Slot 2 is reserved for txs when they travel in-band.
+                            ;; Slot 2 is reserved for txs when they travel
+                            ;; in-band.
                             :args     [db-name dbi-name nil k-type v-type]})
           req            (cond-> base-req
                            client-op-id
@@ -1555,7 +1678,8 @@
         (let [[res]
               (cl/normal-request
                 client :batch-kv
-                [db-name [[:get-first-n dbi-name n k-range k-type v-type false]]]
+                [db-name [[:get-first-n dbi-name n k-range k-type v-type
+                           false]]]
                 writing?)]
           res))
       dbi-name k-range k-type v-type ignore-key? opts))
@@ -1719,10 +1843,13 @@
    (KVStore. uri db-name client client write-txn writing? open-db-opts
              owns-client? (AtomicBoolean. false)))
   ([uri db-name client write-txn writing? open-db-opts owns-client? closed?]
-   (KVStore. uri db-name client client write-txn writing? open-db-opts owns-client?
+   (KVStore. uri db-name client client write-txn writing? open-db-opts
+             owns-client?
              closed?))
-  ([uri db-name client tx-client write-txn writing? open-db-opts owns-client? closed?]
-   (KVStore. uri db-name client tx-client write-txn writing? open-db-opts owns-client?
+  ([uri db-name client tx-client write-txn writing? open-db-opts owns-client?
+    closed?]
+   (KVStore. uri db-name client tx-client write-txn writing? open-db-opts
+             owns-client?
              closed?)))
 
 (defn datalog-kv
@@ -1739,43 +1866,45 @@
   (when (or (.-writing? store) (.get ^AtomicBoolean (.-closed? store)))
     (raise "Subscribe through an open connection outside a transaction"
            {:error :notification/invalid-connection}))
-  (let [db-name (.-db-name store)
-        client (cl/new-client (.-uri store)
-                              (merge (cl/wire-client-options (.-client store))
-                                     {:pool-size 1 :time-out 5000}))
+  (let [db-name  (.-db-name store)
+        client   (cl/new-client (.-uri store)
+                                (merge (cl/wire-client-options (.-client store))
+                                       {:pool-size 1 :time-out 5000}))
         running? (AtomicBoolean. true)
-        notify! (fn [event]
-                  (when (.get running?)
-                    (try
-                      (callback event)
-                      (catch Exception e
-                        (log/warn e "Database notification callback failed"
-                                  {:db-name db-name})))))
-        close! #(try (cl/close-client client)
-                     (catch Exception e
-                       (log/debug e "Closing database subscription")))]
+        notify!  (fn [event]
+                   (when (.get running?)
+                     (try
+                       (callback event)
+                       (catch Exception e
+                         (log/warn e "Database notification callback failed"
+                                   {:db-name db-name})))))
+        close!   #(try (cl/close-client client)
+                       (catch Exception e
+                         (log/debug e "Closing database subscription")))]
     (try
       (let [initial (cl/normal-request client :db-changes [db-name nil 0])
-            thread (Thread.
-                    ^Runnable
-                    (fn []
-                      (try
-                        (loop [token (:token initial)]
-                          (when (.get running?)
-                            (let [result (cl/normal-request
-                                          client :db-changes [db-name token 1000])]
-                              (when (:changed? result)
-                                (notify! {:type :db-changed :db-name db-name}))
-                              (recur (:token result)))))
-                        (catch Exception e
-                          (notify! {:type :subscription-error :db-name db-name
-                                    :error e}))
-                        (finally
-                          (.set running? false)
-                          ;; Clear cancellation before sending the session cleanup.
-                          (Thread/interrupted)
-                          (close!))))
-                    (str "datalevin-db-listener-" db-name))]
+            thread  (Thread.
+                     ^Runnable
+                     (fn []
+                       (try
+                         (loop [token (:token initial)]
+                           (when (.get running?)
+                             (let [result (cl/normal-request
+                                           client :db-changes
+                                            [db-name token 1000])]
+                               (when (:changed? result)
+                                 (notify! {:type :db-changed :db-name db-name}))
+                               (recur (:token result)))))
+                         (catch Exception e
+                           (notify! {:type :subscription-error :db-name db-name
+                                     :error e}))
+                         (finally
+                           (.set running? false)
+                           ;; Clear cancellation before sending the session
+                           ;; cleanup.
+                           (Thread/interrupted)
+                           (close!))))
+                     (str "datalevin-db-listener-" db-name))]
         (.setDaemon thread true)
         (.start thread)
         (fn []

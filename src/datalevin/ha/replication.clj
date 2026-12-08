@@ -132,7 +132,7 @@
 
 (defn- with-store-runtime-bindings
   [f]
-  (binding [store/*ha-current-state-fn* *ha-current-state-fn*
+  (binding [store/*ha-current-state-fn*         *ha-current-state-fn*
             store/*ha-with-local-store-swap-fn* *ha-with-local-store-swap-fn*
             store/*ha-with-local-store-read-fn* *ha-with-local-store-read-fn*]
     (f)))
@@ -229,8 +229,8 @@
   Callable
   (call [_]
     (let [^objects values values
-          ^objects errors  errors
-          idx              (int index)]
+          ^objects errors errors
+          idx             (int index)]
       (try
         (aset values idx (f item))
         (Integer/valueOf idx)
@@ -252,8 +252,8 @@
 (defn ^:redef fetch-leader-watermark-lsn
   [db-name m lease]
   (let [leader-endpoint (:leader-endpoint lease)
-        result (safe-fetch-ha-endpoint-watermark-lsn
-                db-name m leader-endpoint)]
+        result          (safe-fetch-ha-endpoint-watermark-lsn
+                         db-name m leader-endpoint)]
     (normalize-leader-watermark-result lease result)))
 
 (defn ^:redef ha-member-watermarks
@@ -282,13 +282,13 @@
 
 (defn- next-ha-follower-sync-backoff-ms
   [m]
-  (let [renew-ms (long-max2 100
-                            (or (:ha-lease-renew-ms m)
-                                c/*ha-lease-renew-ms*))
-        base-ms (long-max2 250 (quot renew-ms 2))
-        prev-ms (long (or (:ha-follower-sync-backoff-ms m) 0))
-        max-ms (long-max2 ha-follower-max-sync-backoff-ms
-                          (unchecked-multiply (long 6) renew-ms))
+  (let [renew-ms  (long-max2 100
+                             (or (:ha-lease-renew-ms m)
+                                 c/*ha-lease-renew-ms*))
+        base-ms   (long-max2 250 (quot renew-ms 2))
+        prev-ms   (long (or (:ha-follower-sync-backoff-ms m) 0))
+        max-ms    (long-max2 ha-follower-max-sync-backoff-ms
+                             (unchecked-multiply (long 6) renew-ms))
         candidate (if (pos? prev-ms)
                     (unchecked-multiply (long 2) prev-ms)
                     base-ms)]
@@ -309,7 +309,8 @@
 (defn- ha-source-advertised-last-applied-lsn
   ([db-name m lease source-endpoint]
    (ha-source-advertised-last-applied-lsn
-     db-name m lease source-endpoint (fetch-leader-watermark-lsn db-name m lease)))
+     db-name m lease source-endpoint (fetch-leader-watermark-lsn
+                                       db-name m lease)))
   ([db-name m lease source-endpoint leader-watermark]
    (ha-source-advertised-last-applied-lsn
      db-name m lease source-endpoint leader-watermark nil))
@@ -327,7 +328,8 @@
 
 (defn ^:redef fetch-ha-leader-txlog-batch
   [db-name m leader-endpoint from-lsn upto-lsn]
-  (remote/fetch-ha-leader-txlog-batch db-name m leader-endpoint from-lsn upto-lsn))
+  (remote/fetch-ha-leader-txlog-batch db-name m leader-endpoint from-lsn
+                                      upto-lsn))
 
 (def ^:private source-operations
   {:parallel-mapv           ha-parallel-mapv
@@ -383,11 +385,11 @@
 (defn ^:redef fetch-ha-endpoint-snapshot-copy!
   [db-name m endpoint dest-dir]
   (if-let [uri (remote/ha-endpoint-uri db-name endpoint m)]
-    (let [timeout-ms (long (max 1000
-                                (min 60000
-                                     (* 4
-                                        (long (or (:ha-lease-renew-ms m)
-                                                  c/*ha-lease-renew-ms*))))))
+    (let [timeout-ms   (long (max 1000
+                                  (min 60000
+                                       (* 4
+                                          (long (or (:ha-lease-renew-ms m)
+                                                    c/*ha-lease-renew-ms*))))))
           remote-store (open-ha-snapshot-remote-store!
                         uri
                         (ha-snapshot-remote-open-opts timeout-ms))]
@@ -402,7 +404,9 @@
                             :pin-id pin-id}]
                   (if (remote/transport-failure? e)
                     (log/debug
-                      "Best-effort HA snapshot-copy backup pin cleanup skipped because the source endpoint is unavailable"
+                      (clojure.core/str
+                        "Best-effort HA snapshot-copy backup pin cleanup "
+                        "skipped because the source endpoint is unavailable")
                       (assoc data :message (ex-message e)))
                     (log/debug
                       e
@@ -435,41 +439,42 @@
       (raise "HA follower is missing leader endpoint for txlog sync"
              {:error :ha/follower-missing-leader-endpoint
               :lease lease}))
-    (let [upto-lsn (long (+ (long next-lsn)
-                            (dec requested-batch-records)))
+    (let [upto-lsn    (long (+ (long next-lsn)
+                               (dec requested-batch-records)))
           {:keys [records last-record-term source-endpoint source-order
                   source-order-dynamic?
                   source-last-applied-lsn-known?
                   source-last-applied-lsn]}
           (fetch-records db-name m lease next-lsn upto-lsn)
 
-          _ (replay/ha-replay-debug! (replay/ha-replay-debug-enabled?)
-              :sync-ha-follower-batch-fetch
-              {:ha-node-id            (:ha-node-id m)
-               :ha-local-endpoint     (:ha-local-endpoint m)
-               :leader-endpoint       leader-endpoint
-               :next-lsn              (long next-lsn)
-               :upto-lsn              upto-lsn
-               :record-count          (count records)
-               :record-lsns           (mapv (comp long :lsn) records)
-               :source-endpoint       source-endpoint
-               :source-order          source-order
-               :source-order-dynamic? source-order-dynamic?
-               :source-last-applied-lsn-known?
-               source-last-applied-lsn-known?
-               :source-last-applied-lsn
-               (some-> source-last-applied-lsn long)})
+          _           (replay/ha-replay-debug! (replay/ha-replay-debug-enabled?)
+                        :sync-ha-follower-batch-fetch
+                        {:ha-node-id            (:ha-node-id m)
+                         :ha-local-endpoint     (:ha-local-endpoint m)
+                         :leader-endpoint       leader-endpoint
+                         :next-lsn              (long next-lsn)
+                         :upto-lsn              upto-lsn
+                         :record-count          (count records)
+                         :record-lsns           (mapv (comp long :lsn) records)
+                         :source-endpoint       source-endpoint
+                         :source-order          source-order
+                         :source-order-dynamic? source-order-dynamic?
+                         :source-last-applied-lsn-known?
+                         source-last-applied-lsn-known?
+                         :source-last-applied-lsn
+                         (some-> source-last-applied-lsn long)})
 
-          next-m (if-let [apply-record! *ha-follower-apply-record-fn*]
-                   (reduce apply-record! m records)
-                   (apply-ha-follower-txlog-records! m records))
+          next-m      (if-let [apply-record! *ha-follower-apply-record-fn*]
+                        (reduce apply-record! m records)
+                        (apply-ha-follower-txlog-records! m records))
 
-          _ (when (and (seq records)
-                       (instance? IStore (:store next-m)))
-              ;; Follower replay writes raw KV rows and bypasses the normal
-              ;; datalog transaction path, so clear any cached query misses
-              ;; before publishing a refreshed dt-db view.
-              (db/refresh-cache (:store next-m)))
+          _
+          (when (and (seq records)
+                     (instance? IStore (:store next-m)))
+            ;; Follower replay writes raw KV rows and bypasses the normal
+            ;; datalog transaction path, so clear any cached query misses
+            ;; before publishing a refreshed dt-db view.
+            (db/refresh-cache (:store next-m)))
 
           last-record-lsn
           (when-let [record (peek records)]
@@ -497,11 +502,12 @@
                        (long-max2
                          bootstrap-floor-lsn
                          (long (read-ha-local-last-applied-lsn next-m))))))
-          applied-lsn           (long (or last-record-lsn
-                                          current-local-floor-lsn))
+          applied-lsn (long (or last-record-lsn
+                                current-local-floor-lsn))
           next-fetch-lsn
           (unchecked-inc applied-lsn)
-          batch-estimated-bytes (batch/estimate-batch-bytes records)
+          batch-estimated-bytes
+          (batch/estimate-batch-bytes records)
           next-m
           (if (seq records)
             (maybe-persist-ha-follower-local-applied-lsn
@@ -631,11 +637,13 @@
   (when (= :follower (:ha-role m))
     (let [lease (:ha-authority-lease m)
           owner (:leader-node-id lease)]
-      (when (and (some? owner) (not= owner (:ha-node-id m)))
+      (when (and (some? owner)
+                 (not= owner (:ha-node-id m)))
         lease))))
 
 (defn ^:redef sync-ha-follower-state
-  "Sync from the remote leader. With nil now-ms, sample time once a source exists."
+  "Sync from the remote leader. With nil now-ms, sample time once a source
+  exists."
   [db-name m now-ms]
   (if-let [lease (remote-leader-lease m)]
     (let [now-ms (or now-ms (hu/ha-now-ms))]
@@ -708,7 +716,9 @@
                         (let [bootstrap-state (:state bootstrap)
                               details
                               {:message
-                               "Follower txlog gap unresolved and snapshot bootstrap failed"
+                               (clojure.core/str
+                                 "Follower txlog gap unresolved and "
+                                 "snapshot bootstrap failed")
                                :data
                                {:error
                                 :ha/follower-snapshot-bootstrap-failed
@@ -728,7 +738,8 @@
                                       :data            (ex-data e)
                                       :leader-endpoint leader-endpoint
                                       :source-order
-                                      (source/ha-follower-source-endpoints error-state
+                                      (source/ha-follower-source-endpoints
+                                        error-state
                                                                     lease)}
                           backoff-ms (next-ha-follower-sync-backoff-ms
                                        error-state)]

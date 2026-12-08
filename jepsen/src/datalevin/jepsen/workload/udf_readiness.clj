@@ -110,12 +110,13 @@
             (recur snapshot))
 
           :else
-          (throw (ex-info "Timed out waiting for UDF-readiness counter convergence"
-                          {:logical-nodes logical-nodes
-                           :timeout-ms timeout-ms
-                           :expected-value (long expected-value)
-                           :snapshot snapshot
-                           :previous-snapshot last-snapshot})))))))
+          (throw
+            (ex-info "Timed out waiting for UDF-readiness counter convergence"
+                     {:logical-nodes logical-nodes
+                      :timeout-ms timeout-ms
+                      :expected-value (long expected-value)
+                      :snapshot snapshot
+                      :previous-snapshot last-snapshot})))))))
 
 (defn- wait-for-initial-counter!
   [test]
@@ -220,43 +221,43 @@
   [test]
   (let [registry (registry-for-db-name (:db-name test))]
     (ensure-udf-installed! test)
-  (let [cluster-id      (:datalevin/cluster-id test)
-        live-nodes      (-> (local/cluster-state cluster-id)
-                            :live-nodes
-                            sort
-                            vec)
-        leader-before   (:leader (local/wait-for-single-leader!
-                                  cluster-id
-                                  converge-timeout-ms))
-        _               (wait-for-counter-values-on-nodes!
-                         test
-                         live-nodes
-                         initial-value
-                         converge-timeout-ms)
-        failed-error    (try
-                          (invoke-tx-fn! test)
-                          (throw (ex-info
-                                  "UDF-readiness write unexpectedly succeeded"
-                                  {:cluster-id cluster-id
-                                   :leader-before leader-before}))
-                          (catch Throwable e
-                            (normalize-error-data e)))
-        _               (udf/register! registry descriptor counter-tx-fn)
-        _               (invoke-tx-fn-with-retry! test converge-timeout-ms)
-        leader-after    (:leader (local/wait-for-single-leader!
-                                  cluster-id
-                                  converge-timeout-ms))
-        target-lsn      (local/effective-local-lsn cluster-id leader-after)
-        _               (local/wait-for-nodes-at-least-lsn!
-                         cluster-id
-                         live-nodes
-                         target-lsn
-                         converge-timeout-ms)
-        nodes           (wait-for-counter-values-on-nodes!
-                         test
-                         live-nodes
-                         expected-value
-                         converge-timeout-ms)]
+  (let [cluster-id    (:datalevin/cluster-id test)
+        live-nodes    (-> (local/cluster-state cluster-id)
+                          :live-nodes
+                          sort
+                          vec)
+        leader-before (:leader (local/wait-for-single-leader!
+                                cluster-id
+                                converge-timeout-ms))
+        _             (wait-for-counter-values-on-nodes!
+                       test
+                       live-nodes
+                       initial-value
+                       converge-timeout-ms)
+        failed-error  (try
+                        (invoke-tx-fn! test)
+                        (throw (ex-info
+                                "UDF-readiness write unexpectedly succeeded"
+                                {:cluster-id cluster-id
+                                 :leader-before leader-before}))
+                        (catch Throwable e
+                          (normalize-error-data e)))
+        _             (udf/register! registry descriptor counter-tx-fn)
+        _             (invoke-tx-fn-with-retry! test converge-timeout-ms)
+        leader-after  (:leader (local/wait-for-single-leader!
+                                cluster-id
+                                converge-timeout-ms))
+        target-lsn    (local/effective-local-lsn cluster-id leader-after)
+        _             (local/wait-for-nodes-at-least-lsn!
+                       cluster-id
+                       live-nodes
+                       target-lsn
+                       converge-timeout-ms)
+        nodes         (wait-for-counter-values-on-nodes!
+                       test
+                       live-nodes
+                       expected-value
+                       converge-timeout-ms)]
     {:leader-before leader-before
      :leader-after leader-after
      :live-nodes live-nodes
@@ -292,13 +293,13 @@
   []
   (reify checker/Checker
     (check [_ _test history _opts]
-      (let [oks (->> history
-                     (filter (fn [{:keys [type f value]}]
-                               (and (= :ok type)
-                                    (= :exercise f)
-                                    (map? value))))
-                     (map :value)
-                     vec)
+      (let [oks      (->> history
+                          (filter (fn [{:keys [type f value]}]
+                                    (and (= :ok type)
+                                         (= :exercise f)
+                                         (map? value))))
+                          (map :value)
+                          vec)
             failures (->> history
                           (filter (fn [{:keys [type f]}]
                                     (and (= :exercise f)

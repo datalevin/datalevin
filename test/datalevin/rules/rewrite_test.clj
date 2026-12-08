@@ -1,7 +1,8 @@
 (ns datalevin.rules.rewrite-test
-  (:require [clojure.test :refer [deftest is]]
-            [datalevin.core :as d]
-            [datalevin.rules :as rules]))
+  (:require
+   [clojure.test :refer [deftest is]]
+   [datalevin.core :as d]
+   [datalevin.rules :as rules]))
 
 (deftest expansion-reuses-call-local-stratification-state
   (doseq [[program where]
@@ -12,9 +13,9 @@
            ['[[(reach ?x ?y) [?x :edge ?y]]
               [(reach ?x ?y) [?x :edge ?z] (reach ?z ?y)]]
             '[(reach ?x ?y)]]]]
-    (let [grouped (rules/parse-rules program)
-          deps (rules/dependency-graph grouped)
-          strata (rules/dependency-sccs deps)
+    (let [grouped   (rules/parse-rules program)
+          deps      (rules/dependency-graph grouped)
+          strata    (rules/dependency-sccs deps)
           rewritten (rules/rewrite {:rules grouped :rules-deps deps
                                     :parsed-q {:qorig-where where}})]
       (is (identical? deps (:rules-deps rewritten)))
@@ -23,8 +24,9 @@
 
 (deftest expansion-builds-missing-dependency-state
   (let [grouped (rules/parse-rules '[[(shift [?x] ?y) [(inc ?x) ?y]]])
-        where '[(shift 1 ?y)]
-        rewritten (rules/rewrite {:rules grouped :parsed-q {:qorig-where where}})]
+        where   '[(shift 1 ?y)]
+        rewritten
+        (rules/rewrite {:rules grouped :parsed-q {:qorig-where where}})]
     (is (= {'shift #{}} (:rules-deps rewritten)))
     (is (= #{#{'shift}} (set (rules/dependency-sccs (:rules-deps rewritten)))))
     (is (= where (get-in rewritten [:parsed-q :qorig-where])))))

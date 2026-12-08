@@ -98,11 +98,13 @@
   ^long [^ByteBuffer buffer]
   ;; Read the bounded uint32 varint ourselves: the codec's array helper would
   ;; require copying the borrowed payload before its expansion is reserved.
-  (loop [shift 0, size 0]
+  (loop [shift 0,
+         size  0]
     (when-not (.hasRemaining buffer)
       (fail! :query-source/invalid :native-value))
     (let [b (bit-and 0xff (.get buffer))]
-      (when (and (= shift 28) (> b 7))
+      (when (and (= shift 28)
+                 (> b 7))
         (fail! :query-source/invalid :native-value))
       (let [size (bit-or size (bit-shift-left (bit-and b 0x7f) shift))]
         (if (zero? (bit-and b 0x80)) size
@@ -175,7 +177,8 @@
           (loop [offset 0]
             (source/check-active! control)
             (if (= offset (alength output))
-              (when-not (and (= -1 (.read xz)) (zero? (.available in)))
+              (when-not (and (= -1 (.read xz))
+                             (zero? (.available in)))
                 (fail! :query-source/invalid :native-value))
               (let [n (.read xz
                              output (int offset)
@@ -225,8 +228,10 @@
         (fail! :query-source/invalid :native-value))
       (let [token (source/reserve!
                     control
-                    ;; Zstd tables/literal scratch and XZ filter/metadata objects
-                    ;; fit in 256 KiB. XZ's variable arrays are charged separately.
+                    ;; Zstd tables/literal scratch and XZ filter/metadata
+                    ;; objects
+                    ;; fit in 256 KiB. XZ's variable arrays are charged
+                    ;; separately.
                     {:retained-bytes
                      (+ 4096 (if (#{:zstd :lzma2} codec) 262144 0)
                         (.remaining ^ByteBuffer (:buffer envelope))

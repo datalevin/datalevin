@@ -156,7 +156,8 @@
 (defn- handle-list-user-roles
   [args context]
   (dc/list-user-roles (resolve-client context (get args "client"))
-                      (request/require-string (get args "username") "username")))
+                      (request/require-string (get args "username")
+                                              "username")))
 
 (defn- handle-grant-permission
   [args context]
@@ -184,7 +185,8 @@
 (defn- handle-list-user-permissions
   [args context]
   (dc/list-user-permissions (resolve-client context (get args "client"))
-                            (request/require-string (get args "username") "username")))
+                            (request/require-string (get args "username")
+                                                    "username")))
 
 (defn- handle-query-system
   [args context]
@@ -200,7 +202,8 @@
 (defn- handle-disconnect-client
   [args context]
   (dc/disconnect-client (resolve-client context (get args "client"))
-                        (request/require-uuid (get args "client-id") "client-id"))
+                        (request/require-uuid (get args "client-id")
+                                              "client-id"))
   true)
 
 (def ops

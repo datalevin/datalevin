@@ -138,7 +138,7 @@
 (defn txlog-record-lsn
   [record]
   (let [payload (txlog-record-payload-header record)
-        lsn (long (or (:lsn payload) 0))]
+        lsn     (long (or (:lsn payload) 0))]
     (when-not (pos? lsn)
       (raise "Txn-log payload missing valid positive LSN"
              {:type :txlog/corrupt
@@ -221,7 +221,8 @@
                (.add acc entry)
                ;; Keep one successor for sequence validation, but do not
                ;; read the rest of the segment just to index a small page.
-               (when (and (some? upto) (> (long (:lsn entry)) (long upto)))
+               (when (and (some? upto)
+                          (> (long (:lsn entry)) (long upto)))
                  (reduced nil))))})]
     {:records    (vec acc)
      :scan-bytes (if (:stopped? scan) (:valid-end scan) scan-bytes)
@@ -264,24 +265,27 @@
   [entry path file-bytes modified-ms active-segment? active-offset]
   (and entry
        (= path (:path entry))
-       (if (and active-segment? (some? active-offset))
+       (if (and active-segment?
+                (some? active-offset))
          (= (long (min (long file-bytes)
                        (long active-offset)))
             (long (or (:scan-bytes entry) -1)))
-         (and ;; Active-segment scans can race a stale runtime offset and cache a
+         (and
+           ;; Active-segment scans can race a stale runtime offset and cache a
               ;; partial record set for bytes that are already visible on disk.
               ;; Once that segment closes, do not trust the cached entry unless
               ;; it covered the full file at cache time.
-          (= (long (or (:scan-bytes entry)
-                       (:file-bytes entry)
-                       -1))
-             (long (:file-bytes entry)))
-          (= file-bytes (long (:file-bytes entry)))
-          (= modified-ms (long (:modified-ms entry)))))))
+           (= (long (or (:scan-bytes entry)
+                        (:file-bytes entry)
+                        -1))
+              (long (:file-bytes entry)))
+           (= file-bytes (long (:file-bytes entry)))
+           (= modified-ms (long (:modified-ms entry)))))))
 
 (defn- txlog-segment-cache-extendable?
   [entry path file-bytes modified-ms active-segment? active-offset]
-  (let [active?          (and active-segment? (some? active-offset))
+  (let [active?          (and active-segment?
+                              (some? active-offset))
         target-scan-bytes
         (if active?
           (long (min (long file-bytes) (long active-offset)))
@@ -362,7 +366,8 @@
        (if (or (txlog-segment-cache-valid?
                  cached path file-bytes modified-ms active-segment?
                  active-segment-offset)
-               (and extendable? (some? upto)
+               (and extendable?
+                    (some? upto)
                     (some? (:min-lsn cached))
                     (> (long (:lsn (peek (:records cached)))) (long upto))))
          cached
@@ -427,12 +432,14 @@
         start   (long (if include-predecessor?
                         (if (pos? ^long start0) (dec ^long start0) 0)
                         start0))
-        end0    (long (if (and (some? upto) (< (long upto) Long/MAX_VALUE))
+        end0    (long (if (and (some? upto)
+                               (< (long upto) Long/MAX_VALUE))
                         (txlog-record-lower-bound-index
                           records
                           (txlog-safe-inc-lsn upto))
                         n))
-        end     (long (if (and include-successor? (some? upto))
+        end     (long (if (and include-successor?
+                               (some? upto))
                         (min ^long n (inc ^long end0))
                         end0))
         end     (long (if (< ^long end ^long start) start end))]
@@ -462,11 +469,13 @@
                 (if lsn
                   [index lsn]
                   (recur (inc index)))))))
-        end    (loop [lo (long 0) hi (long n)]
+        end    (loop [lo (long 0)
+                      hi (long n)]
                  (if (< lo hi)
                    (let [mid         (quot (+ lo hi) 2)
                          [index lsn] (next-start mid)]
-                     (if (and lsn (<= (long lsn) (long upto)))
+                     (if (and lsn
+                              (<= (long lsn) (long upto)))
                        (recur (inc (long index)) hi)
                        (recur lo mid)))
                    lo))]
@@ -483,23 +492,24 @@
       (if-let [segment (first remaining)]
         (let [{:keys [records]}
               (txlog-segment-records-entry state segment cache-v upto)
-              records' (if (and (seq records)
-                                (some? earliest-collected-lsn))
-                         ;; Segment rollover and snapshot fallback can retain an
-                         ;; overlapping boundary record in both the older and
-                         ;; newer segment. Keep the newer copy and trim the
-                         ;; older prefix so sequence validation still catches
-                         ;; real gaps without failing on duplicate boundaries.
-                         (subvec records 0 (txlog-record-lower-bound-index
-                                             records earliest-collected-lsn))
-                         records)
-              earliest' (or (some-> records' first :lsn long)
-                            earliest-collected-lsn)
-              terminal? (and (some? earliest')
-                             (<= ^long earliest' from))
-              records'' (if trim-terminal?
-                          (txlog-record-window records' from upto true true)
-                          records')
+              records'
+              (if (and (seq records)
+                       (some? earliest-collected-lsn))
+                ;; Segment rollover and snapshot fallback can retain an
+                ;; overlapping boundary record in both the older and
+                ;; newer segment. Keep the newer copy and trim the
+                ;; older prefix so sequence validation still catches
+                ;; real gaps without failing on duplicate boundaries.
+                (subvec records 0 (txlog-record-lower-bound-index
+                                    records earliest-collected-lsn))
+                records)
+              earliest'  (or (some-> records' first :lsn long)
+                             earliest-collected-lsn)
+              terminal?  (and (some? earliest')
+                              (<= ^long earliest' from))
+              records''  (if trim-terminal?
+                           (txlog-record-window records' from upto true true)
+                           records')
               collected' (if (seq records')
                            (cons records'' collected)
                            collected)]
@@ -515,7 +525,8 @@
     (when-let [record (first records)]
       (let [lsn (:lsn record)]
         (when (or (not (pos? ^long lsn))
-                  (and prev (not= lsn (inc ^long prev))))
+                  (and prev
+                       (not= lsn (inc ^long prev))))
           (raise "Txn-log sequence is invalid"
                  {:type         :txlog/corrupt
                   :previous-lsn prev
@@ -542,7 +553,8 @@
 (defn- hydrate-txlog-record-group
   [records encoded?]
   (let [records (vec records)]
-    (if (and (not encoded?) (every? #(contains? % :rows) records))
+    (if (and (not encoded?)
+             (every? #(contains? % :rows) records))
       records
       (let [{:keys [path offset]} (first records)
             end-offset            (:next-offset (peek records))
@@ -600,7 +612,8 @@
         cache-v (:txlog-records-cache state)
         from    (long (max 0 (long (or from-lsn 0))))
         upto    (some-> upto-lsn long)]
-    (when (and (some? upto) (< ^long upto from))
+    (when (and (some? upto)
+               (< ^long upto from))
       (raise "Invalid txlog range: upto-lsn is smaller than from-lsn"
              {:type     :txlog/invalid-range
               :from-lsn from
@@ -819,7 +832,7 @@
 
 (defn- ensure-txlog-nosync-flag!
   [lmdb info-v]
-  (let [info @info-v
+  (let [info  @info-v
         flags (or (i/get-env-flags lmdb) #{})]
     (when (and (txlog/enabled? info)
                (not (contains? flags :nosync))
@@ -835,19 +848,19 @@
 
 (defn create-snapshot-now!
   [lmdb]
-  (let [state         (txlog/enabled-state lmdb)
-        _             (txlog-force-sync! state)
-        _             (force-lmdb-sync-now! lmdb)
-        watermarks    (txlog-watermarks-map lmdb state)
-        applied-lsn   (long (or (:last-applied-lsn watermarks) 0))
-        root-dir      (snapshot-root-dir lmdb)
-        compact?      (snapshot-compact? lmdb)
-        current-path  (snapshot-slot-path root-dir snapshot-current-slot)
-        previous-path (snapshot-slot-path root-dir snapshot-previous-slot)
-        snapshot-id   (str (System/currentTimeMillis) "-"
-                           (java.util.UUID/randomUUID))
-        started-ms    (System/currentTimeMillis)
-        tmp-path      (snapshot-slot-path root-dir (str ".tmp-" snapshot-id))
+  (let [state          (txlog/enabled-state lmdb)
+        _              (txlog-force-sync! state)
+        _              (force-lmdb-sync-now! lmdb)
+        watermarks     (txlog-watermarks-map lmdb state)
+        applied-lsn    (long (or (:last-applied-lsn watermarks) 0))
+        root-dir       (snapshot-root-dir lmdb)
+        compact?       (snapshot-compact? lmdb)
+        current-path   (snapshot-slot-path root-dir snapshot-current-slot)
+        previous-path  (snapshot-slot-path root-dir snapshot-previous-slot)
+        snapshot-id    (str (System/currentTimeMillis) "-"
+                            (java.util.UUID/randomUUID))
+        started-ms     (System/currentTimeMillis)
+        tmp-path       (snapshot-slot-path root-dir (str ".tmp-" snapshot-id))
 
         snapshot-pin-floor-state
         (txlog-snapshot-floor-state lmdb (or (i/env-opts lmdb) {}) applied-lsn)
@@ -932,11 +945,11 @@
                  {:type     :txlog/copy-write-transaction-open
                   :dest     dest
                   :compact? compact?}))
-        (let [state       (txlog/enabled-state raw-lmdb)
-              _           (txlog-force-sync! state)
-              _           (force-lmdb-sync-now! raw-lmdb)
-              watermarks  (txlog-watermarks-map raw-lmdb state)
-              applied-lsn (long (or (:last-applied-lsn watermarks) 0))
+        (let [state          (txlog/enabled-state raw-lmdb)
+              _              (txlog-force-sync! state)
+              _              (force-lmdb-sync-now! raw-lmdb)
+              watermarks     (txlog-watermarks-map raw-lmdb state)
+              applied-lsn    (long (or (:last-applied-lsn watermarks) 0))
               snapshot-pin-floor-state
               (txlog-snapshot-floor-state
                 raw-lmdb (or (i/env-opts raw-lmdb) {}) applied-lsn)
@@ -1105,7 +1118,8 @@
                        (:error (ex-data ^Throwable e))))
               true
               (recur (.getCause ^Throwable e)))))]
-    (when (and (not retryable?) (:fatal-error state))
+    (when (and (not retryable?)
+               (:fatal-error state))
       (vreset! (:fatal-error state) ex))))
 
 (defn txlog-throw-if-fatal!
@@ -1184,7 +1198,8 @@
             0)))
 
 (defn local-applied-lsn
-  "Return the active WAL's applied watermark, including a persisted commit marker."
+  "Return the active WAL's applied watermark, including a persisted commit
+  marker."
   [lmdb]
   (when-let [state (txlog/state lmdb)]
     (applied-watermark state (read-commit-marker-state lmdb))))
@@ -1193,18 +1208,18 @@
   [lmdb state]
   (let [sync-state
         (txlog/sync-manager-state (:sync-manager state))
-        vec-summary             (txlog-vector-checkpoint-summary lmdb)
-        rollout-mode            (txlog-rollout-mode lmdb)
-        write-path-enabled?     (= :active rollout-mode)
-        marker-state            (read-commit-marker-state lmdb)
-        info-v                  (i/kv-info lmdb)
-        info                    (if info-v @info-v {})
-        now-ms                  (System/currentTimeMillis)
-        next-lsn                (long @(:next-lsn state))
-        last-committed          (max 0 (dec next-lsn))
-        last-durable            (long (:last-durable-lsn sync-state))
-        last-applied            (applied-watermark state marker-state)
-        durable-applied-lag-lsn (max 0 (- last-durable last-applied))
+        vec-summary                       (txlog-vector-checkpoint-summary lmdb)
+        rollout-mode                      (txlog-rollout-mode lmdb)
+        write-path-enabled?               (= :active rollout-mode)
+        marker-state                      (read-commit-marker-state lmdb)
+        info-v                            (i/kv-info lmdb)
+        info                              (if info-v @info-v {})
+        now-ms                            (System/currentTimeMillis)
+        next-lsn                          (long @(:next-lsn state))
+        last-committed                    (max 0 (dec next-lsn))
+        last-durable                      (long (:last-durable-lsn sync-state))
+        last-applied                      (applied-watermark state marker-state)
+        durable-applied-lag-lsn           (max 0 (- last-durable last-applied))
 
         durable-applied-lag-threshold-lsn (txlog-lag-alert-threshold-lsn lmdb)
 
@@ -1213,7 +1228,7 @@
         checkpoint-staleness-ms
         (when (some? last-checkpoint-ms)
           (long (max 0 (- (long now-ms) (long last-checkpoint-ms)))))
-        checkpoint-stale-threshold-ms (checkpoint-stale-threshold-ms lmdb)
+        checkpoint-stale-threshold-ms     (checkpoint-stale-threshold-ms lmdb)
         checkpoint-stale?
         (and (some? checkpoint-staleness-ms)
              (>= ^long checkpoint-staleness-ms
@@ -1243,7 +1258,8 @@
 
      :lmdb-sync-count              (long (or (:txlog-lmdb-sync-count info) 0))
      :pending-count                (long (:pending-count sync-state))
-     :batched-sync-count           (long (or (:batched-sync-count sync-state) 0))
+     :batched-sync-count           (long (or (:batched-sync-count sync-state)
+                                             0))
      :avg-commit-wait-ms           (:avg-commit-wait-ms sync-state)
      :avg-commit-wait-ms-by-mode   (:avg-commit-wait-ms-by-mode sync-state)
      :avg-commit-wait-ms-by-reason (:avg-commit-wait-ms-by-reason sync-state)
@@ -1296,17 +1312,18 @@
 
 (defn txlog-recovery-context
   [lmdb state]
-  (let [marker-state (read-commit-marker-state lmdb)
+  (let [marker-state       (read-commit-marker-state lmdb)
         marker-applied-lsn
         (long (or (some-> marker-state :current :applied-lsn) 0))
-        local-marker? (and (:commit-marker? state) (pos? marker-applied-lsn))
-        payload-floor-lsn (long (if local-marker?
-                                  (persisted-local-payload-lsn lmdb)
-                                  (persisted-payload-floor-lsn lmdb)))
+        local-marker?      (and (:commit-marker? state)
+                                (pos? marker-applied-lsn))
+        payload-floor-lsn  (long (if local-marker?
+                                   (persisted-local-payload-lsn lmdb)
+                                   (persisted-payload-floor-lsn lmdb)))
         recovery-floor-lsn (if local-marker?
                              marker-applied-lsn
                              (max marker-applied-lsn payload-floor-lsn))
-        records (txlog-records-for-recovery state recovery-floor-lsn)
+        records            (txlog-records-for-recovery state recovery-floor-lsn)
         ;; WAL metadata can reach disk ahead of LMDB. Use the watermarks in
         ;; the recovered LMDB snapshot to determine what was materialized.
         fallback-applied-lsn
@@ -1314,12 +1331,12 @@
           payload-floor-lsn
           ;; Older stores with commit markers disabled may have no local floor.
           (long (or (some-> (:meta-last-applied-lsn state) deref) 0)))
-        recovery (txlog/recovery-state
-                  {:commit-marker? (:commit-marker? state)
-                   :marker-state marker-state
-                   :records records
-                   :meta-last-applied-lsn fallback-applied-lsn
-                   :next-lsn @(:next-lsn state)})]
+        recovery           (txlog/recovery-state
+                            {:commit-marker? (:commit-marker? state)
+                             :marker-state marker-state
+                             :records records
+                             :meta-last-applied-lsn fallback-applied-lsn
+                             :next-lsn @(:next-lsn state)})]
     (assoc recovery
            :records records
            :marker-state marker-state
@@ -1599,8 +1616,9 @@
 
 (defn- validate-snapshot-recovery-candidate!
   [env-dir reopen-opts snapshot work-root]
-  (let [candidate-dir (str work-root u/+separator+ "candidate")
-        candidate-opts (txlog-recovery-candidate-opts reopen-opts candidate-dir)]
+  (let [candidate-dir  (str work-root u/+separator+ "candidate")
+        candidate-opts (txlog-recovery-candidate-opts reopen-opts
+                                                      candidate-dir)]
     (u/create-dirs candidate-dir)
     (copy-snapshot-lmdb-files! candidate-dir (:path snapshot))
     (copy-txlog-dir! env-dir candidate-dir)
@@ -1616,12 +1634,12 @@
 
 (defn- scan-txlog-segment-range
   [{:keys [id file]}]
-  (let [path (.getPath ^java.io.File file)
-        scan (txlog/truncate-partial-tail!
-              path {:allow-preallocated-tail? true})
-        records (:records scan)
+  (let [path         (.getPath ^java.io.File file)
+        scan         (txlog/truncate-partial-tail!
+                      path {:allow-preallocated-tail? true})
+        records      (:records scan)
         first-record (first records)
-        last-record (peek records)]
+        last-record  (peek records)]
     {:segment-id (long id)
      :path path
      :file file
@@ -1631,10 +1649,10 @@
 
 (defn- replayable-txlog-tail-for-snapshot
   [txlog-dir snapshot-lsn]
-  (let [segments (vec (txlog/segment-files txlog-dir))
+  (let [segments   (vec (txlog/segment-files txlog-dir))
         target-lsn (unchecked-inc (long snapshot-lsn))]
-    (loop [remaining (seq (rseq segments))
-           kept []
+    (loop [remaining         (seq (rseq segments))
+           kept              []
            expected-next-lsn nil]
       (if-let [segment (first remaining)]
         (let [{:keys [range error]}
@@ -1676,14 +1694,14 @@
 
 (defn- reset-txlog-runtime-for-snapshot!
   [env-dir reopen-opts snapshot]
-  (let [txlog-dir (or (:wal-dir reopen-opts)
-                      (str env-dir u/+separator+ "txlog"))
-        applied-lsn (long (or (:applied-lsn snapshot) 0))
-        {:keys [kept]} (replayable-txlog-tail-for-snapshot
-                        txlog-dir applied-lsn)
-        keep-ids (into #{} (map :segment-id) kept)
-        active-segment (peek kept)
-        active-segment-id (long (or (:segment-id active-segment) 1))
+  (let [txlog-dir             (or (:wal-dir reopen-opts)
+                                  (str env-dir u/+separator+ "txlog"))
+        applied-lsn           (long (or (:applied-lsn snapshot) 0))
+        {:keys [kept]}        (replayable-txlog-tail-for-snapshot
+                               txlog-dir applied-lsn)
+        keep-ids              (into #{} (map :segment-id) kept)
+        active-segment        (peek kept)
+        active-segment-id     (long (or (:segment-id active-segment) 1))
         active-segment-offset (long (or (:end-offset active-segment) 0))]
     (u/create-dirs txlog-dir)
     ;; Snapshot fallback should keep only a contiguous WAL suffix that starts at
@@ -1825,8 +1843,8 @@
   [info-v ^datalevin.lmdb.KVTxData tx]
   (when (= c/kv-info (.-dbi-name tx))
     (let [op (.-op tx)
-          k (.-k tx)
-          v (.-v tx)]
+          k  (.-k tx)
+          v  (.-v tx)]
       (cond
         (and (= op :put)
              (vector? k)
@@ -1846,7 +1864,8 @@
         (do (vswap! info-v update :dbis dissoc (nth k 1))
             (vswap! info-v update :custom-dbis disj (nth k 1)))
 
-        (and (= op :put) (= k :max-val-size))
+        (and (= op :put)
+             (= k :max-val-size))
         (vswap! info-v assoc :max-val-size v)
 
         :else nil))))
@@ -1925,14 +1944,19 @@
   [lmdb state]
   (when (:commit-marker? state)
     (when-let [last-record (:last-record-summary state)]
-      (let [applied-lsn (long (or (some-> (:meta-last-applied-lsn state) deref) 0))
-            committed-lsn (max 0 (dec (long @(:next-lsn state))))]
+      (let [applied-lsn (long (or (some-> (:meta-last-applied-lsn state) deref)
+                                  0))
+            committed-lsn
+            (max 0 (dec (long @(:next-lsn state))))]
         (when (= applied-lsn committed-lsn (long (:lsn last-record)))
           (when-let [marker (:current (read-commit-marker-state lmdb))]
             (when (and (= committed-lsn (long (:applied-lsn marker)))
-                       (= (long (:segment-id last-record)) (long (:txlog-segment-id marker)))
-                       (= (long (:offset last-record)) (long (:txlog-record-offset marker)))
-                       (= (long (:checksum last-record)) (long (:txlog-record-crc marker))))
+                       (= (long (:segment-id last-record))
+                          (long (:txlog-segment-id marker)))
+                       (= (long (:offset last-record))
+                          (long (:txlog-record-offset marker)))
+                       (= (long (:checksum last-record))
+                          (long (:txlog-record-crc marker))))
               (vreset! (:marker-revision state) (long (:revision marker)))
               {:from-lsn committed-lsn :last-record nil :replayed 0})))))))
 
@@ -1942,7 +1966,8 @@
     (or (clean-open-recovery-fast-path lmdb state)
         (let [{:keys [records valid-marker from-lsn]}
               (txlog-recovery-context lmdb state)]
-          (when (and (:commit-marker? state) valid-marker)
+          (when (and (:commit-marker? state)
+                     valid-marker)
             (vreset! (:marker-revision state) (long (:revision valid-marker))))
           (txlog-prepare-replay-dbis! lmdb records from-lsn)
           (let [replayed (->> records
@@ -2051,7 +2076,7 @@
             [xs]
             (when (instance? java.util.List xs)
               (let [^java.util.List lst xs
-                    n (.size lst)]
+                    n                   (.size lst)]
                 (loop [i 0]
                   (if (< i n)
                     (let [x (.get lst i)]
@@ -2074,7 +2099,7 @@
               (FastList.))]
         (if (instance? java.util.List txs)
           (let [^java.util.List tx-list txs
-                n (.size tx-list)]
+                n                       (.size tx-list)]
             (dotimes [i n]
               (add-canonical-kvtx! out dbi-name (.get tx-list i) kt vt)))
           (doseq [t txs]
@@ -2132,16 +2157,16 @@
 
 (defn txlog-rollout-mode
   [lmdb]
-  (let [opts (or (l/read-env-opts lmdb) {})
-        rollout-specified? (contains? opts :wal-rollout-mode)
+  (let [opts                (or (l/read-env-opts lmdb) {})
+        rollout-specified?  (contains? opts :wal-rollout-mode)
         rollback-specified? (contains? opts :wal-rollback?)
-        rollback? (if (contains? opts :wal-rollback?)
-                    (boolean (:wal-rollback? opts))
-                    (boolean c/*wal-rollback?*))
-        requested (or (:wal-rollout-mode opts)
-                      (when rollback? :rollback)
-                      c/*wal-rollout-mode*)
-        mode (normalize-txlog-rollout-mode requested)]
+        rollback?           (if (contains? opts :wal-rollback?)
+                              (boolean (:wal-rollback? opts))
+                              (boolean c/*wal-rollback?*))
+        requested           (or (:wal-rollout-mode opts)
+                                (when rollback? :rollback)
+                                c/*wal-rollout-mode*)
+        mode                (normalize-txlog-rollout-mode requested)]
     (when-not (contains? txlog-rollout-mode-values mode)
       (raise "Unsupported txn-log rollout mode"
              {:wal-rollout-mode requested
@@ -2289,13 +2314,15 @@
         snapshot-id       (dec (.id txn))
         ^longs cache      (:lmdb-runtime-floor state)
         metadata-changed? (.hasKvInfoChanges txn)]
-    (if (and cache (not metadata-changed?)
+    (if (and cache
+             (not metadata-changed?)
              (= snapshot-id (aget cache 0)))
       (aget cache 1)
       (let [floor-lsn (long (persisted-runtime-floor-lsn lmdb))]
         ;; Read through the acquired writer, never a reader opened before it.
         ;; Only committed metadata may be remembered across an abort.
-        (when (and cache (not metadata-changed?))
+        (when (and cache
+                   (not metadata-changed?))
           (aset-long cache 0 snapshot-id)
           (aset-long cache 1 floor-lsn))
         floor-lsn))))
@@ -2320,12 +2347,13 @@
                ;; append contiguously without inventing placeholder WAL rows.
                (let [last-applied-v (:meta-last-applied-lsn state)
 
-                     _ (when (and last-applied-v
-                                  (> floor-lsn (long @last-applied-v)))
-                         (vreset! last-applied-v floor-lsn))
+                     _
+                     (when (and last-applied-v
+                                (> floor-lsn (long @last-applied-v)))
+                       (vreset! last-applied-v floor-lsn))
 
-                     sync-manager (:sync-manager state)
-                     now-ms       (System/currentTimeMillis)]
+                     sync-manager   (:sync-manager state)
+                     now-ms         (System/currentTimeMillis)]
                  (vreset! (:next-lsn state) target-next-lsn)
                  (vreset! (:last-appended-lsn sync-manager) floor-lsn)
                  (vreset! (:last-durable-lsn sync-manager) floor-lsn)
@@ -2389,13 +2417,14 @@
 
 (defn- comparable-txlog-record?
   [local incoming]
-  (let [local-checksum (some-> (:checksum local) long)
+  (let [local-checksum    (some-> (:checksum local) long)
         incoming-checksum (some-> (:checksum incoming) long)
-        local-term (some-> (:ha-term local) long)
-        incoming-term (some-> (:ha-term incoming) long)]
+        local-term        (some-> (:ha-term local) long)
+        incoming-term     (some-> (:ha-term incoming) long)]
     (and (= (long (:lsn local)) (long (:lsn incoming)))
          (= local-term incoming-term)
-         (if (and (some? local-checksum) (some? incoming-checksum))
+         (if (and (some? local-checksum)
+                  (some? incoming-checksum))
            (= local-checksum incoming-checksum)
            (= (rows-vector (:rows local))
               (rows-vector (or (:rows incoming) (:ops incoming))))))))
@@ -2451,7 +2480,8 @@
                                 preapply-rows)
              record-rows      (cond
                                 (vector? (:rows record))     (:rows record)
-                                (sequential? (:rows record)) (vec (:rows record))
+                                (sequential? (:rows record))
+                                (vec (:rows record))
                                 (vector? (:ops record))      (:ops record)
                                 (sequential? (:ops record))  (vec (:ops record))
                                 :else                        nil)
@@ -2469,18 +2499,23 @@
                  expected-lsn0     (long @(:next-lsn state))
                  expected-lsn      (if (> record-lsn expected-lsn0)
                                      (do
-                                       ;; Snapshot bootstrap and reopen paths can
-                                       ;; advance the persisted payload floor before
+                                       ;; Snapshot bootstrap and reopen paths
+                                       ;; can
+                                       ;; advance the persisted payload floor
+                                       ;; before
                                        ;; the in-memory txlog cursor catches up.
-                                       ;; Realign once from kv-info before treating a
-                                       ;; one-step-ahead follower record as a hard
+                                       ;; Realign once from kv-info before
+                                       ;; treating a
+                                       ;; one-step-ahead follower record as a
+                                       ;; hard
                                        ;; replay gap.
                                        (align-runtime-txlog-payload-floor! lmdb)
                                        (long @(:next-lsn state)))
                                      expected-lsn0)]
              (when (> record-lsn expected-lsn)
                (raise
-                 "Follower replay local txn-log cursor does not match record LSN"
+                 "Follower replay local txn-log cursor does not match "
+                 "record LSN"
                  {:type         :txlog/ha-replay-lsn-mismatch
                   :expected-lsn expected-lsn
                   :record-lsn   record-lsn}))
@@ -2565,7 +2600,8 @@
                      (> (long (:lsn (first records)))
                         (long @(:next-lsn state))))
             (align-runtime-txlog-payload-floor! lmdb)))
-        (if (and state (> (count records) 1)
+        (if (and state
+                 (> (count records) 1)
                  (not (write-txn-open? lmdb))
                  (every? batchable-replay-record? records)
                  (= (long (:lsn (first records))) (long @(:next-lsn state))))
@@ -2586,7 +2622,8 @@
                     lmdb
                     (fn []
                       ;; Resize retries repeat materialization only. The WAL
-                      ;; group already owns its LSNs and must not be appended twice.
+                      ;; group already owns its LSNs and must not be appended
+                      ;; twice.
                       ;; Replay already owns durable WAL positions. Use the
                       ;; native transaction with resize retries, bypassing the
                       ;; independent collector that appends local write bodies.
@@ -2668,12 +2705,13 @@
             ;; txn-log payload, because followers may replay the payload even if
             ;; the local LMDB commit is later aborted. Run that check before the
             ;; append and suppress the lower-level duplicate invocation. The
-            ;; post-append publish hook runs only after LMDB close commits below,
+            ;; post-append publish hook runs only after LMDB close commits
+            ;; below,
             ;; so authority watermarks never advertise uncommitted local state.
             ;; HA runners collect confirmation here and wait only after commit
             ;; execution has released its monitors and server transaction slot.
-            (let [_ (when-let [f cpp/*before-write-commit-fn*]
-                      (f {:operation :close-transact-kv}))
+            (let [_                 (when-let [f cpp/*before-write-commit-fn*]
+                                      (f {:operation :close-transact-kv}))
 
                   append-res
                   (txlog/append-durable!
@@ -2698,7 +2736,8 @@
                   status
                   (try
                     ;; Keep the raw write wrapper's error and resize handling.
-                    ;; A resize retries the complete transaction and WAL payload.
+                    ;; A resize retries the complete transaction and WAL
+                    ;; payload.
                     (i/transact-kv lmdb commit-metadata)
                     (let [status (binding [cpp/*before-write-commit-fn* nil]
                                    (i/close-transact-kv lmdb))]
@@ -2791,7 +2830,8 @@
       (->> (i/get-range lmdb c/vec-meta-dbi [:all] :string :data)
            (keep
             (fn [[domain meta]]
-              (when (and (string? domain) (map? meta))
+              (when (and (string? domain)
+                         (map? meta))
                 [domain meta])))
            (into {}))
       (catch Exception _
@@ -2851,7 +2891,8 @@
 (defn with-runtime-txlog-rollback
   [lmdb f]
   ;; This helper eventually routes through LMDB write APIs. Acquire the write
-  ;; transaction lock before the runtime txlog metadata guard so all write-capable
+  ;; transaction lock before the runtime txlog metadata guard so all
+  ;; write-capable
   ;; paths use a consistent lock order.
   (with-write-txn-lock-before-runtime-txlog-state
     lmdb

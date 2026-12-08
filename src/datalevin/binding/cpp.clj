@@ -35,7 +35,8 @@
     :refer [open-kv IBuffer IRange IRtx IWriting ICompress]])
   (:import
    [datalevin.dtlvnative DTLV DTLV$MDB_envinfo DTLV$MDB_stat]
-   [datalevin.cpp BufVal Env Txn Dbi Cursor Stat Info Util Util$MapFullException]
+   [datalevin.cpp BufVal Env Txn Dbi Cursor Stat Info Util
+    Util$MapFullException]
    [datalevin.binding.cpp.buffer DBI]
    [datalevin.lmdb RangeContext]
    [datalevin.utl BitOps WriterContext]
@@ -55,7 +56,8 @@
 (def add-only-datom-batch? write/add-only-datom-batch?)
 
 (defn needs-migration?
-  "Check the version marker for startup scheduling. The actual open rechecks it."
+  "Check the version marker for startup scheduling. The actual open rechecks
+  it."
   [dir]
   (open/needs-migration? dir))
 
@@ -115,7 +117,8 @@
     "Filter tuples by an AVE key and a fixed entity ID, appending that ID to
     each matching tuple. Equal adjacent values are probed once.")
   (filter-list-avg-tuple-id!
-    [this cur in value-idx entity-idx aid value-type out giant-lmdb giant-match?]
+    [this cur in value-idx entity-idx aid value-type out giant-lmdb
+     giant-match?]
     "Filter tuples by AVE keys and entity IDs stored in tuple columns. Equal
     adjacent keys reuse their encoding and equal adjacent pairs are probed
     once."))
@@ -124,7 +127,8 @@
   (resolution-cursor! [rtx dbi]
     "Borrow this writer's EAV cursor, opening it lazily for resolution.")
   (close-resolution-cursor! [rtx]
-    "Release EAV cursor before its native transaction is committed or aborted."))
+    "Release EAV cursor before its native transaction is committed or
+  aborted."))
 
 (defprotocol IWriterGiantId
   (giant-id-floor [rtx]
@@ -416,8 +420,9 @@
                         (if (or (l/resized? e)
                                 (= :ha/write-rejected (:error (ex-data e))))
                           (throw e)
-                          (raise "Fail to commit read/write transaction in LMDB: "
-                                 e {})))))
+                          (raise
+                            "Fail to commit read/write transaction in LMDB: "
+                            e {})))))
                   (.close txn)
                   (if aborted? :aborted :committed)))
               (catch Throwable t
@@ -435,9 +440,11 @@
     escaping failure; unlike immutable row application, never replay the body.")
   (apply-native-range! [this body before-commit]
     "Apply immutable WAL rows directly. Retry only native map growth, with no
-    WAL append, collector, or dynamically scoped commit hook. `body` receives the
+    WAL append, collector, or dynamically scoped commit hook. `body` receives
+    the
     writable view and returns its result; `before-commit` receives that same
-    writable view and an operation map, and may throw to abort the transaction."))
+    writable view and an operation map, and may throw to abort the
+    transaction."))
 
 (defmacro ^:private native-call [info & body]
   `(if-let [guard# (:native-lifetime @~info)]
@@ -454,7 +461,8 @@
                    drop-dbi copy transact-kv set-env-flags get-env-flags sync}]
     `(deftype ~name ~fields
        ~@(map (fn [method]
-                (if (and (seq? method) (guarded (first method)))
+                (if (and (seq? method)
+                         (guarded (first method)))
                   (let [[method args & body] method]
                     `(~method ~args (native-call ~'info ~@body)))
                   method)) methods))))
@@ -582,7 +590,8 @@
                        ;; Recovery must not borrow a retired writer.
                        (->CppLMDB env info tl-reader reader-registry dbis
                                   scheduled-sync kp-w vp-w start-kp-w stop-kp-w
-                                  start-vp-w stop-vp-w k-comp-bf-w write-txn false
+                                  start-vp-w stop-vp-w k-comp-bf-w write-txn
+                                  false
                                   k-comp v-comp nil meta)
                        this)
                      (Txn/create env)
@@ -624,7 +633,8 @@
     (when (native-write-active? this)
       (throw (ex-info "Close KV outside its transaction" {})))
     (let [guard (:native-lifetime @info)]
-      (if (and guard (not (lifetime/teardown-owner? guard)))
+      (if (and guard
+               (not (lifetime/teardown-owner? guard)))
         (if-let [close! (:close-independent! @info)]
           (close!)
           (lifetime/close! guard (or (:wal-close-timeout-ms @info) 30000)
@@ -633,8 +643,10 @@
               dir-key     (lifecycle/local-kv-handle-key
                             (u/file dir) (@info :flags))
               close-error (volatile! nil)]
-          ;; The shutdown hook can race an explicit close. All marked-write views
-          ;; share this lock, so guard the complete native teardown rather than only
+          ;; The shutdown hook can race an explicit close. All marked-write
+          ;; views
+          ;; share this lock, so guard the complete native teardown rather than
+          ;; only
           ;; the final env close.
           (locking write-txn
             (when-not (.isClosed env)
@@ -690,7 +702,8 @@
             (protocol/release-compat-open-lease! (:compat-open-lease @info))
             (lifecycle/release-local-kv-handle! dir-key)
             (swap! l/lmdb-dirs disj dir)
-            (when (and (not (@info :spill?)) (zero? (count @l/lmdb-dirs)))
+            (when (and (not (@info :spill?))
+                       (zero? (count @l/lmdb-dirs)))
               (l/shutdown-last-lmdb-executors!)))
           (when-let [e @close-error]
             (throw e))
@@ -870,7 +883,8 @@
     (when writing? (assert-write-view-valid! writer-context))
     (when-let [abort! (some-> writer-context .batchAbort)] (abort!))
     (close-native-write! env write-txn nil
-                         (fn [_wdb context] (run-before-write-commit! context))))
+                         (fn [_wdb context] (run-before-write-commit!
+                                              context))))
 
   (abort-transact-kv
     [_]
@@ -910,8 +924,9 @@
                                     (Txn/create env)
                                     (.-txn rtx))
 
-                        ^ArrayDeque active-writers (when one-shot?
-                                                     (.get one-shot-writers))]
+                        ^ArrayDeque active-writers
+                        (when one-shot?
+                          (.get one-shot-writers))]
                     (when active-writers (.push active-writers write-txn))
                     (try
                       (if prepared
@@ -1069,20 +1084,20 @@
       (let [^RangeContext ctx (buffer/key-range-info* (.-key-codec ^DBI dbi) rtx
                                                       range-type k1 k2 k-type)
 
-            forward?       (.-forward? ctx)
-            lower          (if forward? (.-start-bf ctx) (.-stop-bf ctx))
-            upper          (if forward? (.-stop-bf ctx) (.-start-bf ctx))
-            include-lower? (if forward?
-                             (.-include-start? ctx)
-                             (.-include-stop? ctx))
-            include-upper? (if forward?
-                             (.-include-stop? ctx)
-                             (.-include-start? ctx))
-            flag           (BitOps/intOr
-                             (if include-lower?
-                               (int DTLV/MDB_COUNT_LOWER_INCL) 0)
-                             (if include-upper?
-                               (int DTLV/MDB_COUNT_UPPER_INCL) 0))]
+            forward?          (.-forward? ctx)
+            lower             (if forward? (.-start-bf ctx) (.-stop-bf ctx))
+            upper             (if forward? (.-stop-bf ctx) (.-start-bf ctx))
+            include-lower?    (if forward?
+                                (.-include-start? ctx)
+                                (.-include-stop? ctx))
+            include-upper?    (if forward?
+                                (.-include-stop? ctx)
+                                (.-include-start? ctx))
+            flag              (BitOps/intOr
+                                (if include-lower?
+                                  (int DTLV/MDB_COUNT_LOWER_INCL) 0)
+                                (if include-upper?
+                                  (int DTLV/MDB_COUNT_UPPER_INCL) 0))]
         (with-open [total (LongPointer. 1)]
           (DTLV/mdb_range_count_keys
             (.get ^Txn (.-txn ^Rtx rtx)) (.get ^Dbi (.-db ^DBI dbi))
@@ -1187,7 +1202,8 @@
     (.range-filter-count this dbi-name pred k-range k-type v-type true))
   (range-filter-count
     [this dbi-name pred k-range k-type v-type raw-pred?]
-    (scan/range-filter-count this dbi-name pred k-range k-type v-type raw-pred?))
+    (scan/range-filter-count this dbi-name pred k-range k-type v-type
+                             raw-pred?))
 
   (visit
     [this dbi-name visitor k-range]
@@ -1207,7 +1223,8 @@
     (.visit-key-sample db dbi-name indices visitor k-range k-type true))
   (visit-key-sample
     [db dbi-name indices visitor k-range k-type raw-pred?]
-    (scan/visit-key-sample db dbi-name indices visitor k-range k-type raw-pred?))
+    (scan/visit-key-sample db dbi-name indices visitor k-range k-type
+                           raw-pred?))
 
   (open-list-dbi
     [this dbi-name
@@ -1277,7 +1294,8 @@
   (in-list?
     [lmdb dbi-name k v kt vt]
     (.check-ready lmdb)
-    (if (and k v)
+    (if (and k
+             v)
       (scan/scan lmdb dbi-name
                  (in-list?* dbi rtx cur k kt v vt)
                  (raise "Fail to test if an item is in list: "
@@ -1519,7 +1537,8 @@
         ^Env env      (.-env wdb)
         ^HashMap dbis (.-dbis wdb)
         info          (.-info wdb)]
-    (when-not (and txn (Thread/holdsLock write-txn))
+    (when-not (and txn
+                   (Thread/holdsLock write-txn))
       (raise "Prepared rows require an owned native transaction" {}))
     (fn [rows]
       (try
@@ -1527,8 +1546,9 @@
         ;; Value buffers can grow while applying already-encoded bytes. Persist
         ;; their new size in this same transaction, as transact-kv does.
         (when (:max-val-size-changed? @info)
-          (write/transact* [[:put c/kv-info :max-val-size (:max-val-size @info)]]
-                           dbis txn)
+          (write/transact*
+            [[:put c/kv-info :max-val-size (:max-val-size @info)]]
+            dbis txn)
           (vswap! info assoc :max-val-size-changed? false))
         :transacted
         (catch Util$MapFullException _

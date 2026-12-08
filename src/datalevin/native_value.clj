@@ -20,7 +20,8 @@
 (def ^:dynamic *spill-bindings* nil)
 (def ^:dynamic *wire-native-value* false)
 (def ^:dynamic *wire-reader*
-  "Receiver-owned function of [type-name payload-bytes], returning a logical value."
+  "Receiver-owned function of [type-name payload-bytes], returning a logical
+  value."
   nil)
 
 (defn spill-bindings
@@ -57,7 +58,8 @@
         (.writeUTF out "")
         (nippy/freeze-to-out! out [(.typeName value) payload]))
       (let [^HashMap bindings *spill-bindings*]
-        (when-not (and bindings (not-empty id))
+        (when-not (and bindings
+                       (not-empty id))
           (raise
             "Cannot serialize a native value outside its spill store"
             {:type-name (.typeName value)}))
@@ -73,7 +75,8 @@
         data (nippy/thaw-from-in! in)]
     (if (empty? id)
       (do
-        (when-not (and *wire-native-value* (wire-native-value? data))
+        (when-not (and *wire-native-value*
+                       (wire-native-value? data))
           (raise "Malformed native wire value or wrong decoding context"
                  {:codec-id id}))
         (try
@@ -82,8 +85,10 @@
             (raise "Missing receiver native type binding"
                    {:type-name (first data)}))
           (catch Exception e
-            (throw (ex-info (str "Native value decoding failed: " (ex-message e))
-                            {:error :native-value/decode :type-name (first data)}
+            (throw (ex-info (str "Native value decoding failed: "
+                                 (ex-message e))
+                            {:error :native-value/decode
+                             :type-name (first data)}
                             e)))))
       (if-let [^NativeValue binding
                (when-not *wire-native-value*

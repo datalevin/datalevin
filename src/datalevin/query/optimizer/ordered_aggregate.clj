@@ -21,7 +21,7 @@
   (:import
    [datalevin.db DB]
    [datalevin.storage Store]
-           [datalevin.parser Aggregate Constant Variable]
+   [datalevin.parser Aggregate Constant Variable]
    [java.nio ByteBuffer]))
 
 (def ^:dynamic *enabled?* true)
@@ -37,7 +37,8 @@
       (and (#{'= '== 'not= '< '<= '> '>=} (get-in predicate [:fn :symbol]))
            (seq (:args predicate))
            (every?
-             #(or (and (instance? Constant %) (number? (:value %)))
+             #(or (and (instance? Constant %)
+                       (number? (:value %)))
                   (and (instance? Aggregate %)
                        (#{'sum 'avg 'count} (get-in % [:fn :symbol]))))
              (:args predicate))))
@@ -59,7 +60,8 @@
   validate ascending keys and partition bounds on every qualifying row. The
   caller proves that the row program is total before planning this scan."
   [parsed fields ^DB database schema estimated-input]
-  (when (and *enabled?* (seq (:qhaving parsed))
+  (when (and *enabled?*
+             (seq (:qhaving parsed))
              (total-having? parsed)
              (= 1 (count (:qin parsed)))
              (< 1 (parallel/participants
@@ -70,9 +72,11 @@
                    (some #(when (= (:variable %) (:symbol (first groups)))
                             (:attr %))
                          fields))
-          props  (schema attr) vt (:db/valueType props)]
+          props  (schema attr)
+          vt     (:db/valueType props)]
       (when (#{:db.type/long :db.type/ref} vt)
-        (let [store      (.-store database) lmdb (.-lmdb ^Store store)
+        (let [store      (.-store database)
+              lmdb       (.-lmdb ^Store store)
               population (long (i/a-size store attr))
               n          (min population (max 2 (long *sample-size*)))
               entities   (volatile! [])]
@@ -82,7 +86,8 @@
               [[[:closed c/v0] [:closed c/vmax]]] (ranks population n)
               (fn [entry]
                 (vswap! entities conj (.getLong ^ByteBuffer (lmdb/v entry) 0))))
-            (when (and (< 1 (count @entities)) (apply < @entities))
+            (when (and (< 1 (count @entities))
+                       (apply < @entities))
               {:attribute        attr
                :aid              (:db/aid props)
                :value-type       vt

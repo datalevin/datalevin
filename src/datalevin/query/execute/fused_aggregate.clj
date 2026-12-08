@@ -84,15 +84,19 @@
   ordered speculation for calls that can fail while a group is incomplete."
   [clauses]
   (letfn [(total-call? [[f & args]]
-            (and (or (#{'and 'or} f) (and (total-comparisons f) (seq args)))
+            (and (or (#{'and 'or} f) (and (total-comparisons f)
+                                          (seq args)))
                  (every? #(or (not (list? %)) (total-call? %)) args)))]
-    (every? #(total-call? (cons (get-in % [:fn :symbol]) (expression-arguments %)))
+    (every? #(total-call? (cons (get-in % [:fn :symbol])
+                                (expression-arguments %)))
             clauses)))
 
 (defn- row-program
   [clauses columns context]
   (let [base-vars (set (keys columns))]
-    (loop [clauses (seq clauses) columns columns operations []]
+    (loop [clauses    (seq clauses)
+           columns    columns
+           operations []]
       (if-let [clause (first clauses)]
         (let [f    (get-in clause [:fn :symbol])
               args (expression-arguments clause)
@@ -106,7 +110,8 @@
                      (contains? pure-functions f)
                      (every? #(pure-expression? (set (keys columns)) %) args)
                      ;; Native planning pushes base predicates ahead of scalar
-                     ;; arithmetic. Keep that error/filter ordering, falling back
+                     ;; arithmetic. Keep that error/filter ordering, falling
+                     ;; back
                      ;; when the source clause order would require reordering.
                      (or output
                          (and (not-any? list? args)
@@ -167,13 +172,15 @@
         groups     (filter #(instance? Variable %)
                            (parser/find-elements (:qfind parsed)))
         lmdb       (.-lmdb ^Store (.-store ^DB database))]
-    (loop [groups (seq groups) product (long 1)]
+    (loop [groups  (seq groups)
+           product (long 1)]
       (if-let [group (first groups)]
         (when-let [attr (attributes (:symbol group))]
           (let [budget      (quot (long *max-groups*) product)
                 cardinality (long (scan/bounded-attribute-cardinality
                                     lmdb schema attr budget))]
-            (when (and (pos? cardinality) (<= cardinality budget))
+            (when (and (pos? cardinality)
+                       (<= cardinality budget))
               (recur (next groups) (* product cardinality)))))
         true))))
 
@@ -219,28 +226,33 @@
 
 (defn- scan-field [schema pattern]
   (let [[entity attr value :as terms] (:pattern pattern)
-        source (:source pattern)]
+        source                        (:source pattern)]
     (when (and (= 3 (count terms))
                (or (instance? DefaultSrc source) (= '$ (:symbol source)))
-               (instance? Variable entity) (instance? Variable value)
-               (instance? Constant attr) (keyword? (:value attr)))
+               (instance? Variable entity)
+               (instance? Variable value)
+               (instance? Constant attr)
+               (keyword? (:value attr)))
       (let [attribute (:value attr)
-            spec (get schema attribute)]
+            spec      (get schema attribute)]
         (when (and (value-types (:db/valueType spec))
                    (not= :db.cardinality/many (:db/cardinality spec))
-                   (not (:db/noindex spec)) (integer? (:db/aid spec)))
+                   (not (:db/noindex spec))
+                   (integer? (:db/aid spec)))
           {:entity (:symbol entity) :attr attribute :aid (:db/aid spec)
            :variable (:symbol value)})))))
 
 (defn- plan-scan
   [{:keys [parsed-q rels] :as context} database ^Store store anchor size]
-  (let [schema (db/-schema database)
-        inputs (rest (:qin parsed-q))
+  (let [schema     (db/-schema database)
+        inputs     (rest (:qin parsed-q))
         input-vars (mapv #(get-in % [:variable :symbol]) inputs)
-        input-set (set input-vars)
-        fields (into [] (comp (filter #(instance? Pattern %))
-                              (map #(scan-field schema %))) (:qwhere parsed-q))]
-    (when (and (<= 1 (count fields) 32) (every? some? fields)
+        input-set  (set input-vars)
+        fields
+        (into [] (comp (filter #(instance? Pattern %))
+                       (map #(scan-field schema %))) (:qwhere parsed-q))]
+    (when (and (<= 1 (count fields) 32)
+               (every? some? fields)
                (apply = (map :entity fields))
                (apply distinct? (concat (map :variable fields)
                                         [(:entity (first fields))] input-vars))
@@ -261,7 +273,8 @@
             (mapv #(resolve/context-resolve-val context %) input-vars)
             clauses
             (remove #(instance? Pattern %) (:qwhere parsed-q))]
-        (when (and total (pos? total)
+        (when (and total
+                   (pos? total)
                    (<= (double *min-scan-fraction*)
                        (/ (double size) (double total)))
                    (< (long (peek aids)) Integer/MAX_VALUE)
@@ -272,7 +285,8 @@
                                    parsed-q (:columns program) entity)]
               (let [small?  (small-group-domain?
                               parsed-q fields database schema)
-                    ordered (when (and (not small?) (total-row-program? clauses))
+                    ordered (when (and (not small?)
+                                       (total-row-program? clauses))
                               (ordered-plan/plan
                                 parsed-q fields database schema size))]
                 (when (or small? ordered)
@@ -307,7 +321,8 @@
                              :input-columns
                              (int-array (map columns input-vars))
                              :input-values            values
-                             :program-clauses         clauses :program-columns columns
+                             :program-clauses         clauses
+                             :program-columns columns
                              :parallel?
                              (and (#{:full :selective} (:mode materialization))
                                   (or ordered
@@ -331,24 +346,32 @@
   "Admit a broad, single-entity native scan for a grouped aggregate."
   [{:keys [parsed-q sources rules access-plans] :as context}]
   (let [find-spec (:qfind parsed-q)]
-    (when (and *enabled?* (instance? FindRel find-spec)
-               (empty? rules) (empty? access-plans) (= 1 (count sources)))
+    (when (and *enabled?*
+               (instance? FindRel find-spec)
+               (empty? rules)
+               (empty? access-plans)
+               (= 1 (count sources)))
       (let [elements (parser/find-elements find-spec)
             database (get sources '$)]
-        (when (and (instance? DB database) (some parser/aggregate? elements)
+        (when (and (instance? DB database)
+                   (some parser/aggregate? elements)
                    (some #(instance? Variable %) elements))
-          (let [anchor (some #(first (:steps %)) (ffirst (vals (:plan context))))
-                size (:mcount anchor)
-                store (.-store ^DB database)
+          (let [anchor (some #(first (:steps %))
+                             (ffirst (vals (:plan context))))
+                size   (:mcount anchor)
+                store  (.-store ^DB database)
                 inputs (:qin parsed-q)]
-            (when (and (number? size) (<= (double *min-input*) (double size))
+            (when (and (number? size)
+                       (<= (double *min-input*) (double size))
                        (instance? Store store))
-              (let [source (first inputs)
+              (let [source   (first inputs)
                     variable (:variable source)]
-                (when (and (instance? BindScalar source) (instance? SrcVar variable)
+                (when (and (instance? BindScalar source)
+                           (instance? SrcVar variable)
                            (= '$ (:symbol variable))
                            (every? #(and (instance? BindScalar %)
-                                         (instance? Variable (:variable %))) (next inputs))
+                                         (instance? Variable (:variable %)))
+                                   (next inputs))
                            (not (db/pending-tx-cache? database))
                            (not (lmdb/writing? (.-lmdb ^Store store))))
                   (plan-scan context database store anchor size))))))))))
@@ -360,7 +383,7 @@
       (if (= i n)
         true
         (let [[index call] (aget operations i)
-              value (call row)]
+              value        (call row)]
           (if (nil? index)
             (when value (recur (inc i)))
             (when-not (nil? value)
@@ -396,7 +419,7 @@
            aggregate-operations schema-revision entity-value? materialization
            operations string-cache-capacities]}
    {:keys [entity-range lower upper]} keep-group?]
-  (let [rows (FastList.)
+  (let [rows    (FastList.)
         accumulator
         (OrderedAggregate.
           aggregate-columns aggregate-operations lower upper
@@ -433,9 +456,11 @@
                        (:qhaving parsed) (parser/find-elements (:qfind parsed)))
         run-range    (if (seq program-clauses)
                        (fn [entity-range]
-                         (let [program (row-program program-clauses program-columns context)]
-                           (reduce-ordered-range (assoc plan :operations (:operations program))
-                                                 entity-range keep-group?)))
+                         (let [program (row-program program-clauses
+                                                    program-columns context)]
+                           (reduce-ordered-range
+                             (assoc plan :operations (:operations program))
+                             entity-range keep-group?)))
                        #(reduce-ordered-range plan % keep-group?))
         rtx          (i/get-rtx lmdb)]
     (try
@@ -449,13 +474,16 @@
                            run-range ranges)
                 ;; A worker may see a newer commit. Discard every partial and
                 ;; retry serially under the coordinator's still-pinned snapshot.
-                partials (if (and (seq partials) (every? some? partials))
+                partials (if (and (seq partials)
+                                  (every? some? partials))
                            partials
                            [(reduce-ordered-range plan {} keep-group?)])]
             (when (every? some? partials)
               (let [result {:rows            (into [] (mapcat :rows) partials)
-                            :input-tuples    (reduce + (map :input-tuples partials))
-                            :group-count     (reduce + (map :group-count partials))
+                            :input-tuples    (reduce
+                                               + (map :input-tuples partials))
+                            :group-count     (reduce
+                                               + (map :group-count partials))
                             :partitions      (count partials)
                             :retained-groups (count partials)
                             :having-applied? true}]
@@ -483,7 +511,8 @@
     (let [participants
           (if parallel?
             (parallel-plan/participants
-              (:estimated-input summary) parallel-plan/*scan-rows-per-worker*) 1)
+              (:estimated-input summary) parallel-plan/*scan-rows-per-worker*)
+            1)
           lmdb     (.-lmdb ^Store (.-store ^DB database))
           partials
           (when (< 1 participants)
@@ -499,13 +528,15 @@
                         entity-range)))
                   (scan/entity-ranges lmdb participants))
                 (finally (i/return-rtx lmdb rtx)))))
-          partials (if (and (seq partials) (every? some? partials))
+          partials (if (and (seq partials)
+                            (every? some? partials))
                      partials [(reduce-range plan nil)])]
       (when (every? some? partials)
-        (let [^GroupedAggregate accumulator (:accumulator (first partials))
+        (let [^GroupedAggregate accumulator
+              (:accumulator (first partials))
 
-              _ (doseq [part (rest partials)]
-                  (.merge accumulator (:accumulator part)))
+              _      (doseq [part (rest partials)]
+                       (.merge accumulator (:accumulator part)))
 
               result {:rows         (mapv vec (.results accumulator))
                       :input-tuples (reduce + (map :input-tuples partials))

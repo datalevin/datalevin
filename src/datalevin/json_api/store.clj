@@ -181,7 +181,8 @@
   (invoke-kv-typed-op d/get-by-rank
                       (handles/resolve-kv context (get args "kv"))
                       [(get args "dbi")
-                       (request/require-nonnegative-long (get args "rank") "rank")]
+                       (request/require-nonnegative-long (get args "rank")
+                                                         "rank")]
                       (if (contains? args "ignore-key?")
                         args
                         (assoc args "ignore-key?" false))))

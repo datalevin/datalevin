@@ -88,7 +88,8 @@
           ^objects entries  (if full?
                               (aclone template)
                               (object-array (* 2 (Long/bitCount mask))))]
-      (loop [remaining mask, offset 0]
+      (loop [remaining mask,
+             offset    0]
         (when-not (zero? remaining)
           (let [index (Long/numberOfTrailingZeros remaining)]
             (when-not full?
@@ -104,7 +105,8 @@
   ::result [^DataInput in]
   (try
     (let [^LinkedHashMap handles
-          (when (and nv/*wire-native-value* context/*context*)
+          (when (and nv/*wire-native-value*
+                     context/*context*)
             (context/prepared-handles context/*context*))]
       (when-not handles
         (throw (ex-info "Prepared pull requires its receiving connection" {})))
@@ -115,7 +117,8 @@
                                 (when (instance? Layout cached) cached))
                               (layout definition))
             mask            (.readLong in)]
-        (when-not (and (pos? id) current
+        (when-not (and (pos? id)
+                       current
                        (zero? (bit-and mask (bit-not (.-mask current)))))
           (raise "Invalid or missing prepared pull layout" {:handle id}))
         (let [result (read-map in current mask)]
@@ -123,7 +126,8 @@
           result)))
     (catch Exception e
       ;; Preserve the codec failure through Nippy's legacy-format fallback and
-      ;; the client's transport retry boundary, just like native reader failures.
+      ;; the client's transport retry boundary, just like native reader
+      ;; failures.
       (throw
         (ex-info "Prepared pull result decoding failed"
                  {:error :native-value/decode :type-name ::result} e)))))

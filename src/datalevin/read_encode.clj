@@ -2,7 +2,8 @@
 ;; Distributed under the Eclipse Public License 2.0.
 (ns ^:no-doc datalevin.read-encode
   "Encode storage reads into Nippy without materializing their values.
-  Borrowed storage buffers are consumed synchronously while their snapshot is open."
+  Borrowed storage buffers are consumed synchronously while their snapshot is
+  open."
   (:require
    [datalevin.bits :as b]
    [datalevin.constants :as c]
@@ -108,7 +109,7 @@
   Custom references and giant values must be resolved by the storage caller."
   [^ByteBuffer out ^ByteBuffer value]
   (let [header (.get value 4)
-        end (.limit value)]
+        end    (.limit value)]
     (case (int header)
       ;; The fixed/structured storage tags, matching bits/get-value*.
       (-64 -63 -16 -15 -14 -13 -12 -11 -10 -9 -8 -7 -5 -4 -3)
@@ -170,10 +171,11 @@
   "Finish a native vector of at most 32 rows and 64 KiB of encoded values.
   Larger results retain the spillable-vector format and receiver behavior."
   [^ByteBuffer out ^long position ^long count]
-  (let [end (.position out)
+  (let [end     (.position out)
         payload (+ position 8)
-        size (- end payload)]
-    (if (and (<= count 32) (<= size 65536))
+        size    (- end payload)]
+    (if (and (<= count 32)
+             (<= size 65536))
       (do
         ;; Compact only the bounded small reply. Absolute bulk put supports
         ;; overlapping regions without allocating a copy or an adapter.

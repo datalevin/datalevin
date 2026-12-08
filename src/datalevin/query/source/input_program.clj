@@ -11,6 +11,7 @@
   "Own ordinary parsed :in bindings before v2 descriptor/session callbacks.
   Binding expansion uses the engine's Relation representation and shared join."
   (:require
+   [datalevin.inline :as inl]
    [datalevin.db :as db]
    [datalevin.parser :as parser]
    [datalevin.query.source :as source]
@@ -42,8 +43,6 @@
 
 (defn- containers!
   [runtime ^long rows ^long width]
-  (when (> rows Integer/MAX_VALUE)
-    (fail! :query-source/limit :inputs))
   (retain!
     runtime
     (control/reserve!
@@ -135,14 +134,16 @@
     :collection
     (let [read! (inputs/item-reader input)
           _     (containers! runtime 0 (count columns))
-          rows  (FastList.) attrs (zipmap columns (range))]
+          rows  (FastList.)
+          attrs (zipmap columns (range))]
       (loop []
         (check!)
         (when-let [[item] (read!)]
           ;; Complete and own the child before pulling a producer's next item.
           ;; A nested binding can itself expand into several correlated rows.
           (let [rel          (binding! runtime check! join! child item)
-                ^List tuples (:tuples rel) n (.size tuples)]
+                ^List tuples (:tuples rel)
+                n            (.size tuples)]
             (when (> (+ (long (.size rows)) (long n)) Integer/MAX_VALUE)
               (fail! :query-source/limit :inputs))
             (containers! runtime n (count columns))
@@ -200,7 +201,7 @@
                         (rt/with-context runtime {:source-symbol symbol}
                           (fn [_] (native/validate! input)))
                         {:symbol symbol :native input})
-                      (satisfies? source/IQuerySource input)
+                      (inl/implements-protocol? source/IQuerySource input)
                       {:symbol symbol :source input}
                       (collection/collection? input)
                       {:symbol symbol
@@ -218,9 +219,11 @@
                            (parse!
                              parser/parse-rules
                              (value/owned-copy input check!))))
-                  (let [rel          (binding! runtime check! join! layout input)
+                  (let [rel          (binding! runtime check! join! layout
+                                               input)
                         ^List tuples (:tuples rel)
-                        constants    (when (and single? (= 1 (.size tuples)))
+                        constants    (when (and single?
+                                                (= 1 (.size tuples)))
                                        (zipmap columns
                                                (vec ^objects (.get tuples 0))))]
                     (cond-> (update result :relation join! rel)
@@ -229,32 +232,33 @@
           initial layouts)]
     ;; Pull only one extra argument to detect arity; never count an unused tail.
     (ensure! (nil? (read!)))
-    (let [parsed (window! parsed (:scalars prepared))
-          plain  (into #{}
-                       (remove #(.startsWith (name %) "?"))
-                       (keys (:scalars prepared)))
+    (let [parsed  (window! parsed (:scalars prepared))
+          plain   (into #{}
+                        (remove #(.startsWith (name %) "?"))
+                        (keys (:scalars prepared)))
 
           ;; Plain scalar names currently serve dynamic windows. Function
           ;; arguments using them need the ordinary host-symbol resolver bridge.
-          _ (when (and (seq plain)
-                       (seq (parser/collect
-                              #(and (or (instance? Predicate %)
-                                        (instance? Function %))
-                                    (some
-                                      (fn [arg]
-                                        (and
-                                          (instance? Constant arg)
-                                          (contains? plain (:value arg))))
-                                      (:args %)))
-                              (:qwhere parsed))))
-              (fail! :query-source/unsupported :inputs))
+          _       (when (and (seq plain)
+                             (seq (parser/collect
+                                    #(and (or (instance? Predicate %)
+                                              (instance? Function %))
+                                          (some
+                                            (fn [arg]
+                                              (and
+                                                (instance? Constant arg)
+                                                (contains? plain (:value arg))))
+                                            (:args %)))
+                                    (:qwhere parsed))))
+                    (fail! :query-source/unsupported :inputs))
 
           rel     (:relation prepared)
           columns (filterv
                     #(not (contains? plain (:variable %)))
                     (collection/columns check! rel))
           ;; Dropped window parameters do not change row multiplicity.
-          attrs   (:attrs rel) rows (FastList.)]
+          attrs   (:attrs rel)
+          rows    (FastList.)]
       (containers! runtime (.size ^List (:tuples rel)) (count columns))
       (doseq [^objects row (:tuples rel)]
         (check!)

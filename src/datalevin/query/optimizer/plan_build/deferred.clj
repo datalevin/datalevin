@@ -132,7 +132,8 @@
 
 (defn- selective-anchor-node?
   [{:keys [bound mcount]}]
-  (and (= 1 (long mcount)) (seq bound)))
+  (and (= 1 (long mcount))
+       (seq bound)))
 
 (defn- projection-only-clause?
   [db projected-vars connection-vars {:keys [attr var val range pred]}]
@@ -168,7 +169,7 @@
 
 (defn- attribute-group-placements
   [plan-trace]
-  (loop [plans plan-trace
+  (loop [plans      plan-trace
          step-index (long 0)
          hash-count (long 0)
          placements {}]
@@ -197,14 +198,15 @@
 
 (defn- post-hash-merge-attrs
   [plan-trace]
-  (loop [steps (seq (mapcat :steps plan-trace))
+  (loop [steps       (seq (mapcat :steps plan-trace))
          after-hash? false
-         attrs #{}]
+         attrs       #{}]
     (if-let [step (first steps)]
       (let [step-type (qplan/step-type step)]
         (recur (next steps)
                (or after-hash? (= :hash-join step-type))
-               (if (and after-hash? (= :merge step-type))
+               (if (and after-hash?
+                        (= :merge step-type))
                  (into attrs (map first) (:attrs-v step))
                  attrs)))
       attrs)))
@@ -233,29 +235,30 @@
                               (vals groups))
         candidate-vars  (into #{} (mapcat #(map :var (:clauses %)))
                               (vals groups))]
-    (loop [plans plan-trace
+    (loop [plans         plan-trace
            previous-size (long 0)
-           seen #{}
-           savings (double 0.0)]
+           seen          #{}
+           savings       (double 0.0)]
       (if-let [{:keys [steps size]} (first plans)]
         (let [input-size (max previous-size (long (or size 0)))
               [seen savings]
               (reduce
                 (fn [[seen savings] step]
                   (if (= :merge (qplan/step-type step))
-                    (let [attrs-v       (:attrs-v step)
-                          movable       (into #{}
-                                              (comp (map first)
-                                                    (filter candidate-attrs))
-                                              attrs-v)
-                          remaining     (filterv
-                                          #(not (contains? movable (first %)))
+                    (let [attrs-v   (:attrs-v step)
+                          movable   (into #{}
+                                          (comp (map first)
+                                                (filter candidate-attrs))
                                           attrs-v)
+                          remaining (filterv
+                                      #(not (contains? movable (first %)))
+                                      attrs-v)
                           remaining-vars
                           (filterv #(not (contains? candidate-vars %))
                                    (:vars step))
-                          full-cost     (double
-                                          (estimate-scan-v-cost step input-size))
+                          full-cost (double
+                                      (estimate-scan-v-cost
+                                        step input-size))
                           remaining-cost
                           (if (seq remaining)
                             (double
@@ -397,16 +400,22 @@
 
 (defn- movable-attribute
   [step ^long width]
-  (when (and (= :merge (qplan/step-type step)) (= width (count (:cols step)))
+  (when (and (= :merge (qplan/step-type step))
+             (= width (count (:cols step)))
              (= 1 (count (:vars step)) (count (:attrs-v step)))
-             (not (:result step)) (not (:sample step)))
+             (not (:result step))
+             (not (:sample step)))
     (let [[_ options :as entry] (first (:attrs-v step))]
-      (when (and (not (:skip? options)) (nil? (:fidx options)))
+      (when (and (not (:skip? options))
+                 (nil? (:fidx options)))
         entry))))
 
 (defn- movable-range-filter?
   [db [pa po] [fa fo]]
-  (and (nil? (:pred po)) (:range-pred? fo) (:pred fo) (not= pa fa)
+  (and (nil? (:pred po))
+       (:range-pred? fo)
+       (:pred fo)
+       (not= pa fa)
        ;; A residual predicate could throw on rows that previously lacked
        ;; the projected value. Only native typed ranges are total here.
        (let [schema (db/-schema db)
@@ -427,7 +436,8 @@
                            (< b (count (:cols step)))
                            (or (nil? (:in-cols step))
                                (< b (count (:in-cols step))))
-                           (not (:result step)) (not (:sample step))))
+                           (not (:result step))
+                           (not (:sample step))))
                     (:steps plan)))
           tail))
 
@@ -498,7 +508,8 @@
             before   (:steps previous)
             n        (long (or (:size previous) 0))
             m        (long (or (:size current) n))]
-        (when (and (< (long c/init-exec-size-threshold) n) (< m n)
+        (when (and (< (long c/init-exec-size-threshold) n)
+                   (< m n)
                    (< 1 (count before)))
           (let [input       (nth before (- (count before) 2))
                 projection  (peek before)
@@ -510,12 +521,14 @@
                   (when (and (= (:index projection) (:index filter-step))
                              (< (long (:index projection)) a)
                              (movable-range-filter? db projected filtered))
-                    (reorder-profitable-filter trace idx input projection filter-step
+                    (reorder-profitable-filter trace idx input projection
+                                               filter-step
                                                n m)))))))))))
 
 (defn order-local-filters
   [db trace]
-  (loop [trace (vec trace) idx 1]
+  (loop [trace (vec trace)
+         idx   1]
     (if (< idx (count trace))
       (recur (or (filter-before-projection db trace idx) trace) (inc idx))
       trace)))
@@ -550,7 +563,8 @@
   [db {:keys [plan attribute-group-planning] :as alternative}]
   (let [ordered (reference-filters/order-filters db plan)]
     (cond-> (assoc alternative :plan ordered)
-      (and attribute-group-planning (not= ordered plan))
+      (and attribute-group-planning
+           (not= ordered plan))
       (update :attribute-group-planning
               (fn [summary]
                 (let [placements (attribute-group-placements ordered)]

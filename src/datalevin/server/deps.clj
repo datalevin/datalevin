@@ -49,7 +49,8 @@
   ([label contract deps]
    (validate label contract deps {}))
   ([label contract deps {:keys [strict?]}]
-   (let [{:keys [callbacks values]} contract
+   (let [{:keys [callbacks values]}
+         contract
          callbacks  (vec callbacks)
          missing    (into []
                           (remove #(present? deps %))

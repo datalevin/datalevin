@@ -83,16 +83,16 @@
             (local/workload-setup-timeout-ms cluster-id
                                              default-setup-timeout-ms)
             (fn [conn]
-              (let [db       @conn
-                    present  (set (d/q '[:find [?k ...]
-                                         :where
-                                         [?e :append.meta/key ?k]]
-                                       db))
-                    missing  (remove present (range (long (:key-count test))))
-                    tx-data  (mapv (fn [k]
-                                     {:append.meta/key     (long k)
-                                      :append.meta/version 0})
-                                   missing)]
+              (let [db      @conn
+                    present (set (d/q '[:find [?k ...]
+                                        :where
+                                        [?e :append.meta/key ?k]]
+                                      db))
+                    missing (remove present (range (long (:key-count test))))
+                    tx-data (mapv (fn [k]
+                                    {:append.meta/key     (long k)
+                                     :append.meta/version 0})
+                                  missing)]
                 (when (seq tx-data)
                   (d/transact! conn tx-data)))))
           (swap! initialized-clusters conj cluster-id))))))

@@ -8,7 +8,8 @@
 ;; You must not remove this notice, or any other, from this software.
 ;;
 (ns ^:no-doc datalevin.rules
-  "Rule parsing, stratification, recursive evaluation, and optimization dispatch."
+  "Rule parsing, stratification, recursive evaluation, and optimization
+  dispatch."
   (:require
    [clojure.edn :as edn]
    [clojure.set :as set]
@@ -92,7 +93,7 @@
 
 (defn parse-rules
   [rules]
-  (let [rules (if (string? rules) (edn/read-string rules) rules)
+  (let [rules  (if (string? rules) (edn/read-string rules) rules)
         parsed (dp/parse-rules rules)]
     ;; Reuse validation's parsed headers. Ordinary rules keep their original
     ;; grouped branches without an additional copying/normalization pass.
@@ -233,7 +234,8 @@
   [context clauses head-vars resolve-fn]
   (let [clauses  (vec clauses)
         terminal (peek clauses)]
-    (if (and terminal (rule-call? context terminal))
+    (if (and terminal
+             (rule-call? context terminal))
       (let [prefix-context (reduce resolve-fn context (pop clauses))
             prefix-rels    (:rels prefix-context)]
         (if (some r/rel-empty prefix-rels)
@@ -265,10 +267,10 @@
   (let [context (assoc context :current-rule rule-name)]
     (reduce
       (fn [rel branch]
-        (let [delta-bounds   (extract-delta-bound-values context branch)
-              branch-context (cond-> context
-                               delta-bounds
-                               (assoc :delta-bound-values delta-bounds))
+        (let [delta-bounds           (extract-delta-bound-values context branch)
+              branch-context         (cond-> context
+                                       delta-bounds
+                                       (assoc :delta-bound-values delta-bounds))
               [[_ & args] & clauses] branch
               ordered-clauses        (reorder-clauses clauses context)
               projected-rel          (eval-rule-branch branch-context
@@ -288,36 +290,40 @@
         (if-let [fast-rel (eval-linear-eav-branch-with-dedup
                             context branch seen-set)]
           (r/sum-rel rel fast-rel)
-          (let [delta-bounds   (extract-delta-bound-values context branch)
-                branch-context (cond-> context
-                                 delta-bounds
-                                 (assoc :delta-bound-values delta-bounds))
-                [[_ & args] & clauses] branch
-                ordered-clauses        (reorder-clauses clauses context)
-                body-res-context       (reduce resolve-fn branch-context
-                                               ordered-clauses)
-                body-rel               (reduce j/hash-join
-                                           (:rels body-res-context))
-                projected-rel          (project-rule-result body-rel args)
-                deduped-rel            (r/difference-with-seen! projected-rel
-                                                                seen-set)]
+          (let [delta-bounds     (extract-delta-bound-values context branch)
+                branch-context   (cond-> context
+                                   delta-bounds
+                                   (assoc :delta-bound-values delta-bounds))
+                [[_ & args] & clauses]
+                branch
+                ordered-clauses  (reorder-clauses clauses context)
+                body-res-context (reduce resolve-fn branch-context
+                                         ordered-clauses)
+                body-rel         (reduce j/hash-join
+                                     (:rels body-res-context))
+                projected-rel    (project-rule-result body-rel args)
+                deduped-rel      (r/difference-with-seen! projected-rel
+                                                          seen-set)]
             (r/sum-rel rel deduped-rel))))
       (empty-rel-for-rule rule-name (:rules context))
       rule-branches)))
 
 (defn- branch-requires?
   [branch var context]
-  (loop [clauses (rest branch) bound #{}]
+  (loop [clauses (rest branch)
+         bound   #{}]
     (if (empty? clauses)
       false
       (let [clause       (first clauses)
             required     (clause-required-vars clause context)
             next-clauses (rest clauses)]
         (cond
-          (and (seq? clause) (= 'and (first clause)))
+          (and (seq? clause)
+               (= 'and (first clause)))
           (recur (concatv (rest clause) next-clauses) bound)
 
-          (and (some #{var} required) (not (bound var)))
+          (and (some #{var} required)
+               (not (bound var)))
           true
 
           :else
@@ -484,9 +490,9 @@
             ;; small. Once the observed fanout and the already-known pending
             ;; frontier predict work comparable to a full attribute scan,
             ;; return the first unexpanded queue position.
-            (loop [cursor        0
+            (loop [cursor         0
                    observed-edges 0
-                   scan-count    -1]
+                   scan-count     -1]
               (if (or (>= cursor (.size queue))
                       (transitive-output-saturated?
                         tuples output-domain-size))
@@ -508,18 +514,25 @@
                           (when (.add seen neighbor)
                             (.add queue neighbor)
                             (add-bound-transitive-tuple! tuples neighbor))))))
-                  (let [next-cursor   (inc cursor)
-                        observations  next-cursor
-                        observed      (+ observed-edges n)
-                        pending       (- (.size queue) next-cursor)
-                        eligible?     (and full-scan?
-                                           (>= observations
-                                               bound-transitive-full-scan-min-observations)
-                                           (>= pending
-                                               bound-transitive-full-scan-min-pending))
-                        scan-count'   (if (and eligible? (neg? scan-count))
-                                        (long (db/-count db [nil attr nil]))
-                                        scan-count)]
+                  (let [next-cursor  (inc cursor)
+                        observations next-cursor
+                        observed     (+ observed-edges n)
+                        pending
+                        (- (.size queue) next-cursor)
+                        eligible?
+                        (and
+                          full-scan?
+                          (>=
+                            observations
+                            bound-transitive-full-scan-min-observations)
+                          (>=
+                            pending
+                            bound-transitive-full-scan-min-pending))
+                        scan-count'
+                        (if (and eligible?
+                                 (neg? scan-count))
+                          (long (db/-count db [nil attr nil]))
+                          scan-count)]
                     (cond
                       (transitive-output-saturated?
                         tuples output-domain-size)
@@ -783,7 +796,8 @@
   ([scc rules] (temporal-index scc rules nil))
   ([scc rules cache]
    (let [cache-map (when cache @cache)]
-     (if (and cache-map (cache-map scc))
+     (if (and cache-map
+              (cache-map scc))
        (cache-map scc)
        (let [ag         (build-attributes-graph scc rules)
              candidates (find-temporal-candidates ag)
@@ -855,20 +869,20 @@
 (defn- build-stratum-seeds
   [context args entry-renamed-branches entry-renamed-head stratum-set
    stratum-recursive?]
-  (let [required-indices (required-seeds entry-renamed-branches
-                                         entry-renamed-head context)
-        bound-indices    (bound-arg-indices args context)
+  (let [required-indices     (required-seeds entry-renamed-branches
+                                             entry-renamed-head context)
+        bound-indices        (bound-arg-indices args context)
         ;; When recursion preserves certain head vars unchanged, we can
         ;; safely seed on those bound args (lightweight magic-set style)
-        stable-indices   (stable-head-idxs entry-renamed-branches
-                                           stratum-set)
-        magic-indices    (set/intersection bound-indices stable-indices)
-        constant-indices (into #{}
-                               (keep-indexed
-                                 (fn [idx arg]
-                                   (when (not (shape/free-var? arg))
-                                     idx)))
-                               args)
+        stable-indices       (stable-head-idxs entry-renamed-branches
+                                               stratum-set)
+        magic-indices        (set/intersection bound-indices stable-indices)
+        constant-indices     (into #{}
+                                   (keep-indexed
+                                     (fn [idx arg]
+                                       (when (not (shape/free-var? arg))
+                                         idx)))
+                                   args)
         stable-const-indices (set/intersection stable-indices
                                                constant-indices)
         ;; Seeding recursive strata with constant arguments can drop
@@ -876,16 +890,17 @@
         ;; introduce new head values), so only seed on required vars
         ;; when recursion is involved. Constants are also safe if the
         ;; corresponding head var is stable through recursion.
-        seed-indices (sort
-                       (if stratum-recursive?
-                         (set/union required-indices magic-indices
-                                    stable-const-indices)
-                         (set/union required-indices constant-indices
-                                    bound-indices)))
+        seed-indices         (sort
+                               (if stratum-recursive?
+                                 (set/union required-indices magic-indices
+                                            stable-const-indices)
+                                 (set/union required-indices constant-indices
+                                            bound-indices)))
         ;; warm start: only when a single outer relation already covers
         ;; all head vars
         warm-start
-        (when (and stratum-recursive? (every? shape/free-var? args))
+        (when (and stratum-recursive?
+                   (every? shape/free-var? args))
           (when-let [rel (some #(when (every? (set entry-renamed-head)
                                               (keys (:attrs %)))
                                   %)
@@ -996,7 +1011,8 @@
     (if magic-seeds
       (reduce
         (fn [acc [rname seed-rel]]
-          (if (and seed-rel (stratum-set rname))
+          (if (and seed-rel
+                   (stratum-set rname))
             (let [head-vars (rest (ffirst (full-renamed-rules rname)))
                   seed-rel  (rename-rel-attrs seed-rel head-vars)]
               (update acc rname r/sum-rel seed-rel))
@@ -1042,12 +1058,17 @@
                        :rule-totals base-rule-rels))
          :evaluate! (fn [iter-context rname]
                       (when-let [branches (rec-branches-map rname)]
-                        (eval-rule-body-with-dedup iter-context rname branches resolve-clause-fn (seen-sets rname))))
+                        (eval-rule-body-with-dedup iter-context rname branches
+                                                   resolve-clause-fn
+                                                   (seen-sets rname))))
          :merge! (fn [totals new-deltas]
-                   (if (and temporal-elim? (not *keep-temporal-intermediates*))
-                     (if (some r/rel-not-empty (vals new-deltas)) new-deltas totals)
+                   (if (and temporal-elim?
+                            (not *keep-temporal-intermediates*))
+                     (if (some r/rel-not-empty (vals new-deltas)) new-deltas
+                       totals)
                      (reduce (fn [acc rname]
-                               (if-let [diff (new-deltas rname)] (update acc rname r/sum-rel diff) acc))
+                               (if-let [diff (new-deltas rname)]
+                                 (update acc rname r/sum-rel diff) acc))
                              totals stratum)))
          ;; Check for magic explosion before publishing the next iteration.
          :growth! (when magic-threshold
@@ -1071,10 +1092,10 @@
             stratum-recursive? (:recursive? info)]
         (if-not stratum
           (raise "Rule not found in strata" {:rule rule-name})
-          (let [stratum-set    (set stratum)
-                temporal-cache (:temporal-idx-cache (meta deps))
+          (let [stratum-set        (set stratum)
+                temporal-cache     (:temporal-idx-cache (meta deps))
                 ;; 1. Rename rules in stratum to avoid collision & freshen vars
-                renamed-rules-map (rename-stratum-rules rules stratum)
+                renamed-rules-map  (rename-stratum-rules rules stratum)
                 full-renamed-rules (merge rules renamed-rules-map)
                 rules-context      (assoc context :rules full-renamed-rules)
                 stratum-branches   (mapcat identity (vals renamed-rules-map))
@@ -1090,7 +1111,8 @@
                                                      (:rels context))))
                                          args)
                 precompute?        (and stratum-recursive?
-                                        (get context :precompute-rule-rels? true)
+                                        (get context :precompute-rule-rels?
+                                             true)
                                         (seq external-heads)
                                         (not has-bound-args?))
                 precompute-context
@@ -1109,16 +1131,17 @@
                 base-rule-rels     (merge (:rule-rels context) precomputed-rels)
 
                 ;; Detection of Temporal Elimination
-                temporal-idx   (when stratum-recursive?
-                                 (temporal-index stratum renamed-rules-map
-                                                 temporal-cache))
-                temporal-elim? (or *temporal-elimination*
-                                   (and *auto-optimize-temporal*
-                                        temporal-idx))
+                temporal-idx       (when stratum-recursive?
+                                     (temporal-index stratum renamed-rules-map
+                                                     temporal-cache))
+                temporal-elim?     (or *temporal-elimination*
+                                       (and *auto-optimize-temporal*
+                                            temporal-idx))
 
                 ;; 2. Determine Required Seeds
-                entry-renamed-branches (renamed-rules-map rule-name)
-                entry-renamed-head     (rest (ffirst entry-renamed-branches))
+                entry-renamed-branches
+                (renamed-rules-map rule-name)
+                entry-renamed-head (rest (ffirst entry-renamed-branches))
 
                 {:keys [seed-rels warm-start]}
                 (build-stratum-seeds context args entry-renamed-branches
@@ -1142,32 +1165,33 @@
                                             stratum-set full-renamed-rules)
 
                 ;; 4. Evaluate Base Cases
-                magic-seeds     (:magic-seeds context)
-                start-totals    (eval-stratum-base-cases
-                                  context rule-name stratum base-branches-map
-                                  clean-context full-renamed-rules seed-rels
-                                  base-rule-rels warm-start magic-seeds
-                                  stratum-set resolve-clause-fn)
+                magic-seeds        (:magic-seeds context)
+                start-totals       (eval-stratum-base-cases
+                                     context rule-name stratum base-branches-map
+                                     clean-context full-renamed-rules seed-rels
+                                     base-rule-rels warm-start magic-seeds
+                                     stratum-set resolve-clause-fn)
 
                 ;; Track initial magic seed size for explosion detection
-                init-magic-size (if magic-seeds
-                                  (reduce-kv
-                                    (fn [^long acc _ rel]
-                                      (let [^List ts (:tuples rel)]
-                                        (if ts (+ acc (.size ts)) acc)))
-                                    0 magic-seeds)
-                                  0)
+                init-magic-size    (if magic-seeds
+                                     (reduce-kv
+                                       (fn [^long acc _ rel]
+                                         (let [^List ts (:tuples rel)]
+                                           (if ts (+ acc (.size ts)) acc)))
+                                       0 magic-seeds)
+                                     0)
 
-                magic-threshold (when (pos? ^long init-magic-size)
-                                  (* ^long init-magic-size
-                                     ^long c/magic-explosion-factor))
+                magic-threshold    (when (pos? ^long init-magic-size)
+                                     (* ^long init-magic-size
+                                        ^long c/magic-explosion-factor))
 
-                final-totals    (run-stratum-fixpoint
-                                  start-totals stratum-recursive? stratum
-                                  clean-context full-renamed-rules seed-rels
-                                  base-rule-rels empty-stratum-rels
-                                  rec-branches-map stratum-deps temporal-elim?
-                                  magic-threshold resolve-clause-fn)]
+                final-totals
+                (run-stratum-fixpoint
+                  start-totals stratum-recursive? stratum
+                  clean-context full-renamed-rules seed-rels
+                  base-rule-rels empty-stratum-rels
+                  rec-branches-map stratum-deps temporal-elim?
+                  magic-threshold resolve-clause-fn)]
             (map-rule-result (final-totals rule-name)
                              entry-renamed-head args)))))))
 
@@ -1197,9 +1221,10 @@
   (when (::clause/required-heads? (meta (:rules context)))
     (let [n (clause/required-count (get (:rules context) rule-name))]
       (when (pos? n)
-        (let [bound (context-bound-vars context)
+        (let [bound   (context-bound-vars context)
               missing (into #{} (filter #(or (= '_ %)
-                                             (and (shape/free-var? %) (not (bound %)))))
+                                             (and (shape/free-var? %)
+                                                  (not (bound %)))))
                             (take n args))]
           (when (seq missing)
             (raise "Insufficient bindings: " missing " must be bound in "
@@ -1211,33 +1236,37 @@
       specialized
         (let [{:keys [rules stratum recursive?]}
               (context-stratum context rule-name)
-            bound-vars    (context-bound-vars context)
-            base-pattern  (binding-pattern args bound-vars)
-            base-bound?   (some #{:b} base-pattern)
-            stratum-set    (when stratum (set stratum))
-            branches       (when stratum (rules rule-name))
-            head-vars      (when branches (rest (ffirst branches)))
-            required-idxs (if (and recursive? branches)
-                            (required-seeds branches head-vars context)
-                            #{})
-            stable-idxs   (if (and recursive? branches)
-                            (stable-head-idxs branches stratum-set)
-                            #{})
-            bound-idxs    (set (bound-indices base-pattern))
-            magic-idxs    (set/intersection bound-idxs stable-idxs)
-            seedable-idxs (set/union required-idxs magic-idxs)
+              bound-vars    (context-bound-vars context)
+              base-pattern  (binding-pattern args bound-vars)
+              base-bound?   (some #{:b} base-pattern)
+              stratum-set   (when stratum (set stratum))
+              branches      (when stratum (rules rule-name))
+              head-vars     (when branches (rest (ffirst branches)))
+              required-idxs (if (and recursive?
+                                     branches)
+                              (required-seeds branches head-vars context)
+                              #{})
+              stable-idxs   (if (and recursive?
+                                     branches)
+                              (stable-head-idxs branches stratum-set)
+                              #{})
+              bound-idxs    (set (bound-indices base-pattern))
+              magic-idxs    (set/intersection bound-idxs stable-idxs)
+              seedable-idxs (set/union required-idxs magic-idxs)
             ;; Avoid over-adornment for recursive rules when extra bound args
             ;; would explode magic seeds; only keep seedable bound indices.
-            magic-pattern (if (and recursive? base-bound? (seq stable-idxs))
-                            (mapv (fn [idx p]
-                                    (if (and (= p :b)
-                                             (contains? seedable-idxs idx))
-                                      :b
-                                      :f))
-                                  (range (count base-pattern))
-                                  base-pattern)
-                            base-pattern)
-            has-bound?    (some #{:b} magic-pattern)]
+              magic-pattern (if (and recursive?
+                                     base-bound?
+                                     (seq stable-idxs))
+                              (mapv (fn [idx p]
+                                      (if (and (= p :b)
+                                               (contains? seedable-idxs idx))
+                                        :b
+                                        :f))
+                                    (range (count base-pattern))
+                                    base-pattern)
+                              base-pattern)
+              has-bound?    (some #{:b} magic-pattern)]
         (if (and *magic-rewrite?*
                  has-bound?
                  recursive?
@@ -1314,7 +1343,8 @@
         expanded
         (mapv
           (fn [branch]
-            (let [[head-clause & body-clauses] branch
+            (let [[head-clause & body-clauses]
+                  branch
 
                   head-vars    (rest head-clause)
                   mapping      (zipmap head-vars args)
@@ -1339,7 +1369,8 @@
       (let [join-vars (filterv shape/free-var? args)]
         [(apply list 'or-join join-vars
                 (mapv (fn [ex]
-                        (if (and (seq ex) (nil? (next ex)))
+                        (if (and (seq ex)
+                                 (nil? (next ex)))
                           (first ex)
                           (cons 'and ex)))
                       expanded))]))))
@@ -1350,7 +1381,8 @@
    never be executed as a replacement for the rule relation. Nested rule
    boundaries remain intact."
   [{:keys [rules rules-deps] :as context} clause]
-  (when (and (seq rules) (rule-call? context clause))
+  (when (and (seq rules)
+             (rule-call? context clause))
     (let [deps (or rules-deps (dependency-graph rules))
           src  (shape/clause-source clause)
           head (shape/clause-head clause)
@@ -1386,7 +1418,8 @@
           (expand-rule context rules deps src head args)
 
           ;; (or ...)
-          (and (sequential? head) (= 'or (first head)))
+          (and (sequential? head)
+               (= 'or (first head)))
           (let [[_ & branches] head]
             [(ensure-src
                src
@@ -1397,13 +1430,15 @@
                      (let [expanded
                            (expand-clauses context rules deps [branch]
                                            nested-rule?)]
-                       (if (and (seq expanded) (nil? (next expanded)))
+                       (if (and (seq expanded)
+                                (nil? (next expanded)))
                          (first expanded)
                          (cons 'and expanded))))
                    branches)))])
 
           ;; (and ...)
-          (and (sequential? head) (= 'and (first head)))
+          (and (sequential? head)
+               (= 'and (first head)))
           (let [[_ & sub-clauses] head]
             [(ensure-src
                src
@@ -1412,7 +1447,8 @@
                                      nested-rule?)))])
 
           ;; (not ...)
-          (and (sequential? head) (= 'not (first head)))
+          (and (sequential? head)
+               (= 'not (first head)))
           (let [[_ & sub-clauses] head]
             [(ensure-src
                src
@@ -1430,7 +1466,8 @@
                                       nested-rule?)))])
 
           ;; (not-join ...)
-          (and (sequential? head) (= 'not-join (first head)))
+          (and (sequential? head)
+               (= 'not-join (first head)))
           (let [[_ vars & sub-clauses] head]
             [(ensure-src
                src
@@ -1439,7 +1476,8 @@
                                       nested-rule?)))])
 
           ;; (or-join ...)
-          (and (sequential? head) (= 'or-join (first head)))
+          (and (sequential? head)
+               (= 'or-join (first head)))
           (let [[_ vars & branches] head]
             [(ensure-src
                src
@@ -1450,7 +1488,8 @@
                      (let [expanded
                            (expand-clauses context rules deps [branch]
                                            nested-rule?)]
-                       (if (and (seq expanded) (nil? (next expanded)))
+                       (if (and (seq expanded)
+                                (nil? (next expanded)))
                          (first expanded)
                          (cons 'and expanded))))
                    branches)))])
@@ -1463,7 +1502,7 @@
   [{:keys [rules rules-deps] :as context}]
   (if (empty? rules)
     context
-    (let [deps (or rules-deps (dependency-graph rules))
+    (let [deps      (or rules-deps (dependency-graph rules))
           old-where (get-in context [:parsed-q :qorig-where])
           new-where (expand-clauses
                       context rules deps old-where false)]

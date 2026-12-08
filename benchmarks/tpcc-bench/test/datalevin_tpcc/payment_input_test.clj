@@ -5,7 +5,8 @@
    [datalevin-tpcc.generate :as g]
    [datalevin-tpcc.postgres :as postgres]
    [datalevin-tpcc.sqlite :as sqlite])
-  (:import [java.util Random]))
+  (:import
+   [java.util Random]))
 
 (def ^:private drivers
   [#'datalevin/gen-input #'sqlite/gen-input #'postgres/gen-input])
@@ -23,7 +24,8 @@
                                 (if (= bound 100)
                                   (do (swap! draws inc) (dec draw))
                                   0)))]
-                      (generate r {:warehouses 1 :c-cust 0 :c-last 0} :payment)))
+                      (generate r {:warehouses 1 :c-cust 0 :c-last 0}
+                                :payment)))
                   (range 1 101))]
         (is (= 100 @draws) "one lookup-method draw per Payment")
         (is (= (vec (concat (repeat 60 true) (repeat 40 false)))
@@ -33,12 +35,14 @@
 
 (deftest payment-input-distribution-matches-across-drivers
   (doseq [warehouses [1 3]]
-    (let [opts {:warehouses warehouses :c-cust 127 :c-last 37}
+    (let [opts    {:warehouses warehouses :c-cust 127 :c-last 37}
           samples (mapv (fn [generate]
                           (let [r (Random. 42)]
-                            (vec (repeatedly 10000 #(generate r opts :payment)))))
+                            (vec (repeatedly 10000
+                                             #(generate r opts :payment)))))
                         drivers)]
-      (is (apply = samples) "the same seed produces identical Payments on all backends")
+      (is (apply = samples)
+          "the same seed produces identical Payments on all backends")
       (doseq [[generate inputs] (map vector drivers samples)]
         (testing (str generate " warehouses=" warehouses)
           (is (<= 5800 (count (filter :by-name? inputs)) 6200)
@@ -48,8 +52,9 @@
 (deftest remote-payment-and-terminal-locations
   (doseq [generate drivers
           warehouses [1 3]]
-    (let [r (Random. 42)
-          opts (g/terminal-options {:warehouses warehouses :c-cust 127 :c-last 37} 4)
+    (let [r      (Random. 42)
+          opts   (g/terminal-options {:warehouses warehouses :c-cust 127
+                                      :c-last 37} 4)
           inputs (vec (repeatedly 10000 #(generate r opts :payment)))
           remote (filter #(not= (:w %) (:c-w %)) inputs)]
       (is (every? #(= (:home-w opts) (:w %)) inputs))
@@ -62,6 +67,7 @@
              (set (repeatedly 100 #(let [input (generate r opts :stock-level)]
                                      [(:w input) (:d input)])))))
       (is (= (* warehouses 10)
-             (count (set (map #(select-keys (g/terminal-options {:warehouses warehouses} %)
+             (count (set (map #(select-keys (g/terminal-options
+                                              {:warehouses warehouses} %)
                                             [:home-w :home-d])
                               (range (* warehouses 10))))))))))

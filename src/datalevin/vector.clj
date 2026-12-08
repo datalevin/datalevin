@@ -10,6 +10,7 @@
 (ns ^:no-doc datalevin.vector
   "Vector indexing and search"
   (:require
+   [datalevin.inline :as inl]
    [datalevin.lmdb :as l]
    [datalevin.util :as u :refer [raise]]
    [datalevin.spill :as sp]
@@ -185,7 +186,7 @@
 
 (defn- vec-checkpoint-max-buffer-bytes
   [lmdb]
-  (let [opts (or (i/env-opts lmdb) {})
+  (let [opts      (or (i/env-opts lmdb) {})
         requested (or (:wal-vec-max-buffer-bytes opts)
                       (:vec-max-buffer-bytes opts)
                       c/*wal-vec-max-buffer-bytes*
@@ -194,7 +195,7 @@
 
 (defn- vec-checkpoint-chunk-bytes
   [lmdb]
-  (let [opts (or (i/env-opts lmdb) {})
+  (let [opts      (or (i/env-opts lmdb) {})
         requested (or (:wal-vec-chunk-bytes opts)
                       (:vec-chunk-bytes opts)
                       c/*wal-vec-chunk-bytes*
@@ -203,14 +204,14 @@
 
 (defn- vec-checkpoint-interval-ms
   [lmdb]
-  (let [opts (or (i/env-opts lmdb) {})
+  (let [opts      (or (i/env-opts lmdb) {})
         requested (or (:wal-vec-checkpoint-interval-ms opts)
                       c/*wal-vec-checkpoint-interval-ms*)]
     (long (max 1 (long requested)))))
 
 (defn- vec-checkpoint-max-lsn-delta
   [lmdb]
-  (let [opts (or (i/env-opts lmdb) {})
+  (let [opts      (or (i/env-opts lmdb) {})
         requested (or (:wal-vec-max-lsn-delta opts)
                       c/*wal-vec-max-lsn-delta*)]
     (long (max 1 (long requested)))))
@@ -258,7 +259,8 @@
                 (i/get-value lmdb c/kv-info c/wal-marker-b
                              :keyword :bytes))
         curr   (cond
-                 (and slot-a slot-b)
+                 (and slot-a
+                      slot-b)
                  (if (>= ^long (:revision slot-a)
                          ^long (:revision slot-b))
                    slot-a
@@ -325,7 +327,7 @@
 
 (defn- checkpoint-stats-snapshot
   [checkpoint-stats total-bytes]
-  (let [m (if (some? checkpoint-stats) @checkpoint-stats {})
+  (let [m     (if (some? checkpoint-stats) @checkpoint-stats {})
         bytes (or (:vec-checkpoint-bytes m) total-bytes)]
     {:vec-checkpoint-count (nonneg-long (:vec-checkpoint-count m))
      :vec-checkpoint-duration-ms
@@ -341,13 +343,14 @@
           replay-floor (replay-floor-lsn meta)]
       (if (and (number? applied-lsn)
                (number? replay-floor))
-        ;; Replay lag is defined as retained vector delta count from replay floor.
+        ;; Replay lag is defined as retained vector delta count from replay
+        ;; floor.
         (nonneg-long (inc (- ^long applied-lsn ^long replay-floor)))
         0))))
 
 (defn- checkpoint-state
   [lmdb meta checkpoint-stats]
-  (let [m (meta-map meta)
+  (let [m     (meta-map meta)
         stats (checkpoint-stats-snapshot checkpoint-stats
                                          (maybe-long (:total-bytes m)))]
     {:current-snapshot-lsn  (current-snapshot-lsn m)
@@ -368,8 +371,10 @@
   [meta lsn]
   (let [current  (current-snapshot-lsn meta)
         previous (previous-snapshot-lsn meta)]
-    (or (and (some? current) (>= ^long current ^long lsn))
-        (and (some? previous) (>= ^long previous ^long lsn)))))
+    (or (and (some? current)
+             (>= ^long current ^long lsn))
+        (and (some? previous)
+             (>= ^long previous ^long lsn)))))
 
 (defn- replay-floor-meta
   [meta commit-lsn]
@@ -384,7 +389,8 @@
 
 (defn- replay-floor-put-tx
   [lmdb domain commit-lsn]
-  (when (and (some? commit-lsn) (>= ^long commit-lsn 0))
+  (when (and (some? commit-lsn)
+             (>= ^long commit-lsn 0))
     (let [old-meta (meta-map (i/get-value lmdb c/vec-meta-dbi domain
                                           :string :data))
           new-meta (replay-floor-meta old-meta commit-lsn)]
@@ -393,10 +399,10 @@
 
 (defn- checkpoint-meta
   [old-meta chunk-count total-bytes target-lsn]
-  (let [now-ms     (System/currentTimeMillis)
-        meta0      (-> (meta-map old-meta)
-                       (dissoc :vec-current-snapshot-lsn
-                               :vec-previous-snapshot-lsn))
+  (let [now-ms      (System/currentTimeMillis)
+        meta0       (-> (meta-map old-meta)
+                        (dissoc :vec-current-snapshot-lsn
+                                :vec-previous-snapshot-lsn))
         old-current (current-snapshot-lsn meta0)
         old-replay  (replay-floor-lsn meta0)
         meta1       (assoc meta0
@@ -416,17 +422,18 @@
 
 (defn- checkpoint-to-lmdb
   [lmdb ^DTLV$usearch_index_t index ^String domain & [index-opts]]
-  (let [target-lsn   (txn-log-applied-lsn lmdb)
-        total-bytes  (VecIdx/serializedLength index)
-        chunk-size   (long (vec-checkpoint-chunk-bytes lmdb))
-        safe-buffer  (long (min (long (vec-checkpoint-max-buffer-bytes lmdb))
-                                (long Integer/MAX_VALUE)))
-        old-meta     (i/get-value lmdb c/vec-meta-dbi domain :string :data)
-        old-chunks   (long (or (:chunk-count old-meta) 0))
-        chunk-count  (long (Math/ceil (/ (double total-bytes)
-                                         (double chunk-size))))
-        txs          (java.util.ArrayList.)]
-    ;; Remove prior chunks in the same LMDB write txn so stale chunks are not kept.
+  (let [target-lsn  (txn-log-applied-lsn lmdb)
+        total-bytes (VecIdx/serializedLength index)
+        chunk-size  (long (vec-checkpoint-chunk-bytes lmdb))
+        safe-buffer (long (min (long (vec-checkpoint-max-buffer-bytes lmdb))
+                               (long Integer/MAX_VALUE)))
+        old-meta    (i/get-value lmdb c/vec-meta-dbi domain :string :data)
+        old-chunks  (long (or (:chunk-count old-meta) 0))
+        chunk-count (long (Math/ceil (/ (double total-bytes)
+                                        (double chunk-size))))
+        txs         (java.util.ArrayList.)]
+    ;; Remove prior chunks in the same LMDB write txn so stale chunks are not
+    ;; kept.
     (dotimes [i old-chunks]
       (.add txs (l/kv-tx :del c/vec-index-dbi [domain i] :data)))
     (if (<= total-bytes safe-buffer)
@@ -442,7 +449,7 @@
                     end      (int (min (unchecked-add offset-l
                                                      (long chunk-size))
                                        total-bytes))
-                    chunk  (Arrays/copyOfRange all-bytes offset end)]
+                    chunk    (Arrays/copyOfRange all-bytes offset end)]
                 (.add txs (l/kv-tx :put c/vec-index-dbi
                                    [domain i] chunk :data :bytes)))))
           (finally
@@ -465,7 +472,8 @@
           (finally
             (.delete tmp-file)))))
     (.add txs (l/kv-tx :put c/vec-meta-dbi domain
-                       (cond-> (checkpoint-meta old-meta chunk-count total-bytes target-lsn)
+                       (cond-> (checkpoint-meta old-meta chunk-count total-bytes
+                                                target-lsn)
                          index-opts (assoc :index-opts index-opts))
                        :string :data))
     (i/transact-kv lmdb txs)
@@ -483,12 +491,13 @@
       (if (<= total-bytes safe-buffer)
         ;; Buffer mode: load chunks into one byte[] then call native load.
         (let [all-bytes (byte-array (int total-bytes))]
-          (loop [i 0, offset 0]
+          (loop [i      0,
+                 offset 0]
             (when (< i chunk-count)
-              (let [chunk0 (or (i/get-value lmdb c/vec-index-dbi
-                                            [domain i] :data :bytes)
-                               (raise "Missing vector blob chunk in LMDB"
-                                      {:domain domain :chunk-id i}))
+              (let [chunk0       (or (i/get-value lmdb c/vec-index-dbi
+                                                  [domain i] :data :bytes)
+                                     (raise "Missing vector blob chunk in LMDB"
+                                            {:domain domain :chunk-id i}))
                     ^bytes chunk chunk0
                     len          (alength chunk)]
                 (System/arraycopy ^bytes chunk 0 ^bytes all-bytes
@@ -500,7 +509,8 @@
               (finally
                 (.close buf)))))
         ;; File-spool mode: materialize chunks to a temp file then load.
-        (let [tmp-file (File/createTempFile "vec-load-" ".tmp" (vec-temp-dir lmdb))]
+        (let [tmp-file (File/createTempFile "vec-load-" ".tmp"
+                                            (vec-temp-dir lmdb))]
           (try
             (with-open [fos (FileOutputStream. tmp-file)]
               (dotimes [i chunk-count]
@@ -508,7 +518,8 @@
                                               [domain i] :data :bytes)
                                  (raise "Missing vector blob chunk in LMDB"
                                         {:domain domain :chunk-id i}))
-                      ^bytes chunk chunk0]
+                      ^bytes chunk
+                      chunk0]
                   (.write ^FileOutputStream fos chunk))))
             (VecIdx/load index (.getAbsolutePath tmp-file))
             (finally
@@ -567,7 +578,8 @@
                                  (nonneg-long (inc ^long applied-lsn))))
           lag-trigger?       (and (some? lag-lsn)
                                   (>= ^long lag-lsn ^long max-lsn-delta))
-          last-checkpoint-ms (checkpoint-last-checkpoint-ms meta checkpoint-stats)
+          last-checkpoint-ms (checkpoint-last-checkpoint-ms
+                               meta checkpoint-stats)
           interval-trigger?  (or (nil? last-checkpoint-ms)
                                  (>= (- now-ms ^long last-checkpoint-ms)
                                      ^long interval-ms))]
@@ -699,7 +711,8 @@
           (raise "Vector index is closed." {:domain domain}))
         (let [id (.incrementAndGet max-vec)]
           (vreset! vec-id id)
-          ;; Apply LMDB mapping first; mutate in-memory index only after success.
+          ;; Apply LMDB mapping first; mutate in-memory index only after
+          ;; success.
           (let [commit-lsn (txn-log-next-lsn lmdb)
                 meta-op    (replay-floor-put-tx lmdb domain commit-lsn)
                 txs        (cond-> [(l/kv-tx :put vecs-dbi vec-ref id
@@ -759,7 +772,8 @@
         (when @closed?
           (raise "Vector index is closed." {:domain domain}))
         (let [[stored-ref ids] (stored-vec-entry lmdb vecs-dbi vec-ref)]
-          ;; Apply LMDB deletion first; mutate in-memory index only after success.
+          ;; Apply LMDB deletion first; mutate in-memory index only after
+          ;; success.
           (let [commit-lsn (txn-log-next-lsn lmdb)
                 meta-op    (when (seq ids)
                              (replay-floor-put-tx lmdb domain commit-lsn))
@@ -811,12 +825,14 @@
           (let [{:keys [total-bytes]} (checkpoint-to-lmdb
                                       lmdb index domain
                                       {:domain domain :dimensions dimensions
-                                       :metric-type metric-type :quantization quantization
-                                       :connectivity connectivity :expansion-add expansion-add
+                                       :metric-type metric-type
+                                       :quantization quantization
+                                       :connectivity connectivity
+                                       :expansion-add expansion-add
                                        :expansion-search expansion-search})
-                completed-ms (System/currentTimeMillis)
-                duration-ms (nonneg-long
-                             (- completed-ms started-ms))]
+                completed-ms          (System/currentTimeMillis)
+                duration-ms           (nonneg-long
+                                       (- completed-ms started-ms))]
             (checkpoint-stats-success! checkpoint-stats total-bytes duration-ms
                                        completed-ms))
           (catch Throwable e
@@ -879,8 +895,10 @@
     (let [rlock (.readLock vec-lock)]
       (.lock rlock)
       (try
-        (let [query                    (vec->arr dimensions quantization query-vec)
-              ^VecIdx$SearchResult res (search index query quantization (int top))
+        (let [query                    (vec->arr dimensions quantization
+                                                 query-vec)
+              ^VecIdx$SearchResult res (search index query quantization
+                                               (int top))
               ^longs keys              (.getKeys res)]
           (case display
             :refs       (search-refs vecs keys vec-filter)
@@ -948,11 +966,11 @@
     (doseq [[vec-ref vec-data] entries]
       (i/add-vec index vec-ref vec-data))
     (let [^VectorIndex index index
-          ^List entries       (if (instance? List entries)
-                                entries
-                                (vec entries))
-          n                   (.size entries)
-          batch-size          (long max-add-batch-size)]
+          ^List entries      (if (instance? List entries)
+                               entries
+                               (vec entries))
+          n                  (.size entries)
+          batch-size         (long max-add-batch-size)]
       (cond
         (zero? n) nil
 
@@ -978,19 +996,20 @@
               (aset refs idx (nth entry 0))
               (aset arrays idx
                     (vec->arr dimensions quantization (nth entry 1)))))
-          (let [lmdb        (.-lmdb index)
-                raw-index   (.-index index)
-                vecs-dbi    (.-vecs-dbi index)
-                vecs        (.-vecs index)
-                max-vec     (.-max-vec index)
-                domain      (.-domain index)
-                fname       (.-fname index)
-                ^ReentrantReadWriteLock vec-lock (.-vec-lock index)
-                stats       (.-checkpoint-stats index)
-                wlock       (.writeLock vec-lock)
-                tx-lock     (l/write-txn lmdb)
-                ids         (long-array n)
-                txs         (ArrayList. (unchecked-inc-int n))]
+          (let [lmdb      (.-lmdb index)
+                raw-index (.-index index)
+                vecs-dbi  (.-vecs-dbi index)
+                vecs      (.-vecs index)
+                max-vec   (.-max-vec index)
+                domain    (.-domain index)
+                fname     (.-fname index)
+                ^ReentrantReadWriteLock vec-lock
+                (.-vec-lock index)
+                stats     (.-checkpoint-stats index)
+                wlock     (.writeLock vec-lock)
+                tx-lock   (l/write-txn lmdb)
+                ids       (long-array n)
+                txs       (ArrayList. (unchecked-inc-int n))]
             (.lock wlock)
             (try
               (when @(.-closed? index)
@@ -1074,13 +1093,14 @@
              (open-vec-blob-dbis lmdb))
          (doseq [dbi [vecs-dbi c/vec-index-dbi c/vec-meta-dbi]]
            (i/get-dbi lmdb dbi false)))
-       (let [[max-vec-id vecs]   (init-vecs lmdb vecs-dbi)
+       (let [[max-vec-id vecs] (init-vecs lmdb vecs-dbi)
              index             (create-index dimensions metric-type
                                              quantization connectivity
                                              expansion-add expansion-search)]
          ;; Prefer LMDB blob. If absent, migrate from legacy .vid file.
          (when-not (load-from-lmdb lmdb index domain)
-           (when (and create? (u/file-exists fname))
+           (when (and create?
+                      (u/file-exists fname))
              (VecIdx/load index fname)
              (checkpoint-to-lmdb lmdb index domain)
              (u/delete-files fname)))
@@ -1091,41 +1111,43 @@
                       :vec-checkpoint-bytes
                       (nonneg-long (or (:total-bytes meta-val) 0))
                       :vec-checkpoint-failure-count 0})
-               vi (->VectorIndex lmdb
-                                 (volatile! false)
-                                 index
-                                 fname
-                                 domain
-                                 dimensions
-                                 metric-type
-                                 quantization
-                                 connectivity
-                                 expansion-add
-                                 expansion-search
-                                 vecs-dbi
-                                 vecs
-                                 (AtomicLong. max-vec-id)
-                                 search-opts
-                                 checkpoint-stats
-                                 (ReentrantReadWriteLock.))]
+               vi       (->VectorIndex lmdb
+                                       (volatile! false)
+                                       index
+                                       fname
+                                       domain
+                                       dimensions
+                                       metric-type
+                                       quantization
+                                       connectivity
+                                       expansion-add
+                                       expansion-search
+                                       vecs-dbi
+                                       vecs
+                                       (AtomicLong. max-vec-id)
+                                       search-opts
+                                       checkpoint-stats
+                                       (ReentrantReadWriteLock.))]
            (swap! l/vector-indices assoc fname vi)
            vi))))))
 
 (defn ^:no-doc open-vector-index
   "Reuse a live index or open existing vector storage without creating DBIs or
   migrating a legacy file. Serialize initialization and publication with server
-  clients on the store monitor. Return nil when initialization requires a write."
+  clients on the store monitor. Return nil when initialization requires a
+  write."
   [lmdb opts]
   (locking lmdb
     (let [fname (index-fname lmdb (str (get opts :domain c/default-domain)))
           index (get @l/vector-indices fname)]
-      (if (and index (not (i/vec-closed? index)))
+      (if (and index
+               (not (i/vec-closed? index)))
         index
         (new-vector-index* lmdb opts false)))))
 
 (defn new-vector-index
   [lmdb opts]
-  (if (satisfies? i/IRemoteKV lmdb)
+  (if (inl/implements-protocol? i/IRemoteKV lmdb)
     (i/remote-new-vector-index lmdb opts)
     (new-vector-index* lmdb opts)))
 

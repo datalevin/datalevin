@@ -111,10 +111,13 @@
                     :stream stream :file (str file)}))
         ;; Hash and construct from the same bytes, not two reads of the path.
         (let [bytes (Files/readAllBytes (.toPath file))
-              hash (.formatHex (HexFormat/of)
-                               (.digest (MessageDigest/getInstance "SHA-256") bytes))]
-          (when (and sha256 (not= sha256 hash))
-            (raise "Compression dictionary checksum does not match the stored generation"
+              hash  (.formatHex (HexFormat/of)
+                                (.digest (MessageDigest/getInstance "SHA-256")
+                                         bytes))]
+          (when (and sha256
+                     (not= sha256 hash))
+            (raise "Compression dictionary checksum does not match the "
+                   "stored generation"
                      {:error :compression/dictionary-mismatch :stream stream
                       :file (str file) :expected sha256 :actual hash}))
           [(assoc descriptor :sha256 hash)
@@ -124,19 +127,24 @@
 
 (defn open-compression
   "Validate persisted encoding and load its immutable dictionaries. New modes
-  can only be selected when creating an environment; changing them needs a rebuild."
+  can only be selected when creating an environment; changing them needs a
+  rebuild."
   [dir opts loaded-info]
   (let [key-mode (compression-mode opts :key-compress :hu)
         val-mode (compression-mode opts :val-compress :zstd)
         stored   (:compression loaded-info)
 
-        _ (when (and (seq loaded-info) (nil? stored)
-                     (some #(not= :none %)
-                           [key-mode val-mode
-                            (compression-mode loaded-info :key-compress :hu)
-                            (compression-mode loaded-info :val-compress :zstd)]))
-            (raise "Changing compression requires rebuilding into a new environment"
-                   {:error :compression/rebuild-required}))
+        _
+        (when (and (seq loaded-info)
+                   (nil? stored)
+                   (some #(not= :none %)
+                         [key-mode val-mode
+                          (compression-mode loaded-info :key-compress :hu)
+                          (compression-mode loaded-info :val-compress
+                                            :zstd)]))
+          (raise
+            "Changing compression requires rebuilding into a new environment"
+            {:error :compression/rebuild-required}))
 
         manifest (or stored
                      {:generation (str (UUID/randomUUID))
@@ -151,7 +159,8 @@
                            (and (contains? #{:none supported} method)
                                 (or (= :none method)
                                     (and (string? sha256)
-                                         (re-matches #"[0-9a-f]{64}" sha256))))))
+                                         (re-matches #"[0-9a-f]{64}"
+                                                     sha256))))))
                        [[:key :hu] [:value :zstd]]))
         (raise "Invalid or unsupported compression manifest"
                {:error :compression/invalid-manifest}))
@@ -160,7 +169,8 @@
               :when
               (and (contains? opts option)
                    (not= mode (get-in stored [stream :method])))]
-        (raise "Compression option conflicts with the stored generation; rebuild required"
+        (raise "Compression option conflicts with the stored generation; "
+               "rebuild required"
                {:error     :compression/mode-conflict
                 :option    option
                 :requested mode
@@ -226,11 +236,11 @@
   "Return frequencies of byte-pair and terminal symbols for keys,
   if there are enough keys in DB; otherwise return nil."
   [db]
-  (let [dbis  (list-dbis db)
-        lists (map #(do (open-dbi db %) (list-dbi? db %)) dbis)
-        sizes (map #(entries db %) dbis)
+  (let [dbis        (list-dbis db)
+        lists       (map #(do (open-dbi db %) (list-dbi? db %)) dbis)
+        sizes       (map #(entries db %) dbis)
         sample-size ^long (long c/*compress-sample-size*)
-        total ^long (long (reduce + 0 sizes))]
+        total       ^long (long (reduce + 0 sizes))]
     (when (< sample-size total)
       (let [freqs (init-key-freqs)
             ratio (/ (double sample-size) (double total))]
@@ -245,11 +255,11 @@
   "return a list of bytes if there are enough values in DB,
   otherwise return nil"
   [db]
-  (let [dbis  (filter #(when-not (list-dbi? db %) (open-dbi db %) %)
-                      (list-dbis db))
-        sizes (map #(entries db %) dbis)
+  (let [dbis        (filter #(when-not (list-dbi? db %) (open-dbi db %) %)
+                            (list-dbis db))
+        sizes       (map #(entries db %) dbis)
         sample-size ^long (long c/*compress-sample-size*)
-        total ^long (long (reduce + 0 sizes))]
+        total       ^long (long (reduce + 0 sizes))]
     (when (< sample-size total)
       (let [valbytes (FastList.)
             ratio    (/ (double sample-size) (double total))]

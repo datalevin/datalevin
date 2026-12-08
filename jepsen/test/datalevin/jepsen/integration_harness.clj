@@ -141,63 +141,64 @@
     (try
       (doseq [node (:nodes test-map)]
         (jdb/setup! db test-map node))
-      (let [opened         (client/open! client test-map "n1")
-            _              (client/setup! opened test-map)
-            process-id     (atom -1)
-            history-ops    (atom [])
-            record-op!     (fn [op]
-                             (let [[invoke-op completion-op]
-                                   (invoke-history-op!
-                                    opened
-                                    test-map
-                                    (swap! process-id inc)
-                                    op)]
-                               (swap! history-ops into [invoke-op completion-op])
-                               completion-op))
-            cluster-id     (:datalevin/cluster-id test-map)
-            leader-before  (:leader (local/wait-for-single-leader!
-                                     cluster-id
-                                     60000))
-            _              (doseq [op pre-ops]
-                             (record-op! op))
-            pre-fault-lsn  (local/node-progress-lsn cluster-id
-                                                   leader-before)
+      (let [opened              (client/open! client test-map "n1")
+            _                   (client/setup! opened test-map)
+            process-id          (atom -1)
+            history-ops         (atom [])
+            record-op!          (fn [op]
+                                  (let [[invoke-op completion-op]
+                                        (invoke-history-op!
+                                         opened
+                                         test-map
+                                         (swap! process-id inc)
+                                         op)]
+                                    (swap! history-ops into
+                                           [invoke-op completion-op])
+                                    completion-op))
+            cluster-id          (:datalevin/cluster-id test-map)
+            leader-before       (:leader (local/wait-for-single-leader!
+                                          cluster-id
+                                          60000))
+            _                   (doseq [op pre-ops]
+                                  (record-op! op))
+            pre-fault-lsn       (local/node-progress-lsn cluster-id
+                                                        leader-before)
             pre-fault-survivors (vec (remove #{leader-before}
                                              (:nodes test-map)))
             ;; The synthetic history records pre-ops as completed before the
             ;; failover. A quorum that includes the old leader is not enough:
             ;; after killing that leader, any survivor may be promoted.
-            _              (when (and (pos? (long (or pre-fault-lsn 0)))
-                                      (seq pre-fault-survivors))
-                             (local/wait-for-nodes-at-least-lsn!
-                              cluster-id
-                              pre-fault-survivors
-                              pre-fault-lsn
-                              local-history-convergence-timeout-ms))
-            failover-op    (jn/invoke! nemesis
-                                       test-map
-                                       {:type :info
-                                        :process :nemesis
-                                        :f :kill-leader})
-            _              (doseq [op during-fault-ops]
-                             (record-op! op))
-            stabilize-op   (jn/invoke! nemesis
-                                       test-map
-                                       {:type :info
-                                        :process :nemesis
-                                        :f :stabilize-leader})
-            _              (doseq [op post-ops]
-                             (record-op! op))
-            leader-after   (:leader (local/wait-for-single-leader!
-                                     cluster-id
-                                     local-history-convergence-timeout-ms))
+            _                   (when (and (pos? (long (or pre-fault-lsn 0)))
+                                           (seq pre-fault-survivors))
+                                  (local/wait-for-nodes-at-least-lsn!
+                                   cluster-id
+                                   pre-fault-survivors
+                                   pre-fault-lsn
+                                   local-history-convergence-timeout-ms))
+            failover-op         (jn/invoke! nemesis
+                                            test-map
+                                            {:type :info
+                                             :process :nemesis
+                                             :f :kill-leader})
+            _                   (doseq [op during-fault-ops]
+                                  (record-op! op))
+            stabilize-op        (jn/invoke! nemesis
+                                            test-map
+                                            {:type :info
+                                             :process :nemesis
+                                             :f :stabilize-leader})
+            _                   (doseq [op post-ops]
+                                  (record-op! op))
+            leader-after        (:leader (local/wait-for-single-leader!
+                                          cluster-id
+                                          local-history-convergence-timeout-ms))
             ;; The local-history smoke checks validate recorded client history.
             ;; Do not fail them solely because a surviving follower is still
             ;; behind the post-failover leader after the disruption window.
-            checker-result (checker/check checker
-                                          test-map
-                                          (history/history @history-ops)
-                                          nil)]
+            checker-result      (checker/check checker
+                                               test-map
+                                               (history/history @history-ops)
+                                               nil)]
         {:test-map test-map
          :history @history-ops
          :checker-result checker-result

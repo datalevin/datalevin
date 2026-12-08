@@ -8,7 +8,8 @@
 ;; You must not remove this notice, or any other, from this software.
 ;;
 (ns ^:no-doc datalevin.rules.eav
-  "Compiled EAV branch evaluation, cached adjacency, and projected deduplication."
+  "Compiled EAV branch evaluation, cached adjacency, and projected
+  deduplication."
   (:require
    [datalevin.db :as db]
    [datalevin.query.shape :as shape]
@@ -33,10 +34,16 @@
         e-call     (call-pos e)
         v-call     (call-pos v)]
     (cond
-      (and (some? e-head) (nil? e-call) (some? v-call) (nil? v-head))
+      (and (some? e-head)
+           (nil? e-call)
+           (some? v-call)
+           (nil? v-head))
       {:attr attr, :head-pos e-head, :call-pos v-call, :bound-side :v}
 
-      (and (some? v-head) (nil? v-call) (some? e-call) (nil? e-head))
+      (and (some? v-head)
+           (nil? v-call)
+           (some? e-call)
+           (nil? e-head))
       {:attr attr, :head-pos v-head, :call-pos e-call, :bound-side :e})))
 
 (def ^:private output-source-call 0)
@@ -152,7 +159,7 @@
 
 (defn- cached-eav-adjacencies
   [context ^DB db eav-plans]
-  (let [n (count eav-plans)
+  (let [n   (count eav-plans)
         res (object-array n)]
     (dotimes [i n]
       (aset res i (cached-eav-adjacency context db (eav-plans i))))
@@ -201,29 +208,30 @@
   [{:keys [^Relation delta-rel ^ints call-rel-idxs ^longs head-types
            ^ints head-idxs eav-plans]}
    ^HashMap eav-index]
-  (let [head-count       (alength head-types)
-        eav-head-pos     (int (:head-pos (first eav-plans)))
-        key-count        (dec head-count)
-        candidate-idxs   (int-array key-count)
-        initial-idxs     (int-array key-count)
-        valid?           (loop [head-pos 0, key-pos 0]
-                           (if (< head-pos head-count)
-                             (if (= head-pos eav-head-pos)
-                               (recur (unchecked-inc-int head-pos) key-pos)
-                               (if (= output-source-call
-                                      (aget head-types head-pos))
-                                 (let [call-pos (aget head-idxs head-pos)]
-                                   (aset candidate-idxs key-pos
-                                         (aget call-rel-idxs call-pos))
-                                   (aset initial-idxs key-pos
-                                         (aget call-rel-idxs head-pos))
-                                   (recur (unchecked-inc-int head-pos)
-                                          (unchecked-inc-int key-pos)))
-                                 false))
-                             true))]
+  (let [head-count     (alength head-types)
+        eav-head-pos   (int (:head-pos (first eav-plans)))
+        key-count      (dec head-count)
+        candidate-idxs (int-array key-count)
+        initial-idxs   (int-array key-count)
+        valid?         (loop [head-pos 0,
+                              key-pos  0]
+                         (if (< head-pos head-count)
+                           (if (= head-pos eav-head-pos)
+                             (recur (unchecked-inc-int head-pos) key-pos)
+                             (if (= output-source-call
+                                    (aget head-types head-pos))
+                               (let [call-pos (aget head-idxs head-pos)]
+                                 (aset candidate-idxs key-pos
+                                       (aget call-rel-idxs call-pos))
+                                 (aset initial-idxs key-pos
+                                       (aget call-rel-idxs head-pos))
+                                 (recur (unchecked-inc-int head-pos)
+                                        (unchecked-inc-int key-pos)))
+                               false))
+                           true))]
     (when valid?
       (let [groups          (HashMap.)
-            domain         (HashSet.)
+            domain          (HashSet.)
             ^List tuples    (:tuples delta-rel)
             initial-out-idx (aget call-rel-idxs eav-head-pos)
             scratch         (object-array key-count)
@@ -285,7 +293,8 @@
   [context branch ^HashSet seen-set]
   (when-let [plan (linear-eav-branch-plan context branch)]
     (let [{:keys [^DB db ^Relation delta-rel ^ints call-rel-idxs head-vars
-                  ^longs head-types ^ints head-idxs eav-plans]} plan
+                  ^longs head-types ^ints head-idxs eav-plans]}
+          plan
           ^List delta-tuples (:tuples delta-rel)
           acc                (FastList.)
           eav-count          (count eav-plans)
@@ -303,7 +312,8 @@
                                (object-array
                                  (alength ^ints (:candidate-idxs keyed-seen))))
           keyed-lookup       (when keyed-seen (r/array-lookup))]
-      (when (and delta-tuples (pos? (.size delta-tuples)))
+      (when (and delta-tuples
+                 (pos? (.size delta-tuples)))
         (dotimes [i (.size delta-tuples)]
           (let [^objects delta-tuple (.get delta-tuples i)]
             (case eav-count
@@ -336,15 +346,16 @@
                         (.get values0 j) nil)))))
 
               2
-              (let [values0  ^List (.get ^HashMap (aget eav-indexes 0)
-                                          (call-value
-                                            delta-tuple call-rel-idxs
-                                            (aget eav-call-idxs 0)))
-                    values1  ^List (.get ^HashMap (aget eav-indexes 1)
-                                          (call-value
-                                            delta-tuple call-rel-idxs
-                                            (aget eav-call-idxs 1)))]
-                (when (and values0 values1)
+              (let [values0 ^List (.get ^HashMap (aget eav-indexes 0)
+                                         (call-value
+                                           delta-tuple call-rel-idxs
+                                           (aget eav-call-idxs 0)))
+                    values1 ^List (.get ^HashMap (aget eav-indexes 1)
+                                         (call-value
+                                           delta-tuple call-rel-idxs
+                                           (aget eav-call-idxs 1)))]
+                (when (and values0
+                           values1)
                   (dotimes [j (.size values0)]
                     (let [v0 (.get values0 j)]
                       (dotimes [k (.size values1)]

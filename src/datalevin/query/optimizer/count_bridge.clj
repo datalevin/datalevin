@@ -25,7 +25,8 @@
   [schema node key]
   (some
     (fn [{:keys [attr var]}]
-      (when (and (= key var) (= :db.type/ref (:db/valueType (schema attr))))
+      (when (and (= key var)
+                 (= :db.type/ref (:db/valueType (schema attr))))
         attr))
     (:free node)))
 
@@ -147,7 +148,8 @@
                (not (scan/writing? database))
                (not (db/pending-tx-cache? database))
                (every?
-                 #(#{:init :merge :link :hash-join :identity} (plan/step-type %))
+                 #(#{:init :merge :link :hash-join :identity}
+                   (plan/step-type %))
                  steps))
       (let [nodes  (select-keys graph entities)
             schema (db/-schema database)]
@@ -164,10 +166,12 @@
                 (let [nodes (scan/update-nodes database nodes)]
                   (when (every? #(<= 1 (long (:mcount %)) 1000000) (vals nodes))
                     (->> shapes
-                         (keep #(price-bridge database schema nodes estimates %))
+                         (keep #(price-bridge database schema nodes estimates
+                                              %))
                          (filter
                            #(and
                               (< (double (:cost %)) (* 0.9 (double incumbent)))
-                              (< (double (:work %)) (* 1.5 (double incumbent)))))
+                              (< (double (:work %))
+                                 (* 1.5 (double incumbent)))))
                          (sort-by :cost)
                          first)))))))))))

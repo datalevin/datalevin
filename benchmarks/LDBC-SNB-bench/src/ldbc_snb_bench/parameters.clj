@@ -190,9 +190,10 @@
                                 (let [text (str v)]
                                   (when (str/blank? text)
                                     (throw (ex-info
-                                             (str "Expected a non-blank value for "
-                                                  (name key) " in "
-                                                  (str/upper-case (name query)))
+                                             (str
+                                               "Expected a non-blank value for "
+                                               (name key) " in "
+                                               (str/upper-case (name query)))
                                              {:query query
                                               :parameter key
                                               :value v})))
@@ -215,9 +216,9 @@
 (defn read-official-file
   "Read one official interactive_N_param.txt file."
   [query file]
-  (let [query            (query-key query)
+  (let [query             (query-key query)
         {:keys [columns]} (get official-specs query)
-        file             (io/file file)]
+        file              (io/file file)]
     (when-not columns
       (throw (ex-info (str "No official substitution file exists for "
                            (str/upper-case (name query)))
@@ -246,7 +247,7 @@
                            :actual headers})))
         (mapv
           (fn [[offset line]]
-            (let [values (split-pipe line)
+            (let [values  (split-pipe line)
                   line-no (+ offset 2)]
               (when-not (= (count columns) (count values))
                 (throw (ex-info (str "Wrong column count in " (.getPath file)
@@ -307,7 +308,8 @@
       (throw (ex-info (str "Parameter suite does not exist: " path)
                       {:path path})))
     (let [form (edn/read-string (slurp file :encoding "UTF-8"))
-          form (if (and (map? form) (map? (:parameters form)))
+          form (if (and (map? form)
+                        (map? (:parameters form)))
                  (:parameters form)
                  form)]
       (when-not (map? form)
@@ -324,14 +326,17 @@
                                        (throw (ex-info
                                                 (str "Parameter rows for "
                                                      raw-query
-                                                     " must be a map or sequence")
+                                                     (clojure.core/str
+                                                       " must be a map or "
+                                                       "sequence"))
                                                 {:query query
                                                  :value raw-rows})))]
                            (when (empty? rows)
                              (throw (ex-info (str "No parameter rows for "
                                                   raw-query)
                                              {:query query})))
-                           [query (mapv #(normalize-parameter-map query %) rows)])))
+                           [query (mapv #(normalize-parameter-map query %)
+                                        rows)])))
                   form)
             canonical (.getCanonicalPath ^File file)]
         (when (empty? parameters)

@@ -2,7 +2,8 @@
 ;; Distributed under the Eclipse Public License 2.0.
 (ns ^:no-doc datalevin.server.notifications
   "Ephemeral, coalescing database change notifications."
-  (:import [java.util UUID]))
+  (:import
+   [java.util UUID]))
 
 (defn topic [] (atom (UUID/randomUUID)))
 
@@ -21,10 +22,11 @@
   (let [deadline (+ (System/nanoTime) (* (long timeout-ms) 1000000))]
     (locking topic
       (loop []
-        (let [current @topic
+        (let [current   @topic
               remaining (- deadline (System/nanoTime))]
           (if (or (nil? token) (not= token current) (<= remaining 0))
-            {:token current :changed? (and (some? token) (not= token current))}
+            {:token current :changed? (and (some? token)
+                                           (not= token current))}
             (do
               (.wait ^Object topic (quot remaining 1000000)
                      (int (rem remaining 1000000)))

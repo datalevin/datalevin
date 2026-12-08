@@ -10,6 +10,7 @@
 (ns ^:no-doc datalevin.server.ha
   "High Availability helpers and runtime state."
   (:require
+   [datalevin.inline :as inl]
    [clojure.string :as s]
    [datalevin.command :as cmd]
    [datalevin.constants :as c]
@@ -192,7 +193,8 @@
 
 (defn- older-authority-version?
   [version current-version]
-  (and (integer? version) (integer? current-version)
+  (and (integer? version)
+       (integer? current-version)
        (< (long version) (long current-version))))
 
 (defn same-ha-runtime-state?
@@ -244,11 +246,14 @@
     (apply-state-patch
       current-state
       (if (older-authority-version?
-            (get patch :ha-authority-version (:ha-authority-version expected-state))
+            (get patch :ha-authority-version
+                 (:ha-authority-version expected-state))
             (:ha-authority-version current-state))
         (select-keys patch [:ha-clock-skew-paused? :ha-clock-skew-refresh-future
-                            :ha-clock-skew-refresh-pending? :ha-clock-skew-last-check-ms
-                            :ha-clock-skew-last-observed-ms :ha-clock-skew-last-result])
+                            :ha-clock-skew-refresh-pending?
+                            :ha-clock-skew-last-check-ms
+                            :ha-clock-skew-last-observed-ms
+                            :ha-clock-skew-last-result])
         patch))
     current-state))
 
@@ -340,32 +345,33 @@
   ([m]
    (ha-loop-sleep-ms m nil))
   ([m now-ms]
-   (let [renew-ms  (long (max 100
-                              (long (or (:ha-lease-renew-ms m)
-                                        c/*ha-lease-renew-ms*))))
-         role      (:ha-role m)
-         deadlines (cond-> []
-                     (and (= :candidate role)
-                          (integer? (:ha-candidate-since-ms m))
-                          (integer? (:ha-candidate-delay-ms m)))
-                     (conj (+ (long (:ha-candidate-since-ms m))
-                              (long (:ha-candidate-delay-ms m))))
+   (let [renew-ms     (long (max 100
+                                 (long (or (:ha-lease-renew-ms m)
+                                           c/*ha-lease-renew-ms*))))
+         role         (:ha-role m)
+         deadlines    (cond-> []
+                        (and (= :candidate role)
+                             (integer? (:ha-candidate-since-ms m))
+                             (integer? (:ha-candidate-delay-ms m)))
+                        (conj (+ (long (:ha-candidate-since-ms m))
+                                 (long (:ha-candidate-delay-ms m))))
 
-                     (and (= :candidate role)
-                          (integer? (:ha-candidate-pre-cas-wait-until-ms m)))
-                     (conj (long (:ha-candidate-pre-cas-wait-until-ms m)))
+                        (and (= :candidate role)
+                             (integer? (:ha-candidate-pre-cas-wait-until-ms m)))
+                        (conj (long (:ha-candidate-pre-cas-wait-until-ms m)))
 
-                     (and (= :demoting role)
-                          (or (integer? (:ha-demotion-drain-until-ms m))
-                              (integer? (:ha-demoted-at-ms m))))
-                     (conj (long (or (:ha-demotion-drain-until-ms m)
-                                     (:ha-demoted-at-ms m)))))
-         next-deadline (when (seq deadlines)
-                         (long (reduce min (map long deadlines))))
-         remaining-ms  (when (some? next-deadline)
-                         (let [now-ms (or now-ms (System/currentTimeMillis))
-                               delta  (- (long next-deadline) (long now-ms))]
-                           (long (if (neg? delta) 0 delta))))]
+                        (and (= :demoting role)
+                             (or (integer? (:ha-demotion-drain-until-ms m))
+                                 (integer? (:ha-demoted-at-ms m))))
+                        (conj (long (or (:ha-demotion-drain-until-ms m)
+                                        (:ha-demoted-at-ms m)))))
+         next-deadline
+         (when (seq deadlines)
+           (long (reduce min (map long deadlines))))
+         remaining-ms (when (some? next-deadline)
+                        (let [now-ms (or now-ms (System/currentTimeMillis))
+                              delta  (- (long next-deadline) (long now-ms))]
+                          (long (if (neg? delta) 0 delta))))]
      (if (some? remaining-ms)
        (cond
          (< (long remaining-ms) 1) 1
@@ -377,12 +383,12 @@
   ([m]
    (ha-follower-loop-sleep-ms m nil))
   ([m now-ms]
-   (let [renew-ms (long (max 100
-                             (long (or (:ha-lease-renew-ms m)
-                                       c/*ha-lease-renew-ms*))))
-         idle-ms  (long (min 250
-                             (max 25 (quot renew-ms 4))))
-         role     (:ha-role m)
+   (let [renew-ms   (long (max 100
+                               (long (or (:ha-lease-renew-ms m)
+                                         c/*ha-lease-renew-ms*))))
+         idle-ms    (long (min 250
+                               (max 25 (quot renew-ms 4))))
+         role       (:ha-role m)
          next-sync-not-before-ms
          (when (integer? (:ha-follower-next-sync-not-before-ms m))
            (long (:ha-follower-next-sync-not-before-ms m)))
@@ -471,7 +477,8 @@
 (defn ha-follower-apply-record-with-guard
   ([deps server db-name expected-state record]
    (ha-follower-apply-record-with-guard
-     deps server db-name expected-state record #'drep/apply-ha-follower-txlog-record!))
+     deps server db-name expected-state record
+     #'drep/apply-ha-follower-txlog-record!))
   ([deps server db-name expected-state record apply-record!]
    (let [^Semaphore lock ((:get-lock-fn deps) server db-name)]
      (.acquire lock)
@@ -483,7 +490,8 @@
                     (same-ha-runtime-state?
                       current-state expected-state :ha-follower-loop-running?))
              (if-let [with-store-swap (:with-db-runtime-store-swap-fn deps)]
-               (with-store-swap server db-name #(apply-record! expected-state record))
+               (with-store-swap server db-name
+                                #(apply-record! expected-state record))
                (apply-record! expected-state record))
              (raise "HA follower replay aborted because follower state changed"
                     {:error :ha/follower-stale-state
@@ -514,21 +522,21 @@
          server
          db-name
          (fn []
-           (let [result        (f)
-                 result-state  (cond
-                                 (and (map? result)
-                                      (map? (:state result)))
-                                 (:state result)
+           (let [result       (f)
+                 result-state (cond
+                                (and (map? result)
+                                     (map? (:state result)))
+                                (:state result)
 
-                                 (and (map? result)
-                                      (contains? result :store))
-                                 result
+                                (and (map? result)
+                                     (contains? result :store))
+                                result
 
-                                 :else nil)
-                 local-patch   (when result-state
-                                 (ha-follower-local-side-effect-patch
-                                  expected-state
-                                  result-state))]
+                                :else nil)
+                 local-patch  (when result-state
+                                (ha-follower-local-side-effect-patch
+                                 expected-state
+                                 result-state))]
              ;; Closing and reopening the physical store is not atomic for
              ;; readers unless the replacement is published before the
              ;; runtime write lock is released. The follower loop publishes
@@ -621,11 +629,12 @@
                        (or (nil? state)
                            (not (contains? #{:leader :demoting}
                                            (:ha-role state)))))
-              (log/warn "HA renew promotion could not publish local leader state"
-                        {:db-name db-name
-                         :expected-role (:ha-role expected-state)
-                         :next-role (:ha-role next-state)
-                         :state-role (:ha-role state)}))
+              (log/warn
+                "HA renew promotion could not publish local leader state"
+                {:db-name db-name
+                 :expected-role (:ha-role expected-state)
+                 :next-role (:ha-role next-state)
+                 :state-role (:ha-role state)}))
             state))]
     (if (and promotion-result?
              (= :follower (:ha-role expected-state)))
@@ -648,19 +657,23 @@
                     (not (identical? running?
                                      (:ha-renew-loop-running? m))))
               (.set running? false)
-              ;; Keep renew work outside `update-db` so HA probes and peer/server
+              ;; Keep renew work outside `update-db` so HA probes and
+              ;; peer/server
               ;; operations do not block on control-plane I/O.
-              (let [next-state (binding [drep/*ha-current-state-fn*
-                                         #(get ((:dbs-fn deps) server) db-name)
-                                         drep/*ha-with-local-store-read-fn*
-                                         (fn [f]
-                                           ((:with-db-runtime-store-read-access-fn deps)
-                                            server
-                                            db-name
-                                            f))]
+              (let [next-state (binding
+                                 [drep/*ha-current-state-fn*
+                                  #(get ((:dbs-fn deps) server) db-name)
+
+                                  drep/*ha-with-local-store-read-fn*
+                                  (fn [f]
+                                    ((:with-db-runtime-store-read-access-fn
+                                       deps)
+                                      server
+                                      db-name
+                                      f))]
                                  ((:ha-renew-step-fn deps) db-name m))
-                    state (publish-ha-renew-state!
-                           deps server db-name m next-state running?)]
+                    state      (publish-ha-renew-state!
+                                deps server db-name m next-state running?)]
                 (if (or (nil? state)
                         (nil? (:ha-authority state))
                         (not (identical? running?
@@ -687,19 +700,21 @@
 (defn- sync-and-publish-follower!
   [deps server db-name m running?]
   (let [current-state #(get ((:dbs-fn deps) server) db-name)
-        store-swap #(ha-follower-store-swap-with-guard deps server db-name m %)
+        store-swap
+        #(ha-follower-store-swap-with-guard deps server db-name m %)
         apply-record! (fn [state record]
                         (drep/apply-ha-follower-txlog-record!
                           state record current-state store-swap))
         next-state
-        (binding [drep/*ha-current-state-fn* current-state
+        (binding [drep/*ha-current-state-fn*         current-state
                   drep/*ha-follower-apply-record-fn*
                   (fn [state record]
                     (ha-follower-apply-record-with-guard
                       deps server db-name state record apply-record!))
                   drep/*ha-with-local-store-swap-fn* store-swap
                   drep/*ha-with-local-store-read-fn*
-                  #((:with-db-runtime-store-read-access-fn deps) server db-name %)]
+                  #((:with-db-runtime-store-read-access-fn deps)
+                    server db-name %)]
           ((:ha-follower-sync-step-fn deps) db-name m))]
     (if (identical? m next-state)
       (get ((:dbs-fn deps) server) db-name)
@@ -707,12 +722,14 @@
             {:keys [updated? state]}
             ((:replace-db-state-if-current-fn deps)
              server db-name m running-loop? next-state)]
-        (if-let [patch (when-not updated? (ha-follower-side-effect-patch m next-state))]
+        (if-let [patch (when-not updated? (ha-follower-side-effect-patch
+                                            m next-state))]
           (:state
             ((:transform-db-state-when-fn deps)
              server db-name running-loop?
              #(merge-ha-follower-side-effect-patch
-                % m (select-keys patch ha-follower-local-side-effect-keys) patch)))
+                % m (select-keys patch ha-follower-local-side-effect-keys)
+               patch)))
           state)))))
 
 (defn run-ha-follower-sync-loop
@@ -731,7 +748,8 @@
               ;; Follower replay can block on remote txlog fetch and local apply
               ;; work. Keep it off the authority renew path so lease reads and
               ;; promotions are not rate-limited by replication latency.
-              (let [state (sync-and-publish-follower! deps server db-name m running?)]
+              (let [state (sync-and-publish-follower! deps server db-name m
+                                                      running?)]
                 (if (or (nil? state)
                         (nil? (:ha-authority state))
                         (not (identical? running?
@@ -752,8 +770,8 @@
 
 (defn- submit-ha-loop!
   [^ExecutorService executor ^FutureTask task]
-  (let [caller (Thread/currentThread)
-        submitting? (AtomicBoolean. true)
+  (let [caller           (Thread/currentThread)
+        submitting?      (AtomicBoolean. true)
         reject-shutdown! #(when (.isShutdown executor)
                             (throw (RejectedExecutionException.
                                      "Server worker executor is shut down")))]
@@ -764,10 +782,13 @@
                             ;; Defend against an injected executor running an
                             ;; HA loop synchronously in start. The same worker
                             ;; may run a queued loop after submission returns.
-                            (when (and (identical? caller (Thread/currentThread))
-                                       (.get submitting?))
+                            (when
+                              (and (identical? caller (Thread/currentThread))
+                                   (.get submitting?))
                               (throw (RejectedExecutionException.
-                                       "No worker capacity for HA background loop")))
+                                       (clojure.core/str
+                                         "No worker capacity for HA "
+                                         "background loop"))))
                             (.run task)))
       (finally (.set submitting? false)))
     ;; CallerRunsPolicy silently discards tasks submitted after shutdown.
@@ -775,8 +796,8 @@
 
 (defn ensure-ha-renew-loop
   [deps server db-name]
-  (let [new-running-v (volatile! nil)
-        new-future-v  (volatile! nil)
+  (let [new-running-v   (volatile! nil)
+        new-future-v    (volatile! nil)
         stopped-latch-v (volatile! nil)]
     ((:update-db-fn deps)
      server
@@ -840,8 +861,8 @@
 
 (defn ensure-ha-follower-sync-loop
   [deps server db-name]
-  (let [new-running-v (volatile! nil)
-        new-future-v  (volatile! nil)
+  (let [new-running-v   (volatile! nil)
+        new-future-v    (volatile! nil)
         stopped-latch-v (volatile! nil)]
     ((:update-db-fn deps)
      server
@@ -970,20 +991,25 @@
 (defn- leader-authority-state?
   [m]
   (and (= :leader (:ha-role m))
-       (satisfies? ctrl/ILeaseAuthority (:ha-authority m))))
+       (inl/implements-protocol? ctrl/ILeaseAuthority (:ha-authority m))))
 
 (defn ha-write-admission-error
   [deps server {:keys [type args]}]
   (when (cmd/ha-write? type)
     (when-let [db-name (nth args 0 nil)]
       (when-let [state (get ((:dbs-fn deps) server) db-name)]
-        (if (true? (:ha-require-udf-ready? ((:current-runtime-opts-fn deps) state)))
+        (if (true? (:ha-require-udf-ready? ((:current-runtime-opts-fn deps)
+                                             state)))
           (let [ready-state
                 (:state ((:transform-db-state-when-fn deps)
-                         server db-name (constantly true) (:ensure-udf-readiness-state-fn deps)))]
-            (or (when-not (contains? (sdeps/value deps :udf-admission-exempt-write-types) type)
-                  ((:udf-write-admission-error-fn deps) db-name ready-state))
-                (dha/db-write-admission-error db-name ready-state)))
+                         server db-name (constantly true)
+                          (:ensure-udf-readiness-state-fn deps)))]
+            (or
+              (when-not
+                (contains? (sdeps/value deps :udf-admission-exempt-write-types)
+                           type)
+                ((:udf-write-admission-error-fn deps) db-name ready-state))
+              (dha/db-write-admission-error db-name ready-state)))
           (dha/db-write-admission-error db-name state))))))
 
 (defn ha-write-commit-admission!
@@ -1019,7 +1045,8 @@
      (fn [_]
        (ha-write-commit-admission! deps server message)
        ;; Queueing or a long transaction must not carry a WAL term into a new
-       ;; lease/runtime, even if this node has become leader again in the interim.
+       ;; lease/runtime, even if this node has become leader again in the
+       ;; interim.
        (when-let [err (ha-write-context-error
                        db-name expected-state
                        (get ((:dbs-fn deps) server) db-name))]
@@ -1039,7 +1066,7 @@
 
 (defn- lease-confirms-commit?
   [db-name state ^long txlog-lsn]
-  (let [lease (:ha-authority-lease state)
+  (let [lease         (:ha-authority-lease state)
         confirmed-lsn (:leader-last-applied-lsn lease)]
     ;; The local applied watermark is not proof of authority publication. Check
     ;; coverage first so a new LSN avoids the remaining cached-admission work.
@@ -1056,14 +1083,15 @@
    (publish-ha-write-commit-lsn! deps server db-name txlog-lsn
                                (get ((:dbs-fn deps) server) db-name)))
   ([deps server db-name txlog-lsn expected-state]
-   (when (satisfies? ctrl/ILeaseAuthority (:ha-authority expected-state))
-     (let [state (get ((:dbs-fn deps) server) db-name)
+   (when (inl/implements-protocol? ctrl/ILeaseAuthority
+                                   (:ha-authority expected-state))
+     (let [state     (get ((:dbs-fn deps) server) db-name)
            txlog-lsn (long (or txlog-lsn 0))
-           err (or (when-not (pos? txlog-lsn)
-                     {:reason :invalid-txlog-lsn})
-                   (ha-write-context-error db-name expected-state state)
-                   (when-not (leader-authority-state? state)
-                     {:reason :not-leader}))]
+           err       (or (when-not (pos? txlog-lsn)
+                           {:reason :invalid-txlog-lsn})
+                         (ha-write-context-error db-name expected-state state)
+                         (when-not (leader-authority-state? state)
+                           {:reason :not-leader}))]
        (when err
          (raise "HA write commit confirmation failed"
                 (assoc err :error :ha/write-indeterminate
@@ -1073,8 +1101,10 @@
        (when-not (lease-confirms-commit? db-name state txlog-lsn)
          (let [commit-lsn (max txlog-lsn
                                (long (or (:ha-leader-last-applied-lsn state) 0))
-                               (long (or (get-in state [:ha-authority-lease
-                                                        :leader-last-applied-lsn])
+                               (long (or (get-in
+                                           state
+                                           [:ha-authority-lease
+                                            :leader-last-applied-lsn])
                                          0)))
                {:keys [result local-start-ms local-start-nanos]}
                (try
@@ -1090,9 +1120,11 @@
                               (ha-write-commit-confirmation-error
                                 db-name commit-lsn state
                                 {:ok? false :reason :exception}) e))))
-               observation (when (auth/control-result-authority-observation? result)
-                             (auth/control-result-authority-observation
-                               state local-start-ms local-start-nanos result))]
+               observation
+               (when (auth/control-result-authority-observation?
+                       result)
+                 (auth/control-result-authority-observation
+                   state local-start-ms local-start-nanos result))]
            (when observation
              ((:transform-db-state-when-fn deps)
               server db-name
@@ -1106,12 +1138,15 @@
                     auth/apply-authority-read-success
                     (assoc :ha-leader-last-applied-lsn
                            (max commit-lsn
-                                (long (or (:ha-leader-last-applied-lsn current) 0))))))))
+                                (long (or (:ha-leader-last-applied-lsn current)
+                                          0))))))))
            (when-not (and (:ok? result)
                           (let [current (get ((:dbs-fn deps) server) db-name)]
                             (and (leader-authority-state? current)
-                                 (nil? (ha-write-context-error db-name expected-state current))
-                                 (lease-confirms-commit? db-name current txlog-lsn))))
+                                 (nil? (ha-write-context-error
+                                         db-name expected-state current))
+                                 (lease-confirms-commit? db-name current
+                                                         txlog-lsn))))
              (raise "HA write commit confirmation failed"
                     (ha-write-commit-confirmation-error
                       db-name commit-lsn state result)))))))))
@@ -1127,8 +1162,10 @@
          ;; Record only locally applied progress here, under the commit locks.
          ;; Confirmation can then coalesce later commits without mistaking this
          ;; watermark for proof that the authority has confirmed them.
-         (when (and (satisfies? ctrl/ILeaseAuthority (:ha-authority expected-state))
-                    (integer? txlog-lsn) (pos? (long txlog-lsn)))
+         (when (and (inl/implements-protocol? ctrl/ILeaseAuthority
+                                             (:ha-authority expected-state))
+                    (integer? txlog-lsn)
+                    (pos? (long txlog-lsn)))
            ((:transform-db-state-when-fn deps)
             server db-name
             #(and (leader-authority-state? %)
@@ -1149,9 +1186,12 @@
   [deps server {:keys [type args]}]
   (let [db-name (nth args 0 nil)
         dbs     ((:dbs-fn deps) server)
-        runner  (and db-name (get-in dbs [db-name :runner]))]
-    (when (and db-name runner (= :close (cmd/transaction-control type)))
-      (let [kv-store ((:get-kv-store-fn deps) server db-name)
+        runner  (and db-name
+                     (get-in dbs [db-name :runner]))]
+    (when (and db-name
+               runner
+               (= :close (cmd/transaction-control type)))
+      (let [kv-store        ((:get-kv-store-fn deps) server db-name)
             ^Semaphore lock (get-in dbs [db-name :lock])]
         (try
           (i/abort-transact-kv kv-store)

@@ -14,15 +14,19 @@
    [clojure.string :as str]
    [datalevin.util :as u]))
 
-(defn source? [sym] (and (symbol? sym) (= \$ (first (name sym)))))
+(defn source? [sym] (and (symbol? sym)
+                         (= \$ (first (name sym)))))
 
-(defn free-var? [sym] (and (symbol? sym) (= \? (first (name sym)))))
+(defn free-var? [sym] (and (symbol? sym)
+                           (= \? (first (name sym)))))
 
 (defn placeholder?
   [sym]
-  (and (symbol? sym) (str/starts-with? (name sym) "?placeholder")))
+  (and (symbol? sym)
+       (str/starts-with? (name sym) "?placeholder")))
 
-(defn binding-var? [sym] (and (free-var? sym) (not (placeholder? sym))))
+(defn binding-var? [sym] (and (free-var? sym)
+                              (not (placeholder? sym))))
 
 (defn lookup-ref?
   [x]
@@ -53,46 +57,57 @@
 (defn strip-clause-source
   "Remove a source prefix from a sequential form."
   [clause]
-  (if (and (sequential? clause) (source? (first clause)))
+  (if (and (sequential? clause)
+           (source? (first clause)))
     (next clause)
     clause))
 
 (defn pattern-form
   "Remove a source prefix from a vector pattern, preserving its vector type."
   [form]
-  (if (and (vector? form) (source? (first form)))
+  (if (and (vector? form)
+           (source? (first form)))
     (subvec form 1)
     form))
 
 (defn list-clause?
   "Recognize a list clause, including sequences built by query rewrites."
   [form]
-  (and (sequential? form) (not (vector? form))))
+  (and (sequential? form)
+       (not (vector? form))))
 
 (defn call-clause?
   [clause]
-  (and (vector? clause) (sequential? (first clause))))
+  (and (vector? clause)
+       (sequential? (first clause))))
 
 (defn predicate-clause?
   [clause]
-  (and (call-clause? clause) (= 1 (count clause))))
+  (and (call-clause? clause)
+       (= 1 (count clause))))
 
 (defn function-clause?
   [clause]
-  (and (call-clause? clause) (< 1 (count clause))))
+  (and (call-clause? clause)
+       (< 1 (count clause))))
 
 (defn eav-pattern?
-  "Whether a source-stripped vector is a three-term pattern with a literal attribute."
+  "Whether a source-stripped vector is a three-term pattern with a literal
+  attribute."
   [form]
-  (and (vector? form) (= 3 (count form)) (keyword? (second form))))
+  (and (vector? form)
+       (= 3 (count form))
+       (keyword? (second form))))
 
 (defn entity-var-eav-pattern?
   [form]
-  (and (eav-pattern? form) (binding-var? (first form))))
+  (and (eav-pattern? form)
+       (binding-var? (first form))))
 
 (defn variable-eav-pattern?
   [form]
-  (and (entity-var-eav-pattern? form) (binding-var? (nth form 2))))
+  (and (entity-var-eav-pattern? form)
+       (binding-var? (nth form 2))))
 
 (defn- pattern-parts
   [clause default-source [entity attr value]]
@@ -147,7 +162,8 @@
 
 (defn and-branch?
   [branch]
-  (and (sequential? branch) (u/sym-name-eqs (first branch) "and")))
+  (and (sequential? branch)
+       (u/sym-name-eqs (first branch) "and")))
 
 (defn branch-clauses
   [branch]
@@ -228,7 +244,8 @@
           {:provides (collect-vars clause)}))))
 
 (defn looks-like?
-  "Match a resolver form against a structural pattern with wildcards and predicates."
+  "Match a resolver form against a structural pattern with wildcards and
+  predicates."
   [pattern form]
   (cond
     (= '_ pattern)    true

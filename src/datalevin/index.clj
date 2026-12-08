@@ -55,7 +55,8 @@
            (if-some [v (.-v d)]
              (b/indexable
                e aid v (storage-type lmdb p)
-               (if (and (not high?) (cd/custom-type? (value-type p)))
+               (if (and (not high?)
+                        (cd/custom-type? (value-type p)))
                  0
                  gm))
              (b/indexable e aid vm (storage-type lmdb p) gm))
@@ -78,14 +79,14 @@
   indexes. Value bounds use native encoding, including sentinel and prefix
   bucket semantics; transaction IDs do not participate in these ranges."
   [lmdb schema low high]
-  (let [^Indexable low (datom->indexable lmdb schema low false)
+  (let [^Indexable low  (datom->indexable lmdb schema low false)
         ^Indexable high (datom->indexable lmdb schema high true)
-        le (long (.-e low))
-        he (long (.-e high))
-        la (.-a low)
-        ha (.-a high)
-        lo (b/indexable-bytes low)
-        hi (b/indexable-bytes high)]
+        le              (long (.-e low))
+        he              (long (.-e high))
+        la              (.-a low)
+        ha              (.-a high)
+        lo              (b/indexable-bytes low)
+        hi              (b/indexable-bytes high)]
     (fn [^Datom datom]
       (let [e   (.-e datom)
             aid (:db/aid (schema (.-a datom)))]
@@ -126,8 +127,10 @@
        (= (aget bs 4) giant-zstd-version)))
 
 ;; Zstd/compress and Zstd/decompress create and free a native context on every
-;; call. Giant datoms reuse contexts from small bounded pools instead: writes are
-;; serialized per store, reads are concurrent. A context has no finalizer, so one
+;; call. Giant datoms reuse contexts from small bounded pools instead: writes
+;; are
+;; serialized per store, reads are concurrent. A context has no finalizer, so
+;; one
 ;; that does not go back to its pool is closed.
 (def ^:private ^:const giant-zstd-compressors-max 2)
 
@@ -211,9 +214,11 @@
    (let [encoded (if encoded-value
                    (EncodedGiantDatom. datom encoded-value)
                    datom)
-         raw     (if (and encoded-value nippy/*shared-dict*)
+         raw     (if (and encoded-value
+                          nippy/*shared-dict*)
                    ;; Let the value's own marker activate its shared dictionary.
-                   ;; A preceding attribute marker would reset the same thaw cache.
+                   ;; A preceding attribute marker would reset the same thaw
+                   ;; cache.
                    (binding [nippy/*shared-dict* nil]
                      (b/serialize encoded))
                    (b/serialize encoded))]
@@ -309,8 +314,9 @@
   (when-let [reference (d/storage-reference datom)]
     (when (instance? ResolvedGiant reference)
       (let [^ResolvedGiant reference reference
-            writer (.get ^WeakReference (.-writer reference))]
-        (when (and writer (identical? writer (owned-writer lmdb))
+            writer                   (.get ^WeakReference (.-writer reference))]
+        (when (and writer
+                   (identical? writer (owned-writer lmdb))
                    (= (.-e reference) (.-e datom))
                    (= (.-a reference) (.-a datom))
                    (identical? (.-value reference) (.-v datom)))

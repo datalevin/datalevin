@@ -1,5 +1,6 @@
 (ns ycsb-bench.support
-  (:require [ycsb-bench.store :as store]))
+  (:require
+   [ycsb-bench.store :as store]))
 
 (def no-host-control
   {:enabled? false :pause (constantly []) :resume (fn [_])})

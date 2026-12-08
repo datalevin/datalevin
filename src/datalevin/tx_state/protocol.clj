@@ -3,16 +3,18 @@
 (ns ^:no-doc datalevin.tx-state.protocol
   "Lifetime write-protocol leases, separate from LMDB's lock.mdb and the WAL's
   short recovery/maintenance locks. No native open may precede this check."
-  (:require [clojure.edn :as edn]
-            [clojure.java.io :as io]
-            [datalevin.tx-state.lifetime :as lifetime])
-  (:import [java.nio ByteBuffer]
-           [java.nio.channels FileChannel FileLock OverlappingFileLockException]
-           [java.nio.charset StandardCharsets]
-           [java.nio.file Files OpenOption StandardOpenOption CopyOption
-            StandardCopyOption]
-           [java.util.concurrent ConcurrentHashMap]
-           [java.util.concurrent.atomic AtomicBoolean AtomicInteger]))
+  (:require
+   [clojure.edn :as edn]
+   [clojure.java.io :as io]
+   [datalevin.tx-state.lifetime :as lifetime])
+  (:import
+   [java.nio ByteBuffer]
+   [java.nio.channels FileChannel FileLock OverlappingFileLockException]
+   [java.nio.charset StandardCharsets]
+   [java.nio.file Files OpenOption StandardOpenOption CopyOption
+    StandardCopyOption]
+   [java.util.concurrent ConcurrentHashMap]
+   [java.util.concurrent.atomic AtomicBoolean AtomicInteger]))
 
 (defonce ^:private ^ConcurrentHashMap holders (ConcurrentHashMap.))
 (def ^:private modes #{:legacy-writer-v1 :kv-independent-v1})
@@ -34,10 +36,12 @@
   (let [file (io/file dir "write-protocol.edn")]
     (phase! :before-marker-read file)
     (when (.exists file)
-      (let [marker (edn/read-string {:readers {} :default (fn [tag _]
-                                                       (throw (ex-info "Unknown protocol marker tag"
-                                                                       {:tag tag})))}
-                                    (slurp file))]
+      (let [marker (edn/read-string
+                     {:readers {}
+                      :default (fn [tag _]
+                                 (throw (ex-info "Unknown protocol marker tag"
+                                                 {:tag tag})))}
+                     (slurp file))]
         (phase! :after-marker-read marker)
         marker))))
 
@@ -45,13 +49,15 @@
   "Publish only under exclusive protocol ownership, before native open."
   [dir marker]
   (let [parent (.toPath (io/file dir))
-        tmp (Files/createTempFile parent "write-protocol-" ".tmp"
-                                  (make-array java.nio.file.attribute.FileAttribute 0))
+        tmp    (Files/createTempFile parent "write-protocol-" ".tmp"
+                                     (make-array
+                                       java.nio.file.attribute.FileAttribute 0))
         target (.toPath (io/file dir "write-protocol.edn"))]
     (try
       (phase! :before-marker-publish target)
       (with-open [ch (FileChannel/open tmp open-options)]
-        (let [buffer (ByteBuffer/wrap (.getBytes (pr-str marker) StandardCharsets/UTF_8))]
+        (let [buffer (ByteBuffer/wrap (.getBytes (pr-str marker)
+                                                 StandardCharsets/UTF_8))]
           (while (.hasRemaining buffer) (.write ch buffer)))
         (.force ch true))
       (Files/move tmp target
@@ -63,12 +69,14 @@
       (finally (Files/deleteIfExists tmp)))))
 
 (defn- mismatch! [dir expected actual]
-  (throw (ex-info "Environment write protocol does not match; use quiescent recovery"
-                  {:error :txlog/write-protocol-mismatch :dir dir
-                   :expected expected :actual actual :retryable? false})))
+  (throw
+    (ex-info "Environment write protocol does not match; use quiescent recovery"
+             {:error :txlog/write-protocol-mismatch :dir dir
+              :expected expected :actual actual :retryable? false})))
 
 (defn- validate-marker! [dir mode identity marker]
-  (when-not (and (= 1 (:version marker)) (= mode (:mode marker))
+  (when-not (and (= 1 (:version marker))
+                 (= mode (:mode marker))
                  (= identity (:db-identity marker)))
     (mismatch! dir {:version 1 :mode mode :db-identity identity} marker))
   marker)
@@ -85,9 +93,11 @@
   Same-JVM handles share a canonical-path holder; mode/identity must match."
   ([dir mode identity] (acquire-write-protocol-lease! dir mode identity nil))
   ([dir mode identity options]
-  (when-not (and (modes mode) (some? identity))
-    (throw (ex-info "Write protocol requires a supported mode and database identity"
-                    {:mode mode :db-identity identity})))
+  (when-not (and (modes mode)
+                 (some? identity))
+    (throw
+      (ex-info "Write protocol requires a supported mode and database identity"
+               {:mode mode :db-identity identity})))
   (let [dir (.getCanonicalPath (io/file dir))]
     (phase! :before-protocol-lease dir)
     (locking holders
@@ -104,28 +114,43 @@
                 holder)
               (do
                 (Files/createDirectories (.toPath (io/file dir))
-                                         (make-array java.nio.file.attribute.FileAttribute 0))
+                                         (make-array
+                                           java.nio.file.attribute.FileAttribute
+                                           0))
                 (let [channel (FileChannel/open
-                               (.toPath (io/file dir "write-protocol.lock")) open-options)]
+                               (.toPath (io/file dir "write-protocol.lock"))
+                                open-options)]
                   (try
-                    (let [initialize? (nil? (read-write-protocol-marker dir))
+                    (let [initialize?
+                          (nil? (read-write-protocol-marker dir))
                           shared? (= mode :legacy-writer-v1)
-                          initial (lock! channel dir (and shared? (not initialize?)))
-                          marker (or (read-write-protocol-marker dir)
-                                     (publish-write-protocol-marker!
-                                      dir (cond-> {:version 1 :mode mode :db-identity identity
-                                                   :generation (str (random-uuid))}
-                                            options (assoc :public-options options))))
-                          _ (validate-marker! dir mode identity marker)
-                          lock (if (and initialize? shared?)
-                                 (do (.release initial) (lock! channel dir true))
-                                 initial)
-                          ;; Recheck after downgrading: no native open is allowed
+                          initial (lock! channel dir
+                                         (and shared?
+                                              (not initialize?)))
+                          marker  (or (read-write-protocol-marker dir)
+                                      (publish-write-protocol-marker!
+                                       dir (cond-> {:version 1 :mode mode
+                                                    :db-identity identity
+                                                    :generation
+                                                      (str (random-uuid))}
+                                             options
+                                             (assoc :public-options options))))
+                          _       (validate-marker! dir mode identity marker)
+                          lock    (if (and initialize?
+                                           shared?)
+                                    (do (.release initial)
+                                      (lock! channel dir true))
+                                    initial)
+                          ;; Recheck after downgrading: no native open is
+                          ;; allowed
                           ;; in the gap between exclusive and shared ownership.
-                          _ (validate-marker! dir mode identity
-                                              (read-write-protocol-marker dir))
-                          holder {:dir dir :channel channel :lock lock :marker marker
-                                  :references (AtomicInteger. 1) :lifetime (volatile! nil)}]
+                          _
+                          (validate-marker! dir mode identity
+                                            (read-write-protocol-marker dir))
+                          holder  {:dir dir :channel channel :lock lock
+                                   :marker marker
+                                   :references (AtomicInteger. 1)
+                                   :lifetime (volatile! nil)}]
                       (.put holders dir holder)
                       holder)
                     (catch Throwable e (.close channel) (throw e))))))]
@@ -145,9 +170,13 @@
   under the lock, closing the race with independent runtime creation."
   [dir]
   (when-not *independent-native-open?*
-    (let [directory (.toPath (io/file dir))
-          _ (Files/createDirectories directory (make-array java.nio.file.attribute.FileAttribute 0))
-          channel (FileChannel/open (.toPath (io/file dir "write-protocol.lock")) open-options)]
+    (let [directory
+          (.toPath (io/file dir))
+          _ (Files/createDirectories
+              directory (make-array java.nio.file.attribute.FileAttribute 0))
+          channel
+          (FileChannel/open
+            (.toPath (io/file dir "write-protocol.lock")) open-options)]
       (try
         (let [lock (lock! channel dir true)]
           (assert-native-open! dir)
@@ -157,7 +186,9 @@
 (defn release-compat-open-lease!
   "Release only after native teardown, or when native creation never started."
   [lease]
-  (when (and lease (.compareAndSet ^AtomicBoolean (:released? lease) false true))
+  (when (and lease
+             (.compareAndSet ^AtomicBoolean (:released? lease) false
+                             true))
     (try (.release ^FileLock (:lock lease))
          (finally (.close ^FileChannel (:channel lease))))))
 
@@ -166,9 +197,11 @@
   [lease guard]
   (locking holders
     (let [slot (:lifetime (:holder lease))]
-      (when (and @slot (not (identical? @slot guard)))
-        (throw (ex-info "Native lifetime already registered for this environment"
-                        {:error :txlog/write-protocol-in-use})))
+      (when (and @slot
+                 (not (identical? @slot guard)))
+        (throw
+          (ex-info "Native lifetime already registered for this environment"
+                   {:error :txlog/write-protocol-in-use})))
       (vreset! slot guard))))
 
 (defn release!
@@ -179,9 +212,10 @@
     (let [{:keys [dir channel lock references lifetime]} (:holder lease)]
       (when-let [guard @lifetime]
         (when-not (= :closed (:phase (lifetime/state guard)))
-          (throw (ex-info "Native environment has not been closed after quiescence"
-                          {:error :txlog/native-not-quiescent :dir dir
-                           :process-restart-required? true}))))
+          (throw
+            (ex-info "Native environment has not been closed after quiescence"
+                     {:error :txlog/native-not-quiescent :dir dir
+                      :process-restart-required? true}))))
       (when (.compareAndSet ^AtomicBoolean (:released? lease) false true)
         (when (zero? (.decrementAndGet ^AtomicInteger references))
           (try (.release ^FileLock lock)

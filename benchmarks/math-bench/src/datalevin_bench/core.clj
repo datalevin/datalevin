@@ -120,7 +120,37 @@
                (univ ?y ?u)
                [?y :person/name ?n]]
              (d/db q2-conn) core/rule-q2)
-;; => {:opt-clauses [[?x :person/advised ?d34025] [?d34025 :dissertation/cid ?y] [?d34026 :dissertation/cid ?x] [?d34026 :dissertation/univ ?u] [?d34027 :dissertation/cid ?y] [?d34027 :dissertation/univ ?u] [?y :person/name ?n]], :prepare-time "75.784", :late-clauses [], :parsing-time "2.344", :query-graph {$ {?x {:links [{:type :ref, :tgt ?d34025, :attr :person/advised} {:type :_ref, :tgt ?d34026, :attr :dissertation/cid}], :free [{:attr :person/advised, :var ?d34025}]}, ?d34025 {:links [{:type :_ref, :tgt ?x, :attr :person/advised} {:type :ref, :tgt ?y, :attr :dissertation/cid} {:type :val-eq, :tgt ?d34027, :var ?y, :attrs {?d34025 :dissertation/cid, ?d34027 :dissertation/cid}}], :free [{:attr :dissertation/cid, :var ?y}]}, ?d34026 {:links [{:type :ref, :tgt ?x, :attr :dissertation/cid} {:type :val-eq, :tgt ?d34027, :var ?u, :attrs {?d34026 :dissertation/univ, ?d34027 :dissertation/univ}}], :free [{:attr :dissertation/cid, :var ?x} {:attr :dissertation/univ, :var ?u}]}, ?d34027 {:links [{:type :ref, :tgt ?y, :attr :dissertation/cid} {:type :val-eq, :tgt ?d34025, :var ?y, :attrs {?d34025 :dissertation/cid, ?d34027 :dissertation/cid}} {:type :val-eq, :tgt ?d34026, :var ?u, :attrs {?d34026 :dissertation/univ, ?d34027 :dissertation/univ}}], :free [{:attr :dissertation/cid, :var ?y} {:attr :dissertation/univ, :var ?u}]}, ?y {:links [{:type :_ref, :tgt ?d34025, :attr :dissertation/cid} {:type :_ref, :tgt ?d34027, :attr :dissertation/cid}], :free [{:attr :person/name, :var ?n}]}}}, :planning-time "68.414", :building-time "5.026", :plan {$ [(#datalevin.query.Plan{:steps ["Initialize [?d34026 ?u] by :dissertation/univ." "Merge [?x] by scanning [:dissertation/cid]."], :cost 431468, :size 215734} #datalevin.query.Plan{:steps ["Merge [?d34025] by scanning [:person/advised]."], :cost 647202, :size 215734} #datalevin.query.Plan{:steps ["Merge [?y] by scanning [:dissertation/cid]."], :cost 862936, :size 215734} #datalevin.query.Plan{:steps ["Merge [?n] by scanning [:person/name]."], :cost 1078670, :size 215734} #datalevin.query.Plan{:steps ["Obtain ?d34027 by reverse reference of :dissertation/cid." "Filter by predicates on [:dissertation/univ :dissertation/cid]."], :cost 1725872, :size 215950})]}}
+;; => {:opt-clauses [[?x :person/advised ?d34025] [?d34025 :dissertation/cid ?y]
+;; [?d34026 :dissertation/cid ?x] [?d34026 :dissertation/univ ?u] [?d34027
+;; :dissertation/cid ?y] [?d34027 :dissertation/univ ?u] [?y :person/name ?n]],
+;; :prepare-time "75.784", :late-clauses [], :parsing-time "2.344", :query-graph
+;; {$ {?x {:links [{:type :ref, :tgt ?d34025, :attr :person/advised} {:type
+;; :_ref, :tgt ?d34026, :attr :dissertation/cid}], :free [{:attr
+;; :person/advised, :var ?d34025}]}, ?d34025 {:links [{:type :_ref, :tgt ?x,
+;; :attr :person/advised} {:type :ref, :tgt ?y, :attr :dissertation/cid} {:type
+;; :val-eq, :tgt ?d34027, :var ?y, :attrs {?d34025 :dissertation/cid, ?d34027
+;; :dissertation/cid}}], :free [{:attr :dissertation/cid, :var ?y}]}, ?d34026
+;; {:links [{:type :ref, :tgt ?x, :attr :dissertation/cid} {:type :val-eq, :tgt
+;; ?d34027, :var ?u, :attrs {?d34026 :dissertation/univ, ?d34027
+;; :dissertation/univ}}], :free [{:attr :dissertation/cid, :var ?x} {:attr
+;; :dissertation/univ, :var ?u}]}, ?d34027 {:links [{:type :ref, :tgt ?y, :attr
+;; :dissertation/cid} {:type :val-eq, :tgt ?d34025, :var ?y, :attrs {?d34025
+;; :dissertation/cid, ?d34027 :dissertation/cid}} {:type :val-eq, :tgt ?d34026,
+;; :var ?u, :attrs {?d34026 :dissertation/univ, ?d34027 :dissertation/univ}}],
+;; :free [{:attr :dissertation/cid, :var ?y} {:attr :dissertation/univ, :var
+;; ?u}]}, ?y {:links [{:type :_ref, :tgt ?d34025, :attr :dissertation/cid}
+;; {:type :_ref, :tgt ?d34027, :attr :dissertation/cid}], :free [{:attr
+;; :person/name, :var ?n}]}}}, :planning-time "68.414", :building-time "5.026",
+;; :plan {$ [(#datalevin.query.Plan{:steps ["Initialize [?d34026 ?u] by
+;; :dissertation/univ." "Merge [?x] by scanning [:dissertation/cid]."], :cost
+;; 431468, :size 215734} #datalevin.query.Plan{:steps ["Merge [?d34025] by
+;; scanning [:person/advised]."], :cost 647202, :size 215734}
+;; #datalevin.query.Plan{:steps ["Merge [?y] by scanning [:dissertation/cid]."],
+;; :cost 862936, :size 215734} #datalevin.query.Plan{:steps ["Merge [?n] by
+;; scanning [:person/name]."], :cost 1078670, :size 215734}
+;; #datalevin.query.Plan{:steps ["Obtain ?d34027 by reverse reference of
+;; :dissertation/cid." "Filter by predicates on [:dissertation/univ
+;; :dissertation/cid]."], :cost 1725872, :size 215950})]}}
 
 
   (d/explain {:run? false}
@@ -135,6 +165,34 @@
                (?c :dissertation/univ ?u)
                [?y :person/name ?n]]
              (d/db q2-conn))
-;; => {:opt-clauses [(?x :person/advised ?a) (?a :dissertation/cid ?y) (?b :dissertation/cid ?x) (?b :dissertation/univ ?u) (?c :dissertation/cid ?y) (?c :dissertation/univ ?u) [?y :person/name ?n]], :prepare-time "36.341", :late-clauses [], :parsing-time "0.713", :query-graph {$ {?x {:links [{:type :ref, :tgt ?a, :attr :person/advised} {:type :_ref, :tgt ?b, :attr :dissertation/cid}], :free [{:attr :person/advised, :var ?a}]}, ?a {:links [{:type :_ref, :tgt ?x, :attr :person/advised} {:type :ref, :tgt ?y, :attr :dissertation/cid} {:type :val-eq, :tgt ?c, :var ?y, :attrs {?a :dissertation/cid, ?c :dissertation/cid}}], :free [{:attr :dissertation/cid, :var ?y}]}, ?b {:links [{:type :ref, :tgt ?x, :attr :dissertation/cid} {:type :val-eq, :tgt ?c, :var ?u, :attrs {?b :dissertation/univ, ?c :dissertation/univ}}], :free [{:attr :dissertation/cid, :var ?x} {:attr :dissertation/univ, :var ?u}]}, ?c {:links [{:type :ref, :tgt ?y, :attr :dissertation/cid} {:type :val-eq, :tgt ?a, :var ?y, :attrs {?a :dissertation/cid, ?c :dissertation/cid}} {:type :val-eq, :tgt ?b, :var ?u, :attrs {?b :dissertation/univ, ?c :dissertation/univ}}], :free [{:attr :dissertation/cid, :var ?y} {:attr :dissertation/univ, :var ?u}]}, ?y {:links [{:type :_ref, :tgt ?a, :attr :dissertation/cid} {:type :_ref, :tgt ?c, :attr :dissertation/cid}], :free [{:attr :person/name, :var ?n}]}}}, :planning-time "34.671", :building-time "0.956", :plan {$ [(#datalevin.query.Plan{:steps ["Initialize [?b ?u] by :dissertation/univ." "Merge [?x] by scanning [:dissertation/cid]."], :cost 431468, :size 215734} #datalevin.query.Plan{:steps ["Merge [?a] by scanning [:person/advised]."], :cost 647202, :size 215734} #datalevin.query.Plan{:steps ["Merge [?y] by scanning [:dissertation/cid]."], :cost 862936, :size 215734} #datalevin.query.Plan{:steps ["Merge [?n] by scanning [:person/name]."], :cost 1078670, :size 215734} #datalevin.query.Plan{:steps ["Obtain ?c by equal values of :dissertation/cid." "Filter by predicates on [:dissertation/univ :dissertation/cid]."], :cost 1725872, :size 215950})]}}
+;; => {:opt-clauses [(?x :person/advised ?a) (?a :dissertation/cid ?y) (?b
+;; :dissertation/cid ?x) (?b :dissertation/univ ?u) (?c :dissertation/cid ?y)
+;; (?c :dissertation/univ ?u) [?y :person/name ?n]], :prepare-time "36.341",
+;; :late-clauses [], :parsing-time "0.713", :query-graph {$ {?x {:links [{:type
+;; :ref, :tgt ?a, :attr :person/advised} {:type :_ref, :tgt ?b, :attr
+;; :dissertation/cid}], :free [{:attr :person/advised, :var ?a}]}, ?a {:links
+;; [{:type :_ref, :tgt ?x, :attr :person/advised} {:type :ref, :tgt ?y, :attr
+;; :dissertation/cid} {:type :val-eq, :tgt ?c, :var ?y, :attrs {?a
+;; :dissertation/cid, ?c :dissertation/cid}}], :free [{:attr :dissertation/cid,
+;; :var ?y}]}, ?b {:links [{:type :ref, :tgt ?x, :attr :dissertation/cid} {:type
+;; :val-eq, :tgt ?c, :var ?u, :attrs {?b :dissertation/univ, ?c
+;; :dissertation/univ}}], :free [{:attr :dissertation/cid, :var ?x} {:attr
+;; :dissertation/univ, :var ?u}]}, ?c {:links [{:type :ref, :tgt ?y, :attr
+;; :dissertation/cid} {:type :val-eq, :tgt ?a, :var ?y, :attrs {?a
+;; :dissertation/cid, ?c :dissertation/cid}} {:type :val-eq, :tgt ?b, :var ?u,
+;; :attrs {?b :dissertation/univ, ?c :dissertation/univ}}], :free [{:attr
+;; :dissertation/cid, :var ?y} {:attr :dissertation/univ, :var ?u}]}, ?y {:links
+;; [{:type :_ref, :tgt ?a, :attr :dissertation/cid} {:type :_ref, :tgt ?c, :attr
+;; :dissertation/cid}], :free [{:attr :person/name, :var ?n}]}}}, :planning-time
+;; "34.671", :building-time "0.956", :plan {$ [(#datalevin.query.Plan{:steps
+;; ["Initialize [?b ?u] by :dissertation/univ." "Merge [?x] by scanning
+;; [:dissertation/cid]."], :cost 431468, :size 215734}
+;; #datalevin.query.Plan{:steps ["Merge [?a] by scanning [:person/advised]."],
+;; :cost 647202, :size 215734} #datalevin.query.Plan{:steps ["Merge [?y] by
+;; scanning [:dissertation/cid]."], :cost 862936, :size 215734}
+;; #datalevin.query.Plan{:steps ["Merge [?n] by scanning [:person/name]."],
+;; :cost 1078670, :size 215734} #datalevin.query.Plan{:steps ["Obtain ?c by
+;; equal values of :dissertation/cid." "Filter by predicates on
+;; [:dissertation/univ :dissertation/cid]."], :cost 1725872, :size 215950})]}}
 
   )

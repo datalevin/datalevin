@@ -115,10 +115,10 @@
           (contains? arguments "valueType")
           (assoc "v-type" (arg/require-string (get arguments "valueType")
                                               "valueType")))
-        result (get (shared/exec-request (:session-state @state)
-                                         {"op"   "transact-kv"
-                                          "args" args})
-                    "result")]
+        result     (get (shared/exec-request (:session-state @state)
+                                             {"op"   "transact-kv"
+                                              "args" args})
+                        "result")]
     {"kv"     kv-id
      "result" (or result ":transacted")}))
 

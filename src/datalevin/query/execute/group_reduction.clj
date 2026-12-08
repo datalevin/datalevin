@@ -35,9 +35,9 @@
     (when (and (instance? FindRel qfind)
                (= 1 (count aggregates))
                (every? #(instance? Variable %) groups))
-      (let [aggregate (first aggregates)
-            args      (:args aggregate)
-            value     (last args)
+      (let [aggregate  (first aggregates)
+            args       (:args aggregate)
+            value      (last args)
             group-vars (mapv :symbol groups)
             with-vars  (mapv :symbol qwith)]
         (when (and (= 'sum (get-in aggregate [:fn :symbol]))
@@ -55,7 +55,8 @@
   disjunction requires a proof for every branch."
   [form var]
   (cond
-    (and (vector? form) (= 2 (count form)))
+    (and (vector? form)
+         (= 2 (count form)))
     (let [[call binding] form]
       (when (and (= var binding)
                  (sequential? call)
@@ -88,7 +89,7 @@
 
 (defn- pairwise-disjoint-domains?
   [domains]
-  (loop [seen #{}
+  (loop [seen    #{}
          domains domains]
     (if-let [domain (first domains)]
       (when (empty? (u/intersection seen domain))
@@ -130,9 +131,10 @@
             declared-set   (set declared)
             outer-key-vars (filterv bound-before declared)
 
-            {:keys [group-vars with-vars value-var]} sum-spec
+            {:keys [group-vars with-vars value-var]}
+            sum-spec
 
-            payload-vars (conj (vec with-vars) value-var)
+            payload-vars   (conj (vec with-vars) value-var)
             expected-vars
             (into (set outer-key-vars) payload-vars)
             producer-proof
@@ -175,7 +177,8 @@
 
 (defn- constant-ground-binding
   [clause]
-  (when (and (vector? clause) (= 2 (count clause)))
+  (when (and (vector? clause)
+             (= 2 (count clause)))
     (let [[call binding] clause]
       (when (and (shape/binding-var? binding)
                  (sequential? call)
@@ -186,9 +189,10 @@
 
 (defn- constant-branch-bindings
   [branch]
-  (let [clauses (shape/branch-clauses branch)
+  (let [clauses  (shape/branch-clauses branch)
         bindings (mapv constant-ground-binding clauses)]
-    (when (and (seq clauses) (every? some? bindings))
+    (when (and (seq clauses)
+               (every? some? bindings))
       (reduce
         (fn [constants [var value]]
           (if (and (contains? constants var)
@@ -236,7 +240,8 @@
         (into []
               (keep-indexed
                 (fn [idx branch]
-                  (when-let [spec (nested-constant-stream-spec branch value-var)]
+                  (when-let [spec (nested-constant-stream-spec
+                                    branch value-var)]
                     (assoc spec :idx idx))))
               branches)]
     (when (= 1 (count candidates))
@@ -282,11 +287,11 @@
                      residual-branches]}
              (and qagg/*keyed-group-virtual-producers?*
                   (terminal-virtual-stream-spec branches (:value-var plan)))]
-    (let [vars    (vec vars)
-          var-set (set vars)
+    (let [vars           (vec vars)
+          var-set        (set vars)
 
-          _ (qresolve/check-free-subset
-              (qresolve/bound-vars context) var-set branches)
+          _              (qresolve/check-free-subset
+                           (qresolve/bound-vars context) var-set branches)
 
           join-context   (qresolve/limit-context context var-set)
           prefix-context (qresolve/resolve-branch-clauses join-context prefix)
@@ -351,7 +356,8 @@
 (defn- materialize-virtual-producer
   [producer vars]
   (let [{:keys [rel constants distinct?]} producer]
-    (if (and distinct? (empty? constants))
+    (if (and distinct?
+             (empty? constants))
       rel
       (let [attrs        (:attrs rel)
             ^List tuples (:tuples rel)
@@ -365,7 +371,7 @@
                                vars)]
         (dotimes [i n]
           (let [^objects tuple (.get tuples i)
-                projected (object-array (count vars))]
+                projected      (object-array (count vars))]
             (dotimes [j (count plan)]
               (let [[idx constant? constant] (nth plan j)]
                 (aset projected j
@@ -395,7 +401,7 @@
 (defn- resolve-terminal-virtual-group-reduction
   [context clause]
   (let [[_ vars & branches] clause
-        plan (:keyed-group-reduction context)]
+        plan                (:keyed-group-reduction context)]
     (when-let [{:keys [outer-rel producers producer-disjoint? domains
                        virtual-producer-count]}
                (terminal-virtual-producers context vars branches plan)]
@@ -485,7 +491,8 @@
                            :direct-feed?        false
                            :union-materialized? true
                            :producer-row-count  producer-row-count
-                           :input-count         (.size ^List (:tuples union-rel))
+                           :input-count         (.size ^List
+                                                       (:tuples union-rel))
                            :outer-count         outer-count
                            :reason
                            :below-runtime-cost-threshold})))))))

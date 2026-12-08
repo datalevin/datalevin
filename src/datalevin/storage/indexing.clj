@@ -25,14 +25,15 @@
   (let [kind (nth op 0)
         d    (nth op 1)]
     (case kind
-      ;; Keep e and aid in giant refs so projected reads need not load the value.
+      ;; Keep e and aid in giant refs so projected reads need not load the
+      ;; value.
       (:g :r) [:g (nth d 2) (nth d 0) (nth d 1)]
       (:a :d) d)))
 
 (defn- apply-fulltext-op!
   [search-engines res]
-  (let [op (peek res)
-        d  (nth op 1)
+  (let [op  (peek res)
+        d   (nth op 1)
         ref (op-ref op)]
     (doseq [domain (nth res 0)
             :let   [engine (search-engines domain)]]
@@ -86,7 +87,7 @@
 
       (= n 2)
       (let [first-op (.get operations 0)
-            last-op (.get operations 1)]
+            last-op  (.get operations 1)]
         (if (and (not= (kind-fn first-op) (kind-fn last-op))
                  (= (ref-fn first-op) (ref-fn last-op)))
           (FastList. 0)
@@ -103,10 +104,12 @@
             (if-let [state (.get states ref)]
               (record-fulltext-transition! state kind position)
               (.put states ref (object-array [kind kind position position])))))
-        (loop [idx 0 result nil]
+        (loop [idx    0
+               result nil]
           (if (< idx n)
-            (let [op (.get operations idx)
-                  keep? (retain-fulltext-transition? (.get states (ref-fn op)) idx)
+            (let [op    (.get operations idx)
+                  keep? (retain-fulltext-transition? (.get states (ref-fn op))
+                                                     idx)
                   ^FastList result
                   (if keep?
                     (when result (doto ^FastList result (.add op)))
@@ -156,7 +159,8 @@
       (add-engine-entry! batches (search-engines domain)
                          (if add-only?
                            (index-entry ref text)
-                           (fulltext-op-entry (if add? :add :delete) ref text))))
+                           (fulltext-op-entry (if add? :add :delete) ref
+                                              text))))
     batches))
 
 (defn- coalesced-fulltext-batches
@@ -179,15 +183,18 @@
                 ref  (op-ref op)
                 kind (if (index-add? op) :add :delete)]
             (doseq [domain (nth res 0)]
-              (let [engine (search-engines domain)
+              (let [engine          (search-engines domain)
                     ^HashMap states (engine-state engines engine)
-                    position (.size transitions)
-                    state (if-let [state (.get states ref)]
-                            (do (record-fulltext-transition! state kind position)
-                                state)
-                            (let [state (object-array [kind kind position position engine])]
-                              (.put states ref state)
-                              state))]
+                    position        (.size transitions)
+                    state
+                    (if-let [state (.get states ref)]
+                      (do (record-fulltext-transition!
+                            state kind position)
+                          state)
+                      (let [state (object-array
+                                    [kind kind position position engine])]
+                        (.put states ref state)
+                        state))]
                 (.add transitions state)
                 (.add source-rows (int row))))))
         (dotimes [position (.size transitions)]
@@ -228,10 +235,12 @@
    (if (= 1 (.size ft-ds))
      (apply-fulltext-op! search-engines (.get ft-ds 0))
      (let [add-only? (if (nil? add-only?) (add-only-index-ops? ft-ds) add-only?)
-           batches   (if (and coalesce? (not add-only?))
+           batches   (if (and coalesce?
+                              (not add-only?))
                        (coalesced-fulltext-batches search-engines ft-ds)
                        (fulltext-batches search-engines ft-ds add-only?))
-           apply!    (if add-only? add-fulltext-batches! transact-fulltext-batches!)]
+           apply!    (if add-only? add-fulltext-batches!
+                       transact-fulltext-batches!)]
        (doseq [[engine entries] batches]
          (apply! engine entries))))))
 
@@ -346,7 +355,7 @@
   (let [state-actions (FastList.)]
     (if (fast-idoc-update! idoc-indices id-ds txs state-actions)
       state-actions
-      (let [updates (volatile! {})
+      (let [updates    (volatile! {})
             path-plans (IdentityHashMap.)
             doc-plans  (IdentityHashMap.)
             path-plan  (fn [index]
@@ -372,28 +381,31 @@
             (let [k [(nth d 0) (nth d 1)]]
               (vswap! updates update-in [domain k :d] (fnil conj []) op))))
         (doseq [[domain domain-ops] @updates
-                :let         [index (idoc-indices domain)
-                              pending-paths (path-plan index)
+                :let         [index           (idoc-indices domain)
+                              pending-paths   (path-plan index)
                               pending-doc-ids (doc-plan index)]]
           (doseq [[_ {:keys [a d]}] domain-ops
                   :let              [na (count a)
                                      nd (count d)]]
             (cond
-              (and (= 1 na) (= 1 nd))
+              (and (= 1 na)
+                   (= 1 nd))
               (plan-idoc-update! index txs state-actions
                                   pending-paths pending-doc-ids
                                   (first d) (first a))
 
-              (and (= 1 na) (zero? nd))
-              (let [op  (first a)
-                    od  (nth op 1)]
+              (and (= 1 na)
+                   (zero? nd))
+              (let [op (first a)
+                    od (nth op 1)]
                 (idoc/add-doc-plan! index txs state-actions
                                     pending-paths pending-doc-ids
                                     (op-ref op) (peek od) false))
 
-              (and (zero? na) (= 1 nd))
-              (let [op  (first d)
-                    od  (nth op 1)]
+              (and (zero? na)
+                   (= 1 nd))
+              (let [op (first d)
+                    od (nth op 1)]
                 (idoc/remove-doc-plan! index txs state-actions
                                        pending-paths pending-doc-ids
                                        (op-ref op) (peek od)))

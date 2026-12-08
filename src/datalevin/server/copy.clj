@@ -46,21 +46,21 @@
 (defn copy-in
   "Continuously read batched data from the client"
   [_deps _server ^SelectionKey skey]
-  (let [state                      (.attachment skey)
+  (let [state                                (.attachment skey)
         {:keys [read-bf write-bf wire-opts]} @state
-        ^SocketChannel ch          (.channel skey)
-        buffer-v                   (volatile! read-bf)
-        data                       (transient [])
-        decode-error               (volatile! nil)
-        reader                     nv/*wire-reader*
-        read-native                (fn [type-name payload]
-                                     (if @decode-error
-                                       (UUID/randomUUID)
-                                       (try
-                                         (reader type-name payload)
-                                         (catch Exception e
-                                           (vreset! decode-error e)
-                                           (UUID/randomUUID)))))]
+        ^SocketChannel ch                    (.channel skey)
+        buffer-v                             (volatile! read-bf)
+        data                                 (transient [])
+        decode-error                         (volatile! nil)
+        reader                               nv/*wire-reader*
+        read-native                          (fn [type-name payload]
+                                               (if @decode-error
+                                                 (UUID/randomUUID)
+                                                 (try
+                                                   (reader type-name payload)
+                                                   (catch Exception e
+                                                     (vreset! decode-error e)
+                                                     (UUID/randomUUID)))))]
     (connection/write-message skey write-bf {:type :copy-in-response} wire-opts)
     ;; The connection owner has compacted the opening request.
     ;; Any coalesced copy batches already in read-bf belong to this transfer.
@@ -97,16 +97,16 @@
   ([deps ^SelectionKey skey data batch-size copy-meta]
    (copy-out deps skey data batch-size copy-meta nil))
   ([deps ^SelectionKey skey data batch-size copy-meta response-meta]
-   (let [state                          (.attachment skey)
-         response                       (cond-> {:type :copy-out-response}
-                                          (map? data)
-                                          (assoc :copy-result-type :map)
-                                          (set? data)
-                                          (assoc :copy-result-type :set)
-                                          copy-meta
-                                          (assoc :copy-meta copy-meta)
-                                          (seq response-meta)
-                                          (merge response-meta))]
+   (let [state    (.attachment skey)
+         response (cond-> {:type :copy-out-response}
+                    (map? data)
+                    (assoc :copy-result-type :map)
+                    (set? data)
+                    (assoc :copy-result-type :set)
+                    copy-meta
+                    (assoc :copy-meta copy-meta)
+                    (seq response-meta)
+                    (merge response-meta))]
      (connection/with-write skey
        (locking state
          ((:write-message-fn deps) skey response)
@@ -118,13 +118,13 @@
 (defn copy-file-out
   "Stream a copied LMDB file to client as raw binary chunks with checksum."
   [deps ^SelectionKey skey path copy-meta]
-  (let [chunk-bytes ^long c/+buffer-size+
-        response    (cond-> {:type          :copy-out-response
-                             :copy-format   :binary-chunks
-                             :checksum-algo :sha-256
-                             :chunk-bytes   chunk-bytes}
-                      copy-meta
-                      (assoc :copy-meta copy-meta))
+  (let [chunk-bytes       ^long c/+buffer-size+
+        response          (cond-> {:type          :copy-out-response
+                                   :copy-format   :binary-chunks
+                                   :checksum-algo :sha-256
+                                   :chunk-bytes   chunk-bytes}
+                            copy-meta
+                            (assoc :copy-meta copy-meta))
         ^MessageDigest md (MessageDigest/getInstance "SHA-256")
         chunk             (byte-array chunk-bytes)]
     (connection/with-write skey
@@ -172,14 +172,14 @@
 
 (defn copy-response-meta
   [db-name store base-meta]
-  (let [store-opts (when (instance? IStore store)
-                     (i/opts store))
-        kv-store   (copy-source-kv-store store)
-        kv-opts    (when kv-store
-                     (try
-                       (i/env-opts kv-store)
-                       (catch Exception _
-                         nil)))
+  (let [store-opts        (when (instance? IStore store)
+                            (i/opts store))
+        kv-store          (copy-source-kv-store store)
+        kv-opts           (when kv-store
+                            (try
+                              (i/env-opts kv-store)
+                              (catch Exception _
+                                nil)))
         stored-db-identity
         (when kv-store
           (try
@@ -204,14 +204,14 @@
                       0))
             (catch Exception _
               0)))
-        watermark-lsn (copy-response-watermark-lsn kv-store)
+        watermark-lsn     (copy-response-watermark-lsn kv-store)
         ;; Snapshot markers are retention floors. Only the payload marker
         ;; proves how far the copied LMDB is queryable without replay.
         payload-floor-lsn (when (some? payload-lsn)
                             (long payload-lsn))
-        db-identity (or (:db-identity store-opts)
-                        (:db-identity kv-opts)
-                        stored-db-identity)]
+        db-identity       (or (:db-identity store-opts)
+                              (:db-identity kv-opts)
+                              stored-db-identity)]
     (cond-> (assoc base-meta :db-name db-name :storage-version c/version)
       (some? db-identity)
       (assoc :db-identity db-identity)
@@ -249,13 +249,14 @@
   [dir db-name base-meta]
   (let [raw (cpp/open-existing-raw dir)]
     (try
-      (let [meta (copy-response-meta db-name raw base-meta)
-            payload (:payload-last-applied-lsn meta)
-            types [:keyword :data]
-            deletes (for [key source-local-keys kt types]
-                      [:del c/kv-info key kt])
+      (let [meta        (copy-response-meta db-name raw base-meta)
+            payload     (:payload-last-applied-lsn meta)
+            types       [:keyword :data]
+            deletes     (for [key source-local-keys kt types]
+                          [:del c/kv-info key kt])
             option-dbis (cond-> [c/kv-info]
-                          (contains? (set (i/list-dbis raw)) c/opts) (conj c/opts))
+                          (contains? (set (i/list-dbis raw)) c/opts)
+                          (conj c/opts))
             option-txs
             (mapcat
               (fn [dbi]
@@ -266,11 +267,14 @@
                       (for [key [:kv-opts :opts]
                             :let [value (i/get-value raw dbi key kt :data)]
                             :when (map? value)]
-                        [:put dbi key (without-source-directories value) kt :data])))
+                        [:put dbi key (without-source-directories value)
+                         kt :data])))
                   (distinct (if (= dbi c/opts) [:attr :keyword :data] types))))
               option-dbis)
-            txs (cond-> (vec (concat deletes option-txs))
-                  (some? payload) (conj [:put c/kv-info c/wal-local-payload-lsn payload :keyword :data]))]
+            txs
+            (cond-> (vec (concat deletes option-txs))
+              (some? payload) (conj [:put c/kv-info c/wal-local-payload-lsn
+                                     payload :keyword :data]))]
         (i/transact-kv raw txs)
         (i/sync raw 1)
         meta)

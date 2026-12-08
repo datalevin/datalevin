@@ -258,7 +258,10 @@
         g1 (bit-and 0xff (int (aget ^bytes magic-bytes 1)))
         g2 (bit-and 0xff (int (aget ^bytes magic-bytes 2)))
         g3 (bit-and 0xff (int (aget ^bytes magic-bytes 3)))]
-    (when-not (and (= m0 g0) (= m1 g1) (= m2 g2) (= m3 g3))
+    (when-not (and (= m0 g0)
+                   (= m1 g1)
+                   (= m2 g2)
+                   (= m3 g3))
       (raise "Invalid txn-log record magic"
              {:offset offset :magic [m0 m1 m2 m3]}))
     (let [major    (int (.get header))
@@ -331,7 +334,8 @@
          segment-id 0
          segment-offset 0
          updated-ms 0}}]
-  (let [payload (big-endian-buffer! (ByteBuffer/allocate meta-slot-payload-size))]
+  (let [payload (big-endian-buffer! (ByteBuffer/allocate
+                                      meta-slot-payload-size))]
     (.put payload ^bytes meta-magic-bytes)
     (.put payload (byte meta-format-major))
     (.put payload (byte 0x00))
@@ -343,7 +347,8 @@
     (.putLong payload (long segment-id))
     (.putLong payload (long segment-offset))
     (.putLong payload (long updated-ms))
-    (let [^bytes payload-bytes (.array payload)
+    (let [^bytes payload-bytes
+          (.array payload)
           slot (big-endian-buffer! (ByteBuffer/allocate meta-slot-size))]
       (.put slot payload-bytes)
       (put-u32 slot (crc32c payload-bytes))
@@ -354,29 +359,29 @@
   (when-not (= (alength slot-bytes) meta-slot-size)
     (raise "Invalid txn-log meta slot size"
            {:size (alength slot-bytes) :expected meta-slot-size}))
-  (let [payload (Arrays/copyOfRange slot-bytes 0 meta-slot-payload-size)
-        checksum-buf (big-endian-buffer!
-                      (ByteBuffer/wrap slot-bytes meta-slot-payload-size 4))
+  (let [payload        (Arrays/copyOfRange slot-bytes 0 meta-slot-payload-size)
+        checksum-buf   (big-endian-buffer!
+                        (ByteBuffer/wrap slot-bytes meta-slot-payload-size 4))
         expected-check (long (read-int-unsigned checksum-buf))
-        actual-check (long (bit-and 0xffffffff (long (crc32c payload))))]
+        actual-check   (long (bit-and 0xffffffff (long (crc32c payload))))]
     (when-not (= expected-check actual-check)
       (raise "Txn-log meta slot checksum mismatch"
              {:expected expected-check :actual actual-check}))
-    (let [bf (big-endian-buffer! (ByteBuffer/wrap payload))
+    (let [bf    (big-endian-buffer! (ByteBuffer/wrap payload))
           magic (byte-array 4)]
       (.get bf magic)
       (when-not (Arrays/equals magic ^bytes meta-magic-bytes)
         (raise "Invalid txn-log meta slot magic" {:magic (vec magic)}))
-      (let [major (bit-and 0xff (int (.get bf)))
-            _flags (bit-and 0xff (int (.get bf)))
-            _reserved (.getShort bf)
-            revision (.getLong bf)
+      (let [major              (bit-and 0xff (int (.get bf)))
+            _flags             (bit-and 0xff (int (.get bf)))
+            _reserved          (.getShort bf)
+            revision           (.getLong bf)
             last-committed-lsn (.getLong bf)
-            last-durable-lsn (.getLong bf)
-            last-applied-lsn (.getLong bf)
-            segment-id (.getLong bf)
-            segment-offset (.getLong bf)
-            updated-ms (.getLong bf)]
+            last-durable-lsn   (.getLong bf)
+            last-applied-lsn   (.getLong bf)
+            segment-id         (.getLong bf)
+            segment-offset     (.getLong bf)
+            updated-ms         (.getLong bf)]
         (when-not (= major meta-format-major)
           (raise "Unsupported txn-log meta slot format major"
                  {:major major :expected meta-format-major}))
@@ -418,7 +423,8 @@
 (defn new-commit-metadata
   "Create the environment-owned scratch used by internal WAL metadata puts."
   []
-  (CommitMetadata. (long-array 7) (ByteBuffer/allocate commit-marker-slot-size)))
+  (CommitMetadata. (long-array 7)
+                   (ByteBuffer/allocate commit-marker-slot-size)))
 
 (defn prepare-commit-metadata!
   "Prepare internal metadata under the environment write lock. A nil revision
@@ -463,7 +469,8 @@
     (put-u32 payload (long txlog-record-crc))
     (.putLong payload (long updated-ms))
     (let [^bytes payload-bytes (.array payload)
-          slot (big-endian-buffer! (ByteBuffer/allocate commit-marker-slot-size))]
+          slot
+          (big-endian-buffer! (ByteBuffer/allocate commit-marker-slot-size))]
       (.put slot payload-bytes)
       (put-u32 slot (crc32c payload-bytes))
       (.array slot))))
@@ -474,30 +481,31 @@
     (raise "Invalid txn-log commit marker slot size"
            {:size (alength slot-bytes)
             :expected commit-marker-slot-size}))
-  (let [payload (Arrays/copyOfRange slot-bytes 0 commit-marker-slot-payload-size)
-        checksum-buf (big-endian-buffer!
-                      (ByteBuffer/wrap slot-bytes
-                                       commit-marker-slot-payload-size
-                                       4))
+  (let [payload        (Arrays/copyOfRange slot-bytes 0
+                                           commit-marker-slot-payload-size)
+        checksum-buf   (big-endian-buffer!
+                        (ByteBuffer/wrap slot-bytes
+                                         commit-marker-slot-payload-size
+                                         4))
         expected-check (long (read-int-unsigned checksum-buf))
-        actual-check (long (bit-and 0xffffffff (long (crc32c payload))))]
+        actual-check   (long (bit-and 0xffffffff (long (crc32c payload))))]
     (when-not (= expected-check actual-check)
       (raise "Txn-log commit marker slot checksum mismatch"
              {:expected expected-check :actual actual-check}))
-    (let [bf (big-endian-buffer! (ByteBuffer/wrap payload))
+    (let [bf    (big-endian-buffer! (ByteBuffer/wrap payload))
           magic (byte-array 4)]
       (.get bf magic)
       (when-not (Arrays/equals magic ^bytes commit-marker-magic-bytes)
         (raise "Invalid txn-log commit marker slot magic" {:magic (vec magic)}))
-      (let [major (bit-and 0xff (int (.get bf)))
-            _flags (bit-and 0xff (int (.get bf)))
-            _reserved (.getShort bf)
-            revision (.getLong bf)
-            applied-lsn (.getLong bf)
-            txlog-segment-id (.getLong bf)
+      (let [major               (bit-and 0xff (int (.get bf)))
+            _flags              (bit-and 0xff (int (.get bf)))
+            _reserved           (.getShort bf)
+            revision            (.getLong bf)
+            applied-lsn         (.getLong bf)
+            txlog-segment-id    (.getLong bf)
             txlog-record-offset (.getLong bf)
-            txlog-record-crc (long (read-int-unsigned bf))
-            updated-ms (.getLong bf)]
+            txlog-record-crc    (long (read-int-unsigned bf))
+            updated-ms          (.getLong bf)]
         (when-not (= major commit-marker-format-major)
           (raise "Unsupported txn-log commit marker format major"
                  {:major major :expected commit-marker-format-major}))
@@ -522,7 +530,8 @@
 (defn vector-checkpoint-op?
   "Return true if canonical txn-log op targets vector checkpoint DBIs."
   [op]
-  (let [dbi-name (when (and (vector? op) (<= 2 (count op)))
+  (let [dbi-name (when (and (vector? op)
+                            (<= 2 (count op)))
                    (nth op 1 nil))]
     (and (string? dbi-name)
          (or (= dbi-name c/vec-index-dbi)
@@ -542,11 +551,11 @@
   ^ByteBuffer [^ByteBuffer bf ^ThreadLocal tl ^long needed]
   (if (>= (.remaining bf) needed)
     bf
-    (let [required (+ ^long (long (.position bf)) ^long needed)
-          new-cap (loop [cap (long (max 1 (.capacity bf)))]
-                    (if (>= cap required)
-                      cap
-                      (recur (* 2 cap))))
+    (let [required          (+ ^long (long (.position bf)) ^long needed)
+          new-cap           (loop [cap (long (max 1 (.capacity bf)))]
+                              (if (>= cap required)
+                                cap
+                                (recur (* 2 cap))))
           ^ByteBuffer grown (ByteBuffer/allocate (int new-cap))]
       (.flip bf)
       (.put grown bf)
@@ -562,7 +571,7 @@
 
 (defn- maybe-shrink-threadlocal-buffer!
   [^ThreadLocal tl ^ByteBuffer bf ^long used-bytes ^long initial-cap]
-  (let [cap (long (.capacity bf))
+  (let [cap  (long (.capacity bf))
         used (long (max 0 (long used-bytes)))]
     (when (and (>= cap (long tl-buffer-shrink-trigger-cap))
                (<= used (long tl-buffer-max-retained-cap)))
@@ -582,6 +591,9 @@
 (defn- ensure-readable!
   [^ByteBuffer bf ^long needed context]
   (when (< (.remaining bf) needed)
+    (when (> needed Integer/MAX_VALUE)
+      (raise "Invalid txn-log byte length"
+             (merge {:type :txlog/corrupt :length needed} context)))
     (raise "Truncated txn-log payload"
            (merge {:type :txlog/corrupt
                    :needed needed
@@ -620,14 +632,14 @@
 
 (defn- bb-put-bytes!
   ^ByteBuffer [^ByteBuffer bf ^ThreadLocal tl ^bytes bs]
-  (let [len (alength bs)
+  (let [len            (alength bs)
         ^ByteBuffer bf (ensure-room! bf tl len)]
     (.put bf bs 0 len)
     bf))
 
 (defn- bb-put-buffer!
   ^ByteBuffer [^ByteBuffer bf ^ThreadLocal tl ^ByteBuffer src]
-  (let [len (.remaining src)
+  (let [len            (.remaining src)
         ^ByteBuffer bf (ensure-room! bf tl len)]
     (.put bf (.array src) (.position src) len)
     bf))
@@ -657,17 +669,12 @@
    (.getLong bf)))
 
 (defn- bb-get-bytes
-  [^ByteBuffer bf n context]
-  (let [len (long n)]
-    (when (or (neg? len) (> len Integer/MAX_VALUE))
-      (raise "Invalid txn-log byte length"
-             (merge {:type :txlog/corrupt
-                     :length len}
-                    context)))
-    (ensure-readable! bf len context)
-    (let [bs (byte-array (int len))]
-      (.get bf bs)
-      bs)))
+  [^ByteBuffer bf ^long len context]
+  ;; Lengths come from unsigned wire fields or fixed header widths.
+  (ensure-readable! bf len context)
+  (let [bs (byte-array (int len))]
+    (.get bf bs)
+    bs))
 
 (defn- type->byte
   [t]
@@ -816,18 +823,19 @@
   "Write a length-prefixed field. Owned raw bytes go straight into the body;
   typed values and raw ByteBuffers retain the generic scratch encoder."
   ^ByteBuffer [^ByteBuffer bf ^ThreadLocal tl value type key?]
-  (if (and (= :raw type) (bytes? value))
-    (let [^bytes bs value
-          length (alength bs)
+  (if (and (= :raw type)
+           (bytes? value))
+    (let [^bytes bs       value
+          length          (alength bs)
           ^ByteBuffer out (if key?
                             (bb-put-u16! bf tl length)
                             (bb-put-u32! bf tl length))]
       (bb-put-bytes! out tl bs))
     (let [^ByteBuffer encoded (encode-to-buf value type)
-          length (.remaining encoded)
-          ^ByteBuffer out (if key?
-                            (bb-put-u16! bf tl length)
-                            (bb-put-u32! bf tl length))]
+          length              (.remaining encoded)
+          ^ByteBuffer out     (if key?
+                                (bb-put-u16! bf tl length)
+                                (bb-put-u32! bf tl length))]
       (bb-put-buffer! out tl encoded))))
 
 (defn- write-kv-components!
@@ -843,9 +851,9 @@
                row
                ^HashMap dbi-cache]
   (let [^String dbi-name (dbi-name->string dbi)
-        ^bytes dbi-bs (dbi-name-bytes dbi-name dbi-cache)
-        dbi-len (alength dbi-bs)
-        k-type (or kt :data)]
+        ^bytes dbi-bs    (dbi-name-bytes dbi-name dbi-cache)
+        dbi-len          (alength dbi-bs)
+        k-type           (or kt :data)]
     (case op
       :clear
       (-> bf
@@ -887,7 +895,9 @@
           (bb-write-flags! tl flags))
 
       :del-list
-      (let [raw-pair? (and (= :raw kt) (= :raw vt) (= 1 (count v)))]
+      (let [raw-pair? (and (= :raw kt)
+                           (= :raw vt)
+                           (= 1 (count v)))]
         (-> bf
             (bb-put-byte! tl (int (if raw-pair?
                                    op-kv-del-raw-pair op-kv-del-list)))
@@ -908,20 +918,24 @@
 (defn- bb-put-input-range!
   ^ByteBuffer [^ByteBuffer bf ^ThreadLocal tl ^ByteBuffer input offset length]
   (let [^ByteBuffer out (ensure-room! bf tl (long length))
-        start (.position out)]
+        start           (.position out)]
     ;; Absolute access also lets parallel WAL workers read the same arena.
     (.put out start input (int offset) (int length))
     (.position out (+ start (int length)))
     out))
 
 (defn- write-encoded-kv-row!
-  ^ByteBuffer [^ThreadLocal tl ^ByteBuffer bf ^EncodedKVTxData row ^HashMap dbi-cache]
-  (let [^datalevin.lmdb.KVTxData tx (.-tx row)
-        ^bytes dbi-bs (dbi-name-bytes (.-dbi-name tx) dbi-cache)
-        put? (= :put (.-op tx))
-        ^ByteBuffer input (.-buffer row)
+  ^ByteBuffer [^ThreadLocal tl ^ByteBuffer bf ^EncodedKVTxData row ^HashMap
+               dbi-cache]
+  (let [^datalevin.lmdb.KVTxData tx
+        (.-tx row)
+        ^bytes dbi-bs   (dbi-name-bytes (.-dbi-name tx) dbi-cache)
+        put?            (= :put (.-op tx))
+        ^ByteBuffer input
+        (.-buffer row)
         ^ByteBuffer out (-> bf
-                            (bb-put-byte! tl (int (if put? op-kv-put op-kv-del)))
+                            (bb-put-byte! tl
+                                          (int (if put? op-kv-put op-kv-del)))
                             (bb-put-u16! tl (alength dbi-bs))
                             (bb-put-bytes! tl dbi-bs)
                             (bb-write-type! tl (or (.-kt tx) :data))
@@ -943,22 +957,26 @@
   ([^ThreadLocal tl ^ByteBuffer bf row ^HashMap dbi-cache]
    (cond
      (instance? OwnedKVTxData row)
-     (let [^OwnedKVTxData row row
-           op (.-op row)
-           ^bytes name (dbi-name-bytes (.-dbi row) dbi-cache)
-           ^bytes key (.-key row)
-           ^bytes value (.-value row)
+     (let [^OwnedKVTxData row
+           row
+           op              (.-op row)
+           ^bytes name     (dbi-name-bytes (.-dbi row) dbi-cache)
+           ^bytes key      (.-key row)
+           ^bytes value    (.-value row)
            ^ByteBuffer out (-> bf
-                               (bb-put-byte! tl (int (case op :put op-kv-put :del op-kv-del
-                                                           :put-list op-kv-put-list :del-list op-kv-del-list)))
+                               (bb-put-byte!
+                                 tl (int (case op :put op-kv-put :del op-kv-del
+                                               :put-list op-kv-put-list
+                                           :del-list op-kv-del-list)))
                                (bb-put-u16! tl (alength name))
                                (bb-put-bytes! tl name)
                                (bb-write-type! tl (.-kt row))
                                (bb-put-u16! tl (alength key))
                                (bb-put-bytes! tl key))
-           out (if (= op :del) out
-                   (-> out (bb-write-type! tl (.-vt row))
-                       (bb-put-u32! tl (alength value)) (bb-put-bytes! tl value)))]
+           out             (if (= op :del) out
+                               (-> out (bb-write-type! tl (.-vt row))
+                                   (bb-put-u32! tl (alength value))
+                                 (bb-put-bytes! tl value)))]
        (bb-write-flags! out tl (.-flags row)))
 
      (instance? EncodedKVTxData row)
@@ -966,12 +984,12 @@
 
      (instance? DatomKVTxData row)
      (let [^DatomKVTxData tx row
-           ^bytes avg (.-avg tx)
-           length (alength avg)
-           _ (when (> length 65535)
-               (raise "Txn-log u16 field out of range"
-                      {:value length :type :txlog/corrupt}))
-           ^ByteBuffer out (ensure-room! bf tl (+ 11 length))]
+           ^bytes avg        (.-avg tx)
+           length            (alength avg)
+           _                 (when (> length 65535)
+                               (raise "Txn-log u16 field out of range"
+                                      {:value length :type :txlog/corrupt}))
+           ^ByteBuffer out   (ensure-room! bf tl (+ 11 length))]
        ;; AVG already contains the encoded attribute, value and giant pointer.
        ;; Blind-insert flags are deliberately omitted: replay is idempotent.
        (.put out (byte (if (.-added? tx) op-datom-add op-datom-retract)))
@@ -1009,7 +1027,7 @@
 
      (instance? java.util.List row)
      (let [^List row* row
-           n (.size row*)]
+           n          (.size row*)]
        (write-kv-components! tl
                              bf
                              (when (< 0 n) (.get row* 0))
@@ -1034,30 +1052,34 @@
 
 (defn- parallel-row-encode-chunk-size
   ^long [^long row-count]
-  (let [cores (long (max 1 (long (.availableProcessors (Runtime/getRuntime)))))
-        target-task-count (long (max 1
-                                    (* (long parallel-row-encode-target-tasks-per-core)
-                                       cores)))
-        ceil-size (long (quot (+ row-count (dec target-task-count))
-                              target-task-count))]
+  (let [cores
+        (long (max 1 (long (.availableProcessors (Runtime/getRuntime)))))
+        target-task-count (long (max
+                                  1
+                                  (*
+                                    (long
+                                      parallel-row-encode-target-tasks-per-core)
+                                    cores)))
+        ceil-size         (long (quot (+ row-count (dec target-task-count))
+                                      target-task-count))]
     (long (max (long parallel-row-encode-min-chunk-size) ceil-size))))
 
 (defn- encode-kv-row-chunk-bytes
   ^bytes [^List rowsv ^long start ^long end]
-  (let [^ThreadLocal tl tl-row-encode-buffer
+  (let [^ThreadLocal tl    tl-row-encode-buffer
         ^HashMap dbi-cache (.get tl-dbi-name-cache)
-        _ (.clear dbi-cache)
-        end* (int end)
-        ^ByteBuffer bf0 (.clear ^ByteBuffer (.get tl))
+        _                  (.clear dbi-cache)
+        end*               (int end)
+        ^ByteBuffer bf0    (.clear ^ByteBuffer (.get tl))
         ^ByteBuffer bfN
-        (loop [i (int start)
+        (loop [i              (int start)
                ^ByteBuffer bf bf0]
           (if (< i end*)
             (recur (unchecked-inc-int i)
                    (write-kv-row! tl bf (.get rowsv i) dbi-cache))
             bf))
-        len (.position bfN)
-        out (byte-array len)]
+        len                (.position bfN)
+        out                (byte-array len)]
     (.flip bfN)
     (.get bfN out)
     (maybe-shrink-threadlocal-buffer!
@@ -1078,12 +1100,12 @@
 (defn- append-parallel-kv-row-bytes!
   ^ByteBuffer [^ByteBuffer bf ^ThreadLocal tl ^List rowsv ^long row-count]
   (let [chunk-size (parallel-row-encode-chunk-size row-count)
-        ranges (loop [start (long 0)
-                      acc []]
-                 (if (< start row-count)
-                   (let [end (min row-count (+ start chunk-size))]
-                     (recur end (conj acc [start end])))
-                   acc))]
+        ranges     (loop [start (long 0)
+                          acc   []]
+                     (if (< start row-count)
+                       (let [end (min row-count (+ start chunk-size))]
+                         (recur end (conj acc [start end])))
+                       acc))]
     (append-kv-row-bytes!
      bf
      tl
@@ -1094,46 +1116,48 @@
 (defn- decode-kv-row
   [^ByteBuffer bf ^long opcode]
   (let [dbi-len (bb-get-u16 bf {:field :dbi-len})
-        dbi-bs (bb-get-bytes bf dbi-len {:field :dbi-bytes})
-        dbi (String. ^bytes dbi-bs StandardCharsets/UTF_8)
-        k-type (when-not (= opcode 0x1b) (bb-read-type bf))
-        k-len (if (= opcode 0x1b) 0 (bb-get-u16 bf {:field :key-len}))
-        k-bs (bb-get-bytes bf k-len {:field :key-bytes})
-        k (when-not (= opcode 0x1b) (decode-bits k-bs k-type))]
+        dbi-bs  (bb-get-bytes bf dbi-len {:field :dbi-bytes})
+        dbi     (String. ^bytes dbi-bs StandardCharsets/UTF_8)
+        k-type  (when-not (= opcode 0x1b) (bb-read-type bf))
+        k-len   (if (= opcode 0x1b) 0 (bb-get-u16 bf {:field :key-len}))
+        k-bs    (bb-get-bytes bf k-len {:field :key-bytes})
+        k       (when-not (= opcode 0x1b) (decode-bits k-bs k-type))]
     (case opcode
       0x1b (let [flags (bb-read-flags bf)]
              (cond-> [:clear dbi nil nil :raw :raw]
                (seq flags) (conj flags)))
       0x10 (let [v-type (bb-read-type bf)
-                 v-len (bb-get-u32 bf {:field :val-len})
-                 v-bs (bb-get-bytes bf v-len {:field :val-bytes})
-                 flags (bb-read-flags bf)
-                 v (decode-bits v-bs v-type)]
+                 v-len  (bb-get-u32 bf {:field :val-len})
+                 v-bs   (bb-get-bytes bf v-len {:field :val-bytes})
+                 flags  (bb-read-flags bf)
+                 v      (decode-bits v-bs v-type)]
              (cond-> [:put dbi k v k-type v-type]
                (seq flags) (conj flags)))
       0x11 (let [flags (bb-read-flags bf)]
              (cond-> [:del dbi k k-type]
                (seq flags) (conj flags)))
       0x16 (let [v-type (bb-read-type bf)
-                 v-len (bb-get-u32 bf {:field :val-len})
-                 v-bs (bb-get-bytes bf v-len {:field :val-bytes})
-                 flags (bb-read-flags bf)
-                 v (decode-bits v-bs :data)]
+                 v-len  (bb-get-u32 bf {:field :val-len})
+                 v-bs   (bb-get-bytes bf v-len {:field :val-bytes})
+                 flags  (bb-read-flags bf)
+                 v      (decode-bits v-bs :data)]
              (cond-> [:put-list dbi k v k-type v-type]
                (seq flags) (conj flags)))
       0x17 (let [v-type (bb-read-type bf)
-                 v-len (bb-get-u32 bf {:field :val-len})
-                 v-bs (bb-get-bytes bf v-len {:field :val-bytes})
-                 flags (bb-read-flags bf)
-                 v (decode-bits v-bs :data)]
+                 v-len  (bb-get-u32 bf {:field :val-len})
+                 v-bs   (bb-get-bytes bf v-len {:field :val-bytes})
+                 flags  (bb-read-flags bf)
+                 v      (decode-bits v-bs :data)]
              (cond-> [:del-list dbi k v k-type v-type]
                (seq flags) (conj flags)))
       0x1a (let [v-type (bb-read-type bf)
-                 v-len (bb-get-u32 bf {:field :val-len})
-                 v-bs (bb-get-bytes bf v-len {:field :val-bytes})
-                 flags (bb-read-flags bf)]
-             (when-not (and (= :raw k-type) (= :raw v-type))
-               (raise "Raw pair deletion must contain raw bytes" {:type :txlog/corrupt}))
+                 v-len  (bb-get-u32 bf {:field :val-len})
+                 v-bs   (bb-get-bytes bf v-len {:field :val-bytes})
+                 flags  (bb-read-flags bf)]
+             (when-not (and (= :raw k-type)
+                            (= :raw v-type))
+               (raise "Raw pair deletion must contain raw bytes"
+                      {:type :txlog/corrupt}))
              (cond-> [:del-list dbi k [v-bs] :raw :raw]
                (seq flags) (conj flags)))
       (raise "Unknown txn-log opcode"
@@ -1141,35 +1165,45 @@
               :opcode opcode}))))
 
 (defn- inverse-eav-datom [ave eav op]
-  (when (and (= 6 (count eav)) (= c/eav (nth eav 1)) (= op (nth eav 0))
-             (= :id (nth eav 4)) (= :raw (nth eav 5)))
-    (let [avg (nth ave 2)
-          e (nth eav 2)
-          value (nth ave 3)
+  (when (and (= 6 (count eav))
+             (= c/eav (nth eav 1))
+             (= op (nth eav 0))
+             (= :id (nth eav 4))
+             (= :raw (nth eav 5)))
+    (let [avg     (nth ave 2)
+          e       (nth eav 2)
+          value   (nth ave 3)
           inverse (nth eav 3)
-          added? (= :put op)]
-      (when (and (bytes? avg) (integer? e))
+          added?  (= :put op)]
+      (when (and (bytes? avg)
+                 (integer? e))
         (let [other (if added?
                       (when (= value e) inverse)
-                      (when (and (vector? value) (= 1 (count value))
+                      (when (and (vector? value)
+                                 (= 1 (count value))
                                  (= e (nth value 0))
-                                 (vector? inverse) (= 1 (count inverse)))
+                                 (vector? inverse)
+                                 (= 1 (count inverse)))
                         (nth inverse 0)))]
-          (when (and (bytes? other) (Arrays/equals ^bytes avg ^bytes other))
+          (when (and (bytes? other)
+                     (Arrays/equals ^bytes avg ^bytes other))
             (DatomKVTxData. (long e) avg added? false)))))))
 
 (defn compact-replay-rows
   "Reconstitute compact datoms from adjacent physical AVE/EAV replay rows.
-  Only exact, flag-free inverse pairs qualify; other KV rows retain their order."
+  Only exact, flag-free inverse pairs qualify; other KV rows retain their
+  order."
   ^FastList [rows]
   (let [rows (vec rows)
-        n (count rows)
-        out (FastList. n)]
+        n    (count rows)
+        out  (FastList. n)]
     (loop [i 0]
       (when (< i n)
-        (let [row (nth rows i)
-              datom (when (and (= c/ave (nth row 1 nil)) (= 6 (count row))
-                               (= :raw (nth row 4)) (= :id (nth row 5))
+        (let [row   (nth rows i)
+              datom (when (and (= c/ave (nth row 1 nil))
+                               (= 6 (count row))
+                               (= :raw (nth row 4))
+                               (= :id (nth row 5))
                                (< (inc i) n))
                       (let [op (nth row 0)]
                         (when (or (= :put op) (= :del-list op))
@@ -1181,27 +1215,29 @@
 
 (defn- encode-commit-row-payload-into
   ^ByteBuffer [^ByteBuffer bf0 lsn tx-time rows {:keys [ha-term]}]
-  (let [^List rowsv (if (instance? List rows) rows (ensure-fast-list rows))
-        row-count (long (.size rowsv))
-        major (if (if (instance? RowRegions rowsv)
-                    (let [iterator (.iterator rowsv)]
-                      (loop []
-                        (when (.hasNext iterator)
-                          (if (instance? DatomKVTxData (.next iterator))
-                            true (recur)))))
-                    (l/datom-kv-txs? rowsv))
-                commit-payload-format-major
-                legacy-commit-payload-format-major)
-        parallel-rows? (use-parallel-row-encoding? row-count)
-        ha-term (some-> ha-term long)
-        flags (int (if (some? ha-term)
-                     commit-payload-ha-term-flag
-                     0))
+  (let [^List rowsv     (if (instance? List rows) rows (ensure-fast-list rows))
+        row-count       (long (.size rowsv))
+        major
+        (if (if (instance? RowRegions rowsv)
+              (let [iterator (.iterator rowsv)]
+                (loop []
+                  (when (.hasNext iterator)
+                    (if (instance? DatomKVTxData (.next iterator))
+                      true (recur)))))
+              (l/datom-kv-txs? rowsv))
+          commit-payload-format-major
+          legacy-commit-payload-format-major)
+        parallel-rows?  (use-parallel-row-encoding? row-count)
+        ha-term         (some-> ha-term long)
+        flags           (int (if (some? ha-term)
+                               commit-payload-ha-term-flag
+                               0))
         ;; A borrowed body is not reusable while encoding or awaiting append.
         ^ThreadLocal tl nil
-        ^HashMap dbi-cache (when-not parallel-rows?
-                             (.get tl-dbi-name-cache))
-        _ (when dbi-cache (.clear dbi-cache))
+        ^HashMap dbi-cache
+        (when-not parallel-rows?
+          (.get tl-dbi-name-cache))
+        _               (when dbi-cache (.clear dbi-cache))
         ^ByteBuffer bf1 (-> bf0
                             (bb-put-bytes! tl commit-payload-magic-bytes)
                             (bb-put-byte! tl major)
@@ -1228,7 +1264,7 @@
                                 bf)))
 
                           :else
-                          (loop [i 0
+                          (loop [i              0
                                  ^ByteBuffer bf bf1]
                             (if (< i row-count)
                               (recur (unchecked-inc-int i)
@@ -1256,7 +1292,8 @@
    (encode-commit-row-payload-buffer lsn tx-time rows {}))
   (^ByteBuffer [lsn tx-time rows opts]
    (let [^ByteBuffer body (or (.get tl-commit-body-buffer)
-                              (ByteBuffer/allocate tl-commit-body-buffer-initial-cap))]
+                              (ByteBuffer/allocate
+                                tl-commit-body-buffer-initial-cap))]
      (.set tl-commit-body-buffer nil)
      (try
        (encode-commit-row-payload-into (.clear body) lsn tx-time rows opts)
@@ -1269,7 +1306,8 @@
   ([lsn tx-time rows]
    (encode-commit-row-payload lsn tx-time rows {}))
   ([lsn tx-time rows opts]
-   (let [^ByteBuffer body (encode-commit-row-payload-buffer lsn tx-time rows opts)]
+   (let [^ByteBuffer body (encode-commit-row-payload-buffer lsn tx-time rows
+                                                            opts)]
      (try
        (let [out (byte-array (.remaining body))]
          (.get body out)
@@ -1296,15 +1334,16 @@
 (defn- decode-commit-row-payload-prefix
   [^ByteBuffer bf]
   (let [^bytes magic (bb-get-bytes bf 4 {:field :magic})
-        major (bb-get-u8 bf {:field :major})
-        flags (bb-get-u8 bf {:field :flags})
-        _reserved (bb-get-u16 bf {:field :reserved})
-        lsn (bb-get-long bf {:field :lsn})
-        tx-time (bb-get-long bf {:field :tx-time})
-        ha-term (when (pos? (long (bit-and (long flags)
-                                           (long commit-payload-ha-term-flag))))
-                  (bb-get-long bf {:field :ha-term}))
-        op-count (bb-get-u32 bf {:field :op-count})]
+        major        (bb-get-u8 bf {:field :major})
+        flags        (bb-get-u8 bf {:field :flags})
+        _reserved    (bb-get-u16 bf {:field :reserved})
+        lsn          (bb-get-long bf {:field :lsn})
+        tx-time      (bb-get-long bf {:field :tx-time})
+        ha-term
+        (when (pos? (long (bit-and (long flags)
+                                   (long commit-payload-ha-term-flag))))
+          (bb-get-long bf {:field :ha-term}))
+        op-count     (bb-get-u32 bf {:field :op-count})]
     (when-not (Arrays/equals magic ^bytes commit-payload-magic-bytes)
       (raise "Invalid txn-log payload magic"
              {:type :txlog/corrupt}))
@@ -1340,8 +1379,8 @@
 (defn commit-row-payload-region
   "Describe the encoded row region without retaining or consuming its buffer."
   [^ByteBuffer body]
-  (let [bf (.duplicate body)
-        start (.position bf)
+  (let [bf     (.duplicate body)
+        start  (.position bf)
         header (decode-commit-row-payload-prefix bf)]
     (assoc (select-keys header [:major :op-count])
            :offset (.position bf)
@@ -1362,31 +1401,34 @@
 (defn prepare-commit-row-group
   "Validate prepared payload headers and describe their ordered row regions.
   Retain owned inputs without allocating or copying a combined payload. Equal
-  HA terms imply equal header sizes, including for mixed format-1/format-2 rows."
+  HA terms imply equal header sizes, including for mixed format-1/format-2
+  rows."
   [bodies]
   (let [;; Retain indexed carriers. Normalize linked/sequential inputs once so
         ;; header validation and later gathering keep constant-time indexing.
-        bodies (if (or (.isInstance object-array-class bodies)
-                       (instance? clojure.lang.Indexed bodies)
-                       (and (instance? List bodies)
-                            (instance? RandomAccess bodies)))
-                 bodies (vec bodies))
+        bodies     (if (or (.isInstance object-array-class bodies)
+                           (instance? clojure.lang.Indexed bodies)
+                           (and (instance? List bodies)
+                                (instance? RandomAccess bodies)))
+                     bodies (vec bodies))
         body-count (count bodies)]
     (when (zero? body-count)
       (throw (IllegalArgumentException. "A WAL group cannot be empty")))
     (let [^bytes first-body (nth bodies 0)
-          bf (ByteBuffer/wrap first-body)
-          first-header (decode-commit-row-payload-prefix bf)
-          header-size (.position bf)]
-      (loop [index 1 size (long (alength first-body))
-             row-count (long (:op-count first-header)) major (long (:major first-header))]
+          bf                (ByteBuffer/wrap first-body)
+          first-header      (decode-commit-row-payload-prefix bf)
+          header-size       (.position bf)]
+      (loop [index     1
+             size      (long (alength first-body))
+             row-count (long (:op-count first-header))
+             major     (long (:major first-header))]
         (when (or (> size Integer/MAX_VALUE) (> row-count Integer/MAX_VALUE))
           (raise "Prepared WAL group exceeds the record size limit"
                  {:type :txlog/payload-overflow :outcome :not-committed}))
         (if (< index body-count)
           (let [^bytes body (nth bodies index)
-                bf (ByteBuffer/wrap body)
-                header (decode-commit-row-payload-prefix bf)]
+                bf          (ByteBuffer/wrap body)
+                header      (decode-commit-row-payload-prefix bf)]
             (when-not (= (:ha-term first-header) (:ha-term header))
               (raise "Prepared WAL group contains different HA terms"
                      {:type :txlog/mixed-terms :outcome :not-committed}))
@@ -1399,7 +1441,8 @@
   "Write a combined payload header at the current position, advancing it.
   Input payloads stay unchanged; the insertion owner stamps this output only."
   [^ByteBuffer out group]
-  (let [start (.position out) size (int (:header-size group))]
+  (let [start (.position out)
+        size  (int (:header-size group))]
     (.put out ^bytes (nth (:bodies group) 0) 0 size)
     ;; Format 2 also accepts all ordinary format-1 KV opcodes.
     (.put out (+ start 4) (byte (:major group)))
@@ -1411,7 +1454,7 @@
   output position without joining or copying input rows into an intermediate."
   [^ByteBuffer out group]
   (write-commit-row-group-header! out group)
-  (let [start (int (:header-size group))
+  (let [start  (int (:header-size group))
         bodies (:bodies group)]
     (dotimes [idx (count bodies)]
       (let [^bytes body (nth bodies idx)]
@@ -1426,50 +1469,56 @@
   (if (= 1 (count bodies))
     (aclone ^bytes (nth bodies 0))
     (let [group (prepare-commit-row-group bodies)
-          out (byte-array (int (:body-size group)))]
+          out   (byte-array (int (:body-size group)))]
       (write-commit-row-group! (ByteBuffer/wrap out) group)
       out)))
 
 (defn decode-raw-commit-row-payload
-  "Bounded private-KV replay. Accept physical raw puts, key deletes and duplicate deletes only, with no
+  "Bounded private-KV replay. Accept physical raw puts, key deletes and
+  duplicate deletes only, with no
   object deserialization or body evaluation. Charge the source, detached bytes,
   strings and row carriers before materializing any rows."
   [^bytes body ^long workspace-bytes]
-  (let [bf (ByteBuffer/wrap body)
-        {:keys [lsn op-count]} (decode-commit-row-payload-prefix bf)
+  (let [bf       (ByteBuffer/wrap body)
+        {:keys [lsn op-count]}
+        (decode-commit-row-payload-prefix bf)
         required (+ (* 4 (long (alength body))) (* 512 (long op-count)))]
     (when (> required workspace-bytes)
       (raise "Decoded WAL record exceeds the recovery workspace"
              {:type :txlog/recovery-record-too-large
               :required-bytes required :workspace-bytes workspace-bytes}))
-    (let [rows (loop [idx 0 out []]
+    (let [rows (loop [idx 0
+                      out []]
                  (if (= idx op-count)
                    out
                    (let [opcode (int (bb-get-u8 bf))
-                         _ (when-not (#{0x10 0x11 0x1a 0x1b} opcode)
-                             (raise "Unsupported private WAL operation"
-                                    {:type :txlog/corrupt :opcode opcode}))
-                         dbi (String. ^bytes (bb-get-bytes bf (bb-get-u16 bf) nil)
-                                      StandardCharsets/UTF_8)
-                         kt (if (= opcode 0x1b) :raw (bb-read-type bf))
-                         _ (when-not (= :raw kt)
-                             (raise "Private WAL keys must be raw"
-                                    {:type :txlog/corrupt :key-type kt}))
-                         key (when-not (= opcode 0x1b)
-                               (bb-get-bytes bf (bb-get-u16 bf) nil))
-                         value (when (#{0x10 0x1a} opcode)
-                                 (let [vt (bb-read-type bf)]
-                                   (when-not (= :raw vt)
-                                     (raise "Private WAL values must be raw"
-                                            {:type :txlog/corrupt :value-type vt}))
-                                   (bb-get-bytes bf (bb-get-u32 bf) nil)))
-                         flags (bb-read-flags bf)
-                         row (case opcode
-                               0x1b [:clear dbi nil nil :raw :raw]
-                               0x10 [:put dbi key value :raw :raw]
-                               0x1a [:del-list dbi key [value] :raw :raw]
-                               [:del dbi key :raw])]
-                     (recur (inc idx) (conj out (cond-> row (seq flags) (conj flags)))))))]
+                         _      (when-not (#{0x10 0x11 0x1a 0x1b} opcode)
+                                  (raise "Unsupported private WAL operation"
+                                         {:type :txlog/corrupt :opcode opcode}))
+                         dbi    (String. ^bytes
+                                         (bb-get-bytes bf (bb-get-u16 bf) nil)
+                                         StandardCharsets/UTF_8)
+                         kt     (if (= opcode 0x1b) :raw (bb-read-type bf))
+                         _      (when-not (= :raw kt)
+                                  (raise "Private WAL keys must be raw"
+                                         {:type :txlog/corrupt :key-type kt}))
+                         key    (when-not (= opcode 0x1b)
+                                  (bb-get-bytes bf (bb-get-u16 bf) nil))
+                         value  (when (#{0x10 0x1a} opcode)
+                                  (let [vt (bb-read-type bf)]
+                                    (when-not (= :raw vt)
+                                      (raise "Private WAL values must be raw"
+                                             {:type :txlog/corrupt
+                                              :value-type vt}))
+                                    (bb-get-bytes bf (bb-get-u32 bf) nil)))
+                         flags  (bb-read-flags bf)
+                         row    (case opcode
+                                  0x1b [:clear dbi nil nil :raw :raw]
+                                  0x10 [:put dbi key value :raw :raw]
+                                  0x1a [:del-list dbi key [value] :raw :raw]
+                                  [:del dbi key :raw])]
+                     (recur (inc idx) (conj out (cond-> row (seq flags)
+                                                  (conj flags)))))))]
       (when (.hasRemaining bf)
         (raise "Trailing bytes in private WAL payload" {:type :txlog/corrupt}))
       {:lsn lsn :rows rows})))
@@ -1477,19 +1526,19 @@
 (defn decode-commit-row-payload
   "Decode raw binary txn-log payload bytes."
   [^bytes body]
-  (let [bf (ByteBuffer/wrap body)
+  (let [bf  (ByteBuffer/wrap body)
         {:keys [major lsn ts ha-term op-count]}
         (decode-commit-row-payload-prefix bf)
-        ops (loop [i (int 0)
+        ops (loop [i   (int 0)
                    acc []]
               (if (< i ^long op-count)
                 (let [opcode (int (bb-get-u8 bf {:field :opcode}))]
                   (if (and (= major commit-payload-format-major)
                            (or (= opcode op-datom-add)
                                (= opcode op-datom-retract)))
-                    (let [e (bb-get-long bf {:field :entity})
-                          n (bb-get-u16 bf {:field :avg-len})
-                          avg (bb-get-bytes bf n {:field :avg-bytes})
+                    (let [e      (bb-get-long bf {:field :entity})
+                          n      (bb-get-u16 bf {:field :avg-len})
+                          avg    (bb-get-bytes bf n {:field :avg-bytes})
                           added? (= opcode op-datom-add)]
                       ;; Preserve the physical-row API used by recovery, HA,
                       ;; and open-tx-log, including the original AVE/EAV order.

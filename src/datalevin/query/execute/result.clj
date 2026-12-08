@@ -64,22 +64,15 @@
 
 (defn indexed-unique-result-set
   [^List tuples]
-  (let [size (.size tuples)
-        runtime (Runtime/getRuntime)
-        used (- (.totalMemory runtime) (.freeMemory runtime))
-        headroom (- (.maxMemory runtime) used)
-        index-bytes (when (UniqueVectorSet/supportsSize size)
-                      (UniqueVectorSet/estimatedIndexBytes size))
-        materialization-bytes
-        (when index-bytes
-          (+ (long index-bytes) (* 32 (long size))))
-        ;; Inspect values only when the direct index fits. Binary results need
-        ;; the shared content-key set, including membership after serialization.
-        direct? (and (<= size unique-vector-set-max-size)
-                     materialization-bytes
-                     (>= headroom (* 2 (long materialization-bytes)))
-                     (not (QueryKey/tuplesContainBytes tuples)))]
-    (if direct?
+  (let [size (.size tuples)]
+    (if (and (<= size unique-vector-set-max-size)
+             (let [runtime (Runtime/getRuntime)
+                   used    (- (.totalMemory runtime) (.freeMemory runtime))
+                   bytes   (+ (UniqueVectorSet/estimatedIndexBytes size)
+                              (* 32 (long size)))]
+               (>= (- (.maxMemory runtime) used) (* 2 bytes)))
+             ;; Binary results need the shared content-key set.
+             (not (QueryKey/tuplesContainBytes tuples)))
       (UniqueVectorSet/fromUniqueTuples tuples)
       (spillable-result-set tuples))))
 
@@ -140,9 +133,9 @@
                      (some #(contains? (:attrs rel) %) symbols))
                    rels)]
     (when (= 1 (count relevant))
-      (let [rel          (first relevant)
-            expected     (zipmap symbols (range))
-            tuples ^List (:tuples rel)]
+      (let [rel      (first relevant)
+            expected (zipmap symbols (range))
+            tuples   ^List (:tuples rel)]
         (when (and (= expected (:attrs rel))
                    (r/unique-on? rel symbols)
                    tuples
@@ -190,8 +183,10 @@
                    (fn [m i] (assoc! m (nth symbols i) (get-i tuple i)))
                    (transient {}) idxs))) tuples)
            options (assoc (or set-options {}) :initial-capacity (count rows))]
-       ;; Return-map shaping must retain the query's key semantics too, including
-       ;; decimal scale and signed zero, rather than applying Clojure set equality.
+       ;; Return-map shaping must retain the query's key semantics too,
+       ;; including
+       ;; decimal scale and signed zero, rather than applying Clojure set
+       ;; equality.
        (if ordered?
          (let [seen (sp/new-spillable-set nil options)]
            (try
@@ -274,7 +269,8 @@
                      (cond->
                          (assoc plan :steps
                                 (mapv #(qplan/step-explain % context) steps))
-                       (and run? qplan/*intermediate-counts?*)
+                       (and run?
+                            qplan/*intermediate-counts?*)
                        (assoc :actual-size
                               (get-in @(:intermediates context)
                                       [(:out (last steps))
@@ -324,8 +320,9 @@
                :attribute-group-planning attribute-group-planning
                :post-top-k-enrichment (or runtime-post-top-k
                                           post-top-k-enrichment)
-               :aggregate-enrichment (or (:aggregate-enrichment @qplan/*explain*)
-                                         (:summary aggregate-enrichment))
+               :aggregate-enrichment
+               (or (:aggregate-enrichment @qplan/*explain*)
+                   (:summary aggregate-enrichment))
                :keyed-group-reduction keyed-group-reduction
                :terminal-result-collection terminal-result-collection
                :unique-group-aggregation unique-group-aggregation
@@ -362,7 +359,7 @@
          (loop [i 0]
            (if (< i n)
              (let [idx (aget idxs i)
-                   _ (when check! (check!))
+                   _   (when check! (check!))
                    res (if (aget ascending i)
                          (compare (tg t1 idx) (tg t2 idx))
                          (compare (tg t2 idx) (tg t1 idx)))]
@@ -374,31 +371,32 @@
 
 (defn- finite-limit?
   [limit]
-  (and (some? limit) (not= -1 limit)))
+  (and (some? limit)
+       (not= -1 limit)))
 
 (defn result-window
   [result limit offset]
-  (let [offset (long (or offset 0))]
-    (if (or (pos? offset) (finite-limit? limit))
+  (let [offset (long (or offset 0))
+        limited? (finite-limit? limit)]
+    (if (or (pos? offset) limited?)
       (into []
             (cond-> (drop offset)
-              (finite-limit? limit) (comp (take limit)))
+              limited? (comp (take limit)))
             result)
       result)))
 
 (defn- top-k-result
   [^Comparator cmp result limit offset]
-  (let [offset     (long (or offset 0))
-        limit      (long limit)
-        ;; Only windows within the heap's int capacity need an exact sum.
-        window-end (if (> limit (- Integer/MAX_VALUE offset))
-                     (inc (long Integer/MAX_VALUE))
-                     (+ offset limit))]
-    (if (or (zero? window-end) (> window-end Integer/MAX_VALUE))
-      (if (zero? window-end)
-        []
-        (result-window (sort cmp result) limit offset))
-      (let [worst-first
+  (let [offset (long (or offset 0))
+        limit  (long limit)]
+    (cond
+      (and (zero? limit) (zero? offset)) []
+      ;; Only windows within the heap's int capacity need an exact sum.
+      (> limit (- Integer/MAX_VALUE offset))
+      (result-window (sort cmp result) limit offset)
+      :else
+      (let [window-end (+ offset limit)
+            worst-first
             (reify Comparator
               (compare [_ a b] (.compare cmp b a)))
             ^PriorityQueue heap

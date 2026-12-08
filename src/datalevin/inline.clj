@@ -11,6 +11,19 @@
   "Inlined versions of common functions"
   (:refer-clojure :exclude [assoc update]))
 
+(defmacro implements-protocol?
+  "Check a protocol's JVM interface first. Resolve registered extensions only
+  when the protocol has any. Takes a protocol symbol and evaluates value once."
+  [protocol value]
+  (let [^Class interface (:on-interface (var-get (resolve protocol)))
+        interface-name (symbol (.getName interface))]
+    `(let [value# ~value]
+       (or (instance? ~interface-name value#)
+           (let [protocol# ~protocol]
+             (boolean
+               (and (seq (:impls protocol#))
+                    (find-protocol-impl protocol# value#))))))))
+
 (defn assoc
   {:inline
    (fn
@@ -27,14 +40,17 @@
          (recur ret (first kvs) (second kvs) (nnext kvs))
          (throw
            (IllegalArgumentException.
-             "assoc expects even number of arguments after map/vector, found odd number")))
+             (clojure.core/str
+               "assoc expects even number of arguments after map/vector, "
+               "found odd number"))))
        ret))))
 
 (defn update
   {:inline
    (fn
      ([m k f & more]
-      `(let [m# ~m k# ~k]
+      `(let [m# ~m
+             k# ~k]
          (assoc m# k# (~f (get m# k#) ~@more)))))}
   ([m k f]
    (assoc m k (f (get m k))))

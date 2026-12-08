@@ -10,7 +10,7 @@
         idle     (pipe/tuple-pipe deadline)
         buffered (binding [timeout/*deadline* deadline]
                    (pipe/counted-tuple-pipe))]
-    (binding [timeout/*deadline* nil
+    (binding [timeout/*deadline*   nil
               c/query-pipe-timeout 1000]
       (pipe/add-batch buffered [1 2])
       (is (= 1 (pipe/produce buffered)))

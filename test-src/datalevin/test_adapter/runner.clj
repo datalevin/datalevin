@@ -13,9 +13,11 @@
    [java.util HexFormat]))
 
 (defn validate-selection [selection]
-  (let [tests (:tests selection)
+  (let [tests   (:tests selection)
         symbols (mapv :var tests)]
-    (when-not (and (= 1 (:version selection)) (seq tests) (vector? tests)
+    (when-not (and (= 1 (:version selection))
+                   (seq tests)
+                   (vector? tests)
                    (every? qualified-symbol? symbols)
                    (= (count symbols) (count (distinct symbols))))
       (raise "Expected a version 1 selection of distinct qualified test vars"
@@ -26,7 +28,9 @@
   (symbol (str (ns-name (:ns (meta v)))) (str (:name (meta v)))))
 
 (defn- printable [value]
-  (binding [*print-length* 100 *print-level* 20] (pr-str value)))
+  (binding [*print-length* 100
+            *print-level*  20]
+    (pr-str value)))
 
 (defn- error-info [^Throwable error]
   {:class (.getName (class error)) :message (.getMessage error)
@@ -38,7 +42,8 @@
     (contains? event :actual) (assoc :actual (if (instance? Throwable actual)
                                              (error-info actual)
                                              (printable actual)))
-    (seq t/*testing-contexts*) (assoc :contexts (vec (reverse t/*testing-contexts*)))
+    (seq t/*testing-contexts*)
+    (assoc :contexts (vec (reverse t/*testing-contexts*)))
     (= :error type) (assoc :unsupported (adapter/unsupported-data actual))))
 
 (defn- status [{:keys [began? ended? assertions unsupported errors]}]
@@ -46,7 +51,9 @@
     (seq unsupported) :unsupported
     (or (seq errors) (some #(= :error (:type %)) assertions)) :errored
     (some #(= :fail (:type %)) assertions) :failed
-    (and began? ended? (seq assertions)) :passed
+    (and began?
+         ended?
+         (seq assertions)) :passed
     :else :not-run))
 
 (defn run-selection!
@@ -54,17 +61,21 @@
   stops the backend. Use separate JVMs for actual cross-backend comparisons."
   [backend selection]
   (validate-selection selection)
-  (let [selected (mapv :var (:tests selection))
-        states (atom (zipmap selected (repeat {:assertions [] :unsupported [] :errors []})))
-        errors (atom [])
+  (let [selected
+        (mapv :var (:tests selection))
+        states  (atom (zipmap selected (repeat {:assertions [] :unsupported []
+                                                :errors []})))
+        errors  (atom [])
         current (atom nil)
-        scope (atom nil)
-        info (adapter/backend-info backend)
-        record-error! (fn [stage error]
-                        (let [entry (assoc (error-info error) :stage stage :namespace @scope)]
-                          (swap! errors conj entry)
-                          (when-let [sym @current]
-                            (swap! states update-in [sym :errors] conj entry))))
+        scope   (atom nil)
+        info    (adapter/backend-info backend)
+        record-error!
+        (fn [stage error]
+          (let [entry (assoc (error-info error) :stage stage
+                             :namespace @scope)]
+            (swap! errors conj entry)
+            (when-let [sym @current]
+              (swap! states update-in [sym :errors] conj entry))))
         report! (fn [{:keys [type var] :as event}]
                   (let [sym (or (some-> var var-symbol) @current)]
                     (case type
@@ -72,28 +83,33 @@
                       :end-test-var (swap! states assoc-in [sym :ended?] true)
                       (:pass :fail :error)
                       (if sym
-                        (swap! states update-in [sym :assertions] conj (event-info event))
-                        (swap! errors conj (assoc (event-info event) :stage :fixture)))
+                        (swap! states update-in [sym :assertions] conj
+                               (event-info event))
+                        (swap! errors conj (assoc (event-info event) :stage
+                                                  :fixture)))
                       nil)))]
-    (binding [adapter/*backend* backend
+    (binding [adapter/*backend*    backend
               adapter/*on-unsupported*
               (fn [data]
                 (doseq [sym (if @current [@current]
-                               (filter #(= @scope (symbol (namespace %))) selected))]
+                               (filter #(= @scope (symbol (namespace %)))
+                                       selected))]
                   (swap! states update-in [sym :unsupported] conj data)))
-              t/report report!
-              t/*report-counters* (ref t/*initial-report-counters*)
-              t/*testing-vars* (list)
+              t/report             report!
+              t/*report-counters*  (ref t/*initial-report-counters*)
+              t/*testing-vars*     (list)
               t/*testing-contexts* (list)]
       (try
         (doseq [ns-sym (distinct (map #(symbol (namespace %)) selected))]
           (reset! scope ns-sym)
-          (let [symbols (filterv #(= ns-sym (symbol (namespace %))) selected)
+          (let [symbols
+                (filterv #(= ns-sym (symbol (namespace %))) selected)
                 vars (try
                        (require ns-sym)
                        (mapv (fn [sym]
                                (let [v (ns-resolve ns-sym (symbol (name sym)))]
-                                 (when-not (and (var? v) (:test (meta v))
+                                 (when-not (and (var? v)
+                                                (:test (meta v))
                                                 (= sym (var-symbol v)))
                                    (raise "Selected test var does not exist"
                                                    {:test sym}))
@@ -104,7 +120,7 @@
                          (record-error! :namespace-load error)
                          nil))]
             (when vars
-              (let [metadata (meta (the-ns ns-sym))
+              (let [metadata     (meta (the-ns ns-sym))
                     once-fixture (t/join-fixtures (::t/once-fixtures metadata))
                     each-fixture (t/join-fixtures (::t/each-fixtures metadata))]
                 (try
@@ -114,9 +130,11 @@
                         (reset! current (var-symbol v))
                         (try
                           (each-fixture #(t/test-var v))
-                          (catch Throwable error (record-error! :each-fixture error))
+                          (catch Throwable error
+                            (record-error! :each-fixture error))
                           (finally (reset! current nil))))))
-                  (catch Throwable error (record-error! :once-fixture error)))))))
+                  (catch Throwable error
+                    (record-error! :once-fixture error)))))))
         (finally
           (reset! scope nil)
           (try (adapter/stop! backend)
@@ -124,9 +142,13 @@
     (let [results (mapv (fn [sym]
                           (let [state (get @states sym)]
                             (assoc state :var sym :status (status state)
-                                   :assertion-counts (frequencies (map :type (:assertions state))))))
+                                   :assertion-counts
+                                   (frequencies
+                                     (map :type (:assertions state))))))
                         selected)
-          passed? (and (empty? @errors) (every? #(= :passed (:status %)) results))]
+          passed? (and (empty? @errors)
+                       (every? #(= :passed (:status %))
+                               results))]
       {:version 1 :selection (:id selection) :backend info
        :coverage (:coverage selection) :selected selected
        :status (if passed? :passed :failed)
@@ -148,11 +170,15 @@
         (.formatHex (HexFormat/of) (.digest digest))))))
 
 (defn- revision [directory]
-  (let [{:keys [exit out err]} (shell/sh "git" "-C" directory "rev-parse" "HEAD")
-        changes (shell/sh "git" "-C" directory "status" "--porcelain" "--untracked-files=no")]
+  (let [{:keys [exit out err]}
+        (shell/sh "git" "-C" directory "rev-parse"
+                  "HEAD")
+        changes (shell/sh "git" "-C" directory "status" "--porcelain"
+                          "--untracked-files=no")]
     (if (zero? (long exit))
       {:revision (str/trim out)
-       :tracked-dirty? (if (zero? (long (:exit changes))) (not (str/blank? (:out changes))) :unknown)}
+       :tracked-dirty? (if (zero? (long (:exit changes)))
+                         (not (str/blank? (:out changes))) :unknown)}
       {:revision nil :error (str/trim err)})))
 
 (defn- provenance [selection manifest peer]
@@ -165,19 +191,39 @@
    :source-sha256
    (into {} (for [file (distinct
                         (concat ["project.clj"
-                                 "checkouts/datalevin/test-src/datalevin/test_adapter.clj"
-                                 "checkouts/datalevin/test-src/datalevin/test_adapter/bits.clj"
-                                 "checkouts/datalevin/test-src/datalevin/test_adapter/reference.clj"
-                                 "checkouts/datalevin/test-src/datalevin/test_adapter/rust.clj"
-                                 "checkouts/datalevin/test-src/datalevin/test_adapter/runner.clj"
-                                 "checkouts/datalevin/src/rust/test-adapter/Cargo.toml"
-                                 "checkouts/datalevin/src/rust/test-adapter/Cargo.lock"
-                                 "checkouts/datalevin/src/rust/test-adapter/src/main.rs"
+                                 (clojure.core/str
+                                   "checkouts/datalevin/test-src/datalevin/t"
+                                   "est_adapter.clj")
+                                 (clojure.core/str
+                                   "checkouts/datalevin/test-src/datalevin/t"
+                                   "est_adapter/bits.clj")
+                                 (clojure.core/str
+                                   "checkouts/datalevin/test-src/datalevin/t"
+                                   "est_adapter/reference.clj")
+                                 (clojure.core/str
+                                   "checkouts/datalevin/test-src/datalevin/t"
+                                   "est_adapter/rust.clj")
+                                 (clojure.core/str
+                                   "checkouts/datalevin/test-src/datalevin/t"
+                                   "est_adapter/runner.clj")
+                                 (clojure.core/str
+                                   "checkouts/datalevin/src/rust/test-adapte"
+                                   "r/Cargo.toml")
+                                 (clojure.core/str
+                                   "checkouts/datalevin/src/rust/test-adapte"
+                                   "r/Cargo.lock")
+                                 (clojure.core/str
+                                   "checkouts/datalevin/src/rust/test-adapte"
+                                   "r/src/main.rs")
                                  "checkouts/datalevin/src/rust/src/lib.rs"
                                  "checkouts/datalevin/src/rust/src/bits.rs"
                                  "checkouts/datalevin/src/rust/src/nippy/mod.rs"
-                                 "checkouts/datalevin/src/rust/src/nippy/integers.rs"
-                                 "checkouts/datalevin/src/rust/src/nippy/write.rs"]
+                                 (clojure.core/str
+                                   "checkouts/datalevin/src/rust/src/nippy/i"
+                                   "ntegers.rs")
+                                 (clojure.core/str
+                                   "checkouts/datalevin/src/rust/src/nippy/w"
+                                   "rite.rs")]
                                 (keep :file (:tests selection))
                                 (mapcat :support-files (:tests selection))))]
               [file (sha256 file)]))
@@ -186,19 +232,28 @@
    :direct-linking (System/getProperty "clojure.compiler.direct-linking")})
 
 (defn -main [& args]
-  (let [[backend-name manifest-path report-path peer & extra] args
+  (let [[backend-name manifest-path report-path peer & extra]
+        args
         report (try
                  (when-not (and (contains? #{"reference" "rust"} backend-name)
-                                manifest-path report-path (empty? extra)
+                                manifest-path
+                                report-path
+                                (empty? extra)
                                 (if (= "rust" backend-name) peer (nil? peer)))
                    (raise
-                           "Usage: reference|rust selection.edn report.edn [rust-peer-executable]" {}))
-                 (let [selection (validate-selection (edn/read-string (slurp manifest-path)))
+                           "Usage: reference|rust selection.edn report.edn ["
+                           "rust-peer-executable]" {}))
+                 (let [selection  (validate-selection
+                                    (edn/read-string (slurp manifest-path)))
                        provenance (provenance selection manifest-path peer)
-                       backend (if (= "reference" backend-name)
-                                 ((requiring-resolve 'datalevin.test-adapter.reference/start))
-                                 ((requiring-resolve 'datalevin.test-adapter.rust/start) [peer]))]
-                   (assoc (run-selection! backend selection) :provenance provenance))
+                       backend    (if (= "reference" backend-name)
+                                    ((requiring-resolve
+                                       'datalevin.test-adapter.reference/start))
+                                    ((requiring-resolve
+                                       'datalevin.test-adapter.rust/start)
+                                      [peer]))]
+                   (assoc (run-selection! backend selection) :provenance
+                          provenance))
                  (catch Throwable error
                    {:version 1 :status :failed :exit-code 1
                     :backend {:backend backend-name}
@@ -209,7 +264,8 @@
     (doseq [{:keys [var status assertion-counts unsupported]} (:tests report)]
       (println var (name status) (pr-str assertion-counts))
       (doseq [gap unsupported] (println " " (pr-str gap))))
-    (doseq [error (:errors report)] (binding [*out* *err*] (println (pr-str error))))
+    (doseq [error (:errors report)] (binding [*out* *err*]
+                                      (println (pr-str error))))
     (println backend-name (name (:status report)) "report:" report-path)
     (shutdown-agents)
     (System/exit (:exit-code report))))

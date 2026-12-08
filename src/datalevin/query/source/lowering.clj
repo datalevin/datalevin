@@ -19,7 +19,8 @@
 
 (defn- ensure! [ok] (when-not ok (fail! :query-source/invalid :clauses)))
 
-(defn- variable? [x] (and (symbol? x) (.startsWith (name x) "?")))
+(defn- variable? [x] (and (symbol? x)
+                          (.startsWith (name x) "?")))
 
 (defn- term!
   [term]
@@ -27,7 +28,8 @@
     (and (vector? term)
          (case (first term)
            :ignore (= 1 (count term))
-           :var    (and (= 2 (count term)) (variable? (second term)))
+           :var    (and (= 2 (count term))
+                        (variable? (second term)))
            :const  (= 2 (count term))
            false))))
 
@@ -39,9 +41,11 @@
   (check!)
   (cond
     (or (= a b) (= :data a) (= :data b))              false
-    (and (= :custom (:kind a)) (= :custom (:kind b))) true
+    (and (= :custom (:kind a))
+         (= :custom (:kind b))) true
     (or (= :custom (:kind a)) (= :custom (:kind b)))  false
-    (and (= :tuple (:kind a)) (= :tuple (:kind b)))
+    (and (= :tuple (:kind a))
+         (= :tuple (:kind b)))
     (or (not= (count (:elements a)) (count (:elements b)))
         (some true?
               (map #(disjoint-types? %1 %2 check!)
@@ -56,10 +60,12 @@
         restore             (if variable {variable attribute} {})
         rewrite             (fn [[tag x :as term]]
                               (check!)
-                              (if (and (= :var tag) (= variable x))
+                              (if (and (= :var tag)
+                                       (= variable x))
                                 [:const attribute]
                                 term))
-        terms               [(rewrite entity) [:const attribute] (rewrite value)]
+        terms               [(rewrite entity) [:const attribute]
+                             (rewrite value)]
         types               (get-in descriptor [:pattern-contract :attributes
                                                 attribute])
         columns             (map vector
@@ -70,7 +76,8 @@
           (fn [m [[tag x] type]]
             (when m
               (if (= :var tag)
-                (if (and (contains? m x) (not= type (get-in m [x :type])))
+                (if (and (contains? m x)
+                         (not= type (get-in m [x :type])))
                   (if (disjoint-types? type (get-in m [x :type]) check!) nil
                       (fail! :query-source/unsupported :types))
                   (assoc m x {:variable x :type type :nullable? false}))
@@ -89,7 +96,8 @@
                  (cond
                    (= :const tag)
                    (value/disjoint-constant? type x check!)
-                   (and (= :var tag) (contains? bindings x))
+                   (and (= :var tag)
+                        (contains? bindings x))
                    (value/disjoint-constant? type (get bindings x) check!)
                    :else false))
                columns)
@@ -113,7 +121,8 @@
              columns)
        :guarantees
        (select-keys (get-in descriptor [:logical-schema :attributes attribute])
-                    [:entity-domain :reference-domain :cardinality :absence])})))
+                    [:entity-domain :reference-domain :cardinality
+                     :absence])})))
 
 (defn- lower-pattern!
   "Own and lower one EAV pattern. A known attribute keeps its region; an
@@ -151,26 +160,28 @@
               bindings  (value/owned-copy bindings check!)
               [tag x]   (second (:terms clause))
               known?    (or (= :const tag)
-                            (and (= :var tag) (contains? bindings x)))
+                            (and (= :var tag)
+                                 (contains? bindings x)))
               attribute (if (= :const tag) x (when known? (get bindings x)))
 
-              _ (when known?
-                  (ensure! (keyword? attribute)))
-              _ (keep!
-                  (control/reserve!
-                    ctl {:retained-bytes
-                         (+ 2048
-                            (* 512
-                               (long (if known? 1 (count attributes)))))}))
-              _ (when-not captured?
-                  (doseq [a (keys attributes)]
-                    (check!) (ensure! (keyword? a))))
+              _         (when known?
+                          (ensure! (keyword? attribute)))
+              _
+              (keep!
+                (control/reserve!
+                  ctl {:retained-bytes
+                       (+ 2048
+                          (* 512
+                             (long (if known? 1 (count attributes)))))}))
+              _         (when-not captured?
+                          (doseq [a (keys attributes)]
+                            (check!) (ensure! (keyword? a))))
 
-              mode  (cond
-                      known?                             :fixed
-                      (and (= :var tag)
-                           (contains? available-vars x)) :dispatch
-                      :else                              :union)
+              mode      (cond
+                          known?                             :fixed
+                          (and (= :var tag)
+                               (contains? available-vars x)) :dispatch
+                          :else                              :union)
               candidates
               (if known?
                 (if (contains? attributes attribute)
@@ -190,18 +201,21 @@
                :branches branches
                :empty-proof
                (when (empty? branches)
-                 (if (and known? (not (contains? attributes attribute)))
+                 (if (and known?
+                          (not (contains? attributes attribute)))
                    :undeclared-attribute
                    (if (some
                          (fn [[tag x]]
                            (or (= :const tag)
-                               (and (= :var tag) (contains? bindings x))))
+                               (and (= :var tag)
+                                    (contains? bindings x))))
                          [(first (:terms clause)) (nth (:terms clause) 2)])
                      :incompatible-constant
                      :incompatible-repeated-variable)))}
-              held  @tokens
-              close (rt/own!
-                      runtime #(doseq [token held] (control/release! token)))]
+              held      @tokens
+              close
+              (rt/own!
+                runtime #(doseq [token held] (control/release! token)))]
           (vreset! success? true)
           (assoc output :close close)))
       (finally

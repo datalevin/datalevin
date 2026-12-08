@@ -46,7 +46,7 @@
     (if-let [compressor value-compressor]
       ;; Stored value frames carry their decoded size. Do not size every reader
       ;; from the largest value ever written to the environment.
-      (let [size (Zstd/decompressedSize ^ByteBuffer bf)
+      (let [size            (Zstd/decompressedSize ^ByteBuffer bf)
             ^ByteBuffer cbf (l/val-bf rtx size)]
         (bf-uncompress compressor bf cbf)
         (.flip cbf))
@@ -148,7 +148,8 @@
   Iterable
   (iterator
     [_]
-    (let [[^RangeContext kctx ^RangeContext vctx] ctx
+    (let [[^RangeContext kctx ^RangeContext vctx]
+          ctx
 
           forward-key?       (dtlv-bool (.-forward? kctx))
           include-start-key? (dtlv-bool (.-include-start? kctx))

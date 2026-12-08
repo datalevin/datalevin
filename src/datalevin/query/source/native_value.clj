@@ -16,7 +16,8 @@
    [taoensso.nippy :as nippy]
    [taoensso.nippy.impl :as impl]
    [taoensso.nippy.schema :as schema])
-  (:import [java.nio ByteBuffer]))
+  (:import
+   [java.nio ByteBuffer]))
 
 (def ^:private max-data-depth 64)
 (def ^:private max-data-cache 256)
@@ -30,11 +31,12 @@
   Inline typed encodings can disable metadata, which only Nippy preserves."
   (^long [type encoded-size] (scratch-bytes type encoded-size true))
   (^long [type encoded-size metadata?]
-   (let [encoded-size (long encoded-size)
+   (let [encoded-size  (long encoded-size)
          tuple-scratch (if (= :native-homogeneous-tuple (:kind type))
                          (* 512 (min 255 encoded-size))
                          (* 512 (count (:elements type))))]
-     (if (or (= type :data) (and metadata? (metadata-capable? type)))
+     (if (or (= type :data) (and metadata?
+                                 (metadata-capable? type)))
        (max tuple-scratch
             (+ (* 256 (min (long max-data-cache) encoded-size))
                (* 512 (min (long max-data-depth) encoded-size))))
@@ -161,7 +163,8 @@
     (need! buffer denominator-size)
     ;; A zero denominator is not a valid number. Inspect without constructing
     ;; either BigInteger, and keep long runs of leading zeroes interruptible.
-    (loop [i 0, nonzero? false]
+    (loop [i        0,
+           nonzero? false]
       (if (= i denominator-size)
         (when-not nonzero?
           (fail! :query-source/invalid :native-value))
@@ -213,10 +216,12 @@
           (skip! buffer 1)
           {:type :nil :charge 512 :height 0})
 
-      (and (= expected :data) (= kind :ratio))
+      (and (= expected :data)
+           (= kind :ratio))
       (ratio-body! buffer (:check! context))
 
-      (and (metadata-capable? expected) (= kind :meta))
+      (and (metadata-capable? expected)
+           (= kind :meta))
       (do
         (skip! buffer 1)
         (let [depth    (inc (long depth))
@@ -251,13 +256,16 @@
                                    (= size (count (:elements expected)))))))
               (fail! :query-source/invalid :native-value))
             ((:check! context))
-            (loop [i 0, charge (+ 512 (* 128 size)), height 0, metadata? false]
+            (loop [i         0,
+                   charge    (+ 512 (* 128 size)),
+                   height    0,
+                   metadata? false]
               (if (= i size)
                 (cond-> {:type (if tuple? expected kind)
                          :charge charge
                          :height (inc height)}
                   metadata? (assoc :metadata? true))
-                (let [_ (when (zero? (bit-and i 1023)) ((:check! context)))
+                (let [_     (when (zero? (bit-and i 1023)) ((:check! context)))
 
                       child (value! buffer
                                     (cond
@@ -425,7 +433,8 @@
       (let [size  (bit-and 0xff (.get buffer (int (+ sizes i))))
             start (.position buffer)
             next  (+ start size)]
-        (when-not (and (pos? size) (<= next end))
+        (when-not (and (pos? size)
+                       (<= next end))
           (fail! :query-source/invalid :native-value))
         (let [header (.get buffer)
               type   (when-not (= c/type-nil header)
@@ -463,7 +472,8 @@
                 :instant 8
                 :uuid    16
                 nil)]
-    (when-not (and (= type element) (pos? n))
+    (when-not (and (= type element)
+                   (pos? n))
       (fail! :query-source/invalid :native-value))
     (if fixed
       (when-not (= (.remaining buffer) (+ 2 (* n (long fixed))))

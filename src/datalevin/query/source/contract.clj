@@ -9,7 +9,8 @@
 ;;
 (ns ^:no-doc datalevin.query.source.contract
   "Pure v2 type/pattern helpers and captured cursor request construction."
-  (:require [datalevin.query.source.value :as v :refer [fail!]]))
+  (:require
+   [datalevin.query.source.value :as v :refer [fail!]]))
 
 (defn- ensure! [ok phase]
   (when-not ok (fail! :query-source/invalid phase)))
@@ -24,9 +25,11 @@
                         (keys m)))
            phase))
 
-(defn- nonempty-string? [x] (and (string? x) (pos? (count x))))
+(defn- nonempty-string? [x] (and (string? x)
+                                 (pos? (count x))))
 
-(defn- variable? [x] (and (symbol? x) (.startsWith (name x) "?")))
+(defn- variable? [x] (and (symbol? x)
+                          (.startsWith (name x) "?")))
 
 (defn cursor-request
   "Build the v2 open envelope from captured context and a selected plan.
@@ -50,7 +53,8 @@
      (case (:kind t)
        :tuple
        (do (fields! t #{:kind :elements} #{} :descriptor)
-           (ensure! (and (vector? (:elements t)) (seq (:elements t)))
+           (ensure! (and (vector? (:elements t))
+                         (seq (:elements t)))
                     :descriptor)
            (run! #(type! % check!) (:elements t)))
        :custom
@@ -79,7 +83,9 @@
   helper does not admit a source descriptor or negotiate an SPI revision."
   ([columns] (binding-columns! columns nil))
   ([columns check!]
-   (ensure! (and (vector? columns) (seq columns) (v/portable? columns check!))
+   (ensure! (and (vector? columns)
+                 (seq columns)
+                 (v/portable? columns check!))
             :batch)
    (doseq [column columns] (column! column check!))
    (ensure! (= (count columns) (count (set (map :variable columns))))
@@ -132,7 +138,8 @@
               (ensure! (= 3 (count terms)) :clauses)
               (let [[tag attribute] (nth terms 1)
                     types           (get (:attributes contract) attribute)]
-                (when-not (and (= :const tag) types)
+                (when-not (and (= :const tag)
+                               types)
                   (fail! :query-source/unsupported :clauses
                          {:clause-id (:id clause)}))
                 [{:type (:entity-type types) :nullable? false}

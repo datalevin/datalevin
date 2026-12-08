@@ -1,12 +1,19 @@
 (ns ldbc-snb-bench.queries.interactive
-  "LDBC SNB Interactive Complex Queries (IC1-IC14) implemented per specification at
+  "LDBC SNB Interactive Complex Queries (IC1-IC14) implemented per specification
+  at
   https://ldbcouncil.org/ldbc_snb_docs/ldbc-snb-specification.pdf"
   (:require
    [ldbc-snb-bench.queries.common :as common]))
 
 (def ic1
   {:name        "IC1"
-   :description "Transitive friends with a certain name: Given a start Person with ID, find Persons with a given first name that the start Person is connected to (excluding start Person) by at most 3 steps via the knows relationships. Return Persons, including the distance (1..3), summaries of the Persons workplaces and places of study."
+   :description (clojure.core/str
+                  "Transitive friends with a certain name: Given a start "
+                  "Person with ID, find Persons with a given first name "
+                  "that the start Person is connected to (excluding start "
+                  "Person) by at most 3 steps via the knows relationships. R"
+                  "eturn Persons, including the distance (1..3), summaries o"
+                  "f the Persons workplaces and places of study.")
    :params      [:person-id :first-name]
    :rules       common/rule-friends-3
    :query       '[:find (min ?dist) ?last-name ?person-id
@@ -43,7 +50,11 @@
 
 (def ic2
   {:name        "IC2"
-   :description "Recent messages by friends: Given a start Person with ID, find the most recent Messages from all of that Person’s friends (friend nodes). Only consider Messages created before the given maxDate (excluding that day)."
+   :description (clojure.core/str
+                  "Recent messages by friends: Given a start Person with "
+                  "ID, find the most recent Messages from all of that "
+                  "Person’s friends (friend nodes). Only consider Messages c"
+                  "reated before the given maxDate (excluding that day).")
    :params      [:person-id :max-date]
    :query       '[:find ?friend-id ?first-name ?last-name ?message-id ?content
                   ?creation-date
@@ -70,7 +81,16 @@
 
 (def ic3
   {:name        "IC3"
-   :description "Friends and friends of friends in given countries: Given a start Person with ID, find Persons that are their friends and friends of friends (excluding the start Person) that have made Posts / Comments in both of the given Countries (named countryXName and countryYName), within [startDate, startDate + durationDays) (closedopen interval). Only Persons that are foreign to these Countries are considered, that is Persons whose location Country is neither named countryXName nor countryYName."
+   :description (clojure.core/str
+                  "Friends and friends of friends in given countries: Given "
+                  "a start Person with ID, find Persons that are their "
+                  "friends and friends of friends (excluding the start "
+                  "Person) that have made Posts / Comments in both of the "
+                  "given Countries (named countryXName and countryYName), "
+                  "within [startDate, startDate + durationDays) (closedopen "
+                  "interval). Only Persons that are foreign to these "
+                  "Countries are considered, that is Persons whose location "
+                  "Country is neither named countryXName nor countryYName.")
    :params      [:person-id :country-x-name :country-y-name
                  :start-date :end-date]
    :param-fn    (fn [params]
@@ -80,7 +100,8 @@
                            (common/add-days
                              (:start-date params)
                              (:duration-days params)))))
-   :query       '[:find ?other-id ?first-name ?last-name (sum ?x-inc) (sum ?y-inc)
+   :query       '[:find ?other-id ?first-name ?last-name (sum ?x-inc)
+                  (sum ?y-inc)
                   (+ (sum ?x-inc) (sum ?y-inc))
                   :in $ ?person-id ?country-x-name ?country-y-name
                   ?start-date ?end-date
@@ -136,7 +157,14 @@
 
 (def ic4
   {:name        "IC4"
-   :description "New topics: Given a start Person with ID, find Tags that are attached to Posts that were created by that Person's friends. Only include Tags that were attached to friends' Posts created within a given time interval [startDate, startDate + durationDays) (closed-open) and that were never attached to friends' Posts created before this interval."
+   :description (clojure.core/str
+                  "New topics: Given a start Person with ID, find Tags that "
+                  "are attached to Posts that were created by that Person's "
+                  "friends. Only include Tags that were attached to "
+                  "friends' Posts created within a given time interval "
+                  "[startDate, startDate + durationDays) (closed-open) and t"
+                  "hat were never attached to friends' Posts created before "
+                  "this interval.")
    :params      [:person-id :start-date :duration-days]
    :query       '[:find ?tag-name (count ?post)
                   :in $ ?person-id ?start-date ?duration-days
@@ -173,7 +201,13 @@
 
 (def ic5
   {:name        "IC5"
-   :description "New groups: Given a start Person with ID, denote their friends and friends of friends (excluding the start Person) as otherPerson. Find Forums that any otherPerson became a member of after a given date (minDate). For each of those Forums, count the number of Posts that were created by the otherPerson."
+   :description (clojure.core/str
+                  "New groups: Given a start Person with ID, denote their "
+                  "friends and friends of friends (excluding the start "
+                  "Person) as otherPerson. Find Forums that any otherPerson "
+                  "became a member of after a given date (minDate). For "
+                  "each of those Forums, count the number of Posts that "
+                  "were created by the otherPerson.")
    :params      [:person-id :min-date]
    :query       '[:find ?forum-id ?forum-title (count-distinct ?post)
                   :in $ ?person-id ?min-date
@@ -205,7 +239,14 @@
 
 (def ic6
   {:name        "IC6"
-   :description "Tag co-occurrence: Given a start Person with ID and a Tag with name tagName, find the other Tags that occur together with this Tag on Posts that were created by start Person’s friends and friends of friends (excluding start Person). Return top 10 Tags, and the count of Posts that were created by these Persons, which contain both this Tag and the given Tag."
+   :description (clojure.core/str
+                  "Tag co-occurrence: Given a start Person with ID and a "
+                  "Tag with name tagName, find the other Tags that occur "
+                  "together with this Tag on Posts that were created by "
+                  "start Person’s friends and friends of friends (excluding "
+                  "start Person). Return top 10 Tags, and the count of "
+                  "Posts that were created by these Persons, which contain b"
+                  "oth this Tag and the given Tag.")
    :params      [:person-id :tag-name]
    :query       '[:find ?other-tag-name (count ?post)
                   :in $ ?person-id ?tag-name
@@ -234,7 +275,18 @@
 
 (def ic7
   {:name        "IC7"
-   :description "Recent likers: Given a start Person with ID, find the most recent likes on any of start Person's Messages. Find Persons that liked (likes edge) any of start Person's Messages, the Messages they liked most recently, the creation date of that like, and the latency in minutes (minutesLatency) between creation of Messages and like. Additionally, for each Person found return a flag indicating (isNew) whether the liker is a friend of start Person. In case that a Person liked multiple Messages at the same time, return the Message with lowest identifier."
+   :description (clojure.core/str
+                  "Recent likers: Given a start Person with ID, find the "
+                  "most recent likes on any of start Person's Messages. "
+                  "Find Persons that liked (likes edge) any of start "
+                  "Person's Messages, the Messages they liked most "
+                  "recently, the creation date of that like, and the "
+                  "latency in minutes (minutesLatency) between creation of M"
+                  "essages and like. Additionally, for each Person found "
+                  "return a flag indicating (isNew) whether the liker is a f"
+                  "riend of start Person. In case that a Person liked "
+                  "multiple Messages at the same time, return the Message "
+                  "with lowest identifier.")
    :params      [:person-id]
    :query       '[:find ?liker-id ?first-name ?last-name ?like-date
                   ?message-id ?message-content ?minutes-latency ?is-new
@@ -262,14 +314,16 @@
                   [?liker :person/lastName ?last-name]
 
                   ;; This must be the most recent like from this liker
-                  ;; (no other like with later date, or same date + smaller message-id)
+                  ;; (no other like with later date, or same date + smaller
+                  ;; message-id)
                   (not-join [?liker ?like-date ?message-id ?start]
                             [?other-msg :message/hasCreator ?start]
                             [?other-msg :message/id ?other-msg-id]
                             [?other-like :likes/message ?other-msg]
                             [?other-like :likes/person ?liker]
                             [?other-like :likes/creationDate ?other-like-date]
-                            (or-join [?like-date ?other-like-date ?message-id ?other-msg-id]
+                            (or-join [?like-date ?other-like-date ?message-id
+                                      ?other-msg-id]
                                      [(> ?other-like-date ?like-date)]
                                      (and [(= ?other-like-date ?like-date)]
                                           [(< ?other-msg-id ?message-id)])))
@@ -278,7 +332,8 @@
                   [(ldbc-snb-bench.queries.common/minutes-between
                     ?message-date ?like-date) ?minutes-latency]
 
-                  ;; isNew flag: true if liker is not start and not a direct friend
+                  ;; isNew flag: true if liker is not start and not a direct
+                  ;; friend
                   (or-join [?start ?liker ?is-new]
                            ;; Is a friend -> false
                            (and [?k :knows/person1 ?start]
@@ -299,7 +354,12 @@
 
 (def ic8
   {:name        "IC8"
-   :description "Recent replies: Given a start Person with ID, find the most recent Comments that are replies to Messages of the start Person. Only consider direct (single-hop) replies, not the transitive (multi-hop) ones. Return the reply Comments, and the Person that created each reply Comment."
+   :description (clojure.core/str
+                  "Recent replies: Given a start Person with ID, find the "
+                  "most recent Comments that are replies to Messages of the "
+                  "start Person. Only consider direct (single-hop) replies, "
+                  "not the transitive (multi-hop) ones. Return the reply "
+                  "Comments, and the Person that created each reply Comment.")
    :params      [:person-id]
    :query       '[:find ?replier-id ?first-name ?last-name ?comment-date
                   ?comment-id ?content
@@ -320,7 +380,12 @@
 
 (def ic9
   {:name        "IC9"
-   :description "Recent messages by friends or friends of friends: Given a start Person with ID, find the most recent Messages created by that Person’s friends or friends of friends (excluding the start Person). Only consider Messages created before the given maxDate (excluding that day)."
+   :description (clojure.core/str
+                  "Recent messages by friends or friends of friends: Given a"
+                  " start Person with ID, find the most recent Messages "
+                  "created by that Person’s friends or friends of friends "
+                  "(excluding the start Person). Only consider Messages "
+                  "created before the given maxDate (excluding that day).")
    :params      [:person-id :max-date]
    :query       '[:find ?creator-id ?first-name ?last-name ?message-id ?content
                   ?creation-date
@@ -357,13 +422,18 @@
 
 (def ic10
   {:name        "IC10"
-   :description "Friend recommendation: Find friends-of-friends (exactly distance 2, not direct friends) with birthday in given month window. Score = 2*commonPosts - totalPosts where commonPosts have tags matching start person's interests."
+   :description (clojure.core/str
+                  "Friend recommendation: Find friends-of-friends (exactly d"
+                  "istance 2, not direct friends) with birthday in given "
+                  "month window. Score = 2*commonPosts - totalPosts where "
+                  "commonPosts have tags matching start person's interests.")
    :params      [:person-id :month]
    :query
    '[:find ?person-id ?first-name ?last-name
      (sum ?score-contrib)
      ?gender ?city-name
-     ;; Note: keep ?post in :with so sum aggregates per post, not per score value.
+     ;; Note: keep ?post in :with so sum aggregates per post, not per score
+     ;; value.
      :with ?post
      :in $ ?start-person-id ?month
      :where
@@ -420,10 +490,16 @@
 
 (def ic11
   {:name        "IC11"
-   :description "Job referral: Given a start Person with ID, find that Person’s friends and friends of friends (excluding start Person) who started working in some Company in a given Country with name countryName, before a given date (workFromYear)."
+   :description (clojure.core/str
+                  "Job referral: Given a start Person with ID, find that "
+                  "Person’s friends and friends of friends (excluding start "
+                  "Person) who started working in some Company in a given "
+                  "Country with name countryName, before a given date "
+                  "(workFromYear).")
    :params      [:person-id :country-name :work-from-year]
    :rules       common/rule-place-country
-   :query       '[:find ?person-id ?first-name ?last-name ?company-name ?work-from
+   :query       '[:find ?person-id ?first-name ?last-name ?company-name
+                  ?work-from
                   :in $ % ?person-id-in ?country-name ?work-from-year
                   :where
                   ;; Friends within 2 hops
@@ -454,12 +530,25 @@
                   [?person :person/firstName ?first-name]
                   [?person :person/lastName ?last-name]
 
-                  :order-by [?work-from :asc ?person-id :asc ?company-name :desc]
+                  :order-by [?work-from :asc ?person-id :asc ?company-name
+                             :desc]
                   :limit 10]})
 
 (def ic12
   {:name        "IC12"
-   :description "Expert search: Given a start Person with ID $personId, find the Comments that this Person’s friends made in reply to Posts, considering only those Comments that are direct (single-hop) replies to Posts, not the transitive (multi-hop) ones. Only consider Posts with a Tag in a given TagClass with name $tagClassName or in a descendent of that TagClass. Count the number of these reply Comments, and collect the Tags that were attached to the Posts they replied to, but only collect Tags with the given TagClass or with a descendant of that TagClass. Return Persons with at least one reply, the reply count, and the collection of Tags."
+   :description (clojure.core/str
+                  "Expert search: Given a start Person with ID $personId, "
+                  "find the Comments that this Person’s friends made in "
+                  "reply to Posts, considering only those Comments that are "
+                  "direct (single-hop) replies to Posts, not the transitive "
+                  "(multi-hop) ones. Only consider Posts with a Tag in a "
+                  "given TagClass with name $tagClassName or in a "
+                  "descendent of that TagClass. Count the number of these "
+                  "reply Comments, and collect the Tags that were attached t"
+                  "o the Posts they replied to, but only collect Tags with t"
+                  "he given TagClass or with a descendant of that TagClass. "
+                  "Return Persons with at least one reply, the reply count, "
+                  "and the collection of Tags.")
    :params      [:person-id :tag-class-name]
    :rules       common/rule-tagclass-descendant
    :query       '[:find ?person-id ?first-name ?last-name
@@ -495,9 +584,13 @@
 
 (def ic13
   {:name        "IC13"
-   :description "Single shortest path: Given two Persons with IDs $person1Id and $person2Id, find the shortest path between these two Persons in the subgraph induced by the knows edges. Return the length of this path:
-• −1: no path found • 0: start person = end person
-• > 0: path found (start person ≠ end person)"
+   :description (clojure.core/str
+                  "Single shortest path: Given two Persons with IDs "
+                  "$person1Id and $person2Id, find the shortest path "
+                  "between these two Persons in the subgraph induced by the "
+                  "knows edges. Return the length of this path:\n• −1: no "
+                  "path found • 0: start person = end person\n• > 0: path "
+                  "found (start person ≠ end person)")
    :params      [:person1-id :person2-id]
    :rules       common/rule-friends-3
    :query       '[:find (min ?dist)
@@ -515,7 +608,12 @@
 
 (def ic14
   {:name        "IC14"
-   :description "Trusted connection paths: Find all shortest paths between two persons and calculate trust weight based on interaction frequency. Returns paths as [p1-id, m1-id, m2-id, p2-id], interaction count, and half-weight. Actual weight = 2 * half-weight."
+   :description (clojure.core/str
+                  "Trusted connection paths: Find all shortest paths "
+                  "between two persons and calculate trust weight based on i"
+                  "nteraction frequency. Returns paths as [p1-id, m1-id, "
+                  "m2-id, p2-id], interaction count, and half-weight. "
+                  "Actual weight = 2 * half-weight.")
    :params      [:person1-id :person2-id]
    :rules       common/rule-interaction-half-weight
    :query       '[:find ?p1-id ?m1-id ?m2-id ?p2-id

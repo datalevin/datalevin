@@ -40,7 +40,7 @@
   (let [closed (volatile! 0)]
     (doseq [^Map$Entry entry (.entrySet reader-registry)]
       (let [^Thread thread (.getKey entry)
-            rtx      (.getValue entry)]
+            rtx            (.getValue entry)]
         (when-not (.isAlive thread)
           (when (.remove reader-registry thread rtx)
             (close-rtx-quiet! rtx)
@@ -51,7 +51,7 @@
   [^ConcurrentHashMap reader-registry]
   (doseq [^Map$Entry entry (.entrySet reader-registry)]
     (let [^Thread thread (.getKey entry)
-          rtx      (.getValue entry)]
+          rtx            (.getValue entry)]
       (when (.remove reader-registry thread rtx)
         (close-rtx-quiet! rtx)))))
 
@@ -72,12 +72,15 @@
 (defn- fresh-reader-rtx
   [lmdb ^Env env env-info ^ThreadLocal tl-reader
    ^ConcurrentHashMap reader-registry new-reader]
-  (let [thread (Thread/currentThread)
+  (let [thread   (Thread/currentThread)
         virtual? (.isVirtual thread)]
     ;; NOTLS and NOLOCK are fixed when the native environment is opened.
-    (when (and virtual? (not (some #{:notls :nolock} (:flags env-info))))
+    (when (and virtual?
+               (not (some #{:notls :nolock} (:flags env-info))))
       (throw (ex-info
-               "Virtual-thread reads require :notls. Close and reopen the database with :notls in its LMDB flags."
+               (clojure.core/str
+                 "Virtual-thread reads require :notls. Close and reopen the "
+                 "database with :notls in its LMDB flags.")
                {:reason :virtual-thread-requires-notls})))
     (sweep-dead-reader-rtxs! reader-registry)
     (let [rtx (new-reader lmdb env)]
@@ -103,9 +106,9 @@
   [lmdb env info tl-reader reader-registry new-reader retain-lease!]
   (loop []
     (let [env-info @info
-          lease (when-let [guard (:native-lifetime env-info)]
-                  (when-not (lifetime/teardown-owner? guard)
-                    (lifetime/borrow! guard)))
+          lease    (when-let [guard (:native-lifetime env-info)]
+                     (when-not (lifetime/teardown-owner? guard)
+                       (lifetime/borrow! guard)))
           rtx
           (try
             (if (i/closed-kv? lmdb)
@@ -113,7 +116,8 @@
               (let [rtx
                     (or (reusable-reader-rtx tl-reader reader-registry)
                         (fresh-reader-rtx
-                          lmdb env env-info tl-reader reader-registry new-reader))]
+                          lmdb env env-info tl-reader reader-registry
+                          new-reader))]
                 (when lease (retain-lease! rtx lease))
                 rtx))
             (catch Throwable e
@@ -149,7 +153,8 @@
           (l/reset rtx)))
       (finally
         ;; Virtual-thread close already released the whole borrow stack.
-        (when (and lease (not (.isEmpty leases))
+        (when (and lease
+                   (not (.isEmpty leases))
                    (identical? lease (.get leases (dec (.size leases)))))
           (.remove leases (int (dec (.size leases))))
           (.close ^AutoCloseable lease))))))

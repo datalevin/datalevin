@@ -244,7 +244,9 @@
   [client test schema f]
   (let [conn* (or (get client cached-leader-conn-key)
                   (throw (ex-info
-                          "Jepsen client is missing cached leader connection state"
+                          (clojure.core/str
+                            "Jepsen client is missing cached leader "
+                            "connection state")
                           {})))]
     (try
       (f (cached-leader-conn! conn* test schema))
@@ -386,32 +388,33 @@
   ([base-checker pred sample-keys ignorable-terminal?]
    (reify checker/Checker
      (check [_ test history opts]
-       (let [result               (checker/check base-checker test history opts)
-             disruption-failures  (expected-disruption-failures test history pred)
-             terminal             (->> history
-                                       (filter pred)
-                                       (filter terminal-op?))
-             checked-terminal     (remove (fn [op]
-                                            (or ((set disruption-failures) op)
-                                                (ignorable-terminal? op)))
-                                          terminal)
-             empty-graph?         (true? (get-in result
-                                                 [:anomalies
-                                                  :empty-transaction-graph]))
-             only-ignorable?      (and (= :unknown (:valid? result))
-                                       empty-graph?
-                                       (pos? (count terminal))
-                                       (empty? checked-terminal))
-             only-disruption?     (and (= :unknown (:valid? result))
-                                       empty-graph?
-                                       (pos? (count disruption-failures))
-                                       (empty? checked-terminal))
-             failure-summary      {:disruption-failure-count
-                                   (count disruption-failures)
-                                   :disruption-failure-samples
-                                   (disruption-failure-samples
-                                     disruption-failures
-                                     sample-keys)}]
+       (let [result              (checker/check base-checker test history opts)
+             disruption-failures (expected-disruption-failures
+                                   test history pred)
+             terminal            (->> history
+                                      (filter pred)
+                                      (filter terminal-op?))
+             checked-terminal    (remove (fn [op]
+                                           (or ((set disruption-failures) op)
+                                               (ignorable-terminal? op)))
+                                         terminal)
+             empty-graph?        (true? (get-in result
+                                                [:anomalies
+                                                 :empty-transaction-graph]))
+             only-ignorable?     (and (= :unknown (:valid? result))
+                                      empty-graph?
+                                      (pos? (count terminal))
+                                      (empty? checked-terminal))
+             only-disruption?    (and (= :unknown (:valid? result))
+                                      empty-graph?
+                                      (pos? (count disruption-failures))
+                                      (empty? checked-terminal))
+             failure-summary     {:disruption-failure-count
+                                  (count disruption-failures)
+                                  :disruption-failure-samples
+                                  (disruption-failure-samples
+                                    disruption-failures
+                                    sample-keys)}]
          (cond-> (merge result failure-summary)
            only-ignorable?
            (assoc :base-valid? (:valid? result)

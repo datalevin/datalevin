@@ -33,9 +33,10 @@
 (deftest official-substitution-file-test
   (let [file (temp-file
                "interactive_3_param.txt"
-               (str "personId|startDate|durationDays|countryXName|countryYName\n"
-                    "100|1325376000000|365|Germany|France\n"
-                    "200|2012-01-01T00:00:00Z|30|Spain|China\n"))
+               (str
+                 "personId|startDate|durationDays|countryXName|countryYName\n"
+                 "100|1325376000000|365|Germany|France\n"
+                 "200|2012-01-01T00:00:00Z|30|Spain|China\n"))
         rows (parameters/read-official-file :ic3 file)]
     (is (= 2 (count rows)))
     (is (= {:person-id 100
@@ -55,11 +56,11 @@
           (parameters/read-official-file :ic1 file)))))
 
 (deftest edn-parameter-suite-test
-  (let [file (temp-file
-               "parameters.edn"
-               (str "{:ic1 [{:person-id 100 :first-name \"John\"} "
-                    "{:person-id \"200\" :first-name \"Jane\"}], "
-                    ":is4 {:message-id 42}}"))
+  (let [file  (temp-file
+                "parameters.edn"
+                (str "{:ic1 [{:person-id 100 :first-name \"John\"} "
+                     "{:person-id \"200\" :first-name \"Jane\"}], "
+                     ":is4 {:message-id 42}}"))
         suite (parameters/read-edn-suite file)]
     (is (= :edn (:kind suite)))
     (is (= 2 (count (get-in suite [:parameters :ic1]))))

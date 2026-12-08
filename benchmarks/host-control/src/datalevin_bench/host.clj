@@ -9,7 +9,8 @@
   (:require
    [clojure.java.io :as io]
    [clojure.string :as s])
-  (:import [java.util.concurrent CountDownLatch TimeUnit]))
+  (:import
+   [java.util.concurrent CountDownLatch TimeUnit]))
 
 (def ^:private daemons ["mediaanalysisd" "photoanalysisd"])
 
@@ -63,7 +64,8 @@
            :let   [result (run-command "kill" "-STOP" (str pid))]
            :when  (do
                     (when-not (zero? (:exit result))
-                      (println (str "Could not pause media analysis pid " pid ": "
+                      (println (str "Could not pause media analysis pid " pid
+                                    ": "
                                     (s/trim (:out result)))))
                     (zero? (:exit result)))]
        pid))))
@@ -84,8 +86,8 @@
   ([]
    (start-pause-monitor! {:enabled? (macos?) :pause pause! :resume resume!}))
   ([{:keys [enabled? pause resume]}]
-  (let [paused (atom (if enabled? (pause) []))
-        stop (CountDownLatch. 1)
+  (let [paused  (atom (if enabled? (pause) []))
+        stop    (CountDownLatch. 1)
         monitor (when enabled?
                   (Thread.
                     ^Runnable
@@ -94,7 +96,9 @@
                         (loop []
                           (when-not (.await stop 250 TimeUnit/MILLISECONDS)
                             (let [replacement-pids (pause)]
-                              (swap! paused #(vec (distinct (into % replacement-pids)))))
+                              (swap! paused
+                                     #(vec
+                                       (distinct (into % replacement-pids)))))
                             (recur)))
                         (catch InterruptedException _)))
                     "datalevin-bench-media-monitor"))]
@@ -126,10 +130,11 @@
   "Call f while monitoring daemons and resume owned PIDs even when f throws.
   An explicit control map can supply a platform and process implementation."
   ([f]
-   (call-with-paused-media {:enabled? (macos?) :pause pause! :resume resume!} f))
+   (call-with-paused-media {:enabled? (macos?) :pause pause! :resume resume!}
+                           f))
   ([control f]
    (let [session (start-pause-monitor! control)
-         paused @(:paused session)]
+         paused  @(:paused session)]
      (println (if (seq paused)
                 (str "Paused media analysis daemons: " (pr-str paused))
                 "No media analysis daemons paused."))
@@ -138,7 +143,8 @@
        (finally
          (let [resumed (stop-pause-monitor! session)]
            (when (seq resumed)
-             (println (str "Resumed media analysis daemons: " (pr-str resumed))))))))))
+             (println (str "Resumed media analysis daemons: "
+                           (pr-str resumed))))))))))
 
 (defmacro with-paused-media
   "Run body with daemon monitoring and guaranteed cleanup."

@@ -11,6 +11,7 @@
   "Correlated access scheduling, indexed joins, and bounded sampling
   of physical access plans."
   (:require
+   [datalevin.inline :as inl]
    [clojure.set :as set]
    [datalevin.constants :as c]
    [datalevin.db :as db]
@@ -60,7 +61,8 @@
               attr (when (instance? Constant a) (:value ^Constant a))
               evar (when (instance? Variable e) (:symbol ^Variable e))
               vvar (when (instance? Variable v) (:symbol ^Variable v))]
-          (when (and evar (keyword? attr)
+          (when (and evar
+                     (keyword? attr)
                      (not (get-in (db/-schema db) [attr :db/noindex])))
             (let [val  (when (instance? Constant v) (:value ^Constant v))
                   rows (fast-clause-count db nil {:attr attr :val val}
@@ -79,7 +81,8 @@
 (defn- eligible-access-join
   [bound {:keys [entity-var value-var] :as join}]
   (let [entity-bound? (contains? bound entity-var)
-        value-bound?  (and value-var (contains? bound value-var))]
+        value-bound?  (and value-var
+                           (contains? bound value-var))]
     (when (or entity-bound? value-bound?)
       join)))
 
@@ -100,7 +103,8 @@
                :produces (set/difference vars bound)
                :produces-cols (into [] (remove bound) cols)
                :entity-bound? (contains? bound entity-var)
-               :value-bound? (and value-var (contains? bound value-var))
+               :value-bound? (and value-var
+                                  (contains? bound value-var))
                :estimate {:rows rows
                           :confidence :medium}))))
 
@@ -110,7 +114,7 @@
                             (filter shape/binding-var?)
                             (:cols expr))
         candidates    (access-join-candidates db parsed-q plan)]
-    (loop [bound     initial-bound
+    (loop [bound      initial-bound
            candidates candidates
            joins      []]
       (let [eligible (keep #(eligible-access-join bound %) candidates)]
@@ -202,7 +206,7 @@
    outer subset can provide the requirements."
   [db parsed-q inputs
    {:keys [expr path demand bounds work access-source] :as plan}]
-  (when (satisfies? qaccess/ICorrelatedAccessMethod
+  (when (inl/implements-protocol? qaccess/ICorrelatedAccessMethod
                     (:implementation path))
     (when-let [{:keys [outer-cols] :as schedule}
                (order-correlated-bindings db parsed-q inputs plan)]
@@ -210,13 +214,13 @@
                                 (when (< (long rows) Long/MAX_VALUE)
                                   (long rows)))
                               (:outer-joins schedule))
-            minimum    (long (or (when (seq finite-rows)
-                                   (apply min finite-rows))
-                                 1))
-            outer-rows (max 1 minimum)
-            outer-cost (* (double outer-rows)
-                          (double (max 1
-                                       (count (:outer-joins schedule)))))]
+            minimum     (long (or (when (seq finite-rows)
+                                    (apply min finite-rows))
+                                  1))
+            outer-rows  (max 1 minimum)
+            outer-cost  (* (double outer-rows)
+                           (double (max 1
+                                        (count (:outer-joins schedule)))))]
         (merge plan schedule
                {:correlated? true
                 :outer-estimate {:rows outer-rows
@@ -231,10 +235,12 @@
   (let [clause (shape/strip-clause-source clause)
         head   (when (sequential? clause) (first clause))]
     (cond
-      (and (sequential? head) (= 1 (count clause)))
+      (and (sequential? head)
+           (= 1 (count clause)))
       {:requires (shape/collect-vars head)}
 
-      (and (sequential? head) (= 2 (count clause)))
+      (and (sequential? head)
+           (= 2 (count clause)))
       {:requires (shape/collect-vars head)
        :provides (shape/collect-vars (second clause))}
 
@@ -244,12 +250,15 @@
 
 (defn- access-clause-deps
   [sources clause]
-  (let [source-sym (shape/clause-source clause '$)
-        source (get sources source-sym)
+  (let [source-sym    (shape/clause-source clause '$)
+        source        (get sources source-sym)
         [entity attr] (shape/strip-clause-source clause)
-        deps (raw-access-clause-deps clause)]
-    (if (and (vector? clause) source (db/-searchable? source)
-             (keyword? attr) (get-in (db/-schema source) [attr :db/noindex]))
+        deps          (raw-access-clause-deps clause)]
+    (if (and (vector? clause)
+             source
+             (db/-searchable? source)
+             (keyword? attr)
+             (get-in (db/-schema source) [attr :db/noindex]))
       (cond
         (shape/binding-var? entity) (assoc deps :requires #{entity})
         (shape/placeholder? entity) (assoc deps :unavailable? true)
@@ -302,7 +311,7 @@
   (let [covered-clauses (or (get-in step [:expr :covers]) #{})
         covered-originals
         (or (get-in step [:expr :covered-originals]) #{})
-        joined (into #{} (map :clause-idx) joins)]
+        joined          (into #{} (map :clause-idx) joins)]
     (into []
           (keep-indexed
             (fn [i [clause orig-clause]]
@@ -385,26 +394,34 @@
         store        (.-store db)
         count-tuple
         (cond
-          (and entity-bound? value-bound? entity-idx value-idx)
+          (and entity-bound?
+               value-bound?
+               entity-idx
+               value-idx)
           (fn [^objects tuple]
             (let [entity (resolved-bound-entity
                            db (aget tuple (long entity-idx)))
                   value  (resolved-bound-value
                            db attr (aget tuple (long value-idx)))]
-              (if (and entity (some? value))
+              (if (and entity
+                       (some? value))
                 (if (db/-populated? db :eav entity attr value) 1 0)
                 0)))
 
-          (and entity-bound? constant-value? entity-idx)
+          (and entity-bound?
+               constant-value?
+               entity-idx)
           (fn [^objects tuple]
             (let [entity (resolved-bound-entity
                            db (aget tuple (long entity-idx)))
                   value  (resolved-bound-value db attr value)]
-              (if (and entity (some? value))
+              (if (and entity
+                       (some? value))
                 (if (db/-populated? db :eav entity attr value) 1 0)
                 0)))
 
-          (and entity-bound? entity-idx)
+          (and entity-bound?
+               entity-idx)
           (fn [^objects tuple]
             (if-let [entity (resolved-bound-entity
                               db (aget tuple (long entity-idx)))]
@@ -415,7 +432,8 @@
                 (if (db/-ea-populated? db entity attr) 1 0))
               0))
 
-          (and value-bound? value-idx)
+          (and value-bound?
+               value-idx)
           (fn [^objects tuple]
             (let [value (resolved-bound-value
                           db attr (aget tuple (long value-idx)))]
@@ -498,7 +516,8 @@
                         (/ (double rows) value-domain)
                         1.0)
         ratio         (cond
-                        (and entity-bound? value-bound?) entity-ratio
+                        (and entity-bound?
+                             value-bound?) entity-ratio
                         entity-bound?                    entity-ratio
                         value-bound?                     value-ratio
                         :else                            1.0)]
@@ -529,27 +548,27 @@
                :cost 0.0
                :projected-cost source-cost
                :projected-output sample-size}}
-      (loop [input-size sample-size
+      (loop [input-size   sample-size
              output-width (count (:cols step))
-             spent source-cost
-             joins joins
-             stages []]
+             spent        source-cost
+             joins        joins
+             stages       []]
         (if-let [{:keys [clause-idx attr produces-cols] :as join}
                  (first joins)]
-          (let [output-size (preflight-access-join-output
-                              input-size domains join)
+          (let [output-size  (preflight-access-join-output
+                               input-size domains join)
                 output-width (+ output-width (count produces-cols))
                 projected-cost
                 (estimated-access-sample-stage-cost
                   input-size output-size output-width)
-                stage {:clause-idx clause-idx
-                       :attr attr
-                       :operation :indexed-join
-                       :input input-size
-                       :output output-size
-                       :projected-output output-size
-                       :projected-cost projected-cost
-                       :sampling :preflight}]
+                stage        {:clause-idx clause-idx
+                              :attr attr
+                              :operation :indexed-join
+                              :input input-size
+                              :output output-size
+                              :projected-output output-size
+                              :projected-cost projected-cost
+                              :sampling :preflight}]
             (if (> (+ spent projected-cost) budget)
               {:aborted? true
                :stages (conj stages stage)
@@ -566,29 +585,30 @@
           {:aborted? false :stages stages :cost spent})))))
 
 (defn- sample-access-joins
-  [db parsed-q inputs step planned-joins sample-size sample-cost-budget estimate]
+  [db parsed-q inputs step planned-joins sample-size sample-cost-budget
+   estimate]
   (if (pos? (long sample-size))
-    (let [sample-work (assoc (:work step)
-                             :sample-size sample-size
-                             :batch-size sample-size)
-          sample-step (assoc step :work sample-work)
-          sample-batch  (qplan/access-sample-batch sample-step db)
-          ^List sample  (:tuples sample-batch)
-          initial       (r/relation! (qplan/cols->attrs (:cols step)) sample)
-          context       (-> (qplan/make-context parsed-q false)
-                            (qresolve/resolve-ins inputs)
-                            (update :rels qresolve/collapse-rels initial))
-          access-var    (first (:cols step))
-          sample-rows   (long (.size sample))
-          source-cost   (+ (double (or (:startup estimate) 0.0))
-                           (* (double sample-rows)
-                              (double (or (:per-row estimate) 0.0))))
-          bounded?      (and (number? sample-cost-budget)
-                             (Double/isFinite
-                               (double sample-cost-budget)))
-          budget        (if bounded?
-                          (max 0.0 (double sample-cost-budget))
-                          Double/POSITIVE_INFINITY)]
+    (let [sample-work  (assoc (:work step)
+                              :sample-size sample-size
+                              :batch-size sample-size)
+          sample-step  (assoc step :work sample-work)
+          sample-batch (qplan/access-sample-batch sample-step db)
+          ^List sample (:tuples sample-batch)
+          initial      (r/relation! (qplan/cols->attrs (:cols step)) sample)
+          context      (-> (qplan/make-context parsed-q false)
+                           (qresolve/resolve-ins inputs)
+                           (update :rels qresolve/collapse-rels initial))
+          access-var   (first (:cols step))
+          sample-rows  (long (.size sample))
+          source-cost  (+ (double (or (:startup estimate) 0.0))
+                          (* (double sample-rows)
+                             (double (or (:per-row estimate) 0.0))))
+          bounded?     (and (number? sample-cost-budget)
+                            (Double/isFinite
+                              (double sample-cost-budget)))
+          budget       (if bounded?
+                         (max 0.0 (double sample-cost-budget))
+                         Double/POSITIVE_INFINITY)]
       (loop [context context
              joins   planned-joins
              stages  []
@@ -596,7 +616,8 @@
         (let [relation (access-sample-relation context access-var)
               before   (relation-size relation)]
           (cond
-            (and bounded? (> spent budget))
+            (and bounded?
+                 (> spent budget))
             {:sample        sample
              :sample-batch  nil
              :sample-rows   sample-rows
@@ -665,7 +686,8 @@
                                    :cost spent
                                    :projected-cost projected-cost
                                    :projected-output projected}})
-                (let [pattern  (shape/pattern-form (nth (:qorig-where parsed-q) clause-idx))
+                (let [pattern  (shape/pattern-form (nth (:qorig-where parsed-q)
+                                                        clause-idx))
                       new-rel  (qresolve/lookup-pattern
                                  (assoc context :rels-bound-cache
                                         (volatile! {}))
@@ -820,10 +842,10 @@
 (defn- access-selection-cost
   [estimate adaptive? sample-rows sample-output range-rows
    remaining-point-scan point-output-rows remaining-scan output-rows stages]
-  (let [point-cost (adjusted-access-cost
-                     estimate remaining-point-scan point-output-rows stages)
-        upper-cost (adjusted-access-cost
-                     estimate remaining-scan output-rows stages)
+  (let [point-cost     (adjusted-access-cost
+                         estimate remaining-point-scan point-output-rows stages)
+        upper-cost     (adjusted-access-cost
+                         estimate remaining-scan output-rows stages)
         selection-cost (if (or (not adaptive?)
                                (and (pos? (long sample-rows))
                                     (zero? (long sample-output))
@@ -895,7 +917,8 @@
                                      range-rows yield))
           candidate-budget
           (long
-            (if (and adaptive? heuristic-yield?)
+            (if (and adaptive?
+                     heuristic-yield?)
               (min range-rows
                    (* 2 (long initial-candidate-budget)))
               initial-candidate-budget))

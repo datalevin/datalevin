@@ -29,7 +29,8 @@
   (when (and (= 1 (count sites))
              (= 1 (count (:qwhere parsed)))
              (seq (:qwith parsed))
-             (empty? (:qhaving parsed)) (empty? rules))
+             (empty? (:qhaving parsed))
+             (empty? rules))
     (let [site (first sites)]
       (when (and (= :union (:kind site))
                  (= 0 (:parent-region site))
@@ -129,15 +130,15 @@
           (let [rows (FastList.)
                 vars (conj outputs tag)]
             (doseq [plan plans
-                    :let [alias (get-in plan [:request :sources 0 :symbol])
+                    :let [alias  (get-in plan [:request :sources 0 :symbol])
                           values (relational/rows!
                                    runtime (assoc plan :group (acquired alias)))
-                          token (control/reserve!
-                                  (:control runtime)
-                                  {:retained-bytes
-                                   (* (count values)
-                                      (+ 128 (* 16 (count vars))))})
-                          _ (rt/own! runtime #(control/release! token))]
+                          token  (control/reserve!
+                                   (:control runtime)
+                                   {:retained-bytes
+                                    (* (count values)
+                                       (+ 128 (* 16 (count vars))))})
+                          _      (rt/own! runtime #(control/release! token))]
                     row  values]
               (control/check-active! (:control runtime))
               (.add rows (object-array (conj row (:tag-value plan)))))

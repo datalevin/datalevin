@@ -10,6 +10,7 @@
 (ns ^:no-doc datalevin.ha
   "Consensus-lease HA runtime helpers shared by server runtime."
   (:require
+   [datalevin.inline :as inl]
    [clojure.string :as s]
    [datalevin.command :as cmd]
    [datalevin.constants :as c]
@@ -216,14 +217,14 @@
     (let [process-builder (ProcessBuilder. ^java.util.List (mapv str cmd))
           env-map         (.environment process-builder)
 
-          _ (doseq [[k v] env]
-              (.put env-map (str k) (str v)))
-          _ (.redirectErrorStream process-builder true)
+          _               (doseq [[k v] env]
+                            (.put env-map (str k) (str v)))
+          _               (.redirectErrorStream process-builder true)
 
-          process   (.start process-builder)
-          finished? (.waitFor process
-                              (long timeout-ms)
-                              TimeUnit/MILLISECONDS)]
+          process         (.start process-builder)
+          finished?       (.waitFor process
+                                    (long timeout-ms)
+                                    TimeUnit/MILLISECONDS)]
       (if finished?
         (let [exit   (.exitValue process)
               output (try
@@ -252,19 +253,22 @@
      :skipped? true
      :reason   :bootstrap-empty-lease}
     (let [{:keys [cmd timeout-ms retries retry-delay-ms]} (:ha-fencing-hook m)]
-      (if-not (and (vector? cmd) (seq cmd))
+      (if-not (and (vector? cmd)
+                   (seq cmd))
         {:ok?    false
          :reason :fencing-hook-unconfigured}
         (let [observed-term      (lease/observed-term observed-lease)
               candidate-term     (lease/next-term observed-lease)
               candidate-id       (:ha-node-id m)
-              fence-op-id        (str db-name ":" observed-term ":" candidate-id)
+              fence-op-id        (str db-name ":" observed-term ":"
+                                      candidate-id)
               fence-shared-op-id (str db-name ":" observed-term)
               env                {"DTLV_DB_NAME"            db-name
                                   "DTLV_OLD_LEADER_NODE_ID"
                                   (str (or (:leader-node-id observed-lease) ""))
                                   "DTLV_OLD_LEADER_ENDPOINT"
-                                  (str (or (:leader-endpoint observed-lease) ""))
+                                  (str (or (:leader-endpoint observed-lease)
+                                           ""))
                                   "DTLV_NEW_LEADER_NODE_ID" (str candidate-id)
                                   "DTLV_TERM_CANDIDATE"     (str candidate-term)
                                   "DTLV_TERM_OBSERVED"      (str observed-term)
@@ -296,7 +300,7 @@
         leader-node-id (:ha-node-id m)
         term           (:ha-authority-term m)]
     (cond
-      (not (satisfies? ctrl/ILeaseAuthority authority))
+      (not (inl/implements-protocol? ctrl/ILeaseAuthority authority))
       {:ok?    false
        :reason :authority-unavailable}
 
@@ -352,7 +356,9 @@
               (when-not (and (:ok? lease-release)
                              (true? (:released? lease-release)))
                 (log/warn
-                  "HA leader fencing failure could not release authoritative lease"
+                  (clojure.core/str
+                    "HA leader fencing failure could not release "
+                    "authoritative lease")
                   {:db-name           db-name
                    :ha-node-id        (:ha-node-id m)
                    :ha-authority-term (:ha-authority-term m)
@@ -378,7 +384,8 @@
 
 (defn ^:redef ha-follower-sync-step
   [db-name m]
-  (if (and (= :follower (:ha-role m)) (:ha-authority m))
+  (if (and (= :follower (:ha-role m))
+           (:ha-authority m))
     (let [m0 (repl/refresh-ha-local-watermarks m)]
       (dissoc (repl/sync-ha-follower-state db-name m0 nil)
               repl/ha-local-watermark-snapshot-key))
@@ -502,9 +509,11 @@
       (if (not= :leader (:ha-role m))
         m
         (let [term (:ha-leader-term m)]
-          (if-not (and (integer? term) (pos? ^long term))
+          (if-not (and (integer? term)
+                       (pos? ^long term))
             (demote-ha-leader db-name m :missing-leader-term nil (hu/ha-now-ms))
-            (let [caller-start-nanos (hu/ha-now-nanos)
+            (let [caller-start-nanos
+                  (hu/ha-now-nanos)
                   now-ms (when-not (integer? (:ha-lease-local-deadline-nanos m))
                            (hu/ha-now-ms))
                   renew-timeout-ms
@@ -554,7 +563,8 @@
           m2                (refresh-ha-clock-skew-state db-name m1)
           m3                (advance-ha-follower-or-candidate db-name m2)
           m4                (case (:ha-role m3)
-                              :leader (maybe-demote-on-refresh-timeout db-name m3)
+                              :leader (maybe-demote-on-refresh-timeout
+                                        db-name m3)
                               :demoting (if started-demoting?
                                           (maybe-finish-ha-demotion m3)
                                           m3)
@@ -718,7 +728,8 @@
       (cond
         skew-reason
         {:reason skew-reason
-         :ha-clock-skew-error (ha-clock-skew-promotion-failure-details m now-ms)}
+         :ha-clock-skew-error (ha-clock-skew-promotion-failure-details
+                                m now-ms)}
 
         (not (ha-authority-read-fresh? m now-ms))
         (let [failure (ha-authority-read-failure-details m now-ms)]
@@ -782,8 +793,10 @@
        :ha-leader-term    leader-term
        :ha-authority-term authority-term}
 
-      (and (nil? now-nanos) (not (integer? deadline-ms)))
-      (ha-lease-deadline-rejection m :lease-deadline-unknown now-ms nil margin-ms))))
+      (and (nil? now-nanos)
+           (not (integer? deadline-ms)))
+      (ha-lease-deadline-rejection m :lease-deadline-unknown now-ms nil
+                                   margin-ms))))
 
 (defn db-write-admission-error
   "Check a write against the supplied database runtime state."
@@ -917,12 +930,14 @@
             {:keys [lease version authority-now-ms error]}
             startup-read
 
-            _ (when (and lease (not= db-identity (:db-identity lease)))
-                (raise "HA lease db identity mismatch at startup"
-                       {:error             :ha/db-identity-mismatch
-                        :db-name           db-name
-                        :local-db-identity db-identity
-                        :authority-lease   lease}))
+            _
+            (when (and lease
+                       (not= db-identity (:db-identity lease)))
+              (raise "HA lease db identity mismatch at startup"
+                     {:error             :ha/db-identity-mismatch
+                      :db-name           db-name
+                      :local-db-identity db-identity
+                      :authority-lease   lease}))
 
             lease-local-deadline-ms
             (authority-lease-local-deadline-ms
@@ -963,7 +978,10 @@
                   :derived-hash derived-hash
                   :authority    init-result}))
         (when membership-mismatch?
-          (log/warn "HA membership hash mismatch with authoritative control plane; node will run fail-closed until membership is updated"
+          (log/warn (clojure.core/str
+                      "HA membership hash mismatch with authoritative "
+                      "control plane; node will run fail-closed until "
+                      "membership is updated")
                     {:db-name      db-name
                      :ha-node-id   node-id
                      :derived-hash derived-hash

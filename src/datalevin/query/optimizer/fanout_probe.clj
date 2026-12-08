@@ -47,13 +47,17 @@
   (let [keys (HashSet.)]
     (add-parent-keys! store a n draws keys)
     (add-parent-keys! store b m draws keys)
-    (loop [ids (.iterator keys) left 0 right 0 pairs 0.0]
+    (loop [ids   (.iterator keys)
+           left  0
+           right 0
+           pairs 0.0]
       (if (.hasNext ids)
         (let [id (.next ids)
               v  (when (.add seen id)
                    (timeout/assert-time-left)
                    (i/ea-first-v store id (:attr root)))]
-          (if (and (some? v) ((:pred root) v))
+          (if (and (some? v)
+                   ((:pred root) v))
             (let [x (long (i/av-size store a id))
                   y (long (i/av-size store b id))]
               (recur ids (+ left x) (+ right y) (+ pairs (* (double x) y))))
@@ -83,7 +87,8 @@
 
 (defn- guarded-base
   [store nodes bases e base]
-  (let [steps (:steps base) root (first steps)]
+  (let [steps (:steps base)
+        root  (first steps)]
     (when (and (= 1 (count steps))
                (= :init (plan/step-type root))
                (:pred root)
@@ -94,16 +99,20 @@
                (some? (:sample root)))
       (let [links (filterv #(= :_ref (:type %)) (:links (nodes e)))]
         (when (= 2 (count links))
-          (let [[l r] links a (:attr l) b (:attr r)
+          (let [[l r] links
+                a     (:attr l)
+                b     (:attr r)
                 vars  (disj (into #{}
                                   (keep cols/column-var)
                                   (child-cols bases l))
                             e)]
-            (when (and (not= a b) (not= (:tgt l) (:tgt r))
+            (when (and (not= a b)
+                       (not= (:tgt l) (:tgt r))
                        (some
                          (fn [col]
                            (let [v (cols/column-var col)]
-                             (and (shape/binding-var? v) (contains? vars v))))
+                             (and (shape/binding-var? v)
+                                  (contains? vars v))))
                          (child-cols bases r)))
               (when-let [floors (expansion-floors store root a b)]
                 (assoc base :fanout-count-floors floors)))))))))
@@ -113,7 +122,8 @@
   expose expensive pair generation and the children share a second join key."
   [database nodes bases]
   (let [store (:store database)]
-    (if (and (<= 3 (count bases)) (instance? Store store)
+    (if (and (<= 3 (count bases))
+             (instance? Store store)
              (get (db/runtime-opts database) :fanout-overlap-probe? true)
              (not (db/pending-tx-cache? database)))
       (reduce-kv

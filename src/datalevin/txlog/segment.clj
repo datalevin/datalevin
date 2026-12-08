@@ -87,7 +87,7 @@
       buffer
       (let [capacity (loop [capacity (.capacity buffer)]
                        (if (< capacity size) (recur (* 2 capacity)) capacity))
-            buffer (ByteBuffer/allocateDirect capacity)]
+            buffer   (ByteBuffer/allocateDirect capacity)]
         (.set tl-record-buffer buffer)
         buffer))))
 
@@ -236,7 +236,8 @@
 (defn force-channel!
   "Force channel to disk according to sync mode:
   - `:fsync` -> fsync (data + metadata)
-  - `:fdatasync` -> fdatasync-like (macOS uses fsync path; others use force(false))
+  - `:fdatasync` -> fdatasync-like (macOS uses fsync path; others use
+    force(false))
   - `:extra` -> extra durable full sync (e.g. F_FULLFSYNC on macOS)
   - `:none` -> no force"
   ([^FileChannel ch] (force-channel! ch :fdatasync))
@@ -340,9 +341,10 @@
    collect-records?
    on-record
    max-record-bytes]
-  (let [size             (long size)
-        start-offset     (long (min size (max 0 (long start-offset))))
-        ^ByteBuffer read-bf (codec/big-endian-buffer! (bf/get-array-buffer 8192))]
+  (let [size                (long size)
+        start-offset        (long (min size (max 0 (long start-offset))))
+        ^ByteBuffer read-bf (codec/big-endian-buffer!
+                              (bf/get-array-buffer 8192))]
     (try
       (loop [offset  start-offset
              records (when collect-records? [])]
@@ -387,7 +389,8 @@
                 (identical? header-map :txlog/preallocated-tail)
                 (partial-tail records offset size true)
 
-                (and max-record-bytes (> (long body-len) (long max-record-bytes)))
+                (and max-record-bytes
+                     (> (long body-len) (long max-record-bytes)))
                 (throw (ex-info "WAL record exceeds the recovery workspace"
                                 {:type :txlog/recovery-record-too-large
                                  :path path :offset offset :body-len body-len
@@ -397,11 +400,12 @@
                 (partial-tail records offset size)
 
                 :else
-                (let [{:keys [major flags body-len checksum]} header-map
-                      body (read-fully-at
-                            ch
-                            (+ offset codec/record-header-size)
-                            body-len)
+                (let [{:keys [major flags body-len checksum]}
+                      header-map
+                      body        (read-fully-at
+                                   ch
+                                   (+ offset codec/record-header-size)
+                                   body-len)
                       next-offset (long (+ offset (long total-len)))
                       actual-checksum
                       (long (codec/record-checksum-for-major
@@ -425,18 +429,22 @@
                                        {:offset          offset
                                         :expected        checksum
                                         :actual-checksum actual-checksum}))))
-                    (let [record  {:major       major
-                                   :flags       flags
-                                   :compressed? (pos? (long (bit-and
-                                                             (long flags)
-                                                             codec/compressed-flag)))
-                                   :body-len    body-len
-                                   :checksum    checksum
-                                   :body        body}
+                    (let [record  {:major major
+                                   :flags flags
+                                   :compressed?
+                                   (pos?
+                                     (long
+                                       (bit-and
+                                         (long flags)
+                                         codec/compressed-flag)))
+
+                                   :body-len body-len
+                                   :checksum checksum
+                                   :body body}
                           record* (assoc record
                                          :offset offset
                                          :next-offset next-offset)
-                          result (when on-record (on-record record*))
+                          result  (when on-record (on-record record*))
                           records (if collect-records?
                                     (conj records record*)
                                     records)]
@@ -478,9 +486,11 @@
                    (catch Exception e
                      (let [current-size (long (.length f))
                            size-limit   (long size)]
-                       (if (and (neg? (Long/compare
-                                       (long attempt)
-                                       (long scan-segment-concurrent-shrink-retries)))
+                       (if (and (neg?
+                                  (Long/compare
+                                    (long attempt)
+                                    (long
+                                      scan-segment-concurrent-shrink-retries)))
                                 (txlog-unexpected-eof? e)
                                 (neg? (Long/compare current-size
                                                     size-limit)))
@@ -529,13 +539,13 @@
   ([^String path]
    (open-segment-channel path false))
   ([^String path sync-on-write?]
-   (let [f (io/file path)
+   (let [f        (io/file path)
          created? (not (.exists f))
-         ch (FileChannel/open
-             (.toPath f)
-             (if sync-on-write?
-               open-segment-create-read-write-dsync-options
-               open-segment-create-read-write-options))]
+         ch       (FileChannel/open
+                   (.toPath f)
+                   (if sync-on-write?
+                     open-segment-create-read-write-dsync-options
+                     open-segment-create-read-write-options))]
      (try
        (when created?
          (force-parent-directory! path))
@@ -598,13 +608,15 @@
    (write-record-at! ch offset body {}))
   ([^FileChannel ch ^long offset body
     {:keys [compressed?] :or {compressed? false} :as opts}]
-   (let [body-len (codec/checked-record-body-len body)
+   (let [body-len   (codec/checked-record-body-len body)
          total-size (+ codec/record-header-size (long body-len))]
      (if (<= total-size record-buffer-max-cap)
-       (let [checksum (codec/current-record-checksum body-len (boolean compressed?) body)
-             ^ByteBuffer buffer (codec/write-record-header!
-                                  (record-buffer total-size) body-len
-                                  (boolean compressed?) checksum)]
+       (let [checksum (codec/current-record-checksum body-len
+                                                     (boolean compressed?) body)
+             ^ByteBuffer buffer
+             (codec/write-record-header!
+               (record-buffer total-size) body-len
+               (boolean compressed?) checksum)]
          (.limit buffer (int total-size))
          (.position buffer codec/record-header-size)
          (if (instance? ByteBuffer body)
@@ -623,8 +635,8 @@
   ([ch offset group lsn tx-time]
    (write-prepared-record-at! ch offset group lsn tx-time nil 0))
   ([^FileChannel ch offset group lsn tx-time ^WalPosition position segment]
-   (let [offset (long offset)
-         body-size (long (:body-size group))
+   (let [offset     (long offset)
+         body-size  (long (:body-size group))
          total-size (+ codec/record-header-size body-size)]
      (if (<= total-size record-buffer-max-cap)
        (let [^ByteBuffer buffer (record-buffer total-size)]
@@ -639,25 +651,32 @@
            ;; in place and becomes visible again when the record limit is set.
            (codec/write-record-header! buffer body-size false checksum)
            (.limit buffer (int total-size))
-           (when position (.publish position (long segment) offset total-size checksum))
+           (when position (.publish position (long segment) offset total-size
+                                    checksum))
            (write-buffer-at! ch offset buffer)
            {:offset offset :size total-size :checksum checksum}))
-       (let [bodies (:bodies group)
-             header-size (int (:header-size group))
+       (let [bodies                     (:bodies group)
+             header-size                (int (:header-size group))
              ^ByteBuffer payload-header (ByteBuffer/allocate header-size)
-             ^"[Ljava.nio.ByteBuffer;" buffers (make-array ByteBuffer (+ 2 (count bodies)))]
+             ^"[Ljava.nio.ByteBuffer;" buffers
+             (make-array ByteBuffer (+ 2 (count bodies)))]
          (codec/write-commit-row-group-header! payload-header group)
          (.flip payload-header)
-         (codec/patch-commit-row-payload-buffer-header! payload-header lsn tx-time)
+         (codec/patch-commit-row-payload-buffer-header! payload-header lsn
+                                                        tx-time)
          (aset buffers 1 payload-header)
          (dotimes [idx (count bodies)]
            (let [^bytes body (nth bodies idx)]
              (aset buffers (+ idx 2)
-                   (ByteBuffer/wrap body header-size (- (alength body) header-size)))))
-         (let [checksum (codec/current-record-parts-checksum body-size (next (seq buffers)))]
+                   (ByteBuffer/wrap body header-size
+                                    (- (alength body) header-size)))))
+         (let [checksum (codec/current-record-parts-checksum
+                          body-size (next (seq buffers)))]
            (aset buffers 0 (codec/write-record-header!
-                            (.get tl-record-header-buffer) body-size false checksum))
-           (when position (.publish position (long segment) offset total-size checksum))
+                            (.get tl-record-header-buffer) body-size false
+                             checksum))
+           (when position (.publish position (long segment) offset total-size
+                                    checksum))
            (.position ch offset)
            (write-fully-buffers! ch buffers)
            (phase! :record-bytes-completely-written ch)
@@ -665,16 +684,21 @@
 
 (defn- write-records-gathered-at!
   [^FileChannel ch ^long offset bodies]
-  (let [^"[Ljava.nio.ByteBuffer;" buffers (make-array ByteBuffer (* 2 (count bodies)))
+  (let [^"[Ljava.nio.ByteBuffer;" buffers (make-array ByteBuffer
+                                                      (* 2 (count bodies)))
         results
-        (loop [remaining (seq bodies) position offset i 0 out []]
+        (loop [remaining (seq bodies)
+               position  offset
+               i         0
+               out       []]
           (if-let [body (first remaining)]
             (let [body-len (codec/checked-record-body-len body)
                   checksum (codec/current-record-checksum body-len false body)
-                  size (+ codec/record-header-size (long body-len))
-                  ^ByteBuffer header (codec/write-record-header!
-                           (ByteBuffer/allocate codec/record-header-size)
-                           body-len false checksum)]
+                  size     (+ codec/record-header-size (long body-len))
+                  ^ByteBuffer header
+                  (codec/write-record-header!
+        (ByteBuffer/allocate codec/record-header-size)
+        body-len false checksum)]
               (aset buffers i header)
               (aset buffers (inc i) (if (instance? ByteBuffer body)
                                      body
@@ -697,25 +721,29 @@
   are retried in both paths. Each record retains its own checksum and offset."
   [^FileChannel ch ^long offset bodies]
   (let [size (reduce (fn [^long n body]
-                       (+ n codec/record-header-size (long (codec/checked-record-body-len body))))
+                       (+ n codec/record-header-size
+                          (long (codec/checked-record-body-len body))))
                      0 bodies)]
     (if (> (long size) record-buffer-max-cap)
       (write-records-gathered-at! ch offset bodies)
       (let [^ByteBuffer buffer (record-buffer size)
-            _ (.clear buffer)
+            _                  (.clear buffer)
             results
             (mapv (fn [body]
                     (let [body-len (codec/checked-record-body-len body)
-                          checksum (codec/current-record-checksum body-len false body)
+                          checksum (codec/current-record-checksum
+                                     body-len false body)
                           position (+ offset (.position buffer))
-                          ^ByteBuffer header (codec/write-record-header!
-                                              (.get tl-record-header-buffer)
-                                              body-len false checksum)]
+                          ^ByteBuffer header
+                          (codec/write-record-header!
+                           (.get tl-record-header-buffer)
+                           body-len false checksum)]
                       (.put buffer header)
                       (if (instance? ByteBuffer body)
                         (.put buffer ^ByteBuffer body)
                         (.put buffer ^bytes body))
-                      {:offset position :size (+ codec/record-header-size (long body-len))
+                      {:offset position :size (+ codec/record-header-size
+                                                 (long body-len))
                        :checksum checksum})) bodies)]
         (.flip buffer)
         (loop [position offset]
@@ -739,9 +767,9 @@
 (defn prepare-segment!
   "Create and preallocate a segment at `tmp-path`."
   [^String tmp-path ^long bytes]
-  (let [f (io/file tmp-path)
+  (let [f        (io/file tmp-path)
         created? (not (.exists f))
-        p (.toPath f)]
+        p        (.toPath f)]
     (with-open [^FileChannel ch
                 (FileChannel/open
                  p
@@ -819,8 +847,10 @@
     (let [^"[Ljava.nio.file.LinkOption;" options
           (into-array LinkOption [LinkOption/NOFOLLOW_LINKS])
           ^BasicFileAttributes attrs
-          (Files/readAttributes (.toPath (io/file path)) BasicFileAttributes options)]
-      (when (and (.isRegularFile attrs) (some? (.fileKey attrs))) attrs))
+          (Files/readAttributes (.toPath (io/file path)) BasicFileAttributes
+                                options)]
+      (when (and (.isRegularFile attrs)
+                 (some? (.fileKey attrs))) attrs))
     (catch IOException _ nil)
     (catch SecurityException _ nil)
     (catch UnsupportedOperationException _ nil)))
@@ -849,12 +879,14 @@
           (when-let [prepared (:prepared-next-segment state)]
             (vreset! prepared nil))
           (let [path (prepare-next-segment! dir next-id
-                                           (long (:segment-prealloc-bytes state)))]
+                                           (long (:segment-prealloc-bytes
+                                                   state)))]
             ;; This is a one-file ownership proof, not recovered metadata.
             ;; Existing temporary files never acquire it merely by inspection.
             (when-let [prepared (:prepared-next-segment state)]
               (when-let [attributes (prepared-file-attributes path)]
-                (vreset! prepared {:segment-id next-id :attributes attributes}))))
+                (vreset! prepared {:segment-id next-id
+                                   :attributes attributes}))))
           (inc-volatile-long! (:segment-prealloc-success-count state))
           true
           (catch Exception _
@@ -867,7 +899,8 @@
   ([path preserve-preallocated-tail?]
    (activated-segment-offset path preserve-preallocated-tail? nil))
   ([^String path preserve-preallocated-tail? ^BasicFileAttributes prepared]
-   (if (and preserve-preallocated-tail? prepared
+   (if (and preserve-preallocated-tail?
+            prepared
             (when-let [current (prepared-file-attributes path)]
               (and (= (.fileKey prepared) (.fileKey current))
                    (= (.size prepared) (.size current))

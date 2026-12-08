@@ -83,7 +83,8 @@
 
 (defn committed-record-tx
   [client-op-id record]
-  (l/kv-tx :put c/ha-client-ops (kv-info-key client-op-id) record :string :data))
+  (l/kv-tx :put c/ha-client-ops (kv-info-key client-op-id) record :string
+           :data))
 
 (defn tx-meta
   [client-op-id request-type request-hash response-kind]

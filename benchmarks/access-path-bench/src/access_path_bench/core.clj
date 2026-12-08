@@ -176,7 +176,7 @@
 
 (defn- load-data!
   [conn {:keys [records batch-size seed] :as opts}]
-  (let [random (Random. (long seed))
+  (let [random  (Random. (long seed))
         tags    (mapv #(str "tag-" %) (range (:fanout opts)))
         opts    (assoc opts :tags tags)
         started (System/nanoTime)]
@@ -187,13 +187,13 @@
 
 (defn- execute
   [access? query inputs]
-  (binding [q/*cache?* false
+  (binding [q/*cache?*             false
             qexec/*access-methods* (if access? access-methods [])]
     (apply d/q query inputs)))
 
 (defn- explain
   [query inputs]
-  (binding [q/*cache?* false
+  (binding [q/*cache?*             false
             qexec/*access-methods* access-methods]
     (apply d/explain {} query inputs)))
 
@@ -216,14 +216,14 @@
                     (fn [_]
                       (vswap! source-counter inc)
                       true))))
-         query       (query-with-limit
-                       (case workload-name
-                         :ave      ave-query
-                         :idoc     idoc-query
-                         :fulltext fulltext-query
-                         :vector   vector-query
-                         :control  control-query)
-                       limit)
+         query        (query-with-limit
+                        (case workload-name
+                          :ave      ave-query
+                          :idoc     idoc-query
+                          :fulltext fulltext-query
+                          :vector   vector-query
+                          :control  control-query)
+                        limit)
          query-vector (when (= workload-name :vector)
                         (float-array (repeat dimensions 0.0)))]
      {:name workload-name
@@ -259,20 +259,20 @@
 
 (defn- verify-workload!
   [{:keys [name query inputs]} limit]
-  (let [expected-mode (case name
-                        :idoc    :adaptive-limit
-                        :control nil
-                        :adaptive-top-k)
-        plan         (explain query inputs)
-        mode         (get-in plan [:selected-plan-alternative :mode])
+  (let [expected-mode  (case name
+                         :idoc    :adaptive-limit
+                         :control nil
+                         :adaptive-top-k)
+        plan           (explain query inputs)
+        mode           (get-in plan [:selected-plan-alternative :mode])
         ;; Preserve comparisons against older engines where this ordinary
         ;; query remained conventional. New engines may push down its limit.
         expected-modes (if (= name :control)
                          #{nil :adaptive-limit}
                          #{expected-mode})
         expect-access? (if (= name :control) (some? mode) (some? expected-mode))
-        conventional (execute false query inputs)
-        access       (execute true query inputs)]
+        conventional   (execute false query inputs)
+        access         (execute true query inputs)]
     (when-not (= expect-access? (boolean (:access-path-selected? plan)))
       (throw
         (ex-info "The benchmark query selected an unexpected plan kind"
@@ -304,12 +304,12 @@
           (workload workload-name db opts conventional-counter)
           access-workload
           (workload workload-name db opts access-counter)
-          conventional (execute false
-                                (:query conventional-workload)
-                                (:inputs conventional-workload))
-          access       (execute true
-                                (:query access-workload)
-                                (:inputs access-workload))]
+          conventional         (execute false
+                                        (:query conventional-workload)
+                                        (:inputs conventional-workload))
+          access               (execute true
+                                        (:query access-workload)
+                                        (:inputs access-workload))]
       (require-equal-results! workload-name conventional access)
       {:conventional @conventional-counter
        :access @access-counter})))
@@ -340,9 +340,9 @@
 
 (defn- measure!
   [{:keys [query inputs]} iterations expected-count]
-  (loop [i 0
+  (loop [i            0
          conventional []
-         access []]
+         access       []]
     (if (= i iterations)
       {:conventional conventional :access access}
       (if (even? i)
@@ -390,22 +390,23 @@
    {:keys [records limit warmup iterations source-top] :as opts}]
   (println)
   (println "Benchmarking" (name workload-name) "...")
-  (let [workload      (workload workload-name db opts)
+  (let [workload              (workload workload-name db opts)
         {:keys [plan result]} (verify-workload! workload limit)
-        _             (warmup! workload warmup (count result))
-        source-checks (source-checks workload-name db opts)
-        measurements  (measure! workload iterations (count result))
-        conventional  (latency-stats (:conventional measurements))
-        access        (latency-stats (:access measurements))
-        speedup       (ratio (:median conventional) (:median access))
+        _                     (warmup! workload warmup (count result))
+        source-checks         (source-checks workload-name db opts)
+        measurements          (measure! workload iterations (count result))
+        conventional          (latency-stats (:conventional measurements))
+        access                (latency-stats (:access measurements))
+        speedup               (ratio (:median conventional) (:median access))
         candidate-budget
         (get-in plan [:preferred-access-plan :candidate-budget])
-        source-window (cond
-                        (#{:fulltext :vector} workload-name) source-top
-                        (#{:ave :idoc} workload-name)         records
-                        :else                                 nil)
+        source-window         (cond
+                                (#{:fulltext :vector} workload-name) source-top
+                                (#{:ave :idoc} workload-name)         records
+                                :else                                 nil)
         candidate-reduction
-        (when (and source-window candidate-budget)
+        (when (and source-window
+                   candidate-budget)
           (ratio source-window candidate-budget))
         result-map
         {:workload workload-name
@@ -444,7 +445,7 @@
 
 (defn- validate-options
   [{:keys [records source-top limit keep-every fanout workloads] :as opts}]
-  (let [known #{:ave :idoc :fulltext :vector :control}
+  (let [known   #{:ave :idoc :fulltext :vector :control}
         unknown (seq (remove known workloads))]
     (cond
       (> source-top records)
@@ -485,7 +486,7 @@
                 ;; Reopening separates query measurements from vector
                 ;; checkpoint work initiated during loading.
                 (d/close loader)))
-            conn (d/get-conn dir schema db-opts)]
+            conn   (d/get-conn dir schema db-opts)]
         (try
           (println "Loaded and indexed in"
                    (format "%.2f seconds" (double load-seconds)))
@@ -510,7 +511,8 @@
           (finally
             (d/close conn))))
       (finally
-        (when (and auto-dir? (not (:keep-db opts)))
+        (when (and auto-dir?
+                   (not (:keep-db opts)))
           (u/delete-files dir))))))
 
 (defn- usage

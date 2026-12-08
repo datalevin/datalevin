@@ -18,12 +18,14 @@
    (with-open [conn (DriverManager/getConnection "jdbc:sqlite::memory:")
                stmt (.createStatement conn)]
      (let [datoms (atom [])
-           eid (atom 0)]
+           eid    (atom 0)]
        (doseq [[table columns attrs rows] tables]
-         (.execute stmt (str "CREATE TABLE " table " (" (str/join ", " columns) ")"))
+         (.execute stmt (str "CREATE TABLE " table " (" (str/join ", " columns)
+                             ")"))
          (with-open [ps (.prepareStatement conn
                          (str "INSERT INTO " table " VALUES ("
-                              (str/join ", " (repeat (count columns) "?")) ")"))]
+                              (str/join ", " (repeat (count columns) "?"))
+                              ")"))]
            (doseq [row rows]
              (let [id (swap! eid inc)]
                (swap! datoms into (map #(vector id %1 %2) attrs row)))
@@ -31,18 +33,20 @@
                (.setObject ps (int (inc i)) value))
              (.executeUpdate ps))))
        (with-open [rs (.executeQuery stmt (#'v/reference-sql n))]
-         (let [width (.getColumnCount (.getMetaData rs))
+         (let [width    (.getColumnCount (.getMetaData rs))
                expected (loop [rows []]
                           (if (.next rs)
                             (recur (conj rows (mapv #(.getObject rs (int %))
                                                    (range 1 (inc width)))))
                             rows))
-               actual (if native?
-                        (with-open [native (d/create-conn nil dt/schema
-                                              {:background-sampling? false})]
-                          (d/transact! native (mapv #(into [:db/add] %) (f/reference-facts @datoms)))
-                          (#'v/datalevin-rows @native n))
-                        (#'v/datalevin-rows (f/reference-facts @datoms) n))]
+               actual   (if native?
+                          (with-open [native (d/create-conn nil dt/schema
+                                                {:background-sampling? false})]
+                            (d/transact! native (mapv #(into [:db/add] %)
+                                                      (f/reference-facts
+                                                        @datoms)))
+                            (#'v/datalevin-rows @native n))
+                          (#'v/datalevin-rows (f/reference-facts @datoms) n))]
            (is (v/results-match? n expected actual)
                (str "Q" n ": expected " expected ", got " actual))
            actual))))))
@@ -56,16 +60,20 @@
                    [:supplier/suppkey :supplier/nationkey] [[1 1]]]
                   ["part" ["p_partkey INTEGER" "p_name TEXT"]
                    [:part/partkey :part/name] [[1 "green part"]]]
-                  ["partsupp" ["ps_partkey INTEGER" "ps_suppkey INTEGER" "ps_supplycost REAL"]
+                  ["partsupp" ["ps_partkey INTEGER" "ps_suppkey INTEGER"
+                               "ps_supplycost REAL"]
                    [:partsupp/partkey :partsupp/suppkey :partsupp/supplycost]
                    [[1 1 5.0]]]
                   ["orders" ["o_orderkey INTEGER" "o_orderdate TEXT"]
                    [:orders/orderkey :orders/orderdate]
                    [[1 "1995-01-01"] [2 "1995-12-31"] [3 "1996-01-01"]]]
-                  ["lineitem" ["l_orderkey INTEGER" "l_partkey INTEGER" "l_suppkey INTEGER"
-                               "l_quantity REAL" "l_extendedprice REAL" "l_discount REAL"]
+                  ["lineitem" ["l_orderkey INTEGER" "l_partkey INTEGER"
+                               "l_suppkey INTEGER"
+                               "l_quantity REAL" "l_extendedprice REAL"
+                               "l_discount REAL"]
                    [:lineitem/orderkey :lineitem/partkey :lineitem/suppkey
-                    :lineitem/quantity :lineitem/extendedprice :lineitem/discount]
+                    :lineitem/quantity :lineitem/extendedprice
+                    :lineitem/discount]
                    [[1 1 1 2.0 100.0 0.1] [2 1 1 2.0 100.0 0.1]
                     [3 1 1 2.0 100.0 0.1]]]]
                  native?)]
@@ -81,29 +89,37 @@
               (fn [k]
                 (cons
                   (cond-> {:customer/custkey k :customer/name "Customer"
-                           :customer/acctbal 1.0 :customer/nation [:nation/nationkey 10]
-                           :customer/address "Address" :customer/comment "Comment"}
+                           :customer/acctbal 1.0
+                           :customer/nation [:nation/nationkey 10]
+                           :customer/address "Address"
+                           :customer/comment "Comment"}
                     ;; The highest-revenue customer lacks a required field.
                     ;; Its presence must be checked before selecting the top 20.
                     (< k 22) (assoc :customer/phone "Phone"))
                   (mapcat
                     (fn [orderkey]
-                      [{:orders/orderkey orderkey :orders/customer [:customer/custkey k]
+                      [{:orders/orderkey orderkey
+                        :orders/customer [:customer/custkey k]
                         :orders/orderdate "1993-11-01"}
-                       {:lineitem/order [:orders/orderkey orderkey] :lineitem/linenumber 1
+                       {:lineitem/order [:orders/orderkey orderkey]
+                        :lineitem/linenumber 1
                         :lineitem/returnflag "R"
-                        :lineitem/extendedprice (double k) :lineitem/discount 0.0}
-                       {:lineitem/order [:orders/orderkey orderkey] :lineitem/linenumber 2
+                        :lineitem/extendedprice (double k)
+                        :lineitem/discount 0.0}
+                       {:lineitem/order [:orders/orderkey orderkey]
+                        :lineitem/linenumber 2
                         :lineitem/returnflag "R"
-                        :lineitem/extendedprice (double k) :lineitem/discount 0.0}])
+                        :lineitem/extendedprice (double k)
+                        :lineitem/discount 0.0}])
                     [(* 2 k) (inc (* 2 k))]))))
             (range 1 23)))
     (let [expected (mapv (fn [k]
                            [k "Customer" (* 4.0 k) 1.0 "FRANCE"
                             "Address" "Phone" "Comment"])
                          (range 21 1 -1))
-          actual (d/q q/q-10 @conn)
-          decision (:aggregate-enrichment (d/explain {:run? true} q/q-10 @conn))]
+          actual   (d/q q/q-10 @conn)
+          decision (:aggregate-enrichment (d/explain {:run? true} q/q-10
+                                                     @conn))]
       (is (v/results-match? 10 expected actual))
       (is (= ['?c-custkey] (:group-vars decision)))
       (is (= #{'?c-name '?c-acctbal '?n-name '?c-address '?c-phone '?c-comment}
@@ -122,15 +138,18 @@
               [:supplier/suppkey :supplier/nationkey] [[1 1] [2 2]]]
              ["customer" ["c_custkey INTEGER" "c_nationkey INTEGER"]
               [:customer/custkey :customer/nationkey] [[1 2]]]
-             ["orders" ["o_orderkey INTEGER" "o_custkey INTEGER" "o_orderdate TEXT"]
+             ["orders" ["o_orderkey INTEGER" "o_custkey INTEGER"
+                        "o_orderdate TEXT"]
               [:orders/orderkey :orders/custkey :orders/orderdate]
               [[1 1 "1995-01-01"] [2 1 "1996-12-31"]]]
-             ["nation" ["n_nationkey INTEGER" "n_name TEXT" "n_regionkey INTEGER"]
+             ["nation" ["n_nationkey INTEGER" "n_name TEXT"
+                        "n_regionkey INTEGER"]
               [:nation/nationkey :nation/name :nation/regionkey]
               [[1 "BRAZIL" 1] [2 "CANADA" 1]]]
              ["region" ["r_regionkey INTEGER" "r_name TEXT"]
               [:region/regionkey :region/name] [[1 "AMERICA"]]]
-             ["lineitem" ["l_partkey INTEGER" "l_suppkey INTEGER" "l_orderkey INTEGER"
+             ["lineitem" ["l_partkey INTEGER" "l_suppkey INTEGER"
+                          "l_orderkey INTEGER"
                           "l_extendedprice REAL" "l_discount REAL"]
               [:lineitem/partkey :lineitem/suppkey :lineitem/orderkey
                :lineitem/extendedprice :lineitem/discount] lines]])]
@@ -151,7 +170,8 @@
         [:supplier/suppkey :supplier/nationkey] [[1 1] [2 1] [3 2]]]
        ["partsupp" ["ps_partkey INTEGER" "ps_suppkey INTEGER"
                     "ps_availqty INTEGER" "ps_supplycost REAL"]
-        [:partsupp/partkey :partsupp/suppkey :partsupp/availqty :partsupp/supplycost]
+        [:partsupp/partkey :partsupp/suppkey :partsupp/availqty
+         :partsupp/supplycost]
         stock]])))
 
 (deftest q15-retains-all-maxima-and-handles-empty-revenue
@@ -162,12 +182,14 @@
                  [2 "1996-03-31" 200.0 0.0] [3 "1996-02-01" 150.0 0.0]
                  [3 "1996-04-01" 1000.0 0.0]]]]
     (check-fixture 15
-      [["supplier" ["s_suppkey INTEGER" "s_name TEXT" "s_address TEXT" "s_phone TEXT"]
+      [["supplier" ["s_suppkey INTEGER" "s_name TEXT" "s_address TEXT"
+                    "s_phone TEXT"]
         [:supplier/suppkey :supplier/name :supplier/address :supplier/phone]
         [[1 "A" "Addr A" "111"] [2 "B" "Addr B" "222"] [3 "C" "Addr C" "333"]]]
        ["lineitem" ["l_suppkey INTEGER" "l_shipdate TEXT"
                     "l_extendedprice REAL" "l_discount REAL"]
-        [:lineitem/suppkey :lineitem/shipdate :lineitem/extendedprice :lineitem/discount]
+        [:lineitem/suppkey :lineitem/shipdate :lineitem/extendedprice
+         :lineitem/discount]
         lines]] native?)))
 
 (defn- q14-datoms [lines]
@@ -184,9 +206,14 @@
   (with-open [conn (DriverManager/getConnection "jdbc:sqlite::memory:")
               stmt (.createStatement conn)]
     (.execute stmt "CREATE TABLE part (p_partkey INTEGER, p_type TEXT)")
-    (.execute stmt "CREATE TABLE lineitem (l_partkey INTEGER, l_shipdate TEXT, l_extendedprice REAL, l_discount REAL)")
-    (.execute stmt "INSERT INTO part VALUES (1, 'PROMO SMALL'), (2, 'STANDARD')")
-    (with-open [ps (.prepareStatement conn "INSERT INTO lineitem VALUES (?, ?, ?, ?)")]
+    (.execute
+      stmt (clojure.core/str
+             "CREATE TABLE lineitem (l_partkey INTEGER, l_shipdate TEXT, "
+             "l_extendedprice REAL, l_discount REAL)"))
+    (.execute stmt
+              "INSERT INTO part VALUES (1, 'PROMO SMALL'), (2, 'STANDARD')")
+    (with-open [ps (.prepareStatement
+                     conn "INSERT INTO lineitem VALUES (?, ?, ?, ?)")]
       (doseq [[part date price discount] lines]
         (.setLong ps 1 part)
         (.setString ps 2 date)
@@ -206,9 +233,9 @@
             [[1 "1995-08-31" 100.0 0.0] [2 "1995-10-01" 200.0 0.0]]]
            ["no matching part" [[99 "1995-09-15" 100.0 0.0]]]]]
     (testing label
-      (let [datoms (f/reference-facts (q14-datoms lines))
+      (let [datoms   (f/reference-facts (q14-datoms lines))
             expected (q14-sqlite-rows lines)
-            actual (#'v/datalevin-rows datoms 14)]
+            actual   (#'v/datalevin-rows datoms 14)]
         (is (= [[nil]] expected))
         (is (= expected actual))
         (is (nil? (d/q q/q-14 datoms)) "the scalar query represents SQL NULL")
@@ -225,9 +252,9 @@
              [1 "1995-09-01" 100.0 0.2]
              [2 "1995-09-30" 200.0 0.2]] 50.0]]]
     (testing label
-      (let [datoms (f/reference-facts (q14-datoms lines))
+      (let [datoms   (f/reference-facts (q14-datoms lines))
             expected (q14-sqlite-rows lines)
-            actual (#'v/datalevin-rows datoms 14)]
+            actual   (#'v/datalevin-rows datoms 14)]
         (is (= [[ratio]] expected))
         (is (v/results-match? 14 expected actual))
         (is (= ratio (d/q q/q-14 datoms)))))))
@@ -237,36 +264,49 @@
         (mapcat
           (fn [eid [key date total quantities]]
             (concat [[eid :orders/orderkey key] [eid :orders/custkey 1]
-                     [eid :orders/orderdate date] [eid :orders/totalprice total]]
+                     [eid :orders/orderdate date]
+                     [eid :orders/totalprice total]]
                     (mapcat (fn [line quantity]
-                              [[line :lineitem/orderkey key] [line :lineitem/quantity quantity]])
-                            (range (* 100 eid) (+ (* 100 eid) (count quantities))) quantities)))
+                              [[line :lineitem/orderkey key]
+                               [line :lineitem/quantity quantity]])
+                            (range (* 100 eid)
+                                   (+ (* 100 eid) (count quantities)))
+                            quantities)))
           (iterate inc 2) orders)))
 
 (defn- q18-sqlite-rows [orders]
   (with-open [conn (DriverManager/getConnection "jdbc:sqlite::memory:")
               stmt (.createStatement conn)]
     (.execute stmt "CREATE TABLE customer (c_custkey INTEGER, c_name TEXT)")
-    (.execute stmt "CREATE TABLE orders (o_orderkey INTEGER, o_custkey INTEGER, o_orderdate TEXT, o_totalprice REAL)")
-    (.execute stmt "CREATE TABLE lineitem (l_orderkey INTEGER, l_quantity REAL)")
+    (.execute
+      stmt (clojure.core/str
+             "CREATE TABLE orders (o_orderkey INTEGER, o_custkey INTEGER, "
+             "o_orderdate TEXT, o_totalprice REAL)"))
+    (.execute stmt
+              "CREATE TABLE lineitem (l_orderkey INTEGER, l_quantity REAL)")
     (.execute stmt "INSERT INTO customer VALUES (1, 'Customer')")
     (doseq [[key date total quantities] orders]
-      (with-open [ps (.prepareStatement conn "INSERT INTO orders VALUES (?, 1, ?, ?)")]
-        (.setLong ps 1 key) (.setString ps 2 date) (.setDouble ps 3 total) (.executeUpdate ps))
-      (with-open [ps (.prepareStatement conn "INSERT INTO lineitem VALUES (?, ?)")]
+      (with-open [ps (.prepareStatement
+                       conn "INSERT INTO orders VALUES (?, 1, ?, ?)")]
+        (.setLong ps 1 key) (.setString ps 2 date) (.setDouble ps 3 total)
+        (.executeUpdate ps))
+      (with-open [ps (.prepareStatement conn
+                                        "INSERT INTO lineitem VALUES (?, ?)")]
         (doseq [quantity quantities]
           (.setLong ps 1 key) (.setDouble ps 2 quantity) (.executeUpdate ps))))
     (with-open [rs (.executeQuery stmt (#'v/reference-sql 18))]
       (loop [rows []]
         (if (.next rs)
-          (recur (conj rows (mapv #(.getObject rs (int %)) (range 1 7)))) rows)))))
+          (recur (conj rows (mapv #(.getObject rs (int %)) (range 1 7))))
+          rows)))))
 
 (deftest q17-quantity-groups-retain-only-strict-matches
   (let [tables [["part" ["p_partkey INTEGER" "p_brand TEXT" "p_container TEXT"]
                  [:part/partkey :part/brand :part/container]
                  [[1 "Brand#23" "MED BOX"] [2 "Brand#23" "MED BOX"]
                   [3 "Brand#33" "MED BOX"] [4 "Brand#23" "MED BOX"]]]
-                ["lineitem" ["l_partkey INTEGER" "l_quantity REAL" "l_extendedprice REAL"]
+                ["lineitem" ["l_partkey INTEGER" "l_quantity REAL"
+                             "l_extendedprice REAL"]
                  [:lineitem/partkey :lineitem/quantity :lineitem/extendedprice]
                  [[1 1.0 70.0] [1 10.0 200.0] [1 10.0 200.0]
                   [2 2.0 700.0] [2 18.0 200.0]
@@ -281,15 +321,17 @@
                    [2 "1995-01-01" 100.0 [50.0 50.0 50.0 50.0 50.0 50.0 2.0]]
                    [3 "1995-01-01" 200.0 [50.0 50.0 50.0 50.0 50.0 50.0 3.0]]]
                   (vec (for [key (range 1 105)]
-                         [key "1995-01-01" (double key) [50.0 50.0 50.0 50.0 50.0 50.0 5.0]]))]]
+                         [key "1995-01-01"
+                          (double key) [50.0 50.0 50.0 50.0 50.0 50.0 5.0]]))]]
     (let [expected (q18-sqlite-rows orders)
-          actual (#'v/datalevin-rows (f/reference-facts (q18-datoms orders)) 18)]
+          actual   (#'v/datalevin-rows (f/reference-facts (q18-datoms orders))
+                                       18)]
       (is (v/results-match? 18 expected actual)))))
 
 (deftest jcch-q18-ceiling-filters-eligibility-without-truncating-output-totals
   (let [orders [[1 "1995-01-01" 100.0 [50.0 50.0 50.0 101.0]]
                 [2 "1995-01-02" 200.0 [50.0 50.0 101.0]]]
-        query (#'q/jcch-large-volume-query ["125" "100"])
+        query  (#'q/jcch-large-volume-query ["125" "100"])
         actual (#'v/datalevin-rows (f/reference-facts (q18-datoms orders))
                                    query nil)]
     (is (= [["Customer" 1 1 "1995-01-01" 100.0 251.0]] actual))))
@@ -318,10 +360,13 @@
 (def ^:private q20-tables
   [["nation" ["n_nationkey INTEGER" "n_name TEXT"]
     [:nation/nationkey :nation/name] [[1 "CANADA"] [2 "FRANCE"]]]
-   ["supplier" ["s_suppkey INTEGER" "s_name TEXT" "s_address TEXT" "s_nationkey INTEGER"]
-    [:supplier/suppkey :supplier/name :supplier/address :supplier/nationkey] q20-suppliers]
+   ["supplier" ["s_suppkey INTEGER" "s_name TEXT" "s_address TEXT"
+                "s_nationkey INTEGER"]
+    [:supplier/suppkey :supplier/name :supplier/address :supplier/nationkey]
+    q20-suppliers]
    ["part" ["p_partkey INTEGER" "p_name TEXT"]
-    [:part/partkey :part/name] [[1 "forest small"] [2 "forest big"] [3 "green"] [4 "forest"]]]
+    [:part/partkey :part/name] [[1 "forest small"] [2 "forest big"] [3 "green"]
+                                [4 "forest"]]]
    ["partsupp" ["ps_partkey INTEGER" "ps_suppkey INTEGER" "ps_availqty INTEGER"]
     [:partsupp/partkey :partsupp/suppkey :partsupp/availqty] q20-offers]
    ["lineitem" ["l_orderkey INTEGER" "l_linenumber INTEGER" "l_partkey INTEGER"

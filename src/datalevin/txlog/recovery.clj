@@ -21,8 +21,8 @@
   [^long segment-id ^String path record]
   (try
     (let [^bytes body (:body record)
-          payload (codec/decode-commit-row-payload body)
-          lsn     (long (or (:lsn payload) 0))]
+          payload     (codec/decode-commit-row-payload body)
+          lsn         (long (or (:lsn payload) 0))]
       (when-not (pos? lsn)
         (raise "Txn-log payload missing valid positive LSN"
                {:type :txlog/corrupt
@@ -30,16 +30,16 @@
                 :path path
                 :offset (long (:offset record))
                 :record record}))
-      (let [tx-time (long (or (:tx-time payload)
-                              (:ts payload)
-                              0))
-            ha-term (some-> (:ha-term payload) long)
-            rows    (let [ops (:ops payload)]
-                      (cond
-                        (vector? ops) ops
-                        (nil? ops) []
-                        :else (vec ops)))
-            tx-kind (codec/classify-record-kind rows)
+      (let [tx-time       (long (or (:tx-time payload)
+                                    (:ts payload)
+                                    0))
+            ha-term       (some-> (:ha-term payload) long)
+            rows          (let [ops (:ops payload)]
+                            (cond
+                              (vector? ops) ops
+                              (nil? ops) []
+                              :else (vec ops)))
+            tx-kind       (codec/classify-record-kind rows)
             payload-bytes (long (or (:body-len record)
                                     (some-> body alength)
                                     0))]
@@ -66,8 +66,8 @@
   [^long segment-id ^String path record]
   (try
     (let [^bytes body (:body record)
-          payload (codec/decode-commit-row-payload-header body)
-          lsn     (long (or (:lsn payload) 0))]
+          payload     (codec/decode-commit-row-payload-header body)
+          lsn         (long (or (:lsn payload) 0))]
       (when-not (pos? lsn)
         (raise "Txn-log payload missing valid positive LSN"
                {:type :txlog/corrupt
@@ -75,17 +75,17 @@
                 :path path
                 :offset (long (:offset record))
                 :record record}))
-      (let [tx-time (long (or (:tx-time payload)
-                              (:ts payload)
-                              0))
-            ha-term (some-> (:ha-term payload) long)
+      (let [tx-time       (long (or (:tx-time payload)
+                                    (:ts payload)
+                                    0))
+            ha-term       (some-> (:ha-term payload) long)
             payload-bytes (long (or (:body-len record)
                                     (some-> body alength)
                                     0))
-            next-offset (long (or (:next-offset record)
-                                  (+ (long (:offset record))
-                                     codec/record-header-size
-                                     payload-bytes)))]
+            next-offset   (long (or (:next-offset record)
+                                    (+ (long (:offset record))
+                                       codec/record-header-size
+                                       payload-bytes)))]
         (cond-> {:lsn lsn
                  :tx-time tx-time
                  :payload-bytes payload-bytes
@@ -115,21 +115,22 @@
 
 (defn scan-segment-records-cache-entry
   [^long segment-id ^File file allow-preallocated-tail?]
-  (let [path (.getPath file)
-        file-bytes (long (.length file))
+  (let [path        (.getPath file)
+        file-bytes  (long (.length file))
         modified-ms (long (.lastModified file))
-        acc (FastList.)
-        scan (seg/scan-segment path
-                               {:allow-preallocated-tail? allow-preallocated-tail?
-                                :collect-records? false
-                                :on-record
-                                (fn [record]
-                                  (.add acc
-                                        (decode-scanned-record-summary
-                                         segment-id
-                                         path
-                                         record)))})
-        records (vec acc)]
+        acc         (FastList.)
+        scan        (seg/scan-segment path
+                                      {:allow-preallocated-tail?
+                                         allow-preallocated-tail?
+                                       :collect-records? false
+                                       :on-record
+                                       (fn [record]
+                                         (.add acc
+                                               (decode-scanned-record-summary
+                                                segment-id
+                                                path
+                                                record)))})
+        records     (vec acc)]
     {:cache-entry (txlog-records-cache-entry
                    segment-id path file-bytes modified-ms records)
      :partial-tail? (boolean (:partial-tail? scan))
@@ -210,15 +211,15 @@
 (defn snapshot-floor-update-plan
   [snapshot-lsn previous-snapshot-lsn old-current-raw old-previous-raw
    current-floor-k previous-floor-k]
-  (let [snapshot-lsn (parse-floor-lsn snapshot-lsn current-floor-k)
-        old-current-lsn (parse-optional-floor-lsn old-current-raw
-                                                  current-floor-k)
+  (let [snapshot-lsn     (parse-floor-lsn snapshot-lsn current-floor-k)
+        old-current-lsn  (parse-optional-floor-lsn old-current-raw
+                                                   current-floor-k)
         old-previous-lsn (parse-optional-floor-lsn old-previous-raw
                                                    previous-floor-k)
-        previous-lsn (if (some? previous-snapshot-lsn)
-                       (parse-optional-floor-lsn previous-snapshot-lsn
-                                                 previous-floor-k)
-                       old-current-lsn)]
+        previous-lsn     (if (some? previous-snapshot-lsn)
+                           (parse-optional-floor-lsn previous-snapshot-lsn
+                                                     previous-floor-k)
+                           old-current-lsn)]
     (when (and (some? old-current-lsn)
                (< (long snapshot-lsn) (long old-current-lsn)))
       (raise "Snapshot current LSN cannot move backward"
@@ -254,8 +255,8 @@
 
 (defn snapshot-floor-clear-plan
   [old-current-raw old-previous-raw current-floor-k previous-floor-k]
-  (let [old-current-lsn (parse-optional-floor-lsn old-current-raw
-                                                  current-floor-k)
+  (let [old-current-lsn  (parse-optional-floor-lsn old-current-raw
+                                                   current-floor-k)
         old-previous-lsn (parse-optional-floor-lsn old-previous-raw
                                                    previous-floor-k)]
     {:txs [[:del current-floor-k]
@@ -268,7 +269,7 @@
 
 (defn- replica-entry-lsn
   [replica-state replica-id]
-  (let [old (get replica-state replica-id)
+  (let [old         (get replica-state replica-id)
         old-lsn-raw (if (map? old)
                       (or (:applied-lsn old)
                           (:ack-lsn old)
@@ -280,11 +281,12 @@
 (defn replica-floor-update-plan
   [replica-id applied-lsn now-ms entries entries-k]
   (let [replica-id (ensure-floor-provider-id replica-id :replica)
-        lsn (parse-floor-lsn applied-lsn [:replica replica-id :lsn])
-        now-ms (long now-ms)
-        m0 (parse-floor-provider-map entries entries-k)
-        old-lsn (replica-entry-lsn m0 replica-id)]
-    (when (and (some? old-lsn) (< (long lsn) (long old-lsn)))
+        lsn        (parse-floor-lsn applied-lsn [:replica replica-id :lsn])
+        now-ms     (long now-ms)
+        m0         (parse-floor-provider-map entries entries-k)
+        old-lsn    (replica-entry-lsn m0 replica-id)]
+    (when (and (some? old-lsn)
+               (< (long lsn) (long old-lsn)))
       (raise "Replica floor LSN cannot move backward"
              {:type :txlog/invalid-floor-provider-state
               :replica-id replica-id
@@ -302,9 +304,9 @@
 (defn replica-floor-clear-plan
   [replica-id entries entries-k]
   (let [replica-id (ensure-floor-provider-id replica-id :replica)
-        m0 (parse-floor-provider-map entries entries-k)
-        existed? (contains? m0 replica-id)
-        m1 (dissoc m0 replica-id)]
+        m0         (parse-floor-provider-map entries entries-k)
+        existed?   (contains? m0 replica-id)
+        m1         (dissoc m0 replica-id)]
     {:entries m1
      :ok? true
      :replica-id replica-id
@@ -313,17 +315,17 @@
 
 (defn backup-pin-floor-update-plan
   [pin-id floor-lsn expires-ms now-ms entries entries-k]
-  (let [pin-id (ensure-floor-provider-id pin-id :backup-pin)
-        floor-lsn (parse-floor-lsn floor-lsn
-                                   [:backup-pin pin-id :floor-lsn])
+  (let [pin-id     (ensure-floor-provider-id pin-id :backup-pin)
+        floor-lsn  (parse-floor-lsn floor-lsn
+                                    [:backup-pin pin-id :floor-lsn])
         expires-ms (parse-non-negative-long expires-ms
                                             [:backup-pin pin-id :expires-ms])
-        now-ms (long now-ms)
-        m0 (parse-floor-provider-map entries entries-k)
-        pin (cond-> {:floor-lsn floor-lsn
-                     :updated-ms now-ms}
-              (some? expires-ms) (assoc :expires-ms expires-ms))
-        m1 (assoc m0 pin-id pin)]
+        now-ms     (long now-ms)
+        m0         (parse-floor-provider-map entries entries-k)
+        pin        (cond-> {:floor-lsn floor-lsn
+                            :updated-ms now-ms}
+                     (some? expires-ms) (assoc :expires-ms expires-ms))
+        m1         (assoc m0 pin-id pin)]
     {:entries m1
      :ok? true
      :pin-id pin-id
@@ -334,10 +336,10 @@
 
 (defn ^:redef backup-pin-floor-clear-plan
   [pin-id entries entries-k]
-  (let [pin-id (ensure-floor-provider-id pin-id :backup-pin)
-        m0 (parse-floor-provider-map entries entries-k)
+  (let [pin-id   (ensure-floor-provider-id pin-id :backup-pin)
+        m0       (parse-floor-provider-map entries entries-k)
         existed? (contains? m0 pin-id)
-        m1 (dissoc m0 pin-id)]
+        m1       (dissoc m0 pin-id)]
     {:entries m1
      :ok? true
      :pin-id pin-id
@@ -356,7 +358,7 @@
                          :wal-snapshot-current-lsn
                          :wal-snapshot-previous-lsn))
   ([current-raw previous-raw applied-lsn current-floor-k previous-floor-k]
-   (let [current-lsn (parse-optional-floor-lsn current-raw current-floor-k)
+   (let [current-lsn  (parse-optional-floor-lsn current-raw current-floor-k)
          previous-lsn (parse-optional-floor-lsn previous-raw previous-floor-k)
          [floor-lsn source]
          (cond
@@ -377,18 +379,18 @@
   [domain meta]
   (let [previous-raw (or (:previous-snapshot-lsn meta)
                          (:vec-previous-snapshot-lsn meta))
-        current-raw (or (:current-snapshot-lsn meta)
-                        (:vec-current-snapshot-lsn meta))
-        replay-raw (:vec-replay-floor-lsn meta)
+        current-raw  (or (:current-snapshot-lsn meta)
+                         (:vec-current-snapshot-lsn meta))
+        replay-raw   (:vec-replay-floor-lsn meta)
         previous-lsn (parse-optional-floor-lsn previous-raw
                                                [:vec-meta domain
                                                 :previous-snapshot-lsn])
-        current-lsn (parse-optional-floor-lsn current-raw
-                                              [:vec-meta domain
-                                               :current-snapshot-lsn])
-        replay-lsn (parse-optional-floor-lsn replay-raw
-                                             [:vec-meta domain
-                                              :vec-replay-floor-lsn])]
+        current-lsn  (parse-optional-floor-lsn current-raw
+                                               [:vec-meta domain
+                                                :current-snapshot-lsn])
+        replay-lsn   (parse-optional-floor-lsn replay-raw
+                                               [:vec-meta domain
+                                                :vec-replay-floor-lsn])]
     (cond
       (some? previous-lsn)
       {:floor-lsn (safe-inc-lsn previous-lsn)
@@ -412,18 +414,18 @@
 (defn vector-floor-state
   [meta-by-domain configured-domains legacy-floor-raw legacy-floor-k]
   (let [meta-by-domain (or meta-by-domain {})
-        domains (into (set (keys meta-by-domain))
-                      (or configured-domains #{}))
-        domain-floors (into {}
-                            (map (fn [domain]
-                                   [domain
-                                    (vector-domain-floor-state
-                                     domain (get meta-by-domain domain {}))]))
-                            domains)
+        domains        (into (set (keys meta-by-domain))
+                             (or configured-domains #{}))
+        domain-floors  (into {}
+                             (map (fn [domain]
+                                    [domain
+                                     (vector-domain-floor-state
+                                      domain (get meta-by-domain domain {}))]))
+                             domains)
         computed-floor (min-floor-lsn (map (comp :floor-lsn val)
                                            domain-floors))
-        legacy-floor (parse-floor-lsn legacy-floor-raw legacy-floor-k)
-        floor-lsn (min (long computed-floor) (long legacy-floor))]
+        legacy-floor   (parse-floor-lsn legacy-floor-raw legacy-floor-k)
+        floor-lsn      (min (long computed-floor) (long legacy-floor))]
     {:floor-lsn floor-lsn
      :computed-floor-lsn computed-floor
      :legacy-floor-lsn legacy-floor
@@ -432,39 +434,41 @@
 
 (defn replica-floor-state
   [entries ttl-ms now-ms legacy-floor-raw legacy-floor-k]
-  (let [ttl-ms (long ttl-ms)
-        entries (if (map? entries) entries {})
-        parsed (->> entries
-                    (keep
-                     (fn [[replica-id state]]
-                       (let [lsn-raw (if (map? state)
-                                       (or (:applied-lsn state)
-                                           (:ack-lsn state)
-                                           (:lsn state)
-                                           (:floor-lsn state))
-                                       state)]
-                         (when (some? lsn-raw)
-                           (let [lsn (parse-floor-lsn
-                                      lsn-raw
-                                      [:replica replica-id :lsn])
-                                 updated-ms (when (map? state)
-                                              (parse-non-negative-long
-                                               (or (:updated-ms state)
-                                                   (:heartbeat-ms state))
-                                               [:replica replica-id
-                                                :updated-ms]))
-                                 stale? (and (some? updated-ms)
-                                             (pos? ttl-ms)
-                                             (> (- (long now-ms) (long updated-ms))
-                                                ttl-ms))]
-                             {:replica-id replica-id
-                              :floor-lsn lsn
-                              :updated-ms updated-ms
-                              :stale? stale?}))))))
-        active (->> parsed (remove :stale?) vec)
-        computed-floor (min-floor-lsn (map :floor-lsn active))
+  (let [ttl-ms       (long ttl-ms)
+        entries      (if (map? entries) entries {})
+        parsed       (->> entries
+                          (keep
+                           (fn [[replica-id state]]
+                             (let [lsn-raw (if (map? state)
+                                             (or (:applied-lsn state)
+                                                 (:ack-lsn state)
+                                                 (:lsn state)
+                                                 (:floor-lsn state))
+                                             state)]
+                               (when (some? lsn-raw)
+                                 (let [lsn        (parse-floor-lsn
+                                                   lsn-raw
+                                                   [:replica replica-id :lsn])
+                                       updated-ms (when (map? state)
+                                                    (parse-non-negative-long
+                                                     (or (:updated-ms state)
+                                                         (:heartbeat-ms state))
+                                                     [:replica replica-id
+                                                      :updated-ms]))
+                                       stale?     (and (some? updated-ms)
+                                                       (pos? ttl-ms)
+                                                       (> (- (long now-ms)
+                                                             (long updated-ms))
+                                                          ttl-ms))]
+                                   {:replica-id replica-id
+                                    :floor-lsn lsn
+                                    :updated-ms updated-ms
+                                    :stale? stale?}))))))
+        active       (->> parsed (remove :stale?) vec)
+        computed-floor
+        (min-floor-lsn (map :floor-lsn active))
         legacy-floor (parse-floor-lsn legacy-floor-raw legacy-floor-k)
-        floor-lsn (min (long computed-floor) (long legacy-floor))]
+        floor-lsn    (min (long computed-floor) (long legacy-floor))]
     {:floor-lsn floor-lsn
      :computed-floor-lsn computed-floor
      :legacy-floor-lsn legacy-floor
@@ -475,35 +479,35 @@
 
 (defn backup-pin-floor-state
   [entries now-ms legacy-floor-raw legacy-floor-k]
-  (let [entries (if (map? entries) entries {})
-        parsed (->> entries
-                    (keep
-                     (fn [[pin-id state]]
-                       (let [lsn-raw (if (map? state)
-                                       (or (:floor-lsn state)
-                                           (:lsn state))
-                                       state)]
-                         (when (some? lsn-raw)
-                           (let [floor-lsn (parse-floor-lsn
-                                            lsn-raw
-                                            [:backup-pin pin-id
-                                             :floor-lsn])
-                                 expires-ms (when (map? state)
-                                              (parse-non-negative-long
-                                               (:expires-ms state)
-                                               [:backup-pin pin-id
-                                                :expires-ms]))
-                                 expired? (and (some? expires-ms)
-                                               (< (long expires-ms)
-                                                  (long now-ms)))]
-                             {:pin-id pin-id
-                              :floor-lsn floor-lsn
-                              :expires-ms expires-ms
-                              :expired? expired?}))))))
-        active (->> parsed (remove :expired?) vec)
+  (let [entries        (if (map? entries) entries {})
+        parsed         (->> entries
+                            (keep
+                             (fn [[pin-id state]]
+                               (let [lsn-raw (if (map? state)
+                                               (or (:floor-lsn state)
+                                                   (:lsn state))
+                                               state)]
+                                 (when (some? lsn-raw)
+                                   (let [floor-lsn  (parse-floor-lsn
+                                                     lsn-raw
+                                                     [:backup-pin pin-id
+                                                      :floor-lsn])
+                                         expires-ms (when (map? state)
+                                                      (parse-non-negative-long
+                                                       (:expires-ms state)
+                                                       [:backup-pin pin-id
+                                                        :expires-ms]))
+                                         expired?   (and (some? expires-ms)
+                                                         (< (long expires-ms)
+                                                            (long now-ms)))]
+                                     {:pin-id pin-id
+                                      :floor-lsn floor-lsn
+                                      :expires-ms expires-ms
+                                      :expired? expired?}))))))
+        active         (->> parsed (remove :expired?) vec)
         computed-floor (min-floor-lsn (map :floor-lsn active))
-        legacy-floor (parse-floor-lsn legacy-floor-raw legacy-floor-k)
-        floor-lsn (min (long computed-floor) (long legacy-floor))]
+        legacy-floor   (parse-floor-lsn legacy-floor-raw legacy-floor-k)
+        floor-lsn      (min (long computed-floor) (long legacy-floor))]
     {:floor-lsn floor-lsn
      :computed-floor-lsn computed-floor
      :legacy-floor-lsn legacy-floor
@@ -512,19 +516,21 @@
      :pins parsed}))
 
 (defn annotate-gc-segments
-  [segments active-segment-id newest-segment-id retention-ms gc-safety-watermark]
+  [segments active-segment-id newest-segment-id retention-ms
+   gc-safety-watermark]
   (mapv
    (fn [segment]
-     (let [segment-id (:segment-id segment)
-           max-lsn (:max-lsn segment)
-           active? (= segment-id active-segment-id)
-           newest? (= segment-id newest-segment-id)
+     (let [segment-id    (:segment-id segment)
+           max-lsn       (:max-lsn segment)
+           active?       (= segment-id active-segment-id)
+           newest?       (= segment-id newest-segment-id)
            age-exceeded? (>= ^long (:age-ms segment) ^long (long retention-ms))
-           safety-deletable? (and (some? max-lsn)
-                                  (<= ^long max-lsn
-                                      ^long (long gc-safety-watermark))
-                                  (not active?)
-                                  (not newest?))]
+           safety-deletable?
+           (and (some? max-lsn)
+                (<= ^long max-lsn
+                    ^long (long gc-safety-watermark))
+                (not active?)
+                (not newest?))]
        (assoc segment
               :active? active?
               :newest? newest?
@@ -541,10 +547,11 @@
             (into #{} (map :segment-id (filter :age-exceeded? safe-segments)))
             byte-target-ids
             (if (> (long total-bytes) (long retention-bytes))
-              (loop [remaining total-bytes
+              (loop [remaining        total-bytes
                      [segment & more] safe-segments
-                     ids #{}]
-                (if (and segment (> (long remaining) (long retention-bytes)))
+                     ids              #{}]
+                (if (and segment
+                         (> (long remaining) (long retention-bytes)))
                   (recur (- (long remaining) ^long (:bytes segment))
                          more
                          (conj ids (:segment-id segment)))
@@ -572,41 +579,41 @@
 (defn- scan-segment-summary-entry
   [segment-id ^File file allow-preallocated-tail? record->lsn marker-offset
    max-offset]
-  (let [path (.getPath file)
-        file-bytes (long (.length file))
-        created-ms (long (.lastModified file))
+  (let [path           (.getPath file)
+        file-bytes     (long (.length file))
+        created-ms     (long (.lastModified file))
         record-count-v (volatile! 0)
         first-record-v (volatile! nil)
-        last-record-v (volatile! nil)
-        marker-rec-v (volatile! nil)
-        on-record (fn [record]
-                    (vreset! record-count-v (inc (long @record-count-v)))
-                    (when (nil? @first-record-v)
-                      (vreset! first-record-v record))
-                    (vreset! last-record-v record)
-                    (when (and (some? marker-offset)
-                               (= (long marker-offset)
-                                  (long (:offset record))))
-                      (vreset! marker-rec-v record)))
-        scan (seg/scan-segment
-              path
-              {:allow-preallocated-tail? allow-preallocated-tail?
-               :max-offset max-offset
-               :collect-records? false
-               :on-record on-record})
-        bytes (if (:partial-tail? scan)
-                (long (:valid-end scan))
-                (long (:size scan)))
-        first-record @first-record-v
-        last-record @last-record-v
+        last-record-v  (volatile! nil)
+        marker-rec-v   (volatile! nil)
+        on-record      (fn [record]
+                         (vreset! record-count-v (inc (long @record-count-v)))
+                         (when (nil? @first-record-v)
+                           (vreset! first-record-v record))
+                         (vreset! last-record-v record)
+                         (when (and (some? marker-offset)
+                                    (= (long marker-offset)
+                                       (long (:offset record))))
+                           (vreset! marker-rec-v record)))
+        scan           (seg/scan-segment
+                        path
+                        {:allow-preallocated-tail? allow-preallocated-tail?
+                         :max-offset max-offset
+                         :collect-records? false
+                         :on-record on-record})
+        bytes          (if (:partial-tail? scan)
+                         (long (:valid-end scan))
+                         (long (:size scan)))
+        first-record   @first-record-v
+        last-record    @last-record-v
         marker-record* @marker-rec-v
-        min-lsn (some-> first-record record->lsn long)
-        max-lsn (some-> last-record record->lsn long)
-        marker-rec (when marker-record*
-                     {:segment-id segment-id
-                      :offset (long (:offset marker-record*))
-                      :checksum (long (:checksum marker-record*))
-                      :lsn (some-> marker-record* record->lsn long)})]
+        min-lsn        (some-> first-record record->lsn long)
+        max-lsn        (some-> last-record record->lsn long)
+        marker-rec     (when marker-record*
+                         {:segment-id segment-id
+                          :offset (long (:offset marker-record*))
+                          :checksum (long (:checksum marker-record*))
+                          :lsn (some-> marker-record* record->lsn long)})]
     {:entry {:segment-id segment-id
              :path path
              :file-bytes file-bytes
@@ -635,41 +642,42 @@
            min-retained-fallback]
     :or {allow-preallocated-tail? true
          record->lsn #(or (:lsn %) nil)}}]
-  (let [now-ms (System/currentTimeMillis)
-        segments (seg/segment-files dir)
+  (let [now-ms        (System/currentTimeMillis)
+        segments      (seg/segment-files dir)
         marker-seg-id (some-> marker-segment-id long)
         active-seg-id (some-> active-segment-id long)
         active-offset (some-> active-segment-offset long)
-        cache? (and (some? cache-v) (some? cache-key))
-        bucket-k (when cache? [cache-key allow-preallocated-tail?])
-        cache-root0 (if cache? @cache-v {})
-        cache0 (if cache? (get cache-root0 bucket-k {}) {})
+        cache?        (and (some? cache-v)
+                           (some? cache-key))
+        bucket-k      (when cache? [cache-key allow-preallocated-tail?])
+        cache-root0   (if cache? @cache-v {})
+        cache0        (if cache? (get cache-root0 bucket-k {}) {})
         [summaries marker-record cache1]
         (reduce
          (fn [[acc marker cache*] {:keys [id file]}]
-           (let [segment-id (long id)
-                 file ^File file
-                 path (.getPath file)
-                 marker-offset* (when (and (some? marker-seg-id)
-                                           (some? marker-offset)
-                                           (= segment-id marker-seg-id))
-                                  (long marker-offset))
-                 cached-entry (get cache0 segment-id)
-                 path-ok? (and cached-entry
-                               (= path (:path cached-entry)))
-                 marker-ok? (or (nil? marker-offset*)
-                                (and cached-entry
-                                     (:marker-resolved? cached-entry)
-                                     (= marker-offset*
-                                        (:marker-offset
-                                         cached-entry))))
+           (let [segment-id       (long id)
+                 file             ^File file
+                 path             (.getPath file)
+                 marker-offset*   (when (and (some? marker-seg-id)
+                                             (some? marker-offset)
+                                             (= segment-id marker-seg-id))
+                                    (long marker-offset))
+                 cached-entry     (get cache0 segment-id)
+                 path-ok?         (and cached-entry
+                                       (= path (:path cached-entry)))
+                 marker-ok?       (or (nil? marker-offset*)
+                                      (and cached-entry
+                                           (:marker-resolved? cached-entry)
+                                           (= marker-offset*
+                                              (:marker-offset
+                                               cached-entry))))
                  active-id-known? (some? active-seg-id)
-                 active-segment? (and active-id-known?
-                                      (= segment-id active-seg-id))
-                 reuse-closed? (and path-ok?
-                                    marker-ok?
-                                    active-id-known?
-                                    (not active-segment?))
+                 active-segment?  (and active-id-known?
+                                       (= segment-id active-seg-id))
+                 reuse-closed?    (and path-ok?
+                                       marker-ok?
+                                       active-id-known?
+                                       (not active-segment?))
                  reuse-active-by-offset?
                  (and path-ok?
                       marker-ok?
@@ -677,8 +685,8 @@
                       (some? active-offset)
                       (= active-offset
                          (long (or (:bytes cached-entry) -1))))
-                 file-bytes* (delay (long (.length file)))
-                 created-ms* (delay (long (.lastModified file)))
+                 file-bytes*      (delay (long (.length file)))
+                 created-ms*      (delay (long (.lastModified file)))
                  reuse-by-metadata?
                  (and path-ok?
                       marker-ok?
@@ -686,12 +694,12 @@
                          (long (:file-bytes cached-entry)))
                       (= @created-ms*
                          (long (:created-ms cached-entry))))
-                 reusable-entry? (or reuse-closed?
-                                     reuse-active-by-offset?
-                                     reuse-by-metadata?)
-                 max-offset* (when (and active-segment?
-                                        (some? active-offset))
-                               active-offset)
+                 reusable-entry?  (or reuse-closed?
+                                      reuse-active-by-offset?
+                                      reuse-by-metadata?)
+                 max-offset*      (when (and active-segment?
+                                             (some? active-offset))
+                                    active-offset)
                  {:keys [entry marker-record]}
                  (if reusable-entry?
                    {:entry cached-entry
@@ -709,16 +717,17 @@
               (assoc cache* segment-id entry)]))
          [[] nil {}]
          segments)
-        _ (when cache?
-            (let [cache-root1 (if (seq cache1)
-                                (assoc cache-root0 bucket-k cache1)
-                                (dissoc cache-root0 bucket-k))]
-              (when-not (= cache-root0 cache-root1)
-                (vreset! cache-v cache-root1))))
-        min-retained (or (some :min-lsn summaries) min-retained-fallback)
-        total-bytes (reduce (fn [acc {:keys [bytes]}] (+ ^long acc ^long bytes))
-                            0 summaries)
-        newest-id (some-> (peek summaries) :segment-id)]
+        _             (when cache?
+                        (let [cache-root1 (if (seq cache1)
+                                            (assoc cache-root0 bucket-k cache1)
+                                            (dissoc cache-root0 bucket-k))]
+                          (when-not (= cache-root0 cache-root1)
+                            (vreset! cache-v cache-root1))))
+        min-retained  (or (some :min-lsn summaries) min-retained-fallback)
+        total-bytes
+        (reduce (fn [acc {:keys [bytes]}] (+ ^long acc ^long bytes))
+                0 summaries)
+        newest-id     (some-> (peek summaries) :segment-id)]
     {:segments summaries
      :marker-record marker-record
      :min-retained-lsn (some-> min-retained long)
@@ -734,34 +743,38 @@
            newest-segment-id
            floors
            explicit-gc?]}]
-  (let [required-floor-lsn (min-floor-lsn (vals floors))
+  (let [required-floor-lsn  (min-floor-lsn (vals floors))
         gc-safety-watermark (dec ^long required-floor-lsn)
-        segments* (annotate-gc-segments
-                   segments active-segment-id newest-segment-id
-                   retention-ms gc-safety-watermark)
-        safety-deletable (->> segments* (filter :safety-deletable?) vec)
-        safety-bytes (reduce (fn [acc {:keys [bytes]}]
-                               (+ ^long acc ^long bytes))
-                             0 safety-deletable)
-        bytes-exceeded? (> (long total-bytes) (long retention-bytes))
-        age-exceeded? (boolean
-                       (some (fn [{:keys [active? age-exceeded?]}]
-                               (and (not active?) age-exceeded?))
-                             segments*))
-        pressure? (or bytes-exceeded? age-exceeded?)
-        gc-targets (select-gc-target-segments
-                    segments* total-bytes retention-bytes explicit-gc?)
-        gc-target-bytes (reduce (fn [acc {:keys [bytes]}]
-                                  (+ ^long acc ^long bytes))
-                                0 gc-targets)
-        retained-bytes-after (- ^long total-bytes ^long gc-target-bytes)
-        floor-limiters (->> floors
-                            (filter (fn [[_ floor]]
-                                      (= ^long floor ^long required-floor-lsn)))
-                            (map key)
-                            sort
-                            vec)
-        degraded? (and pressure? (empty? gc-targets))]
+        segments*           (annotate-gc-segments
+                             segments active-segment-id newest-segment-id
+                             retention-ms gc-safety-watermark)
+        safety-deletable    (->> segments* (filter :safety-deletable?) vec)
+        safety-bytes        (reduce (fn [acc {:keys [bytes]}]
+                                      (+ ^long acc ^long bytes))
+                                    0 safety-deletable)
+        bytes-exceeded?     (> (long total-bytes) (long retention-bytes))
+        age-exceeded?       (boolean
+                             (some (fn [{:keys [active? age-exceeded?]}]
+                                     (and (not active?)
+                                          age-exceeded?))
+                                   segments*))
+        pressure?           (or bytes-exceeded? age-exceeded?)
+        gc-targets          (select-gc-target-segments
+                             segments* total-bytes retention-bytes explicit-gc?)
+        gc-target-bytes     (reduce (fn [acc {:keys [bytes]}]
+                                      (+ ^long acc ^long bytes))
+                                    0 gc-targets)
+        retained-bytes-after
+        (- ^long total-bytes ^long gc-target-bytes)
+        floor-limiters
+        (->> floors
+             (filter (fn [[_ floor]]
+                       (= ^long floor ^long required-floor-lsn)))
+             (map key)
+             sort
+             vec)
+        degraded?           (and pressure?
+                                 (empty? gc-targets))]
     {:segments segments*
      :required-retained-floor-lsn required-floor-lsn
      :gc-safety-watermark-lsn gc-safety-watermark
@@ -781,7 +794,8 @@
 
 (defn valid-commit-marker
   [marker marker-record]
-  (when (and marker marker-record
+  (when (and marker
+             marker-record
              (= (long (:applied-lsn marker))
                 (long (:lsn marker-record)))
              (= (long (:txlog-record-crc marker))
@@ -791,7 +805,8 @@
 (defn newer-commit-marker
   [slot-a slot-b]
   (cond
-    (and slot-a slot-b)
+    (and slot-a
+         slot-b)
     (if (>= ^long (:revision slot-a) ^long (:revision slot-b))
       slot-a
       slot-b)
@@ -804,7 +819,7 @@
   [marker records]
   (when marker
     (let [segment-id (long (:txlog-segment-id marker))
-          offset (long (:txlog-record-offset marker))]
+          offset     (long (:txlog-record-offset marker))]
       (some (fn [r]
               (when (and (= segment-id (long (:segment-id r)))
                          (= offset (long (:offset r))))
@@ -822,13 +837,13 @@
            has-records?
            meta-last-applied-lsn
            min-retained-lsn]}]
-  (let [valid-marker (valid-commit-marker marker marker-record)
-        meta-applied-lsn (long (or meta-last-applied-lsn 0))
+  (let [valid-marker       (valid-commit-marker marker marker-record)
+        meta-applied-lsn   (long (or meta-last-applied-lsn 0))
         marker-applied-lsn (long (or (:applied-lsn valid-marker) 0))
-        applied-lsn (if commit-marker?
-                      (max marker-applied-lsn meta-applied-lsn)
-                      meta-applied-lsn)
-        min-retained-lsn (long (or min-retained-lsn 0))]
+        applied-lsn        (if commit-marker?
+                             (max marker-applied-lsn meta-applied-lsn)
+                             meta-applied-lsn)
+        min-retained-lsn   (long (or min-retained-lsn 0))]
     (when (and commit-marker?
                has-records?
                (nil? valid-marker)
@@ -854,12 +869,12 @@
            records
            meta-last-applied-lsn
            next-lsn]}]
-  (let [marker (:current marker-state)
+  (let [marker        (:current marker-state)
         marker-record (marker-record-by-reference marker records)
-        has-records? (boolean (seq records))
-        min-retained (if (seq records)
-                       (long (:lsn (first records)))
-                       (long (or next-lsn 0)))
+        has-records?  (boolean (seq records))
+        min-retained  (if (seq records)
+                        (long (:lsn (first records)))
+                        (long (or next-lsn 0)))
         {:keys [valid-marker applied-lsn]}
         (resolve-applied-lsn
          {:commit-marker? commit-marker?
@@ -879,7 +894,8 @@
   [records from-lsn upto-lsn transform-record]
   (let [from (max 0 (long (or from-lsn 0)))
         upto (when (some? upto-lsn) (long upto-lsn))]
-    (when (and upto (< (long upto) (long from)))
+    (when (and upto
+               (< (long upto) (long from)))
       (raise "Invalid txlog range: upto-lsn is smaller than from-lsn"
              {:type :txlog/invalid-range
               :from-lsn from
@@ -891,7 +907,8 @@
                    (< lsn from)
                    acc
 
-                   (and upto (> lsn (long upto)))
+                   (and upto
+                        (> lsn (long upto)))
                    (reduced acc)
 
                    :else

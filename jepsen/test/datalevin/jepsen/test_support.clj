@@ -65,9 +65,9 @@
 
 (defn quiet-logs-fixture
   [f]
-  (let [old-timbre-config log/*config*
-        level             (test-log-level)
-        slf4j-level       (logback-level level)
+  (let [old-timbre-config  log/*config*
+        level              (test-log-level)
+        slf4j-level        (logback-level level)
         old-logback-levels (into {}
                                  (map (fn [[logger-name ^Logger logger]]
                                         [logger-name (.getLevel logger)]))

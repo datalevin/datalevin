@@ -9,7 +9,8 @@
    [datalevin.storage :as st]
    [datalevin.util :as u]
    [datalevin.test.core :as tdc])
-  (:import [java.util UUID]))
+  (:import
+   [java.util UUID]))
 
 (t/use-fixtures :once tdc/no-namespace-maps)
 
@@ -67,22 +68,31 @@
           (is (nil? (:user/age ava)) "is immutable")
           (testing "and transact"
             (let [db-ava-with-age        (d/db-with db [(-> ava-with-age
-                                                            (d/add :user/foo "bar"))])
-                  ava-db-entity-with-age (d/entity db-ava-with-age [:user/handle "ava"])]
-              (is (= 42 (:user/age ava-db-entity-with-age)) "value was transacted into db")
-              (is (= "bar" (:user/foo ava-db-entity-with-age)) "value was transacted into db")
+                                                            (d/add :user/foo
+                                                                   "bar"))])
+                  ava-db-entity-with-age (d/entity db-ava-with-age
+                                                   [:user/handle "ava"])]
+              (is (= 42 (:user/age ava-db-entity-with-age))
+                  "value was transacted into db")
+              (is (= "bar" (:user/foo ava-db-entity-with-age))
+                  "value was transacted into db")
               (testing "update attr"
-                (let [ava-with-age    (update ava-db-entity-with-age :user/age inc)
+                (let [ava-with-age    (update ava-db-entity-with-age :user/age
+                                              inc)
                       ava-with-points (-> ava-with-age
                                           (assoc :user/points 100)
                                           (update :user/points inc))]
                   (is (= 43 (:user/age ava-with-age)) "update works on entity")
-                  (is (= 101 (:user/points ava-with-points)) "update works on stage")
+                  (is (= 101 (:user/points ava-with-points))
+                      "update works on stage")
                   (testing "and transact"
                     (let [db-ava-with-age (d/db-with db [ava-with-points])
-                          ava-db-entity   (d/entity db-ava-with-age [:user/handle "ava"])]
-                      (is (= 43 (:user/age ava-db-entity)) "value was transacted into db")
-                      (is (= 101 (:user/points ava-db-entity)) "value was transacted into db")))))))))
+                          ava-db-entity   (d/entity db-ava-with-age
+                                                    [:user/handle "ava"])]
+                      (is (= 43 (:user/age ava-db-entity))
+                          "value was transacted into db")
+                      (is (= 101 (:user/points ava-db-entity))
+                          "value was transacted into db")))))))))
       (testing "retract/dissoc attr"
         (let [ava        (d/entity db [:user/handle "ava"])
               dissoc-age (-> ava
@@ -93,8 +103,10 @@
           (is (nil? (:user/foo dissoc-age)))
           (testing "and transact"
             (let [db-ava-with-age      (d/db-with db [(dissoc ava :user/age)])
-                  ava-db-entity-no-age (d/entity db-ava-with-age [:user/handle "ava"])]
-              (is (nil? (:user/age ava-db-entity-no-age)) "attrs was retracted from db"))))))
+                  ava-db-entity-no-age (d/entity db-ava-with-age
+                                                 [:user/handle "ava"])]
+              (is (nil? (:user/age ava-db-entity-no-age))
+                  "attrs was retracted from db"))))))
 
     (testing "cardinality/many"
       (testing "add/retract"
@@ -107,13 +119,18 @@
               db-no-fred            (d/db-with db [ava-no-fred-friend])
               ava-db-no-fred-friend (d/entity db-no-fred [:user/handle "ava"])]
           (is (some? fred) "fred is a friend")
-          (is (nil? (find-fred ava-db-no-fred-friend)) "fred is not a friend anymore :(")
+          (is (nil? (find-fred ava-db-no-fred-friend))
+              "fred is not a friend anymore :(")
           ;; ava and fred make up
-          (let [ava-friends-with-fred (d/add ava-db-no-fred-friend :user/friends fred)
+          (let [ava-friends-with-fred (d/add ava-db-no-fred-friend :user/friends
+                                             fred)
                 db-with-friends       (d/db-with db [ava-friends-with-fred])
-                ava                   (d/entity db-with-friends [:user/handle "ava"])]
-                                        ; tx-stage does not handle cardinality properly yet:
-                                        ;(is (some? (find-fred ava-friends-with-fred))) ;; fails
+                ava                   (d/entity db-with-friends
+                                                [:user/handle "ava"])]
+                                        ; tx-stage does not handle cardinality
+                                        ; properly yet:
+                                        ; (is (some? (find-fred
+                                        ; ava-friends-with-fred))) ;; fails
             (is (some? (find-fred ava)) "officially friends again")))))
 
     (d/close-db db)
@@ -123,7 +140,8 @@
   (let [dir (u/tmp-dir (str "entity-" (UUID/randomUUID)))
         db  (-> (d/empty-db dir {:father   {:db/valueType :db.type/ref}
                                  :children {:db/valueType   :db.type/ref
-                                            :db/cardinality :db.cardinality/many}})
+                                            :db/cardinality
+                                              :db.cardinality/many}})
                 (d/db-with
                   [{:db/id 1, :children [10]}
                    {:db/id 10, :father 1, :children [100 101]}
@@ -171,8 +189,11 @@
     (is (nil? (d/entity db :keyword)))
     (is (nil? (d/entity db [:name "Petr"])))
     (is (= 777 (:db/id (d/entity db 777))))
-    (is (thrown-msg? "Lookup ref attribute should be marked as :db/unique: [:not-an-attr 777]"
-                     (d/entity db [:not-an-attr 777])))
+    (is
+      (thrown-msg? (clojure.core/str
+                     "Lookup ref attribute should be marked as :db/unique: ["
+                     ":not-an-attr 777]")
+                   (d/entity db [:not-an-attr 777])))
     (d/close-db db)
     (u/delete-files dir)))
 
@@ -256,9 +277,10 @@
         conn (d/create-conn dir {:company/name {}
                                  :company/linkedin {}})
         db   @conn
-        before-modified (+ (max (long (i/last-modified (:store db)))
-                                (System/currentTimeMillis))
-                           3600000)]
+        before-modified
+        (+ (max (long (i/last-modified (:store db)))
+                (System/currentTimeMillis))
+           3600000)]
     ;; Put the metadata clock ahead of wall time so a schema publication's
     ;; version cannot be hidden by a same-millisecond datom commit.
     (i/transact-kv (d/datalog-kv conn)

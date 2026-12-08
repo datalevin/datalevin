@@ -38,7 +38,8 @@
   [rules clause]
   (let [clause (shape/strip-clause-source clause)
         head   (when (sequential? clause) (first clause))]
-    (and (symbol? head) (contains? rules head))))
+    (and (symbol? head)
+         (contains? rules head))))
 
 (defn- bound-rule-arg-count
   [bound clause]
@@ -73,11 +74,14 @@
 
 (defn- bound-field-deps
   [sources clause]
-  (let [source (get sources (shape/clause-source clause '$))
+  (let [source        (get sources (shape/clause-source clause '$))
         [entity attr] (shape/strip-clause-source clause)]
     (cond-> (shape/clause-deps clause)
-      (and (vector? clause) source (db/-searchable? source)
-           (keyword? attr) (shape/binding-var? entity)
+      (and (vector? clause)
+           source
+           (db/-searchable? source)
+           (keyword? attr)
+           (shape/binding-var? entity)
            (get-in (db/-schema source) [attr :db/noindex]))
       (assoc :requires #{entity}))))
 
@@ -151,7 +155,8 @@
 
 (defn- constant-ground-binding?
   [clause]
-  (when (and (vector? clause) (= 2 (count clause)))
+  (when (and (vector? clause)
+             (= 2 (count clause)))
     (let [[call binding] clause]
       (and (sequential? call)
            (u/sym-name-eqs (first call) "ground")
@@ -164,7 +169,8 @@
         producers
         (keep-indexed
           (fn [idx clause]
-            (when-let [producer (shape/variable-eav-pattern-parts clause default-source)]
+            (when-let [producer (shape/variable-eav-pattern-parts
+                                  clause default-source)]
               (assoc producer :idx idx)))
           clauses)]
     (when (= 1 (count producers))
@@ -341,7 +347,7 @@
                 (some? value-term)
                 (conj (cached-late-side-estimate
                         cache source source-db attr :value value-term)))
-              estimates (->> estimates (filterv some?) comparable-estimates)]
+              estimates   (->> estimates (filterv some?) comparable-estimates)]
           (when (seq estimates)
             (assoc (reduce cheaper-estimate estimates)
                    :idx idx :clause clause)))))))
@@ -349,7 +355,7 @@
 (defn- ready-pattern-run
   [pending ready first-ready]
   (let [ready (set ready)]
-    (loop [idx (long first-ready)
+    (loop [idx    (long first-ready)
            result []]
       (if (and (< idx (long (count pending)))
                (contains? ready idx)
@@ -394,9 +400,9 @@
 
 (defn- isolated-union-switch-cost
   ^double [context clause ^long fanout ^double producer-cost]
-  (let [vars      (shape/or-join-vars clause)
-        bound     (qresolve/bound-vars context)
-        new-width (count (remove bound vars))
+  (let [vars           (shape/or-join-vars clause)
+        bound          (qresolve/bound-vars context)
+        new-width      (count (remove bound vars))
         projection-cost
         (* (double fanout)
            (+ (double c/magic-cost-hash-join-output-tuple)
@@ -424,12 +430,14 @@
 
 (defn- range-boundary
   [context value clause]
-  (when (and (vector? clause) (= 1 (count clause)))
+  (when (and (vector? clause)
+             (= 1 (count clause)))
     (let [pred (first clause)]
-      (when (and (sequential? pred) (= 3 (count pred)))
+      (when (and (sequential? pred)
+                 (= 3 (count pred)))
         (let [[f left right] pred
-              value-left?      (= value left)
-              value-right?     (= value right)]
+              value-left?    (= value left)
+              value-right?   (= value right)]
           (when (not= value-left? value-right?)
             (let [bound (scalar-range-bound
                           context (if value-left? right left))]
@@ -465,18 +473,19 @@
   (let [uses (into [] (comp (keep-indexed
                               (fn [i candidate]
                                 (when (and (not= i idx)
-                                           (contains? (shape/collect-vars candidate) value))
+                                           (contains? (shape/collect-vars
+                                                        candidate) value))
                                   i)))
                             (take 3)) pending)]
     (when (= 2 (count uses))
       (let [[i j] uses
-            left (nth pending i)
+            left  (nth pending i)
             right (nth pending j)]
         (when-let [a (range-boundary context value left)]
           (when-let [b (range-boundary context value right)]
             (when (not= (:side a) (:side b))
               (let [[lower upper] (if (= :lower (:side a)) [a b] [b a])
-                    clause (nth pending idx)]
+                    clause        (nth pending idx)]
                 (assoc producer
                        :kind :indexed-range
                        :source-db source-db
@@ -492,14 +501,18 @@
              (shape/variable-eav-pattern-parts clause '$)]
     (when (= entity current-entity)
       (let [source-db (get (:sources context) source)]
-        (when (and source-db (db/-searchable? source-db))
+        (when (and source-db
+                   (db/-searchable? source-db))
           (let [field (get (db/-schema source-db) attr)]
-            (when (and field (not (:db/noindex field))
-                       (not (identical? :db.cardinality/many (:db/cardinality field)))
+            (when (and field
+                       (not (:db/noindex field))
+                       (not (identical? :db.cardinality/many
+                                        (:db/cardinality field)))
                        (qor/exact-inequality-range? (idx/value-type field))
                        (not (contains? (qresolve/bound-vars context) value))
                        (not (query-result-var? context value)))
-              (match-range-comparisons context pending idx source-db producer))))))))
+              (match-range-comparisons context pending idx source-db
+                                       producer))))))))
 
 (defn- indexed-range-fanout
   [source attr [[lower-kind lower] [upper-kind upper]]]

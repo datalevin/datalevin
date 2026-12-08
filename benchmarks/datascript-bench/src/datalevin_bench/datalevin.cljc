@@ -74,14 +74,22 @@
                         :name  "Ivan"}]))))
 
 
-(def db100k-1  (d/db-with (d/empty-db nil schema in-memory-opts) core/people20k))
-(def db100k-2  (d/db-with (d/empty-db nil schema in-memory-opts) core/people20k))
-(def db100k-2s (d/db-with (d/empty-db nil schema in-memory-opts) core/people20k))
-(def db100k-3  (d/db-with (d/empty-db nil schema in-memory-opts) core/people20k))
-(def db100k-4  (d/db-with (d/empty-db nil schema in-memory-opts) core/people20k))
-(def db100k-5  (d/db-with (d/empty-db nil schema in-memory-opts) core/people20k))
-(def db100k-p1 (d/db-with (d/empty-db nil schema in-memory-opts) core/people20k))
-(def db100k-p2 (d/db-with (d/empty-db nil schema in-memory-opts) core/people20k))
+(def db100k-1  (d/db-with (d/empty-db nil schema in-memory-opts)
+                          core/people20k))
+(def db100k-2  (d/db-with (d/empty-db nil schema in-memory-opts)
+                          core/people20k))
+(def db100k-2s (d/db-with (d/empty-db nil schema in-memory-opts)
+                          core/people20k))
+(def db100k-3  (d/db-with (d/empty-db nil schema in-memory-opts)
+                          core/people20k))
+(def db100k-4  (d/db-with (d/empty-db nil schema in-memory-opts)
+                          core/people20k))
+(def db100k-5  (d/db-with (d/empty-db nil schema in-memory-opts)
+                          core/people20k))
+(def db100k-p1 (d/db-with (d/empty-db nil schema in-memory-opts)
+                          core/people20k))
+(def db100k-p2 (d/db-with (d/empty-db nil schema in-memory-opts)
+                          core/people20k))
 
 (defn ^:export add-1 []
   (core/bench-10
@@ -117,8 +125,9 @@
 (defn ^:export init []
   (let [datoms (into []
                      (for [p     core/people20k
-                           :let  [id (#?(:clj Integer/parseInt :cljs js/parseInt)
-                                       (:db/id p))]
+                           :let  [id
+                                  (#?(:clj Integer/parseInt :cljs js/parseInt)
+                                    (:db/id p))]
                            [k v] p
                            :when (not= k :db/id)]
                        (d/datom id k v)))]

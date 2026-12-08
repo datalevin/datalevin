@@ -90,7 +90,8 @@
           lower-bound?     (= (= :asc direction) lhs-key?)
           operators        (if lower-bound? {'> true '>= false}
                                             {'< true '<= false})]
-      (when (and (instance? Variable key-term) (= order-var (:symbol key-term)))
+      (when (and (instance? Variable key-term)
+                 (= order-var (:symbol key-term)))
         (when-some [strict? (get operators (get-in pred [:fn :symbol]))]
           (when-let [start (input-reader indexes bound)]
             {:start start :strict? strict?}))))))
@@ -103,15 +104,18 @@
     ;; All ordering columns must refer to ordinary projected values.
     (when (and (every? vars (take-nth 2 qorder))
                (every? #(or (instance? Variable %) (dp/pull? %)) elements))
-      (let [projection (mapv #(columns (:symbol (if (dp/pull? %) (:variable %) %)))
-                             elements)
+      (let [projection (mapv
+                         #(columns (:symbol (if (dp/pull? %) (:variable %) %)))
+                         elements)
             pulls      (into []
                              (keep-indexed
                                (fn [idx element]
                                  (when (dp/pull? element)
                                    {:index   idx
-                                    :source  (input-reader indexes (:source element))
-                                    :pattern (input-reader indexes (:pattern element))})))
+                                    :source  (input-reader
+                                               indexes (:source element))
+                                    :pattern (input-reader
+                                               indexes (:pattern element))})))
                              elements)]
         (when (and (every? some? projection)
                    (every? #(and (:source %) (:pattern %)) pulls))
@@ -123,7 +127,9 @@
     (when (and (symbol? order-var)
                (instance? FindRel qfind)
                (or (symbol? qlimit) (pos-int? qlimit))
-               (nil? qwith) (empty? qhaving) (nil? qreturn-map))
+               (nil? qwith)
+               (empty? qhaving)
+               (nil? qreturn-map))
       (when-let [indexes (range-input-indexes qin)]
         (when-let [{:keys [anchor fields predicate]}
                    (range-clauses qwhere indexes order-var)]
@@ -197,7 +203,8 @@
   (let [cache (AtomicReference.)]
     (fn [schema]
       (let [^MapEntry cached (.get cache)]
-        (if (and cached (identical? schema (.key cached)))
+        (if (and cached
+                 (identical? schema (.key cached)))
           (.val cached)
           (let [props (get schema attr)
                 layout
@@ -215,11 +222,11 @@
 
 (defn- select-key-page
   [database path demand accepts? start-value strict?]
-  (let [limit (long (:limit demand))
+  (let [limit    (long (:limit demand))
         ;; A unique key contributes at most one excluded boundary for > or <.
-        work (assoc (access/access-work (min 1024 limit))
-                    :max-candidates (+ limit (if strict? 1 0)))
-        cursor (access/open-access path demand work database)
+        work     (assoc (access/access-work (min 1024 limit))
+                        :max-candidates (+ limit (if strict? 1 0)))
+        cursor   (access/open-access path demand work database)
         selected (FastList.)]
     (try
       (loop []
@@ -227,7 +234,8 @@
         (let [{:keys [tuples exhausted?]} (access/next-batch cursor)]
           (doseq [^objects tuple tuples
                   :while (< (.size selected) limit)]
-            (when (accepts? (datom/compare-with-type (aget tuple 1) start-value))
+            (when (accepts? (datom/compare-with-type (aget tuple 1)
+                                                     start-value))
               (.add selected (object-array [(aget tuple 0) (aget tuple 1)
                                             (.size selected)]))))
           (if (or exhausted? (>= (.size selected) limit))
@@ -266,7 +274,8 @@
         (try
           (loop [rows #{}]
             (timeout/assert-time-left)
-            (let [{:keys [tuples frontier exhausted?]} (access/next-batch cursor)
+            (let [{:keys [tuples frontier exhausted?]} (access/next-batch
+                                                         cursor)
                   rows
                   (reduce
                     (fn [rows ^objects tuple]
@@ -279,10 +288,12 @@
                   (when (or exhausted? (<= window-end (count rows)))
                     (order rows (:limit demand) (:offset demand)))]
               (if (or exhausted?
-                      (and selected (<= window-end (count rows))
+                      (and selected
+                           (<= window-end (count rows))
                            (access/frontier-satisfies?
                              path demand frontier
-                             {:primary-value (nth (peek selected) primary-index)})))
+                             {:primary-value (nth (peek selected)
+                                                  primary-index)})))
                 selected
                 (recur rows))))
           (finally (access/close-cursor cursor)))))))
@@ -318,7 +329,8 @@
 
 (defn- encoded-range-db
   [inputs]
-  (when (and (nil? timeout/*deadline*) (not qplan/*explain*))
+  (when (and (nil? timeout/*deadline*)
+             (not qplan/*explain*))
     (when-let [^DB database (range-db inputs)]
       (let [store (.-store database)]
         (when (instance? Store store)
@@ -327,10 +339,12 @@
           database)))))
 
 (defn- prepare-range-reader
-  [parsed-q {:keys [attr direction start strict? projection pulls fields]} encoded?]
+  [parsed-q {:keys [attr direction start strict? projection pulls fields]}
+   encoded?]
   (let [get-db        (if encoded? encoded-range-db range-db)
         get-layout    (layout-reader attr fields projection encoded?)
-        check-offset? (and (seq fields) (symbol? (:qoffset parsed-q)))
+        check-offset? (and (seq fields)
+                           (symbol? (:qoffset parsed-q)))
         path-template (ave/ordered-path nil attr direction nil)
         ordering      (:qorder parsed-q)
         accepts?      (if (= :asc direction)
@@ -347,7 +361,8 @@
         read-page
         (if (seq pulls)
           (fn [database layout path demand start-value inputs]
-            (let [rows (read-page database layout path demand start-value inputs)]
+            (let [rows (read-page database layout path demand start-value
+                                  inputs)]
               (if (identical? unsupported rows)
                 rows
                 (materialize pulls inputs rows))))
@@ -362,7 +377,8 @@
                                  (:qlimit resolved-q))
                         path   (assoc-in path-template [:options :start-value]
                                          start-value)]
-                    (read-page database layout path demand start-value inputs))))))
+                    (read-page database layout path demand start-value
+                               inputs))))))
           unsupported))))
 
 (defn prepared-executor
@@ -378,7 +394,9 @@
   "Prepare direct transport encoding for ordered field projections. The
   reader returns a ReadResult or `unsupported` for general execution."
   [parsed-q]
-  (when (and (nil? (:qtimeout parsed-q)) (not (pos-int? (:qoffset parsed-q))))
+  (when (and (nil? (:qtimeout parsed-q))
+             (not (pos-int? (:qoffset parsed-q))))
     (when-let [shape (range-shape parsed-q)]
-      (when (and (seq (:fields shape)) (empty? (:pulls shape)))
+      (when (and (seq (:fields shape))
+                 (empty? (:pulls shape)))
         (prepare-range-reader parsed-q shape true)))))

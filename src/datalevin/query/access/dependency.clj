@@ -11,8 +11,10 @@
   "Typed dependency scheduling for complete access and local operator plans.
   This planner consumes declared schemas, never rows, estimates or cursors.
   Its caller owns validation, canonical choice order and workspace admission."
-  (:require [clojure.set :as set])
-  (:import [clojure.lang BigInt]))
+  (:require
+   [clojure.set :as set])
+  (:import
+   [clojure.lang BigInt]))
 
 (defn supplies?
   "Whether every value declared by from is admitted by to. Complete logical
@@ -31,12 +33,14 @@
   (reduce
     (fn [known column]
       (when known
-        (let [variable (:variable column) before (get known variable)]
+        (let [variable (:variable column)
+              before   (get known variable)]
           (when (or (nil? before) (= (:type before) (:type column))
                     (= :data (:type before)) (= :data (:type column)))
             (assoc known variable
                    (assoc column
-                          :type (if (and before (= :data (:type column)))
+                          :type (if (and before
+                                         (= :data (:type column)))
                                   (:type before)
                                   (:type column))
                           :nullable? (and (:nullable? column)
@@ -83,7 +87,9 @@
                       (map (juxt :variable identity))
                       inputs)
                 #{} #{} 0 nil)]
-    (loop [stack [initial] failed #{} visited 1]
+    (loop [stack   [initial]
+           failed  #{}
+           visited 1]
       (check!)
       (if-let [{:keys [known done used index] :as frame} (peek stack)]
         (cond

@@ -14,7 +14,7 @@
    [clojure.set :as set]
    [datalevin.constants :as c]
    [datalevin.db :as db]
-   [datalevin.inline :refer [assoc]]
+   [datalevin.inline :as inl :refer [assoc]]
    [datalevin.join :as j]
    [datalevin.pipe :as p]
    [datalevin.query.access :as qaccess]
@@ -91,7 +91,8 @@
 
 (defprotocol IControlledStep
   (-execute-controlled [step db source policy]
-    "Execute with explicit admission/decoding callbacks; never sample or cache."))
+    "Execute with explicit admission/decoding callbacks; never sample or
+  cache."))
 
 (defprotocol ITerminalDistinctSink
   (-add-distinct-batch! [sink tuples]
@@ -137,7 +138,8 @@
   (cols/cols->attrs cols))
 
 (defn find-index
-  "Return the first column matching an attribute or variable, including aliases."
+  "Return the first column matching an attribute or variable, including
+  aliases."
   [a-or-v cols]
   (cols/find-index a-or-v cols))
 
@@ -244,7 +246,8 @@
   (-execute-pipe [_ db _ sink]
     (scan/init-execute-pipe
       db sink attr pred val range vars know-e? result
-      (and *explain* *intermediate-counts?*)))
+      (and *explain*
+           *intermediate-counts?*)))
 
   (-sample [this db _]
     (if know-e?
@@ -255,7 +258,8 @@
     (str "Initialize " vars " " (cond
                                   know-e? "by a known entity id."
                                   (:value-scan-keys this)
-                                  (str "by filtering distinct values of " attr " before reading postings.")
+                                  (str "by filtering distinct values of " attr
+                                       " before reading postings.")
 
                                   (nil? val)
                                   (if range
@@ -276,7 +280,8 @@
               (some #(get (second (first attrs-v)) %) [:pred :fidx]))
       ((:unsupported! policy)))
     ((:check! policy))
-    (let [[attr options] (first attrs-v) out (FastList.)]
+    (let [[attr options] (first attrs-v)
+          out            (FastList.)]
       (db/-lookup-tuples-controlled
         db out attr entities (not (:skip? options)) policy)
       out))
@@ -306,7 +311,9 @@
 
   IControlledStep
   (-execute-controlled [_ db values policy]
-    (when-not (and (= :val-eq type) (= 0 index) (nil? fidx))
+    (when-not (and (= :val-eq type)
+                   (= 0 index)
+                   (nil? fidx))
       ((:unsupported! policy)))
     ((:check! policy))
     (let [out (FastList.)]
@@ -334,12 +341,14 @@
   IStep
   (-type [_] :project-distinct)
   (-execute [_ _ input]
-    (:tuples (r/project-distinct (r/relation! (cols->attrs in-cols) input) variables)))
+    (:tuples (r/project-distinct (r/relation! (cols->attrs in-cols) input)
+                                 variables)))
   (-execute-pipe [this db source sink]
     (let [rows (FastList.)]
       (p/drain-to source rows)
       (p/add-batch sink (-execute this db rows))))
-  (-explain [_ _] (str "Project distinct " variables " before indexed lookup.")))
+  (-explain [_ _] (str "Project distinct " variables
+                       " before indexed lookup.")))
 
 (defrecord IdentityStep [in out cols strata seen-or-joins]
 
@@ -369,7 +378,8 @@
 
 (defn hash-join-execute-into
   ([db in-cols tgt-steps tuples sink]
-   (hash-join/hash-join-execute-into db in-cols tgt-steps tuples sink execute-steps))
+   (hash-join/hash-join-execute-into db in-cols tgt-steps tuples sink
+                                     execute-steps))
   ([in-cols tgt-rel tuples sink]
    (hash-join/hash-join-execute-into in-cols tgt-rel tuples sink)))
 
@@ -383,13 +393,20 @@
   (hash-join/reusable-sip-bitmap step *sip-domains* *explain*))
 
 (defn projected-init-key
-  "Return the value variable of a native [entity value] scan with no residual predicate."
+  "Return the value variable of a native [entity value] scan with no residual
+  predicate."
   [init]
-  (when (and (instance? InitStep init) (not (:know-e? init))
-             (nil? (:val init)) (nil? (:pred init)) (nil? (:result init))
+  (when (and (instance? InitStep init)
+             (not (:know-e? init))
+             (nil? (:val init))
+             (nil? (:pred init))
+             (nil? (:result init))
              (pos? (long (or (:mcount init) 0))))
     (let [[entity key :as vars] (:vars init)]
-      (when (and (= 2 (count vars)) (symbol? entity) (symbol? key) (not= entity key)
+      (when (and (= 2 (count vars))
+                 (symbol? entity)
+                 (symbol? key)
+                 (not= entity key)
                  (= (:cols init) [entity #{(:attr init) key}]))
         key))))
 
@@ -401,16 +418,21 @@
 (defn- multi-key-probe-index [in-cols target-cols key]
   (let [input-vars (cols->attrs in-cols)]
     (when-let [index (get input-vars key)]
-      (loop [cols (seq target-cols) first-match nil]
+      (loop [cols        (seq target-cols)
+             first-match nil]
         (when cols
           (let [match (get input-vars (cols/column-var (first cols)))]
-            (if (and match first-match (not= match first-match))
+            (if (and match
+                     first-match
+                     (not= match first-match))
               index
               (recur (next cols) (or first-match match)))))))))
 
 (defn- indexed-probe-attr? [database attr]
   (let [props (get (db/-schema database) attr)]
-    (and (not (:db/noindex props)) (#{:db.type/long :db.type/ref} (:db/valueType props)))))
+    (and (not (:db/noindex props))
+         (#{:db.type/long :db.type/ref}
+           (:db/valueType props)))))
 
 (defn batched-hash-target
   "Choose an indexed initialization for an already selected hash join."
@@ -424,13 +446,17 @@
                  (< 1 (count in-cols)))
         (let [init (first tgt-steps)]
           (when-let [key (probe-init-key init)]
-            (let [attr (:attr init) target-cols (:cols (peek tgt-steps))]
+            (let [attr        (:attr init)
+                  target-cols (:cols (peek tgt-steps))]
               (when (and (< 1 (count target-cols))
-                         (every? #(and (instance? MergeScanStep %) (nil? (:result %)))
+                         (every? #(and (instance? MergeScanStep %)
+                                       (nil? (:result %)))
                                  (next tgt-steps))
                          (indexed-probe-attr? database attr))
-                (when-some [index (multi-key-probe-index in-cols target-cols key)]
-                  {:attr attr :index index :initial-rows (:mcount init)})))))))))
+                (when-some [index (multi-key-probe-index in-cols target-cols
+                                                         key)]
+                  {:attr attr :index index
+                   :initial-rows (:mcount init)})))))))))
 
 (defn batched-hash-join-execute-into
   "Restrict only the target initialization, then run the original projection
@@ -520,7 +546,8 @@
          (cond
            (:sip-domain-id this) " with reusable-domain SIP"
            (:sip-lookup (first tgt-steps)) " with SIP (costed reverse postings)"
-           (:posting-target this) (str " with costed postings on " (:attr (:posting-target this)))
+           (:posting-target this) (str " with costed postings on "
+                                       (:attr (:posting-target this)))
            (hash-join/late-sip? link (long in-size) (long tgt-size)) " with SIP"
            :else nil)
          ".")))
@@ -535,13 +562,15 @@
       (semi-join/scan-semi-join-execute-into
         db join-steps (first (:key-indices this)) target
         (when src (p/list-tuple-pipe src)) (FastList.) step-execute-pipe)
-      (index-semi-join-execute db (or (:key-indices this) (range (count in-cols)))
+      (index-semi-join-execute db (or (:key-indices this)
+                                      (range (count in-cols)))
                               join-steps src)))
 
   (-execute-pipe [this db src sink]
     (if-let [target (:scan-key-index this)]
       (semi-join/scan-semi-join-execute-into
-        db join-steps (first (:key-indices this)) target src sink step-execute-pipe)
+        db join-steps (first (:key-indices this)) target src sink
+        step-execute-pipe)
       (let [input (FastList.)]
         (when src (p/drain-to src input))
         (index-semi-join-execute-into
@@ -560,7 +589,8 @@
   (-type [_] :or-join)
 
   (-execute [this db tuples]
-    (if-let [capture (hash-join/reusable-domain-capture *sip-domains* (:sip-domain-id this))]
+    (if-let [capture (hash-join/reusable-domain-capture *sip-domains*
+                                                        (:sip-domain-id this))]
       (try
         (qresolve/or-join-execute-link
           db sources rules tuples clause bound-var bound-idx free-vars
@@ -572,7 +602,8 @@
 
   (-execute-pipe [this db src sink]
     (let [input   (FastList.)
-          capture (hash-join/reusable-domain-capture *sip-domains* (:sip-domain-id this))]
+          capture (hash-join/reusable-domain-capture *sip-domains*
+                                                     (:sip-domain-id this))]
       (when src
         (loop []
           (when-let [tuple (p/produce src)]
@@ -612,16 +643,20 @@
           (recur)))))
   (-explain [_ _] (str "Filter by " (first clause) ".")))
 
-(defrecord ReferenceMembershipStep [steps access in out cols strata seen-or-joins]
+(defrecord ReferenceMembershipStep [steps access in out cols strata
+                                    seen-or-joins]
   IStep
   (-type [_] :reference-membership)
   (-execute [_ db source]
-    (if (and source (pos? (.size ^List source)))
+    (if (and source
+             (pos? (.size ^List source)))
       (let [[[f & args]] (:clause (second steps))]
         (or (scan/reference-membership
               db source access
-              #(qresolve/-call-fn {} (r/relation! (cols->attrs cols) nil) f args))
-            (reduce (fn [tuples step] (step-execute step db tuples)) source steps)))
+              #(qresolve/-call-fn {} (r/relation! (cols->attrs cols) nil) f
+                                  args))
+            (reduce (fn [tuples step] (step-execute step db tuples)) source
+                    steps)))
       (FastList.)))
   (-execute-pipe [this db source sink]
     (let [input (FastList.)]
@@ -636,7 +671,8 @@
   (-type [_] :not-join)
 
   (-execute [_ _ tuples]
-    (if (and tuples (pos? (.size ^List tuples)))
+    (if (and tuples
+             (pos? (.size ^List tuples)))
       (let [context {:sources sources
                      :rules   rules
                      :rels    [(r/relation! (cols->attrs cols) tuples)]}
@@ -677,24 +713,29 @@
   []
   (pipeline/shutdown-pipe-thread-pool!))
 
-;; The sibling test project uses these to check the executor lifecycle and capacity.
+;; The sibling test project uses these to check the executor lifecycle and
+;; capacity.
 #_{:clj-kondo/ignore [:unused-private-var]}
 (def ^:private get-pipe-thread-pool pipeline/get-pipe-thread-pool)
 #_{:clj-kondo/ignore [:unused-private-var]}
-(def ^:private partition-participant-capacity partition/partition-participant-capacity)
+(def ^:private partition-participant-capacity
+  partition/partition-participant-capacity)
 #_{:clj-kondo/ignore [:unused-private-var]}
-(def ^:private partition-participant-count partition/partition-participant-count)
+(def ^:private partition-participant-count
+  partition/partition-participant-count)
 
 (defn- save-intermediates
   [context steps sinks tuples]
   (pipeline/save-intermediates
-    (when (and *explain* *intermediate-counts?*) (:intermediates context))
+    (when (and *explain*
+               *intermediate-counts?*) (:intermediates context))
     steps sinks tuples))
 
 (defn- run-pipeline-into
   [db steps n sink]
   (pipeline/execute-into
-    db steps n sink (and *explain* *intermediate-counts?*) step-execute-pipe))
+    db steps n sink (and *explain*
+                         *intermediate-counts?*) step-execute-pipe))
 
 (defn- executable-steps
   [steps]
@@ -702,7 +743,8 @@
 
 (defn- local-minimum-finisher
   [db variables attrs step]
-  (when (and (seq variables) (every? #(contains? attrs %) variables))
+  (when (and (seq variables)
+             (every? #(contains? attrs %) variables))
     (let [indices (int-array (map attrs variables))]
       (fn [tuples counts]
         (let [sink (MinimumTuples. indices)]
@@ -716,12 +758,15 @@
           db steps -type step-execute
           (fn [span source]
             (pipeline/execute-span
-              db span source (and *explain* *intermediate-counts?*)
+              db span source (and *explain*
+                                  *intermediate-counts?*)
               step-execute step-execute-pipe))
           *explain* first-segment
-          (local-minimum-finisher db (:local-minimum-vars context) attrs (peek steps)))]
+          (local-minimum-finisher db (:local-minimum-vars context) attrs
+                                  (peek steps)))]
     (pipeline/save-intermediate-counts
-      (when (and *explain* *intermediate-counts?*) (:intermediates context))
+      (when (and *explain*
+                 *intermediate-counts?*) (:intermediates context))
       steps counts)
     (r/relation! attrs tuples)))
 
@@ -775,9 +820,11 @@
                       (r/relation! attrs tuples))
                   2 (let [src    (step-execute (first steps) db nil)
                           tuples (step-execute (peek steps) db src)]
-                      (save-intermediates context steps (object-array [src]) tuples)
+                      (save-intermediates context steps (object-array [src])
+                                          tuples)
                       (r/relation! attrs tuples))
-                  (if-let [segment (partition/first-plan-segment context db steps -type)]
+                  (if-let [segment (partition/first-plan-segment
+                                     context db steps -type)]
                     (segmented-execution context db attrs steps segment)
                     (pipelining context db attrs steps n)))]
       (if key (r/with-unique-key rel key) rel))))
@@ -795,11 +842,14 @@
            n     (count steps)]
        (when (zero? n)
          (raise "Cannot execute an empty query plan" {}))
-       (when-not (and (< 2 n) (partition/partition-plan? context db steps -type))
+       (when-not (and (< 2 n)
+                      (partition/partition-plan? context db steps
+                                                 -type))
          (if-let [key (when (and terminal-symbols
                                  (= (count terminal-symbols)
                                     (count (distinct terminal-symbols)))
-                                 (satisfies? ITerminalDistinctSink sink))
+                                 (inl/implements-protocol? ITerminalDistinctSink
+                                                           sink))
                         (when-let [key (entity-scan-key db steps)]
                           (when (every? (set terminal-symbols) key) key)))]
            (let [relation (r/project-distinct
@@ -820,7 +870,8 @@
              (let [src (or (step-execute (first steps) db nil) (FastList.))]
                (if-some [{:keys [relation] :as composition}
                          (when (and terminal-symbols
-                                    (satisfies? ITerminalDistinctSink sink)
+                                    (inl/implements-protocol? ITerminalDistinctSink
+                                                              sink)
                                     *terminal-eav-composition?*)
                            (terminal/eav-composition
                              db steps src terminal-symbols -type))]
@@ -847,20 +898,24 @@
   ([db steps estimates]
    (let [steps (executable-steps steps)
          n     (count steps)]
-     (if-let [choice (when (and estimates (not (pipeline/writing? db)))
+     (if-let [choice (when (and estimates
+                                (not (pipeline/writing? db)))
                        (count-optimizer/choose-plan db steps estimates -type))]
        (plan-count/execute db choice execute-steps step-execute-pipe)
        (if-let [{:keys [prefix] :as posting-plan}
                 (terminal/posting-count-plan db steps -type)]
          (pipeline/reduce-step-batches
            db prefix c/query-pipe-batch-size
-           (fn [total rows] (terminal/count-posting-batch db posting-plan total rows))
+           (fn [total rows] (terminal/count-posting-batch db posting-plan total
+                                                          rows))
            0 step-execute-pipe)
-         (if (and (< 1 n) (instance? HashJoinStep (peek steps))
+         (if (and (< 1 n)
+                  (instance? HashJoinStep (peek steps))
                   (not (pipeline/writing? db)))
            (let [total (volatile! 0)]
              (pipeline/execute-into
-               db steps n (hash-join/->HashJoinCountSink total) false step-execute-pipe)
+               db steps n (hash-join/->HashJoinCountSink total) false
+               step-execute-pipe)
              @total)
            (pipeline/count-steps db steps step-execute-pipe)))))))
 

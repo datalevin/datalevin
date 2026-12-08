@@ -25,7 +25,8 @@
 
 (defn call?
   [node]
-  (and (instance? Function node) (= 'q (get-in node [:fn :symbol]))))
+  (and (instance? Function node)
+       (= 'q (get-in node [:fn :symbol]))))
 
 (defn- require-shape!
   [valid?]
@@ -61,7 +62,10 @@
   [bindings elements]
   (let [n (count elements)]
     (require-shape! (= n (count bindings)))
-    (loop [i 0 group-keys 0 outputs [] exports #{}]
+    (loop [i          0
+           group-keys 0
+           outputs    []
+           exports    #{}]
       (if (= i n)
         (do (require-shape! (< 0 group-keys n))
             {:outputs outputs :exports exports})
@@ -84,7 +88,8 @@
       (let [formal (:variable binding)
             actual (nth args (inc (long i)))]
         (require-shape!
-          (and (instance? SrcVar formal) (sources (:symbol actual))))
+          (and (instance? SrcVar formal)
+               (sources (:symbol actual))))
         (assoc aliases (:symbol formal) actual)))
     {} inputs))
 
@@ -202,7 +207,8 @@
                    (some
                      (fn [{:keys [clause columns]}]
                        (let [[e _ v] (:terms clause)]
-                         (and (= e [:var outer]) (= :const (first v))
+                         (and (= e [:var outer])
+                              (= :const (first v))
                               (= (:type column) (:type (first columns))))))
                      (:patterns parent)))
           {:inner column

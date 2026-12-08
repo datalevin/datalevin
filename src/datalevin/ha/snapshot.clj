@@ -176,7 +176,9 @@
             (catch Exception rollback-e
               (log/error
                 rollback-e
-                "HA snapshot install restore failed to roll back displaced store"
+                (clojure.core/str
+                  "HA snapshot install restore failed to roll back "
+                  "displaced store")
                 {:env-dir       env-dir
                  :backup-dir    backup-dir
                  :displaced-dir displaced-dir}))))
@@ -199,7 +201,9 @@
     (u/file-exists env-dir)
     (do
       (log/warn
-        "Completing HA snapshot install recovery after backup was already restored"
+        (clojure.core/str
+          "Completing HA snapshot install recovery after backup was already "
+          "restored")
         {:env-dir    env-dir
          :backup-dir backup-dir
          :stage      stage})
@@ -379,7 +383,7 @@
   [x field-name]
   (when x
     (let [^Class cls (class x)
-          field (.getDeclaredField cls field-name)]
+          field      (.getDeclaredField cls field-name)]
       (.setAccessible field true)
       (.get field x))))
 

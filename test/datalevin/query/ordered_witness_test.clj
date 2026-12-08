@@ -1,9 +1,10 @@
 (ns datalevin.query.ordered-witness-test
-  (:require [clojure.test :refer [deftest is testing]]
-            [clojure.walk :as walk]
-            [datalevin.core :as d]
-            [datalevin.query :as query]
-            [datalevin.query.resolve.witness :as witness]))
+  (:require
+   [clojure.test :refer [deftest is testing]]
+   [clojure.walk :as walk]
+   [datalevin.core :as d]
+   [datalevin.query :as query]
+   [datalevin.query.resolve.witness :as witness]))
 
 (def ^:private comparison-query
   '[:find ?part ?market ?limit ?label
@@ -35,23 +36,31 @@
       (binding [query/*cache?* false]
         (doseq [[comparison candidate?]
                 [['(< ?price ?limit) (fn [threshold market]
-                                       (<= (double threshold) (if (= 201 market) 2.0 1.0)))]
+                                       (<= (double threshold)
+                                           (if (= 201 market) 2.0 1.0)))]
                  ['(> ?limit ?price) (fn [threshold market]
-                                       (<= (double threshold) (if (= 201 market) 2.0 1.0)))]
+                                       (<= (double threshold)
+                                           (if (= 201 market) 2.0 1.0)))]
                  ['(>= ?price ?limit) (fn [threshold market]
-                                        (> (double threshold) (if (= 201 market) 7.0 1.0)))]]]
-          (let [q (walk/postwalk-replace {'(< ?price ?limit) comparison} comparison-query)
+                                        (> (double threshold)
+                                           (if (= 201 market) 7.0 1.0)))]]]
+          (let [q        (walk/postwalk-replace {'(< ?price ?limit) comparison}
+                                                comparison-query)
                 expected (into #{} (filter (fn [[part market threshold]]
-                                             (or (= 101 part) (candidate? threshold market)))) inputs)
-                explain (d/explain {:run? true} q @conn inputs)
-                plan (first (:existence-witness-plans explain))]
+                                             (or (= 101 part)
+                                                 (candidate?
+                                                   threshold market)))) inputs)
+                explain  (d/explain {:run? true} q @conn inputs)
+                plan     (first (:existence-witness-plans explain))]
             (is (= expected (:result explain)
                    (binding [witness/*enabled?* false] (d/q q @conn inputs))))
-            (is (= {:strategy :grouped-extremum :groups 3 :witnesses 4 :extrema 2}
-                   (select-keys plan [:strategy :groups :witnesses :extrema])))))
+            (is (= {:strategy :grouped-extremum :groups 3 :witnesses 4
+                    :extrema 2}
+                   (select-keys plan [:strategy :groups :witnesses
+                                      :extrema])))))
         (testing "a threshold used as a pattern binding is not removable"
-          (let [q (update comparison-query (dec (count comparison-query))
-                          #(concat % '[[?offer :offer/price ?limit]]))
+          (let [q       (update comparison-query (dec (count comparison-query))
+                                #(concat % '[[?offer :offer/price ?limit]]))
                 explain (d/explain {:run? true} q @conn inputs)]
             (is (= (set inputs) (:result explain)))
             (is (empty? (:existence-witness-plans explain)))))))))

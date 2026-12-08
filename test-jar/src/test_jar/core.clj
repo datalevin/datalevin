@@ -1,5 +1,6 @@
 (ns test-jar.core
-  (:require [datalevin.core :as d])
+  (:require
+   [datalevin.core :as d])
   (:gen-class))
 
 (defn run [opts]
@@ -10,7 +11,8 @@
                 :weight {:db/valueType :db.type/bigdec}}
         conn   (d/get-conn "/tmp/datalevin/mydb" schema)]
     (d/transact! conn
-                 [{:name   "Frege", :db/id -1, :nation "France", :aka ["foo" "fred"]
+                 [{:name   "Frege", :db/id -1, :nation "France",
+                   :aka ["foo" "fred"]
                    :height 1.73
                    :weight 12M}
                   {:name   "Peirce", :db/id -2, :nation "france"

@@ -9,14 +9,16 @@
 
 (defn- positive-long!
   [label value]
-  (when-not (and (integer? value) (pos? (long value)))
+  (when-not (and (integer? value)
+                 (pos? (long value)))
     (throw (ex-info (str label " must be a positive integer")
                     {:option label :value value})))
   (long value))
 
 (defn- non-negative-long!
   [label value]
-  (when-not (and (integer? value) (not (neg? (long value))))
+  (when-not (and (integer? value)
+                 (not (neg? (long value))))
     (throw (ex-info (str label " must be a non-negative integer")
                     {:option label :value value})))
   (long value))
@@ -64,7 +66,7 @@
     (when (zero? n)
       (throw (ex-info "Cannot summarize an empty latency sample" {})))
     (let [sorted (aclone values)
-          sum    (loop [i 0
+          sum    (loop [i     0
                         total 0.0]
                    (if (< i n)
                      (recur (inc i) (+ total (double (aget values i))))
@@ -168,7 +170,8 @@
                                       (if (instance? Throwable payload)
                                         (.compareAndSet first-error nil payload)
                                         (let [completed
-                                              (.addAndGet completed-writes writes)]
+                                              (.addAndGet completed-writes
+                                                          writes)]
                                           (print-progress! next-report
                                                            report-every
                                                            completed
@@ -177,13 +180,16 @@
                                         (.compareAndSet first-error nil t))
                                       (finally
                                         (.countDown remaining)
-                                        (when (and permits submitted?)
+                                        (when (and permits
+                                                   submitted?)
                                           (.release ^Semaphore permits)))))
                                   (.compareAndSet
                                     first-error
                                     nil
                                     (ex-info
-                                      "Completion callback invoked more than once"
+                                      (clojure.core/str
+                                        "Completion callback invoked more "
+                                        "than once")
                                       {:request-index idx}))))
         fail-request!         (fn [^long idx
                                   ^long writes
@@ -206,7 +212,8 @@
                                                (System/nanoTime))
                                              error)
                                   (try
-                                    (let [txs          (build-batch writes add-fn)
+                                    (let [txs          (build-batch
+                                                         writes add-fn)
                                           submitted-at (System/nanoTime)
                                           callback     #(complete! idx
                                                                    writes
@@ -227,10 +234,10 @@
                                 (loop []
                                   (let [idx (.getAndIncrement next-request)]
                                     (when (< idx request-count)
-                                      (let [offset       (* idx batch-size)
-                                            writes       (min batch-size
-                                                              (- total-writes
-                                                                 offset))]
+                                      (let [offset (* idx batch-size)
+                                            writes (min batch-size
+                                                        (- total-writes
+                                                           offset))]
                                         (if-let [error (.get first-error)]
                                           (complete! idx writes
                                                      nil error)
@@ -241,21 +248,26 @@
                                                     completion-timeout-ms
                                                     TimeUnit/MILLISECONDS)
                                                 (try
-                                                  (submit-request! idx writes true)
+                                                  (submit-request!
+                                                    idx writes true)
                                                   (catch Throwable t
                                                     (fail-request! idx writes
                                                                    true t)))
                                                 (fail-request!
                                                   idx writes false
                                                   (ex-info
-                                                    "Timed out waiting for an async benchmark permit"
+                                                    (clojure.core/str
+                                                      "Timed out waiting "
+                                                      "for an async "
+                                                      "benchmark permit")
                                                     {:in-flight in-flight
                                                      :timeout-ms
                                                      completion-timeout-ms
                                                      :completed-writes
                                                      (.get completed-writes)})))
                                               (catch Throwable t
-                                                (fail-request! idx writes false t)))
+                                                (fail-request! idx writes false
+                                                               t)))
                                             (submit-request! idx writes false)))
                                       (recur))))))]
     (if (= threads 1)
@@ -289,10 +301,10 @@
     (when-let [error (.get first-error)]
       (throw (ex-info "Benchmark write failed" {:type :benchmark/write-failed}
                       ^Throwable error)))
-    (let [end-time       (.get last-completion)
-          elapsed-ns    (max 1 (- end-time start-time))
-          elapsed-sec   (/ (double elapsed-ns) 1000000000.0)
-          written       (.get completed-writes)]
+    (let [end-time    (.get last-completion)
+          elapsed-ns  (max 1 (- end-time start-time))
+          elapsed-sec (/ (double elapsed-ns) 1000000000.0)
+          written     (.get completed-writes)]
       (when-not (= total-writes written)
         (throw (ex-info "Benchmark completed an unexpected number of writes"
                         {:expected total-writes :actual written})))
@@ -304,7 +316,11 @@
        :completion-latency     (latency-summary completion-latencies)})))
 
 (def csv-header
-  "Phase,Writes,Requests,Time (seconds),Throughput (writes/second),Call Mean (milliseconds),Completion Mean (milliseconds),Completion P50 (milliseconds),Completion P95 (milliseconds),Completion P99 (milliseconds)")
+  (clojure.core/str
+    "Phase,Writes,Requests,Time (seconds),Throughput (writes/second),Call M"
+    "ean (milliseconds),Completion Mean (milliseconds),Completion P50 "
+    "(milliseconds),Completion P95 (milliseconds),Completion P99 "
+    "(milliseconds)"))
 
 (defn result->csv-row
   [phase {:keys [writes requests elapsed-seconds throughput-writes-sec

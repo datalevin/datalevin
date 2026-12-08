@@ -20,7 +20,8 @@
    [datalevin.query.shape :as shape]
    [datalevin.query.optimizer.early-witness :as early-witness]
    [datalevin.query.plan :as qplan :refer [find-index]])
-  (:import [datalevin.storage Store]))
+  (:import
+   [datalevin.storage Store]))
 
 (defn required-plan-vars
   [{:keys [parsed-q rels late-clauses optimizable-not-joins graph]} src]
@@ -128,7 +129,8 @@
               (let [src        (shape/clause-source clause '$)
                     vars       (shape/not-join-vars clause)
                     components (get plan' src)]
-                (if (and (seq vars) (seq components))
+                (if (and (seq vars)
+                         (seq components))
                   (let [idxs (keep-indexed
                                (fn [i comp]
                                  (when (component-binds-vars? comp vars)
@@ -172,7 +174,8 @@
 (defn- filtered-link-steps?
   [steps]
   ;; A link, an optional merge, and at least one scalar predicate.
-  (when (and (< 1 (count steps)) (= :link (qplan/step-type (first steps)))
+  (when (and (< 1 (count steps))
+             (= :link (qplan/step-type (first steps)))
              (= :tuple-predicate (qplan/step-type (peek steps))))
     (let [offset (if (= :merge (qplan/step-type (nth steps 1))) 2 1)]
       (every? #(= :tuple-predicate (qplan/step-type %)) (drop offset steps)))))
@@ -184,7 +187,8 @@
         previous (when (< 1 (count plans))
                    (nth plans (- (count plans) 2)))
         input    (peek (:steps previous))]
-    (if (and input (filtered-link-steps? steps)
+    (if (and input
+             (filtered-link-steps? steps)
              (> (long (:size tail)) (long (:size previous))))
       (let [cols  (:cols input)
             added (set/difference (shape/collect-vars (:cols (peek steps)))
@@ -201,7 +205,8 @@
 
 (defn- plan-filtered-semi-joins
   "Collapse a terminal indexed witness join after its scalar filters have been
-  placed. Keep every column needed by projection, :with, inputs or late clauses."
+  placed. Keep every column needed by projection, :with, inputs or late
+  clauses."
   [{:keys [plan sources] :as context}]
   (if plan
     (assoc context :plan
@@ -244,7 +249,9 @@
                    (= (:index test-step) (dec (count (:cols projection))))
                    (not-any? :result [projection test-step])
                    (= 1 (count (:attrs-v test-step)))
-                   (:constant-pred? opts) (:skip? opts) (nil? (:fidx opts))
+                   (:constant-pred? opts)
+                   (:skip? opts)
+                   (nil? (:fidx opts))
                    (string? value)
                    (= 3 (count call))
                    (#{'< '<= '> '>=} f)
@@ -275,8 +282,10 @@
               (let [key  (b/indexable
                            nil (:db/aid target) value :db.type/string c/g0)
                     aids (mapv :db/aid props)]
-                (when (and (apply < aids) (not (b/giant? key))
-                           ;; Price one posting scan against per-candidate lookups.
+                (when (and (apply < aids)
+                           (not (b/giant? key))
+                           ;; Price one posting scan against per-candidate
+                           ;; lookups.
                            (< (long (i/av-size store attr value))
                               (long (:size previous))))
                   (qplan/->ReferenceMembershipStep
@@ -293,7 +302,8 @@
 
 (defn- plan-reference-membership
   [{:keys [plan sources] :as context}]
-  (if (and *reference-membership?* (seq plan))
+  (if (and *reference-membership?*
+           (seq plan))
     (assoc context :plan
            (reduce-kv
              (fn [out src components]
@@ -311,7 +321,8 @@
                              (fn [stages stage]
                                (if-let [step (when-let [previous (peek stages)]
                                                (reference-membership-step
-                                                 store snapshot stage previous))]
+                                                 store snapshot stage
+                                                 previous))]
                                  (let [previous (peek stages)
                                        prefix   (vec (:steps previous))
                                        suffix   (next (:steps stage))]

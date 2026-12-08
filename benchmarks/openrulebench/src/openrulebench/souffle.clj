@@ -70,19 +70,24 @@ a(x, y) :- b1(x, z), b2(z, y).
 (defn- result-program
   [predicate binding bound]
   (case binding
-    :ff (format ".decl result(x: number, y: number)\n.output result\n\nresult(x, y) :- %s(x, y).\n"
-                predicate)
-    :bf (format ".decl result(y: number)\n.output result\n\nresult(y) :- %s(%d, y).\n"
-                predicate bound)
-    :fb (format ".decl result(x: number)\n.output result\n\nresult(x) :- %s(x, %d).\n"
-                predicate bound)))
+    :ff
+    (format (clojure.core/str
+              ".decl result(x: number, y: number)\n.output "
+              "result\n\nresult(x, y) :- %s(x, y).\n")
+            predicate)
+    :bf (format
+          ".decl result(y: number)\n.output result\n\nresult(y) :- %s(%d, y).\n"
+          predicate bound)
+    :fb (format
+          ".decl result(x: number)\n.output result\n\nresult(x) :- %s(x, %d).\n"
+          predicate bound)))
 
 (defn program-for-task
   [{:keys [family query binding bound-value]}]
-  (let [base (case family
-               :tc (str/replace tc-program ".output tc\n" "")
-               :sg (str/replace sg-program ".output sg\n" "")
-               :join1 join1-program)
+  (let [base      (case family
+                    :tc (str/replace tc-program ".output tc\n" "")
+                    :sg (str/replace sg-program ".output sg\n" "")
+                    :join1 join1-program)
         predicate (name (if (= family :join1) query family))]
     (str base "\n" (result-program predicate binding bound-value))))
 
@@ -106,8 +111,8 @@ a(x, y) :- b1(x, z), b2(z, y).
 (defn write-sg-files
   "Write Souffle data and program files for SG benchmark."
   [{:keys [par sib]} dir]
-  (let [par-file (str dir "/par.facts")
-        sib-file (str dir "/sib.facts")
+  (let [par-file  (str dir "/par.facts")
+        sib-file  (str dir "/sib.facts")
         prog-file (str dir "/sg.dl")]
     ;; Write par/sib facts (tab-separated)
     (with-open [w (io/writer par-file)]
@@ -217,7 +222,8 @@ int main(int argc, char** argv) {
   [executable]
   (some (fn [dir]
           (let [file (io/file dir executable)]
-            (when (and (.isFile file) (.canExecute file)) file)))
+            (when (and (.isFile file)
+                       (.canExecute file)) file)))
         (str/split (or (System/getenv "PATH") "")
                    (re-pattern (java.util.regex.Pattern/quote
                                  File/pathSeparator)))))
@@ -334,7 +340,8 @@ int main(int argc, char** argv) {
                       {:binary binary :exit exit :stdout out :stderr err})))
     (let [[count-str time-str]
           (str/split (str/trim out) #"\s+")]
-      (when-not (and count-str time-str)
+      (when-not (and count-str
+                     time-str)
         (throw (ex-info "Souffle query harness returned malformed output"
                         {:stdout out :stderr err})))
       {:result-count (parse-long count-str)
@@ -362,10 +369,10 @@ int main(int argc, char** argv) {
 
 (defn run-portable-benchmark
   [{:keys [family spec] :as task}]
-  (let [task-data (core/generate-task-data task)
-        dir       (str "/tmp/openrulebench-souffle-" (name family) "-"
-                       (UUID/randomUUID))
-        _         (io/make-parents (str dir "/dummy"))
+  (let [task-data  (core/generate-task-data task)
+        dir        (str "/tmp/openrulebench-souffle-" (name family) "-"
+                        (UUID/randomUUID))
+        _          (io/make-parents (str dir "/dummy"))
         _prog-file (write-portable-files task task-data dir)]
     (try
       (let [{:keys [binary]} (compiled-harness-for task)
@@ -388,13 +395,14 @@ int main(int argc, char** argv) {
 (defn run-tc-benchmark
   "Run TC benchmark on an OpenRuleBench instance. Returns result map."
   [instance-name]
-  (let [edges (data/generate-tc-instance (keyword instance-name))
-        dir (str "/tmp/openrulebench-souffle-tc-" (UUID/randomUUID))
-        _ (io/make-parents (str dir "/dummy"))
+  (let [edges     (data/generate-tc-instance (keyword instance-name))
+        dir       (str "/tmp/openrulebench-souffle-tc-" (UUID/randomUUID))
+        _         (io/make-parents (str dir "/dummy"))
         prog-file (write-tc-files edges dir)]
     (try
       (System/gc)
-      (let [[output-dir time-ms] (core/time-once (run-souffle prog-file dir))
+      (let [[output-dir time-ms]
+            (core/time-once (run-souffle prog-file dir))
             result-count (when output-dir (count-output output-dir "tc"))]
         {:system "souffle"
          :benchmark (str "tc:" instance-name)
@@ -410,12 +418,13 @@ int main(int argc, char** argv) {
   "Run SG benchmark on an OpenRuleBench instance. Returns result map."
   [instance-name]
   (let [relations (data/generate-sg-instance (keyword instance-name))
-        dir (str "/tmp/openrulebench-souffle-sg-" (UUID/randomUUID))
-        _ (io/make-parents (str dir "/dummy"))
+        dir       (str "/tmp/openrulebench-souffle-sg-" (UUID/randomUUID))
+        _         (io/make-parents (str dir "/dummy"))
         prog-file (write-sg-files relations dir)]
     (try
       (System/gc)
-      (let [[output-dir time-ms] (core/time-once (run-souffle prog-file dir))
+      (let [[output-dir time-ms]
+            (core/time-once (run-souffle prog-file dir))
             result-count (when output-dir (count-output output-dir "sg"))]
         {:system "souffle"
          :benchmark (str "sg:" instance-name)

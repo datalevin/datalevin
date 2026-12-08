@@ -37,7 +37,8 @@
   ;; may predate any schema change, including cardinality changes on indexed
   ;; fields. Preserve the private schema of simulated transaction overlays.
   (doseq [input inputs
-          :when (and (db/db? input) (not (db/pending-tx-cache? input)))]
+          :when (and (db/db? input)
+                     (not (db/pending-tx-cache? input)))]
     (s/maybe-ensure-current! (.-store ^DB input)))
   (if execute (execute inputs) (qexec/q* parsed-q inputs)))
 
@@ -222,8 +223,8 @@
              ;; Keep structural analysis with the bounded parse-cache entry.
              ;; Metadata leaves query equality/hash unchanged, and the delay
              ;; avoids these walks for explain or result-cache-disabled calls.
-             res (vary-meta parsed assoc ::cache-analysis
-                            (delay (analyze-query parsed)))]
+             res    (vary-meta parsed assoc ::cache-analysis
+                               (delay (analyze-query parsed)))]
          (.put cache q res)
          res))))
 
@@ -237,7 +238,8 @@
   "A store's result cache tracks only its own writes. Multiple database sources
   must execute until their revisions can be tracked together."
   [inputs]
-  (loop [inputs (seq inputs) store nil]
+  (loop [inputs (seq inputs)
+         store  nil]
     (if inputs
       (let [input (first inputs)]
         (if (db/-searchable? input)
@@ -265,7 +267,8 @@
                ;; before analyzing them so a concurrent schema change cannot
                ;; publish a result with dependencies from the previous schema.
                token     (db/cache-token store)
-               parsed-q' (if (and analysis (not (.-qualified? analysis)))
+               parsed-q' (if (and analysis
+                                  (not (.-qualified? analysis)))
                            parsed-q
                            (update parsed-q :qwhere-qualified-fns
                                    qualified-fn-cache-token))
@@ -273,7 +276,8 @@
                              (query-cache-deps parsed-q'))
                pull-deps (if analysis (.-pull-deps analysis)
                              (pull-deps-reader parsed-q'))
-               deps      (if (and pull-deps (not (:all? deps)))
+               deps      (if (and pull-deps
+                                  (not (:all? deps)))
                            (merge-deps deps (pull-deps inputs))
                            deps)
                udf-token (when (if analysis (.-udf? analysis)

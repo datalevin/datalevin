@@ -32,7 +32,8 @@
   [schema node target]
   (some
     (fn [{:keys [attr var]}]
-      (and (= target var) (= :db.type/ref (:db/valueType (schema attr)))))
+      (and (= target var)
+           (= :db.type/ref (:db/valueType (schema attr)))))
     (:free node)))
 
 (defn- bitmap-shapes
@@ -148,7 +149,8 @@
                (not (scan/writing? database))
                (not (db/pending-tx-cache? database))
                (every?
-                 #(#{:init :merge :link :hash-join :identity} (plan/step-type %))
+                 #(#{:init :merge :link :hash-join :identity}
+                   (plan/step-type %))
                  steps))
       (let [^Store store (.-store ^DB database)
             nodes        (select-keys graph entities)]

@@ -127,8 +127,8 @@
                           (max 1 (min (long c/query-pipe-timeout)
                                       (long remaining)))
                           (long c/query-pipe-timeout))
-              o (.poll queue wait-ms
-                       TimeUnit/MILLISECONDS)]
+              o         (.poll queue wait-ms
+                               TimeUnit/MILLISECONDS)]
           (when (nil? o)
             (timeout/assert-time-left deadline)
             (raise "Pipe take timed out waiting for producer"
@@ -289,7 +289,8 @@
   (finish [_] nil)
   (produce [_]
     (loop []
-      (if (and matches (< j (.size ^List matches)))
+      (if (and matches
+               (< j (.size ^List matches)))
         (let [^objects or-tuple (.get ^List matches j)
               fv                (aget or-tuple free-var-idx)
               ^objects joined   (object-array (inc tuple-len))]
@@ -302,7 +303,8 @@
                 bv                (aget in-tuple bound-idx)
                 ^List m           (.get ^HashMap or-by-bound bv)]
             (set! i (inc i))
-            (if (and m (pos? (.size m)))
+            (if (and m
+                     (pos? (.size m)))
               (do (set! current in-tuple)
                   (set! matches m)
                   (set! j 0)

@@ -10,9 +10,10 @@
 (ns ^:no-doc datalevin.prepared
   "Reusable operations. A preparation owns metadata, never a transaction
   or a borrowed buffer."
-  (:import [clojure.lang IFn]
-           [java.util LinkedHashMap]
-           [java.util.concurrent.atomic AtomicLong]))
+  (:import
+   [clojure.lang IFn]
+   [java.util LinkedHashMap]
+   [java.util.concurrent.atomic AtomicLong]))
 
 (deftype PreparedRead [run view-run]
   IFn

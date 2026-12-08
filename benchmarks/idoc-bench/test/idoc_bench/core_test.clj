@@ -20,10 +20,10 @@
     (is (every? #(contains? % :op) schedule))))
 
 (deftest independent-query-oracle-test
-  (let [doc {:profile {:lang "en"}
-             :stats {:score 0.5}
-             :facts {"city" "SF" "team" "blue"}
-             :events [{:entity {:name "acme"} :tags ["urgent"]}]}
+  (let [doc      {:profile {:lang "en"}
+                  :stats {:score 0.5}
+                  :facts {"city" "SF" "team" "blue"}
+                  :events [{:entity {:name "acme"} :tags ["urgent"]}]}
         matches? #(call-private 'reference-match? doc %)]
     (testing "strict range bounds"
       (is (matches? {:type :range :lo 0.49 :hi 0.51}))
@@ -37,7 +37,8 @@
 (deftest latency-summary-test
   (let [summary (call-private
                   'latency-summary
-                  (mapv #(hash-map :latency-ns %) [1000000 2000000 3000000 4000000]))]
+                  (mapv #(hash-map :latency-ns %) [1000000 2000000 3000000
+                                                   4000000]))]
     (is (= 4 (:count summary)))
     (is (= 2.0 (:median summary)))
     (is (= 4.0 (:p95 summary)))
@@ -86,14 +87,14 @@
            (get-in result [:systems :datalevin :latency-ms])))))
 
 (deftest two-pass-pair-validation-test
-  (let [base {:format-version 3
-              :configuration {:system :datalevin :workload :A}
-              :schedule {:measurement-sha256 "same"}
-              :results [{:system :datalevin
-                         :correctness {:status :passed}}]
-              :host {:jvm-instance-id "warmup-jvm"
-                     :benchmark-host-control "controlled"}}
-        warmup (assoc base :protocol {:run-role :warmup})
+  (let [base        {:format-version 3
+                     :configuration {:system :datalevin :workload :A}
+                     :schedule {:measurement-sha256 "same"}
+                     :results [{:system :datalevin
+                                :correctness {:status :passed}}]
+                     :host {:jvm-instance-id "warmup-jvm"
+                            :benchmark-host-control "controlled"}}
+        warmup      (assoc base :protocol {:run-role :warmup})
         measurement (-> base
                         (assoc :protocol {:run-role :measurement})
                         (assoc-in [:host :jvm-instance-id]

@@ -1,19 +1,23 @@
 (ns datalevin.query.source-placement-cost-test
-  (:require [clojure.test :refer [deftest is]]
-            [datalevin.query.source.site-join :as site-join]))
+  (:require
+   [clojure.test :refer [deftest is]]
+   [datalevin.query.source.site-join :as site-join]))
 
 (deftest transfer-cost-prices-round-trips-and-bytes
-  (let [estimate {:rows 800000 :row-bytes 32 :request-ns 300000 :fetch-rows 65536}
+  (let [estimate    {:rows 800000 :row-bytes 32 :request-ns 300000
+                     :fetch-rows 65536}
         independent #(site-join/transfer-cost estimate 800000 1 0 %)
-        bound #(site-join/transfer-cost estimate 10000 147 1200000 %)]
+        bound       #(site-join/transfer-cost estimate 10000 147 1200000 %)]
     (is (< (bound {}) (independent {})))
-    (is (< (independent {:link-rtt-ns 10000000}) (bound {:link-rtt-ns 10000000})))
+    (is (< (independent {:link-rtt-ns 10000000})
+           (bound {:link-rtt-ns 10000000})))
     (is (= 10000 (bound {:link-rtt-ns 10000000 :cost-model :cardinality})))
-    (is (< (bound {:transfer-ns-per-byte 1}) (bound {:transfer-ns-per-byte 10})))))
+    (is (< (bound {:transfer-ns-per-byte 1})
+           (bound {:transfer-ns-per-byte 10})))))
 
 (deftest conditional-fanout-includes-missing-keys-and-skew
   ;; Four sampled keys have degrees 0, 0, 0 and 8.
-  (let [sparse (site-join/fanout-range 40 4 8.0 64.0)
+  (let [sparse  (site-join/fanout-range 40 4 8.0 64.0)
         uniform (site-join/fanout-range 40 4 8.0 16.0)]
     (is (= 80.0 (:rows sparse) (:rows uniform)))
     (is (= 0.0 (:low sparse)))

@@ -25,7 +25,8 @@
   "Cooperatively stop sibling work after failure, cancellation, or timeout."
   []
   (when (or (.isInterrupted (Thread/currentThread))
-            (and *failure* @*failure*))
+            (and *failure*
+                 @*failure*))
     (throw (InterruptedException. "Parallel query interrupted")))
   (timeout/assert-time-left)
   (request/check! :request))

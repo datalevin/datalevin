@@ -68,11 +68,12 @@
 (defn select-ha-runtime-local-opts
   "Select the node-local HA runtime config from a full HA opts map."
   [ha-opts]
-  (let [ha-opts (or ha-opts {})
-        local-opts (select-keys ha-opts ha-runtime-local-option-keys)
-        runtime-control-plane (some-> (:ha-control-plane ha-opts)
-                                      (select-keys
-                                       ha-runtime-local-control-plane-option-keys))]
+  (let [ha-opts               (or ha-opts {})
+        local-opts            (select-keys ha-opts ha-runtime-local-option-keys)
+        runtime-control-plane (some->
+                                (:ha-control-plane ha-opts)
+                                (select-keys
+                                  ha-runtime-local-control-plane-option-keys))]
     (cond-> local-opts
       (seq runtime-control-plane)
       (assoc :ha-control-plane runtime-control-plane))))
@@ -110,11 +111,11 @@
 
 (defn ha-request-timeout-ms
   [m max-ms]
-  (let [renew-ms (long (or (:ha-lease-renew-ms m)
-                           c/*ha-lease-renew-ms*))
+  (let [renew-ms       (long (or (:ha-lease-renew-ms m)
+                                 c/*ha-lease-renew-ms*))
         rpc-timeout-ms (long (or (get-in m [:ha-control-plane :rpc-timeout-ms])
                                  0))
-        budget-ms (max 1000 renew-ms rpc-timeout-ms)]
+        budget-ms      (max 1000 renew-ms rpc-timeout-ms)]
     (long (min (long max-ms) budget-ms))))
 
 (defn ha-thread-label

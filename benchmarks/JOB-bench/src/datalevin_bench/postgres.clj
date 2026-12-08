@@ -30,7 +30,8 @@
       (println "  Loading" table-name "...")
       (with-open [rdr (io/reader csv-file)]
         (.copyIn copy-mgr
-                 (str "COPY " table-name " FROM STDIN WITH (FORMAT csv, ESCAPE E'\\\\')")
+                 (str "COPY " table-name
+                      " FROM STDIN WITH (FORMAT csv, ESCAPE E'\\\\')")
                  rdr)))))
 
 (defn db
@@ -57,7 +58,8 @@
     (let [start (System/nanoTime)]
       (doseq [table tables]
         (load-csv! conn table))
-      (println (format "Load time: %.3f s" (/ (- (System/nanoTime) start) 1e9))))
+      (println (format "Load time: %.3f s" (/ (- (System/nanoTime) start)
+                                              1e9))))
     ;; Create indexes
     (println "Creating indexes...")
     (let [start (System/nanoTime)
@@ -67,14 +69,16 @@
           (when (seq line)
             (.executeUpdate stmt line))))
       (.close stmt)
-      (println (format "Index time: %.3f s" (/ (- (System/nanoTime) start) 1e9))))
+      (println (format "Index time: %.3f s" (/ (- (System/nanoTime) start)
+                                               1e9))))
     ;; Analyze
     (println "Running ANALYZE...")
     (let [start (System/nanoTime)
           stmt  (.createStatement conn)]
       (.executeUpdate stmt "ANALYZE")
       (.close stmt)
-      (println (format "Analyze time: %.3f s" (/ (- (System/nanoTime) start) 1e9)))))
+      (println (format "Analyze time: %.3f s" (/ (- (System/nanoTime) start)
+                                                 1e9)))))
   (println "Done. Data loaded into PostgreSQL."))
 
 (defn- query-files
@@ -91,7 +95,8 @@
   (let [result-file "postgres_onepass_time.csv"]
     (with-open [conn (get-connection)
                 w    (io/writer result-file)]
-      (d/write-csv w [["Query Name" "Planning Time (ms)" "Execution Time (ms)"]])
+      (d/write-csv w
+                   [["Query Name" "Planning Time (ms)" "Execution Time (ms)"]])
       (doseq [f (query-files)]
         (let [qname (s/replace (.getName f) ".sql" "")
               sql   (str "EXPLAIN (ANALYZE, FORMAT JSON) "
@@ -101,8 +106,10 @@
               rs    (.executeQuery stmt sql)]
           (when (.next rs)
             (let [json-str  (.getString rs 1)
-                  plan-time (second (re-find #"\"Planning Time\": ([0-9.]+)" json-str))
-                  exec-time (second (re-find #"\"Execution Time\": ([0-9.]+)" json-str))]
+                  plan-time (second (re-find #"\"Planning Time\": ([0-9.]+)"
+                                             json-str))
+                  exec-time (second (re-find #"\"Execution Time\": ([0-9.]+)"
+                                             json-str))]
               (println (str plan-time " + " exec-time " ms"))
               (d/write-csv w [[qname plan-time exec-time]])))
           (.close rs)

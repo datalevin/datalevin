@@ -202,7 +202,8 @@
 
 (defn transport-replay-safe?
   [{:keys [type writing? client-op-id client-op-hash client-op-response-kind]}]
-  (or (and (not writing?) (cmd/read-only? type))
+  (or (and (not writing?)
+           (cmd/read-only? type))
       (and (cmd/supports-client-op? type)
            (every? #(and (string? %) (not (s/blank? %)))
                    [client-op-id client-op-hash])
@@ -220,10 +221,13 @@
     (throw e))
   (when-not (transport-replay-safe? req)
     (let [budget (cr/current)]
-      (when (and budget (not (.get ^AtomicBoolean (:uncertain? budget))))
+      (when (and budget
+                 (not (.get ^AtomicBoolean (:uncertain? budget))))
         (throw e)))
     (let [message
-          "Write outcome is unknown after transport failure; request was not retried"
+          (clojure.core/str
+            "Write outcome is unknown after transport failure; request was n"
+            "ot retried")
           error {:error          :ha/write-indeterminate
                  :reason         :transport-failure
                  :indeterminate? true
@@ -246,7 +250,7 @@
 (defn- merge-ha-retry-after-ms
   [current-ms err-data]
   (if-let [retry-after-ms (ha-retry-after-ms err-data)]
-    (let [current-ms (long (or current-ms 0))
+    (let [current-ms     (long (or current-ms 0))
           retry-after-ms (long retry-after-ms)]
       (long (if (> retry-after-ms current-ms)
               retry-after-ms

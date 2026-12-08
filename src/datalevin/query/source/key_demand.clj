@@ -63,7 +63,8 @@
       (and (= 1 (count args))
            (#{'ground 'identity} f)
            (or (instance? Constant arg)
-               (and (= 'identity f) (instance? Variable arg)))))))
+               (and (= 'identity f)
+                    (instance? Variable arg)))))))
 
 (defn- repeatable?
   [schedules]
@@ -94,7 +95,8 @@
            :columns           (mapv
                                 (fn [i column]
                                   (assoc column :variable
-                                         (symbol (str "?key_demand_result_" i))))
+                                         (symbol (str "?key_demand_result_"
+                                                      i))))
                                 (range) columns)
            :window            {:limit size :offset 0 :order []}})]
     (relational/window-plan! runtime group request parsed)))
@@ -175,7 +177,8 @@
                               variants)
                             selected (assoc selected root-id bound-root)]
                         (mapv #(selected (:region-id %)) normal)))]
-                (when (and schedules (repeatable? schedules))
+                (when (and schedules
+                           (repeatable? schedules))
                   (some
                     (fn [op]
                       (let [ids
@@ -211,21 +214,26 @@
 
 (defn- anchor-window!
   [runtime schedule normal group planning limit]
-  (let [anchor (:value (first (:operators schedule)))
+  (let [anchor    (:value (first (:operators schedule)))
 
-        {:keys [source-symbol columns capture]} (get-in anchor [:path :options])
-        {:keys [request alternative]}           capture
+        {:keys [source-symbol columns capture]}
+        (get-in anchor [:path :options])
+        {:keys [request alternative]}
+        capture
 
         size      (min 256
                        (long (:binding-rows (control/limits
                                               (:control runtime)))))
         scan-rows (:rows (access/repeatable-estimate runtime anchor planning))]
-    (when (and scan-rows (< size (double scan-rows)))
+    (when (and scan-rows
+               (< size (double scan-rows)))
       (let [clauses (into []
-                          (comp (filter #(contains? (:covers alternative) (:id %)))
+                          (comp (filter #(contains? (:covers alternative)
+                                                    (:id %)))
                              (map #(assoc % :source-symbol source-symbol)))
                           (:clauses request))]
-        (when (and (seq clauses) (every? #(= :pattern (:kind %)) clauses))
+        (when (and (seq clauses)
+                   (every? #(= :pattern (:kind %)) clauses))
           (let [root-id  (:region-id schedule)
                 producer {:region-id root-id
                           :group     group
@@ -280,7 +288,8 @@
 (defn select!
   "Select bounded input windows with a complete captured fallback schedule."
   [runtime by-id normal changed planning {:keys [compiled groups]}]
-  (let [parsed (:parsed compiled) root (by-id (:root-region compiled))]
+  (let [parsed (:parsed compiled)
+        root   (by-id (:root-region compiled))]
     (when (and (unordered-window? parsed)
                (empty? (:rules compiled))
                (empty? (:inputs root)))
@@ -332,7 +341,8 @@
                               (max 8
                                    (quot
                                      (long
-                                       (:external-requests (control/limits ctl)))
+                                       (:external-requests
+                                         (control/limits ctl)))
                                      8)))
         spent?
         #(or (>= (long (:windows @(:stats demand))) 8)
@@ -372,7 +382,8 @@
                                       (loop [batches (seq
                                                        (partition-all
                                                          (:size demand) rows))]
-                                        (when (and batches (not (sufficient?)))
+                                        (when (and batches
+                                                   (not (sufficient?)))
                                           (rt/with-workspace runtime
                                             (fn [batch-runtime]
                                               (let [batch (first batches)
@@ -387,10 +398,10 @@
                                                                      columns)))
                                                              (count batch)))})
 
-                                                    _ (rt/own!
-                                                        batch-runtime
-                                                        #(control/release!
-                                                           token))
+                                                    _     (rt/own!
+                                                            batch-runtime
+                                                            #(control/release!
+                                                               token))
 
                                                     input (FastList.)]
                                                 (doseq [row batch]
@@ -418,7 +429,8 @@
                                                          (mapv
                                                            #(aget tuple
                                                                   (int
-                                                                    (get attrs %)))
+                                                                    (get attrs
+                                                                         %)))
                                                            vars)))
                                                       (recur (inc i))))))))
                                           (recur (next batches))))

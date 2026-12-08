@@ -1,8 +1,11 @@
 (ns ^:no-doc datalevin.test-adapter.hu
-  "Selected-backend ordered-key codecs; training remains explicit fixture setup."
-  (:require [datalevin.hu]
-            [datalevin.test-adapter :as adapter])
-  (:import [datalevin.hu HuTucker]))
+  "Selected-backend ordered-key codecs; training remains explicit fixture
+  setup."
+  (:require
+   [datalevin.hu]
+   [datalevin.test-adapter :as adapter])
+  (:import
+   [datalevin.hu HuTucker]))
 
 (deftype Dictionary [session id])
 

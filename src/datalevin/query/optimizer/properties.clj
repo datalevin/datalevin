@@ -86,7 +86,8 @@
 (defn- access-alternative
   [logical-key fallback access-plan fragment]
   (let [{:keys [step demand work estimate
-                correlated? outer-query outer-estimate]} access-plan
+                correlated? outer-query outer-estimate]}
+        access-plan
 
         fragment-plan       (:plan fragment)
         fragment-properties (:properties fragment)
@@ -196,7 +197,8 @@
   [provided required]
   (or (nil? required)
       (= provided required)
-      (and (= required :approximate) (= provided :exact))))
+      (and (= required :approximate)
+           (= provided :exact))))
 
 (defn- ordering-satisfies?
   [provided required]

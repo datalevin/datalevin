@@ -1,15 +1,18 @@
 (ns ycsb-bench.core-test
-  (:require [clojure.test :refer [deftest is testing]]
-            [datalevin.core :as d]
-            [datalevin.bits :as bits]
-            [datalevin.query :as query]
-            [ycsb-bench.core :as core]
-            [ycsb-bench.runner :as runner]
-            [ycsb-bench.store :as store]
-            [ycsb-bench.support :as support]
-            [ycsb-bench.workload :as w])
-  (:import [java.util Random]
-           [java.util.concurrent Callable ExecutionException Executors Future TimeUnit]))
+  (:require
+   [clojure.test :refer [deftest is testing]]
+   [datalevin.core :as d]
+   [datalevin.bits :as bits]
+   [datalevin.query :as query]
+   [ycsb-bench.core :as core]
+   [ycsb-bench.runner :as runner]
+   [ycsb-bench.store :as store]
+   [ycsb-bench.support :as support]
+   [ycsb-bench.workload :as w])
+  (:import
+   [java.util Random]
+   [java.util.concurrent Callable ExecutionException Executors Future
+    TimeUnit]))
 
 (def small-options
   (runner/options {:records 4 :ops 11 :warmup 7 :threads 3
@@ -19,27 +22,31 @@
 (deftest benchmark-resumes-media-test
   (doseq [fail? [false true]]
     (testing (if fail? "case failure" "successful comparison")
-      (let [events (atom [])
-            paused [123 456]
+      (let [events  (atom [])
+            paused  [123 456]
             failure (ex-info "Injected benchmark failure" {})
-            opts (assoc small-options :system :all :api :datalog
-                        :mode :remote :workload :c)
-            result {:measured {:ops-per-second 1.0 :latency-us {:p99 1.0}}
-                    :validation {:records 4}}
+            opts    (assoc small-options :system :all :api :datalog
+                           :mode :remote :workload :c)
+            result  {:measured {:ops-per-second 1.0 :latency-us {:p99 1.0}}
+                     :validation {:records 4}}
             runtime {:check-postgres (fn [_] (swap! events conj :preflight))
                      :host-control {:enabled? true
-                                    :pause (fn [] (swap! events conj :pause) paused)
+                                    :pause (fn [] (swap! events conj :pause)
+                                             paused)
                                     :resume #(swap! events conj [:resume %])}
                      :run-case (fn [{:keys [system]}]
                                  (swap! events conj [:run system])
-                                 (when (and fail? (= system :postgres)) (throw failure))
+                                 (when (and fail?
+                                            (= system :postgres))
+                                   (throw failure))
                                  result)}]
         (binding [*out* (java.io.StringWriter.)]
           (if fail?
             (is (identical? failure
                             (try (core/run-benchmark opts runtime)
                                  (catch Exception e e))))
-            (is (= [result result] (:results (core/run-benchmark opts runtime))))))
+            (is (= [result result]
+                   (:results (core/run-benchmark opts runtime))))))
         (is (= [:preflight :pause [:run :datalevin] [:run :postgres]
                 [:resume paused]] @events))))))
 
@@ -51,8 +58,8 @@
     (is (every? #(re-matches #"[a-z]+" %) values))))
 
 (deftest committed-keyspace-test
-  (let [space (w/keyspace 3)
-        first-id (w/reserve-key! space)
+  (let [space     (w/keyspace 3)
+        first-id  (w/reserve-key! space)
         second-id (w/reserve-key! space)]
     (is (= [3 4] [first-id second-id]))
     (w/acknowledge-key! space second-id)
@@ -64,16 +71,19 @@
   (let [cdf (w/zipf-cdf 100)]
     (doseq [distribution [:uniform :zipfian :latest]
             n [1 7 100]]
-      (let [rng (Random. 17)
+      (let [rng  (Random. 17)
             keys (repeatedly 2000 #(w/choose-key rng distribution
-                                                 (if (= distribution :zipfian) n cdf) n))]
+                                                 (if (= distribution :zipfian) n
+                                                   cdf) n))]
         (is (every? #(<= 0 % (dec n)) keys))))
-    (let [rng (Random. 17)
+    (let [rng  (Random. 17)
           keys (repeatedly 100000 #(w/choose-key rng :zipfian 100000 100000))]
       (is (< (count (filter #(< % 1000) keys)) 5000)
-          "The lowest 1% of numeric IDs must not receive most Zipfian requests")))
+          (clojure.core/str
+            "The lowest 1% of numeric IDs must not receive most Zipfian "
+            "requests"))))
   (doseq [[workload {:keys [mix]}] w/workloads]
-    (let [rng (Random. 42)
+    (let [rng    (Random. 42)
           counts (frequencies (repeatedly 10000 #(w/choose-operation rng mix)))]
       (is (= (set (map first mix)) (set (keys counts))) (str workload))
       (doseq [[operation weight] mix]
@@ -114,8 +124,10 @@
     (is (nil? (runner/validate-record! [value "bbbb" "cccc"] small-options))))
   ;; Each string occupies four UTF-16 code units, just like a valid field.
   (doseq [value ["éaaa" "aaaé" "ab😀" (str "aaa" (char 0xd800))]]
-    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Missing or malformed record"
-                         (runner/validate-record! [value "bbbb" "cccc"] small-options)))))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo
+                          #"Missing or malformed record"
+                         (runner/validate-record! [value "bbbb" "cccc"]
+                                                  small-options)))))
 
 (deftest character-validation-after-timing-test
   (doseq [operation [:read :scan]
@@ -123,27 +135,33 @@
           [expected values] [[:valid ["aaaa"]] [:characters ["éaaa"]]
                              [:shape nil] [:shape [42]] [:shape ["aaa"]]
                              [:shape ["aaaa" "bbbb"]]]]
-    (testing (str operation " duration-based=" timed? " values=" (pr-str values))
-      (let [completed (atom [])
-            db (reify store/Records
-                 (put-records! [_ _] nil)
-                 (read-record [_ _] values)
-                 (scan-records [_ start _n] [[start values]])
-                 (record-count [_] 1)
-                 (storage-info [_] {})
-                 (close-store! [_]))
-            opts (cond-> {:api :kv :mode :embedded :workload :c
-                          :distribution :uniform :records 1 :warmup 2 :ops 3
-                          :threads 1 :field-count 1 :field-length 4 :scan-length 1}
-                   timed? (assoc :warmup-ms 10 :measurement-ms 10))
+    (testing (str operation " duration-based=" timed? " values="
+                  (pr-str values))
+      (let [completed
+            (atom [])
+            db      (reify store/Records
+                      (put-records! [_ _] nil)
+                      (read-record [_ _] values)
+                      (scan-records [_ start _n] [[start values]])
+                      (record-count [_] 1)
+                      (storage-info [_] {})
+                      (close-store! [_]))
+            opts    (cond-> {:api :kv :mode :embedded :workload :c
+                             :distribution :uniform :records 1 :warmup 2 :ops 3
+                             :threads 1 :field-count 1 :field-length 4
+                             :scan-length 1}
+                      timed? (assoc :warmup-ms 10 :measurement-ms 10))
             runtime {:with-stores (support/with-stores (fn [_] db))
                      :run-phase (fn [db space cdf opts phase n]
-                                  (let [result (runner/run-phase! db space cdf opts phase n
-                                                                [[operation 100]])]
+                                  (let [result (runner/run-phase!
+                                                 db space cdf opts phase n
+                                                                [[operation
+                                                                  100]])]
                                     (swap! completed conj phase)
                                     result))}
-            result (try (runner/run-case! opts runtime) (catch Exception e e))]
-        (is (= (case expected :shape [] :characters [:warmup] [:warmup :measured]) @completed))
+            result  (try (runner/run-case! opts runtime) (catch Exception e e))]
+        (is (= (case expected :shape [] :characters [:warmup]
+                 [:warmup :measured]) @completed))
         (case expected
           :valid
           (is (= {:status :passed :records 1 :all-records-checked? true
@@ -155,7 +173,8 @@
               (is (= "Missing or malformed record" (ex-message result))))
           :shape
           (do (is (instance? ExecutionException result))
-              (is (= "Missing or malformed record" (ex-message (ex-cause result))))))))))
+              (is (= "Missing or malformed record"
+                     (ex-message (ex-cause result))))))))))
 
 (defn check-adapter! [db]
   (let [values ["aaaa" "bbbb" "cccc"]]
@@ -167,15 +186,19 @@
     (store/update-field! db "user0" 0 "uaaa")
     (is (= ["uaaa" "zzzz" "cccc"] (store/read-record db "user0"))
         "Updating a field preserves the other fields")
-    (is (= [["user0" ["uaaa" "zzzz" "cccc"]]] (store/scan-records db "user0" 1)))
+    (is (= [["user0" ["uaaa" "zzzz" "cccc"]]]
+           (store/scan-records db "user0" 1)))
     (is (empty? (store/scan-records db "user0" 0)))
     (is (= [["user1" values]] (store/scan-records db "user1" 1)))
-    (is (= [["user1" values] ["user2" values]] (store/scan-records db "user1" 3)))
+    (is (= [["user1" values] ["user2" values]]
+           (store/scan-records db "user1" 3)))
     (store/put-records! db [["user3" values]])
     (is (= 4 (store/record-count db)))
-    (is (= [["user2" values] ["user3" values]] (store/scan-records db "user2" 2)))
+    (is (= [["user2" values] ["user3" values]]
+           (store/scan-records db "user2" 2)))
     (store/update-field! db "user1" 2 "zzzz")
-    (is (= [["user1" ["aaaa" "bbbb" "zzzz"]]] (store/scan-records db "user1" 1)))
+    (is (= [["user1" ["aaaa" "bbbb" "zzzz"]]]
+           (store/scan-records db "user1" 1)))
     (is (empty? (store/scan-records db "user4" 1)))
     ;; Callers continue checking this fixture after the shared adapter checks.
     (store/update-field! db "user1" 2 "cccc"))
@@ -184,13 +207,16 @@
 (defn- check-kv-record-layout! [db]
   (let [handle (:handle (store/for-worker db 0))]
     (is (= {:layout :record-value :key-type :string :value-type :data}
-           (select-keys (store/storage-info db) [:layout :key-type :value-type])))
+           (select-keys (store/storage-info db)
+                        [:layout :key-type :value-type])))
     (is (= 4 (d/entries handle "records")))
     (is (= ["user0" "user1" "user2" "user3"]
            (mapv first (d/get-range handle "records" [:all] :string :data))))
-    (is (= ["uaaa" "zzzz" "cccc"] (d/get-value handle "records" "user0" :string :data)))
+    (is (= ["uaaa" "zzzz" "cccc"] (d/get-value handle "records" "user0" :string
+                                               :data)))
     (store/put-records! db [["user7" ["same" "same" "same"]]])
-    (is (= [["user7" ["same" "same" "same"]]] (store/scan-records db "user4" 3)))
+    (is (= [["user7" ["same" "same" "same"]]]
+           (store/scan-records db "user4" 3)))
     (let [executor (Executors/newFixedThreadPool 2)]
       (try
         (let [tasks (.invokeAll
@@ -200,7 +226,9 @@
                               (fn []
                                 (dotimes [step 20]
                                   (store/update-field! db "user7" field
-                                                       (format "%04d" (+ (* field 100) step))))))
+                                                       (format "%04d"
+                                                               (+ (* field 100)
+                                                                  step))))))
                             [0 1]))]
           (doseq [^Future task tasks] (.get task)))
         (finally
@@ -208,7 +236,8 @@
           (.awaitTermination executor 30 TimeUnit/SECONDS))))
     (is (= ["0019" "0119" "same"] (store/read-record db "user7"))
         "Replacing a record must preserve concurrent writes to other fields")
-    (is (= ["0019" "0119" "same"] (d/get-value handle "records" "user7" :string :data)))
+    (is (= ["0019" "0119" "same"] (d/get-value handle "records" "user7" :string
+                                               :data)))
     (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Missing KV record"
                          (store/update-field! db "user99" 0 "oops")))
     (is (= 5 (store/record-count db) (d/entries handle "records")))))
@@ -229,7 +258,8 @@
             (is (= :prepare-q (:read-api (store/storage-info db))))
             (is (= :fields (:read-projection (store/storage-info db))))
             (is (= :prepare-q (:scan-api (store/storage-info db))))
-            (is (= :attribute-value-range (:scan-selection (store/storage-info db))))
+            (is (= :attribute-value-range
+                   (:scan-selection (store/storage-info db))))
             (is (= :ycsb/key (:record-key (store/storage-info db)))))
           (check-adapter! db)
           (when (= api :kv)
@@ -239,7 +269,9 @@
               (is (= {:ycsb/key "user0" :ycsb/field0 "uaaa" :ycsb/field1 "zzzz"
                       :ycsb/field2 "cccc"}
                      (dissoc (d/pull @conn '[*] [:ycsb/key "user0"]) :db/id))
-                  "The application key is independent of the internal entity ID")
+                  (clojure.core/str
+                    "The application key is independent of the internal "
+                    "entity ID"))
               (is (= #{["user0"] ["user1"] ["user2"] ["user3"]}
                      (d/q '[:find ?key :where [?e :ycsb/key ?key]] @conn)))
               (is (not (contains? (d/schema conn) :ycsb/id)))
@@ -247,11 +279,15 @@
                 (is (true? (get-in (d/schema conn) [attr :db/noindex]))))
               (is (not (get-in (d/schema conn) [:ycsb/key :db/noindex])))
               (is (= #{:ycsb/key} (set (map :a (d/datoms @conn :ave))))
-                  "Only application keys belong in AVE after inserts and updates")
+                  (clojure.core/str
+                    "Only application keys belong in AVE after inserts and u"
+                    "pdates"))
               (store/put-records! db [["user7" ["dddd" "eeee" "ffff"]]])
-              (is (= [["user7" ["dddd" "eeee" "ffff"]]] (store/scan-records db "user4" 3))
+              (is (= [["user7" ["dddd" "eeee" "ffff"]]]
+                     (store/scan-records db "user4" 3))
                   "The page counts existing records across key gaps")
-              (is (= [["user7" ["dddd" "eeee" "ffff"]]] (store/scan-records db "user7" 1)))
+              (is (= [["user7" ["dddd" "eeee" "ffff"]]]
+                     (store/scan-records db "user7" 1)))
               (is (= 5 (store/record-count db)))))
           {})))))
 
@@ -262,33 +298,41 @@
         (assoc small-options :api :datalog :mode mode :field-count field-count
                :threads 2 :pool-size 2)
         (fn [db]
-          (let [record (store/for-worker db 0)
-                other (store/for-worker db 1)
-                attributes (:attributes record)
-                prepared (:reader record)
-                encoded-reader (query/query-reader (store/point-query attributes))
-                fields (mapv #(format "%04d" %) (range field-count))
-                read! (fn [key expected]
-                        (is (identical? prepared (:reader record)))
-                        (is (= expected (store/read-record record key)))
-                        (when (= mode :embedded)
-                          (let [view @(:conn record)
-                                result (encoded-reader view [view key] true)]
-                            (is (instance? datalevin.read_encode.ReadResult result)
-                                "The reused point reader supports direct storage encoding")
-                            (is (= expected (bits/deserialize (bits/serialize result)))))))]
+          (let [record         (store/for-worker db 0)
+                other          (store/for-worker db 1)
+                attributes     (:attributes record)
+                prepared       (:reader record)
+                encoded-reader (query/query-reader
+                                 (store/point-query attributes))
+                fields         (mapv #(format "%04d" %) (range field-count))
+                read!
+                (fn [key expected]
+                  (is (identical? prepared (:reader record)))
+                  (is (= expected (store/read-record record key)))
+                  (when (= mode :embedded)
+                    (let [view   @(:conn record)
+                          result (encoded-reader view [view key] true)]
+                      (is (instance? datalevin.read_encode.ReadResult
+                                     result)
+                          (clojure.core/str
+                            "The reused point reader supports direct s"
+                            "torage encoding"))
+                      (is (= expected (bits/deserialize
+                                        (bits/serialize result)))))))]
             (store/put-records! record [["user1" fields]])
             (read! "user1" fields)
             (is (= {:kind :point-lookup-projection}
                    (:selected-plan-alternative
-                     (d/explain {} (store/point-query attributes) @(:conn record) "user1"))))
+                     (d/explain {} (store/point-query attributes)
+                                @(:conn record) "user1"))))
             (dotimes [i 5]
               (let [value (format "%04d" (+ 100 i))]
                 (store/update-field! other "user1" (dec field-count) value)
                 (read! "user1" (assoc fields (dec field-count) value))))
             (store/put-records! other [["user2" fields]])
             (read! "user2" fields)
-            (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Missing or incomplete Datalog record"
+            (is (thrown-with-msg? clojure.lang.ExceptionInfo
+                                  #"Missing or incomplete Datalog record"
                                  (store/read-record record "absent"))))
           {})))))
 
@@ -296,10 +340,12 @@
   (doseq [mode [:embedded :remote]]
     (testing (str mode)
       (store/with-store
-        (assoc small-options :api :datalog :mode mode :field-count 12 :scan-length 8)
+        (assoc small-options :api :datalog :mode mode :field-count 12
+               :scan-length 8)
         (fn [db]
           (let [rows (mapv (fn [id]
-                             [(str "user" id) (mapv #(format "%02d%02d" id %) (range 12))])
+                             [(str "user" id) (mapv #(format "%02d%02d" id %)
+                                                    (range 12))])
                            [0 2 3 7])]
             (store/put-records! db rows)
             (doseq [[id values] rows]
@@ -314,7 +360,7 @@
           {})))))
 
 (deftest comparison-selection-test
-  (let [opts (runner/options {:system :all :api :datalog :workload :all})
+  (let [opts  (runner/options {:system :all :api :datalog :workload :all})
         cases (runner/cases opts)]
     (is (= 24 (count cases)))
     (is (= #{[:datalevin :embedded] [:sqlite :embedded]
@@ -323,7 +369,8 @@
     (is (= 48 (count (runner/cases (assoc opts :api :all)))))
     (is (= 6 (count (runner/cases (assoc opts :system :postgres))))))
   (is (thrown? clojure.lang.ExceptionInfo
-               (runner/cases (runner/options {:system :postgres :mode :embedded})))))
+               (runner/cases (runner/options {:system :postgres
+                                              :mode :embedded})))))
 
 (deftest warmup-and-measurement-test
   (let [result (runner/run-case! (assoc small-options :api :kv :mode :embedded
@@ -342,7 +389,8 @@
              (read-record [_ _] (throw (ex-info "Injected read failure" {}))))]
     (is (thrown? ExecutionException
                  (runner/run-phase! db (w/keyspace 4) nil
-                                    (assoc small-options :workload :c :distribution :uniform)
+                                    (assoc small-options :workload :c
+                                           :distribution :uniform)
                                     :measured 11)))))
 
 (deftest phase-timeout-test

@@ -1,5 +1,6 @@
 (ns lucene.bench
-  (:require [clojure.java.io :as io])
+  (:require
+   [clojure.java.io :as io])
   (:import
    [org.apache.lucene.analysis.standard ClassicAnalyzer]
    [org.apache.lucene.document Document Field Field$Store StringField
@@ -7,7 +8,8 @@
    [org.apache.lucene.index IndexWriter IndexWriterConfig IndexReader
     DirectoryReader]
    [org.apache.lucene.queryparser.classic QueryParser]
-   [org.apache.lucene.search IndexSearcher TopScoreDocCollector Query ScoreDoc TopDocs]
+   [org.apache.lucene.search IndexSearcher TopScoreDocCollector Query ScoreDoc
+    TopDocs]
    [org.apache.lucene.store FSDirectory]
    [java.nio.file Paths]
    [java.util HashMap Arrays]

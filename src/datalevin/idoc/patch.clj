@@ -9,7 +9,8 @@
 ;;
 (ns ^:no-doc datalevin.idoc.patch
   "Apply document patches and identify the paths that need reindexing."
-  (:require [datalevin.util :refer [raise]]))
+  (:require
+   [datalevin.util :refer [raise]]))
 
 (def ^:private patch-update-ops
   #{:conj :merge :assoc :dissoc :inc :dec})
@@ -101,8 +102,9 @@
     (let [v (cond
               (nil? current)    []
               (vector? current) current
-              :else             (raise "Idoc patch :conj requires a vector value"
-                                       {:value current}))]
+              :else             (raise
+                                  "Idoc patch :conj requires a vector value"
+                                  {:value current}))]
       (apply conj v args))
 
     :merge
@@ -176,7 +178,8 @@
 
                   :else
                   (raise
-                    "Idoc patch path segment must be keyword, string, or integer"
+                    "Idoc patch path segment must be keyword, string, or "
+                    "integer"
                     {:path path :segment seg})))))]
     (step doc path)))
 
@@ -229,7 +232,8 @@
 
                   :else
                   (raise
-                    "Idoc patch path segment must be keyword, string, or integer"
+                    "Idoc patch path segment must be keyword, string, or "
+                    "integer"
                     {:path path :segment seg})))))]
     (step doc path [])))
 

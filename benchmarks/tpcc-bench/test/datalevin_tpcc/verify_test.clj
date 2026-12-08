@@ -1,15 +1,16 @@
 (ns datalevin-tpcc.verify-test
-  (:require [clojure.test :refer [deftest is]]
-            [datalevin.core :as d]
-            [datalevin.util :as u]
-            [datalevin-tpcc.common :as c]
-            [datalevin-tpcc.generate :as g]
-            [datalevin-tpcc.schema :as schema]
-            [datalevin-tpcc.test-data :as td]
-            [datalevin-tpcc.verify :as v]))
+  (:require
+   [clojure.test :refer [deftest is]]
+   [datalevin.core :as d]
+   [datalevin.util :as u]
+   [datalevin-tpcc.common :as c]
+   [datalevin-tpcc.generate :as g]
+   [datalevin-tpcc.schema :as schema]
+   [datalevin-tpcc.test-data :as td]
+   [datalevin-tpcc.verify :as v]))
 
 (deftest reconstruct-all-columns-through-references
-  (let [dir (u/tmp-dir (str "tpcc-verify-" (random-uuid)))
+  (let [dir  (u/tmp-dir (str "tpcc-verify-" (random-uuid)))
         rows {"warehouse" (g/warehouse-rows 42 2)
               "district" (g/district-rows 42 2)
               "customer" [(first (g/customer-rows 42 1))]
@@ -29,8 +30,10 @@
         (is (= schema/foreign-key-columns (set (keys v/column-paths))))
         (is (empty? (v/reference-errors @conn)))
         (doseq [table c/table-order]
-          (let [expected (mapv #(mapv c/parse-value (:types (c/table-specs table)) %) (rows table))
-                actual (v/table-rows @conn table)]
+          (let [expected (mapv #(mapv c/parse-value
+                                      (:types (c/table-specs table)) %)
+                               (rows table))
+                actual   (v/table-rows @conn table)]
             (is (= (frequencies expected) (frequencies actual)) table)
             (is (= (v/fingerprint expected) (v/fingerprint actual)) table)))
         (is (not= (v/fingerprint (rows "history"))
@@ -45,7 +48,8 @@
                           {:db/id 2 :district/warehouse 1 :district/id 1}
                           {:db/id 3 :district/warehouse 1 :district/id 2}
                           {:db/id 4 :customer/district 2 :customer/id 1}
-                          {:db/id 5 :orders/district 3 :orders/customer 4 :orders/id 1}
+                          {:db/id 5 :orders/district 3 :orders/customer 4
+                           :orders/id 1}
                           {:db/id 6 :new-order/order 5}
                           {:db/id 7 :history/customer 999 :history/district 2}])
         (is (= #{{:order 5 :error :customer-district}
@@ -53,5 +57,6 @@
                  {:attribute :history/customer :missing-targets 1}}
                (set (v/reference-errors @conn))))
         (d/transact! conn [{:db/id 6 :new-order/key [2 1]}])
-        (is (some #{{:pending 6 :error :queue-key}} (v/reference-errors @conn))))
+        (is (some #{{:pending 6 :error :queue-key}}
+                  (v/reference-errors @conn))))
       (finally (u/delete-files dir)))))

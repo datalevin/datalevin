@@ -92,7 +92,8 @@
   (closed-kv? [db] "Return true if this LMDB env is closed")
   (env-dir [db] "Return the directory path of LMDB env")
   (kv-info [db]
-    "Return internal kv runtime state holder (a volatile map) when available, nil otherwise")
+    "Return internal kv runtime state holder (a volatile map) when available,
+  nil otherwise")
   (env-opts [db] "Return the option map of LMDB env")
   (dbi-opts [db dbi-name] "Return option map of a given DBI")
   (max-val-size [db] "Return the max size for value buffer")
@@ -138,13 +139,16 @@
     [db dbi-name txs]
     [db dbi-name txs k-type]
     [db dbi-name txs k-type v-type]
-    "Update DB, insert or delete key value pairs. 2-arity variation's txs can be a seq of KVTxData")
+    "Update DB, insert or delete key value pairs. 2-arity variation's txs can
+  be a seq of KVTxData")
   (set-env-flags [db ks on-off]
-    "Set env flags, ks are flags to be changed, on-off is true to set, false to clear.")
+    "Set env flags, ks are flags to be changed, on-off is true to set, false to
+  clear.")
   (get-env-flags [db]
     "return the set of flags that are set")
   (sync [db] [db force]
-    "force synchronous flush to disk if force (int) is non-zero, otherwise respect env flags")
+    "force synchronous flush to disk if force (int) is non-zero, otherwise
+  respect env flags")
   (get-value
     [db dbi-name k]
     [db dbi-name k k-type]
@@ -161,7 +165,8 @@
     [db dbi-name rank k-type]
     [db dbi-name rank k-type v-type]
     [db dbi-name rank k-type v-type ignore-key?]
-    "Get the key-value pair at the given rank (0-based position) in sorted order.
+    "Get the key-value pair at the given rank (0-based position) in sorted
+  order.
      Returns nil if the rank is out of bounds.")
   (sample-kv
     [db dbi-name n]
@@ -211,7 +216,8 @@ values;")
 values;")
   (key-range-list-count
     [db dbi-name k-range k-type]
-    "Return the total number of list items in the specified key range, does not read values;")
+    "Return the total number of list items in the specified key range, does not
+  read values;")
   (range-count
     [db dbi-name k-range]
     [db dbi-name k-range k-type]
@@ -275,11 +281,13 @@ values;")
      Records include derived `:tx-kind` classification (e.g. `:user`,
      `:vector-checkpoint`).")
   (force-txlog-sync! [db]
-    "Force txn-log sync on the active segment (fsync/fdatasync/extra) and advance durable LSN.")
+    "Force txn-log sync on the active segment (fsync/fdatasync/extra) and
+  advance durable LSN.")
   (force-lmdb-sync! [db]
     "Force LMDB env sync (`mdb_env_sync`) for the store.")
   (create-snapshot! [db]
-    "Create/rotate durable LMDB snapshot (`current`/`previous`) and update snapshot floor bookkeeping.")
+    "Create/rotate durable LMDB snapshot (`current`/`previous`) and update
+  snapshot floor bookkeeping.")
   (list-snapshots [db]
     "List available snapshots and their metadata.")
   (snapshot-scheduler-state [db]
@@ -289,7 +297,8 @@ values;")
   (verify-commit-marker! [db]
     "Verify commit marker integrity and txlog-reference validity.")
   (txlog-retention-state [db]
-    "Return computed txn-log retention floors, GC safety watermark, and pressure state.")
+    "Return computed txn-log retention floors, GC safety watermark, and
+  pressure state.")
   (gc-txlog-segments!
     [db]
     [db retain-floor-lsn]
@@ -305,14 +314,16 @@ values;")
     "Clear txn-log snapshot floor bookkeeping in kv-info.")
   (txlog-update-replica-floor!
     [db replica-id applied-lsn]
-    "Upsert replica heartbeat floor (`applied-lsn`) for txn-log retention safety.")
+    "Upsert replica heartbeat floor (`applied-lsn`) for txn-log retention
+  safety.")
   (txlog-clear-replica-floor!
     [db replica-id]
     "Remove replica heartbeat floor for txn-log retention safety.")
   (txlog-pin-backup-floor!
     [db pin-id floor-lsn]
     [db pin-id floor-lsn expires-ms]
-    "Upsert backup/snapshot pin floor for txn-log retention safety. Optional `expires-ms` auto-expires the pin.")
+    "Upsert backup/snapshot pin floor for txn-log retention safety. Optional
+  `expires-ms` auto-expires the pin.")
   (txlog-unpin-backup-floor!
     [db pin-id]
     "Remove backup/snapshot pin floor."))
@@ -378,9 +389,12 @@ values;")
   (load-datoms [this datoms] "Load datams into storage")
   (fetch [this datom] "Return [datom] if it exists in store, otherwise '()")
   (populated? [this index low-datom high-datom]
-    "Return true if there exists at least one datom in the given boundary (inclusive)")
+    "Return true if there exists at least one datom in the given boundary
+  (inclusive)")
   (size [this index low-datom high-datom]
-    "Return the approximate number of datoms within the given range (inclusive). On list-backed indexes, this may ignore the value portion of the range.")
+    "Return the approximate number of datoms within the given range
+  (inclusive). On list-backed indexes, this may ignore the value portion of the
+  range.")
   (e-size [this e]
     "Return the numbers of datoms with the given e value")
   (a-size [this a]

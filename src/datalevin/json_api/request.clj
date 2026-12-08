@@ -13,7 +13,8 @@
    [clojure.edn :as edn]
    [clojure.string :as str]
    [datalevin.util :refer [raise]])
-  (:import [java.util UUID]))
+  (:import
+   [java.util UUID]))
 
 (def ^:const default-page-limit 10000)
 

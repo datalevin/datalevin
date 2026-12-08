@@ -43,7 +43,9 @@
 
 (defn- kv-dump-header?
   [form]
-  (and (map? form) (contains? form :dbi) (contains? form :entries)))
+  (and (map? form)
+       (contains? form :dbi)
+       (contains? form :entries)))
 
 (defn- datalevin-internal-dbi?
   [dbi]
@@ -195,7 +197,8 @@
   [dir bundle schema opts]
   (when (seq schema)
     (raise
-      "Custom Datalog dumps retain their stored schema; apply schema updates after restore"
+      "Custom Datalog dumps retain their stored schema; apply schema "
+      "updates after restore"
       {:error :custom-type/restore-conflict}))
   (let [kv (l/open-kv dir (merge (select-keys opts [:wal?]) (:kv-opts opts)))]
     (try
@@ -246,7 +249,8 @@
                       (finally
                         (i/close-kv lmdb))))
          datalog? (contains? dbis c/eav)]
-     (if (and datalog? (not (contains? dbis c/custom-values)))
+     (if (and datalog?
+              (not (contains? dbis c/custom-values)))
        (do
          (when data-output
            (raise "Auto dump of mixed Datalog/KV stores is not supported "
@@ -409,11 +413,14 @@
          (if (:datalevin/custom-kv-dump data)
            (restore-custom-datalog dir data schema opts)
            (let [[old-opts old-schema datoms] data
-                 old-opts                     (normalize-legacy-ha-nil-sentinels old-opts)
+                 old-opts                     (normalize-legacy-ha-nil-sentinels
+                                                old-opts)
                  new-opts                     (merge old-opts opts)
                  new-schema                   (restore-schema old-schema schema)
-                 db                           (db/init-db (for [d datoms] (load-datom new-schema d))
-                                                          dir new-schema new-opts)]
+                 db                           (db/init-db
+                                                (for [d datoms]
+                                                  (load-datom new-schema d))
+                                                dir new-schema new-opts)]
              (db/close-db db))))
        (catch Exception e
          (raise "Error loading nippy file into Datalog DB: " e {})))
@@ -458,7 +465,8 @@
 
 (defn re-index-datalog
   [conn schema opts]
-  (when (and (seq schema) (custom-datalog-kv conn))
+  (when (and (seq schema)
+             (custom-datalog-kv conn))
     (raise "Custom Datalog schema migration requires an explicit rewrite"
              {:error :custom-type/migration}))
   (let [d (dir (.-store ^DB @conn))]

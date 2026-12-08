@@ -170,18 +170,18 @@
 (defn- materializable-bound-patterns
   [context bound?]
   (let [{:keys [parsed-q sources]} context
-        qwhere (:qwhere parsed-q)]
+        qwhere                     (:qwhere parsed-q)]
     (keep-indexed
       (fn [clause-idx [parsed-clause orig-clause]]
         (when (and (instance? Pattern parsed-clause)
                    (vector? orig-clause))
           (let [pattern    (:pattern parsed-clause)
-                e-sym     (pattern-var-symbol (first pattern))
-                v-sym     (when (<= 3 (count pattern))
-                            (pattern-var-symbol (nth pattern 2)))
-                attr      (second pattern)
-                e-bound?  (bound? context e-sym)
-                v-bound?  (bound? context v-sym)
+                e-sym      (pattern-var-symbol (first pattern))
+                v-sym      (when (<= 3 (count pattern))
+                             (pattern-var-symbol (nth pattern 2)))
+                attr       (second pattern)
+                e-bound?   (bound? context e-sym)
+                v-bound?   (bound? context v-sym)
                 source-sym (dp/source-symbol (:source parsed-clause))]
             (when (and (instance? Constant attr)
                        (keyword? (:value attr)))
@@ -189,7 +189,8 @@
                 (let [attr-value (:value attr)
                       input-bound?
                       (and (or e-bound? v-bound?)
-                           (not (and e-bound? v-bound?)))]
+                           (not (and e-bound?
+                                     v-bound?)))]
                   (when (and (db/-searchable? source)
                              input-bound?
                              (or e-bound?
@@ -199,10 +200,12 @@
                              ;; Check eligibility before inspecting bindings.
                              (not (or (and e-bound?
                                            (relation-has-unresolved-ref?
-                                             context source attr-value true e-sym))
+                                             context source attr-value true
+                                             e-sym))
                                       (and v-bound?
                                            (relation-has-unresolved-ref?
-                                             context source attr-value false v-sym)))))
+                                             context source attr-value false
+                                             v-sym)))))
                     {:clause-idx   clause-idx
                      :source       source
                      :source-sym   source-sym
@@ -252,18 +255,23 @@
   ;; A candidate has exactly one bound side, so an entity-bound candidate
   ;; already has a binding variable distinct from its value.
   (let [eligible? (fn [{:keys [source attr entity-bound? value-sym]}]
-                    (and entity-bound? (shape/binding-var? value-sym)
+                    (and entity-bound?
+                         (shape/binding-var? value-sym)
                          (nil? (rel-for-var context value-sym))
                          (not (db/pending-tx-cache? source))
                          (some? (get-in (db/-schema source) [attr :db/aid]))))]
-    (loop [remaining (seq candidates) rejected #{}]
-      (when-let [{:keys [entity-sym source-sym] :as candidate} (first remaining)]
+    (loop [remaining (seq candidates)
+           rejected  #{}]
+      (when-let [{:keys [entity-sym source-sym]
+                  :as candidate} (first remaining)]
         (if (or (contains? rejected entity-sym) (not (eligible? candidate)))
           (recur (next remaining) rejected)
-          (if (integer-entity-relation? (rel-for-var context entity-sym) entity-sym)
+          (if (integer-entity-relation? (rel-for-var context entity-sym)
+                                        entity-sym)
             (distinct-value-candidates
               (cons candidate
-                    (filter #(and (= source-sym (:source-sym %)) (= entity-sym (:entity-sym %))
+                    (filter #(and (= source-sym (:source-sym %))
+                                  (= entity-sym (:entity-sym %))
                                   (eligible? %))
                             (next remaining))))
             ;; All aliases of this entity variable read the same input relation.
@@ -272,7 +280,8 @@
 (defn- input-bound-scan-group
   ([context]
    (input-bound-scan-group
-     context (vec (materializable-bound-patterns context small-bound-relation?))))
+     context (vec (materializable-bound-patterns context
+                                                 small-bound-relation?))))
   ([context candidates]
     (or (input-bound-eav-group context candidates)
         (some
@@ -284,7 +293,8 @@
                        (not (db/pending-tx-cache? source))
                        (db/ref? source attr)
                        (shape/binding-var? entity-sym)
-                       ;; Exactly one side is bound, so the symbols already differ.
+                       ;; Exactly one side is bound, so the symbols already
+                       ;; differ.
                        ;; The scan appends a new column. An entity in a larger
                        ;; relation still needs to be joined with the matches.
                        (nil? (rel-for-var context entity-sym))
@@ -292,7 +302,8 @@
                        (let [rel (rel-for-var context value-sym)
                              idx (int (get (:attrs rel) value-sym))]
                          (every? #(let [value (aget ^objects % idx)]
-                                    (and (int? value) (not (neg? (long value)))))
+                                    (and (int? value)
+                                         (not (neg? (long value)))))
                                  (:tuples rel))))
               [candidate]))
           candidates))))
@@ -301,7 +312,8 @@
   [context input output candidates]
   (let [clause-idxs (into #{} (map :clause-idx) candidates)]
     (-> context
-        (update :rels (fn [rels] (mapv #(if (identical? % input) output %) rels)))
+        (update :rels (fn [rels] (mapv #(if (identical? % input) output %)
+                                       rels)))
         (update-in [:parsed-q :qwhere] #(u/remove-idxs clause-idxs %))
         (update-in [:parsed-q :qorig-where] #(u/remove-idxs clause-idxs %)))))
 
@@ -315,44 +327,45 @@
   [context candidates]
   (let [{:keys [source source-sym entity-sym value-sym value-bound? attr]}
         (first candidates)
-        schema       (db/-schema source)
-        candidates   (vec
-                       (sort-by #(get-in schema [(:attr %) :db/aid])
+        schema      (db/-schema source)
+        candidates  (vec
+                      (sort-by #(get-in schema [(:attr %) :db/aid])
+                               candidates))
+        bound-sym   (if value-bound? value-sym entity-sym)
+        rel         (rel-for-var context bound-sym)
+        ^List input (:tuples rel)
+        bound-idx   (long (get (:attrs rel) bound-sym))
+        attrs-v     (mapv (fn [{:keys [attr]}]
+                            [attr {:skip? false}])
+                          candidates)
+        tuples      (or (if value-bound?
+                          (db/-val-eq-scan-e-list source input bound-idx attr)
+                          (db/-eav-scan-v-list source input bound-idx attrs-v))
+                        (FastList.))
+        base-idx    (long (count (:attrs rel)))
+        attrs       (reduce-kv
+                      (fn [attrs idx candidate]
+                        (assoc attrs (if value-bound?
+                                       (:entity-sym candidate)
+                                       (:value-sym candidate))
+                               (unchecked-add base-idx (long idx))))
+                      (:attrs rel) candidates)
+        single?     (if value-bound?
+                      (unique-attr? source attr)
+                      (not-any? #(= :db.cardinality/many
+                                    (get-in schema
+                                            [(:attr %) :db/cardinality]))
                                 candidates))
-        bound-sym    (if value-bound? value-sym entity-sym)
-        rel          (rel-for-var context bound-sym)
-        ^List input  (:tuples rel)
-        bound-idx    (long (get (:attrs rel) bound-sym))
-        attrs-v      (mapv (fn [{:keys [attr]}]
-                             [attr {:skip? false}])
-                           candidates)
-        tuples       (or (if value-bound?
-                           (db/-val-eq-scan-e-list source input bound-idx attr)
-                           (db/-eav-scan-v-list source input bound-idx attrs-v))
-                         (FastList.))
-        base-idx     (long (count (:attrs rel)))
-        attrs        (reduce-kv
-                       (fn [attrs idx candidate]
-                         (assoc attrs (if value-bound?
-                                        (:entity-sym candidate)
-                                        (:value-sym candidate))
-                                (unchecked-add base-idx (long idx))))
-                       (:attrs rel) candidates)
-        single?      (if value-bound?
-                       (unique-attr? source attr)
-                       (not-any? #(= :db.cardinality/many
-                                     (get-in schema [(:attr %) :db/cardinality]))
-                                 candidates))
-        enriched     (cond-> (r/relation! attrs tuples)
-                       single? (r/with-unique-keys-from rel))
-        stage        {:strategy      (bound-scan-strategy candidates)
-                      :source        source-sym
-                      :entity        entity-sym
-                      :bound         bound-sym
-                      :attributes    (mapv :attr candidates)
-                      :patterns      (mapv :pattern candidates)
-                      :input-tuples  (.size input)
-                      :output-tuples (.size ^List tuples)}]
+        enriched    (cond-> (r/relation! attrs tuples)
+                      single? (r/with-unique-keys-from rel))
+        stage       {:strategy      (bound-scan-strategy candidates)
+                     :source        source-sym
+                     :entity        entity-sym
+                     :bound         bound-sym
+                     :attributes    (mapv :attr candidates)
+                     :patterns      (mapv :pattern candidates)
+                     :input-tuples  (.size input)
+                     :output-tuples (.size ^List tuples)}]
     {:context (replace-bound-patterns context rel enriched candidates)
      :stage stage}))
 
@@ -363,7 +376,8 @@
 (defn- posting-key-type?
   [schema attr]
   (let [{:db/keys [valueType cardinality aid]} (schema attr)]
-    (and aid (#{:db.type/ref :db.type/long} valueType)
+    (and aid
+         (#{:db.type/ref :db.type/long} valueType)
          (not= :db.cardinality/many cardinality))))
 
 (defn- bound-target-patterns
@@ -394,21 +408,24 @@
     (when (loop [i 0]
             (if (< i (.size input))
               (let [v (aget ^objects (.get input i) idx)]
-                (when (and (int? v) (or (not ref?) (not (neg? (long v)))))
+                (when (and (int? v)
+                           (or (not ref?) (not (neg? (long v)))))
                   (when (= 1 (.addToValue frequencies (long v) (int 1)))
                     (.add keys (object-array [v])))
                   (when (<= (.size keys) max-keys)
                     (recur (unchecked-inc-int i)))))
               true))
       (let [store (.-store source)]
-        (loop [i 0 postings 0 expanded 0]
+        (loop [i        0
+               postings 0
+               expanded 0]
           (if (< i (.size keys))
-            (let [_   (timeout/assert-time-left deadline)
-                  v   (aget ^objects (.get keys i) 0)
-                  n   (min (long (av-size store attr v))
-                           (inc (- bound-target-posting-limit postings)))
-                  p   (+ postings n)
-                  w   (+ expanded (* n (.get frequencies (long v))))]
+            (let [_ (timeout/assert-time-left deadline)
+                  v (aget ^objects (.get keys i) 0)
+                  n (min (long (av-size store attr v))
+                         (inc (- bound-target-posting-limit postings)))
+                  p (+ postings n)
+                  w (+ expanded (* n (.get frequencies (long v))))]
               (if (> p bound-target-posting-limit)
                 ;; Keep a lower bound for pricing the original expansion.
                 ;; A target with incomplete counts is not used for eager reads.
@@ -419,7 +436,8 @@
 
 (defn- price-bound-targets
   [source input patterns original]
-  (let [{:keys [distinct-keys postings expanded-rows]} original
+  (let [{:keys [distinct-keys postings expanded-rows]}
+        original
         inputs   (relation-size input)
         columns  (long (dec (count patterns)))
         baseline (+ (double (estimate-link-cost distinct-keys postings))
@@ -431,52 +449,69 @@
     ;; Every projected key must retain its equality semantics in native scans.
     (when (every? some? profiles)
       (->> (map vector patterns profiles)
-           (keep (fn [[anchor {:keys [keys distinct-keys postings] :as profile}]]
-                   (when keys
-                     (let [cost (+ (double (estimate-link-cost distinct-keys postings))
-                                   (double (estimate-scan-v-cost postings columns 0 0))
-                                   (double (estimate-hash-join-cost inputs postings)))]
-                       (when (< cost baseline)
-                         {:anchor anchor :profile profile :cost cost
-                          :patterns patterns :input input})))))
+           (keep
+             (fn [[anchor {:keys [keys distinct-keys postings] :as profile}]]
+               (when keys
+                 (let [cost (+ (double (estimate-link-cost distinct-keys
+                                                           postings))
+                               (double (estimate-scan-v-cost postings columns 0
+                                                             0))
+                               (double (estimate-hash-join-cost
+                                         inputs postings)))]
+                   (when (< cost baseline)
+                     {:anchor anchor :profile profile :cost cost
+                      :patterns patterns :input input})))))
            (sort-by :cost)
            first))))
 
 (defn- bound-target-choice
-  [context candidates {:keys [source entity-sym value-sym attr value-bound?] :as anchor}]
-  (when (and c/hash-join-batched-probes? (< 1 (count candidates))
-             value-bound? (instance? DB source) (instance? Store (:store source))
-             (not (db/pending-tx-cache? source)) (not (rel-for-var context entity-sym)))
+  [context candidates {:keys [source entity-sym value-sym attr value-bound?]
+                       :as anchor}]
+  (when (and c/hash-join-batched-probes?
+             (< 1 (count candidates))
+             value-bound?
+             (instance? DB source)
+             (instance? Store (:store source))
+             (not (db/pending-tx-cache? source))
+             (not (rel-for-var context entity-sym)))
     (let [schema (db/-schema source)
           rel    (rel-for-var context value-sym)]
-      (when (and rel (posting-key-type? schema attr) (not (unique-attr? source attr)))
-        (let [patterns (bound-target-patterns context candidates anchor rel schema)
+      (when (and rel
+                 (posting-key-type? schema attr)
+                 (not (unique-attr? source attr)))
+        (let [patterns (bound-target-patterns context candidates anchor rel
+                                              schema)
               original (when (< 1 (count patterns))
                          (bound-posting-profile source rel anchor))]
-          (when (and original (> (long (:expanded-rows original))
-                                 collection-input-materialize-threshold))
+          (when (and original
+                     (> (long (:expanded-rows original))
+                        collection-input-materialize-threshold))
             (price-bound-targets source rel patterns original)))))))
 
 (defn- materialize-bound-target
   [context {:keys [anchor profile patterns input]}]
-  (let [{:keys [source source-sym entity-sym attr value-sym]} anchor
-        schema    (db/-schema source)
-        projected (sort-by #(get-in schema [(:attr %) :db/aid])
-                           (remove #(identical? anchor %) patterns))
-        attrs-v   (mapv #(vector (:attr %) {:skip? false}) projected)
-        attrs     (zipmap (into [value-sym entity-sym] (map :value-sym) projected) (range))
-        ^List entities (or (db/-val-eq-scan-e-list source (:keys profile) 0 attr)
+  (let [{:keys [source source-sym entity-sym attr value-sym]}
+        anchor
+        schema         (db/-schema source)
+        projected      (sort-by #(get-in schema [(:attr %) :db/aid])
+                                (remove #(identical? anchor %) patterns))
+        attrs-v        (mapv #(vector (:attr %) {:skip? false}) projected)
+        attrs          (zipmap (into [value-sym entity-sym] (map :value-sym)
+                                     projected) (range))
+        ^List entities (or (db/-val-eq-scan-e-list source (:keys profile) 0
+                                                   attr)
                            (FastList.))
-        tuples    (when-not (.isEmpty entities)
-                    (db/-eav-scan-v-list source entities 1 attrs-v))
-        output    (j/hash-join input (r/relation! attrs tuples))]
+        tuples         (when-not (.isEmpty entities)
+                         (db/-eav-scan-v-list source entities 1 attrs-v))
+        output         (j/hash-join input (r/relation! attrs tuples))]
     {:context (replace-bound-patterns context input output patterns)
      :stage {:strategy :bound-posting-hash :source source-sym :entity entity-sym
              :bound value-sym :attributes (into [attr] (map :attr) projected)
              :patterns (mapv :pattern patterns)
              :distinct-keys (:distinct-keys profile)
              :postings (.size entities)
-             :input-tuples (relation-size input) :output-tuples (relation-size output)}}))
+             :input-tuples (relation-size input)
+             :output-tuples (relation-size output)}}))
 
 (defn- record-input-bound-eav-group!
   [stage]
@@ -492,14 +527,16 @@
    so they constrain the same join component."
   [context]
   (loop [context (materialize-protected-unique-anchors context)]
-    (let [candidates (vec (materializable-bound-patterns context small-bound-relation?))
+    (let [candidates (vec (materializable-bound-patterns
+                            context small-bound-relation?))
           group      (input-bound-scan-group context candidates)
           anchor     (or (first group) (first candidates))
           choice     (bound-target-choice context candidates anchor)]
       (if-let [{:keys [context stage]}
                (if choice
                  (materialize-bound-target context choice)
-                 (when group (materialize-input-bound-scan-group context group)))]
+                 (when group (materialize-input-bound-scan-group
+                               context group)))]
         (do (record-input-bound-eav-group! stage) (recur context))
         (if-let [{:keys [^long clause-idx source pattern]} anchor]
           (let [rel (qresolve/lookup-pattern
@@ -567,10 +604,10 @@
 
 (defn- bounded-pattern-output-count
   ^long [context source pattern ^long cap]
-  (let [pattern (qresolve/resolve-pattern-lookup-refs source pattern)
+  (let [pattern    (qresolve/resolve-pattern-lookup-refs source pattern)
         [e attr v] pattern
-        e-rel   (rel-for-var context e)
-        v-rel   (rel-for-var context v)]
+        e-rel      (rel-for-var context e)
+        v-rel      (rel-for-var context v)]
     (cond
       e-rel
       (let [value-var? (shape/binding-var? v)
@@ -632,7 +669,8 @@
   (into []
         (keep (fn [rel]
                 (let [rows (relation-size rel)]
-                  (when (and (pos? rows) (seq (:attrs rel)))
+                  (when (and (pos? rows)
+                             (seq (:attrs rel)))
                     {:vars   (set (keys (:attrs rel)))
                      :rows   rows
                      :exact? true}))))
@@ -685,14 +723,15 @@
   "Reject a proposed entity seed when even the first follow-up's zero-output
   probe cost exhausts its propagation budget. Uses counts, never seed tuples."
   [context entity ^long rows ^double budget]
-  (let [groups (abstract-bound-groups context)
+  (let [groups     (abstract-bound-groups context)
         seed-index (count groups)
-        groups (conj groups {:vars #{entity} :rows rows :exact? false})
-        follow (abstract-materializable-bound-pattern context groups #{})]
-    (if (and (:entity-bound? follow) (= seed-index (:group-idx follow)))
+        groups     (conj groups {:vars #{entity} :rows rows :exact? false})
+        follow     (abstract-materializable-bound-pattern context groups #{})]
+    (if (and (:entity-bound? follow)
+             (= seed-index (:group-idx follow)))
       (let [{:keys [source pattern]} follow
-            cost (projected-pattern-materialization-cost
-                   source (second pattern) rows 0)]
+            cost                     (projected-pattern-materialization-cost
+                                       source (second pattern) rows 0)]
         (if (<= budget cost)
           {:eligible? false
            :guardrail {:phase :seed-propagation-preflight
@@ -712,17 +751,18 @@
     (if (:exact? group)
       (bounded-pattern-output-count context source pattern cap)
       (let [[_ attr value] pattern
-            input-rows (long (:rows group))
-            scan-rows  (long (db/-count source [nil attr nil]))
+            input-rows     (long (:rows group))
+            scan-rows      (long (db/-count source [nil attr nil]))
             cardinality-many?
             (= :db.cardinality/many
                (get-in (db/-schema source) [attr :db/cardinality]))
-            value-var? (shape/binding-var? value)
-            existence? (or (= value '_) (shape/placeholder? value))
+            value-var?     (shape/binding-var? value)
+            existence?     (or (= value '_) (shape/placeholder? value))
             estimated
-            (if (and entity-bound? (or existence?
-                                       (not value-var?)
-                                       (not cardinality-many?)))
+            (if (and entity-bound?
+                     (or existence?
+                         (not value-var?)
+                         (not cardinality-many?)))
               (min input-rows scan-rows)
               (long
                 (min (double scan-rows)
@@ -771,9 +811,9 @@
           (let [pattern-vars (into #{}
                                    (filter shape/binding-var?)
                                    [(first pattern) (nth pattern 2 nil)])
-                next-group  {:vars   (set/union (:vars group) pattern-vars)
-                             :rows   output-count
-                             :exact? false}]
+                next-group   {:vars   (set/union (:vars group) pattern-vars)
+                              :rows   output-count
+                              :exact? false}]
             (recur (assoc groups group-idx next-group)
                    (conj consumed clause-idx)
                    new-cost

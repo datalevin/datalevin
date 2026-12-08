@@ -46,7 +46,8 @@
                                 observed-output
                                 (or (:sample-size merge-step) 0)))
         source-size     (.size source)
-        sampled-fanout  (when (and (pos? input-size) (pos? output-size))
+        sampled-fanout  (when (and (pos? input-size)
+                                   (pos? output-size))
                            (/ (double output-size) (double input-size)))
         ;; Cached plans retain bounded sample cardinalities. If none are
         ;; available, the analyzed AVE value-frequency ratio is a cheap
@@ -55,7 +56,7 @@
         fanout          (or sampled-fanout
                             (double (db/-default-ratio db attr)))]
     (when (pos? source-size)
-      (let [fanout    (double fanout)
+      (let [fanout   (double fanout)
             estimate (* (double source-size) fanout)]
         (when (and (>= fanout terminal-composition-min-fanout)
                    (>= estimate
@@ -74,22 +75,22 @@
                  (nil? (:result merge-step))
                  (= 1 (count attrs-v))
                  (= 1 (count (:vars merge-step))))
-        (let [[attr opts] (first attrs-v)
-              input-attrs (cols/cols->attrs (:cols input-step))
-              index       (long (:index merge-step))
-              join-var    (some-> (:cols input-step) (nth index)
-                                  (#(if (set? %)
-                                      (some (fn [x]
-                                              (when (symbol? x) x)) %)
-                                      %)))
-              value-var   (first (:vars merge-step))
+        (let [[attr opts]  (first attrs-v)
+              input-attrs  (cols/cols->attrs (:cols input-step))
+              index        (long (:index merge-step))
+              join-var     (some-> (:cols input-step) (nth index)
+                                   (#(if (set? %)
+                                       (some (fn [x]
+                                               (when (symbol? x) x)) %)
+                                       %)))
+              value-var    (first (:vars merge-step))
               target-attrs {join-var 0, value-var 1}
-              source-only (filterv #(and (contains? input-attrs %)
-                                         (not (contains? target-attrs %)))
-                                   terminal-symbols)
-              target-only (filterv #(and (contains? target-attrs %)
-                                         (not (contains? input-attrs %)))
-                                   terminal-symbols)]
+              source-only  (filterv #(and (contains? input-attrs %)
+                                          (not (contains? target-attrs %)))
+                                    terminal-symbols)
+              target-only  (filterv #(and (contains? target-attrs %)
+                                          (not (contains? input-attrs %)))
+                                    terminal-symbols)]
           (when (and join-var
                      (keyword? attr)
                      (not (:skip? opts))
@@ -155,7 +156,8 @@
   "Find a final unconstrained posting expansion followed by checks that only
   depend on the matched entity. Its bag cardinality does not need joined rows."
   [db steps step-type]
-  (when (and (< 2 (count steps)) (instance? DB db)
+  (when (and (< 2 (count steps))
+             (instance? DB db)
              (instance? Store (.-store ^DB db)))
     (let [merge-step (peek steps)
           link       (peek (pop steps))
@@ -186,7 +188,8 @@
                              (every? #(not= :db.cardinality/many
                                             (:db/cardinality (get schema %)))
                                      attrs))
-                      (mapv (fn [[a opts]] [a (assoc opts :skip? true)]) attrs-v)
+                      (mapv (fn [[a opts]] [a (assoc opts :skip? true)])
+                            attrs-v)
                       attrs-v)})))))
 
 (defn posting-batch-keys
@@ -204,11 +207,12 @@
 (defn count-posting-keys
   "Weight each qualifying posting by the number of input rows with its key."
   ^long [db {:keys [attr attrs-v]} ^long total [keys ^QueryKey$KeyMap counts]]
-  (let [matches (db/-val-eq-scan-e-list db keys 0 attr)
+  (let [matches          (db/-val-eq-scan-e-list db keys 0 attr)
         ^List qualifying (db/-eav-scan-v-list db matches 1 attrs-v)
-        n (long (if qualifying (.size qualifying) 0))]
+        n                (long (if qualifying (.size qualifying) 0))]
     (timeout/assert-time-left)
-    (loop [i 0 total total]
+    (loop [i     0
+           total total]
       (if (< i n)
         (let [key (aget ^objects (.get qualifying i) 0)]
           (recur (inc i) (Math/addExact total (long (.get counts key)))))

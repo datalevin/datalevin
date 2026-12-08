@@ -11,6 +11,7 @@
   "Exhaustive execution of captured v2 access plans. Provider batches are
   borrowed only during delivery; a retaining operator must own its output."
   (:require
+   [datalevin.inline :as inl]
    [datalevin.join :as join]
    [datalevin.parser]
    [datalevin.query.access :as access]
@@ -40,19 +41,25 @@
   (when-not ok
     (fail! :query-source/invalid phase)))
 
-(defn- nonnegative? [x] (and (integer? x) (<= 0 x Long/MAX_VALUE)))
+(defn- nonnegative? [x] (and (integer? x)
+                             (<= 0 x Long/MAX_VALUE)))
 
 (defn- matching-column? [column supplied]
-  (when (and (value/plain-map? column) (= 3 (count column)))
+  (when (and (value/plain-map? column)
+             (= 3 (count column)))
     (let [{:keys [variable type nullable?]} column]
-      (and variable type (some? nullable?)
-           (= variable (:variable supplied)) (= type (:type supplied))
+      (and variable
+           type
+           (some? nullable?)
+           (= variable (:variable supplied))
+           (= type (:type supplied))
            (= nullable? (:nullable? supplied))))))
 
 (defn- matching-columns?
   "Compare the ordered layout, ignoring provider annotations on typed columns."
   [planned columns]
-  (and (vector? planned) (vector? columns)
+  (and (vector? planned)
+       (vector? columns)
        (let [n (count planned)]
          (and (= n (count columns))
               (loop [i 0]
@@ -64,41 +71,52 @@
   "Bind the selected plan to this invocation and construct its open request."
   [runtime group path dependent?]
   (control/check-active! (:control runtime))
-  (let [{:keys [method options]} path
+  (let [{:keys [method options]}      path
         {:keys [request alternative]} (:capture options)
-        context (:context group)]
+        context                       (:context group)]
     (ensure! (and (= :query-source method)
                   (identical? (:control runtime) (:control context))
                   (= (:query-id runtime) (:query-id context))
                   (= 2 (:spi-version context))
                   (identical? (:consumption options) (:consumption group))
-                  (satisfies? source/IQuerySourceSession (:session group))
+                  (inl/implements-protocol? source/IQuerySourceSession
+                                            (:session group))
                   (= context (select-keys request common-keys)))
              :open)
-    (let [{:keys [source-symbol region-id scope-id alternative-id]} options
+    (let [{:keys [source-symbol region-id scope-id alternative-id]}
+          options
           descriptor (:source-descriptor request)]
       (ensure! (and (= source-symbol (:source-symbol request))
-                    (= region-id (:region-id request)) (nonnegative? region-id)
+                    (= region-id (:region-id request))
+                    (nonnegative? region-id)
                     (= scope-id (:scope-id request) (:scope-id alternative)
                        (get-in descriptor [:scope :id]))
-                    (= alternative-id (:id alternative)) (some? (:plan alternative))
+                    (= alternative-id (:id alternative))
+                    (some? (:plan alternative))
                     (= :all-bindings (:completion alternative)))
                :open)
-      (let [entry (some #(when (= source-symbol (:symbol %)) %) (:entries group))]
-        (ensure! (and entry (identical? descriptor (:descriptor entry))) :open))
-      (ensure! (and (matching-columns? (:requires options) (:requires alternative))
+      (let [entry (some #(when (= source-symbol (:symbol %)) %)
+                        (:entries group))]
+        (ensure! (and entry
+                      (identical? descriptor (:descriptor entry))) :open))
+      (ensure! (and (matching-columns? (:requires options)
+                                       (:requires alternative))
                     (= dependent? (boolean (seq (:requires alternative))))
-                    (matching-columns? (:columns options) (:columns alternative)))
+                    (matching-columns? (:columns options)
+                                       (:columns alternative)))
                :open)
       {:alternative alternative
        :request (cond-> (assoc context
-                               :alternative-id (:id alternative) :plan (:plan alternative)
+                               :alternative-id (:id alternative) :plan
+                               (:plan alternative)
                                :source-symbol source-symbol
-                               :definition-fingerprint (:definition-fingerprint descriptor)
+                               :definition-fingerprint
+                               (:definition-fingerprint descriptor)
                                :scope-id scope-id :region-id region-id)
                   (contains? (:properties alternative) :consumption-group)
                   (assoc :consumption-group
-                         (get-in alternative [:properties :consumption-group])))})))
+                         (get-in alternative
+                                 [:properties :consumption-group])))})))
 
 (defn- deliver-batch!
   [runtime columns dependent? request batch deliver!]
@@ -151,7 +169,7 @@
       (let [cursor (rt/invoke
                      runtime :open
                      #(source/-open-cursor (:session group) request))]
-        (ensure! (satisfies? source/IQuerySourceCursor cursor) :open)
+        (ensure! (inl/implements-protocol? source/IQuerySourceCursor cursor) :open)
         ;; Own the returned resource before checking a cancellation that won
         ;; the handoff race. Keep concurrency reserved through provider close.
         (vreset! close
@@ -208,7 +226,8 @@
   "Exhaust one input-free access. emit! borrows one row until it returns.
   This path constructs no binding IDs, input vectors, or association indexes."
   [runtime group plan emit!]
-  (scan-captured! runtime group (captured! runtime group (:path plan) false) emit!))
+  (scan-captured! runtime group (captured! runtime group (:path plan) false)
+                  emit!))
 
 (defn- lookup-keys!
   [runtime group {:keys [alternative request]} ids collect! emit!]
@@ -265,7 +284,8 @@
   [input-cols tuples runtime keys requires]
   (let [positions (zipmap input-cols (range))
         required  (mapv #(get positions (:variable %)) requires)
-        width     (count input-cols) ctl (:control runtime)]
+        width     (count input-cols)
+        ctl       (:control runtime)]
     (ensure! (every? some? required) :execution)
     (let [^Iterator iterator (clojure.lang.RT/iter tuples)]
       (while (.hasNext iterator)
@@ -340,25 +360,25 @@
              (nil? (:required-count bounds))
              (nil? (:max-candidates work)))
         :execution)
-      (let [capture      (captured! runtime group path dependent?)
-            _            (own! (control/reserve! ctl {:retained-bytes 2048}))
-            output       (FastList.)
-            input-tokens (volatile! [])
+      (let [capture         (captured! runtime group path dependent?)
+            _               (own! (control/reserve! ctl {:retained-bytes 2048}))
+            output          (FastList.)
+            input-tokens    (volatile! [])
             ;; Realize maps once under admission, including a streaming/reused
             ;; input tuple. Collector deduplication never reads a mutable outer
             ;; tuple again. Input-free cross products also keep owned witnesses.
-            outer-input? (or (seq input-cols) (some? tuples))
-            unit-input?  (and (empty? input-cols)
-                              (instance? List tuples)
-                              (= 1 (.size ^List tuples)))
+            outer-input?    (or (seq input-cols) (some? tuples))
+            unit-input?     (and (empty? input-cols)
+                                 (instance? List tuples)
+                                 (= 1 (.size ^List tuples)))
 
-            _ (when unit-input?
-                (let [tuple (.get ^List tuples 0)]
-                  (ensure!
-                    (or (and (instance? object-array-class tuple)
-                             (zero? (alength ^objects tuple)))
-                        (and (vector? tuple)
-                             (empty? tuple))) :execution)))
+            _               (when unit-input?
+                              (let [tuple (.get ^List tuples 0)]
+                                (ensure!
+                                  (or (and (instance? object-array-class tuple)
+                                           (zero? (alength ^objects tuple)))
+                                      (and (vector? tuple)
+                                           (empty? tuple))) :execution)))
 
             outers
             (when outer-input?
@@ -370,22 +390,24 @@
                       (vswap! input-tokens conj token)
                       bindings)))
                 tuples))
-            input-positions    (zipmap input-cols (range))
-            returned-positions (zipmap (map :variable columns) (range))
-            shared             (into []
-                                     (keep
-                                       (fn [[v i]]
-                                         (when-some [j (get input-positions v)]
-                                           [j i])))
-                                     returned-positions)
-            projection         (mapv
-                                 (fn [v]
-                                   (if-some [i (get returned-positions v)]
-                                     [true i]
-                                     [false (get input-positions v)]))
-                                 output-cols)
+            input-positions (zipmap input-cols (range))
+            returned-positions
+            (zipmap (map :variable columns) (range))
+            shared          (into []
+                                  (keep
+                                    (fn [[v i]]
+                                      (when-some [j (get input-positions v)]
+                                        [j i])))
+                                  returned-positions)
+            projection      (mapv
+                              (fn [v]
+                                (if-some [i (get returned-positions v)]
+                                  [true i]
+                                  [false (get input-positions v)]))
+                              output-cols)
 
-            _ (ensure! (every? (comp some? second) projection) :execution)
+            _
+            (ensure! (every? (comp some? second) projection) :execution)
 
             save-tuple!
             (fn [outer row]
@@ -429,7 +451,8 @@
                         ;; Includes the object array, list slot and the
                         ;; transient owned vector in the conservative copy.
                         (.add output
-                              (object-array (value/owned-copy values check!))))))
+                              (object-array
+                                (value/owned-copy values check!))))))
                   (finally
                     (control/release! scratch)))))]
         (try
@@ -447,7 +470,8 @@
                   outer-input?
                   (let [owned (into [] outers)]
                     (if (empty? owned) output
-                        (let [left-rows  (FastList.) right-rows (FastList.)
+                        (let [left-rows  (FastList.)
+                              right-rows (FastList.)
                               right-cols (mapv :variable columns)]
                           (own!
                             (control/reserve!
@@ -463,7 +487,8 @@
                             (.add left-rows
                                   (object-array (mapv outer input-cols))))
                           ;; The shared join borrows these detached values. Keep
-                          ;; their reservations through the invocation, including
+                          ;; their reservations through the invocation,
+                          ;; including
                           ;; after the provider releases its final batch.
                           (doseq [token @input-tokens] (own! token))
                           (vreset! input-tokens [])
@@ -476,23 +501,28 @@
                                       (value/owned-copy row check!)))))
                           (let [joined
                                 (join/hash-join-bounded
-                                  (relation/relation! (zipmap input-cols (range))
-                                                      left-rows)
-                                  (relation/relation! (zipmap right-cols (range))
-                                                      right-rows)
+                                  (relation/relation!
+                                    (zipmap input-cols (range))
+                                    left-rows)
+                                  (relation/relation!
+                                    (zipmap right-cols (range))
+                                    right-rows)
                                   {:check!  check!
                                    :reserve!
                                    (fn [^long rows bytes]
                                      (when (> rows Integer/MAX_VALUE)
                                        (fail! :query-source/limit :reserve))
-                                     (control/reserve! ctl {:retained-bytes bytes}))
+                                     (control/reserve!
+                                       ctl {:retained-bytes bytes}))
                                    :retain! own! :release! control/release!})]
                             (ensure!
                               (= output-cols (mapv key
-                                                   (sort-by val (:attrs joined))))
+                                                   (sort-by
+                                                     val (:attrs joined))))
                               :execution)
                             (:tuples joined)))))
-                  :else (do (scan-captured! runtime group capture #(save! {} %)) output))]
+                  :else (do (scan-captured! runtime group capture #(save! {} %))
+                          output))]
             (check!)
             (let [held @tokens]
               ;; Shared operators may retain these tuples after cursor/session
@@ -542,7 +572,8 @@
             (let [^objects tuple (.get tuples i)]
               (binding/add! keys (mapv #(aget tuple (int %)) required) i))))
         (fn [i row]
-          (let [idx (int i) ^objects outer (.get tuples idx)]
+          (let [idx            (int i)
+                ^objects outer (.get tuples idx)]
             ;; Run residual checks even after a match. Errors on later rows
             ;; and incomplete cursors must still fail the invocation.
             (when (and (every?
@@ -562,7 +593,8 @@
 (defn method
   "Shared AccessStep implementation for already acquired/captured v2 paths.
   Pass the SAME delay of binding/id-space! to all methods in one invocation.
-  No source detection, planning callback, or ID space is created by this factory."
+  No source detection, planning callback, or ID space is created by this
+  factory."
   [runtime group ids]
   (reify
     access/IAccessMethod

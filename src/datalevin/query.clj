@@ -46,7 +46,8 @@
   ;; binding builds a hash map even for three entries. An array-map literal
   ;; keeps the same binding frame and restoration without that temporary trie.
   `(do
-     (push-thread-bindings {#'qcache/*cache?* (and qcache/*cache?* *cache?*)
+     (push-thread-bindings {#'qcache/*cache?* (and qcache/*cache?*
+                                                   *cache?*)
                             #'qcache/*query-cache* *query-cache*
                             #'qo/*plan-cache* *plan-cache*})
      (try ~@body (finally (pop-thread-bindings)))))
@@ -82,7 +83,8 @@
   (let [parsed-q (qcache/parsed-q q *query-cache*)]
     (qexec/mark-parsing-finished!)
     (qcache/q-result parsed-q inputs nil
-                    (and qcache/*cache?* *cache?*) run-native-query)))
+                    (and qcache/*cache?*
+                         *cache?*) run-native-query)))
 
 (defn- plan-only
   [q & inputs]
@@ -96,7 +98,8 @@
   its final output. Intended for offline cardinality experiments."
   [query & inputs]
   (when (source-inputs? inputs)
-    (raise "Query-source count-plan is unsupported" {:error :query-source/unsupported}))
+    (raise "Query-source count-plan is unsupported"
+           {:error :query-source/unsupported}))
   (with-query-runtime
     (let [parsed-q (qcache/parsed-q query)]
       (qexec/mark-parsing-finished!)
@@ -121,7 +124,10 @@
   and its backing store is a remote one, where the remote-db in the inputs is
   replaced by `:remote-db-placeholder, otherwise return `nil`"
   [inputs]
-  (loop [remaining (seq inputs) idx 0 remote-db nil remote-idx nil]
+  (loop [remaining  (seq inputs)
+         idx        0
+         remote-db  nil
+         remote-idx nil]
     (if remaining
       (let [input (first remaining)]
         (if (db/-searchable? input)
@@ -132,7 +138,8 @@
                      (not (db/pending-tx-cache? input)))
             (recur (next remaining) (inc idx) input idx))
           (recur (next remaining) (inc idx) remote-db remote-idx)))
-      (when (and remote-db (db/db? remote-db))
+      (when (and remote-db
+                 (db/db? remote-db))
         [(.-store ^DB remote-db)
          (assoc (vec inputs) remote-idx :remote-db-placeholder)]))))
 
@@ -142,9 +149,11 @@
   ([store query inputs validate execute]
    (db/check-remote-read! store)
    ;; Secondary indexes, server functions and UDF registries can change without
-   ;; a source transaction. Their result tokens are only available on the server.
+   ;; a source transaction. Their result tokens are only available on the
+   ;; server.
    ;; Inputs can supply index calls through rules or nested queries.
-   (if (and *cache?* qcache/*cache?*
+   (if (and *cache?*
+            qcache/*cache?*
             (db/cache-active? store)
             (not-any? #(and (symbol? %)
                             (or (namespace %) (= 'udf %)
@@ -174,7 +183,8 @@
 
 (defn- check-query-input-count!
   [inputs ^long expected]
-  (when-not (and (vector? inputs) (== expected (long (count inputs))))
+  (when-not (and (vector? inputs)
+                 (== expected (long (count inputs))))
     (raise "Prepared query inputs must be a vector with " expected " values"
            {:error :prepared/query-inputs :expected expected})))
 
@@ -211,7 +221,8 @@
         (if (identical? result point/unsupported)
           (do
             (qexec/mark-parsing-finished!)
-            (execute inputs (and qcache/*cache?* *cache?*)))
+            (execute inputs (and qcache/*cache?*
+                                 *cache?*)))
           result)))))
 
 (defn query-reader
@@ -227,13 +238,13 @@
   {:pre [(db/db? db)]}
   (let [parsed-q (prepared-query query)
         expected (dec (count (:qin parsed-q)))
-        store (.-store db)
-        remote (when (and (db/remote-prepared-store? store)
-                          (not (db/pending-tx-cache? db)))
-                 (i/prepare-remote-read store :q [query nil]))
+        store    (.-store db)
+        remote   (when (and (db/remote-prepared-store? store)
+                            (not (db/pending-tx-cache? db)))
+                   (i/prepare-remote-read store :q [query nil]))
         ;; The local reader checks the assembled inputs before using caches;
         ;; remote preparations check their supplied inputs before the RPC.
-        reader (when-not remote (result-reader parsed-q))]
+        reader   (when-not remote (result-reader parsed-q))]
     (if remote
       (prepared/prepared-read
         (fn [inputs]
@@ -242,7 +253,8 @@
             (raise "Prepared remote queries require exactly one database source"
                    {:error :prepared/query-sources}))
           (let [inputs (into [:remote-db-placeholder] inputs)]
-            (remote-query-result store query inputs #(db/db? db) #(remote inputs)))))
+            (remote-query-result store query inputs #(db/db? db)
+                                 #(remote inputs)))))
       (prepared/prepared-read
         (fn [inputs]
           (check-query-input-count! inputs expected)

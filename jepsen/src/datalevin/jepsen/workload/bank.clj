@@ -25,12 +25,14 @@
                        [?e :bank/balance ?balance]]]
     (i/inter-fn [db from-id to-id amount]
                   (let [from-id (long from-id)
-                      to-id (long to-id)
-                      amount (long amount)]
+                        to-id   (long to-id)
+                        amount  (long amount)]
                   (if (= from-id to-id)
                     []
-                    (if-some [[from-entid from-bal] (first (d/q account-query db from-id))]
-                      (if-some [[to-entid to-bal] (first (d/q account-query db to-id))]
+                    (if-some [[from-entid
+                               from-bal] (first (d/q account-query db from-id))]
+                      (if-some [[to-entid
+                                 to-bal] (first (d/q account-query db to-id))]
                         (if (and (integer? from-bal)
                                  (integer? to-bal)
                                  (not (neg? amount))
@@ -79,20 +81,20 @@
 (defn- all-balances
   [db account-count]
   (let [account-count (long account-count)
-        balances (into {}
-                       (map (fn [[account-id balance]]
-                              [(long account-id) (long balance)]))
-                       (d/q '[:find ?account-id ?balance
-                              :where
-                              [?e :bank/id ?account-id]
-                              [?e :bank/balance ?balance]]
-                            db))]
+        balances      (into {}
+                            (map (fn [[account-id balance]]
+                                   [(long account-id) (long balance)]))
+                            (d/q '[:find ?account-id ?balance
+                                   :where
+                                   [?e :bank/id ?account-id]
+                                   [?e :bank/balance ?balance]]
+                                 db))]
     (mapv balances (range account-count))))
 
 (defn- ensure-tx-fns!
   [conn]
-  (let [db @conn
-        idents (mapv :db/ident tx-fn-entities)
+  (let [db      @conn
+        idents  (mapv :db/ident tx-fn-entities)
         present (set (d/q '[:find [?ident ...]
                             :in $ [?ident ...]
                             :where
@@ -160,9 +162,10 @@
   [cluster-id account-count initial-balance]
   (let [timeout-ms (local/workload-setup-timeout-ms cluster-id
                                                     default-setup-timeout-ms)
-        deadline (+ (System/currentTimeMillis) timeout-ms)
-        expected-balances (vec (repeat (long account-count)
-                                       (long initial-balance)))]
+        deadline   (+ (System/currentTimeMillis) timeout-ms)
+        expected-balances
+        (vec (repeat (long account-count)
+                     (long initial-balance)))]
     (loop [last-snapshot nil]
       (let [live-nodes (-> (local/cluster-state cluster-id) :live-nodes sort)
             snapshot   (into {}
@@ -193,8 +196,9 @@
                       :previous-snapshot last-snapshot}]
             (log/warn "Timed out waiting for bank seed state on live nodes"
                       data)
-            (throw (ex-info "Timed out waiting for bank seed state on live nodes"
-                            data))))))))
+            (throw
+              (ex-info "Timed out waiting for bank seed state on live nodes"
+                       data))))))))
 
 (defn- ensure-bank-initialized!
   [test account-count initial-balance]
@@ -221,15 +225,16 @@
   [conn account-count op]
   (case (:f op)
     :transfer
-    (let [{:keys [from to amount]} (:value op)
-          from (long from)
-          to (long to)
-          amount (long amount)
-          report (d/transact! conn [[:bank/transfer from to amount]])
+    (let [{:keys [from to amount]}
+          (:value op)
+          from        (long from)
+          to          (long to)
+          amount      (long amount)
+          report      (d/transact! conn [[:bank/transfer from to amount]])
           db-snapshot (or (:db-after report) (:db-before report))
-          applied? (boolean (seq (:tx-data report)))
-          after-from (account-balance db-snapshot from)
-          after-to (account-balance db-snapshot to)]
+          applied?    (boolean (seq (:tx-data report)))
+          after-from  (account-balance db-snapshot from)
+          after-to    (account-balance db-snapshot to)]
         {:from from
          :to to
          :amount amount
@@ -391,7 +396,7 @@
 
 (defn- bank-checker
   [account-count initial-balance]
-  (let [account-count (long account-count)
+  (let [account-count  (long account-count)
         expected-total (* account-count (long initial-balance))]
     (reify checker/Checker
       (check [_ _test history _opts]
@@ -402,18 +407,18 @@
                                                    (vector? value))))
                                     (map :value)
                                     vec)
-              invalid-reads (->> successful-reads
-                                 (keep-indexed
-                                  (fn [idx balances]
-                                    (when-let [reason
-                                               (balances-invalid-reason
-                                                balances
-                                                account-count
-                                                expected-total)]
-                                      {:read-index idx
-                                       :error reason
-                                       :balances balances})))
-                                 vec)]
+              invalid-reads    (->> successful-reads
+                                    (keep-indexed
+                                     (fn [idx balances]
+                                       (when-let [reason
+                                                  (balances-invalid-reason
+                                                   balances
+                                                   account-count
+                                                   expected-total)]
+                                         {:read-index idx
+                                          :error reason
+                                          :balances balances})))
+                                    vec)]
           {:valid? (if (seq successful-reads)
                      (empty? invalid-reads)
                      :unknown)
@@ -426,11 +431,11 @@
 (defn- random-transfer-op
   [account-count max-transfer]
   (let [account-count (long account-count)
-        from (rand-int (int account-count))
-        to-base (rand-int (max 1 (dec (int account-count))))
-        to (if (>= to-base from)
-             (inc to-base)
-             to-base)]
+        from          (rand-int (int account-count))
+        to-base       (rand-int (max 1 (dec (int account-count))))
+        to            (if (>= to-base from)
+                        (inc to-base)
+                        to-base)]
     {:type :invoke
      :f :transfer
      :value {:from from
@@ -467,9 +472,9 @@
 
 (defn workload
   [opts]
-  (let [account-count (long (or (:key-count opts) 8))
+  (let [account-count   (long (or (:key-count opts) 8))
         initial-balance (long (or (:account-balance opts) 100))
-        max-transfer (long (or (:max-transfer opts) 5))]
+        max-transfer    (long (or (:max-transfer opts) 5))]
     (when (< account-count 2)
       (throw (ex-info "bank workload requires at least 2 accounts"
                       {:key-count account-count})))

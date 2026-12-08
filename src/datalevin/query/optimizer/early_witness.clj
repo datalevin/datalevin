@@ -52,8 +52,10 @@
 (defn- local-lookup?
   "A single EAV lookup on a branch-local column, independent of outer values."
   [step index]
-  (and (= :merge (qplan/step-type step)) (= index (:index step))
-       (nil? (:result step)) (= 1 (count (:attrs-v step)))
+  (and (= :merge (qplan/step-type step))
+       (= index (:index step))
+       (nil? (:result step))
+       (= 1 (count (:attrs-v step)))
        (nil? (:fidx (second (first (:attrs-v step)))))))
 
 (defn- witness-chain
@@ -64,9 +66,12 @@
         [check :as checks]     (:steps tail)
         cols                   (:cols (peek (:steps (peek prefix))))
         width                  (count cols)]
-    (when (and (= 2 (count pair)) (= 1 (count checks))
-               (= :link (qplan/step-type link)) (symbol? (:var link))
-               (nil? (:fidx link)) (local-lookup? lookup width)
+    (when (and (= 2 (count pair))
+               (= 1 (count checks))
+               (= :link (qplan/step-type link))
+               (symbol? (:var link))
+               (nil? (:fidx link))
+               (local-lookup? lookup width)
                (local-lookup? check (inc width)))
       (let [[_ ref-opts]   (first (:attrs-v lookup))
             [_ check-opts] (first (:attrs-v check))
@@ -84,7 +89,8 @@
 (defn- witness-sites
   "Walk back over streaming scans while the correlation key is bound."
   [prefix key]
-  (loop [site (dec (count prefix)) sites #{}]
+  (loop [site  (dec (count prefix))
+         sites #{}]
     (if (neg? site)
       sites
       (let [stage (nth prefix site)]
@@ -113,7 +119,8 @@
 
 (defn- indexed-work
   [store steps check-keys key-index [^List rows weight]]
-  (when (and (some? key-index) (pos? (.size rows))
+  (when (and (some? key-index)
+             (pos? (.size rows))
              (or (= 1.0 (double weight)) (<= min-sample-rows (.size rows))))
     (let [[link lookup check] steps
           summary             (storage/long-key-fanout-summary
@@ -154,7 +161,8 @@
     (loop [i      0
            sample (sampling/initial-sample store root sampling/sample-limit)
            work   {}]
-      (if (and sample (< i (count prefix)))
+      (if (and sample
+               (< i (count prefix)))
         (let [physical (:steps (nth prefix i))
               sample
               (reduce
@@ -225,10 +233,12 @@
         baseline {:site late :access :index
                   :cost (- (long (:cost tail)) (long (:cost (peek prefix))))}
         store    (:store database)]
-    (if (and (instance? Store store) (not (db/pending-tx-cache? database))
+    (if (and (instance? Store store)
+             (not (db/pending-tx-cache? database))
              (not (pipeline/writing? database))
              (<= (count prefix) 12)
-             (<= (long c/hash-join-min-input-size) (long (:size (peek prefix)))))
+             (<= (long c/hash-join-min-input-size)
+                 (long (:size (peek prefix)))))
       (let [sites     (witness-sites prefix key)
             evidence  (sample-sites database prefix sites chain)
             late-work (get evidence late)
@@ -253,7 +263,8 @@
                 ;; Require more headroom on top of the ordinary cost margin.
                 margin   (+ min-cost-saving
                             (if (:sampled? baseline)
-                              (/ 2.0 (Math/sqrt (double (:sample-rows baseline))))
+                              (/ 2.0
+                                 (Math/sqrt (double (:sample-rows baseline))))
                               0.0))
                 choice   (if (< (double (:cost best))
                                 (* (- 1.0 margin) (double (:cost baseline))))
@@ -292,9 +303,12 @@
   "Use a late semijoin for a private terminal witness chain of a scalar extrema
   query, with earlier and scan alternatives when counted samples support them."
   [database plans required parsed-q]
-  (when (and *enabled?* (<= 3 (count plans)))
-    (let [tail (peek plans) remaining (pop plans)
-          branch (peek remaining) prefix (pop remaining)]
+  (when (and *enabled?*
+             (<= 3 (count plans)))
+    (let [tail      (peek plans)
+          remaining (pop plans)
+          branch    (peek remaining)
+          prefix    (pop remaining)]
       (when-let [chain (witness-chain prefix branch tail required)]
         (when (scalar-extrema? parsed-q)
           (place-witness database prefix tail chain))))))

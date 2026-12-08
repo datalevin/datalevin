@@ -10,6 +10,7 @@
 (ns ^:no-doc datalevin.embedding
   "Text embedding providers"
   (:require
+   [datalevin.inline :as inl]
    [clojure.edn :as edn]
    [clojure.java.io :as io]
    [clojure.string :as s]
@@ -132,19 +133,20 @@
   [metadata item]
   (let [text   (ensure-item-text item)
         prefix (item-kind-prefix metadata item)]
-    (if (and (string? prefix) (not (s/blank? prefix)))
+    (if (and (string? prefix)
+             (not (s/blank? prefix)))
       (str prefix text)
       text)))
 
 (defn- ensure-provider
   [provider]
-  (when-not (satisfies? IEmbeddingProvider provider)
+  (when-not (inl/implements-protocol? IEmbeddingProvider provider)
     (raise "Expected an embedding provider"
            {:input provider})))
 
 (defn- ensure-token-counter
   [provider]
-  (when-not (satisfies? ITokenCounter provider)
+  (when-not (inl/implements-protocol? ITokenCounter provider)
     (raise "Embedding provider does not support token counting"
            {:provider provider})))
 
@@ -160,10 +162,12 @@
 
 (defn- truncate-item-result
   [item prefix truncated]
-  (let [text (if (and (string? prefix) (not (s/blank? prefix)))
+  (let [text (if (and (string? prefix)
+                      (not (s/blank? prefix)))
                (do
                  (when-not (s/starts-with? truncated prefix)
-                   (raise "Unable to preserve embedding item prefix within token budget"
+                   (raise "Unable to preserve embedding item prefix within t"
+                          "oken budget"
                           {:item item
                            :prefix prefix
                            :truncated truncated}))
@@ -269,7 +273,8 @@
      :reason  :value}))
 
 (defn ensure-compatible-metadata
-  "Ensure stored embedding metadata remains compatible with the runtime provider.
+  "Ensure stored embedding metadata remains compatible with the runtime
+  provider.
 
   Metadata is part of the embedding-space contract, so missing or changed
   fields must be treated as incompatibilities."
@@ -286,7 +291,7 @@
 (defn- ensure-provider-spec
   [provider-spec]
   (cond
-    (satisfies? IEmbeddingProvider provider-spec)
+    (inl/implements-protocol? IEmbeddingProvider provider-spec)
     provider-spec
 
     (keyword? provider-spec)
@@ -296,8 +301,9 @@
     provider-spec
 
     :else
-    (raise "Embedding provider spec must be a provider instance, keyword, or map"
-           {:provider-spec provider-spec})))
+    (raise
+      "Embedding provider spec must be a provider instance, keyword, or map"
+      {:provider-spec provider-spec})))
 
 (defn- model-manifest-path
   [model-path]
@@ -424,13 +430,15 @@
     (let [endpoint (:endpoint spec)]
       (when-not (u/non-blank-string? endpoint)
         (raise
-          "OpenAI-compatible embedding provider :endpoint must be a non-blank string"
+          "OpenAI-compatible embedding provider :endpoint must be a "
+          "non-blank string"
           {:provider-spec spec}))
       endpoint)
     (let [base-url (normalized-openai-compatible-base-url spec)]
       (when-not (u/non-blank-string? base-url)
         (raise
-          "OpenAI-compatible embedding provider requires a non-blank :base-url or :endpoint"
+          "OpenAI-compatible embedding provider requires a non-blank "
+          ":base-url or :endpoint"
           {:provider-spec spec}))
       (str base-url "/embeddings"))))
 
@@ -450,11 +458,13 @@
           value    (System/getenv env-name)]
       (when-not (u/non-blank-string? env-name)
         (raise
-          "OpenAI-compatible embedding provider :api-key-env must be a non-blank string"
+          "OpenAI-compatible embedding provider :api-key-env must be a "
+          "non-blank string"
           {:provider-spec spec}))
       (when-not (u/non-blank-string? value)
         (raise
-          "OpenAI-compatible embedding provider API key env var is missing or blank"
+          "OpenAI-compatible embedding provider API key env var is missing o"
+          "r blank"
           {:env env-name}))
       value)
 
@@ -586,7 +596,8 @@
           (when-not (and (u/non-blank-string? header-name)
                          (u/non-blank-string? v))
             (raise
-              "OpenAI-compatible provider header keys and values must be non-blank strings"
+              "OpenAI-compatible provider header keys and values must be "
+              "non-blank strings"
               {:key k :value v}))
           (assoc acc header-name v)))
       headers
@@ -675,22 +686,27 @@
                                [openai-compatible-default-probe-text]
                                http-client))
 
-                   _ (when-not (= 1 (count vectors))
+                   _       (when-not (= 1 (count vectors))
+                             (raise
+                               "OpenAI-compatible embedding probe returned the "
+                               "wrong number of vectors"
+                               {:vectors (count vectors)}))
+
+                   dims    (alength ^floats (first vectors))
+
+                   _
+                   (when-let [expected
+                              (openai-compatible-configured-dimensions spec)]
+                     (when-not (= (long expected) (long dims))
                        (raise
-                         "OpenAI-compatible embedding probe returned the wrong number of vectors"
-                         {:vectors (count vectors)}))
+                         "Embedding dimensions do not match the "
+                         "configured OpenAI-compatible provider dimensions"
+                         {:expected-dimensions expected
+                          :provider-dimensions dims
+                          :provider-spec       spec})))
 
-                   dims (alength ^floats (first vectors))
-
-                   _ (when-let [expected (openai-compatible-configured-dimensions spec)]
-                       (when-not (= (long expected) (long dims))
-                         (raise
-                           "Embedding dimensions do not match the configured OpenAI-compatible provider dimensions"
-                           {:expected-dimensions expected
-                            :provider-dimensions dims
-                            :provider-spec       spec})))
-
-                   metadata (openai-compatible-base-metadata spec dims)]
+                   metadata
+                   (openai-compatible-base-metadata spec dims)]
                (reset! dimensions* dims)
                (reset! metadata* metadata)
                {:dimensions dims
@@ -700,7 +716,8 @@
   [spec dimensions* metadata* items vectors]
   (when-not (= (count items) (count vectors))
     (raise
-      "OpenAI-compatible embedding provider returned the wrong number of vectors"
+      "OpenAI-compatible embedding provider returned the wrong number of "
+      "vectors"
       {:items         (count items)
        :vectors       (count vectors)
        :provider-spec spec}))
@@ -709,7 +726,8 @@
     (doseq [vector vectors]
       (when-not (= dims (alength ^floats vector))
         (raise
-          "OpenAI-compatible embedding provider returned inconsistent vector dimensions"
+          "OpenAI-compatible embedding provider returned inconsistent "
+          "vector dimensions"
           {:provider-spec       spec
            :expected-dimensions dims
            :actual-dimensions   (alength ^floats vector)})))
@@ -718,7 +736,8 @@
                               (openai-compatible-configured-dimensions spec))]
         (when-not (= (long expected) (long dims))
           (raise
-            "Embedding dimensions do not match the OpenAI-compatible provider output"
+            "Embedding dimensions do not match the OpenAI-compatible "
+            "provider output"
             {:expected-dimensions expected
              :provider-dimensions dims
              :provider-spec       spec})))
@@ -780,7 +799,7 @@
 
 (defn- send-json-request
   [{:keys [url headers body timeout-ms client]}]
-  (let [^HttpClient client          (or client (create-http-client))
+  (let [^HttpClient client (or client (create-http-client))
         ^HttpRequest$Builder builder
         (-> (HttpRequest/newBuilder (URI/create url))
             (.header "User-Agent" "Datalevin"))
@@ -798,7 +817,7 @@
         (.POST builder
                (HttpRequest$BodyPublishers/ofString
                  (json/write-value-as-string body)))
-        ^HttpRequest req           (.build builder)
+        ^HttpRequest req   (.build builder)
         ^HttpResponse resp (.send client req
                                   (HttpResponse$BodyHandlers/ofString))]
     {:status (.statusCode resp)
@@ -818,8 +837,9 @@
                          :timeout-ms (http-request-timeout spec)}
                   http-client
                   (assoc :client http-client)))
-        status (:status resp)
-        body   (parse-openai-json-response (:body resp))]
+         status
+         (:status resp)
+         body (parse-openai-json-response (:body resp))]
     (when-not (= 200 status)
       (raise "OpenAI-compatible embedding request failed"
              {:status status
@@ -841,12 +861,13 @@
 
 (defn- download-file!
   [url target-path]
-  (let [^Path target (Paths/get target-path (make-array String 0))
-        ^Path parent (.getParent target)
-        tmp-dir      (or parent (Paths/get "." (make-array String 0)))
+  (let [^Path target       (Paths/get target-path (make-array String 0))
+        ^Path parent       (.getParent target)
+        tmp-dir            (or parent (Paths/get "." (make-array String 0)))
 
-        _ (when parent
-            (Files/createDirectories parent (make-array FileAttribute 0)))
+        _
+        (when parent
+          (Files/createDirectories parent (make-array FileAttribute 0)))
 
         prefix             (str (.getFileName target) ".part-")
         suffix             ".tmp"
@@ -938,11 +959,13 @@
                                      :dimensions]))
         metadata   (some-> (:embedding-metadata spec)
                            validate-metadata-shape)]
-    (when (and dimensions (not (integer? dimensions)))
+    (when (and dimensions
+               (not (integer? dimensions)))
       (raise "Embedding dimensions must be an integer"
              {:dimensions dimensions
               :provider-spec spec}))
-    (when (and metadata dimensions)
+    (when (and metadata
+               dimensions)
       (validate-metadata-dimensions metadata dimensions))
     (when (or dimensions metadata)
       {:dimensions         dimensions
@@ -958,21 +981,22 @@
   ([provider-spec opts]
    (let [provider-spec (ensure-provider-spec provider-spec)]
      (cond
-       (satisfies? IEmbeddingProvider provider-spec)
+       (inl/implements-protocol? IEmbeddingProvider provider-spec)
        {:dimensions         (embedding-dimensions provider-spec)
         :embedding-metadata (embedding-metadata provider-spec)}
 
        :else
-       (let [spec      (merge provider-spec opts)
-             provider  (or (:provider spec) :default)
-             explicit  (explicit-provider-space spec)
-             dims      (:dimensions explicit)
-             metadata  (:embedding-metadata explicit)
-             default?  (and (llama-provider-ids provider)
-                            (nil? (:model spec))
-                            (nil? (:model-path spec)))]
+       (let [spec     (merge provider-spec opts)
+             provider (or (:provider spec) :default)
+             explicit (explicit-provider-space spec)
+             dims     (:dimensions explicit)
+             metadata (:embedding-metadata explicit)
+             default? (and (llama-provider-ids provider)
+                           (nil? (:model spec))
+                           (nil? (:model-path spec)))]
          (cond
-           (and default? (or dims metadata))
+           (and default?
+                (or dims metadata))
            (let [dimensions (or dims default-model-dimensions)
                  metadata   (-> default-model-manifest
                                 (merge-metadata metadata)
@@ -986,7 +1010,8 @@
            {:dimensions         default-model-dimensions
             :embedding-metadata default-model-manifest}
 
-           (and dims metadata)
+           (and dims
+                metadata)
            {:dimensions         dims
             :embedding-metadata metadata}
 
@@ -1073,10 +1098,10 @@
    (init-embedding-provider provider-spec nil))
   ([provider-spec opts]
    (let [provider-spec (ensure-provider-spec provider-spec)]
-     (if (satisfies? IEmbeddingProvider provider-spec)
+     (if (inl/implements-protocol? IEmbeddingProvider provider-spec)
        provider-spec
-       (let [spec      (merge provider-spec opts)
-             provider  (or (:provider spec) :default)]
+       (let [spec     (merge provider-spec opts)
+             provider (or (:provider spec) :default)]
          (when-not (built-in-provider-ids provider)
            (raise "Unknown embedding provider"
                   {:provider provider
@@ -1107,8 +1132,9 @@
                  (string? texts) [texts]
                  (or (sequential? texts)
                      (instance? java.util.List texts)) texts
-                 :else (raise "Texts must be a string or a sequential collection"
-                              {:texts texts}))]
+                 :else
+                 (raise "Texts must be a string or a sequential collection"
+                        {:texts texts}))]
      (embedding provider texts opts))))
 
 (defn token-count

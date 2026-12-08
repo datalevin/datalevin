@@ -56,7 +56,8 @@
   nil)
 
 (defn validate-membership-hash-key!
-  "Validate the canonical membership-hash-key inputs without constructing the key."
+  "Validate the canonical membership-hash-key inputs without constructing the
+  key."
   [group-id]
   (require-non-blank-string group-id :group-id)
   nil)

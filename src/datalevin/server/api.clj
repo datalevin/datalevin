@@ -43,7 +43,8 @@
         db                     (get-db server db-name writing?)
         inputs                 (replace {:remote-db-placeholder db} inputs)
         data                   (binding [qresolve/*resolver-mode* :server-safe]
-                                 (if-let [reader (prepared/reader! skey message)]
+                                 (if-let [reader (prepared/reader!
+                                                   skey message)]
                                    (reader db inputs
                                            (get-in @(.attachment skey)
                                                    [:wire-opts :storage-read?]))
@@ -56,10 +57,12 @@
   (let [[db-name pattern id opts] args
         db                        (get-db server db-name writing?)
         reader                    (prepared/reader! skey message)
-        encoded?                  (get-in @(.attachment skey) [:wire-opts :storage-read?])
+        encoded?                  (get-in @(.attachment skey)
+                                          [:wire-opts :storage-read?])
         data                      (cond
                                     reader (reader db id encoded?)
-                                    encoded? (pull/read-result db pattern id opts)
+                                    encoded? (pull/read-result
+                                               db pattern id opts)
                                     :else (d/pull db pattern id opts))]
     (write-or-copy-result! write-message copy-out skey data)
     (prepared/response-written! skey message)))
@@ -75,10 +78,11 @@
 (defn explain
   [{:keys [get-db write-message]} server skey {:keys [args writing?]}]
   (let [[db-name opts query inputs] args
-        db                        (get-db server db-name writing?)
-        inputs                    (replace {:remote-db-placeholder db} inputs)
-        data                      (binding [qresolve/*resolver-mode* :server-safe]
-                                    (apply q/explain opts query inputs))]
+        db                          (get-db server db-name writing?)
+        inputs                      (replace {:remote-db-placeholder db} inputs)
+        data                        (binding [qresolve/*resolver-mode*
+                                              :server-safe]
+                                      (apply q/explain opts query inputs))]
     (write-message skey {:type :command-complete :result data})))
 
 (defn fulltext-datoms
@@ -159,7 +163,8 @@
   (let [[db-name opts] args
         engine         (i/re-index (search-engine server skey db-name) opts)]
     (update-db server db-name #(assoc % :engine engine
-                                      :engine-opts (search-engine-options opts)))
+                                      :engine-opts
+                                      (search-engine-options opts)))
     (write-message skey {:type :command-complete})))
 
 (defn new-vector-index
@@ -168,7 +173,8 @@
    server skey client-id {:keys [args] :as message}]
   (let [[db-name opts] args]
     (if-let [store (get-store server db-name)]
-      ;; Dispatch holds runtime read access, keeping this store stable. Serialize
+      ;; Dispatch holds runtime read access, keeping this store stable.
+      ;; Serialize
       ;; the shared-state check, initialization, and publication across clients:
       ;; reloading a live index can discard vectors whose checkpoint is pending.
       (locking store

@@ -110,12 +110,13 @@
             {[1 1] [86 35 32 40] [1 2] [10 27 33 42] [2 1] [100 29 35 45]}]
            [[] initial-stock]]]
     (testing (str "writes before rollback after " (count prefix) " valid lines")
-      (let [before (snapshot)
+      (let [before           (snapshot)
             [result pending] (observed-order!
                               {:w 1 :d 1 :c 1
                                :ol (conj prefix (line 1 999 1))})]
         (is (= :invalid-item (:status result)))
-        (is (not (contains? result :amount)) "rolled-back orders have no final total")
+        (is (not (contains? result :amount))
+            "rolled-back orders have no final total")
         (is (= (:next before) (:o-id result)))
         (is (= 999 (:i-id result)))
         (is (= 1 (get-in result [:customer :id])))
@@ -124,17 +125,20 @@
         (is (= "Item number is not valid" (:message result)))
         ;; The transaction really advanced the counter, inserted both headers,
         ;; and applied every valid line, including repeated and remote stock.
-        (is (= (-> (select-keys before [:next :orders :new-orders :lines :stocks])
-                   (update :next inc)
-                   (update :orders inc)
-                   (update :new-orders inc)
-                   (update :lines + (count prefix))
-                   (assoc :stocks expected-stock))
-               (select-keys pending [:next :orders :new-orders :lines :stocks])))
-        (is (= before (snapshot)) "all database rows are restored by rollback"))))
+        (is
+          (= (-> (select-keys before [:next :orders :new-orders :lines :stocks])
+                 (update :next inc)
+                 (update :orders inc)
+                 (update :new-orders inc)
+                 (update :lines + (count prefix))
+                 (assoc :stocks expected-stock))
+             (select-keys pending [:next :orders :new-orders :lines :stocks])))
+        (is (= before (snapshot))
+            "all database rows are restored by rollback"))))
   (testing "the connection remains usable and the aborted order id is reusable"
     (let [before (snapshot)
-          result (new-order! {:w 1 :d 1 :c 1 :ol (vec (repeat 5 (line 1 1 5)))})]
+          result (new-order! {:w 1 :d 1 :c 1
+                              :ol (vec (repeat 5 (line 1 1 5)))})]
       (is (= :ok (:status result)))
       (is (= (:next before) (:o-id result)))
       (is (= (inc (:next before)) (:next (snapshot)))))))
@@ -149,10 +153,12 @@
    :stocks (into {} (map (fn [[w i & values]] [[w i] (vec values)]))
                  (d/q '[:find ?w ?i ?q ?y ?o ?r
                         :where [?e :stock/key]
-                        [?e :stock/warehouse ?warehouse] [?warehouse :warehouse/id ?w]
+                        [?e :stock/warehouse ?warehouse]
+                        [?warehouse :warehouse/id ?w]
                         [?e :stock/item ?item] [?item :item/id ?i]
                         [?e :stock/quantity ?q] [?e :stock/ytd ?y]
-                        [?e :stock/order-cnt ?o] [?e :stock/remote-cnt ?r]] db))})
+                        [?e :stock/order-cnt ?o] [?e :stock/remote-cnt ?r]]
+                      db))})
 
 (deftest datalevin-stock-updates
   (doseq [kv-opts [{:wal? false}
@@ -166,7 +172,8 @@
           (let [eids (into {} (map (fn [[e w i]] [[w i] e]))
                            (d/q '[:find ?e ?w ?i
                                   :where [?e :stock/key]
-                                  [?e :stock/warehouse ?warehouse] [?warehouse :warehouse/id ?w]
+                                  [?e :stock/warehouse ?warehouse]
+                                  [?warehouse :warehouse/id ?w]
                         [?e :stock/item ?item] [?item :item/id ?i]]
                                 (d/db conn)))]
             (check-new-orders!
@@ -174,27 +181,34 @@
               (fn [stocks]
                 (d/transact! conn
                              (mapv (fn [[k [qty ytd ocnt rcnt]]]
-                                     {:db/id (eids k) :stock/quantity qty :stock/ytd ytd
-                                      :stock/order-cnt ocnt :stock/remote-cnt rcnt})
+                                     {:db/id (eids k) :stock/quantity qty
+                                      :stock/ytd ytd
+                                      :stock/order-cnt ocnt
+                                      :stock/remote-cnt rcnt})
                                    stocks)))
               :new-order! #(t/new-order! conn %)
               :stocks
               #(into {} (map (fn [[w i & values]] [[w i] (vec values)]))
                      (d/q '[:find ?w ?i ?qty ?ytd ?ocnt ?rcnt
                             :where [?e :stock/key]
-                            [?e :stock/warehouse ?warehouse] [?warehouse :warehouse/id ?w]
+                            [?e :stock/warehouse ?warehouse]
+                            [?warehouse :warehouse/id ?w]
                         [?e :stock/item ?item] [?item :item/id ?i]
                             [?e :stock/quantity ?qty] [?e :stock/ytd ?ytd]
-                            [?e :stock/order-cnt ?ocnt] [?e :stock/remote-cnt ?rcnt]]
+                            [?e :stock/order-cnt ?ocnt]
+                            [?e :stock/remote-cnt ?rcnt]]
                           (d/db conn)))
               :order-lines
               (fn [o-id]
                 (vec (sort (d/q '[:find ?n ?i ?w ?qty :in $ ?o
                                   :where [?e :order-line/key]
-                                  [?e :order-line/order ?order] [?order :orders/id ?o]
+                                  [?e :order-line/order ?order]
+                                  [?order :orders/id ?o]
                                   [?e :order-line/number ?n]
-                                  [?e :order-line/stock ?stock] [?stock :stock/item ?item]
-                                  [?item :item/id ?i] [?stock :stock/warehouse ?warehouse]
+                                  [?e :order-line/stock ?stock]
+                                  [?stock :stock/item ?item]
+                                  [?item :item/id ?i]
+                                  [?stock :stock/warehouse ?warehouse]
                                   [?warehouse :warehouse/id ?w]
                                   [?e :order-line/quantity ?qty]]
                                 (d/db conn) o-id))))
@@ -225,23 +239,27 @@
       (let [n (.getColumnCount (.getMetaData rs))]
         (loop [rows []]
           (if (.next rs)
-            (recur (conj rows (mapv #(.getObject rs (int %)) (range 1 (inc n)))))
+            (recur (conj rows (mapv #(.getObject rs (int %))
+                                    (range 1 (inc n)))))
             rows))))))
 
 (defn- sql-state [^Connection conn]
   {:rows (into {} (for [table c/table-order]
-                    [table (set (sql-rows conn (str "SELECT * FROM " table) []))]))
+                    [table (set (sql-rows conn (str "SELECT * FROM " table)
+                                          []))]))
    :next (ffirst (sql-rows conn "SELECT d_next_o_id FROM district" []))
    :orders (ffirst (sql-rows conn "SELECT count(*) FROM orders" []))
    :new-orders (ffirst (sql-rows conn "SELECT count(*) FROM new_order" []))
    :lines (ffirst (sql-rows conn "SELECT count(*) FROM order_line" []))
    :stocks (into {} (map (fn [[w i & values]] [[w i] (vec values)]))
                  (sql-rows conn
-                           "SELECT s_w_id, s_i_id, s_quantity, s_ytd, s_order_cnt, s_remote_cnt FROM stock"
+                           (clojure.core/str
+                             "SELECT s_w_id, s_i_id, s_quantity, s_ytd, "
+                             "s_order_cnt, s_remote_cnt FROM stock")
                            []))})
 
 (defn- observed-sql-order! [^Connection conn new-order! input]
-  (let [pending (atom nil)
+  (let [pending  (atom nil)
         observed (Proxy/newProxyInstance
                   (.getClassLoader Connection) (into-array Class [Connection])
                   (reify InvocationHandler
@@ -256,15 +274,17 @@
 
 (defn- check-sql-stock! [^Connection conn dialect new-order!]
   (with-open [st (.createStatement conn)]
-    (doseq [sql (-> (slurp (io/file (c/data-dir) (str "schema-" dialect ".sql")))
-                    (str/replace #"(?m)--[^\n]*" "")
-                    (str/split #";"))
+    (doseq [sql (->
+                  (slurp (io/file (c/data-dir) (str "schema-" dialect ".sql")))
+                  (str/replace #"(?m)--[^\n]*" "")
+                  (str/split #";"))
             :when (not (str/blank? sql))]
       (.execute st sql)))
   (doseq [[table rows] (seed-rows)
           :let [columns (:columns (c/table-specs table))
-                sql (str "INSERT INTO " table " (" (str/join "," columns) ") VALUES ("
-                         (str/join "," (repeat (count columns) "?")) ")")]
+                sql     (str "INSERT INTO " table " (" (str/join "," columns)
+                             ") VALUES ("
+                             (str/join "," (repeat (count columns) "?")) ")")]
           row rows]
     (sql-exec! conn sql row))
   (check-new-orders!
@@ -273,15 +293,23 @@
       (.setAutoCommit conn true)
       (doseq [[[w i] values] stocks]
         (sql-exec! conn
-                   "UPDATE stock SET s_quantity=?, s_ytd=?, s_order_cnt=?, s_remote_cnt=? WHERE s_w_id=? AND s_i_id=?"
+                   (clojure.core/str
+                     "UPDATE stock SET s_quantity=?, s_ytd=?, "
+                     "s_order_cnt=?, s_remote_cnt=? WHERE s_w_id=? AND "
+                     "s_i_id=?")
                    (into values [w i]))))
     :new-order! #(new-order! conn %)
     :stocks #(into {} (map (fn [[w i & values]] [[w i] (vec values)]))
                    (sql-rows conn
-                             "SELECT s_w_id, s_i_id, s_quantity, s_ytd, s_order_cnt, s_remote_cnt FROM stock"
+                             (clojure.core/str
+                               "SELECT s_w_id, s_i_id, s_quantity, s_ytd, "
+                               "s_order_cnt, s_remote_cnt FROM stock")
                              []))
     :order-lines #(sql-rows conn
-                            "SELECT ol_number, ol_i_id, ol_supply_w_id, ol_quantity FROM order_line WHERE ol_o_id=? ORDER BY ol_number"
+                            (clojure.core/str
+                              "SELECT ol_number, ol_i_id, ol_supply_w_id, "
+                              "ol_quantity FROM order_line WHERE ol_o_id=? O"
+                              "RDER BY ol_number")
                             [%])
     :order-count #(ffirst (sql-rows conn "SELECT count(*) FROM orders" []))})
   (check-rollback-work!
@@ -296,7 +324,8 @@
 (deftest postgres-stock-updates
   (if-let [url (System/getenv "TPCC_TEST_PG_URL")]
     (with-open [conn (DriverManager/getConnection
-                      url (or (System/getenv "TPCC_TEST_PG_USER") (System/getenv "USER"))
+                      url (or (System/getenv "TPCC_TEST_PG_USER")
+                              (System/getenv "USER"))
                       (or (System/getenv "TPCC_TEST_PG_PASS") ""))]
       (let [schema (str "tpcc_stock_" (str/replace (str (random-uuid)) "-" ""))]
         (sql-exec! conn (str "CREATE SCHEMA " schema) [])
@@ -307,4 +336,6 @@
             (when-not (.getAutoCommit conn) (.rollback conn))
             (.setAutoCommit conn true)
             (sql-exec! conn (str "DROP SCHEMA " schema " CASCADE") [])))))
-    (println "Skipping PostgreSQL stock integration test; set TPCC_TEST_PG_URL to enable it.")))
+    (println (clojure.core/str
+               "Skipping PostgreSQL stock integration test; set "
+               "TPCC_TEST_PG_URL to enable it."))))

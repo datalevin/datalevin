@@ -104,14 +104,16 @@
 
 (defn- positive-long!
   [label value]
-  (when-not (and (integer? value) (pos? (long value)))
+  (when-not (and (integer? value)
+                 (pos? (long value)))
     (throw (ex-info (str label " must be a positive integer")
                     {:option label :value value})))
   (long value))
 
 (defn- non-negative-long!
   [label value]
-  (when-not (and (integer? value) (not (neg? (long value))))
+  (when-not (and (integer? value)
+                 (not (neg? (long value))))
     (throw (ex-info (str label " must be a non-negative integer")
                     {:option label :value value})))
   (long value))
@@ -145,7 +147,8 @@
 
 (defn- required-path!
   [label value]
-  (when-not (and (string? value) (not (s/blank? value)))
+  (when-not (and (string? value)
+                 (not (s/blank? value)))
     (throw (ex-info (str label " must be a non-blank path")
                     {:option label :value value})))
   value)
@@ -189,7 +192,8 @@
     (throw (ex-info
              ":durability-profile must be one of :strict, :extra, or :relaxed"
              {:durability-profile durability-profile})))
-  (when (and durability-profile (not wal?))
+  (when (and durability-profile
+             (not wal?))
     (throw (ex-info ":durability-profile is only valid for WAL tasks"
                     {:durability-profile durability-profile :wal? false}))))
 
@@ -204,10 +208,14 @@
                          kv-non-durable-profile)
       (throw
         (ex-info
-          ":kv-non-durable-profile must be one of :nometasync, :nosync, or :writemap-mapasync"
+          (clojure.core/str
+            ":kv-non-durable-profile must be one of :nometasync, :nosync, "
+            "or :writemap-mapasync")
           {:kv-non-durable-profile kv-non-durable-profile
            :allowed (set (keys kv-non-durable-profile-flags))})))
-    (when-not (and (= :kv kind) (not wal?) (not async?))
+    (when-not (and (= :kv kind)
+                   (not wal?)
+                   (not async?))
       (throw
         (ex-info
           ":kv-non-durable-profile is only valid for non-WAL kv-sync"
@@ -222,7 +230,9 @@
     (throw
       (ex-info
         (str "Native WAL fsync path unavailable for " name
-             "; falling back to FileChannel.force(false) would skew this benchmark. "
+             (clojure.core/str
+               "; falling back to FileChannel.force(false) would skew this b"
+               "enchmark. ")
              "Use the benchmark aliases so sun.nio.ch is opened to Datalevin.")
         {:task name :wal? true :posix-fsync-available? false}))))
 
@@ -257,7 +267,8 @@
                          "")
         dir-name       (str (name f) "-" batch
                             thread-suffix profile-suffix)]
-    (if (and (string? base-dir) (not (s/blank? base-dir)))
+    (if (and (string? base-dir)
+             (not (s/blank? base-dir)))
       (.getPath (io/file base-dir dir-name))
       dir-name)))
 
@@ -383,7 +394,8 @@
                            (get kv-non-durable-profile-flags
                                 kv-non-durable-profile #{}))
             :wal?    wal?}
-     (and wal? durability-profile)
+     (and wal?
+          durability-profile)
      (assoc :wal-durability-profile durability-profile))))
 
 (defn- datalog-opts
@@ -391,7 +403,8 @@
   (cond-> {:kv-opts {:mapsize 60000
                      :flags   c/default-env-flags}
            :wal?    wal?}
-    (and wal? durability-profile)
+    (and wal?
+         durability-profile)
     (assoc :wal-durability-profile durability-profile)))
 
 (defn- sql-sync-mode-for
@@ -414,12 +427,12 @@
 
 (defn- configure-sqlite!
   [conn journal-mode sync-mode durability-profile]
-  (let [actual-journal (-> (jdbc/execute-one!
-                             conn
-                             [(str "PRAGMA journal_mode=" journal-mode ";")])
-                           result-value
-                           str
-                           s/lower-case)
+  (let [actual-journal   (-> (jdbc/execute-one!
+                               conn
+                               [(str "PRAGMA journal_mode=" journal-mode ";")])
+                             result-value
+                             str
+                             s/lower-case)
         expected-journal (s/lower-case journal-mode)]
     (when-not (= expected-journal actual-journal)
       (throw (ex-info "SQLite did not enter the requested journal mode"
@@ -430,9 +443,9 @@
                               (if fullsync? "ON" "OFF") ";")])
     (jdbc/execute! conn [(str "PRAGMA checkpoint_fullfsync="
                               (if fullsync? "ON" "OFF") ";")])
-    (let [actual-sync           (long (sqlite-pragma conn "synchronous"))
-          expected-sync         (long (sql-sync-values sync-mode))
-          actual-fullsync       (long (sqlite-pragma conn "fullfsync"))
+    (let [actual-sync     (long (sqlite-pragma conn "synchronous"))
+          expected-sync   (long (sql-sync-values sync-mode))
+          actual-fullsync (long (sqlite-pragma conn "fullfsync"))
           actual-checkpoint-sync
           (long (sqlite-pragma conn "checkpoint_fullfsync"))]
       (when-not (= expected-sync actual-sync)
@@ -729,29 +742,29 @@
             (try
               (create-sqlite-person-table! (:conn initial))
               (create-sqlite-person-secondary-indexes! (:conn initial))
-              (let [busy-ms    (configure-sqlite-busy-timeout!
-                                 (:conn initial) 10000)
+              (let [busy-ms     (configure-sqlite-busy-timeout!
+                                  (:conn initial) 10000)
                     base-config (assoc (:config initial)
                                        :busy-timeout-ms busy-ms)
-                    sqlite-ver (sqlite-version (:conn initial))
-                    driver-ver (.getDriverVersion
-                                 (.getMetaData (:conn initial)))
-                    mt-spec    {:jdbcUrl (str "jdbc:sqlite:" target
-                                              "?busy_timeout=10000")}
-                    _          (dotimes [_ (dec (int threads))]
-                                 (let [conn (:conn
-                                              (open-sqlite-connection
-                                                mt-spec journal-mode sync-mode
-                                                durability-profile))]
-                                   ;; Add before configuring so the failure
-                                   ;; path closes this connection too.
-                                   (swap! opened conj conn)
-                                   (configure-sqlite-busy-timeout!
-                                     conn 10000)))
-                    conns      @opened
-                    writers    (mapv open-sqlite-batch-writer conns)
-                    config     (sqlite-batch-configuration
-                                 base-config (first writers))
+                    sqlite-ver  (sqlite-version (:conn initial))
+                    driver-ver  (.getDriverVersion
+                                  (.getMetaData (:conn initial)))
+                    mt-spec     {:jdbcUrl (str "jdbc:sqlite:" target
+                                               "?busy_timeout=10000")}
+                    _           (dotimes [_ (dec (int threads))]
+                                  (let [conn (:conn
+                                               (open-sqlite-connection
+                                                 mt-spec journal-mode sync-mode
+                                                 durability-profile))]
+                                    ;; Add before configuring so the failure
+                                    ;; path closes this connection too.
+                                    (swap! opened conj conn)
+                                    (configure-sqlite-busy-timeout!
+                                      conn 10000)))
+                    conns       @opened
+                    writers     (mapv open-sqlite-batch-writer conns)
+                    config      (sqlite-batch-configuration
+                                  base-config (first writers))
                     next-writer (AtomicLong. 0)
                     thread-writer
                     (ThreadLocal/withInitial
@@ -760,9 +773,10 @@
                           (let [idx (.getAndIncrement next-writer)]
                             (when (>= idx (count writers))
                               (throw
-                                (ex-info "More SQLite worker threads than connections"
-                                         {:threads threads
-                                          :connection-index idx})))
+                                (ex-info
+                                  "More SQLite worker threads than connections"
+                                  {:threads threads
+                                   :connection-index idx})))
                             (nth writers (int idx))))))]
                 {:tx-fn   (fn [txs callback]
                             (callback
@@ -894,7 +908,8 @@
   `results.edn` below that directory."
   [opts]
   (let [result-file (result-manifest-file (:base-dir opts))]
-    (when (and result-file (.exists result-file))
+    (when (and result-file
+               (.exists result-file))
       (throw (ex-info "Benchmark result manifest already exists"
                       {:path (.getPath result-file)})))
     (let [measurement (run-write-pass opts)]
@@ -959,8 +974,9 @@
    target durability-profile initial-total seed]
   (let [keyspace     (* 2 (long initial-total))
         _            (when (> keyspace Integer/MAX_VALUE)
-                       (throw (ex-info "Mixed keyspace exceeds Random.nextInt limit"
-                                       {:keyspace keyspace})))
+                       (throw
+                         (ex-info "Mixed keyspace exceeds Random.nextInt limit"
+                                  {:keyspace keyspace})))
         expected     (initial-keys initial-total)
         read-random  (Random. (long seed))
         write-random (Random. (unchecked-add (long seed) 1))
@@ -986,7 +1002,7 @@
                           (d/transact-kv db max-write-dbi txs
                                          :string :data))))
            :add-fn  (fn [^FastList txs]
-                      (let [slot                       (write-slot)
+                      (let [slot (write-slot)
                             {:keys [person-id] :as person}
                             (next-person slot)]
                         (.set expected (int slot))

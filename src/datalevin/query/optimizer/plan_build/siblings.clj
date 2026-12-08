@@ -39,7 +39,8 @@
   [schema ref-attr base]
   (let [[init merge] (:steps base)
         attrs        (:attrs-v merge)]
-    (and (not (:know-e? init)) (some? (cost/point-scan-value init))
+    (and (not (:know-e? init))
+         (some? (cost/point-scan-value init))
          (or (:sample merge) (:result merge))
          (not= ref-attr (:attr init))
          (some #(= ref-attr (first %)) attrs)
@@ -66,7 +67,8 @@
   [database schema step base]
   (let [attr     (:attr step)
         ;; A scan inside the point range can measure the remaining predicates.
-        ;; The reverse lookup starts with all target rows carrying the reference.
+        ;; The reverse lookup starts with all target rows carrying the
+        ;; reference.
         survival (when (point-sampled-target? schema attr base)
                    (let [population (long (db/-count database [nil attr nil]))]
                      (when (pos? population)

@@ -8,7 +8,8 @@
 ;; You must not remove this notice, or any other, from this software.
 ;;
 (ns ^:no-doc datalevin.json-api.handles
-  "Manage session handles and resolve resources in a request's transaction context."
+  "Manage session handles and resolve resources in a request's transaction
+  context."
   (:require
    [datalevin.client :as dc]
    [datalevin.core :as d]
@@ -123,7 +124,8 @@
 
 (defn resolve-conn
   [{:keys [session in-transaction? conn-handle transaction-conn]} h]
-  (if (and in-transaction? (= conn-handle h))
+  (if (and in-transaction?
+           (= conn-handle h))
     transaction-conn
     (resolve-typed-handle session h :conn)))
 
@@ -133,7 +135,8 @@
 
 (defn resolve-kv
   [{:keys [session in-kv-transaction? kv-handle transaction-kv]} h]
-  (if (and in-kv-transaction? (= kv-handle h))
+  (if (and in-kv-transaction?
+           (= kv-handle h))
     transaction-kv
     (resolve-typed-handle session h :kv)))
 

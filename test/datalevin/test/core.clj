@@ -22,12 +22,15 @@
 (defmethod t/assert-expr 'thrown-msg? [msg form]
   (let [[_ match & body] form]
     `(try ~@body
-          (t/do-report {:type :fail, :message ~msg, :expected '~form, :actual nil})
+          (t/do-report {:type :fail, :message ~msg, :expected '~form,
+                        :actual nil})
           (catch Throwable e#
             (let [m# (.getMessage e#)]
               (if (= ~match m#)
-                (t/do-report {:type :pass, :message ~msg, :expected '~form, :actual e#})
-                (t/do-report {:type :fail, :message ~msg, :expected '~form, :actual e#})))
+                (t/do-report {:type :pass, :message ~msg, :expected '~form,
+                              :actual e#})
+                (t/do-report {:type :fail, :message ~msg, :expected '~form,
+                              :actual e#})))
             e#))))
 
 (defn entity-map [db e]
@@ -58,9 +61,9 @@
   "Run a remote test against a temporary server on an available port. Both
   test projects share this namespace, so either copy must provide the fixture."
   [f]
-  (let [dir (u/tmp-dir (str "server-test-" (random-uuid)))
+  (let [dir    (u/tmp-dir (str "server-test-" (random-uuid)))
         server (srv/create {:port 0 :root dir})
-        port (server-port server)]
+        port   (server-port server)]
     (log/set-min-level! :report)
     (binding [cl/*default-port* port]
       (try

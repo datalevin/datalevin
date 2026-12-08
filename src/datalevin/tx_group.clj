@@ -5,10 +5,11 @@
   Native runners collect under their writer and publish after physical commit.
   WAL writes use `datalevin.tx-group.batch`."
   (:refer-clojure :exclude [run!])
-  (:import [java.util.concurrent ConcurrentLinkedQueue Semaphore]
-           [java.util.concurrent.atomic AtomicBoolean]
-           [java.util.concurrent.locks LockSupport ReentrantLock]
-           [org.eclipse.collections.impl.list.mutable FastList]))
+  (:import
+   [java.util.concurrent ConcurrentLinkedQueue Semaphore]
+   [java.util.concurrent.atomic AtomicBoolean]
+   [java.util.concurrent.locks LockSupport ReentrantLock]
+   [org.eclipse.collections.impl.list.mutable FastList]))
 
 (deftype Request [op result ^Semaphore ready leadership])
 (deftype Group [^ReentrantLock lock ^ConcurrentLinkedQueue queue ^long limit
@@ -62,7 +63,7 @@
   (observe-collection! [_ f] (set! observer f))
   (requests [_]
     (or batch
-        (let [request (Request. op (volatile! nil) nil nil)
+        (let [request  (Request. op (volatile! nil) nil nil)
               requests (doto (FastList. 1) (.add request))]
           (set! initial request)
           (set! batch requests)
@@ -78,7 +79,8 @@
         (let [value (try (op ctx)
                          (catch Throwable t
                            (throw (ex-info "Grouped transaction body failed"
-                                           (assoc (ex-data t) ::body-failure true)
+                                           (assoc (ex-data t) ::body-failure
+                                                  true)
                                            t))))]
           ;; Preserve collect-during-execution: a follower may join while the
           ;; first body runs. Only then materialize the normal batch objects.
@@ -92,9 +94,11 @@
                     (.add results
                           (try ((.-op request) ctx)
                                (catch Throwable t
-                                 (throw (ex-info "Grouped transaction body failed"
-                                                 (assoc (ex-data t) ::body-failure true)
-                                                 t)))))
+                                 (throw
+                                   (ex-info "Grouped transaction body failed"
+                                            (assoc (ex-data t) ::body-failure
+                                                   true)
+                                            t)))))
                     (when (= (inc idx) (.size batch)) (collect! this false))
                     (recur (inc idx)))
                   (.toArray results))))
@@ -113,7 +117,7 @@
   [value]
   (if (instance? Committed value)
     (let [^Committed committed value
-          value (await-commit (.-value committed))]
+          value                (await-commit (.-value committed))]
       @(.-confirmation committed)
       value)
     value))
@@ -137,7 +141,8 @@
                  (try ((.-op request) context)
                       (catch Throwable t
                         (throw (ex-info "Grouped transaction body failed"
-                                        (assoc (ex-data t) ::body-failure true) t)))))
+                                        (assoc (ex-data t) ::body-failure true)
+                                        t)))))
            ;; Requests arriving while this writer was working can share its
            ;; commit. An empty queue or the batch limit ends collection.
            (when (= (inc idx) (.size requests)) (collect false))
@@ -148,7 +153,7 @@
   [^FastList requests results error]
   (let [confirmation (when (instance? Committed results)
                        (.-confirmation ^Committed results))
-        results (if confirmation (.-value ^Committed results) results)]
+        results      (if confirmation (.-value ^Committed results) results)]
     (dotimes [idx (.size requests)]
       (let [^Request request (.get requests idx)]
         (vreset! (.-result request)
@@ -166,23 +171,24 @@
 (defn- run!
   [run-transaction ^FastList requests group]
   (try
-    (let [sealed? (volatile! false)
+    (let [sealed?  (volatile! false)
           observer (volatile! nil)
-          collect (fn [seal?]
-                    (when-not @sealed?
-                      (when seal? (vreset! sealed? true))
-                      ;; Sealing fixes the requests already inspected by a
-                      ;; specialized runner; it must not append more work.
-                      (when (and (not seal?) group)
-                        (let [^Group group group
-                              ^ConcurrentLinkedQueue queue (.-queue group)]
-                          (loop []
-                            (when (< (.size requests) (.-limit group))
-                              (when-let [request (.poll queue)]
-                                (.add requests request)
-                                (recur)))))))
-                    (when-let [f @observer] (f (.size requests))))
-          execute (Execution. requests observer collect sealed?)]
+          collect  (fn [seal?]
+                     (when-not @sealed?
+                       (when seal? (vreset! sealed? true))
+                       ;; Sealing fixes the requests already inspected by a
+                       ;; specialized runner; it must not append more work.
+                       (when (and (not seal?)
+                                  group)
+                         (let [^Group group                 group
+                               ^ConcurrentLinkedQueue queue (.-queue group)]
+                           (loop []
+                             (when (< (.size requests) (.-limit group))
+                               (when-let [request (.poll queue)]
+                                 (.add requests request)
+                                 (recur)))))))
+                     (when-let [f @observer] (f (.size requests))))
+          execute  (Execution. requests observer collect sealed?)]
       (complete! requests (run-transaction execute) nil))
     (catch Throwable t
       (if (::body-failure (ex-data t))
@@ -192,7 +198,8 @@
           ;; it cannot fail unrelated callers. User update functions already
           ;; have the same side-effect-free requirement as map-resize retries.
           (dotimes [idx (.size requests)]
-            (run! run-transaction (doto (FastList. 1) (.add (.get requests idx)))
+            (run! run-transaction (doto (FastList. 1)
+                                    (.add (.get requests idx)))
                   nil)))
         (complete! requests nil t)))))
 
@@ -202,7 +209,7 @@
   ;; atomic with queue admission. The caller signals the selected successor
   ;; only after unlocking; handoff itself never wakes it.
   (let [^ConcurrentLinkedQueue queue (.-queue group)
-        ^AtomicBoolean active (.-active group)]
+        ^AtomicBoolean active        (.-active group)]
     (loop []
       (if-let [^Request request (.peek queue)]
         (do (vreset! (.-leadership request) true)
@@ -222,8 +229,8 @@
 (defn- lead!
   [^Group group run-transaction result initial]
   (let [^ConcurrentLinkedQueue queue (.-queue group)
-        ^ReentrantLock lock (.-lock group)
-        completed (FastList.)]
+        ^ReentrantLock lock          (.-lock group)
+        completed                    (FastList.)]
     (.lock lock)
     (try
       ;; A reserved leader must not execute a request already completed by
@@ -258,7 +265,7 @@
 
 (defn- collect-idle-batch!
   [^Group group ^long delay-nanos]
-  (let [started (System/nanoTime)
+  (let [started      (System/nanoTime)
         interrupted? (volatile! (Thread/interrupted))]
     (try
       (loop []
@@ -285,7 +292,7 @@
   [result]
   (let [confirmation (when (instance? Committed result)
                        (.-confirmation ^Committed result))
-        values (if confirmation (.-value ^Committed result) result)]
+        values       (if confirmation (.-value ^Committed result) result)]
     (when confirmation @confirmation)
     (await-commit (aget ^objects values 0))))
 
@@ -294,7 +301,7 @@
   ;; Run caller-side preparation before taking the group lock. A two-phase
   ;; caller has already published its token; this produces its payload.
   (when before-execute! (before-execute!))
-  (let [execution (SingleExecution. op group nil nil nil false)
+  (let [execution           (SingleExecution. op group nil nil nil false)
         ^ReentrantLock lock (.-lock group)]
     (.lock lock)
     (let [result
@@ -329,14 +336,16 @@
   ([^Group group run-transaction op leader? delay-nanos]
    (submit-queued! group run-transaction op leader? delay-nanos nil))
   ([^Group group run-transaction op leader? delay-nanos before-execute!]
-   (let [result (volatile! nil)
-         ready (Semaphore. 0)
+   (let [result  (volatile! nil)
+         ready   (Semaphore. 0)
          request (Request. op result ready (volatile! false))]
      (.add ^ConcurrentLinkedQueue (.-queue group) request)
      ;; The token is visible before caller-side preparation runs, so a foreign
-     ;; leader can collect it and wait for the payload while this caller encodes.
+     ;; leader can collect it and wait for the payload while this caller
+     ;; encodes.
      (when before-execute! (before-execute!))
-     (if (or leader? (.compareAndSet ^AtomicBoolean (.-active group) false true))
+     (if (or leader? (.compareAndSet ^AtomicBoolean (.-active group) false
+                                     true))
        (do
          (when (pos? (long delay-nanos))
            (collect-idle-batch! group (long delay-nanos)))
@@ -351,7 +360,8 @@
      (result! result))))
 
 (defn submit!
-  "Run op in a transaction under its durability policy, batching waiting callers.
+  "Run op in a transaction under its durability policy, batching waiting
+  callers.
   run-transaction receives a function of the private writing context, returns
   its result, and owns commit and state publication.
   Every caller enters once; an idle caller skips the queue and ready semaphore.
@@ -363,7 +373,8 @@
   ([^Group group run-transaction op delay-nanos]
    (submit! group run-transaction op delay-nanos nil))
   ([^Group group run-transaction op delay-nanos before-execute!]
-   (if (and (pos? (long delay-nanos)) (> (.-limit group) 1))
+   (if (and (pos? (long delay-nanos))
+            (> (.-limit group) 1))
      (let [leader? (.compareAndSet ^AtomicBoolean (.-active group) false true)]
        (submit-queued! group run-transaction op leader?
                        (if leader? delay-nanos 0) before-execute!))
@@ -382,13 +393,16 @@
   ([^Group group run-transaction op queued-pair delay-nanos]
    (submit-adaptive! group run-transaction op queued-pair delay-nanos nil))
   ([^Group group run-transaction op queued-pair delay-nanos before-execute!]
-   (if (and (pos? (long delay-nanos)) (> (.-limit group) 1))
+   (if (and (pos? (long delay-nanos))
+            (> (.-limit group) 1))
      ;; This caller intends to collect an idle window, so it leads directly
      ;; unless another leader already owns the group.
      (if (.compareAndSet ^AtomicBoolean (.-active group) false true)
-       (submit-queued! group run-transaction op true delay-nanos before-execute!)
+       (submit-queued! group run-transaction op true delay-nanos
+                       before-execute!)
        (let [[queued-runner queued-op] (queued-pair)]
-         (submit-queued! group queued-runner queued-op false 0 before-execute!)))
+         (submit-queued! group queued-runner queued-op false 0
+                         before-execute!)))
      (if (and (not (.isLocked ^ReentrantLock (.-lock group)))
               (.isEmpty ^ConcurrentLinkedQueue (.-queue group))
               (.compareAndSet ^AtomicBoolean (.-active group) false true))
@@ -399,4 +413,5 @@
        (if (.compareAndSet ^AtomicBoolean (.-active group) false true)
          (submit-queued! group run-transaction op true 0 before-execute!)
          (let [[queued-runner queued-op] (queued-pair)]
-           (submit-queued! group queued-runner queued-op false 0 before-execute!)))))))
+           (submit-queued! group queued-runner queued-op false 0
+                           before-execute!)))))))

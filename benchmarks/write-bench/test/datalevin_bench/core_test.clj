@@ -116,7 +116,7 @@
         "must be one of")))
 
 (deftest kv-non-durable-profiles-are-restricted-to-non-wal-sync
-  (let [kv-sync     (invoke-private 'task-info 'kv-sync)
+  (let [kv-sync       (invoke-private 'task-info 'kv-sync)
         invalid-tasks (mapv #(invoke-private 'task-info %)
                             ['kv-async 'kv-sync-wal 'dl-sync])]
     (doseq [profile [:nometasync :nosync :writemap-mapasync]]
@@ -160,8 +160,8 @@
   (is (= "EXTRA" (invoke-private 'sql-sync-mode-for :extra))))
 
 (deftest benchmark-targets-encode-relevant-run-settings
-  (let [root       (.getPath (io/file "root"))
-        dl-info    (invoke-private 'task-info 'dl-async-wal)
+  (let [root        (.getPath (io/file "root"))
+        dl-info     (invoke-private 'task-info 'dl-async-wal)
         sqlite-info (invoke-private 'task-info 'sql-tx-wal)]
     (is (= (.getPath (io/file root "dl-async-wal-10-t4-strict"))
            (invoke-private 'benchmark-target root dl-info 10 4 :strict)))
@@ -479,8 +479,8 @@
   (with-temp-root
     "write-bench-person-"
     (fn [root]
-      (let [seed     17
-            expected (invoke-private 'person-record seed 2 1)
+      (let [seed      17
+            expected  (invoke-private 'person-record seed 2 1)
             person-id (:person-id expected)]
         (doseq [task ['kv-sync 'dl-sync 'sql-tx]]
           (let [result (run-pass root task {:batch 2 :total 3 :seed seed})]
@@ -706,12 +706,12 @@
   (with-temp-root
     "write-bench-suite-alias-"
     (fn [root]
-      (let [output (capture-output
-                     #(bench/suite {:base-dir root
-                                    :batch 2
-                                    :f 'kv-sync
-                                    :measurement-writes 3
-                                    :report 0}))
+      (let [output   (capture-output
+                       #(bench/suite {:base-dir root
+                                      :batch 2
+                                      :f 'kv-sync
+                                      :measurement-writes 3
+                                      :report 0}))
             manifest (edn/read-string
                        (slurp (io/file root "results.edn")))]
         (is (nil? (:result output)))

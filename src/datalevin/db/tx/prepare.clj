@@ -46,7 +46,8 @@
 
 (defn tempid?
   ^Boolean [x]
-  (or (and (number? x) (neg? ^long x))
+  (or (and (number? x)
+           (neg? ^long x))
       (string? x)
       (auto-tempid? x)))
 
@@ -92,7 +93,8 @@
 
        :let [[op e a v] entity]
 
-       (and (= :db/add op) (contains? refs a))
+       (and (= :db/add op)
+            (contains? refs a))
        (if (txcommon/multi-value? (contains? many a) v)
          [op e a (assoc-auto-tempids db v ctx)]
          [op e a (assoc-auto-tempid db v ctx)])
@@ -114,7 +116,8 @@
   ;; Nil in the insert column marks a fully resolved or empty identity field.
   clojure.lang.IKVReduce
   (kvreduce [_ f init]
-    (loop [i 0 acc init]
+    (loop [i   0
+           acc init]
       (if (< i (alength slots))
         (let [v (aget slots (+ i value-offset))]
           (if (nil? v)
@@ -148,7 +151,8 @@
                         (conj insert v)))
                     [] values)]
     (when (seq remaining)
-      (if (and (vector? values) (not (contains? @owners a)))
+      (if (and (vector? values)
+               (not (contains? @owners a)))
         values remaining))))
 
 (defn- scan-upsert-fields
@@ -174,7 +178,8 @@
                          v))]
           ;; Straight scalar fields need only their eventual entity ID. Defer
           ;; collection and nested expansion until after identity predicates.
-          (when (and @flat? (not (identical? a :db/id))
+          (when (and @flat?
+                     (not (identical? a :db/id))
                      (or (coll? v) (coll? insert) (txcommon/reverse-ref? a)))
             (vreset! flat? false))
           (aset slots offset a)
@@ -189,7 +194,9 @@
   ([db entity] (resolve-upserts db entity (coreprep/make-prepare-ctx db)))
   ([db entity ctx]
    (if-let [idents (not-empty (:db.unique/identity (:rschema ctx)))]
-     (let [[^objects slots owners flat?] (scan-upsert-fields db entity ctx idents)
+     (let [[^objects slots owners flat?]
+           (scan-upsert-fields
+             db entity ctx idents)
            changed? (or (seq owners)
                         (loop [i 0]
                           (when (< i (alength slots))
@@ -202,12 +209,13 @@
 
 (defn prepare-upsert-expansion
   "Capture expansion operands in the same walk that validates and resolves
-  identities. The caller supplies the final entity ID and post-predicate schema."
+  identities. The caller supplies the final entity ID and post-predicate
+  schema."
   [db entity ctx]
   (if-let [idents (not-empty (:db.unique/identity (:rschema ctx)))]
     (let [[slots owners flat?] (scan-upsert-fields db entity ctx idents)]
       (if (seq owners)
-        (let [eid (vld/validate-upserts entity owners tempid?)
+        (let [eid    (vld/validate-upserts entity owners tempid?)
               fields (UpsertFields. slots 2 flat?)]
           ;; A filtered map built from {} emits in hash order once it crosses
           ;; the array-map threshold, even when the input is an ordered map.
@@ -253,8 +261,10 @@
             fun      (ea-first-v store eid :db/fn)
             udf-desc (ea-first-v store eid :db/udf)
             ident    (ea-first-v store eid :db/ident)]
-        (when (and fun udf-desc)
-          (raise "Installed callable entity cannot have both :db/fn and :db/udf: "
+        (when (and fun
+                   udf-desc)
+          (raise
+            "Installed callable entity cannot have both :db/fn and :db/udf: "
                    target
                    {:error     :transact/syntax
                     :target    target
@@ -393,11 +403,13 @@
    (contains-nested-map? db entity resolution (coreprep/make-prepare-ctx db)))
   ([_db entity ^IdentityResolution resolution ctx]
    (and
-     (not (and (instance? UpsertFields entity) (.-flat? ^UpsertFields entity)))
+     (not (and (instance? UpsertFields entity)
+               (.-flat? ^UpsertFields entity)))
      (reduce-kv
        (fn [_ a vs]
          (if (and (not (identical? a :db/id))
-                  (not (and resolution (= a (.-attr resolution))))
+                  (not (and resolution
+                            (= a (.-attr resolution))))
                   ;; Most values cannot emit entity maps; avoid schema work for
                   ;; those before considering reference and cardinality rules.
                   (or (map? vs)
@@ -416,7 +428,8 @@
 (defn- add-exploded-value!
   [^ArrayList txs ref? eid a reverse? straight-a v]
   (.add txs
-        (if (and ref? (map? v))
+        (if (and ref?
+                 (map? v))
           (assoc v (txcommon/reverse-ref a) eid)
           (if reverse?
             [:db/add v straight-a eid]
@@ -438,7 +451,8 @@
               (.-flat? ^UpsertFields fields)
               (empty? (:db/tupleAttrs (:rschema ctx))))
        (reduce-kv (fn [^ArrayList txs a v]
-                    (when-not (identical? a :db/id) (.add txs [:db/add eid a v]))
+                    (when-not (identical? a :db/id)
+                      (.add txs [:db/add eid a v]))
                     txs)
                   txs fields)
        (let [tuple-txs (ArrayList.)]
@@ -449,23 +463,28 @@
                      straight-a (if reverse?
                                   (txcommon/reverse-ref a)
                                   a)
-                     ref? (contains? (:db.type/ref (:rschema ctx)) straight-a)
-                     ^ArrayList target (if (contains? (:db/tupleAttrs (:rschema ctx)) a)
-                                         tuple-txs
-                                         txs)]
+                     ref?
+                     (contains? (:db.type/ref (:rschema ctx)) straight-a)
+                     ^ArrayList target
+                     (if (contains? (:db/tupleAttrs (:rschema ctx)) a)
+                       tuple-txs
+                       txs)]
                  (when reverse?
                    (vld/validate-reverse-ref-type
                      ref? a eid vs))
                  (cond
-                   (and resolution (= a (.-attr resolution)))
+                   (and resolution
+                        (= a (.-attr resolution)))
                    (.add target (ResolvedIdentityAdd. eid resolution))
 
                    (expand-multival? ctx a vs)
                    (doseq [v vs]
-                     (add-exploded-value! target ref? eid a reverse? straight-a v))
+                     (add-exploded-value! target ref? eid a reverse? straight-a
+                                          v))
 
                    :else
-                   (add-exploded-value! target ref? eid a reverse? straight-a vs))))
+                   (add-exploded-value! target ref? eid a reverse? straight-a
+                                        vs))))
              nil)
            nil
            fields)
@@ -493,7 +512,8 @@
               (identical? op :db.fn/retractEntity)
               (identical? op :db/ensure)
               (identical? op :db.fn/call)
-              (and (keyword? op) (not (builtin-fn? op))))
+              (and (keyword? op)
+                   (not (builtin-fn? op))))
         [entity]
         [entity [:db/add e :db/updated-at tx-time]]))
 

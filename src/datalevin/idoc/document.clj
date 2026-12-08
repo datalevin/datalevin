@@ -58,7 +58,8 @@
   [format seg]
   (if (identical? format :markdown)
     (cond
-      (and (keyword? seg) (#{:? :*} seg)) seg
+      (and (keyword? seg)
+           (#{:? :*} seg)) seg
 
       (keyword? seg) (normalize-header (subs (str seg) 1))
       (string? seg)  (normalize-header seg)
@@ -131,7 +132,8 @@
 
 (defn- header-node?
   [node]
-  (and (map? node) (identical? (:type node) :heading)))
+  (and (map? node)
+       (identical? (:type node) :heading)))
 
 (defn- header-level
   [node]
@@ -182,7 +184,8 @@
           (vswap! path conj key)
           (vswap! levels conj level))
         (let [text (node-text node)]
-          (when (and (empty? @path) (not (str/blank? text)))
+          (when (and (empty? @path)
+                     (not (str/blank? text)))
             (raise "Markdown content appears before any header" {}))
           (when-not (str/blank? text)
             (vswap! content conj text)))))
@@ -223,7 +226,8 @@
                   x depth
                   (fn [d]
                     (let [next-depth (unchecked-inc ^long d)]
-                      (when (and max-depth (> next-depth max-depth))
+                      (when (and max-depth
+                                 (> next-depth max-depth))
                         (raise "Idoc exceeds max depth"
                                {:max-depth max-depth :depth next-depth}))
                       (or
@@ -236,7 +240,8 @@
                             (when (identical? v :json/null)
                               (raise
                                 "Literal :json/null is reserved" {:key k}))
-                            (when (and (sequential? v) (not (vector? v)))
+                            (when (and (sequential? v)
+                                       (not (vector? v)))
                               (raise
                                 "Lists are not valid idoc values; use vectors"
                                 {:key k}))
@@ -263,7 +268,8 @@
                                      (assoc (or v x) i new))))
                           (or v x))))))
 
-                (and (sequential? x) (not (vector? x)))
+                (and (sequential? x)
+                     (not (vector? x)))
                 (raise "Lists are not valid idoc values; use vectors"
                        {:content x})
 

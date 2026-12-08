@@ -76,7 +76,8 @@
   (seq [d] (seq-datom d))
 
   clojure.lang.IPersistentCollection
-  (equiv [d o] (and (instance? Datom o) (equiv-datom d o)))
+  (equiv [d o] (and (instance? Datom o)
+                    (equiv-datom d o)))
   (empty [_] (empty-datom))
   (count [_] 5)
   (cons [d [k v]] (assoc-datom d k v))
@@ -213,14 +214,16 @@
   ([compare-values xs ys]
    (let [n (Long/compare (count xs) (count ys))]
      (if (zero? n)
-       (if (and (indexed? xs) (indexed? ys))
+       (if (and (indexed? xs)
+                (indexed? ys))
          (let [size (count xs)]
            (loop [i 0]
              (if (< i size)
                (let [n (long (compare-values (nth xs i) (nth ys i)))]
                  (if (zero? n) (recur (inc i)) n))
                0)))
-         (loop [xs (seq xs) ys (seq ys)]
+         (loop [xs (seq xs)
+                ys (seq ys)]
            (if xs
              (let [n (long (compare-values (first xs) (first ys)))]
                (if (zero? n) (recur (next xs) (next ys)) n))
@@ -231,7 +234,8 @@
   [x]
   ;; Typed Instant inputs are coerced to Date before staging. Generic data
   ;; keeps Instant itself, including values outside the epoch-millisecond range.
-  (and (instant? x) (not (instance? Instant x))))
+  (and (instant? x)
+       (not (instance? Instant x))))
 
 (defn- collision-kind
   [x]
@@ -260,10 +264,12 @@
     (identical? a b)
     0
 
-    (and (bytes? a) (bytes? b))
+    (and (bytes? a)
+         (bytes? b))
     (BitOps/compareBytes a b)
 
-    (and (sequential? a) (sequential? b))
+    (and (sequential? a)
+         (sequential? b))
     (compare-collision-seqs a b)
 
     (= a b)
@@ -291,8 +297,10 @@
                                         (sort compare-collision-values b))
 
                 :else
-                (let [n (long (try (compare a b) (catch ClassCastException _ 0)))
-                      n (long (if (and (zero? n) (number? a))
+                (let [n (long (try (compare a b) (catch ClassCastException _
+                                                   0)))
+                      n (long (if (and (zero? n)
+                                       (number? a))
                                 (compare (str (numeric-kind a))
                                          (str (numeric-kind b))) n))]
                   (if (zero? n) (Long/compare (hash a) (hash b)) n)))))]
@@ -312,10 +320,12 @@
      (cond
        ;; Comparable vectors and non-Comparable sequences must use the same
        ;; ordering, including when they occur inside another collection.
-       (and (coll? a) (coll? b))
+       (and (coll? a)
+            (coll? b))
        (compare-collision-values a b)
 
-       (and (array? a) (identical? (class a) (class b)))
+       (and (array? a)
+            (identical? (class a) (class b)))
        ;; Pending transaction indexes must distinguish vector contents even
        ;; when every value has the same array class and serialized prefix.
        (case (.getName (class a))
@@ -360,7 +370,8 @@
   (cond
     (millisecond-instant? value)
     ;; Snapshot mutable dates in owned keys; retain the instant type so a tuple
-    ;; instant never aliases a numeric component with the same millisecond value.
+    ;; instant never aliases a numeric component with the same millisecond
+    ;; value.
     (java.util.Date. (storage-instant-millis value))
 
     (instance? java.math.BigDecimal value)
@@ -389,7 +400,8 @@
     (identical? a b)               0
     (and (millisecond-instant? a)
          (millisecond-instant? b)) (compare-storage-instants a b)
-    (and (sequential? a) (sequential? b))
+    (and (sequential? a)
+         (sequential? b))
     (compare-collision-seqs compare-storage-components a b)
     :else                          (compare-collision-values a b)))
 
@@ -402,11 +414,14 @@
     (identical? a b)               0
     (and (millisecond-instant? a)
          (millisecond-instant? b)) (compare-storage-instants a b)
-    (and (sequential? a) (sequential? b))
+    (and (sequential? a)
+         (sequential? b))
     (compare-collision-seqs compare-storage-components a b)
     (and (not (identical? (class a) (class b)))
-         (number? a) (number? b))
-    (let [ak (numeric-kind a) bk (numeric-kind b)]
+         (number? a)
+         (number? b))
+    (let [ak (numeric-kind a)
+          bk (numeric-kind b)]
       (if (identical? ak bk)
         (compare a b)
         (compare (str ak) (str bk))))

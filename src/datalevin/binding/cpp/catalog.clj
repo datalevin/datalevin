@@ -51,88 +51,99 @@
       ;; max-dbs persisted DBIs and is opened by a fresh process.
       (if (or (contains? info-dbis dbi-name)
               (< (count info-dbis) ^long max-dbis))
-        (let [existing-opts (get info-dbis dbi-name)
+        (let [existing-opts
+              (get info-dbis dbi-name)
 
-              _ (doseq [k     [:key-type :value-type]
-                        :when (and existing-opts (contains? supplied k)
-                                   (not= (get existing-opts k)
-                                         (get supplied k)))]
-                  (raise "Cannot change a DBI's installed custom type"
-                         {:error :custom-type/dbi-conflict
-                          :dbi   dbi-name :option k}))
+              _        (doseq [k     [:key-type :value-type]
+                               :when (and existing-opts
+                                          (contains? supplied k)
+                                          (not= (get existing-opts k)
+                                                (get supplied k)))]
+                         (raise "Cannot change a DBI's installed custom type"
+                                {:error :custom-type/dbi-conflict
+                                 :dbi   dbi-name :option k}))
 
-              opts (merge {:key-size       key-size
-                           :val-size       val-size
-                           :flags          flags
-                           :validate-data? validate-data?}
-                          (select-keys existing-opts [:key-type :value-type])
-                          (select-keys supplied [:key-type :value-type]))
+              opts
+              (merge {:key-size       key-size
+                      :val-size       val-size
+                      :flags          flags
+                      :validate-data? validate-data?}
+                     (select-keys existing-opts [:key-type :value-type])
+                     (select-keys supplied [:key-type :value-type]))
 
-              raw-existing? (:raw-existing? @info)
+              raw-existing?
+              (:raw-existing? @info)
 
-              _ (when (and raw-existing? (not= dbi-name c/kv-info)
-                           (not (contains? info-dbis dbi-name)))
-                  (raise "Raw copy finalization cannot create a DBI"
-                         {:dbi dbi-name}))
+              _        (when (and raw-existing?
+                                  (not= dbi-name c/kv-info)
+                                  (not (contains? info-dbis dbi-name)))
+                         (raise "Raw copy finalization cannot create a DBI"
+                                {:dbi dbi-name}))
 
-              flags     (cond-> (set flags) raw-existing? (disj :create))
-              dupsort?  (if (:dupsort flags) true false)
-              dupfixed? (if (:dupfixed flags) true false)
-              counted?  (if (:counted flags) true false)
+              flags    (cond-> (set flags) raw-existing? (disj :create))
+              dupsort? (if (:dupsort flags) true false)
+              dupfixed?
+              (if (:dupfixed flags) true false)
+              counted? (if (:counted flags) true false)
 
-              _ (when (and v-comp dupsort? (not dupfixed?))
-                  (raise
-                    "Value compression is not supported on ordered duplicate values"
-                    {:error :compression/ordered-duplicates
-                     :dbi   dbi-name :val-compress :zstd}))
+              _        (when (and v-comp
+                                  dupsort?
+                                  (not dupfixed?))
+                         (raise
+                           "Value compression is not supported on ordered "
+                           "duplicate values"
+                           {:error :compression/ordered-duplicates
+                            :dbi   dbi-name :val-compress :zstd}))
 
-              raw? (= dbi-name c/kv-info)
-              kp   (buffer/new-bufval key-size)
-              vp   (buffer/new-bufval val-size)
-              kc   (bf/allocate-buffer key-size)
-              vc   (bf/allocate-buffer val-size)
-              dbi  (if (and (not raw-existing?)
-                            (not raw?)
-                            (not= existing-opts opts))
-                     ;; Create the native DBI and persist its metadata in
-                     ;; one write transaction, so the HA commit guard
-                     ;; fences the catalog change and a rejection rolls
-                     ;; the DBI back out of the environment instead of
-                     ;; leaking a native handle.
-                     (do
-                       (i/open-transact-kv lmdb)
-                       (let [native-dbi (Dbi/open
-                                          ^Txn (iter/rtx-txn @write-txn)
-                                          dbi-name (buffer/kv-flags flags))]
-                         (try
-                           (transact-kv
-                             lmdb [(l/kv-tx :put c/kv-info
-                                            [:dbis dbi-name] opts
-                                            [:keyword :string])])
-                           (let [status (i/close-transact-kv lmdb)]
-                             (when-not (= :committed status)
-                               (raise
-                                 "DBI creation transaction did not commit"
-                                 {:dbi dbi-name :status status}))
-                             native-dbi)
-                           (catch Throwable e
-                             (when (some? @write-txn)
-                               (i/abort-transact-kv lmdb)
-                               (i/close-transact-kv lmdb))
-                             (.close native-dbi)
-                             (throw e)))))
-                     (Dbi/create env dbi-name (buffer/kv-flags flags)))
-              db   (buffer/->DBI
-                     lmdb (when-not raw? k-comp)
-                     (when-not (or raw? dupfixed?) v-comp)
-                     dbi kp vp kc vc 0
-                     dupsort? dupfixed? counted?
-                     ;; The custom KV adapter validates logical data;
-                     ;; this DBI receives encoded references and bytes.
-                     (and validate-data?
-                          (not (or (:key-type opts) (:value-type opts))))
-                     nil nil)]
-          (when (and (not raw-existing?) (not raw?) (not= existing-opts opts))
+              raw?     (= dbi-name c/kv-info)
+              kp       (buffer/new-bufval key-size)
+              vp       (buffer/new-bufval val-size)
+              kc       (bf/allocate-buffer key-size)
+              vc       (bf/allocate-buffer val-size)
+              dbi      (if (and (not raw-existing?)
+                                (not raw?)
+                                (not= existing-opts opts))
+                         ;; Create the native DBI and persist its metadata in
+                         ;; one write transaction, so the HA commit guard
+                         ;; fences the catalog change and a rejection rolls
+                         ;; the DBI back out of the environment instead of
+                         ;; leaking a native handle.
+                         (do
+                           (i/open-transact-kv lmdb)
+                           (let [native-dbi (Dbi/open
+                                              ^Txn (iter/rtx-txn @write-txn)
+                                              dbi-name (buffer/kv-flags flags))]
+                             (try
+                               (transact-kv
+                                 lmdb [(l/kv-tx :put c/kv-info
+                                                [:dbis dbi-name] opts
+                                                [:keyword :string])])
+                               (let [status (i/close-transact-kv lmdb)]
+                                 (when-not (= :committed status)
+                                   (raise
+                                     "DBI creation transaction did not commit"
+                                     {:dbi dbi-name :status status}))
+                                 native-dbi)
+                               (catch Throwable e
+                                 (when (some? @write-txn)
+                                   (i/abort-transact-kv lmdb)
+                                   (i/close-transact-kv lmdb))
+                                 (.close native-dbi)
+                                 (throw e)))))
+                         (Dbi/create env dbi-name (buffer/kv-flags flags)))
+              db       (buffer/->DBI
+                         lmdb (when-not raw? k-comp)
+                         (when-not (or raw? dupfixed?) v-comp)
+                         dbi kp vp kc vc 0
+                         dupsort? dupfixed? counted?
+                         ;; The custom KV adapter validates logical data;
+                         ;; this DBI receives encoded references and bytes.
+                         (and validate-data?
+                              (not (or (:key-type opts) (:value-type opts))))
+                         nil nil)]
+          (when (and (not raw-existing?)
+                     (not raw?)
+                     (not= existing-opts opts))
             ;; Publish cached metadata only after the guarded commit.
             (vswap! info assoc-in [:dbis dbi-name] opts))
           (when (or (:key-type opts) (:value-type opts))

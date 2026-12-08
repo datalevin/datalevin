@@ -2,7 +2,8 @@
 ;; Distributed under the Eclipse Public License 2.0.
 (ns ^:no-doc datalevin.tx-group.failure
   "Failure provenance at user callback boundaries."
-  (:import [datalevin.cpp Util$DTLVException]))
+  (:import
+   [datalevin.cpp Util$DTLVException]))
 
 (defn user-body-failure? [t]
   (true? (::body-failure (ex-data t))))

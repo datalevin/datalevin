@@ -2,17 +2,19 @@
 ;; Distributed under the Eclipse Public License 2.0.
 (ns ^:no-doc datalevin.tx-group.batch.rmw.member
   "Member capture, trusted resolver reuse, and permanently scoped public views."
-  (:require [datalevin.lmdb :as l]
-            [datalevin.tx-group.batch :as batch]
-            [datalevin.tx-group.batch.charge :as charge]
-            [datalevin.tx-group.batch.rmw.application :as application]
-            [datalevin.tx-group.batch.rmw.staging :as staging]
-            [datalevin.tx-group.failure :as failure]
-            [datalevin.tx-group.phase :as phase])
-  (:import [clojure.lang ExceptionInfo]
-           [datalevin.lmdb KVTxData]
-           [datalevin.utl RowRegions WriterContext]
-           [java.util ArrayList Arrays List]))
+  (:require
+   [datalevin.lmdb :as l]
+   [datalevin.tx-group.batch :as batch]
+   [datalevin.tx-group.batch.charge :as charge]
+   [datalevin.tx-group.batch.rmw.application :as application]
+   [datalevin.tx-group.batch.rmw.staging :as staging]
+   [datalevin.tx-group.failure :as failure]
+   [datalevin.tx-group.phase :as phase])
+  (:import
+   [clojure.lang ExceptionInfo]
+   [datalevin.lmdb KVTxData]
+   [datalevin.utl RowRegions WriterContext]
+   [java.util ArrayList Arrays List]))
 
 (defn- terminal-body-failure? [^Throwable t]
   (or (instance? Error t)
@@ -59,7 +61,8 @@
   (vreset! aborted? true)
   (let [t (batch/cancellation-error
             (ex-info "Batch aborted" {:error :txlog/request-aborted
-                                      :outcome :not-committed :retryable? false}))]
+                                      :outcome :not-committed
+                                      :retryable? false}))]
     (record-failure! failure t)
     (when-not (:abort-returns? opts) (throw t))))
 
@@ -86,16 +89,20 @@
     (l/write-txn wdb)
     (when-not @valid?
       (throw (ex-info "Write body has finished"
-                      {:error :txlog/transaction-view-invalidated :retryable? false})))
+                      {:error :txlog/transaction-view-invalidated
+                       :retryable? false})))
     (when-let [t @failure] (throw t))
     (when-let [flush! (:storage-flush! opts)] (flush!))
     (let [prepared (if prepare-rows!
                      (try
                        (prepare-rows! raw descriptor dbi-name txs kt vt)
                        (catch Throwable t
-                         ;; Encoding/validation failed before native application.
-                         ;; Classify it just like a rejected user body, retaining
-                         ;; the cancellation even if that body catches the error.
+                         ;; Encoding/validation failed before native
+                         ;; application.
+                         ;; Classify it just like a rejected user body,
+                         ;; retaining
+                         ;; the cancellation even if that body catches the
+                         ;; error.
                          (if application-error!
                            (application-error! t)
                            (throw t))))
@@ -106,33 +113,43 @@
         ;; profile validates and copies each row below.
         (staging/capture-prepared! wdb apply-rows! rows wal-rows opts prepared)
         (doseq [row prepared]
-          (let [record? (instance? KVTxData row)
-                op (if record? (.-op ^KVTxData row) (nth row 0))
-                name (or dbi-name (if record? (.-dbi-name ^KVTxData row) (nth row 1)))
-                k (if record? (.-k ^KVTxData row) (nth row (if dbi-name 1 2)))
-                v (when (#{:put :del-list} op)
-                    (if record? (.-v ^KVTxData row) (nth row (if dbi-name 2 3))))
+          (let [record?  (instance? KVTxData row)
+                op       (if record? (.-op ^KVTxData row) (nth row 0))
+                name     (or dbi-name (if record? (.-dbi-name ^KVTxData row)
+                                        (nth row 1)))
+                k
+                (if record? (.-k ^KVTxData row) (nth row (if dbi-name 1 2)))
+                v        (when (#{:put :del-list} op)
+                           (if record? (.-v ^KVTxData row)
+                             (nth row (if dbi-name 2 3))))
                 key-type (if record? (.-kt ^KVTxData row)
-                             (if dbi-name kt (nth row (if (= op :put) 4 3) :data)))
+                             (if dbi-name kt (nth row (if (= op :put) 4 3)
+                                                  :data)))
                 val-type (if record? (.-vt ^KVTxData row)
                              (if dbi-name vt (nth row 5 :data)))
-                flags (if record? (.-flags ^KVTxData row)
-                          (nth row (if dbi-name (if (= op :put) 3 2)
-                                       (if (= op :put) 6 4)) nil))]
+                flags    (if record? (.-flags ^KVTxData row)
+                             (nth row (if dbi-name (if (= op :put) 3 2)
+                                          (if (= op :put) 6 4)) nil))]
             (when-not (and (or (#{:put :del} op)
-                               (and prepare-rows! (= :del-list op) (= 1 (count v)))) (= key-type :raw)
-                           (or (= op :del) (= val-type :raw)) (empty? flags))
+                               (and prepare-rows!
+                                    (= :del-list op)
+                                    (= 1 (count v))))
+                           (= key-type :raw)
+                           (or (= op :del) (= val-type :raw))
+                           (empty? flags))
               (throw (ex-info "Operation is outside private native RMW scope"
                               {:error :txlog/unsupported-private-operation
                                :outcome :not-committed :retryable? false})))
             (check-row! name op k v)
-            (charge-fn descriptor (+ charge/encoded-row-descriptor charge/vector-wrapper))
-            (let [key (when k (owned charge-fn descriptor k))
-                  value (case op
-                          :put (owned charge-fn descriptor v)
-                          :del-list (do (charge-fn descriptor charge/vector-wrapper)
-                                        [(owned charge-fn descriptor (first v))])
-                          nil)
+            (charge-fn descriptor (+ charge/encoded-row-descriptor
+                                     charge/vector-wrapper))
+            (let [key     (when k (owned charge-fn descriptor k))
+                  value   (case op
+                            :put (owned charge-fn descriptor v)
+                            :del-list
+                            (do (charge-fn descriptor charge/vector-wrapper)
+                                [(owned charge-fn descriptor (first v))])
+                            nil)
                   forward (l/kv-tx op name key value :raw :raw)]
               (.add ^ArrayList rows forward)
               (apply-rows! [forward]))))))
@@ -156,7 +173,8 @@
                  ((batch/op descriptor) view)
                  (catch Throwable t
                    (cond
-                     @failure (throw (or (owner-interruption @failure) @failure))
+                     @failure (throw (or (owner-interruption @failure)
+                                         @failure))
                      (owner-interruption t) (throw (owner-interruption t))
                      (clean-body-failure? t) (batch/cancel-before-dispatch! t)
                      :else (throw t))))]
@@ -166,11 +184,14 @@
         (vreset! explicit-abort? true)))
     (phase/phase! :resolution-complete b)
     (when-let [t @failure]
-      (if (and @aborted? (:abort-returns? opts)
-               (or (batch/pre-dispatch-cancellation? t) (clean-body-failure? t)))
+      (if (and @aborted?
+               (:abort-returns? opts)
+               (or (batch/pre-dispatch-cancellation? t)
+                   (clean-body-failure? t)))
         (batch/cancel-before-dispatch!
          (ex-info "Batch aborted" {:error :txlog/request-aborted
-                                   :outcome :not-committed :retryable? false} t))
+                                   :outcome :not-committed :retryable? false}
+                  t))
         (throw (or (owner-interruption t) t))))
     (batch/check-preparation! b)
     result))
@@ -180,16 +201,17 @@
   carriers belong to the currently executing member; retained row regions
   themselves are never reset or reused."
   [raw native-db apply-rows! failure opts]
-  (let [valid? (volatile! false)
+  (let [valid?   (volatile! false)
         aborted? (volatile! false)
-        wdb (l/mark-write native-db)
-        ^WriterContext state (l/writer-context wdb)
-        capture (fn [name txs kt vt]
-                  (staging/member-carriers! state)
-                  (capture! raw wdb apply-rows! (.descriptor state)
-                            (.rows state) (.walRows state) valid? failure
-                            opts name txs kt vt))
-        abort! #(abort-member! aborted? failure opts)
+        wdb      (l/mark-write native-db)
+        ^WriterContext state
+        (l/writer-context wdb)
+        capture  (fn [name txs kt vt]
+                   (staging/member-carriers! state)
+                   (capture! raw wdb apply-rows! (.descriptor state)
+                             (.rows state) (.walRows state) valid? failure
+                             opts name txs kt vt))
+        abort!   #(abort-member! aborted? failure opts)
         staged!
         (when (:storage-rows! opts)
           (fn []
@@ -198,14 +220,16 @@
                                        nil nil state (l/request-context wdb))))]
     (.setCallbacks state capture staged! (:preparation-flush! opts) abort!
                    (fn [t] (record-failure! failure t)))
-    {:state state :valid? valid? :aborted? aborted? :view wdb :native-db native-db}))
+    {:state state :valid? valid? :aborted? aborted? :view wdb
+     :native-db native-db}))
 
 (defn- run-datalog-member!
   [b descriptor failure opts setup]
   ((:charge-fn opts charge!) descriptor charge/vector-wrapper)
   (let [{:keys [state valid? aborted? view native-db]} setup
-        ^WriterContext state state]
-    (.setTransaction state (.transaction ^WriterContext (l/writer-context native-db)))
+        ^WriterContext state                           state]
+    (.setTransaction state (.transaction ^WriterContext
+                                         (l/writer-context native-db)))
     (.beginMember state descriptor (batch/context descriptor))
     (vreset! valid? true)
     (vreset! aborted? false)
@@ -214,12 +238,13 @@
     ;; user code are retired, so their scoped callbacks and validity stay fixed.
     (application/activate-member! (:application opts) view)
     (try
-      (let [result (resolve-member! b descriptor view failure aborted? opts)
-            rows (or (.rows state) [])
+      (let [result   (resolve-member! b descriptor view failure aborted? opts)
+            rows     (or (.rows state) [])
             wal-rows (or (.walRows state) [])
-            staged? (staging/member-staged? (:staging opts))]
+            staged?  (staging/member-staged? (:staging opts))]
         (batch/set-data! descriptor
-                         (batch/datalog-member-data rows wal-rows result staged?))
+                         (batch/datalog-member-data rows wal-rows result
+                                                    staged?))
         (if (or (seq rows) staged?) 1 0))
       (finally
         (vreset! valid? false)
@@ -230,27 +255,31 @@
   "Updates expose only a value to user code, so need no escaping view scope."
   [raw native-db apply-rows! b descriptor failure opts]
   ((:charge-fn opts charge!) descriptor charge/vector-wrapper)
-  (let [rows (RowRegions.)
-        wal-rows (RowRegions.)
-        defer? (boolean (:update-tail! opts))
-        valid? (volatile! true)
+  (let [rows             (RowRegions.)
+        wal-rows         (RowRegions.)
+        defer?           (boolean (:update-tail! opts))
+        valid?           (volatile! true)
         [name txs kt vt] (resolve-member! b descriptor native-db failure
                                           (volatile! false) opts)]
     (try
       (capture! raw native-db (if defer? identity apply-rows!)
                 descriptor rows wal-rows valid? failure
                 opts name txs kt vt)
-      (let [wal-body (when (and (:encode-body opts) (not (:encode-batch? opts)))
-                       (let [estimate (long (if-let [cost (:body-cost opts)]
-                                              (cost rows) 0))
+      (let [wal-body (when (and (:encode-body opts)
+                                (not (:encode-batch? opts)))
+                       (let [estimate  (long (if-let [cost (:body-cost opts)]
+                                               (cost rows) 0))
                              charge-fn (:charge-fn opts charge!)]
                          (charge-fn descriptor estimate)
                          (let [^bytes body ((:encode-body opts) wal-rows
-                                                                (batch/context descriptor))]
-                           (charge-fn descriptor (max 0 (- (alength body) estimate)))
+                                                                (batch/context
+                                                                  descriptor))]
+                           (charge-fn descriptor
+                                      (max 0 (- (alength body) estimate)))
                            body)))]
         (when defer?
-          (if (and wal-body (> (alength ^bytes wal-body) 4096))
+          (if (and wal-body
+                   (> (alength ^bytes wal-body) 4096))
             ((:update-tail! opts) rows native-db)
             (apply-rows! rows)))
         (batch/set-data! descriptor
@@ -263,46 +292,60 @@
   [raw native-db apply-rows! batch descriptor failure
    {:keys [body-cost encode-body charge-fn] :or {charge-fn charge!} :as opts}]
   (charge-fn descriptor charge/vector-wrapper)
-  (let [^List rows (if (:prepared-request? opts)
-                     (RowRegions.) (ArrayList.))
-        wal-rows (RowRegions.) valid? (volatile! true)
+  (let [^List rows
+        (if (:prepared-request? opts)
+          (RowRegions.) (ArrayList.))
+        wal-rows (RowRegions.)
+        valid?   (volatile! true)
         aborted? (volatile! false)
         ;; Public bodies can retain their handle. Only trusted resolvers may
         ;; reuse the Datalog view; this handle and its validity never revive.
-        wdb (l/mark-write native-db)
-        ^WriterContext writer (l/writer-context wdb)
-        capture (fn [name txs kt vt]
-                  (capture! raw wdb apply-rows! descriptor rows wal-rows valid? failure opts name txs kt vt))
-        abort! #(abort-member! aborted? failure opts)
+        wdb      (l/mark-write native-db)
+        ^WriterContext writer
+        (l/writer-context wdb)
+        capture  (fn [name txs kt vt]
+                   (capture! raw wdb apply-rows! descriptor rows wal-rows valid?
+                             failure opts name txs kt vt))
+        abort!   #(abort-member! aborted? failure opts)
         staged!
         (when (:storage-rows! opts)
           (fn []
             (staging/remember-storage!
              (:staging opts) wdb descriptor rows wal-rows
              nil (l/request-context wdb))))
-        _ (.setCallbacks writer capture staged! (:preparation-flush! opts) abort!
-                         (fn [t] (record-failure! failure t)))
-        _ (.scopeTo writer valid? capture)
-        _ (.setRequestContext writer (batch/context descriptor))
-        _ (application/activate-member! (:application opts) wdb)]
+        _
+        (.setCallbacks writer capture staged! (:preparation-flush! opts)
+                       abort!
+                       (fn [t] (record-failure! failure t)))
+        _        (.scopeTo writer valid? capture)
+        _        (.setRequestContext writer (batch/context descriptor))
+        _        (application/activate-member! (:application opts) wdb)]
     (staging/reset-member! (:staging opts))
     (try
       (let [result (resolve-member! batch descriptor wdb failure aborted? opts)
-            wal-body (when (and encode-body (not (:encode-batch? opts))
-                                (pos? (.size rows)))
-                       (let [estimate (long (if body-cost (body-cost rows) 0))]
-                         (charge-fn descriptor estimate)
-                         (let [^bytes body (encode-body (if (:prepared-request? opts) wal-rows rows)
-                                                        (batch/context descriptor))]
-                           (charge-fn descriptor (max 0 (- (alength body) estimate)))
-                           body)))]
+            wal-body
+            (when (and encode-body
+                       (not (:encode-batch? opts))
+                       (pos? (.size rows)))
+              (let [estimate (long (if body-cost (body-cost rows) 0))]
+                (charge-fn descriptor estimate)
+                (let [^bytes body
+                      (encode-body (if (:prepared-request? opts)
+                                     wal-rows rows)
+                                   (batch/context descriptor))]
+                  (charge-fn descriptor
+                             (max 0 (- (alength body) estimate)))
+                  body)))]
         (batch/set-data! descriptor
                          (if (:encode-batch? opts)
                            {:rows rows :wal-body wal-body :result result
                             :wal-rows wal-rows
-                            :storage-staged? (staging/member-staged? (:staging opts))}
+                            :storage-staged? (staging/member-staged?
+                                               (:staging opts))}
                            {:rows rows :wal-body wal-body :result result}))
-        (if (and (.isEmpty rows) (not (staging/member-staged? (:staging opts)))) 0 1))
+        (if (and (.isEmpty rows)
+                 (not (staging/member-staged? (:staging opts))))
+          0 1))
       (finally (vreset! valid? false)
                (.setRequestContext writer nil)
                (application/activate-member! (:application opts) nil)))))
@@ -312,25 +355,26 @@
   An escaping scope gets permanent validity and its own capture callback."
   [application view opts]
   (let [{:keys [raw failure]} application
-        apply-rows! #(application/apply-rows! application %)
-        ^WriterContext scope (l/writer-context view)]
+        apply-rows!           #(application/apply-rows! application %)
+        ^WriterContext scope  (l/writer-context view)]
     (.setRequestContext scope
                         (dissoc (.requestContext scope)
                                 :datalog-prepare?))
     ;; The cached preparation callback follows the
     ;; active view, even after an earlier resolver
     ;; escaped to user code and was retired.
-    (when (and (.descriptor scope) (nil? (.validity scope)))
+    (when (and (.descriptor scope)
+               (nil? (.validity scope)))
       (staging/member-carriers! scope)
       (let [member-valid? (volatile! true)
-            descriptor (.descriptor scope)
-            rows (.rows scope)
-            wal-rows (.walRows scope)
-            capture (fn [name txs kt vt]
-                      (capture! raw view apply-rows!
-                                descriptor rows wal-rows
-                                member-valid? failure
-                                opts name txs kt vt))]
+            descriptor    (.descriptor scope)
+            rows          (.rows scope)
+            wal-rows      (.walRows scope)
+            capture       (fn [name txs kt vt]
+                            (capture! raw view apply-rows!
+                                      descriptor rows wal-rows
+                                      member-valid? failure
+                                      opts name txs kt vt))]
         (.scopeTo scope member-valid? capture)))))
 
 (defrecord Members [application staging opts apply-rows! ready? member-setup])
@@ -340,14 +384,17 @@
   [application staging]
   (let [opts (staging/member-options staging)]
     (->Members application staging opts #(application/apply-rows! application %)
-               (volatile! (boolean (:ensure-body-ready! opts))) (volatile! nil))))
+               (volatile! (boolean (:ensure-body-ready! opts)))
+               (volatile! nil))))
 
 (defn apply-member!
-  "Resolve one member once, retire its view, and return its logical write weight."
+  "Resolve one member once, retire its view, and return its logical write
+  weight."
   [^Members members idx]
-  (let [{:keys [application staging opts apply-rows! ready? member-setup]} members
+  (let [{:keys [application staging opts apply-rows! ready? member-setup]}
+        members
         {:keys [raw view batch failure]} application
-        wdb view]
+        wdb                              view]
     (batch/check-preparation! batch)
     (let [d (batch/batch-at batch idx)]
       ;; The Datalog resolver carries its own existing

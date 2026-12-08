@@ -26,7 +26,7 @@
    [datalevin.index :as idx
     :refer [value-type datom->indexable index->dbi index->ktype index->vtype
             index->k index->v retrieved->v encode-giant-datom]]
-   [datalevin.inline :refer [update assoc]]
+   [datalevin.inline :as inl :refer [update assoc]]
    [datalevin.interface :as i
     :refer [transact-kv get-range get-first get-value env-dir close-kv
             closed-kv? entries list-range list-range-first list-range-count
@@ -94,9 +94,11 @@
    [datalevin.validate :as vld]
    [datalevin.vector :as v])
   (:import
-   [java.util List Collection HashMap LinkedHashMap HashSet IdentityHashMap UUID Objects Arrays]
+   [java.util List Collection HashMap LinkedHashMap HashSet IdentityHashMap UUID
+    Objects Arrays]
    [datalevin.utl QueryKey QueryKey$KeyMap]
-   [java.util.concurrent TimeUnit ScheduledExecutorService ConcurrentHashMap ScheduledFuture]
+   [java.util.concurrent TimeUnit ScheduledExecutorService ConcurrentHashMap
+    ScheduledFuture]
    [java.util.concurrent.locks ReentrantReadWriteLock]
    [java.nio ByteBuffer]
    [java.lang AutoCloseable]
@@ -149,7 +151,8 @@
 
 (defn- shared-local-store-key
   [dir]
-  (when (and (string? dir) (not (remote/dtlv-uri? dir)))
+  (when (and (string? dir)
+             (not (remote/dtlv-uri? dir)))
     (.getCanonicalPath ^java.io.File (u/file dir))))
 
 (defn- current-shared-local-store
@@ -224,7 +227,8 @@
   (cond
     (empty? attrs-v) nil
     ;; Every requested attribute is required by this scan's conjunction. A
-    ;; missing schema entry proves it empty, before compiling numeric aid arrays.
+    ;; missing schema entry proves it empty, before compiling numeric aid
+    ;; arrays.
     (not (scan-attrs-known? schema attrs-v))
     (fn [_ _ _] (FastList.))
     :else
@@ -249,14 +253,17 @@
                (aget ^booleans skips 0)
                (nil? (aget ^objects preds 0))
                (nil? (aget ^objects fidxs 0)))
-          single?     (and (not presence-only?) (single-attrs? schema attrs-v))
-          gcounts     (when (and (not presence-only?) (not single?))
+          single?     (and (not presence-only?)
+                           (single-attrs? schema attrs-v))
+          gcounts     (when (and (not presence-only?)
+                                 (not single?))
                         (int-array (group-counts aids)))
           gstarts     (when gcounts (group-starts gcounts))]
       (fn [lmdb in eid-idx]
         (let [in (sort-tuples-by-eid in eid-idx)]
           (if presence-only?
-            (eav-filter-presence-list* lmdb in eid-idx (long (aget ^ints aids 0)))
+            (eav-filter-presence-list* lmdb in eid-idx
+                                       (long (aget ^ints aids 0)))
             (let [scan-chunk
                   (fn [chunk]
                     (eav-scan-v-list-chunk
@@ -295,13 +302,14 @@
 
 (defn maybe-ensure-current!
   [this]
-  (if (satisfies? IStateSync this)
+  (if (inl/implements-protocol? IStateSync this)
     (ensure-current! this)
     this))
 
 (deftype ^:no-doc WriteGroup
   [lmdb owner ^longs metadata ^FastList datom-batches ^objects attr-cache
-   ^FastList storage-datoms ^objects storage-context ^LongObjectHashMap scalar-pending
+   ^FastList storage-datoms ^objects storage-context ^LongObjectHashMap
+   scalar-pending
    ^boolean retain-cache-datoms?])
 
 (def ^:dynamic *write-group* nil)
@@ -321,10 +329,11 @@
       group)))
 
 (defn ^:no-doc transaction-max-tx
-  "The counter visible to this handle, including metadata awaiting a group flush."
+  "The counter visible to this handle, including metadata awaiting a group
+  flush."
   ^long [lmdb]
   (let [^WriteGroup group (current-write-group lmdb)
-        pending (if group (aget ^longs (.-metadata group) 0) -1)]
+        pending           (if group (aget ^longs (.-metadata group) 0) -1)]
     (if (neg? pending) (long (init-max-tx lmdb)) pending)))
 
 (defn ^:no-doc write-group
@@ -334,16 +343,18 @@
   ([lmdb retain-cache-datoms?]
    {:pre [(lmdb/writing? lmdb)]}
    (WriteGroup. lmdb (Thread/currentThread) (long-array [-1 0 0]) (FastList.)
-                ;; Store, detached region, independent EID bounds, operation kinds,
+                ;; Store, detached region, independent EID bounds, operation
+                ;; kinds,
                 ;; staged attribute metadata, and its immutable schema snapshot.
-                (object-array 2) (FastList.) (object-array 6) (LongObjectHashMap. 8)
+                (object-array 2) (FastList.) (object-array 6)
+                (LongObjectHashMap. 8)
                 (boolean retain-cache-datoms?))))
 
 (defn ^:no-doc write-group-metadata
   "Return the final metadata pair for a native writing group."
   [^WriteGroup group]
   (let [^longs metadata (.-metadata group)
-        tx-id (aget metadata 0)]
+        tx-id           (aget metadata 0)]
     (when-not (neg? tx-id)
       [(lmdb/kv-tx :put c/meta :max-tx tx-id :attr :long)
        (lmdb/kv-tx :put c/meta :last-modified
@@ -466,7 +477,8 @@
               ;; Only a schema change can introduce new document domains, so
               ;; unchanged writes skip the schema-wide discovery.
               (set! idoc-indices
-                    (merge-missing-idoc-indices lmdb idoc-indices schema* opts)))
+                    (merge-missing-idoc-indices lmdb idoc-indices schema*
+                                                opts)))
             (mark-state-current! this last-modified-ms)))))
     this)
 
@@ -597,11 +609,12 @@
                     (raise "Schema revision has changed"
                            {:error :schema/revision-conflict
                             :expected expected-revision :actual actual})))))
-            _ (check-revision! lmdb)
+            _        (check-revision! lmdb)
             prepared (prepare-schema-update (load-schema lmdb) schema-update)
-            _ (cd/validate-schema! lmdb prepared)
-            _ (cd/initialize! lmdb prepared)
-            committed-state (volatile! nil)
+            _        (cd/validate-schema! lmdb prepared)
+            _        (cd/initialize! lmdb prepared)
+            committed-state
+            (volatile! nil)
             result
             (lmdb/with-transaction-kv [tx-lmdb lmdb]
               (check-revision! tx-lmdb)
@@ -616,7 +629,8 @@
                 result))
             {schema*  :schema
              max-aid* :max-aid
-             max-gt*  :max-gt} @committed-state]
+             max-gt*  :max-gt}
+            @committed-state]
         (set! schema schema*)
         (set! rschema (schema->rschema schema*))
         (set! attrs (init-attrs schema*))
@@ -660,12 +674,14 @@
           (if-let [props (schema attr)]
             (if-not (:db/noindex props)
               schema
-              (let [aid (:db/aid props)
-                    txs (FastList.)
+              (let [aid        (:db/aid props)
+                    txs        (FastList.)
                     batch-size (max 1 (long c/*fill-db-batch-size*))
-                    props (dissoc props :db/noindex)]
-                ;; Copy encoded AVGs, preserving giant IDs and custom references.
-                ;; Both the backfill and schema publication share this write txn.
+                    props      (dissoc props :db/noindex)]
+                ;; Copy encoded AVGs, preserving giant IDs and custom
+                ;; references.
+                ;; Both the backfill and schema publication share this write
+                ;; txn.
                 (i/visit-list-range
                   lmdb c/eav
                   (fn [kv]
@@ -713,7 +729,8 @@
                     (set! max-aid (inc ^long max-aid))
                     m))
             p (cond
-                (and x y) (f o x y)
+                (and x
+                     y) (f o x y)
                 x         (f o x)
                 :else     (f o))]
         (check this attr o p)
@@ -750,7 +767,8 @@
           (= attr new-attr)
           attrs
 
-          (and props new-props)
+          (and props
+               new-props)
           (raise "Cannot rename attribute: target already exists"
                    {:error     :schema/rename-conflict
                     :attribute attr
@@ -782,7 +800,8 @@
     (entries lmdb (if (string? index) index (index->dbi index))))
 
   (load-datoms [this datoms]
-    (if (and (seq (:db/tupleAttrs rschema)) (seq datoms))
+    (if (and (seq (:db/tupleAttrs rschema))
+             (seq datoms))
       (locking write-txn
         (let [[result tx-store] (load-datoms-with-tuples! this datoms)]
           (set! schema (datalevin.interface/schema tx-store))
@@ -802,7 +821,8 @@
             lv (index->v :eav lmdb schema datom false)
             hv (index->v :eav lmdb schema datom true)
             ds (mapv #(retrieved->datom lmdb attrs %)
-                     (list-range lmdb c/eav [:closed lk hk] :id [:closed lv hv] :avg))]
+                     (list-range lmdb c/eav [:closed lk hk] :id [:closed lv hv]
+                                 :avg))]
         (if (and (some? (:v datom))
                  (or (b/giant? lv)
                      (cd/custom-type? (:db/valueType (schema (:a datom))))))
@@ -872,7 +892,8 @@
                           scheduler
                           ^Runnable #(let [exe (a/get-executor)]
                                        (when (a/running? exe)
-                                         (a/exec exe (->SamplingWork this exe))))
+                                         (a/exec exe
+                                                 (->SamplingWork this exe))))
                           ^long (rand-int c/sample-processing-interval)
                           ^long c/sample-processing-interval
                           TimeUnit/SECONDS)]
@@ -887,7 +908,8 @@
     (if a
       (analyze* this a)
       (doseq [[attr props] schema
-              :when (and (:db/aid props) (not (contains? c/implicit-schema attr)))]
+              :when (and (:db/aid props)
+                         (not (contains? c/implicit-schema attr)))]
         (analyze* this attr)))
     :done)
 
@@ -944,7 +966,8 @@
            (index->k index lmdb schema low-datom false)] (index->ktype index)
           [:closed-back
            (index->v index lmdb schema high-datom true)
-           (index->v index lmdb schema low-datom false)] (index->vtype index)))))
+           (index->v index lmdb schema low-datom false)]
+          (index->vtype index)))))
 
   (slice [_ index low-datom high-datom]
     (cd/with-snapshot lmdb
@@ -952,18 +975,22 @@
             (list-range
               lmdb (index->dbi index)
               [:closed (index->k index lmdb schema low-datom false)
-               (index->k index lmdb schema high-datom true)] (index->ktype index)
+               (index->k index lmdb schema high-datom true)]
+              (index->ktype index)
               [:closed (index->v index lmdb schema low-datom false)
-               (index->v index lmdb schema high-datom true)] (index->vtype index)))))
+               (index->v index lmdb schema high-datom true)]
+              (index->vtype index)))))
   (slice [_ index low-datom high-datom n]
     (cd/with-snapshot lmdb
       (mapv #(retrieved->datom lmdb attrs %)
             (scan/list-range-first-n
               lmdb (index->dbi index) n
               [:closed (index->k index lmdb schema low-datom false)
-               (index->k index lmdb schema high-datom true)] (index->ktype index)
+               (index->k index lmdb schema high-datom true)]
+              (index->ktype index)
               [:closed (index->v index lmdb schema low-datom false)
-               (index->v index lmdb schema high-datom true)] (index->vtype index)))))
+               (index->v index lmdb schema high-datom true)]
+              (index->vtype index)))))
 
   (rslice [_ index high-datom low-datom]
     (cd/with-snapshot lmdb
@@ -971,18 +998,22 @@
             (list-range
               lmdb (index->dbi index)
               [:closed-back (index->k index lmdb schema high-datom true)
-               (index->k index lmdb schema low-datom false)] (index->ktype index)
+               (index->k index lmdb schema low-datom false)]
+              (index->ktype index)
               [:closed-back (index->v index lmdb schema high-datom true)
-               (index->v index lmdb schema low-datom false)] (index->vtype index)))))
+               (index->v index lmdb schema low-datom false)]
+              (index->vtype index)))))
   (rslice [_ index high-datom low-datom n]
     (cd/with-snapshot lmdb
       (mapv #(retrieved->datom lmdb attrs %)
             (list-range-first-n
               lmdb (index->dbi index) n
               [:closed-back (index->k index lmdb schema high-datom true)
-               (index->k index lmdb schema low-datom false)] (index->ktype index)
+               (index->k index lmdb schema low-datom false)]
+              (index->ktype index)
               [:closed-back(index->v index lmdb schema high-datom true)
-               (index->v index lmdb schema low-datom false)] (index->vtype index)))))
+               (index->v index lmdb schema low-datom false)]
+              (index->vtype index)))))
 
   (e-datoms [_ e]
     (cd/with-snapshot lmdb
@@ -1087,12 +1118,15 @@
       (let [aid (props :db/aid)
             vt  (idx/storage-type lmdb props)]
         (cond
-          (and vpred (nil? indices) (= vt :db.type/string)
+          (and vpred
+               (nil? indices)
+               (= vt :db.type/string)
                (::qpred/value-scan (meta vpred))
                (= val-ranges [[[:closed c/v0] [:closed c/vmax]]]))
           (scans/string-posting-scan lmdb out aid vpred get-v?)
 
-          (and get-v? vpred)
+          (and get-v?
+               vpred)
           (ave-tuples-scan-need-v-vpred lmdb out vpred aid vt val-ranges
                                         indices)
           vpred
@@ -1121,17 +1155,19 @@
 
   (eav-scan-v
     [_ in out eid-idx attrs-v]
-    (if (and (seq attrs-v) (scan-attrs-known? schema attrs-v))
-      (let [attr->aid #(:db/aid (schema %))
-            get-aid   (comp attr->aid first)
-            attrs-v   (sort-by get-aid attrs-v)
-            aids      (mapv get-aid attrs-v)
-            na        (count aids)
-            maps      (mapv peek attrs-v)
-            nvs       (count (remove :skip? maps))
-            skips     (boolean-array (map :skip? maps))
+    (if (and (seq attrs-v)
+             (scan-attrs-known? schema attrs-v))
+      (let [attr->aid   #(:db/aid (schema %))
+            get-aid     (comp attr->aid first)
+            attrs-v     (sort-by get-aid attrs-v)
+            aids        (mapv get-aid attrs-v)
+            na          (count aids)
+            maps        (mapv peek attrs-v)
+            nvs         (count (remove :skip? maps))
+            skips       (boolean-array (map :skip? maps))
             ;; Streaming callers can run independent ranges of the same step.
-            preds     (object-array (map (comp qpred/fork-predicate :pred) maps))
+            preds       (object-array (map (comp qpred/fork-predicate :pred)
+                                           maps))
             has-fidx?   (boolean (some :fidx maps))
             cache-eids? (and (not has-fidx?)
                              (not-any? #(false? (:cache-eids? %)) maps))
@@ -1234,9 +1270,9 @@
   (val-eq-scan-e-list [_ in v-idx attr bound]
     (when attr
       (when-let [props (schema attr)]
-        (let [vt       (idx/storage-type lmdb props)
-              in       (sort-tuples-by-val in v-idx vt)
-              aid      (props :db/aid)]
+        (let [vt  (idx/storage-type lmdb props)
+              in  (sort-tuples-by-val in v-idx vt)
+              aid (props :db/aid)]
           (ave-filter-bound-id-list*
             lmdb in v-idx aid vt bound)))))
 
@@ -1263,9 +1299,9 @@
   (val-eq-filter-e-list [_ in v-idx attr f-idx]
     (when attr
       (when-let [props (schema attr)]
-        (let [vt       (idx/storage-type lmdb props)
-              in       (sort-tuples-by-val in v-idx vt)
-              aid      (props :db/aid)]
+        (let [vt  (idx/storage-type lmdb props)
+              in  (sort-tuples-by-val in v-idx vt)
+              aid (props :db/aid)]
           (ave-filter-tuple-id-list*
             lmdb in v-idx f-idx aid vt))))))
 
@@ -1276,7 +1312,8 @@
   (assert (map? fields) "make-store requires a literal field map")
   (let [{:keys [lmdb index-lmdb writer-indexes
                search-engines vector-indices embedding-indices idoc-indices
-               embedding-providers counts opts schema rschema attrs max-aid max-gt
+               embedding-providers counts opts schema rschema attrs max-aid
+                max-gt
                max-tx state-sync-ms scheduled-sampling write-txn sampling-lock
                local-closed? shared-dir-key]} fields]
     `(Store. ~lmdb ~(or index-lmdb lmdb) ~writer-indexes
@@ -1286,7 +1323,8 @@
              ~sampling-lock ~local-closed? ~shared-dir-key)))
 
 (defn ^:no-doc select-entities
-  "Project scalar attributes for resolved IDs in input order with one EAV cursor."
+  "Project scalar attributes for resolved IDs in input order with one EAV
+  cursor."
   ([^Store store ids names aids id?]
    (entity/select-entities (.-lmdb store) ids names aids id?))
   ([^Store store ids names aids id? decode]
@@ -1298,7 +1336,7 @@
   use built-in scalar types. The reader must not escape or cross a callback."
   ([^Store store] (ea-first-v-reader store idx/avg-buffer->v))
   ([^Store store decode]
-   (let [lmdb (.-lmdb store)
+   (let [lmdb   (.-lmdb store)
          native (kv/raw-lmdb lmdb)
          schema (schema store)]
      (when (and (lmdb/writing? native)
@@ -1310,10 +1348,10 @@
   "Scan a ref-valued AVE attribute directly into a primitive adjacency map.
    `bound-side` selects whether entity IDs or ref values are map keys."
   [^Store store attr bound-side]
-  (let [props      ((schema store) attr)
-        capacity   (int (min (long Integer/MAX_VALUE)
-                             (max 16 (long (.cardinality store attr)))))
-        adjacency  (LongObjectHashMap. capacity)
+  (let [props       ((schema store) attr)
+        capacity    (int (min (long Integer/MAX_VALUE)
+                              (max 16 (long (.cardinality store attr)))))
+        adjacency   (LongObjectHashMap. capacity)
         entity-key? (= bound-side :e)]
     (when props
       (let [lmdb (.-lmdb store)
@@ -1339,7 +1377,8 @@
   (let [dbi (i/get-dbi lmdb c/giants false)]
     (lmdb/put-read-key dbi rtx giant-id :id)
     (if-let [buffer (lmdb/get-kv dbi rtx)]
-      (enc/write-value! out (d/datom-v (idx/decode-giant-datom (b/get-bytes buffer))))
+      (enc/write-value!
+        out (d/datom-v (idx/decode-giant-datom (b/get-bytes buffer))))
       (raise "Missing giant value" {:giant-id giant-id}))))
 
 (defn write-entity!
@@ -1349,8 +1388,8 @@
   ([store out eid keys aids id?]
    (write-entity! store out eid keys aids id? nil))
   ([^Store store ^ByteBuffer out eid ^objects keys ^longs aids id? writer]
-   (let [lmdb (.-lmdb store)
-         n (alength aids)
+   (let [lmdb  (.-lmdb store)
+         n     (alength aids)
          start (if writer (wire/start! writer out) (enc/start-map! out))]
      (when id?
        (when-not writer (enc/write-value! out :db/id))
@@ -1360,17 +1399,21 @@
            (enc/finish-map! out start (if id? 1 0)))
        (scan/scan lmdb c/eav
          (with-open [^AutoCloseable iter
-                     (lmdb/val-iterator (lmdb/iterate-list-val-full dbi rtx cur))]
+                     (lmdb/val-iterator (lmdb/iterate-list-val-full
+                                          dbi rtx cur))]
            (loop [index 0
                   next? (lmdb/seek-key iter eid :id)
                   count (long (if id? 1 0))]
-             (if (and next? (< index n))
+             (if (and next?
+                      (< index n))
                (let [^ByteBuffer value (lmdb/next-val iter)
-                     aid (b/avg->aid value)
-                     index (long (loop [j (long index)]
-                                   (if (and (< j n) (< (aget aids j) aid))
-                                     (recur (inc j)) j)))
-                     match? (and (< index n) (= aid (aget aids index)))]
+                     aid               (b/avg->aid value)
+                     index             (long (loop [j (long index)]
+                                               (if (and (< j n)
+                                                        (< (aget aids j) aid))
+                                                 (recur (inc j)) j)))
+                     match?            (and (< index n)
+                                            (= aid (aget aids index)))]
                  (when match?
                    (when-not writer (.put out ^bytes (aget keys index)))
                    (let [giant-id (b/avg->giant-id value)]
@@ -1380,27 +1423,30 @@
                  (recur (if match? (inc index) index)
                         (lmdb/has-next-val iter)
                         (long (if match?
-                                (if writer (bit-set count (+ index (if id? 1 0)))
+                                (if writer
+                                  (bit-set count (+ index (if id? 1 0)))
                                     (inc count))
                                 count))))
                (if writer (wire/finish! writer out start count)
                    (enc/finish-map! out start count)))))
          ;; Preserve Nippy's overflow exception for transport growth/retry.
-         #_{:clj-kondo/ignore [:type-mismatch]} ; scan's lint hook binds e to nil
+         #_{:clj-kondo/ignore [:type-mismatch]}
+         ; scan's lint hook binds e to nil
          (throw e))))))
 
 (defn- tuple-field-buffers
   [iter eid ^longs aids]
-  (let [n (alength aids)
+  (let [n      (alength aids)
         values (object-array n)]
-    (loop [index 0 next? (lmdb/seek-key iter eid :id)]
+    (loop [index 0
+           next? (lmdb/seek-key iter eid :id)]
       (cond
         (= index n) values
         (not next?) nil
         :else
         (let [^ByteBuffer value (lmdb/next-val iter)
-              aid (b/avg->aid value)
-              target (aget aids index)]
+              aid               (b/avg->aid value)
+              target            (aget aids index)]
           (cond
             (> aid target) nil
             (= aid target)
@@ -1408,13 +1454,14 @@
               ;; Cursor and decompression buffers can be reused on the next
               ;; move. Own the bytes until all required fields are present.
               (aset values index (ByteBuffer/wrap (b/get-bytes value)))
-              (recur (inc index) (and (< (inc index) n) (lmdb/has-next-val iter))))
+              (recur (inc index) (and (< (inc index) n)
+                                      (lmdb/has-next-val iter))))
             :else (recur index (lmdb/has-next-val iter))))))))
 
 (defn- write-tuple!
   [^Store store ^ByteBuffer out eid ^longs aids ^ints field-indexes]
   (let [lmdb (.-lmdb store)
-        n (alength field-indexes)]
+        n    (alength field-indexes)]
     (scan/scan lmdb c/eav
       (with-open [^AutoCloseable iter
                   (lmdb/val-iterator (lmdb/iterate-list-val-full dbi rtx cur))]
@@ -1425,7 +1472,7 @@
           (do
             (enc/start-tuple! out n)
             (dotimes [index n]
-              (let [value (aget values (aget field-indexes index))
+              (let [value    (aget values (aget field-indexes index))
                     giant-id (b/avg->giant-id value)]
                 (if (= giant-id c/normal)
                   (enc/write-avg! out value)
@@ -1444,9 +1491,9 @@
                              (not= :db.cardinality/many (:db/cardinality props))
                              (not (cd/custom-type? (value-type props)))))
                      attributes))
-    (let [find-aids (mapv #(:db/aid (schema %)) attributes)
-          aids (long-array (sort (distinct find-aids)))
-          indexes (zipmap (seq aids) (range))
+    (let [find-aids     (mapv #(:db/aid (schema %)) attributes)
+          aids          (long-array (sort (distinct find-aids)))
+          indexes       (zipmap (seq aids) (range))
           field-indexes (int-array (map indexes find-aids))]
       (fn [store out eid] (write-tuple! store out eid aids field-indexes)))))
 
@@ -1469,8 +1516,10 @@
         (let [lmdb (.-lmdb store)]
           (scan/scan lmdb c/eav
             (with-open [^AutoCloseable iter
-                        (lmdb/val-iterator (lmdb/iterate-list-val-full dbi rtx cur))]
-              (loop [es (seq eids) out (transient [])]
+                        (lmdb/val-iterator (lmdb/iterate-list-val-full
+                                             dbi rtx cur))]
+              (loop [es  (seq eids)
+                     out (transient [])]
                 (if es
                   (when-let [^objects values
                              (tuple-field-buffers iter (long (first es)) aids)]
@@ -1515,17 +1564,24 @@
         aid   (:db/aid props)
         raw   (kv/raw-lmdb (.-lmdb store))
         n     (.size rows)]
-    (when (and aid (or (identical? vt :db.type/ref) (identical? vt :db.type/long))
+    (when (and aid
+               (or (identical? vt :db.type/ref)
+                   (identical? vt :db.type/long))
                (instance? datalevin.binding.cpp.CppLMDB raw)
                (not (custom-kv/custom-dbi? raw c/ave)))
       #_{:clj-kondo/ignore [:unused-binding]} ; scan manages the DBI internally
       (scan/scan raw c/ave
-        (loop [i 0 last-key 0 last-degree 0 hits 0 sum 0.0]
+        (loop [i           0
+               last-key    0
+               last-degree 0
+               hits        0
+               sum         0.0]
           (if (< i n)
             (let [v (aget ^objects (.get rows i) index)]
               (when (instance? Long v)
                 (let [k      (long v)
-                      degree (if (and (pos? i) (= k last-key))
+                      degree (if (and (pos? i)
+                                      (= k last-key))
                                last-degree
                                (long (cpp/list-count-at
                                        rtx cur (b/indexable c/e0 aid k vt c/g0)
@@ -1545,7 +1601,8 @@
               lmdb  (.-lmdb store)]
           (when-not (.closed? store)
             (try
-              (transact-kv lmdb [[:put c/meta [aid :ratio] ratio :data :double]])
+              (transact-kv lmdb
+                           [[:put c/meta [aid :ratio] ratio :data :double]])
               (catch Exception _)))
           ratio)))))
 
@@ -1591,7 +1648,7 @@
   (validate-schema-operations schema-update del-attrs rename-map)
   (let [schema-update (or schema-update {})
         deletions     (vec (set (or del-attrs [])))
-        deletion-set (set deletions)
+        deletion-set  (set deletions)
         renames       (normalize-schema-renames (or rename-map {}))
         endpoints     (concat (keys renames) (vals renames))]
     (when-let [attr (first (filter deletion-set (keys schema-update)))]
@@ -1603,8 +1660,8 @@
                {:error     :schema/update-conflict
                 :attribute attr}))
     (let [current-schema  (schema store)
-          rename-plans   (schema-rename-plans
-                           current-schema schema-update renames)
+          rename-plans    (schema-rename-plans
+                            current-schema schema-update renames)
           resolved-update (resolve-renamed-schema-patches
                             schema-update rename-plans)
           prepared-update (prepare-schema-update
@@ -1674,7 +1731,8 @@
         props  (s attr)
         old-vt (idx/storage-type lmdb props)
         aid    (props :db/aid)
-        noindex? (:db/noindex props)
+        noindex?
+        (:db/noindex props)
         datoms (if noindex?
                  ;; Restrict duplicate values to this attribute before decoding.
                  ;; Unrelated custom payload references must not be resolved
@@ -1809,7 +1867,8 @@
     (doseq [domain domains]
       (let [^objects work (index-work! state)]
         (if (si/async-indexing? (search-domain-config store domain))
-          (let [job {:type :fulltext :domain domain :op job-op :ref ref :value text}]
+          (let [job {:type :fulltext :domain domain :op job-op :ref ref
+                     :value text}]
             (add-index-work! work ft-jobs-slot
                              (if candidate (PendingTextOp. candidate job) job)))
           (let [op [[domain] op]]
@@ -1827,7 +1886,8 @@
   (si/async-indexing? (embedding-domain-config store domain)))
 
 (defn- collect-embedding-work
-  [store state domains ^Datom datom ref added? ^IdentityHashMap embedding-plan candidate]
+  [store state domains ^Datom datom ref added? ^IdentityHashMap embedding-plan
+   candidate]
   (let [^HashMap vectors (when embedding-plan (.get embedding-plan datom))]
     (doseq [domain domains]
       (if (async-embedding-domain? store domain)
@@ -1841,7 +1901,8 @@
           (when (or candidate vec-data (not added?))
             (let [op [domain (if added? [:a [ref vec-data]] [:d ref])]]
               (add-index-work! (index-work! state) em-ds-slot
-                               (if candidate (PendingTextOp. candidate op) op)))))))))
+                               (if candidate (PendingTextOp. candidate op)
+                                 op)))))))))
 
 (defn- vector-domain-config
   [^Store store domain]
@@ -1855,7 +1916,7 @@
 
 (defn- idoc-domain-indexing-opts
   [^Store store domain]
-  (let [store-opts (opts store)
+  (let [store-opts  (opts store)
         domain-opts (get-in store-opts [:idoc-domains domain])]
     ;; Idoc domain options merge over the defaults, including when a domain
     ;; overrides only its indexed paths and inherits the indexing mode.
@@ -1868,7 +1929,8 @@
   (si/async-indexing? (idoc-domain-indexing-opts store domain)))
 
 (defn ^:no-doc async-idoc-cache-token
-  "Track worker progress independently of source transactions for query caching."
+  "Track worker progress independently of source transactions for query
+  caching."
   [^Store store]
   (when (seq (store-idoc-indices store))
     (not-empty
@@ -1962,7 +2024,7 @@
   [^Store store]
   ;; Share sampling's lifetime guard: close takes its write lock, while
   ;; ordinary writes can progress throughout this read-only snapshot.
-  (let [rlock (.readLock ^ReentrantReadWriteLock (.-sampling-lock store))
+  (let [rlock     (.readLock ^ReentrantReadWriteLock (.-sampling-lock store))
         read-jobs (fn []
                     (if (closed? store)
                       []
@@ -1986,19 +2048,19 @@
 
 (defn secondary-index-status
   [^Store store]
-  (let [jobs (secondary-index-jobs store)
-        now-ms (System/currentTimeMillis)
+  (let [jobs        (secondary-index-jobs store)
+        now-ms      (System/currentTimeMillis)
         init-status (secondary-index-status-init)
-        counts (reduce add-job-to-secondary-index-status init-status jobs)
-        by-domain (reduce
-                   (fn [acc job]
-                     (let [k [(:job/type job) (:job/domain job)]]
-                       (update acc k
-                               #(add-job-to-secondary-index-status
-                                 (or % init-status)
-                                 job))))
-                   {}
-                   jobs)]
+        counts      (reduce add-job-to-secondary-index-status init-status jobs)
+        by-domain   (reduce
+                     (fn [acc job]
+                       (let [k [(:job/type job) (:job/domain job)]]
+                         (update acc k
+                                 #(add-job-to-secondary-index-status
+                                   (or % init-status)
+                                   job))))
+                     {}
+                     jobs)]
     (assoc (finalize-secondary-index-status now-ms counts)
            :by-domain
            (into {}
@@ -2013,25 +2075,25 @@
 (defn- embedding-job-application
   [^Store store job]
   (let [domain (:job/domain job)
-        ref (:job/ref job)
-        index (or (embedding-index-by-domain store domain)
-                  (raise "Embedding index is not initialized"
-                           {:domain domain
-                            :job job}))]
+        ref    (:job/ref job)
+        index  (or (embedding-index-by-domain store domain)
+                   (raise "Embedding index is not initialized"
+                            {:domain domain
+                             :job job}))]
     (case (:job/op job)
       :add
-      (let [provider (or (embedding-provider store domain)
-                         (raise "Embedding provider is not initialized"
-                                  {:domain domain
-                                   :job job}))
+      (let [provider   (or (embedding-provider store domain)
+                           (raise "Embedding provider is not initialized"
+                                    {:domain domain
+                                     :job job}))
             dimensions (get-in (embedding-domain-config store domain)
                                [:dimensions])
-            vec-data (ensure-embedding-vector!
-                      domain
-                      dimensions
-                      (first (emb/embedding provider
-                                            [(embedding-job-item job)]
-                                            nil)))]
+            vec-data   (ensure-embedding-vector!
+                        domain
+                        dimensions
+                        (first (emb/embedding provider
+                                              [(embedding-job-item job)]
+                                              nil)))]
         (fn []
           (remove-vec index ref)
           (add-vec index ref vec-data)))
@@ -2092,8 +2154,9 @@
 (defn- idoc-job-application
   [^Store store job]
   (let [domain (:job/domain job)
-        index (or ((idoc-index-lookup store) domain)
-                  (raise "Idoc index is not initialized" {:domain domain :job job}))]
+        index  (or ((idoc-index-lookup store) domain)
+                   (raise "Idoc index is not initialized"
+                          {:domain domain :job job}))]
     (when-not (= :transact (:job/op job))
       (raise "Unsupported idoc secondary index op" {:job job}))
     (fn []
@@ -2121,12 +2184,12 @@
 
 (defn- secondary-index-retry-delay-ms
   [^Store store job]
-  (let [base-ms (long (get (opts store)
-                           :async-secondary-index-retry-base-ms
-                           c/*async-secondary-index-retry-base-ms*))
-        max-ms  (long (get (opts store)
-                           :async-secondary-index-retry-max-ms
-                           c/*async-secondary-index-retry-max-ms*))
+  (let [base-ms  (long (get (opts store)
+                            :async-secondary-index-retry-base-ms
+                            c/*async-secondary-index-retry-base-ms*))
+        max-ms   (long (get (opts store)
+                            :async-secondary-index-retry-max-ms
+                            c/*async-secondary-index-retry-max-ms*))
         attempts (inc (long (or (:job/attempts job) 0)))
         exp      (min 10 (dec attempts))
         delay-ms (* base-ms (bit-shift-left 1 exp))]
@@ -2179,37 +2242,40 @@
   ([^Store store {:keys [max-jobs retry-due-only? reclaim-failed-running?]
                   :or {max-jobs Long/MAX_VALUE}
                   :as job-opts}]
-   (let [now-ms (System/currentTimeMillis)
-         owner (or (:owner job-opts)
-                   (str (db-name store) "/" (UUID/randomUUID)))
-         lease-ms (long (get (opts store)
-                             :async-secondary-index-worker-lease-ms
-                             c/*async-secondary-index-worker-lease-ms*))
-         retry-failed? (true? (:retry-failed? job-opts))
+   (let [now-ms       (System/currentTimeMillis)
+         owner        (or (:owner job-opts)
+                          (str (db-name store) "/" (UUID/randomUUID)))
+         lease-ms     (long (get (opts store)
+                                 :async-secondary-index-worker-lease-ms
+                                 c/*async-secondary-index-worker-lease-ms*))
+         retry-failed?
+         (true? (:retry-failed? job-opts))
          processable? #(claimable-secondary-index-job? now-ms
                                                        retry-failed?
                                                        retry-due-only?
                                                        reclaim-failed-running?
                                                        %)
-         jobs (sort-by (juxt :job/type :job/domain :job/tx :job/ordinal)
-                       (secondary-index-jobs store))
-         blocked-idoc-domains (HashSet.)
-         result (volatile! {:processed-count 0
-                            :claimed-count 0
-                            :completed-count 0
-                            :failed-count 0
-                            :skipped-count 0})
-         inc-result! (fn [k]
-                       (vswap! result update k (fnil u/long-inc 0)))]
+         jobs         (sort-by (juxt :job/type :job/domain :job/tx :job/ordinal)
+                               (secondary-index-jobs store))
+         blocked-idoc-domains
+         (HashSet.)
+         result       (volatile! {:processed-count 0
+                                  :claimed-count 0
+                                  :completed-count 0
+                                  :failed-count 0
+                                  :skipped-count 0})
+         inc-result!  (fn [k]
+                        (vswap! result update k (fnil u/long-inc 0)))]
      ;; Sort decoded keys: :data encoding does not preserve numeric tx order.
      ;; An idoc delta must not overtake an earlier failed or leased delta
      ;; in its domain.
      (doseq [job jobs
              :while (< (long (:processed-count @result)) (long max-jobs))
              :when (secondary-index-job-matches? job-opts job)]
-       (let [idoc? (= :idoc (:job/type job))
+       (let [idoc?  (= :idoc (:job/type job))
              domain (:job/domain job)]
-         (when-not (and idoc? (.contains blocked-idoc-domains domain))
+         (when-not (and idoc?
+                        (.contains blocked-idoc-domains domain))
            (let [run (fn []
                        (let [job (if idoc?
                                    (secondary-index-job store (:job/id job))
@@ -2218,18 +2284,23 @@
                            (do
                              (inc-result! :processed-count)
                              (if-let [claimed (claim-secondary-index-job!
-                                                store job owner lease-ms retry-failed?
-                                                retry-due-only? reclaim-failed-running?)]
+                                                store job owner lease-ms
+                                                retry-failed?
+                                                retry-due-only?
+                                                reclaim-failed-running?)]
                                (do
                                  (inc-result! :claimed-count)
                                  (try
-                                   (let [apply-job! (secondary-index-job-application store claimed)]
+                                   (let [apply-job!
+                                         (secondary-index-job-application
+                                           store claimed)]
                                      (if (complete-claimed-secondary-index-job!
                                            store claimed owner apply-job!)
                                        (do (inc-result! :completed-count) true)
                                        (do (inc-result! :skipped-count) false)))
                                    (catch Throwable e
-                                     (if (fail-claimed-secondary-index-job! store claimed owner e)
+                                     (if (fail-claimed-secondary-index-job!
+                                           store claimed owner e)
                                        (inc-result! :failed-count)
                                        (inc-result! :skipped-count))
                                      false)))
@@ -2238,10 +2309,12 @@
                  ;; Unlike embedding, idoc has no external provider call.
                  ;; Serialize claim through completion so another processor
                  ;; cannot skip its in-flight head and apply a later delta.
-                 completed? (if idoc?
-                              (locking (.-write-txn store) (run))
-                              (run))]
-             (when (and idoc? (not completed?))
+                 completed?
+                 (if idoc?
+                   (locking (.-write-txn store) (run))
+                   (run))]
+             (when (and idoc?
+                        (not completed?))
                (.add blocked-idoc-domains domain))))))
      (cond-> (assoc @result :status (secondary-index-status store))
        (not (.isEmpty blocked-idoc-domains))
@@ -2270,11 +2343,11 @@
                   :or {timeout-ms 0
                        poll-ms 50}
                   :as opts}]
-   (let [target-tx (long (or tx (max-tx store)))
-         timeout-ms (max 0 (long timeout-ms))
-         poll-ms (max 1 (long poll-ms))
-         deadline-ms (+ (System/currentTimeMillis) timeout-ms)
-         opts (assoc opts :tx target-tx)
+   (let [target-tx    (long (or tx (max-tx store)))
+         timeout-ms   (max 0 (long timeout-ms))
+         poll-ms      (max 1 (long poll-ms))
+         deadline-ms  (+ (System/currentTimeMillis) timeout-ms)
+         opts         (assoc opts :tx target-tx)
          process-opts (merge (select-keys opts [:tx :type :domain])
                              {:max-jobs (or max-jobs Long/MAX_VALUE)
                               :retry-failed? retry-failed?
@@ -2283,14 +2356,14 @@
        (when process?
          (process-secondary-index-jobs! store process-opts))
        (let [unfinished (vec (unfinished-secondary-index-jobs store opts))
-             status (secondary-index-status store)]
+             status     (secondary-index-status store)]
          (if (empty? unfinished)
            {:caught-up? true
             :target-tx target-tx
             :unfinished-count 0
             :failed-count 0
             :status status}
-           (let [now-ms (System/currentTimeMillis)
+           (let [now-ms       (System/currentTimeMillis)
                  failed-count (count (filter si/failed-job? unfinished))]
              (if (>= now-ms deadline-ms)
                {:caught-up? false
@@ -2315,7 +2388,8 @@
   [^Store store target-ms]
   (loop []
     (let [remaining-ms (- (long target-ms) (System/currentTimeMillis))]
-      (when (and (pos? remaining-ms) (not (closed? store)))
+      (when (and (pos? remaining-ms)
+                 (not (closed? store)))
         (Thread/sleep (min 1000 remaining-ms))
         (recur)))))
 
@@ -2332,29 +2406,33 @@
         ;; transaction is still open. Wait for that commit before looking for
         ;; jobs, otherwise an empty pre-commit read can consume the only wakeup.
         ;; Release the monitor before processing so external embedding provider
-        ;; calls do not hold up source writes. Job reads lock it again to protect
+        ;; calls do not hold up source writes. Job reads lock it again to
+        ;; protect
         ;; their mapped buffers against concurrent close.
         (locking (lmdb/write-txn (.-lmdb store)) nil)
         (when (and (a/running? exe)
                    (not (closed? store)))
           (try
-            (let [result (process-secondary-index-jobs!
-                          store
-                          (async-secondary-index-worker-opts store))
-                  status (:status result)
-                  pending? (runnable-secondary-index-pending? result)
+            (let [result        (process-secondary-index-jobs!
+                                 store
+                                 (async-secondary-index-worker-opts store))
+                  status        (:status result)
+                  pending?      (runnable-secondary-index-pending? result)
                   next-retry-ms (:next-retry-ms status)
                   next-lease-ms (:next-lease-ms status)]
               (cond
-                (and pending? (not (closed? store)))
+                (and pending?
+                     (not (closed? store)))
                 (enqueue-secondary-index-work! store)
 
-                (and next-retry-ms (not (closed? store)))
+                (and next-retry-ms
+                     (not (closed? store)))
                 (do
                   (wait-for-secondary-index-time! store next-retry-ms)
                   (enqueue-secondary-index-work! store))
 
-                (and next-lease-ms (not (closed? store)))
+                (and next-lease-ms
+                     (not (closed? store)))
                 (do
                   (wait-for-secondary-index-time! store next-lease-ms)
                   (enqueue-secondary-index-work! store))))
@@ -2391,11 +2469,11 @@
 
 (defn- collect-embedding-candidate
   ^objects [state ^Datom datom added?]
-  (let [attr (.-a datom)
-        value (.-v datom)
-        ^objects state (or state (object-array [(FastList.) nil nil]))
+  (let [attr                (.-a datom)
+        value               (.-v datom)
+        ^objects state      (or state (object-array [(FastList.) nil nil]))
         ^FastList additions (aget state 0)
-        ^HashMap pending (aget state 1)]
+        ^HashMap pending    (aget state 1)]
     (if added?
       (do
         (.add additions datom)
@@ -2428,9 +2506,10 @@
   ^objects [embedding-attrs state ^Datom datom]
   (let [added? (d/datom-added datom)]
     (if (or state added?)
-      (let [attr (.-a datom)
+      (let [attr  (.-a datom)
             value (.-v datom)]
-        (if (and (string? value) (contains? embedding-attrs attr))
+        (if (and (string? value)
+                 (contains? embedding-attrs attr))
           (collect-embedding-candidate state datom added?)
           state))
       state)))
@@ -2443,13 +2522,17 @@
     (let [state
           (if (instance? java.util.Collection datoms)
             (when-not (.isEmpty ^java.util.Collection datoms)
-              (let [^java.util.Iterator rows (.iterator ^java.util.Collection datoms)]
+              (let [^java.util.Iterator rows (.iterator ^java.util.Collection
+                                                        datoms)]
                 ;; Guard and collection share the cursor: a late first addition
                 ;; must not cause a second traversal of the retraction prefix.
-                (when-let [first-added (first-embedding-addition! embedding-attrs rows)]
-                  (loop [state (collect-embedding-candidate nil first-added true)]
+                (when-let [first-added (first-embedding-addition!
+                                         embedding-attrs rows)]
+                  (loop [state (collect-embedding-candidate nil first-added
+                                                            true)]
                     (if (.hasNext rows)
-                      (recur (embedding-candidate-state embedding-attrs state (.next rows)))
+                      (recur (embedding-candidate-state embedding-attrs state
+                                                        (.next rows)))
                       state)))))
             ;; Streaming inputs retain their reduction protocol. An empty
             ;; state gives the same addition guard in that single traversal.
@@ -2457,17 +2540,18 @@
                       (embedding-candidate-state embedding-attrs state datom))
                     nil datoms))]
       (when state
-        (let [^objects state state
+        (let [^objects state           state
               ^IdentityHashMap skipped (aget state 2)
               ;; A bulk loader may reuse the same Datom at distinct positions.
               ;; Only cancel work when identity distinguishes its occurrences.
-              repeated? (when skipped
-                          (let [seen (IdentityHashMap.)]
-                            (reduce (fn [_ datom]
-                                      (when (and (.containsKey skipped datom)
-                                                 (.put seen datom true))
-                                        (reduced true)))
-                                    nil datoms)))]
+              repeated?
+              (when skipped
+                (let [seen (IdentityHashMap.)]
+                  (reduce (fn [_ datom]
+                            (when (and (.containsKey skipped datom)
+                                       (.put seen datom true))
+                              (reduced true)))
+                          nil datoms)))]
           {:additions (aget state 0)
            :embedding-skips (when-not repeated? skipped)})))))
 
@@ -2487,7 +2571,8 @@
                                               (string? (.-v datom))
                                               (contains? embedding-attrs attr)
                                               (not (and skipped
-                                                        (.containsKey skipped datom))))
+                                                        (.containsKey
+                                                          skipped datom))))
                                      (schema attr))]
                          (if (and props
                                   (props :db/embedding))
@@ -2510,14 +2595,17 @@
        (when (seq batches)
          (let [plan (IdentityHashMap.)]
            (doseq [[domain items] batches
-                   :let [provider    (or (embedding-provider store domain)
-                                         (raise "Embedding provider is not initialized"
-                                                  {:domain domain}))
-                         dimensions (get-in (embedding-domain-config store domain)
-                                            [:dimensions])
-                         vectors    (emb/embedding provider
-                                                   (mapv #(dissoc % :datom) items)
-                                                   nil)]]
+                   :let [provider (or (embedding-provider store domain)
+                                      (raise "Embedding provider is not i"
+                                             "nitialized"
+                                               {:domain domain}))
+                         dimensions
+                         (get-in (embedding-domain-config store domain)
+                                 [:dimensions])
+                         vectors  (emb/embedding provider
+                                                 (mapv #(dissoc % :datom)
+                                                       items)
+                                                 nil)]]
              (when-not (= (count items) (count vectors))
                (raise "Embedding provider returned the wrong number of vectors"
                         {:domain  domain
@@ -2537,18 +2625,22 @@
   "Plan embedding and associated fulltext work for one commit segment.
    Reports, primary writes and their validation retain every original datom."
   [^Store store datoms]
-  (when-let [{:keys [additions embedding-skips]} (embedding-candidates store datoms)]
+  (when-let [{:keys [additions embedding-skips]} (embedding-candidates
+                                                   store datoms)]
     {:embedding-plan (prepare-embedding-plan store additions embedding-skips)
      :embedding-skips embedding-skips}))
 
 (defn- resolve-pending-text-op
-  [^PendingTextOp pending ^IdentityHashMap plan ^IdentityHashMap skips embedding?]
+  [^PendingTextOp pending ^IdentityHashMap plan ^IdentityHashMap skips
+   embedding?]
   (let [datom (.-datom pending)
         op    (.-op pending)]
-    (when-not (and skips (.containsKey skips datom))
-      (if (and embedding? (d/datom-added datom))
+    (when-not (and skips
+                   (.containsKey skips datom))
+      (if (and embedding?
+               (d/datom-added datom))
         (let [[domain [_ [ref]]] op
-              ^HashMap vectors (when plan (.get plan datom))]
+              ^HashMap vectors   (when plan (.get plan datom))]
           (when-let [vec-data (when vectors (.get vectors domain))]
             [domain [:a [ref vec-data]]]))
         op))))
@@ -2562,8 +2654,8 @@
       ;; work, including fulltext work for unrelated attributes.
       (doseq [slot [ft-ds-slot ft-jobs-slot em-ds-slot em-jobs-slot]]
         (when-let [^FastList pending (aget work (int slot))]
-          (let [resolved (FastList. (.size pending))
-                embedding? (= slot em-ds-slot)
+          (let [resolved         (FastList. (.size pending))
+                embedding?       (= slot em-ds-slot)
                 recheck-deletes? (and (= slot ft-ds-slot)
                                       embedding-skips
                                       (aget work ft-deletes-slot))]
@@ -2574,7 +2666,8 @@
                               (resolve-pending-text-op
                                 op embedding-plan embedding-skips embedding?)
                               op)]
-                (when (and recheck-deletes? (not (indexing/index-add? (peek op))))
+                (when (and recheck-deletes?
+                           (not (indexing/index-add? (peek op))))
                   (aset work ft-deletes-slot true))
                 (.add resolved op)))
             (aset work (int slot) (when-not (.isEmpty resolved) resolved))))))))
@@ -2586,17 +2679,22 @@
   (or (instance? Long value) (instance? Integer value)
       (instance? Double value) (instance? Float value)
       (instance? Boolean value) (instance? java.util.UUID value)
-      (and (string? value) (<= (count value) 100))
-      (and (keyword? value) (<= (count (str value)) 100))))
+      (and (string? value)
+           (<= (count value) 100))
+      (and (keyword? value)
+           (<= (count (str value)) 100))))
 
 (defn- buffered-tuple-value?
   [value types]
   ;; Attribute preflight has checked the component types. Bound the components
   ;; and the complete tuple before deferring native encoding.
-  (and (vector? types) (vector? value) (<= 1 (count value) 8)
-       (loop [idx 0 size 3]
+  (and (vector? types)
+       (vector? value)
+       (<= 1 (count value) 8)
+       (loop [idx  0
+              size 3]
          (if (< idx (count value))
-           (let [v (nth value idx)
+           (let [v     (nth value idx)
                  bytes (cond
                          (nil? v) 0
                          (string? v) (when (<= (count v) 48) (* 4 (count v)))
@@ -2613,16 +2711,20 @@
   [store-schema attr]
   (let [props (store-schema attr)]
     ;; The physical table belongs to the group, not to any compiler request.
-    (object-array [(:db/aid props) (idx/value-type props) (:db/noindex props) props])))
+    (object-array [(:db/aid props) (idx/value-type props) (:db/noindex props)
+                   props])))
 
 (defn- seed-storage-attributes!
   [^HashMap attrs store-schema captured-schema ^HashMap bindings]
   (when (identical? store-schema captured-schema)
     (doseq [^java.util.Map$Entry entry (.entrySet bindings)]
-      (let [attr (.getKey entry) info (.getValue entry)]
-        (when (and (instance? AttrInfo info) (.-ordinary? ^AttrInfo info)
+      (let [attr (.getKey entry)
+            info (.getValue entry)]
+        (when (and (instance? AttrInfo info)
+                   (.-ordinary? ^AttrInfo info)
                    (not (.containsKey attrs attr)))
-          (let [^AttrInfo info info props (.-props info)]
+          (let [^AttrInfo info info
+                props          (.-props info)]
             (.put attrs attr
                   (object-array [(:db/aid props) (.-storage-type info)
                                  (:db/noindex props) props]))))))))
@@ -2638,7 +2740,8 @@
   "Resolve one table per group/schema epoch. Frozen regions detach their table."
   ^HashMap [^objects context store-schema]
   (let [^HashMap attrs (aget context 4)]
-    (if (and attrs (identical? store-schema (aget context 5)))
+    (if (and attrs
+             (identical? store-schema (aget context 5)))
       attrs
       (let [updated (HashMap.)]
         (when attrs
@@ -2661,17 +2764,23 @@
           (when (or (nil? (aget context 4))
                     (not (identical? store-schema (aget context 5))))
             (seed-storage-attributes!
-              (group-storage-attrs! context store-schema) store-schema captured-schema bindings)))))))
+              (group-storage-attrs! context store-schema) store-schema
+              captured-schema bindings)))))))
 
 (defn- stageable-attr?
   [^objects info]
   (let [props (aget info 3)
         vt    (aget info 1)]
-    (and (aget info 0) (not (:db/fulltext props)) (not (:db/embedding props))
+    (and (aget info 0)
+         (not (:db/fulltext props))
+         (not (:db/embedding props))
          (if (identical? :db.type/tuple (:db/valueType props))
-           (and (vector? vt) (<= 1 (count vt) 8)
-                (every? #{:db.type/long :db.type/ref :db.type/double :db.type/float
-                          :db.type/boolean :db.type/uuid :db.type/string :db.type/keyword}
+           (and (vector? vt)
+                (<= 1 (count vt) 8)
+                (every? #{:db.type/long :db.type/ref :db.type/double
+                          :db.type/float
+                          :db.type/boolean :db.type/uuid :db.type/string
+                          :db.type/keyword}
                         vt))
            (not (#{:db.type/vec :db.type/idoc :db.type/bytes :db.type/instant
                    :db.type/bigint :db.type/bigdec :db.type/symbol} vt))))))
@@ -2681,41 +2790,55 @@
   Ordered E/A runs need no membership set; disjoint EIDs need no pair checks."
   [datoms ^HashMap attrs store-schema independent?]
   (let [checked (HashSet.)]
-    (loop [i (dec (count datoms)) next-datom nil kinds 0
-           low Long/MAX_VALUE high Long/MIN_VALUE order :distinct]
+    (loop [i          (dec (count datoms))
+           next-datom nil
+           kinds      0
+           low        Long/MAX_VALUE
+           high       Long/MIN_VALUE
+           order      :distinct]
       (if (neg? i)
         [(cond (or independent? (identical? order :distinct)) :independent
                (not (== kinds 3)) :single-kind
                :else order)
          (long-array [low high kinds])]
         (let [^Datom datom (nth datoms i)
-              a (.-a datom) e (.-e datom)
+              a            (.-a datom)
+              e            (.-e datom)
               ^Datom later next-datom
-              same-attr? (and later (= a (.-a later)))]
+              same-attr?   (and later
+                                (= a (.-a later)))]
           (when (or same-attr? (not (.add checked a))
-                    (stageable-attr? (group-storage-attr-info! attrs store-schema a)))
+                    (stageable-attr? (group-storage-attr-info!
+                                       attrs store-schema a)))
             (recur (dec i) datom
                    (bit-or kinds (if (d/datom-added datom) 1 2))
                    (min low e) (max high e)
-                   (cond (or independent? (identical? order :unordered)) :unordered
+                   (cond (or independent? (identical? order :unordered))
+                     :unordered
                          (or (nil? later) (< e (.-e later))) order
-                         (and (== e (.-e later)) same-attr?) :ordered
+                         (and (== e (.-e later))
+                              same-attr?) :ordered
                          :else :unordered))))))))
 
 (defn- independent-storage-run?
   "An E/A may occur once or as an adjacent retract/add of different physical
   values. Unordered runs also have to be distinct from every previous run."
   [^LongHashSet seen ^Datom previous ^Datom datom]
-  (let [e (.-e datom) a (.-a datom)]
-    (if (and previous (== e (.-e previous)) (= a (.-a previous)))
-      (and (not (d/datom-added previous)) (d/datom-added datom)
+  (let [e (.-e datom)
+        a (.-a datom)]
+    (if (and previous
+             (== e (.-e previous))
+             (= a (.-a previous)))
+      (and (not (d/datom-added previous))
+           (d/datom-added datom)
            (not (Objects/equals (.-v previous) (.-v datom))))
       (or (nil? seen)
           (.add seen (bit-xor e (bit-shift-left (long (hash a)) 32)))))))
 
 (defn- stageable-datom?
   [^Datom datom ^HashMap attrs store-schema ^HashSet stream-attrs]
-  (let [a (.-a datom) v (.-v datom)]
+  (let [a (.-a datom)
+        v (.-v datom)]
     (and (or (nil? stream-attrs) (not (.add stream-attrs a))
              (stageable-attr? (group-storage-attr-info! attrs store-schema a)))
          (or (buffered-datom-value? v)
@@ -2725,48 +2848,56 @@
 
 (defn- stage-storage-request
   [datoms ^HashMap attrs store-schema independent?]
-  (let [t (class datoms)
+  (let [t             (class datoms)
         materialized? (or (identical? t clojure.lang.PersistentVector)
-                          (and (identical? t clojure.lang.APersistentVector$SubVector)
-                               (identical? clojure.lang.PersistentVector
-                                           (class (.-v ^clojure.lang.APersistentVector$SubVector
-                                                       datoms)))))]
+                          (and (identical?
+                                 t clojure.lang.APersistentVector$SubVector)
+                               (identical?
+                                 clojure.lang.PersistentVector
+                                 (class
+                                   (.-v
+                                     ^clojure.lang.APersistentVector$SubVector
+                                     datoms)))))]
     (when-let [[mode ^longs summary]
                (if materialized?
                  (storage-layout datoms attrs store-schema independent?)
                  [(if independent? :independent :unordered)
                   (long-array [Long/MAX_VALUE Long/MIN_VALUE 0])])]
-      (let [n (int (if materialized? (count datoms) 0))
-            staged (FastList. n)
+      (let [n            (int (if materialized? (count datoms) 0))
+            staged       (FastList. n)
             stream-attrs (when-not materialized? (HashSet.))
-            seen (when (identical? mode :unordered) (LongHashSet. n))
-            proven? (identical? mode :independent)
-            safe? (reduce
-                    (fn [safe? ^Datom datom]
-                      (if (stageable-datom? datom attrs store-schema stream-attrs)
-                        (let [safe? (and safe?
-                                         (or proven?
-                                             (independent-storage-run?
-                                               seen (.getLast staged) datom)))]
-                          ;; One-shot sources have no layout preflight. Read
-                          ;; their metadata and values at the same demand point.
-                          (when-not materialized?
-                            (let [e (.-e datom)]
-                              (aset summary 0 (min (aget summary 0) e))
-                              (aset summary 1 (max (aget summary 1) e))
-                              (aset summary 2 (bit-or (aget summary 2)
-                                                      (if (d/datom-added datom) 1 2)))))
-                          (.add staged datom)
-                          safe?)
-                        (reduced nil)))
-                    (not (identical? mode :single-kind)) datoms)]
+            seen         (when (identical? mode :unordered) (LongHashSet. n))
+            proven?      (identical? mode :independent)
+            safe?
+            (reduce
+              (fn [safe? ^Datom datom]
+                (if (stageable-datom? datom attrs store-schema
+                                      stream-attrs)
+                  (let [safe? (and safe?
+                                   (or proven?
+                                       (independent-storage-run?
+                                         seen (.getLast staged) datom)))]
+                    ;; One-shot sources have no layout preflight. Read
+                    ;; their metadata and values at the same demand point.
+                    (when-not materialized?
+                      (let [e (.-e datom)]
+                        (aset summary 0 (min (aget summary 0) e))
+                        (aset summary 1 (max (aget summary 1) e))
+                        (aset summary 2 (bit-or (aget summary 2)
+                                                (if (d/datom-added datom)
+                                                  1 2)))))
+                    (.add staged datom)
+                    safe?)
+                  (reduced nil)))
+              (not (identical? mode :single-kind)) datoms)]
         (when (some? safe?)
           [staged (aget summary 2) (when safe? summary)])))))
 
 (defn- merge-storage-bounds
   "Two local independence proofs compose when their entity ranges are disjoint."
   [^longs prefix ^longs request]
-  (when (and prefix request
+  (when (and prefix
+             request
              (or (< (aget prefix 1) (aget request 0))
                  (< (aget request 1) (aget prefix 0))))
     (aset request 0 (min (aget prefix 0) (aget request 0)))
@@ -2779,8 +2910,8 @@
   ([^Store store datoms] (stage-group-datoms! store datoms false))
   ([^Store store datoms independent?]
    (when-let [^WriteGroup group (current-write-group (.-lmdb store))]
-     (let [native (kv/raw-lmdb (.-lmdb store))
-           store-schema (schema store)
+     (let [native           (kv/raw-lmdb (.-lmdb store))
+           store-schema     (schema store)
            ^objects context (.-storage-context group)]
        (when (and (:datalog-prepare? (lmdb/request-context native))
                   (not lmdb/*raw-kv?*)
@@ -2788,24 +2919,30 @@
                   (not c/*ordered-datom-writes?*)
                   (not (cd/custom-schema? store-schema)))
          (when-let [[^FastList request kinds bounds]
-                    (stage-storage-request datoms (group-storage-attrs! context store-schema)
+                    (stage-storage-request datoms (group-storage-attrs!
+                                                    context store-schema)
                                            store-schema independent?)]
-           ;; Demanding a one-shot source can invoke caller code under the writer.
+           ;; Demanding a one-shot source can invoke caller code under the
+           ;; writer.
            (when (identical? store-schema (schema store))
-             (let [^FastList pending (or (aget context 1) (.-storage-datoms group))
-                   first? (.isEmpty pending)
-                   ^longs metadata (.-metadata group)
-                   modified-ms (long (max (long (observed-state-sync-ms store))
-                                          (System/currentTimeMillis)))]
+             (let [^FastList pending (or (aget context 1)
+                                         (.-storage-datoms group))
+                   first?            (.isEmpty pending)
+                   ^longs metadata   (.-metadata group)
+                   modified-ms
+                   (long (max (long (observed-state-sync-ms store))
+                              (System/currentTimeMillis)))]
                (aset metadata 0 (long (.advance-max-tx store)))
                (aset metadata 1 modified-ms)
                (aset context 0 store)
-               (aset context 3 (Long/valueOf (bit-or (long (or (aget context 3) 0))
-                                                     (long kinds))))
+               (aset context 3
+                     (Long/valueOf (bit-or (long (or (aget context 3) 0))
+                                           (long kinds))))
                (when-not (.isEmpty request)
                  (.addAll pending request)
                  (aset context 2 (if first? bounds
-                                     (merge-storage-bounds (aget context 2) bounds)))
+                                     (merge-storage-bounds (aget context 2)
+                                                           bounds)))
                  ((lmdb/storage-staged native)))
                modified-ms))))))))
 
@@ -2826,7 +2963,7 @@
   [^FastList datoms ^long kinds independent-bounds]
   (if (or (not (== kinds 3)) independent-bounds)
     datoms
-    (let [changes (LinkedHashMap.)
+    (let [changes   (LinkedHashMap.)
           compacted (FastList.)]
       (doseq [^Datom datom datoms]
         ;; LinkedHashMap retains the first key and the last value. Resolved
@@ -2834,7 +2971,7 @@
         (.put changes (StorageDatomKey. datom) datom))
       (doseq [^java.util.Map$Entry entry (.entrySet changes)]
         (let [^StorageDatomKey key (.getKey entry)
-              ^Datom last-datom (.getValue entry)]
+              ^Datom last-datom    (.getValue entry)]
           (when (= (d/datom-added (.-datom key)) (d/datom-added last-datom))
             (.add compacted last-datom))))
       compacted)))
@@ -2847,7 +2984,7 @@
     4097
     (long
       (reduce (fn [total ^Datom datom]
-                (let [v (.-v datom)
+                (let [v     (.-v datom)
                       total (+ (long total) 32
                                (long (cond
                                        (string? v) (* 4 (count v))
@@ -2861,28 +2998,30 @@
    The caller has checked grouping eligibility; no native transaction is used."
   ([store-schema datoms] (encode-group-storage-datoms store-schema datoms nil))
   ([store-schema datoms ^HashMap attrs]
-   (let [n (count datoms)
-         txs (FastList. n)
-         unindexed (FastList.)
-         utf8-context (when (>= n 32) (object-array 1))
+   (let [n                  (count datoms)
+         txs                (FastList. n)
+         unindexed          (FastList.)
+         utf8-context       (when (>= n 32) (object-array 1))
          ^ByteBuffer buffer (bf/get-array-buffer)]
      (try
        (doseq [^Datom datom datoms]
-         (let [^objects info (when attrs (.get attrs (.-a datom)))
-               props (when-not info (store-schema (.-a datom)))
-               aid (if info (aget info 0) (:db/aid props))
-               vt (if info (aget info 1) (idx/value-type props))
-               noindex? (if info (aget info 2) (:db/noindex props))
+         (let [^objects info
+               (when attrs (.get attrs (.-a datom)))
+               props   (when-not info (store-schema (.-a datom)))
+               aid     (if info (aget info 0) (:db/aid props))
+               vt      (if info (aget info 1) (idx/value-type props))
+               noindex?
+               (if info (aget info 2) (:db/noindex props))
                encoded (b/encode-avg aid (.-v datom) vt buffer utf8-context)
-               avg (if (bytes? encoded)
-                     encoded
-                     (b/indexable-bytes
-                       (if (instance? EncodedGiant encoded)
-                         (b/indexable nil aid (.-v datom) vt c/g0
-                                      (.-bytes ^EncodedGiant encoded))
-                         (b/indexable nil aid (.-v datom) vt c/g0)) buffer))
-               row (lmdb/datom-kv-tx (.-e datom) avg
-                                     (d/datom-added datom) false noindex?)]
+               avg     (if (bytes? encoded)
+                         encoded
+                         (b/indexable-bytes
+                           (if (instance? EncodedGiant encoded)
+                             (b/indexable nil aid (.-v datom) vt c/g0
+                                          (.-bytes ^EncodedGiant encoded))
+                             (b/indexable nil aid (.-v datom) vt c/g0)) buffer))
+               row     (lmdb/datom-kv-tx (.-e datom) avg
+                                         (d/datom-added datom) false noindex?)]
            (.add ^FastList (if noindex? unindexed txs) row)))
        (.addAll txs ^FastList unindexed)
        txs
@@ -2898,18 +3037,20 @@
       store)))
 
 (defn ^:no-doc take-group-storage-rows!
-  "Encode and detach the group's pending datoms without advancing metadata again."
+  "Encode and detach the group's pending datoms without advancing metadata
+  again."
   ([group] (take-group-storage-rows! group nil))
   ([^WriteGroup group lmdb]
    (let [^objects context (.-storage-context group)
          ^FastList datoms (or (aget context 1) (.-storage-datoms group))]
      (when-not (.isEmpty datoms)
-       (let [store (group-storage-store context lmdb)
+       (let [store        (group-storage-store context lmdb)
              store-schema (schema store)
-             attrs (group-storage-attrs! context store-schema)
-             compacted (compact-group-storage-datoms
-                         datoms (long (aget context 3)) (aget context 2))
-             rows (encode-group-storage-datoms store-schema compacted attrs)]
+             attrs        (group-storage-attrs! context store-schema)
+             compacted    (compact-group-storage-datoms
+                            datoms (long (aget context 3)) (aget context 2))
+             rows
+             (encode-group-storage-datoms store-schema compacted attrs)]
          (.clear datoms)
          (aset context 0 nil)
          (aset context 2 nil)
@@ -2924,13 +3065,13 @@
    (let [^objects context (.-storage-context group)
          ^FastList datoms (or (aget context 1) (.-storage-datoms group))]
      (when-not (.isEmpty datoms)
-       (let [store (group-storage-store context lmdb)
+       (let [store        (group-storage-store context lmdb)
              store-schema (schema store)
-             attrs (group-storage-attrs! context store-schema)
-             compacted (compact-group-storage-datoms
-                         datoms (long (aget context 3)) (aget context 2))
+             attrs        (group-storage-attrs! context store-schema)
+             compacted    (compact-group-storage-datoms
+                            datoms (long (aget context 3)) (aget context 2))
              ;; This is a scheduling bound, not a charge or serialized length.
-             bytes (group-storage-byte-estimate compacted)]
+             bytes        (group-storage-byte-estimate compacted)]
          ;; The old region belongs exclusively to the frozen plan. Any later
          ;; staging gets a fresh region, including an unexpected read boundary.
          (aset context 1 (FastList. 0))
@@ -2940,7 +3081,8 @@
          (aset context 4 nil)
          (aset context 5 nil)
          {:row-count (.size ^FastList compacted) :native-tail-bytes bytes
-          :encode (fn [] (encode-group-storage-datoms store-schema compacted attrs))})))))
+          :encode (fn [] (encode-group-storage-datoms store-schema compacted
+                                                      attrs))})))))
 
 (defn ^:no-doc commit-empty-tx!
   "Consume a Datalog transaction ID without preparing any datom/index work.
@@ -2950,9 +3092,10 @@
     (let [^WriteGroup group (current-write-group (.-lmdb store))]
       ;; Retain the ordinary planner's schema-version refresh without draining
       ;; an owned group's pending storage on an empty request.
-      (when (and (not group) (seq (:db/noindex (rschema store))))
+      (when (and (not group)
+                 (seq (:db/noindex (rschema store))))
         (ensure-current! store))
-      (let [tx-id (long (.advance-max-tx store))
+      (let [tx-id       (long (.advance-max-tx store))
             modified-ms (max (long (observed-state-sync-ms store))
                              (System/currentTimeMillis))]
         (if group
@@ -2961,7 +3104,8 @@
             (aset metadata 1 modified-ms))
           (transact-kv (.-lmdb store)
                        [(lmdb/kv-tx :put c/meta :max-tx tx-id :attr :long)
-                        (lmdb/kv-tx :put c/meta :last-modified modified-ms :attr :long)]))
+                        (lmdb/kv-tx :put c/meta :last-modified modified-ms :attr
+                                    :long)]))
         modified-ms))))
 
 (defn load-datoms-with-plan!
@@ -2972,24 +3116,28 @@
   ([^Store store datoms embedding-plan]
    (load-datoms-with-plan! store datoms embedding-plan nil))
   ([^Store store datoms embedding-plan
-    {:keys [extra-kv-txs extra-kv-txs-fn last-modified-ms embedding-skips coalesce-fulltext?
+    {:keys [extra-kv-txs extra-kv-txs-fn last-modified-ms embedding-skips
+            coalesce-fulltext?
             return-modified-ms?]}]
    (let [[res secondary-index-job-count modified-ms]
          (locking (.-write-txn store)
            ;; Eager/custom/giant plans can read native state during encoding.
            (when-let [flush! (lmdb/prepare-flush (kv/raw-lmdb (.-lmdb store)))]
              (flush!))
-           (let [custom-schema? (cd/custom-schema? (schema store))
+           (let [custom-schema?
+                 (cd/custom-schema? (schema store))
                  run (fn [tx-lmdb]
                        (let [plan (prepare-datoms-kv-plan
                                     store datoms embedding-plan extra-kv-txs
-                                    extra-kv-txs-fn last-modified-ms nil embedding-skips
+                                    extra-kv-txs-fn last-modified-ms nil
+                                    embedding-skips
                                     coalesce-fulltext?)
-                             res (commit-datoms-kv-plan!
-                                  store tx-lmdb plan coalesce-fulltext?)]
+                             res  (commit-datoms-kv-plan!
+                                   store tx-lmdb plan coalesce-fulltext?)]
                          (when *enforce-blind-unique-inserts?*
                            (.advance-max-tx store)
-                           (when-let [^WriteGroup group (current-write-group tx-lmdb)]
+                           (when-let [^WriteGroup group
+                                      (current-write-group tx-lmdb)]
                              (let [^longs metadata (.-metadata group)]
                                (aset metadata 0 (long (:tx-id plan)))
                                (aset metadata 1 (long (:modified-ms plan))))))
@@ -3010,12 +3158,12 @@
 (defn- load-datoms-with-tuples!
   [^Store store datoms]
   (let [lmdb (.-lmdb store)
-        run (fn [writer]
-              (let [tx-store (transfer store writer)
-                    datoms (tuples/prepare-bulk-datoms tx-store datoms)]
-                [(when (seq datoms)
-                   (load-datoms-with-plan! tx-store datoms))
-                 tx-store]))]
+        run  (fn [writer]
+               (let [tx-store (transfer store writer)
+                     datoms   (tuples/prepare-bulk-datoms tx-store datoms)]
+                 [(when (seq datoms)
+                    (load-datoms-with-plan! tx-store datoms))
+                  tx-store]))]
     (locking (.-write-txn store)
       ;; Local bulk loads already own an outer transaction even when their
       ;; Store retains the ordinary read handle. Use its writer for tuple
@@ -3065,7 +3213,8 @@
           (when (aget info 0) (.put infos attr info))
           info))
     (let [recent (aget cache recent-info-slot)]
-      (if (and recent (= attr (aget cache recent-attr-slot)))
+      (if (and recent
+               (= attr (aget cache recent-attr-slot)))
         recent
         (let [^objects info (make-write-attr-info store attr value insert?)]
           (when (aget info 0)
@@ -3087,47 +3236,54 @@
   [^Store store ^Datom d ^FastList txs ^objects state
    ^objects ai enforce-unique? embedding-plan embedding-work? candidate
    ^ByteBuffer avg-bf max-gt utf8-context]
-  (let [attr       (.-a d)
-        e          (.-e d)
-        v          (.-v d)
-        props      (aget ai 0)
-        vt         (aget ai 1)
-        aid        (aget ai 2)
+  (let [attr              (.-a d)
+        e                 (.-e d)
+        v                 (.-v d)
+        props             (aget ai 0)
+        vt                (aget ai 1)
+        aid               (aget ai 2)
         embedding-domains (when embedding-work? (aget ai 3))
-        fulltext-domains (when embedding-work? (aget ai 4))
-        noindex?   (aget ai 5)
-        encoded    (b/encode-avg aid v vt avg-bf utf8-context)
-        avg        (when (bytes? encoded) encoded)
-        vb         (if (instance? EncodedGiant encoded)
-                     (.-bytes ^EncodedGiant encoded)
-                     (when-not avg (b/value-bytes v vt)))
-        ^Indexable i          (when-not avg
-                               (b/indexable nil aid v vt (or max-gt c/g0) vb))
-        giant?     (and i (b/giant? i))
+        fulltext-domains  (when embedding-work? (aget ai 4))
+        noindex?          (aget ai 5)
+        encoded           (b/encode-avg aid v vt avg-bf utf8-context)
+        avg               (when (bytes? encoded) encoded)
+        vb                (if (instance? EncodedGiant encoded)
+                            (.-bytes ^EncodedGiant encoded)
+                            (when-not avg (b/value-bytes v vt)))
+        ^Indexable i      (when-not avg
+                           (b/indexable nil aid v vt (or max-gt c/g0) vb))
+        giant?            (and i
+                               (b/giant? i))
         ;; Inline writes leave allocation untouched. The first giant asks
         ;; for the next ID under the shared writer lock.
-        refresh?   (and giant? (nil? max-gt))
-        max-gt     (if refresh?
-                     (giant-id-for-write! store)
-                     max-gt)
+        refresh?          (and giant?
+                               (nil? max-gt))
+        max-gt            (if refresh?
+                            (giant-id-for-write! store)
+                            max-gt)
         ;; Reuse the encoded prefix when the refreshed ID differs from the
         ;; probe. In particular, do not serialize a user value a second time.
-        ^Indexable i          (if (and refresh? (not= (.-g i) (long max-gt)))
-                                (Indexable. nil aid v (.-f i) (.-b i) max-gt)
-                                i)
-        key        (when giant? (giant-datom-key e attr v))
-        ^GiantWrites giant-writes (when giant? (aget state giant-writes-slot))
-        ^HashMap giants (when giant-writes (.-ids giant-writes))]
+        ^Indexable i      (if (and refresh?
+                                   (not= (.-g i) (long max-gt)))
+                            (Indexable. nil aid v (.-f i) (.-b i) max-gt)
+                            i)
+        key               (when giant? (giant-datom-key e attr v))
+        ^GiantWrites giant-writes
+        (when giant? (aget state giant-writes-slot))
+        ^HashMap giants   (when giant-writes (.-ids giant-writes))]
     ;; Reports can retain repeated adds after a retraction. Reuse their
     ;; logical identity instead of allocating another physical giant key.
-    (if (and giants (not (.isEmpty giants)) (.containsKey giants key))
+    (if (and giants
+             (not (.isEmpty giants))
+             (.containsKey giants key))
       max-gt
       (do
         (.add txs (lmdb/datom-kv-tx
                     e
                     (or avg (b/indexable-bytes i avg-bf))
                     true
-                    (boolean (and enforce-unique? (:db/unique props)))
+                    (boolean (and enforce-unique?
+                                  (:db/unique props)))
                     noindex?))
         (let [next-gt (if giant? (.advance-max-gt store) max-gt)]
           (when giant?
@@ -3152,12 +3308,14 @@
                   op  (if giant? [:g [e aid max-gt v]] [:a [e aid v]])]
               (doseq [domain (aget ai 6)]
                 (if (async-vector-domain? store domain)
-                  (add-index-work! (index-work! state) vi-jobs-slot {:type :vector
+                  (add-index-work! (index-work! state) vi-jobs-slot
+                                   {:type :vector
                                                     :domain domain
                                                     :op :add
                                                     :ref ref
                                                     :value v})
-                  (add-index-work! (index-work! state) vi-ds-slot [[domain] op])))))
+                  (add-index-work! (index-work! state) vi-ds-slot
+                                   [[domain] op])))))
           (when embedding-domains
             (collect-embedding-work
               store state embedding-domains d
@@ -3188,67 +3346,80 @@
   [^Store store ^Datom d ^FastList txs ^objects state
    ^objects ai embedding-work? candidate
    ^ByteBuffer avg-bf utf8-context]
-  (let [e          (.-e d)
-        attr       (.-a d)
-        v          (.-v d)
-        props      (aget ai 0)
-        vt         (aget ai 1)
-        aid        (aget ai 2)
+  (let [e                 (.-e d)
+        attr              (.-a d)
+        v                 (.-v d)
+        props             (aget ai 0)
+        vt                (aget ai 1)
+        aid               (aget ai 2)
         embedding-domains (when embedding-work? (aget ai 3))
-        fulltext-domains (when embedding-work? (aget ai 4))
-        noindex?   (aget ai 5)
-        ^GiantWrites giant-writes (aget state giant-writes-slot)
-        ^HashMap giants (when giant-writes (.-ids giant-writes))
-        planned? (and giants (not (.isEmpty giants)))
-        candidate-key (when (d/storage-reference d)
-                        (idx/take-giant-key! (.-lmdb store) d aid))
-        plan-key   (when (and candidate-key planned?)
-                     (giant-datom-key e attr v))
-        plan-gt    (when plan-key (.get giants plan-key))
+        fulltext-domains  (when embedding-work? (aget ai 4))
+        noindex?          (aget ai 5)
+        ^GiantWrites giant-writes
+        (aget state giant-writes-slot)
+        ^HashMap giants   (when giant-writes (.-ids giant-writes))
+        planned?          (and giants
+                               (not (.isEmpty giants)))
+        candidate-key     (when (d/storage-reference d)
+                            (idx/take-giant-key! (.-lmdb store) d aid))
+        plan-key          (when (and candidate-key
+                                     planned?)
+                            (giant-datom-key e attr v))
+        plan-gt           (when plan-key (.get giants plan-key))
         ;; A same-plan addition owns a newer ID even while the old row is
         ;; still visible natively. Otherwise verify the retained physical row.
-        retained-key (when (and candidate-key (not plan-gt)
-                                (i/in-list? (.-lmdb store) c/eav e
-                                            candidate-key :id :raw))
-                       candidate-key)
-        prefix-key (when-not retained-key (b/retraction-indexable aid v vt avg-bf))
-        encoded (when-not (or retained-key prefix-key)
-                  (b/encode-avg aid v vt avg-bf utf8-context))
-        inline-avg (when (bytes? encoded) encoded)
-        ^Indexable i (when-not (or retained-key inline-avg)
-                       (or prefix-key
-                           (if (instance? EncodedGiant encoded)
-                             (b/indexable nil aid v vt c/g0 (.-bytes ^EncodedGiant encoded))
-                             (b/indexable nil aid v vt c/g0))))
-        giant?     (or retained-key (and i (b/giant? i)))
-        d-eav      (or plan-key
-                       (when (and giant? planned?)
-                         (giant-datom-key e attr v)))
-        gt-cur     (if plan-key plan-gt (when d-eav (.get giants d-eav)))
-        gt-read    (when (and giant? (not retained-key))
-                     (idx/take-giant-reference! (.-lmdb store) d))
-        gt         (when giant?
-                     (or gt-cur
-                         (when retained-key
-                           (b/avg->giant-id (ByteBuffer/wrap retained-key)))
-                         (when (and gt-read
-                                    (i/in-list?
-                                      (.-lmdb store) c/eav e
-                                      (Indexable. nil aid v (.-f i) (.-b i) gt-read)
-                                      :id :avg))
-                           gt-read)
-                         ;; A truncated prefix can name several different
-                         ;; values on the same entity. Resolve the full value.
-                         (some
-                           (fn [[_ ^Retrieved r]]
-                             (let [value (retrieved->v (.-lmdb store) r)]
-                               (when (value-equal? v value)
-                                 (.-g r))))
-                           (list-range
-                             (.-lmdb store) c/eav [:closed e e] :id
-                             [:closed i (Indexable. nil aid v (.-f i) (.-b i) c/gmax)]
-                             :avg))
-                         (raise "Cannot retract missing giant value" {:e e :a attr})))]
+        retained-key      (when (and candidate-key
+                                     (not plan-gt)
+                                     (i/in-list? (.-lmdb store) c/eav e
+                                                 candidate-key :id :raw))
+                            candidate-key)
+        prefix-key        (when-not retained-key
+                            (b/retraction-indexable aid v vt avg-bf))
+        encoded           (when-not (or retained-key prefix-key)
+                            (b/encode-avg aid v vt avg-bf utf8-context))
+        inline-avg        (when (bytes? encoded) encoded)
+        ^Indexable i      (when-not (or retained-key inline-avg)
+                            (or prefix-key
+                                (if (instance? EncodedGiant encoded)
+                                  (b/indexable nil aid v vt c/g0
+                                               (.-bytes ^EncodedGiant encoded))
+                                  (b/indexable nil aid v vt c/g0))))
+        giant?            (or retained-key (and i
+                                                (b/giant? i)))
+        d-eav             (or plan-key
+                              (when (and giant?
+                                         planned?)
+                                (giant-datom-key e attr v)))
+        gt-cur            (if plan-key plan-gt (when d-eav (.get giants d-eav)))
+        gt-read           (when (and giant?
+                                     (not retained-key))
+                            (idx/take-giant-reference! (.-lmdb store) d))
+        gt
+        (when giant?
+          (or gt-cur
+              (when retained-key
+                (b/avg->giant-id (ByteBuffer/wrap retained-key)))
+              (when (and gt-read
+                         (i/in-list?
+                           (.-lmdb store) c/eav e
+                           (Indexable. nil aid v (.-f i) (.-b i)
+                                       gt-read)
+                           :id :avg))
+                gt-read)
+              ;; A truncated prefix can name several different
+              ;; values on the same entity. Resolve the full value.
+              (some
+                (fn [[_ ^Retrieved r]]
+                  (let [value (retrieved->v (.-lmdb store) r)]
+                    (when (value-equal? v value)
+                      (.-g r))))
+                (list-range
+                  (.-lmdb store) c/eav [:closed e e] :id
+                  [:closed i (Indexable. nil aid v (.-f i) (.-b i)
+                                         c/gmax)]
+                  :avg))
+              (raise "Cannot retract missing giant value"
+                     {:e e :a attr})))]
     (when fulltext-domains
       (let [text (str v)
             ref  (if gt [:g gt e aid] [e aid text])]
@@ -3270,7 +3441,8 @@
                       (if gt [:r [e aid gt v]] [:d [e aid v]]))))
     (let [avg (or retained-key inline-avg
                   (b/indexable-bytes
-                    (if gt (Indexable. nil aid v (.-f i) (.-b i) gt) i) avg-bf))]
+                    (if gt (Indexable. nil aid v (.-f i) (.-b i) gt) i)
+                    avg-bf))]
       (.add txs (lmdb/datom-kv-tx e avg
                                  false false noindex?))
       (when gt
@@ -3300,18 +3472,23 @@
    (prepare-datoms-kv-plan store datoms embedding-plan nil nil nil))
   ([^Store store datoms embedding-plan extra-kv-txs extra-kv-txs-fn
     last-modified-ms]
-   (prepare-datoms-kv-plan store datoms embedding-plan extra-kv-txs extra-kv-txs-fn
+   (prepare-datoms-kv-plan store datoms embedding-plan extra-kv-txs
+                           extra-kv-txs-fn
                           last-modified-ms nil))
   ([^Store store datoms embedding-plan extra-kv-txs extra-kv-txs-fn
     last-modified-ms ^longs reserved-metadata]
-   (prepare-datoms-kv-plan store datoms embedding-plan extra-kv-txs extra-kv-txs-fn
+   (prepare-datoms-kv-plan store datoms embedding-plan extra-kv-txs
+                           extra-kv-txs-fn
                           last-modified-ms reserved-metadata nil))
   ([^Store store datoms embedding-plan extra-kv-txs extra-kv-txs-fn
     last-modified-ms ^longs reserved-metadata ^IdentityHashMap embedding-skips]
-   (prepare-datoms-kv-plan store datoms embedding-plan extra-kv-txs extra-kv-txs-fn
-                          last-modified-ms reserved-metadata embedding-skips false))
+   (prepare-datoms-kv-plan store datoms embedding-plan extra-kv-txs
+                           extra-kv-txs-fn
+                          last-modified-ms reserved-metadata embedding-skips
+                           false))
   ([^Store store datoms embedding-plan extra-kv-txs extra-kv-txs-fn
-    last-modified-ms ^longs reserved-metadata ^IdentityHashMap embedding-skips coalesce-fulltext?]
+    last-modified-ms ^longs reserved-metadata ^IdentityHashMap embedding-skips
+    coalesce-fulltext?]
    ;; Another connection may have enabled AVE since this wrapper was created.
    ;; The caller holds the write lock, so index participation cannot change
    ;; between this refresh and the commit.
@@ -3319,17 +3496,21 @@
      (ensure-current! store))
    ;; Datom operations lead the batch so LMDB can select the primitive-EID
    ;; executor once; generic giant, job, and metadata operations follow.
-   (let [^WriteGroup group (current-write-group (.-lmdb store))
+   (let [^WriteGroup group
+         (current-write-group (.-lmdb store))
          enforce-unique? *enforce-blind-unique-inserts?*
-         store-schema (schema store)
+         store-schema    (schema store)
          ;; Custom descriptors also depend on the current UDF registry and
          ;; native transaction. Keep their existing per-request cache scope.
-         ^objects attr-cache (when (and group (not (cd/custom-schema? store-schema)))
-                               (.-attr-cache group))
+         ^objects
+         attr-cache
+         (when (and group
+                    (not (cd/custom-schema? store-schema)))
+           (.-attr-cache group))
          ;; Encoding metadata is stable until preparation changes the schema.
          ;; Reuse it across the owned group instead of resolving each attribute
          ;; and allocating its cache again for every request.
-         state (object-array (inc giant-writes-slot))
+         state           (object-array (inc giant-writes-slot))
          ^objects attr-infos
          (if attr-cache
            (if (identical? (aget attr-cache 0) store-schema)
@@ -3339,20 +3520,21 @@
                (aset attr-cache 1 infos)
                infos))
            state)
-         native-write (when (cd/custom-schema? store-schema)
-                        (lmdb/write-txn (.-lmdb store)))
-         descriptor-txn (when native-write (volatile! @native-write))
-         n (count datoms)
-         txs    (FastList. (+ 2 n (count extra-kv-txs)))
-         unindexed-txs (when (seq (:db/noindex (rschema store))) (FastList.))
-         discover? (and (identical? ::discover-embedding embedding-plan)
-                        (seq (.-embedding-indices store)))
-         embedding-plan (when-not (identical? ::discover-embedding embedding-plan)
-                          embedding-plan)
+         native-write    (when (cd/custom-schema? store-schema)
+                           (lmdb/write-txn (.-lmdb store)))
+         descriptor-txn  (when native-write (volatile! @native-write))
+         n               (count datoms)
+         txs             (FastList. (+ 2 n (count extra-kv-txs)))
+         unindexed-txs   (when (seq (:db/noindex (rschema store))) (FastList.))
+         discover?       (and (identical? ::discover-embedding embedding-plan)
+                              (seq (.-embedding-indices store)))
+         embedding-plan  (when-not (identical? ::discover-embedding
+                                               embedding-plan)
+                           embedding-plan)
          ;; Bulk rows amortize a JDK encoder and its bounded character scratch.
          ;; The encoder itself is allocated only for a short typed text value.
-         utf8-context (when (>= n 32) (object-array 1))
-         avg-bf     (bf/get-array-buffer)]
+         utf8-context    (when (>= n 32) (object-array 1))
+         avg-bf          (bf/get-array-buffer)]
      (try
        ;; Carry the next ID through the plan; only new giant rows advance it.
        (reduce
@@ -3360,26 +3542,35 @@
            ;; A custom payload can grow the map and replace the writer while
            ;; this plan is being prepared. Resolve its callbacks again before
            ;; encoding another datom against that new native transaction.
-           (when (and native-write (not (identical? @descriptor-txn @native-write)))
-             (Arrays/fill attr-infos (int recent-attr-slot) (int (inc attr-infos-slot)) nil)
+           (when (and native-write
+                      (not (identical? @descriptor-txn @native-write)))
+             (Arrays/fill attr-infos (int recent-attr-slot)
+                          (int (inc attr-infos-slot)) nil)
              (vreset! descriptor-txn @native-write))
-           (let [added? (d/datom-added datom)
-                 ^objects ai (write-attr-info store attr-infos (.-a datom) (.-v datom)
-                                             added?)
-                 vt (aget ai 1)
-                 noindex? (aget ai 5)
-                 datom-txs (if noindex? unindexed-txs txs)
-                 candidate (when (and discover? (aget ai 3) (string? (.-v datom)))
-                             datom)
+           (let [added?          (d/datom-added datom)
+                 ^objects ai     (write-attr-info store attr-infos (.-a datom)
+                                                  (.-v datom)
+                                                 added?)
+                 vt              (aget ai 1)
+                 noindex?        (aget ai 5)
+                 datom-txs       (if noindex? unindexed-txs txs)
+                 candidate
+                 (when (and discover?
+                            (aget ai 3)
+                            (string? (.-v datom)))
+                   datom)
                  embedding-work? (not (and embedding-skips
-                                           (.containsKey embedding-skips datom)))]
-             (when candidate (add-index-work! (index-work! state) em-candidates-slot candidate))
+                                           (.containsKey embedding-skips
+                                                         datom)))]
+             (when candidate (add-index-work! (index-work! state)
+                                              em-candidates-slot candidate))
              (if-let [type (when (map? vt) (:custom/type vt))]
-               (let [lmdb (.-lmdb store)
+               (let [lmdb   (.-lmdb store)
                      ;; Serializer callbacks can grow the map. The collector
                      ;; refreshes this scoped writer, so retain it for the reads
                      ;; and writes that follow the callback.
-                     writer (if (lmdb/writing? lmdb) lmdb (lmdb/mark-write lmdb))]
+                     writer (if (lmdb/writing? lmdb) lmdb
+                              (lmdb/mark-write lmdb))]
                  ((if added? cd/put-datom! cd/delete-datom!)
                   writer (.-e datom) (aget ai 2) type (.-v datom) noindex?)
                  max-gt)
@@ -3388,15 +3579,19 @@
                                embedding-plan embedding-work? candidate avg-bf
                                max-gt utf8-context)
                  (do (delete-datom store datom datom-txs state ai
-                                   embedding-work? candidate avg-bf utf8-context)
+                                   embedding-work? candidate avg-bf
+                                   utf8-context)
                      max-gt)))))
          nil datoms)
        (finally
          (bf/return-array-buffer avg-bf)))
-     (let [^objects work (aget state work-slot)
+     (let [^objects work
+           (aget state work-slot)
            _       (when work (finish-embedding-work! store work))
-           ;; Keep primitive datom operations first for native executor selection.
-           ;; Attribute IDs are disjoint, so the EAV-only writes can follow them.
+           ;; Keep primitive datom operations first for native executor
+           ;; selection.
+           ;; Attribute IDs are disjoint, so the EAV-only writes can follow
+           ;; them.
            _       (when unindexed-txs (.addAll txs ^FastList unindexed-txs))
            ft-ds   (when work (aget work ft-ds-slot))
            vi-ds   (when work (aget work vi-ds-slot))
@@ -3418,20 +3613,22 @@
                                               (:idoc/patch (meta op))])
                                            changes)})
                            (group-by first ops)))
-           tx-id (long (cond reserved-metadata (aget reserved-metadata 0)
-                             enforce-unique? (inc (long (max-tx store)))
-                             :else (.advance-max-tx store)))
+           tx-id   (long (cond reserved-metadata (aget reserved-metadata 0)
+                               enforce-unique? (inc (long (max-tx store)))
+                               :else (.advance-max-tx store)))
            ;; Auto-created attributes can advance this store's schema version
            ;; while the datom plan is built. Never overwrite that newer version
            ;; with a timestamp chosen before preparation. Reuse the caller's
            ;; commit time when supplied instead of reading the clock again.
-           modified-ms (long (if reserved-metadata (aget reserved-metadata 1)
-                                (max (long (or last-modified-ms
-                                               (System/currentTimeMillis)))
-                                     (long (observed-state-sync-ms store)))))]
+           modified-ms
+           (long (if reserved-metadata (aget reserved-metadata 1)
+                    (max (long (or last-modified-ms
+                                   (System/currentTimeMillis)))
+                         (long (observed-state-sync-ms store)))))]
        (when (or ft-jobs vi-jobs em-jobs id-jobs)
          (doseq [[ordinal job] (map-indexed vector
-                                            (concat ft-jobs vi-jobs em-jobs id-jobs))]
+                                            (concat ft-jobs vi-jobs em-jobs
+                                                    id-jobs))]
            (.add txs (si/job-tx (assoc job
                                        :tx tx-id
                                        :ordinal ordinal
@@ -3470,7 +3667,8 @@
    coalesce-fulltext?]
   ;; Transaction bodies can change indexing modes after admission and Store
   ;; transfer. Validate the prepared work before any engine state is mutated.
-  (when (and *validate-secondary-indexing!* (or ft-ds vi-ds em-ds id-ds)
+  (when (and *validate-secondary-indexing!*
+             (or ft-ds vi-ds em-ds id-ds)
              (current-write-group lmdb))
     (*validate-secondary-indexing!* lmdb))
   (when ft-ds
@@ -3684,7 +3882,8 @@
                        :search-engines
                        (init-engines lmdb s-domains (:runtime-opts opts4))
                        :vector-indices (init-indices lmdb v-domains)
-                       :embedding-indices (init-embedding-indices lmdb e-domains)
+                       :embedding-indices (init-embedding-indices
+                                            lmdb e-domains)
                        :idoc-indices (init-idoc-indices lmdb i-domains)
                        :embedding-providers e-providers
                        :counts (ConcurrentHashMap.)
@@ -3726,36 +3925,39 @@
   ([dir schema]
    (open dir schema nil))
   ([dir schema opts0]
-   (let [incoming-opts0 opts0
-         opts (-> opts0
-                  propagate-top-level-txlog-opts-to-kv-opts
-                  normalize-ha-open-opts)
+   (let [incoming-opts0         opts0
+         opts                   (-> opts0
+                                    propagate-top-level-txlog-opts-to-kv-opts
+                                    normalize-ha-open-opts)
          raw-persist-open-opts? (true? (get opts raw-persist-open-opts-key))
-         opts (dissoc opts raw-persist-open-opts-key)
+         opts                   (dissoc opts raw-persist-open-opts-key)
          {:keys [kv-opts search-opts search-domains vector-opts vector-domains
                  embedding-opts embedding-domains embedding-providers]}
          opts
-         dir  (or dir (u/tmp-dir (str "datalevin-" (UUID/randomUUID))))
-         persisted-opts (load-existing-store-opts dir kv-opts)
+         dir
+         (or dir (u/tmp-dir (str "datalevin-" (UUID/randomUUID))))
+         persisted-opts         (load-existing-store-opts dir kv-opts)
          persisted-kv-opts
          (c/canonicalize-wal-opts
           (or (:kv-opts (some-> persisted-opts
                                 propagate-top-level-txlog-opts-to-kv-opts))
               {}))
-         new-db? (not (existing-store? dir))
-         wal-default-kv-opts (when new-db?
-                               {:wal? c/*datalog-wal?*
-                                :wal-durability-profile
-                                c/*datalog-wal-durability-profile*})
-         kv-opts (cond-> (merge persisted-kv-opts kv-opts)
-                   wal-default-kv-opts (#(merge wal-default-kv-opts %)))
-         opened-with-wal? (true? (:wal? kv-opts))
-         ^Store shared-store (current-shared-local-store dir)
-         lmdb (or (some-> shared-store .-lmdb)
-                  (lmdb/open-kv dir (cond-> kv-opts
-                                     (:runtime-opts opts)
-                                     (assoc :runtime-opts
-                                            (:runtime-opts opts)))))]
+         new-db?                (not (existing-store? dir))
+         wal-default-kv-opts    (when new-db?
+                                  {:wal? c/*datalog-wal?*
+                                   :wal-durability-profile
+                                   c/*datalog-wal-durability-profile*})
+         kv-opts
+         (cond-> (merge persisted-kv-opts kv-opts)
+           wal-default-kv-opts (#(merge wal-default-kv-opts %)))
+         opened-with-wal?       (true? (:wal? kv-opts))
+         ^Store shared-store    (current-shared-local-store dir)
+         lmdb
+         (or (some-> shared-store .-lmdb)
+             (lmdb/open-kv dir (cond-> kv-opts
+                                (:runtime-opts opts)
+                                (assoc :runtime-opts
+                                       (:runtime-opts opts)))))]
      (with-open-failure-cleanup
        dir
        shared-store
@@ -3766,23 +3968,25 @@
                              (not-empty (load-opts lmdb)))
                opts3       (resolve-store-opts dir incoming-opts0 opts
                                                persisted-opts loaded-opts)
-               raw-open-metadata? (or raw-persist-open-opts?
-                                      (= :consensus-lease (:ha-mode opts3)))]
+               raw-open-metadata?
+               (or raw-persist-open-opts?
+                   (= :consensus-lease (:ha-mode opts3)))]
            (sync-wal-runtime-opts! lmdb opts3)
            (when (and (not opened-with-wal?)
                       (true? (:wal? opts3)))
              (kv/ensure-txlog-ready! lmdb))
-           (let [schema (if shared-store
-                          (datalevin.interface/set-schema shared-store schema)
-                          (init-schema lmdb schema))
+           (let [schema  (if shared-store
+                           (datalevin.interface/set-schema shared-store schema)
+                           (init-schema lmdb schema))
                  {:keys [s-domains v-domains e-domains i-domains opts4]}
                  (init-store-domains dir schema opts3
                                      search-opts search-domains
                                      vector-opts vector-domains
                                      embedding-opts embedding-domains
                                      embedding-providers)
-                 store-opts (store-visible-opts opts4)
-                 dir-key    (shared-local-store-key dir)]
+                 store-opts
+                 (store-visible-opts opts4)
+                 dir-key (shared-local-store-key dir)]
              (if raw-open-metadata?
                (transact-opts-raw lmdb opts4)
                (transact-opts lmdb opts4))
@@ -3796,25 +4000,27 @@
 
 (defn- transfer-with-schema
   [^Store old lmdb schema* reuse-derived-schema-state?]
-  (let [writing?       (lmdb/writing? lmdb)
-        writer-indexes (.-writer-indexes old)
-        old-index-lmdb (.-index-lmdb old)
+  (let [writing?         (lmdb/writing? lmdb)
+        writer-indexes   (.-writer-indexes old)
+        old-index-lmdb   (.-index-lmdb old)
         same-index-lmdb? (or writing?
                              (identical? old-index-lmdb lmdb)
                              (identical? (kv/raw-lmdb old-index-lmdb)
                                          (kv/raw-lmdb lmdb)))
-        index-lmdb   (if same-index-lmdb? old-index-lmdb lmdb)
-        engines      (.-search-engines old)
-        opts*        (opts old)
-        idoc-indices (if same-index-lmdb?
-                       (store-idoc-indices old)
-                       (transfer-idoc-indices (store-idoc-indices old) index-lmdb))
+        index-lmdb       (if same-index-lmdb? old-index-lmdb lmdb)
+        engines          (.-search-engines old)
+        opts*            (opts old)
+        idoc-indices     (if same-index-lmdb?
+                           (store-idoc-indices old)
+                           (transfer-idoc-indices (store-idoc-indices old)
+                                                  index-lmdb))
         ;; Reusing the derived schema state means the schema is identical, so
         ;; its document domains are already reflected in idoc-indices.
-        idoc-indices (if (and (not writing?) (not reuse-derived-schema-state?))
-                       (merge-missing-idoc-indices
-                         index-lmdb idoc-indices schema* opts*)
-                       idoc-indices)]
+        idoc-indices     (if (and (not writing?)
+                                  (not reuse-derived-schema-state?))
+                           (merge-missing-idoc-indices
+                             index-lmdb idoc-indices schema* opts*)
+                           idoc-indices)]
     ;; Writer wrappers have private search caches. Refresh the shared readers
     ;; for domains used by the writer once its native scope has closed.
     (when-not writing?
@@ -3834,7 +4040,8 @@
                          (transfer-indices (.-vector-indices old) index-lmdb))
        :embedding-indices (if same-index-lmdb?
                             (.-embedding-indices old)
-                            (transfer-indices (.-embedding-indices old) index-lmdb))
+                            (transfer-indices (.-embedding-indices old)
+                                              index-lmdb))
        :idoc-indices idoc-indices
        :embedding-providers (.-embedding-providers old)
        :counts (.-counts old)
@@ -3850,7 +4057,8 @@
                   (max-aid old)
                   (init-max-aid schema*))
        :max-gt (max-gt old)
-       :max-tx (if (and writing? (not (lmdb/writing? (.-lmdb old))))
+       :max-tx (if (and writing?
+                        (not (lmdb/writing? (.-lmdb old))))
                  (max (long (max-tx old)) (long (init-max-tx lmdb)))
                  (max-tx old))
        :state-sync-ms (if reuse-derived-schema-state?
@@ -3938,7 +4146,7 @@
 (defn- close-store-resources!
   [^Store this]
   (let [^ReentrantReadWriteLock sampling-lock (.-sampling-lock this)
-        wlock (.writeLock sampling-lock)]
+        wlock                                 (.writeLock sampling-lock)]
     (.lock wlock)
     (try
       (when-not (closed-kv? (.-lmdb this))
@@ -3999,7 +4207,7 @@
   [^Store store next-gt]
   (locking (.-write-txn store)
     (loop [current (long (max-gt store))
-           target (long next-gt)]
+           target  (long next-gt)]
       (if (< current target)
         (recur (long (advance-max-gt store)) target)
         current))))
@@ -4014,7 +4222,8 @@
         target  (long next-tx)]
     (if (< current target)
       (locking (.-write-txn store)
-        ;; A writer or another floor update may have advanced it while we waited.
+        ;; A writer or another floor update may have advanced it while we
+        ;; waited.
         (loop [current (long (max-tx store))]
           (if (< current target)
             (recur (long (.advance-max-tx store)))

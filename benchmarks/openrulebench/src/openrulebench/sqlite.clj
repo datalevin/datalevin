@@ -142,8 +142,8 @@
 (defn query-rows
   "Run a query and fully materialize every result column."
   [^Connection conn sql]
-  (let [stmt (.createStatement conn)
-        rs (.executeQuery stmt sql)
+  (let [stmt    (.createStatement conn)
+        rs      (.executeQuery stmt sql)
         columns (.getColumnCount (.getMetaData rs))]
     (loop [acc (transient [])]
       (if (.next rs)
@@ -248,7 +248,8 @@
                     :tc (tc-query-for binding bound-value)
                     :sg (sg-query-for binding bound-value)
                     :join1 (join1-query-for query binding bound-value))
-              [rows time-ms] (core/time-once (query-rows conn sql))]
+              [rows time-ms]
+              (core/time-once (query-rows conn sql))]
           {:system "sqlite"
            :benchmark spec
            :time-ms time-ms
@@ -264,7 +265,7 @@
 (defn run-tc-benchmark
   "Run TC benchmark on an OpenRuleBench instance. Returns result map."
   [instance-name]
-  (let [edges (data/generate-tc-instance (keyword instance-name))
+  (let [edges   (data/generate-tc-instance (keyword instance-name))
         db-path (str "/tmp/openrulebench-tc-" (UUID/randomUUID) ".db")]
     (try
       (let [conn (create-connection db-path)]
@@ -289,7 +290,7 @@
   "Run SG benchmark on an OpenRuleBench instance. Returns result map."
   [instance-name]
   (let [relations (data/generate-sg-instance (keyword instance-name))
-        db-path (str "/tmp/openrulebench-sg-" (UUID/randomUUID) ".db")]
+        db-path   (str "/tmp/openrulebench-sg-" (UUID/randomUUID) ".db")]
     (try
       (let [conn (create-connection db-path)]
         (try

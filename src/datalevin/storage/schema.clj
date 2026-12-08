@@ -156,7 +156,8 @@
                           (fn [rschema prop]
                             (update rschema prop conjs attr))
                           rschema (attr->properties key value)))
-                      rschema (if (vld/definition? attr-schema) {} attr-schema)))
+                      rschema (if (vld/definition? attr-schema) {}
+                                attr-schema)))
                   {} schema)]
     (assoc rschema :db/attrTuples (attr-tuples schema rschema))))
 
@@ -170,7 +171,8 @@
                       (concat txs
                               [(metadata/schema-revision-tx tx-lmdb)
                                (lmdb/kv-tx :put c/meta :last-modified
-                                           (metadata/next-last-modified tx-lmdb) :attr :long)])))]
+                                           (metadata/next-last-modified tx-lmdb)
+                                           :attr :long)])))]
       ;; Bulk loading owns a native writer while retaining its original Store
       ;; handle. Borrow that transaction without closing the owner's writer.
       (if @(lmdb/write-txn lmdb)
@@ -186,11 +188,12 @@
   "Detach schema and revision from a single native read or write transaction."
   [lmdb]
   (let [writing? (lmdb/writing? lmdb)
-        rtx (if writing? @(lmdb/write-txn lmdb) (i/get-rtx lmdb))]
+        rtx      (if writing? @(lmdb/write-txn lmdb) (i/get-rtx lmdb))]
     (try
-      (let [schema (into {} (custom/metadata-range-at lmdb rtx c/schema [:all] :attr))
-            dbi (i/get-dbi lmdb c/meta false)
-            _ (lmdb/put-key rtx :schema-revision :attr)
+      (let [schema   (into {} (custom/metadata-range-at lmdb rtx c/schema [:all]
+                                                        :attr))
+            dbi      (i/get-dbi lmdb c/meta false)
+            _        (lmdb/put-key rtx :schema-revision :attr)
             revision (if-let [buffer (lmdb/get-kv dbi rtx)]
                        (b/read-buffer buffer :long) 0)]
         {:schema schema :revision revision})
@@ -214,7 +217,8 @@
                    [attr props]
                    (if-let [old-props (old attr)]
                      [attr (assoc props :db/aid (old-props :db/aid))]
-                     (let [res [attr (assoc props :db/aid (+ init-aid ^long @i))]]
+                     (let [res [attr (assoc props :db/aid
+                                            (+ init-aid ^long @i))]]
                        (vswap! i u/long-inc)
                        res)))))
           schema)))
@@ -223,7 +227,8 @@
   [old schema]
   (into {}
         (map (fn [[attr props]]
-               [attr (if-let [old-props (when-not (vld/definition? props) (old attr))]
+               [attr (if-let [old-props (when-not (vld/definition? props)
+                                          (old attr))]
                        (assoc props :db/aid (old-props :db/aid))
                        props)]))
         schema))
@@ -249,9 +254,9 @@
       (seq missing)
       (transact-schema lmdb (update-schema now missing))))
   (when schema
-    (let [old-schema   (load-schema lmdb)
-          schema       (prepare-schema-update old-schema schema)
-          full-schema  (merge old-schema schema)]
+    (let [old-schema  (load-schema lmdb)
+          schema      (prepare-schema-update old-schema schema)
+          full-schema (merge old-schema schema)]
       (vld/validate-schema full-schema)
       (doseq [[attr props] schema]
         (vld/validate-noindex-change lmdb attr (old-schema attr) props))
@@ -283,7 +288,8 @@
              {:error :schema/validation
               :value rename-map}))
   (doseq [[old new] rename-map]
-    (when-not (and (keyword? old) (keyword? new))
+    (when-not (and (keyword? old)
+                   (keyword? new))
       (raise "Schema rename attributes must be keywords"
                {:error     :schema/validation
                 :attribute old
@@ -314,7 +320,8 @@
             new?       (contains? current-schema new)
             patch-old? (contains? schema-update old)]
         (cond
-          (and old? new?)
+          (and old?
+               new?)
           (raise "Cannot rename attribute: target already exists"
                    {:error     :schema/rename-conflict
                     :attribute old

@@ -120,8 +120,10 @@
                     (into (sorted-set)
                           (filter #(and (some? %) (< (long %) (count input))))
                           (concat live (step-inputs step)))
-                    candidate? (and (= :_ref (:type step)) (= type :link)
-                                    (nil? (:fidx step)) (symbol? (:var step))
+                    candidate? (and (= :_ref (:type step))
+                                    (= type :link)
+                                    (nil? (:fidx step))
+                                    (symbol? (:var step))
                                     (>= (long (or (sizes site) 0)) 10000)
                                     (< (count live) (count input)))
                     indices    (when candidate? (vec live))
@@ -159,7 +161,8 @@
                                   store attr rows index)
                 after           (storage/long-key-fanout-summary
                                   store attr compact projected-index)]
-            (when (and before after)
+            (when (and before
+                       after)
               (let [postings (- (long (:sum before)) (long (:sum after)))
                     saved    (+ (long (est/estimate-link-cost
                                         (- n d) postings))
@@ -178,7 +181,8 @@
 (defn- root-sample
   [database init limit]
   (if-let [^List rows (or (:result init) (:sample init))]
-    (let [n (.size rows) k (min (long limit) n)]
+    (let [n (.size rows)
+          k (min (long limit) n)]
       (when (pos? k)
         [(mapv #(.get rows (int %))
                (u/reservoir-sampling n k))
@@ -187,11 +191,13 @@
 
 (defn- measurements
   [database steps sites limit]
-  (let [schema (db/-schema database) end (apply max (keys sites))]
+  (let [schema (db/-schema database)
+        end    (apply max (keys sites))]
     (loop [i      0
            cohort (root-sample database (first steps) limit)
            out    {}]
-      (if (and cohort (seq (first cohort)))
+      (if (and cohort
+               (seq (first cohort)))
         (let [step (steps (inc i))
               work (when-let [site (sites i)]
                      (price
@@ -279,9 +285,12 @@
         (p/->ProjectDistinctStep (:out input) [::distinct (:out input)]
                                  (:cols input) (layout (:cols input))
                                  variables)]
-    (loop [stages stages start 0 out []]
+    (loop [stages stages
+           start  0
+           out    []]
       (if-let [stage (first stages)]
-        (let [old (:steps stage) end (+ start (count old))
+        (let [old (:steps stage)
+              end (+ start (count old))
               new (cond
                     (<= end site)  old
                     (> start site) (mapv remap old)
@@ -295,7 +304,8 @@
 (defn plan
   [{:keys [parsed-q] :as context}]
   (or
-    (when (and *enabled?* (eligible-query? parsed-q))
+    (when (and *enabled?*
+               (eligible-query? parsed-q))
       (let [stages   (get-in context [:plan '$ 0])
             steps    (vec (mapcat :steps stages))
             database (get-in context [:sources '$])]

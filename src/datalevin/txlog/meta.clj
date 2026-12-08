@@ -39,7 +39,8 @@
 (defn- newer-slot
   [slot-a slot-b]
   (cond
-    (and slot-a slot-b)
+    (and slot-a
+         slot-b)
     (if (>= ^long (:revision slot-a) ^long (:revision slot-b))
       slot-a
       slot-b)
@@ -75,8 +76,8 @@
                                      (.toPath f)
                                      (into-array StandardOpenOption
                                                  [StandardOpenOption/READ]))]
-          (let [slot-a (read-meta-slot-at ch 0)
-                slot-b (read-meta-slot-at ch codec/meta-slot-size)
+          (let [slot-a  (read-meta-slot-at ch 0)
+                slot-b  (read-meta-slot-at ch codec/meta-slot-size)
                 current (newer-slot slot-a slot-b)]
             (when (or slot-a slot-b)
               {:slot-a slot-a
@@ -88,19 +89,20 @@
    (write-meta-file! path meta {}))
   ([^String path meta {:keys [sync-mode]
                        :or {sync-mode :fdatasync}}]
-   (let [revision (long
-                   (if-some [rev (:revision meta)]
-                     rev
-                     (let [existing (read-meta-file path)
-                           prev-revision
-                           (long (or (get-in existing [:current :revision]) -1))]
-                       (inc prev-revision))))
-         slot-index (int (bit-and revision 0x1))
+   (let [revision    (long
+                      (if-some [rev (:revision meta)]
+                        rev
+                        (let [existing (read-meta-file path)
+                              prev-revision
+                              (long (or (get-in existing [:current :revision])
+                                        -1))]
+                          (inc prev-revision))))
+         slot-index  (int (bit-and revision 0x1))
          slot-offset (long (* slot-index codec/meta-slot-size))
-         payload (assoc meta :revision revision)
-         slot-bytes (codec/encode-meta-slot payload)
-         f (io/file path)
-         created? (not (.exists f))]
+         payload     (assoc meta :revision revision)
+         slot-bytes  (codec/encode-meta-slot payload)
+         f           (io/file path)
+         created?    (not (.exists f))]
      (when-let [^File parent (.getParentFile f)]
        (u/create-dirs (.getPath parent)))
      (with-open [^FileChannel ch (FileChannel/open
@@ -118,11 +120,11 @@
 
 (defn- base-meta-state
   [state]
-  (let [sync-manager (:sync-manager state)
-        last-applied-v (:meta-last-applied-lsn state)
-        segment-id-v (:segment-id state)
+  (let [sync-manager     (:sync-manager state)
+        last-applied-v   (:meta-last-applied-lsn state)
+        segment-id-v     (:segment-id state)
         segment-offset-v (:segment-offset state)
-        next-lsn-v (:next-lsn state)]
+        next-lsn-v       (:next-lsn state)]
     {:revision (long (or (some-> (:meta-revision state) deref) -1))
      :last-committed-lsn (max 0 (dec (long (or (some-> next-lsn-v deref) 1))))
      :last-durable-lsn
@@ -142,7 +144,8 @@
   [state f]
   (locking (or (:append-lock state) state)
     (let [next-state (next-meta-state (base-meta-state state) f)
-          written (write-meta-file! (:meta-path state) next-state {:sync-mode :none})]
+          written    (write-meta-file! (:meta-path state) next-state
+                                       {:sync-mode :none})]
       (when-let [revision (:meta-revision state)]
         (vreset! revision (long (:revision written))))
       (when-let [applied (:meta-last-applied-lsn state)]
@@ -156,12 +159,12 @@
    (fn [current]
      (let [committed-lsn (max (long (or (:last-committed-lsn current) 0))
                               (long lsn))
-           durable-lsn (max (long (or (:last-durable-lsn current) 0))
-                            (long (or (some-> state
-                                              :sync-manager
-                                              :last-durable-lsn
-                                              deref)
-                                      0)))]
+           durable-lsn   (max (long (or (:last-durable-lsn current) 0))
+                              (long (or (some-> state
+                                                :sync-manager
+                                                :last-durable-lsn
+                                                deref)
+                                        0)))]
        (assoc current
               :last-committed-lsn committed-lsn
               :last-durable-lsn (min committed-lsn durable-lsn)
@@ -186,15 +189,16 @@
   (update-meta!
    state
    (fn [current]
-     (let [segment-id (long segment-id)
+     (let [segment-id         (long segment-id)
            current-segment-id (long (or (:segment-id current) segment-id))
-           current-segment-offset (long (or (:segment-offset current) 0))
-           commit-end-offset (long (commit-segment-end-offset record))
-           segment-offset (if (= current-segment-id segment-id)
-                            (if (> current-segment-offset commit-end-offset)
-                              current-segment-offset
-                              commit-end-offset)
-                            commit-end-offset)]
+           current-segment-offset
+           (long (or (:segment-offset current) 0))
+           commit-end-offset  (long (commit-segment-end-offset record))
+           segment-offset     (if (= current-segment-id segment-id)
+                                (if (> current-segment-offset commit-end-offset)
+                                  current-segment-offset
+                                  commit-end-offset)
+                                commit-end-offset)]
        (cond-> (assoc current
                       :last-committed-lsn
                       (max (long (or (:last-committed-lsn current) 0))
@@ -225,7 +229,8 @@
 
 (defn try-with-maintenance-lock
   [state f]
-  (when-let [lock-state (seg/try-acquire-file-lock! (:maintenance-lock-path state))]
+  (when-let [lock-state (seg/try-acquire-file-lock!
+                          (:maintenance-lock-path state))]
     (try
       (f)
       (finally

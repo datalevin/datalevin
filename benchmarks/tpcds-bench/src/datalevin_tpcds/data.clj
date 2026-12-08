@@ -1,13 +1,16 @@
 (ns datalevin-tpcds.data
-  (:require [clojure.edn :as edn]
-            [clojure.java.io :as io]
-            [clojure.string :as str])
-  (:import [java.io BufferedReader]
-           [java.time LocalDate]
-           [java.util.regex Pattern]
-           [net.sf.jsqlparser.parser CCJSqlParserUtil]
-           [net.sf.jsqlparser.statement.create.table ColDataType ColumnDefinition
-            CreateTable]))
+  (:require
+   [clojure.edn :as edn]
+   [clojure.java.io :as io]
+   [clojure.string :as str])
+  (:import
+   [java.io BufferedReader]
+   [java.time LocalDate]
+   [java.util.regex Pattern]
+   [net.sf.jsqlparser.parser CCJSqlParserUtil]
+   [net.sf.jsqlparser.statement.create.table ColDataType
+    ColumnDefinition
+    CreateTable]))
 
 (defn epoch-day [^String date]
   (.toEpochDay (LocalDate/parse date)))
@@ -41,34 +44,55 @@
         (for [[table columns]
               {"call_center" ["cr_call_center_sk" "cs_call_center_sk"]
                "catalog_page" ["cr_catalog_page_sk" "cs_catalog_page_sk"]
-               "customer" ["cr_refunded_customer_sk" "cr_returning_customer_sk" "cs_bill_customer_sk" "cs_ship_customer_sk"
-                "sr_customer_sk" "ss_customer_sk" "wp_customer_sk" "wr_refunded_customer_sk"
-                "wr_returning_customer_sk" "ws_bill_customer_sk" "ws_ship_customer_sk"]
-               "customer_address" ["c_current_addr_sk" "cr_refunded_addr_sk" "cr_returning_addr_sk" "cs_bill_addr_sk"
-                "cs_ship_addr_sk" "sr_addr_sk" "ss_addr_sk" "wr_refunded_addr_sk"
+               "customer" ["cr_refunded_customer_sk" "cr_returning_customer_sk"
+                           "cs_bill_customer_sk" "cs_ship_customer_sk"
+                "sr_customer_sk" "ss_customer_sk" "wp_customer_sk"
+                           "wr_refunded_customer_sk"
+                "wr_returning_customer_sk" "ws_bill_customer_sk"
+                           "ws_ship_customer_sk"]
+               "customer_address" ["c_current_addr_sk" "cr_refunded_addr_sk"
+                                   "cr_returning_addr_sk" "cs_bill_addr_sk"
+                "cs_ship_addr_sk" "sr_addr_sk" "ss_addr_sk"
+                                   "wr_refunded_addr_sk"
                 "wr_returning_addr_sk" "ws_bill_addr_sk" "ws_ship_addr_sk"]
-               "customer_demographics" ["c_current_cdemo_sk" "cr_refunded_cdemo_sk" "cr_returning_cdemo_sk" "cs_bill_cdemo_sk"
-                "cs_ship_cdemo_sk" "sr_cdemo_sk" "ss_cdemo_sk" "wr_refunded_cdemo_sk"
+               "customer_demographics" ["c_current_cdemo_sk"
+                                        "cr_refunded_cdemo_sk"
+                                        "cr_returning_cdemo_sk"
+                                        "cs_bill_cdemo_sk"
+                "cs_ship_cdemo_sk" "sr_cdemo_sk" "ss_cdemo_sk"
+                                        "wr_refunded_cdemo_sk"
                 "wr_returning_cdemo_sk" "ws_bill_cdemo_sk" "ws_ship_cdemo_sk"]
-               "date_dim" ["c_first_sales_date_sk" "c_first_shipto_date_sk" "c_last_review_date_sk" "cc_closed_date_sk"
-                "cc_open_date_sk" "cp_end_date_sk" "cp_start_date_sk" "cr_returned_date_sk"
-                "cs_ship_date_sk" "cs_sold_date_sk" "inv_date_sk" "p_end_date_sk"
-                "p_start_date_sk" "s_closed_date_sk" "sr_returned_date_sk" "ss_sold_date_sk"
-                "web_close_date_sk" "web_open_date_sk" "wp_access_date_sk" "wp_creation_date_sk"
+               "date_dim" ["c_first_sales_date_sk" "c_first_shipto_date_sk"
+                           "c_last_review_date_sk" "cc_closed_date_sk"
+                "cc_open_date_sk" "cp_end_date_sk" "cp_start_date_sk"
+                           "cr_returned_date_sk"
+                "cs_ship_date_sk" "cs_sold_date_sk" "inv_date_sk"
+                           "p_end_date_sk"
+                "p_start_date_sk" "s_closed_date_sk" "sr_returned_date_sk"
+                           "ss_sold_date_sk"
+                "web_close_date_sk" "web_open_date_sk" "wp_access_date_sk"
+                           "wp_creation_date_sk"
                 "wr_returned_date_sk" "ws_ship_date_sk" "ws_sold_date_sk"]
-               "household_demographics" ["c_current_hdemo_sk" "cr_refunded_hdemo_sk" "cr_returning_hdemo_sk" "cs_bill_hdemo_sk"
-                "cs_ship_hdemo_sk" "sr_hdemo_sk" "ss_hdemo_sk" "wr_refunded_hdemo_sk"
+               "household_demographics" ["c_current_hdemo_sk"
+                                         "cr_refunded_hdemo_sk"
+                                         "cr_returning_hdemo_sk"
+                                         "cs_bill_hdemo_sk"
+                "cs_ship_hdemo_sk" "sr_hdemo_sk" "ss_hdemo_sk"
+                                         "wr_refunded_hdemo_sk"
                 "wr_returning_hdemo_sk" "ws_bill_hdemo_sk" "ws_ship_hdemo_sk"]
                "income_band" ["hd_income_band_sk"]
                "item" ["cr_item_sk" "cs_item_sk" "inv_item_sk" "p_item_sk"
                 "sr_item_sk" "ss_item_sk" "wr_item_sk" "ws_item_sk"]
                "promotion" ["cs_promo_sk" "ss_promo_sk" "ws_promo_sk"]
                "reason" ["cr_reason_sk" "sr_reason_sk" "wr_reason_sk"]
-               "ship_mode" ["cr_ship_mode_sk" "cs_ship_mode_sk" "ws_ship_mode_sk"]
+               "ship_mode" ["cr_ship_mode_sk" "cs_ship_mode_sk"
+                            "ws_ship_mode_sk"]
                "store" ["sr_store_sk" "ss_store_sk"]
-               "time_dim" ["cr_returned_time_sk" "cs_sold_time_sk" "sr_return_time_sk" "ss_sold_time_sk"
+               "time_dim" ["cr_returned_time_sk" "cs_sold_time_sk"
+                           "sr_return_time_sk" "ss_sold_time_sk"
                 "wr_returned_time_sk" "ws_sold_time_sk"]
-               "warehouse" ["cr_warehouse_sk" "cs_warehouse_sk" "inv_warehouse_sk" "ws_warehouse_sk"]
+               "warehouse" ["cr_warehouse_sk" "cs_warehouse_sk"
+                            "inv_warehouse_sk" "ws_warehouse_sk"]
                "web_page" ["wr_web_page_sk" "ws_web_page_sk"]
                "web_site" ["ws_web_site_sk"]}
               column columns]
@@ -85,19 +109,22 @@
     (+ (long base) k)))
 
 (defn sql-key
-  "Decode a dimension reference to the external SQL key, preserving a missing MIN."
+  "Decode a dimension reference to the external SQL key, preserving a missing
+  MIN."
   ^long [^long value ^long base]
   (if (= value Long/MAX_VALUE) value (- (long value) (long base))))
 
 (defn read-workload [data-dir]
-  (let [dir (io/file data-dir)
+  (let [dir      (io/file data-dir)
         manifest (io/file dir "workload.edn")]
     (when-not (.isFile manifest)
       (throw (ex-info "Generate the DSB workload with scripts/generate.sh first"
                       {:data-dir data-dir})))
-    (let [ddl (into []
-                    (remove #(= "dbgen_version" (.getName (.getTable ^CreateTable %))))
-                    (CCJSqlParserUtil/parseStatements (slurp (io/file dir "schema.sql"))))
+    (let [ddl   (into []
+                      (remove #(= "dbgen_version"
+                                  (.getName (.getTable ^CreateTable %))))
+                      (CCJSqlParserUtil/parseStatements
+                        (slurp (io/file dir "schema.sql"))))
           bases (zipmap (sort (map #(.getName (.getTable ^CreateTable %)) ddl))
                         (map #(* key-stride %) (iterate inc 1)))
           tables
@@ -113,9 +140,12 @@
                               :name column
                               :attr (keyword name column)
                               :nullable? (not (some #{"NOT"}
-                                                    (map str/upper-case (.getColumnSpecs col))))
+                                                    (map str/upper-case
+                                                         (.getColumnSpecs
+                                                           col))))
                               :type (case (str/lower-case
-                                           (.getDataType ^ColDataType (.getColDataType col)))
+                                           (.getDataType ^ColDataType
+                                                         (.getColDataType col)))
                                       ("integer" "bigint") :long
                                       ("decimal" "numeric") :double
                                       ("char" "varchar") :string
@@ -140,20 +170,21 @@
 (defn with-rows
   "Read the DSB generator's pipe-delimited rows without retaining the input."
   [workload table f]
-  (let [file (data-file workload table)
-        width (count (get-in workload [:tables table]))
+  (let [file    (data-file workload table)
+        width   (count (get-in workload [:tables table]))
         readers (volatile! [])
-        lines (reify Iterable
-                (iterator [_]
-                  (let [^BufferedReader reader (io/reader file)]
-                    (vswap! readers conj reader)
-                    (.iterator (.lines reader)))))
-        split (map (fn [^String line]
-                     (let [^objects fields (.split delimiter line -1)]
-                       (when-not (= width (alength fields))
-                         (throw (ex-info "Unexpected DSB row width"
-                                         {:table table :expected width :actual (alength fields)})))
-                       fields)))]
+        lines   (reify Iterable
+                  (iterator [_]
+                    (let [^BufferedReader reader (io/reader file)]
+                      (vswap! readers conj reader)
+                      (.iterator (.lines reader)))))
+        split   (map (fn [^String line]
+                       (let [^objects fields (.split delimiter line -1)]
+                         (when-not (= width (alength fields))
+                           (throw (ex-info "Unexpected DSB row width"
+                                           {:table table :expected width
+                                            :actual (alength fields)})))
+                         fields)))]
     (try
       (f (eduction split lines))
       (finally

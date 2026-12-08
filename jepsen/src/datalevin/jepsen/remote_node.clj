@@ -48,8 +48,12 @@
    ["Start a real Datalevin node for Jepsen HA testing."
     ""
     "Examples:"
-    "  script/jepsen/start-remote-node --config jepsen/remote-cluster.example.edn --node n1"
-    "  script/jepsen/start-remote-node --config /etc/dtlv-jepsen/cluster.edn --node n2 --print-edn"
+    (clojure.core/str
+      "  script/jepsen/start-remote-node --config "
+      "jepsen/remote-cluster.example.edn --node n1")
+    (clojure.core/str
+      "  script/jepsen/start-remote-node --config "
+      "/etc/dtlv-jepsen/cluster.edn --node n2 --print-edn")
     ""
     "This starts either a data node or a control-only witness from the shared"
     "cluster config, writes pid/state files under the node root, and keeps the"
@@ -59,7 +63,9 @@
    ["Stop a real Datalevin node started by start-remote-node."
     ""
     "Examples:"
-    "  script/jepsen/stop-remote-node --config jepsen/remote-cluster.example.edn --node n1"
+    (clojure.core/str
+      "  script/jepsen/stop-remote-node --config "
+      "jepsen/remote-cluster.example.edn --node n1")
     ""
     "This reads the pid file under the configured node root and terminates the"
     "launcher process."]})
@@ -130,12 +136,12 @@
   [control-backend f]
   (with-redefs [srv/*start-ha-authority-fn*
                 (fn [db-name' ha-opts]
-                  (let [ha-opts' (assoc-in ha-opts
-                                           [:ha-control-plane :backend]
-                                           control-backend)
-                        local-peer-id (get-in ha-opts'
-                                              [:ha-control-plane
-                                               :local-peer-id])
+                  (let [ha-opts'         (assoc-in ha-opts
+                                                   [:ha-control-plane :backend]
+                                                   control-backend)
+                        local-peer-id    (get-in ha-opts'
+                                                 [:ha-control-plane
+                                                  :local-peer-id])
                         start-authority! ctrl/start-authority!]
                     ;; The partition-aware Raft SPI only needs the local peer
                     ;; identity while the control authority creates its RPC
@@ -178,7 +184,8 @@
   (let [deadline (+ (System/currentTimeMillis) (long timeout-ms))]
     (loop [last-missing nil]
       (let [missing (->> endpoints
-                         (remove #(endpoint-reachable? % endpoint-check-timeout-ms))
+                         (remove #(endpoint-reachable?
+                                   % endpoint-check-timeout-ms))
                          vec)]
         (cond
           (empty? missing)
@@ -213,19 +220,19 @@
         timeout-ms (long timeout-ms)
         deadline   (+ (System/currentTimeMillis) timeout-ms)]
     (loop []
-      (let [remaining-ms      (- deadline (System/currentTimeMillis))
+      (let [remaining-ms       (- deadline (System/currentTimeMillis))
             attempt-timeout-ms (long (max 1 (min timeout-ms remaining-ms)))
-            outcome           (try
-                                {:conn (d/create-conn
-                                        uri
-                                        schema
-                                        (assoc opts
-                                               :client-opts
-                                               (assoc connect-client-opts
-                                                      :time-out
-                                                      attempt-timeout-ms)))}
-                                (catch Throwable e
-                                  {:error e}))]
+            outcome            (try
+                                 {:conn (d/create-conn
+                                         uri
+                                         schema
+                                         (assoc opts
+                                                :client-opts
+                                                (assoc connect-client-opts
+                                                       :time-out
+                                                       attempt-timeout-ms)))}
+                                 (catch Throwable e
+                                   {:error e}))]
         (if-let [conn (:conn outcome)]
           conn
           (let [e (:error outcome)]
@@ -256,7 +263,8 @@
 (defn- merge-runtime-opts
   [base-opts override-opts]
   (cond
-    (and (map? base-opts) (map? override-opts))
+    (and (map? base-opts)
+         (map? override-opts))
     (merge base-opts override-opts)
 
     (map? override-opts)
@@ -394,7 +402,8 @@
                                                           node
                                                           workload
                                                           (:data-nodes topology)
-                                                          (:control-nodes topology))
+                                                          (:control-nodes
+                                                            topology))
                                             [:db-identity
                                              :ha-mode
                                              :ha-members
@@ -443,28 +452,28 @@
 
 (defn- start-data-node!
   [{:keys [config node topology workload join-timeout-ms verbose? print-edn?]}]
-  (let [base-runtime-fn    (var-get #'srv/*server-runtime-opts-fn*)
-        runtime-opts-fn    (runtime-opts-wrapper
-                            base-runtime-fn
-                            (:datalevin/server-runtime-opts-fn workload))
-        server             (atom nil)
-        conn               (atom nil)
-        stopped?           (atom false)
-        keep-state-file?   (atom false)
-        stop!              (fn []
-                             (when (compare-and-set! stopped? false true)
-                               (local/unregister-remote-node-runtime!
-                                (:db-identity config)
-                                (:node-id node))
-                               (unregister-control-peers! config)
-                               (safe-close-conn! @conn)
-                               (safe-stop-server! @server)
-                               (alter-var-root #'srv/*server-runtime-opts-fn*
-                                               (constantly base-runtime-fn))
-                               (delete-if-exists! (pid-file node))
-                               (when-not @keep-state-file?
-                                 (delete-if-exists! (state-file node)))))
-        shutdown-hook      (Thread. ^Runnable stop!)]
+  (let [base-runtime-fn  (var-get #'srv/*server-runtime-opts-fn*)
+        runtime-opts-fn  (runtime-opts-wrapper
+                          base-runtime-fn
+                          (:datalevin/server-runtime-opts-fn workload))
+        server           (atom nil)
+        conn             (atom nil)
+        stopped?         (atom false)
+        keep-state-file? (atom false)
+        stop!            (fn []
+                           (when (compare-and-set! stopped? false true)
+                             (local/unregister-remote-node-runtime!
+                              (:db-identity config)
+                              (:node-id node))
+                             (unregister-control-peers! config)
+                             (safe-close-conn! @conn)
+                             (safe-stop-server! @server)
+                             (alter-var-root #'srv/*server-runtime-opts-fn*
+                                             (constantly base-runtime-fn))
+                             (delete-if-exists! (pid-file node))
+                             (when-not @keep-state-file?
+                               (delete-if-exists! (state-file node)))))
+        shutdown-hook    (Thread. ^Runnable stop!)]
     (local/register-remote-node-runtime! config topology node)
     (register-control-peers! config topology)
     (write-pid-file! node)
@@ -528,20 +537,20 @@
 
 (defn- start-control-only-node!
   [{:keys [config node topology workload print-edn?]}]
-  (let [authority      (atom nil)
-        stopped?       (atom false)
-        base-opts      (base-ha-opts config
-                                     (:data-nodes topology)
-                                     (:control-nodes topology))
+  (let [authority        (atom nil)
+        stopped?         (atom false)
+        base-opts        (base-ha-opts config
+                                       (:data-nodes topology)
+                                       (:control-nodes topology))
         keep-state-file? (atom false)
-        stop!          (fn []
-                         (when (compare-and-set! stopped? false true)
-                           (unregister-control-peers! config)
-                           (safe-stop-authority! @authority)
-                           (delete-if-exists! (pid-file node))
-                           (when-not @keep-state-file?
-                             (delete-if-exists! (state-file node)))))
-        shutdown-hook  (Thread. ^Runnable stop!)]
+        stop!            (fn []
+                           (when (compare-and-set! stopped? false true)
+                             (unregister-control-peers! config)
+                             (safe-stop-authority! @authority)
+                             (delete-if-exists! (pid-file node))
+                             (when-not @keep-state-file?
+                               (delete-if-exists! (state-file node)))))
+        shutdown-hook    (Thread. ^Runnable stop!)]
     (register-control-peers! config topology)
     (write-pid-file! node)
     (write-state-file! node
@@ -589,46 +598,51 @@
 
 (defn- start-node!
   [config node-name join-timeout-ms verbose? print-edn?]
-  (let [config        (validate-config! config)
-        workload      (config-workload config)
-        topology      (workload-topology config workload)
-        node          (or (get (:node-by-name topology) node-name)
-                          (u/raise "Unknown remote Jepsen node"
-                                   {:node node-name
-                                    :available (sort (keys (:node-by-name topology)))}))
-        data-node?    (contains? (set (map :logical-node (:data-nodes topology)))
-                                 node-name)
-        launch-opts   {:config config
-                       :node node
-                       :topology topology
-                       :workload workload
-                       :join-timeout-ms join-timeout-ms
-                       :verbose? verbose?
-                       :print-edn? print-edn?}]
+  (let [config      (validate-config! config)
+        workload    (config-workload config)
+        topology    (workload-topology config workload)
+        node        (or (get (:node-by-name topology) node-name)
+                        (u/raise "Unknown remote Jepsen node"
+                                 {:node node-name
+                                  :available
+                                    (sort (keys (:node-by-name topology)))}))
+        data-node?  (contains?
+                      (set (map :logical-node (:data-nodes topology)))
+                      node-name)
+        launch-opts {:config config
+                     :node node
+                     :topology topology
+                     :workload workload
+                     :join-timeout-ms join-timeout-ms
+                     :verbose? verbose?
+                     :print-edn? print-edn?}]
     (if data-node?
       (start-data-node! launch-opts)
       (start-control-only-node! launch-opts))))
 
 (defn- stop-node!
   [config node-name]
-  (let [config       (validate-config! config)
-        workload     (config-workload config)
-        topology     (workload-topology config workload)
-        node         (or (get (:node-by-name topology) node-name)
-                         (u/raise "Unknown remote Jepsen node"
-                                  {:node node-name
-                                   :available (sort (keys (:node-by-name topology)))}))
-        pid-path     (pid-file node)
-        pid          (when (Files/exists (Paths/get pid-path (make-array String 0))
-                                         (make-array java.nio.file.LinkOption 0))
-                       (some-> pid-path slurp str/trim parse-long))
-        result       (if pid
-                       (stop-process! pid)
-                       :missing)
+  (let [config        (validate-config! config)
+        workload      (config-workload config)
+        topology      (workload-topology config workload)
+        node          (or (get (:node-by-name topology) node-name)
+                          (u/raise "Unknown remote Jepsen node"
+                                   {:node node-name
+                                    :available
+                                      (sort (keys (:node-by-name topology)))}))
+        pid-path      (pid-file node)
+        pid           (when
+                        (Files/exists (Paths/get pid-path (make-array String 0))
+                                      (make-array java.nio.file.LinkOption 0))
+                        (some-> pid-path slurp str/trim parse-long))
+        result        (if pid
+                        (stop-process! pid)
+                        :missing)
         failed-state? (= :failed (:status (read-state-file* node)))]
     (when (#{:stopped :forced :missing} result)
       (delete-if-exists! pid-path)
-      (when-not (and (= :missing result) failed-state?)
+      (when-not (and (= :missing result)
+                     failed-state?)
         (delete-if-exists! (state-file node))))
     (println
      (pr-str {:node node-name
@@ -637,13 +651,13 @@
 
 (defn -main
   [& args]
-  (let [[command & rest-args] (if (seq args) args ["start"])
-        command               (if (#{"start" "stop"} command)
-                                command
-                                "start")
-        args'                 (if (#{"start" "stop"} (first args))
-                                rest-args
-                                args)
+  (let [[command & rest-args]            (if (seq args) args ["start"])
+        command                          (if (#{"start" "stop"} command)
+                                           command
+                                           "start")
+        args'                            (if (#{"start" "stop"} (first args))
+                                           rest-args
+                                           args)
         {:keys [options errors summary]} (parse-opts args' common-cli-opts)]
     (cond
       (:help options)

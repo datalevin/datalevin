@@ -71,7 +71,8 @@
                       "episode_of_id" "season_nr" "episode_nr"}})
 
 (defn set-param!
-  "Set a PreparedStatement parameter, using setNull for empty strings on int columns."
+  "Set a PreparedStatement parameter, using setNull for empty strings on int
+  columns."
   [^PreparedStatement ps idx value int-col?]
   (if int-col?
     (if (s/blank? value)
@@ -87,7 +88,8 @@
   (let [cols     (get table-columns table-name)
         ncols    (count cols)
         icols    (get int-columns table-name #{})
-        placeholders (s/join "," (repeat ncols "?"))
+        placeholders
+        (s/join "," (repeat ncols "?"))
         sql      (str "INSERT INTO " table-name " VALUES (" placeholders ")")
         csv-file (io/file (str "data/" table-name ".csv"))]
     (when (.exists csv-file)
@@ -129,7 +131,8 @@
         (load-csv! conn table))
       (.commit conn)
       (.setAutoCommit conn true)
-      (println (format "Load time: %.3f s" (/ (- (System/nanoTime) start) 1e9))))
+      (println (format "Load time: %.3f s" (/ (- (System/nanoTime) start)
+                                              1e9))))
     ;; Create indexes
     (println "Creating indexes...")
     (let [start (System/nanoTime)
@@ -139,14 +142,16 @@
           (when (seq line)
             (.executeUpdate stmt line))))
       (.close stmt)
-      (println (format "Index time: %.3f s" (/ (- (System/nanoTime) start) 1e9))))
+      (println (format "Index time: %.3f s" (/ (- (System/nanoTime) start)
+                                               1e9))))
     ;; Analyze
     (println "Running ANALYZE...")
     (let [start (System/nanoTime)
           stmt  (.createStatement conn)]
       (.executeUpdate stmt "ANALYZE")
       (.close stmt)
-      (println (format "Analyze time: %.3f s" (/ (- (System/nanoTime) start) 1e9)))))
+      (println (format "Analyze time: %.3f s" (/ (- (System/nanoTime) start)
+                                                 1e9)))))
   (println "Done. SQLite database created at" db-path))
 
 (defn- query-files

@@ -133,7 +133,8 @@
    (let [ssl (sparse-arraylist)]
      (loop [ks (seq ks)
             vs (seq vs)]
-       (when (and ks vs)
+       (when (and ks
+                  vs)
          (set ssl (first ks) (first vs))
          (recur (next ks) (next vs))))
      ssl)) )

@@ -95,7 +95,8 @@
     (catch Throwable e
       (log/debug e "Unable to close replica source store")))
   (try
-    (when (and client (not (cl/disconnected? client)))
+    (when (and client
+               (not (cl/disconnected? client)))
       (cl/disconnect client))
     (catch Throwable e
       (log/debug e "Unable to disconnect replica source client"))))
@@ -126,14 +127,15 @@
 
 (defn bootstrap-applied-lsn
   [copy-meta]
-  (let [candidate (some-> (or (:payload-last-applied-lsn copy-meta)
-                              (:txlog-last-applied-lsn copy-meta)
-                              (:snapshot-last-applied-lsn copy-meta)
-                              (:last-applied-lsn copy-meta))
-                          long)
+  (let [candidate      (some-> (or (:payload-last-applied-lsn copy-meta)
+                                   (:txlog-last-applied-lsn copy-meta)
+                                   (:snapshot-last-applied-lsn copy-meta)
+                                   (:last-applied-lsn copy-meta))
+                               long)
         source-durable (some-> (:source-durable-lsn copy-meta) long)]
     (cond
-      (and candidate source-durable)
+      (and candidate
+           source-durable)
       (if (< (long candidate) (long source-durable)) candidate source-durable)
 
       candidate candidate
@@ -142,7 +144,8 @@
 
 (defn fetch-records
   [{^KVStore store :store} from-lsn upto-lsn]
-  (vec (r/fetch-tx-log-rows (.-client store) (.-db-name store) from-lsn upto-lsn)))
+  (vec (r/fetch-tx-log-rows (.-client store) (.-db-name store) from-lsn
+                            upto-lsn)))
 
 (defn validate-contiguous-records!
   [records from-lsn upto-lsn]
@@ -183,7 +186,8 @@
                                                    source-durable-lsn))
                     copy-meta            (i/copy (:store source) stage false)]
                 (when-not (local-data-exists? stage)
-                  (raise "Replica bootstrap copy did not produce an LMDB data file"
+                  (raise
+                    "Replica bootstrap copy did not produce an LMDB data file"
                            {:db-name db-name
                             :stage stage
                             :copy-meta copy-meta}))

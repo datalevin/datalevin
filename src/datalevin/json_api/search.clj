@@ -109,7 +109,7 @@
 
 (defn- handle-new-vector-index
   [args {:keys [session]}]
-  (let [kv (handles/resolve-typed-handle session (get args "kv") :kv)
+  (let [kv   (handles/resolve-typed-handle session (get args "kv") :kv)
         opts (request/require-map (get args "opts"))]
     (handles/register! session "vec" :vec (d/new-vector-index kv opts))))
 

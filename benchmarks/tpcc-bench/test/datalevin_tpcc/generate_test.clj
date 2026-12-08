@@ -66,7 +66,7 @@
   (testing "each generated row matches its table spec width"
     (let [rows (g/population-rows 42 1)]
       (doseq [table c/table-order]
-        (let [n (count (:columns (c/table-specs table)))
+        (let [n   (count (:columns (c/table-specs table)))
               row (first (get rows table))]
           (is (= n (count row)) (str table " width")))))))
 

@@ -126,14 +126,16 @@
       binding-map))
   (wire-bindings [_ mode current]
     ;; Server threads keep only *context* bound across requests. Wire mode and
-    ;; Java serialization policy apply to the codec, never to handler/storage work.
+    ;; Java serialization policy apply to the codec, never to handler/storage
+    ;; work.
     (case mode
       :freeze
       (do
         (when (or (nil? freeze-binding-map)
                   (not (identical? current
-                                   (get freeze-binding-map
-                                        #'nippy/*freeze-serializable-allowlist*))))
+                                   (get
+                                     freeze-binding-map
+                                     #'nippy/*freeze-serializable-allowlist*))))
           (set! freeze-binding-map
                 (cached-bindings
                   {#'nv/*wire-native-value* true
@@ -143,8 +145,9 @@
       (do
         (when (or (nil? thaw-binding-map)
                   (not (identical? current
-                                   (get thaw-binding-map
-                                        #'nippy/*thaw-serializable-allowlist*))))
+                                   (get
+                                     thaw-binding-map
+                                     #'nippy/*thaw-serializable-allowlist*))))
           (set! thaw-binding-map
                 (cached-bindings
                   {#'nv/*wire-native-value* true

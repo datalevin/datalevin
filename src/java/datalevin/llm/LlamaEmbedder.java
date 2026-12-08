@@ -86,14 +86,7 @@ public final class LlamaEmbedder implements AutoCloseable {
     }
 
     private static int nextBufferSize(int currentSize, int requiredSize) {
-        if (requiredSize < 0) {
-            throw new IllegalArgumentException("requiredSize must be non-negative");
-        }
-        if (currentSize >= Integer.MAX_VALUE) {
-            return Integer.MAX_VALUE;
-        }
-        int doubled = currentSize > (Integer.MAX_VALUE / 2) ? Integer.MAX_VALUE : currentSize * 2;
-        return Math.max(requiredSize, doubled);
+        return (int) Math.min(Integer.MAX_VALUE, Math.max(requiredSize, 2L * currentSize));
     }
 
     private static int initialDetokenizeBufferSize(int tokenCount) {

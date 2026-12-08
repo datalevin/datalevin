@@ -85,7 +85,8 @@
                       (map canonical-value)
                       (sort-by pr-str)
                       vec)
-    (and value (.isArray (class value)))
+    (and value
+         (.isArray (class value)))
     (mapv canonical-value (seq value))
     (sequential? value) (mapv canonical-value value)
     :else value))
@@ -132,30 +133,33 @@
 
 (defn prepare-parameter-source
   [parameter-path selected-query-defs sample-suite]
-  (let [selected-keys (mapv #(parameters/query-key (:name %))
-                            selected-query-defs)
-        sample-origin (fn [_]
-                        {:kind :bundled-sf1-sample})
-        source (if parameter-path
-                 (parameters/load-source parameter-path)
-                 {:kind :bundled-sf1-sample
-                  :parameters sample-suite
-                  :origins (into {}
-                                 (map (juxt identity sample-origin))
-                                 (keys sample-suite))})
+  (let [selected-keys
+        (mapv #(parameters/query-key (:name %))
+              selected-query-defs)
+        sample-origin
+        (fn [_]
+          {:kind :bundled-sf1-sample})
+        source  (if parameter-path
+                  (parameters/load-source parameter-path)
+                  {:kind :bundled-sf1-sample
+                   :parameters sample-suite
+                   :origins (into {}
+                                  (map (juxt identity sample-origin))
+                                  (keys sample-suite))})
         ;; Datagen v1 substitution files cover IC1-IC14. Short reads in the
         ;; official workload are dependent operations, so this latency harness
-        ;; retains its bundled IS parameters unless a complete EDN suite is used.
-        source (if (= :official-directory (:kind source))
-                 (let [short-keys (filter short-query-key? selected-keys)]
-                   (-> source
-                       (update :parameters merge
-                               (select-keys sample-suite short-keys))
-                       (update :origins merge
-                               (into {}
-                                     (map (juxt identity sample-origin))
-                                     short-keys))))
-                 source)
+        ;; retains its bundled IS parameters unless a complete EDN suite is
+        ;; used.
+        source  (if (= :official-directory (:kind source))
+                  (let [short-keys (filter short-query-key? selected-keys)]
+                    (-> source
+                        (update :parameters merge
+                                (select-keys sample-suite short-keys))
+                        (update :origins merge
+                                (into {}
+                                      (map (juxt identity sample-origin))
+                                      short-keys))))
+                  source)
         missing (remove #(seq (get-in source [:parameters %])) selected-keys)]
     (when (seq missing)
       (throw (ex-info
@@ -202,17 +206,17 @@
     (->> selected-query-defs
          (mapcat
            (fn [query-def]
-             (let [query-key   (parameters/query-key (:name query-def))
-                   rows        (get-in source [:parameters query-key])
-                   query-seed  (+ (long seed)
-                                  (* 1000003
-                                     (inc (long (get ordinals
-                                                     (:name query-def))))))
-                   selected    (deterministic-selection rows parameter-count
-                                                        query-seed)
-                   origin      (get-in source [:origins query-key])
-                   oracle?     (and (sf1? scale-factor)
-                                    (= :bundled-sf1-sample (:kind origin)))]
+             (let [query-key  (parameters/query-key (:name query-def))
+                   rows       (get-in source [:parameters query-key])
+                   query-seed (+ (long seed)
+                                 (* 1000003
+                                    (inc (long (get ordinals
+                                                    (:name query-def))))))
+                   selected   (deterministic-selection rows parameter-count
+                                                       query-seed)
+                   origin     (get-in source [:origins query-key])
+                   oracle?    (and (sf1? scale-factor)
+                                   (= :bundled-sf1-sample (:kind origin)))]
                (map-indexed
                  (fn [selection-index {:keys [source-index params]}]
                    {:query-def query-def
@@ -228,15 +232,15 @@
 
 (defn schedule-artifact
   [source schedule]
-  (let [public-entry (fn [{:keys [query-key selection-index source-index
-                                  params origin expected-count]}]
-                       (cond-> {:query query-key
-                                :selection-index selection-index
-                                :source-index source-index
-                                :parameters params
-                                :origin origin}
-                         (some? expected-count)
-                         (assoc :expected-count expected-count)))
+  (let [public-entry    (fn [{:keys [query-key selection-index source-index
+                                     params origin expected-count]}]
+                          (cond-> {:query query-key
+                                   :selection-index selection-index
+                                   :source-index source-index
+                                   :parameters params
+                                   :origin origin}
+                            (some? expected-count)
+                            (assoc :expected-count expected-count)))
         public-schedule (mapv public-entry schedule)]
     {:source (cond-> {:kind (:kind source)
                      :available-counts (:available-counts source)
@@ -319,9 +323,9 @@
                      :iteration iteration
                      :error (:error execution)})
     (let [{:keys [result observed]} execution
-          expected-count (get-in state [:entry :expected-count])
-          expected-digest (get-in state [:baseline :result-sha256])
-          state' (remember-execution state result observed)]
+          expected-count            (get-in state [:entry :expected-count])
+          expected-digest           (get-in state [:baseline :result-sha256])
+          state'                    (remember-execution state result observed)]
       (cond
         (and verify?
              (some? expected-count)
@@ -352,7 +356,8 @@
           (= phase :measurement)
           (update :observations conj observed)
 
-          (and verify? expected-digest)
+          (and verify?
+               expected-digest)
           (update :verified-comparisons inc))))))
 
 (defn- execute-round
@@ -380,7 +385,7 @@
 (defn- execute-rounds
   [states phase n run-entry opts]
   (loop [iteration 0
-         current states]
+         current   states]
     (if (= iteration n)
       current
       (recur (inc iteration)
@@ -455,8 +460,8 @@
    The first successful execution establishes the correctness baseline. With
    the default zero in-process warmups, this is the measured execution itself."
   [schedule run-entry {:keys [warmup iterations verify?] :as opts}]
-  (let [states (mapv initial-state schedule)
-        warmed (execute-rounds states :warmup warmup run-entry opts)
+  (let [states   (mapv initial-state schedule)
+        warmed   (execute-rounds states :warmup warmup run-entry opts)
         measured (execute-rounds warmed :measurement iterations run-entry opts)]
     (mapv (fn [{:keys [status] :as state}]
             (if (= :failed status)
@@ -546,20 +551,20 @@
                  "Result Count,Result SHA-256,Status,Error\n"))
     (doseq [result results]
       (let [latency (:latency-ms result)
-            row [(:name result)
-                 (:selection-index result)
-                 (:source-index result)
-                 (count (:samples-ms result))
-                 (fixed (:min latency))
-                 (fixed (:median latency))
-                 (fixed (:p95 latency))
-                 (fixed (:p99 latency))
-                 (fixed (:max latency))
-                 (fixed (:mean latency))
-                 (:result-count result)
-                 (:result-sha256 result)
-                 (some-> (:status result) name)
-                 (get-in result [:error :message])]]
+            row     [(:name result)
+                     (:selection-index result)
+                     (:source-index result)
+                     (count (:samples-ms result))
+                     (fixed (:min latency))
+                     (fixed (:median latency))
+                     (fixed (:p95 latency))
+                     (fixed (:p99 latency))
+                     (fixed (:max latency))
+                     (fixed (:mean latency))
+                     (:result-count result)
+                     (:result-sha256 result)
+                     (some-> (:status result) name)
+                     (get-in result [:error :message])]]
         (.write writer (str (str/join "," (map csv-cell row)) "\n"))))))
 
 (defn query-summaries
@@ -567,7 +572,8 @@
   (let [grouped (group-by :name results)]
     (mapv
       (fn [query]
-        (let [query-results (get grouped query)
+        (let [query-results
+              (get grouped query)
               failure (first (filter result-failure? query-results))
               samples (mapcat :samples-ms
                               (remove result-failure? query-results))
@@ -593,9 +599,13 @@
 (defn print-summary!
   [summaries]
   (println)
-  (println "================================================================================")
+  (println (clojure.core/str
+             "=============================================================="
+             "=================="))
   (println "LDBC SNB read-query latency summary")
-  (println "================================================================================")
+  (println (clojure.core/str
+             "=============================================================="
+             "=================="))
   (println (format "%-7s %7s %8s %12s %12s %12s %10s %10s"
                    "Query" "Params" "Samples" "Median ms" "P95 ms"
                    "P99 ms" "Results" "Status"))
@@ -628,13 +638,13 @@
            close-conn run-query write-results-rows connection->db manifest-fn
            system-name report-extra before-query measurement-cache-policy]}
    raw-options]
-  (let [opts       (merge default-options raw-options)
-        system-name (or system-name "Datalevin")
+  (let [opts           (merge default-options raw-options)
+        system-name    (or system-name "Datalevin")
         connection->db (or connection->db d/db)
-        manifest-fn (or manifest-fn db-manifest)
-        query-defs (select-query-defs all-query-defs (:query-names opts))
-        db-path    (:db-path opts)
-        db-file    (io/file db-path)]
+        manifest-fn    (or manifest-fn db-manifest)
+        query-defs     (select-query-defs all-query-defs (:query-names opts))
+        db-path        (:db-path opts)
+        db-file        (io/file db-path)]
     (when-not (.exists ^File db-file)
       (throw (ex-info (str "Database does not exist: " db-path
                            ". Run the load command first.")
@@ -643,7 +653,8 @@
                                              sample-suite)
           schedule (build-schedule all-query-defs query-defs source opts
                                    sample-result-counts)
-          schedule-report (schedule-artifact source schedule)
+          schedule-report
+          (schedule-artifact source schedule)
           manifest (manifest-fn db-path)]
       (println "============================================")
       (println "LDBC SNB read-query benchmark for" system-name)
@@ -658,7 +669,7 @@
       (println)
       (let [connection (get-conn db-path)]
         (try
-          (let [db      (connection->db connection)
+          (let [db           (connection->db connection)
                 current-pass (atom nil)
                 progress-fn
                 (fn [phase iteration
@@ -689,17 +700,18 @@
                          :debug? (:debug? opts)
                          :before-query before-query
                          :progress-fn progress-fn))
-                _ (doseq [result results]
-                    (when (and (:show-results? opts) (seq (:rows result)))
-                      (doseq [row (:rows result)]
-                        (println "  " (pr-str row))))
-                    (when (result-failure? result)
-                      (println "  ERROR:"
-                               (or (get-in result [:error :message])
-                                   (str "correctness failure during "
-                                        (name (:phase result)))))))
-                summaries (query-summaries results)
-                exit-code (if (some result-failure? results) 1 0)
+                _            (doseq [result results]
+                               (when (and (:show-results? opts)
+                                          (seq (:rows result)))
+                                 (doseq [row (:rows result)]
+                                   (println "  " (pr-str row))))
+                               (when (result-failure? result)
+                                 (println "  ERROR:"
+                                          (or (get-in result [:error :message])
+                                              (str "correctness failure during "
+                                                   (name (:phase result)))))))
+                summaries    (query-summaries results)
+                exit-code    (if (some result-failure? results) 1 0)
                 report-base
                 {:format-version 1
                  :benchmark-suite :ldbc-snb-interactive-v1-read-latency
@@ -719,11 +731,11 @@
                  :summaries summaries
                  :results (mapv #(dissoc % :rows) results)
                  :exit-code exit-code}
-                extra (cond
-                        (fn? report-extra) (report-extra connection)
-                        (map? report-extra) report-extra
-                        :else {})
-                report (merge report-base extra)]
+                extra        (cond
+                               (fn? report-extra) (report-extra connection)
+                               (map? report-extra) report-extra
+                               :else {})
+                report       (merge report-base extra)]
             (when-let [output (:output opts)]
               (write-edn! output report))
             (write-results-rows results (:results-path opts))
@@ -777,8 +789,8 @@
 (defn parse-bench-args
   [args]
   (require-option-values! args)
-  (loop [remaining args
-         opts default-options
+  (loop [remaining   args
+         opts        default-options
          query-names []]
     (if-let [arg (first remaining)]
       (case arg
@@ -844,9 +856,9 @@
 (defn parse-load-args
   [args]
   (require-option-values! args)
-  (loop [remaining args
-         opts {:db-path (:db-path default-options)
-               :data-path "data"}
+  (loop [remaining       args
+         opts            {:db-path (:db-path default-options)
+                          :data-path "data"}
          data-path-seen? false]
     (if-let [arg (first remaining)]
       (case arg
@@ -872,12 +884,16 @@
     "Benchmark options:\n"
     "  --db PATH             Datalevin database (default db/ldbc-snb)\n"
     "  --parameters PATH     Official parameter directory or EDN suite\n"
-    "  --parameter-count N   Deterministically select up to N rows/query (default 10)\n"
+    (clojure.core/str
+      "  --parameter-count N   Deterministically select up to N rows/query ("
+      "default 10)\n")
     "  --warmup N            Same-process warmup passes (default 0)\n"
     "  --iterations N         Measured passes (default 1)\n"
     "  --run-role ROLE        Label pass as warmup or measurement\n"
     "  --seed N               Parameter selection seed (default 42)\n"
-    "  --scale-factor SF      Dataset scale factor recorded in report (default 1)\n"
+    (clojure.core/str
+      "  --scale-factor SF      Dataset scale factor recorded in report "
+      "(default 1)\n")
     "  -o, --results PATH     Query outputs CSV\n"
     "  -p, --perf PATH        Latency summary CSV\n"
     "  --output PATH          Raw samples and run manifest EDN\n"
@@ -885,5 +901,9 @@
     "  --query-cache          Include Datalevin's query-result cache\n"
     "  --show-results         Print result rows\n"
     "  --help                 Show this help\n\n"
-    "This harness measures read-query latency. It is not an official LDBC result;\n"
-    "the official driver also schedules updates, dependent reads, and throughput.\n"))
+    (clojure.core/str
+      "This harness measures read-query latency. It is not an official LDBC "
+      "result;\n")
+    (clojure.core/str
+      "the official driver also schedules updates, dependent reads, and "
+      "throughput.\n")))

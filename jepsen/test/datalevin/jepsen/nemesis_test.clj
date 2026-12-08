@@ -27,7 +27,8 @@
                                      (when (and (= "n2" logical-node)
                                                 (= 1 attempt))
                                        (throw (ex-info "retry me"
-                                                       {:logical-node logical-node
+                                                       {:logical-node
+                                                          logical-node
                                                         :attempt attempt})))
                                      true))]
                      (#'nemesis/restore-quorum-nodes! :cluster
@@ -51,9 +52,11 @@
                                     1))
                                  local/restart-node!
                                  (fn [_cluster-id logical-node]
-                                   (swap! attempts update logical-node (fnil inc 0))
+                                   (swap! attempts update logical-node
+                                          (fnil inc 0))
                                    (throw (ex-info "still down"
-                                                   {:logical-node logical-node})))]
+                                                   {:logical-node
+                                                      logical-node})))]
                      (#'nemesis/restore-quorum-nodes! :cluster
                                                       ["n2"]))]
       (is (= [] (:restarted result)))
@@ -77,35 +80,46 @@
                   :failover? true}))))))
 
 (deftest clock-skew-final-stabilize-is-hard-bounded-test
-  (testing "stabilize-leader returns when the leader probe blocks past its deadline"
-    (let [started? (promise)
-          nemesis  (:nemesis (nemesis/nemesis-package
-                              {:faults [:clock-skew-mixed]}))
-          result   (with-redefs-fn
-                     {#'datalevin.jepsen.nemesis/default-final-leader-stabilize-timeout-ms
-                      50
-                      #'datalevin.jepsen.local/maybe-wait-for-single-leader
-                      (fn [_cluster-id _timeout-ms]
-                        (deliver started? true)
-                        (Thread/sleep 10000)
-                        {:leader "n1"})}
-                     (fn []
-                       (let [started-ms (System/currentTimeMillis)
-                             op         (jn/invoke!
-                                         nemesis
-                                         {:datalevin/cluster-id :cluster}
-                                         {:type :info
-                                          :process :nemesis
-                                          :f :stabilize-leader})
-                             elapsed-ms (- (System/currentTimeMillis)
-                                           started-ms)]
-                         {:op op
-                          :elapsed-ms elapsed-ms})))]
+  (testing
+    "stabilize-leader returns when the leader probe blocks past its deadline"
+    (let
+      [started? (promise)
+       nemesis
+       (:nemesis
+         (nemesis/nemesis-package
+           {:faults [:clock-skew-mixed]}))
+
+       result
+       (with-redefs-fn
+         {#'datalevin.jepsen.nemesis/default-final-leader-stabilize-timeout-ms
+          50
+
+          #'datalevin.jepsen.local/maybe-wait-for-single-leader
+          (fn [_cluster-id _timeout-ms]
+            (deliver started? true)
+            (Thread/sleep 10000)
+            {:leader "n1"})}
+         (fn []
+           (let [started-ms (System/currentTimeMillis)
+                 op         (jn/invoke!
+                              nemesis
+                              {:datalevin/cluster-id :cluster}
+                              {:type    :info
+                               :process :nemesis
+                               :f       :stabilize-leader})
+                 elapsed-ms (-
+                              (System/currentTimeMillis)
+                              started-ms)]
+             {:op         op
+              :elapsed-ms elapsed-ms})))]
       (is (deref started? 500 false))
-      (is (= {:type :info
-              :process :nemesis
-              :f :stabilize-leader
-              :value {:leader nil
-                      :status :leader-timeout}}
-             (:op result)))
+      (is
+        (=
+          {:type :info
+           :process :nemesis
+           :f :stabilize-leader
+           :value
+           {:leader nil
+            :status :leader-timeout}}
+          (:op result)))
       (is (< (:elapsed-ms result) 1000)))))

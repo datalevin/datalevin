@@ -11,6 +11,7 @@
   "Asynchronous work mechanism that does adaptive batch processing - the higher
   the load, the bigger the batch"
   (:require
+   [datalevin.inline :as inl]
    [taoensso.timbre :as log])
   (:import
    [java.util.concurrent.atomic AtomicBoolean]
@@ -144,21 +145,22 @@
 (defn- stage-combined-work!
   [^ConcurrentLinkedQueue items ^FastList stage first-work]
   (.clear stage)
-  (if (satisfies? IBoundedAsyncWork first-work)
+  (if (inl/implements-protocol? IBoundedAsyncWork first-work)
     (let [limit      (bounded-max-batch-weight first-work)
-          window     (if (satisfies? ICoalescingAsyncWork first-work)
+          window     (if (inl/implements-protocol? ICoalescingAsyncWork first-work)
                        (.toNanos TimeUnit/MILLISECONDS
                                  (max 0 (long (coalesce-window-ms first-work))))
                        0)
           started-at (System/nanoTime)]
       (loop [weight 0]
         (if-let [^WorkItem item (.peek items)]
-          (let [work        (.-work item)
-                item-weight (if (satisfies? IBoundedAsyncWork work)
-                              (bounded-batch-weight work)
-                              1)
-                full?       (and (pos? (.size stage))
-                                 (> item-weight (- limit weight)))]
+          (let [work  (.-work item)
+                item-weight
+                (if (inl/implements-protocol? IBoundedAsyncWork work)
+                  (bounded-batch-weight work)
+                  1)
+                full? (and (pos? (.size stage))
+                           (> item-weight (- limit weight)))]
             (if full?
               weight
               (do
@@ -240,8 +242,9 @@
       ;; queue (and combine stage) once the key was established.
       (let [^WorkQueue wq            (or (.get work-queues k)
                                          (let [fresh (new-workqueue work)]
-                                           (or (.putIfAbsent work-queues k fresh)
-                                               fresh)))
+                                           (or
+                                             (.putIfAbsent work-queues k fresh)
+                                             fresh)))
             item                     (->WorkItem work p cb)
             ^ConcurrentLinkedQueue q (.-items wq)]
         (.offer q item)
@@ -331,7 +334,8 @@
   []
   (locking executor-atom
     (let [e @executor-atom]
-      (if (and e (running? e))
+      (if (and e
+               (running? e))
         e
         (new-executor)))))
 

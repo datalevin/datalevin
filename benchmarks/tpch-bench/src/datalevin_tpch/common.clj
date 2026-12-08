@@ -26,12 +26,15 @@
 
 (defn workload
   [{:keys [workload data-dir]}]
-  (let [workload (or workload (some-> (System/getenv "TPCH_WORKLOAD") keyword) :jcch)]
+  (let [workload (or workload (some-> (System/getenv "TPCH_WORKLOAD") keyword)
+                     :jcch)]
     (when-not (#{:jcch :tpch} workload)
-      (throw (ex-info "Expected :workload :jcch or :tpch" {:workload workload})))
+      (throw (ex-info "Expected :workload :jcch or :tpch"
+                      {:workload workload})))
     {:workload workload
      :data-dir (project-file (or data-dir (System/getenv "TPCH_DATA_DIR")
-                                 (if (= workload :jcch) "data/jcch" "data/tbl")))}))
+                                 (if (= workload :jcch) "data/jcch"
+                                   "data/tbl")))}))
 
 (defn datalevin-dir [{:keys [workload]}]
   (if (= workload :jcch) "db-jcch" "db"))
@@ -132,7 +135,8 @@
   "Map a TPC-H column name to a namespaced Datalevin attribute keyword,
   e.g. \"l_extendedprice\" in lineitem -> :lineitem/extendedprice."
   [table col]
-  (keyword table (s/replace (subs col (inc (.indexOf ^String col "_"))) "_" "-")))
+  (keyword table (s/replace (subs col (inc (.indexOf ^String col "_"))) "_"
+                            "-")))
 
 (defn attrs
   "Datalevin attribute keywords for a table, in column order."
@@ -154,7 +158,8 @@
   "dbgen appends a trailing '|' to every line; read-csv surfaces it as a final
   empty field."
   [row]
-  (if (and (seq row) (= "" (peek row)))
+  (if (and (seq row)
+           (= "" (peek row)))
     (pop row)
     row))
 
@@ -185,10 +190,13 @@
   ([a b] (close-enough? a b 1.0e-6))
   ([a b tol]
    (cond
-     (and (number? a) (number? b))
-     (let [a (double a) b (double b)
+     (and (number? a)
+          (number? b))
+     (let [a     (double a)
+           b     (double b)
            scale (max 1.0 (Math/abs a) (Math/abs b))]
        (<= (Math/abs (- a b)) (* tol scale)))
 
-     (and (string? a) (string? b)) (= a b)
+     (and (string? a)
+          (string? b)) (= a b)
      :else (= a b))))

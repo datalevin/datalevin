@@ -2,7 +2,8 @@
   (:require
    [clojure.test :refer [deftest is]]
    [datalevin.server.client-op-cache :as cache])
-  (:import [java.util.concurrent ConcurrentHashMap]))
+  (:import
+   [java.util.concurrent ConcurrentHashMap]))
 
 (defn- pending! [c id]
   (let [entry {:request {:client-op-id id} :result-promise (promise)}]
@@ -10,11 +11,11 @@
     entry))
 
 (deftest completed-requests-expire-without-expiring-in-flight-requests-test
-  (let [clock (atom 0)
-        c (cache/create)
+  (let [clock   (atom 0)
+        c       (cache/create)
         pending (pending! c "pending")
-        done (pending! c "done")
-        failed (pending! c "failed")
+        done    (pending! c "done")
+        failed  (pending! c "failed")
         failure (ex-info "Rolled back" {})]
     (with-redefs [cache/now-nanos (fn ^long [] (long @clock))]
       (cache/complete! c done {:status :ok :response :saved})
@@ -35,8 +36,8 @@
 
 (deftest expiration-preserves-a-replacement-for-the-same-request-id-test
   (let [clock (atom 0)
-        c (cache/create)
-        old (pending! c "same-id")]
+        c     (cache/create)
+        old   (pending! c "same-id")]
     (with-redefs [cache/now-nanos (fn ^long [] (long @clock))]
       (cache/complete! c old {:status :ok})
       (let [replacement (pending! c "same-id")]
@@ -47,9 +48,9 @@
 (deftest expiration-does-not-traverse-the-pending-map-test
   (let [clock (atom 0)
         scans (atom 0)
-        c (assoc (cache/create) :pending
-                 (proxy [ConcurrentHashMap] []
-                   (entrySet [] (swap! scans inc) (proxy-super entrySet))))]
+        c     (assoc (cache/create) :pending
+                     (proxy [ConcurrentHashMap] []
+                       (entrySet [] (swap! scans inc) (proxy-super entrySet))))]
     (with-redefs [cache/now-nanos (fn ^long [] (long @clock))]
       (dotimes [n 1000]
         (cache/complete! c (pending! c (str n)) {:status :ok}))
@@ -62,7 +63,7 @@
 
 (deftest expiration-handles-nanotime-wraparound-test
   (let [clock (atom (- Long/MAX_VALUE 1000000000))
-        c (cache/create)
+        c     (cache/create)
         entry (pending! c "wrapped")]
     (with-redefs [cache/now-nanos (fn ^long [] (long @clock))]
       (cache/complete! c entry {:status :ok})

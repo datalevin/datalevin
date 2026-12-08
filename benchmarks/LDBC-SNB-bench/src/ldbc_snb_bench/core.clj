@@ -9,21 +9,23 @@
      clj -M:bench IS1 IS2                ; Run specific queries
      clj -M:bench -o results.csv IS1     ; Run with custom results file
      clj -M:bench -p perf.csv            ; Run with custom perf file"
-  (:require [clojure.java.io :as io]
-            [clojure.stacktrace :as stacktrace]
-            [clojure.string :as str]
-            [datalevin.core :as d]
-            [datalevin.query :as query]
-            [ldbc-snb-bench.harness :as harness]
-            [ldbc-snb-bench.schema :as schema]
-            [ldbc-snb-bench.loader :as loader]
-            [ldbc-snb-bench.parameters :as parameters]
-            [ldbc-snb-bench.queries.interactive :as ic]
-            [ldbc-snb-bench.queries.short :as is])
-  (:import [java.time Instant ZoneOffset ZonedDateTime]
-           [java.time.format DateTimeFormatter]
-           [java.util Date]
-           [datalevin.utl LRUCache]))
+  (:require
+   [clojure.java.io :as io]
+   [clojure.stacktrace :as stacktrace]
+   [clojure.string :as str]
+   [datalevin.core :as d]
+   [datalevin.query :as query]
+   [ldbc-snb-bench.harness :as harness]
+   [ldbc-snb-bench.schema :as schema]
+   [ldbc-snb-bench.loader :as loader]
+   [ldbc-snb-bench.parameters :as parameters]
+   [ldbc-snb-bench.queries.interactive :as ic]
+   [ldbc-snb-bench.queries.short :as is])
+  (:import
+   [java.time Instant ZoneOffset ZonedDateTime]
+   [java.time.format DateTimeFormatter]
+   [java.util Date]
+   [datalevin.utl LRUCache]))
 
 ;; ============================================================
 ;; Configuration
@@ -81,8 +83,10 @@
     (nil? v) "null"
     (string? v) (str "\"" (escape-string v) "\"")
     (instance? Date v) (format-date v)
-    (instance? Instant v) (.format datetime-formatter (ZonedDateTime/ofInstant v ZoneOffset/UTC))
-    (.isArray (class v)) (str "[" (str/join ", " (map format-value (seq v))) "]")
+    (instance? Instant v) (.format datetime-formatter
+                                   (ZonedDateTime/ofInstant v ZoneOffset/UTC))
+    (.isArray (class v)) (str "[" (str/join ", " (map format-value (seq v)))
+                              "]")
     (sequential? v) (str "[" (str/join ", " (map format-value v)) "]")
     (set? v) (str "[" (str/join ", " (map format-value (sort-by str v))) "]")
     (keyword? v) (name v)
@@ -98,7 +102,7 @@
 
 (defn- format-row
   [query row]
-  (let [cells (row->cells row)
+  (let [cells  (row->cells row)
         values (cons query cells)]
     (str/join ", " (map format-value values))))
 
@@ -237,34 +241,34 @@
                  (param-fn params)
                  params)]
     (if-let [runner (:runner query-def)]
-      (let [start-time (System/nanoTime)
-            result-rows (vec (runner db params))
+      (let [start-time   (System/nanoTime)
+            result-rows  (vec (runner db params))
             result-count (count result-rows)
-            end-time (System/nanoTime)
-            exec-time (/ (- end-time start-time) 1000000.0)]
+            end-time     (System/nanoTime)
+            exec-time    (/ (- end-time start-time) 1000000.0)]
         {:name (:name query-def)
          :planning-time 0.0
          :execution-time exec-time
          :result-count result-count
          :rows result-rows
          :columns (:columns query-def)})
-      (let [query (:query query-def)
-            rules (:rules query-def)
+      (let [query        (:query query-def)
+            rules        (:rules query-def)
             post-process (:post-process query-def)
-            param-vals (map #(get params %) (:params query-def))
+            param-vals   (map #(get params %) (:params query-def))
             ;; Build query inputs
-            inputs (if rules
-                     (concat [db rules] param-vals)
-                     (concat [db] param-vals))
-            start-time (System/nanoTime)
-            rows (apply d/q query inputs)
-            final-rows (if post-process
-                         (post-process db params rows)
-                         rows)
-            result-rows (vec final-rows)
+            inputs       (if rules
+                           (concat [db rules] param-vals)
+                           (concat [db] param-vals))
+            start-time   (System/nanoTime)
+            rows         (apply d/q query inputs)
+            final-rows   (if post-process
+                           (post-process db params rows)
+                           rows)
+            result-rows  (vec final-rows)
             result-count (count result-rows)
-            end-time (System/nanoTime)
-            exec-time (/ (- end-time start-time) 1000000.0)]
+            end-time     (System/nanoTime)
+            exec-time    (/ (- end-time start-time) 1000000.0)]
         {:name (:name query-def)
          :planning-time 0.0
          :execution-time exec-time
@@ -286,18 +290,19 @@
    (run-all-queries db params nil))
   ([db params query-names]
    (let [all-query-defs (concat ic/all-queries is/all-queries)
-         wanted (when (seq query-names)
-                  (set (normalize-query-names query-names)))
-         query-defs (if wanted
-                      (filter #(contains? wanted (:name %)) all-query-defs)
-                      all-query-defs)]
+         wanted         (when (seq query-names)
+                          (set (normalize-query-names query-names)))
+         query-defs     (if wanted
+                          (filter #(contains? wanted (:name %)) all-query-defs)
+                          all-query-defs)]
      (for [query-def query-defs]
-       (let [param-key (keyword (str/lower-case (:name query-def)))
+       (let [param-key    (keyword (str/lower-case (:name query-def)))
              query-params (get params param-key {})]
          (println "Running" (:name query-def) "-" (:description query-def))
          (try
            (let [result (run-query db query-def query-params)]
-             (when (and show-results? (contains? result :rows))
+             (when (and show-results?
+                        (contains? result :rows))
                (println "  Results:")
                (if (seq (:rows result))
                  (doseq [row (:rows result)]
@@ -321,7 +326,7 @@
     (.mkdirs parent))
   (with-open [w (io/writer results-path :encoding "UTF-8")]
     (doseq [r results]
-      (let [rows (:rows r)
+      (let [rows    (:rows r)
             columns (result-columns r)]
         (when (seq columns)
           (.write w (str "query, " (str/join ", " columns) "\n")))
@@ -363,7 +368,7 @@
 
   (doseq [r results]
     (let [exec (if (number? (:execution-time r)) (:execution-time r) -1)
-          cnt (if (number? (:result-count r)) (:result-count r) 0)]
+          cnt  (if (number? (:result-count r)) (:result-count r) 0)]
       (println (format "%-8s %-35s %12.3f %8d"
                        (:name r)
                        (or (:description r) "")
@@ -375,21 +380,27 @@
   ;; Summary statistics
   (let [valid-results (filter #(and (number? (:execution-time %))
                                     (pos? (:execution-time %))) results)
-        ic-results (filter #(str/starts-with? (:name %) "IC") valid-results)
-        is-results (filter #(str/starts-with? (:name %) "IS") valid-results)]
+        ic-results    (filter #(str/starts-with? (:name %) "IC") valid-results)
+        is-results    (filter #(str/starts-with? (:name %) "IS") valid-results)]
     (println)
     (println "Interactive Complex (IC) queries:")
-    (println (format "  Successful: %d / %d" (count ic-results) (count (filter #(str/starts-with? (:name %) "IC") results))))
+    (println (format "  Successful: %d / %d" (count ic-results)
+                     (count (filter #(str/starts-with? (:name %) "IC")
+                                    results))))
     (when (seq ic-results)
       (println (format "  Avg Total Time: %.3f ms"
-                       (/ (reduce + (map #(or (:execution-time %) 0) ic-results)) (count ic-results)))))
+                       (/ (reduce + (map #(or (:execution-time %) 0)
+                                         ic-results)) (count ic-results)))))
 
     (println)
     (println "Interactive Short (IS) queries:")
-    (println (format "  Successful: %d / %d" (count is-results) (count (filter #(str/starts-with? (:name %) "IS") results))))
+    (println (format "  Successful: %d / %d" (count is-results)
+                     (count (filter #(str/starts-with? (:name %) "IS")
+                                    results))))
     (when (seq is-results)
       (println (format "  Avg Total Time: %.3f ms"
-                       (/ (reduce + (map #(or (:execution-time %) 0) is-results)) (count is-results)))))))
+                       (/ (reduce + (map #(or (:execution-time %) 0)
+                                         is-results)) (count is-results)))))))
 
 (defn run-benchmark
   "Run the correctness-gated LDBC SNB read-query latency harness."

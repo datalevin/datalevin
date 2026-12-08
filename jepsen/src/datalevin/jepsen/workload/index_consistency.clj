@@ -154,7 +154,8 @@
   [db case-id]
   (let [child-keys (->> [(child-a-key case-id) (child-b-key case-id)]
                         (filter #(d/entity db [:index/key %])))
-        ave        (mapcat #(d/datoms db :ave :index/ref [:index/key %]) child-keys)
+        ave        (mapcat #(d/datoms db :ave :index/ref [:index/key %])
+                           child-keys)
         range      (mapcat #(d/index-range db :index/ref
                                           [:index/key %]
                                           [:index/key %])
@@ -170,15 +171,15 @@
 
 (defn- tag-index-view
   [db case-id]
-  (let [tags    [(tag-a case-id) (tag-b case-id) (tag-c case-id)]
-        ave     (mapcat #(d/datoms db :ave :index/tags %) tags)
-        range   (d/index-range db :index/tags (first tags) (last tags))
-        norm    (fn [datoms]
-                  (into #{}
-                        (map (fn [datom]
-                               [(eid->key db (:e datom))
-                                (:v datom)]))
-                        datoms))]
+  (let [tags  [(tag-a case-id) (tag-b case-id) (tag-c case-id)]
+        ave   (mapcat #(d/datoms db :ave :index/tags %) tags)
+        range (d/index-range db :index/tags (first tags) (last tags))
+        norm  (fn [datoms]
+                (into #{}
+                      (map (fn [datom]
+                             [(eid->key db (:e datom))
+                              (:v datom)]))
+                      datoms))]
     {:ave   (norm ave)
      :range (norm range)}))
 
@@ -333,13 +334,13 @@
 
 (defn- expected-states
   [{:keys [f index/case-id] :as _op}]
-  (let [case-id (long case-id)
-        root    (root-key case-id)
-        child-a (child-a-key case-id)
-        child-b (child-b-key case-id)
-        tag-a   (tag-a case-id)
-        tag-b   (tag-b case-id)
-        tag-c   (tag-c case-id)
+  (let [case-id        (long case-id)
+        root           (root-key case-id)
+        child-a        (child-a-key case-id)
+        child-b        (child-b-key case-id)
+        tag-a          (tag-a case-id)
+        tag-b          (tag-b case-id)
+        tag-c          (tag-c case-id)
         child-a-datoms (entity-snapshot case-id child-a (child-a-name case-id))
         child-b-datoms (entity-snapshot case-id child-b (child-b-name case-id))]
     (case f
@@ -445,8 +446,9 @@
                   (reify ThreadFactory
                     (newThread [_ runnable]
                       (doto (Thread. runnable
-                                     (str "datalevin-jepsen-index-probe-timeout-"
-                                          (System/nanoTime)))
+                                     (str
+                                       "datalevin-jepsen-index-probe-timeout-"
+                                       (System/nanoTime)))
                         (.setDaemon true)))))
         task     (.submit executor
                           ^Callable
@@ -562,9 +564,9 @@
                  vec)
             unexpected-probe-failures
             (remove (set probe-disruption-failures) probe-failures)
-            final-probe (peek successful-probes)
-            completed  (filter (comp some? :index/case-id) history)
-            terminal   (filter (comp #{:ok :fail :info} :type) completed)
+            final-probe      (peek successful-probes)
+            completed        (filter (comp some? :index/case-id) history)
+            terminal         (filter (comp #{:ok :fail :info} :type) completed)
             disruption-failures
             (->> terminal
                  (filter (fn [{:keys [error]}]
@@ -577,8 +579,8 @@
                  vec)
             checked-terminal
             (remove (set (concat disruption-failures indeterminate)) terminal)
-            oks        (filter (comp #{:ok} :type) checked-terminal)
-            failures   (filter (comp #{:fail} :type) checked-terminal)
+            oks              (filter (comp #{:ok} :type) checked-terminal)
+            failures         (filter (comp #{:fail} :type) checked-terminal)
             all-mismatches
             (->> checked-terminal
                  (keep (fn [op]
@@ -628,28 +630,29 @@
                 (and (seq successful-probes)
                      (empty? unexpected-probe-failures)
                      (empty? probe-mismatches)))
-            workload-observed? (pos? (+ (count oks)
-                                         (count disruption-failures)))
+            workload-observed?
+            (pos? (+ (count oks)
+                      (count disruption-failures)))
             benign-workload? (or workload-observed?
                                  (empty? checked-terminal))
-            valid? (cond
-                     (and (empty? mismatches)
-                          probe-valid?
-                          workload-observed?)
-                     true
+            valid?           (cond
+                               (and (empty? mismatches)
+                                    probe-valid?
+                                    workload-observed?)
+                               true
 
-                     (and (empty? mismatches)
-                          benign-workload?
-                          (seq probe-disruption-failures)
-                          (empty? unexpected-probe-failures)
-                          (empty? successful-probes)
-                          (empty? probe-mismatches))
-                     :unknown
+                               (and (empty? mismatches)
+                                    benign-workload?
+                                    (seq probe-disruption-failures)
+                                    (empty? unexpected-probe-failures)
+                                    (empty? successful-probes)
+                                    (empty? probe-mismatches))
+                               :unknown
 
-                     :else
-                     false)
-            adjusted-valid? (when (= :unknown valid?)
-                              :disruption-only-converge)]
+                               :else
+                               false)
+            adjusted-valid?  (when (= :unknown valid?)
+                               :disruption-only-converge)]
         (cond-> {:valid?           valid?
                  :ok-count         (count oks)
          :failure-count    (count failures)

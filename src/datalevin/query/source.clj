@@ -35,11 +35,13 @@
   [protocol]
   (let [classes     (vec
                       (keep
-                        (fn [[type methods]] (when (and type methods) type))
+                        (fn [[type methods]] (when (and type
+                                                        methods) type))
                         (:impls protocol)))
         nil-source? (boolean (get-in protocol [:impls nil]))]
     (cond
-      (and (empty? classes) (not nil-source?))
+      (and (empty? classes)
+           (not nil-source?))
       (fn [input] (instance? datalevin.query.source.IQuerySource input))
       (= 1 (count classes))
       ;; A single class extension is common for an adapter. Class.isInstance
@@ -47,18 +49,21 @@
       (let [^Class type (first classes)]
         (fn [input]
           (or (instance? datalevin.query.source.IQuerySource input)
-              (.isInstance type input) (and nil-source? (nil? input)))))
+              (.isInstance type input) (and nil-source?
+                                            (nil? input)))))
       :else
-      ;; Negative satisfies? walks the class hierarchy. Cache both outcomes;
-      ;; ClassValue keeps arbitrary caller classes from being retained forever.
-      (let [checks (proxy [ClassValue] [] (computeValue [_] (volatile! nil)))]
+      ;; Resolve extension membership once per caller class. ClassValue lets
+      ;; caller classes be collected.
+      (let [checks (proxy [ClassValue] []
+                     (computeValue [input-class]
+                       (boolean
+                         (some #(.isAssignableFrom ^Class % input-class)
+                               classes))))]
         (fn [input]
           (or (instance? datalevin.query.source.IQuerySource input)
-              (if (nil? input) nil-source?
-                  (let [result (.get ^ClassValue checks (class input))]
-                    (if-some [known @result]
-                      known
-                      (vreset! result (satisfies? protocol input)))))))))))
+              (if (nil? input)
+                nil-source?
+                (.get ^ClassValue checks (class input)))))))))
 
 ;; extend/extend-type updates the protocol Var. Publish a fresh predicate on
 ;; those rare updates, so native calls need no protocol-map lookup or cache
@@ -78,8 +83,10 @@
     plus :alternative-id, :plan, :source-symbol, :definition-fingerprint,
     :scope-id and :region-id; dependent opens also contain :bindings;
     planning inputs remain in the session-owned plan handle.")
-  (-cancel-session! [session reason] "Signal cancellation promptly; return nil.")
-  (-close-session! [session] "Release this session and its cursors; return nil."))
+  (-cancel-session! [session reason]
+                    "Signal cancellation promptly; return nil.")
+  (-close-session! [session]
+                   "Release this session and its cursors; return nil."))
 
 (defprotocol IQuerySourceTextExtrema
   (-text-extremum [session request]
@@ -95,13 +102,15 @@
     "Optional pure planning of dependent joins across acquired aliases in one
     session/region. :datalevin.query.source/region-sources lists their captured
     descriptors; patterns carry :source-symbol. Return ordinary alternatives
-    with :access :kind :join, explicit inputs, and coverage across those aliases.
+    with :access :kind :join, explicit inputs, and coverage across those
+    aliases.
     No I/O, new scopes, execution rows, or hidden dependencies are permitted."))
 
 (defprotocol IQuerySourceEstimation
   (-estimation-info [source session request]
     "Pure advisory quote, or nil: {:rows n-or-nil :batch-rows positive-integer
-    :request-ns n-or-nil :probe-requests nonnegative-integer :estimated-ns n-or-nil}.
+    :request-ns n-or-nil :probe-requests nonnegative-integer :estimated-ns
+    n-or-nil}.
     Optional :relation-rows supplies the unfiltered catalog size, allowing tiny
     dimensions to be distinguished from selective accesses to large relations.
     Rows describe the cheapest independent catalog access; request-ns estimates
@@ -120,7 +129,8 @@
 (defprotocol IQuerySourceCursor
   (-next-batch! [cursor request] "Return one owned, bounded batch.")
   (-cursor-metrics [cursor] "Return cumulative metrics, including after close.")
-  (-close-cursor! [cursor] "Release cursor resources idempotently; return nil."))
+  (-close-cursor! [cursor]
+                  "Release cursor resources idempotently; return nil."))
 
 (defprotocol IRelationalQuerySource
   (-plan-relational [source request]
@@ -147,9 +157,11 @@
   (-sample-relational [session request]
     "Optional bounded read on real keys in a negotiated membership plan. Under
     :budget-ms and at most three round trips, return nil or a vector of
-    [stage sum-count sum-squared-count label] over distinct sampled keys. Stage zero
+    [stage sum-count sum-squared-count label] over distinct sampled keys. Stage
+    zero
     counts joined witnesses. Later stages identify direct lookup relations or
-    partial predicate sets via the :kind, :source-symbol or :clause-ids in label.
+    partial predicate sets via the :kind, :source-symbol or :clause-ids in
+    label.
     Missing keys contribute zero. Hints never establish query results."))
 
 (defprotocol IRelationalWindowSource
@@ -165,7 +177,8 @@
     "Pure planning of a parameterized flat fragment within one source session.
     Return nil or {:plan owned-value :columns request-columns :constraints
     {:max-binding-rows positive-integer :max-binding-bytes positive-integer}}.
-    A provider can advertise :datalevin.query.source/independent-rows-upper-bound?
+    A provider can advertise
+    :datalevin.query.source/independent-rows-upper-bound?
     on its descriptor. When the request also sets that flag, the response can
     include :datalevin.query.source/independent-rows-upper-bound, a nonnegative
     integer bounding the filtered conjunction without prefix bindings.
@@ -195,7 +208,8 @@
   "Return nonnegative remaining time, or nil when there is no deadline."
   [control] (control/remaining-time-ms control))
 (defn check-active!
-  "Throw on cancellation, timeout, or a closed invocation; otherwise return nil."
+  "Throw on cancellation, timeout, or a closed invocation; otherwise return
+  nil."
   [control] (control/check-active! control))
 (defn register-cancel!
   "Register a prompt cancellation callback, returning an opaque registration."
@@ -206,10 +220,12 @@
   [registration]
   (control/unregister-cancel! registration))
 (defn reserve!
-  "Atomically reserve all requested resource charges, or throw without charging."
+  "Atomically reserve all requested resource charges, or throw without
+  charging."
   [control charges] (control/reserve! control charges))
 (defn release!
-  "Release live charges idempotently; cumulative external requests are not refunded."
+  "Release live charges idempotently; cumulative external requests are not
+  refunded."
   [reservation] (control/release! reservation))
 
 (defn request-limiter

@@ -52,7 +52,8 @@
             resolve?          (boolean
                                 (some #(contains? qu/*lookup-attrs* %)
                                       common-attrs))]
-        (loop [i 0, common-attrs (seq common-attrs)]
+        (loop [i            0,
+               common-attrs (seq common-attrs)]
           (when common-attrs
             (let [attr (first common-attrs)
                   r?   (contains? qu/*lookup-attrs* attr)]
@@ -65,14 +66,16 @@
                (let [^objects arr (object-array n)]
                  (dotimes [i n]
                    (let [v (aget tuple (aget idxs i))]
-                     (aset arr i (if (aget resolve i) (resolve-eid source v) v))))
+                     (aset arr i (if (aget resolve i) (resolve-eid source v)
+                                   v))))
                  (r/wrap-array arr)))
              (let [^objects scratch (object-array n)
                    lookup           (r/array-lookup)]
                (fn lookup-resolved-tuple-key [^objects tuple]
                  (dotimes [i n]
                    (let [v (aget tuple (aget idxs i))]
-                     (aset scratch i (if (aget resolve i) (resolve-eid source v) v))))
+                     (aset scratch i (if (aget resolve i) (resolve-eid source v)
+                                       v))))
                  (r/reset-array-lookup! lookup scratch)))])
           [(fn build-tuple-key [^objects tuple]
              (let [^objects arr (object-array n)]
@@ -92,9 +95,9 @@
 
 (defn hash-tuples
   [key-fn ^List tuples]
-  (let [size         (if tuples (.size tuples) 0)
-        capacity     (min Integer/MAX_VALUE
-                          (inc (quot (* (long size) 4) 3)))
+  (let [size     (if tuples (.size tuples) 0)
+        capacity (min Integer/MAX_VALUE
+                      (inc (quot (* (long size) 4) 3)))
         ^Map res (QueryKey$KeyMap. (int capacity))]
     (when tuples
       (dotimes [i size]
@@ -111,8 +114,8 @@
 
 (defn- hash-long-tuples
   [key-fn ^List tuples]
-  (let [size                    (.size tuples)
-        ^LongObjectHashMap res  (LongObjectHashMap. size)]
+  (let [size                   (.size tuples)
+        ^LongObjectHashMap res (LongObjectHashMap. size)]
     (loop [i 0]
       (if (< i size)
         (let [x (.get tuples i)
@@ -163,19 +166,21 @@
         keep-attrs2  (diff-keys keep-attrs1 (attr-keys attrs2))
         keep-idxs1   (int-array (sort (vals attrs1)))
         keep-idxs2   (int-array (->Eduction (map attrs2) keep-attrs2))
-        [key-fn1 lookup-key-fn1] (tuple-key-fns attrs1 common-attrs)
-        [key-fn2 lookup-key-fn2] (tuple-key-fns attrs2 common-attrs)
+        [key-fn1 lookup-key-fn1]
+        (tuple-key-fns attrs1 common-attrs)
+        [key-fn2 lookup-key-fn2]
+        (tuple-key-fns attrs2 common-attrs)
         attrs        (zipmap (concatv keep-attrs1 keep-attrs2) (range))]
     (if (or (nil? tuples1) (nil? tuples2))
       (r/relation! attrs (FastList.) deadline)
       (if (< (.size tuples1) (.size tuples2))
         (r/relation!
           attrs
-          (let [acc                     (FastList.)
+          (let [acc                      (FastList.)
                 ^LongObjectHashMap lhash (when (== 1 (count common-attrs))
                                            (hash-long-tuples key-fn1 tuples1))
-                ^Map hash            (when-not lhash
-                                           (hash-tuples key-fn1 tuples1))]
+                ^Map hash                (when-not lhash
+                                               (hash-tuples key-fn1 tuples1))]
             (dotimes [i (.size tuples2)]
               (let [^objects tuple2 (.get tuples2 i)
                     k               (lookup-key-fn2 tuple2)]
@@ -193,11 +198,11 @@
           deadline)
         (r/relation!
           attrs
-          (let [acc                     (FastList.)
+          (let [acc                      (FastList.)
                 ^LongObjectHashMap lhash (when (== 1 (count common-attrs))
                                            (hash-long-tuples key-fn2 tuples2))
-                ^Map hash            (when-not lhash
-                                           (hash-tuples key-fn2 tuples2))]
+                ^Map hash                (when-not lhash
+                                               (hash-tuples key-fn2 tuples2))]
             (dotimes [i (.size tuples1)]
               (let [^objects tuple1 (.get tuples1 i)
                     k               (lookup-key-fn1 tuple1)]
@@ -231,7 +236,8 @@
   "Count exact output multiplicity using the join's key and bucket semantics.
   Two Java List sizes have a product that fits in a long."
   ^long [left right check!]
-  (let [^List a (:tuples left) ^List b (:tuples right)
+  (let [^List a (:tuples left)
+        ^List b (:tuples right)
         common  (qu/intersect-keys (:attrs left) (:attrs right))]
     (cond
       (or (nil? a) (nil? b)) 0
@@ -244,7 +250,8 @@
             build      (first (tuple-key-fns small-attrs common))
             lookup     (second (tuple-key-fns large-attrs common))
             ^Map index (hash-tuples build small)]
-        (loop [i 0 rows 0]
+        (loop [i    0
+               rows 0]
           (check!)
           (if (= i (.size ^List large))
             rows
@@ -282,7 +289,8 @@
         workspace (reserve!
                     0 (allocation-bytes (+ 4096 (* 128 width))
                                         (min n m) (+ 512 (* 32 width))))
-        retained  (volatile! nil) success? (volatile! false)]
+        retained  (volatile! nil)
+        success?  (volatile! false)]
     (try
       (let [rows (hash-join-row-count left right check!)]
         (vreset! retained (reserve!
@@ -295,7 +303,8 @@
           result))
       (finally
         (release! workspace)
-        (when (and @retained (not @success?)) (release! @retained))))))
+        (when (and @retained
+                   (not @success?)) (release! @retained))))))
 
 (defn hash-join-into
   [rel1 rel2 sink]
@@ -311,7 +320,8 @@
                                    (->Eduction (map attrs2) keep-attrs2))
         [key-fn1 lookup-key-fn1] (tuple-key-fns attrs1 common-attrs)
         [key-fn2 lookup-key-fn2] (tuple-key-fns attrs2 common-attrs)]
-    (when (and tuples1 tuples2)
+    (when (and tuples1
+               tuples2)
       (if (< (.size tuples1) (.size tuples2))
         (let [^LongObjectHashMap lhash (when (== 1 (count common-attrs))
                                          (hash-long-tuples key-fn1 tuples1))
@@ -407,9 +417,10 @@
 
 (defn- sampled-key-reuse?
   [^List tuples key-fn]
-  (let [n             (min (.size tuples) dense-composition-sample-size)
+  (let [n         (min (.size tuples) dense-composition-sample-size)
         ^Set seen (QueryKey$KeySet. n)]
-    (loop [i 0, repeated 0]
+    (loop [i        0,
+           repeated 0]
       (cond
         (>= repeated dense-composition-min-sample-repeats) true
         (= i n) false
@@ -434,11 +445,11 @@
    lookup ref."
   [hash-tuples value-idx lookup-value? value-ordinals
    ordinal-values hash-key-fn join-counts unresolved-projection]
-  (let [^List hash-tuples hash-tuples
-        value-idx (long value-idx)
-        ^Map value-ordinals value-ordinals
-        ^FastList ordinal-values ordinal-values
-        ^Map join-counts join-counts
+  (let [^List hash-tuples               hash-tuples
+        value-idx                       (long value-idx)
+        ^Map value-ordinals             value-ordinals
+        ^FastList ordinal-values        ordinal-values
+        ^Map join-counts                join-counts
         ^booleans unresolved-projection unresolved-projection]
     (dotimes [i (.size hash-tuples)]
       (let [^objects tuple (.get hash-tuples i)
@@ -448,7 +459,8 @@
         ;; dense representation is safe for those resolved values. Keep
         ;; the conservative path for actual lookup-ref tuples because it
         ;; preserves their original query representation.
-        (when (and lookup-value? (sequential? value))
+        (when (and lookup-value?
+                   (sequential? value))
           (aset unresolved-projection 0 true))
         (when-not (.containsKey value-ordinals value)
           (.put value-ordinals value (.size ordinal-values))
@@ -463,14 +475,15 @@
    Returns `[candidate-pairs anchors]`."
   [scan-tuples anchor-idx lookup-anchor? join-counts scan-key-fn
    unresolved-projection]
-  (let [^List scan-tuples scan-tuples
-        anchor-idx (long anchor-idx)
-        ^Map join-counts join-counts
+  (let [^List scan-tuples               scan-tuples
+        anchor-idx                      (long anchor-idx)
+        ^Map join-counts                join-counts
         ^booleans unresolved-projection unresolved-projection
-        ^Set anchors (QueryKey$KeySet.)
+        ^Set anchors                    (QueryKey$KeySet.)
         candidate-pairs
         (long
-          (loop [i 0, total 0]
+          (loop [i     0,
+                 total 0]
             (if (< i (.size scan-tuples))
               (let [^objects tuple (.get scan-tuples i)
                     anchor         (aget tuple anchor-idx)
@@ -491,21 +504,21 @@
   "Map each join key to the bitmap of distinct projected values reachable on
    the hash side."
   [hash-tuples hash-key-fn value-idx value-ordinals roaring? domain-size]
-  (let [^List hash-tuples hash-tuples
-        value-idx (long value-idx)
+  (let [^List hash-tuples   hash-tuples
+        value-idx           (long value-idx)
         ^Map value-ordinals value-ordinals
-        domain-size (long domain-size)
-        ^Map adjacency (QueryKey$KeyMap.)]
+        domain-size         (long domain-size)
+        ^Map adjacency      (QueryKey$KeyMap.)]
     ;; Each join key maps to the distinct projected values reachable on the
     ;; hash side.
     (dotimes [i (.size hash-tuples)]
-      (let [^objects tuple (.get hash-tuples i)
-            join-key       (hash-key-fn tuple)
-            values         (or (.get adjacency join-key)
-                               (let [values (composition-bitmap
-                                              roaring? domain-size)]
-                                 (.put adjacency join-key values)
-                                 values))
+      (let [^objects tuple  (.get hash-tuples i)
+            join-key        (hash-key-fn tuple)
+            values          (or (.get adjacency join-key)
+                                (let [values (composition-bitmap
+                                               roaring? domain-size)]
+                                  (.put adjacency join-key values)
+                                  values))
             ^Number ordinal (.get value-ordinals (aget tuple value-idx))]
         (composition-bitmap-add! roaring? values (.intValue ordinal))))
     adjacency))
@@ -551,14 +564,15 @@
 (defn- emit-dense-composition
   "Emit the composed relation tuples."
   [groups total-output vars anchor-var value-var ordinal-values roaring?]
-  (let [^Map groups groups
-        ^longs total-output total-output
-        ^List vars vars
+  (let [^Map groups              groups
+        ^longs total-output      total-output
+        ^List vars               vars
         ^FastList ordinal-values ordinal-values
-        anchor-pos (int (.indexOf vars anchor-var))
-        value-pos  (int (.indexOf vars value-var))
-        capacity   (int (Math/min (aget total-output 0) (long 1000000)))
-        output     (FastList. capacity)]
+        anchor-pos               (int (.indexOf vars anchor-var))
+        value-pos                (int (.indexOf vars value-var))
+        capacity
+        (int (Math/min (aget total-output 0) (long 1000000)))
+        output                   (FastList. capacity)]
     (doseq [^Map$Entry entry (.entrySet groups)]
       (let [anchor (.getKey entry)
             known  (.getValue entry)
@@ -601,26 +615,29 @@
                (seq common-attrs)
                (= 1 (count vars1))
                (= 1 (count vars2)))
-      (let [hash-first?  (< (.size tuples1) (.size tuples2))
+      (let [hash-first?       (< (.size tuples1) (.size tuples2))
             ^List hash-tuples (if hash-first? tuples1 tuples2)
             ^List scan-tuples (if hash-first? tuples2 tuples1)
-            hash-attrs   (if hash-first? attrs1 attrs2)
-            scan-attrs   (if hash-first? attrs2 attrs1)
-            value-var    (if hash-first? (first vars1) (first vars2))
-            anchor-var   (if hash-first? (first vars2) (first vars1))
-            value-idx    (int (hash-attrs value-var))
-            anchor-idx   (int (scan-attrs anchor-var))
-            lookup-value? (boolean (contains? qu/*lookup-attrs* value-var))
-            lookup-anchor? (boolean (contains? qu/*lookup-attrs* anchor-var))
-            ^booleans unresolved-projection (boolean-array 1)
-            [hash-key-fn _] (tuple-key-fns hash-attrs common-attrs)
+            hash-attrs        (if hash-first? attrs1 attrs2)
+            scan-attrs        (if hash-first? attrs2 attrs1)
+            value-var         (if hash-first? (first vars1) (first vars2))
+            anchor-var        (if hash-first? (first vars2) (first vars1))
+            value-idx         (int (hash-attrs value-var))
+            anchor-idx        (int (scan-attrs anchor-var))
+            lookup-value?     (boolean (contains? qu/*lookup-attrs* value-var))
+            lookup-anchor?    (boolean (contains? qu/*lookup-attrs* anchor-var))
+            ^booleans unresolved-projection
+            (boolean-array 1)
+            [hash-key-fn _]   (tuple-key-fns hash-attrs common-attrs)
             [scan-build-key-fn scan-key-fn]
             (tuple-key-fns scan-attrs common-attrs)
-            input-size     (long (+ (long (.size hash-tuples))
-                                    (.size scan-tuples)))
-            ^Map value-ordinals (QueryKey$KeyMap.)
-            ^FastList ordinal-values (FastList.)
-            ^Map join-counts (QueryKey$KeyMap.)]
+            input-size        (long (+ (long (.size hash-tuples))
+                                       (.size scan-tuples)))
+            ^Map value-ordinals
+            (QueryKey$KeyMap.)
+            ^FastList ordinal-values
+            (FastList.)
+            ^Map join-counts  (QueryKey$KeyMap.)]
         ;; Avoid an exact costing pass when a bounded sample finds no evidence
         ;; that either side reuses join keys enough for dense composition. An
         ;; actual lookup-ref sample also keeps its zero-cost early fallback;
@@ -666,9 +683,9 @@
                     [groups ^longs total-output]
                     (compose-dense-groups scan-tuples adjacency scan-key-fn
                                           anchor-idx roaring? domain-size)
-                    output (emit-dense-composition
-                             groups total-output vars anchor-var value-var
-                             ordinal-values roaring?)]
+                    output    (emit-dense-composition
+                                groups total-output vars anchor-var value-var
+                                ordinal-values roaring?)]
                 (-> (r/relation! (zipmap vars (range)) output)
                     (r/with-unique-key vars)
                     (vary-meta
@@ -707,30 +724,33 @@
           (r/relation! output-attrs output)
           (if-some [composed (dense-binary-composition rel1 rel2 vars)]
             composed
-            (let [common-attrs   (qu/intersect-keys attrs1 attrs2)
-                  hash-first?    (< (.size tuples1) (.size tuples2))
-                  ^List hash-input-tuples (if hash-first? tuples1 tuples2)
-                  ^List scan-tuples (if hash-first? tuples2 tuples1)
-                  hash-attrs     (if hash-first? attrs1 attrs2)
-                  scan-attrs     (if hash-first? attrs2 attrs1)
+            (let [common-attrs    (qu/intersect-keys attrs1 attrs2)
+                  hash-first?     (< (.size tuples1) (.size tuples2))
+                  ^List hash-input-tuples
+                  (if hash-first? tuples1 tuples2)
+                  ^List scan-tuples
+                  (if hash-first? tuples2 tuples1)
+                  hash-attrs      (if hash-first? attrs1 attrs2)
+                  scan-attrs      (if hash-first? attrs2 attrs1)
                   [hash-key-fn _] (tuple-key-fns hash-attrs common-attrs)
                   [_ scan-key-fn] (tuple-key-fns scan-attrs common-attrs)
                   ^LongObjectHashMap lhash
                   (when (== 1 (count common-attrs))
                     (hash-long-tuples hash-key-fn hash-input-tuples))
-                  ^Map hash   (when-not lhash
-                                    (hash-tuples hash-key-fn hash-input-tuples))
+                  ^Map hash
+                  (when-not lhash
+                        (hash-tuples hash-key-fn hash-input-tuples))
                   value-vars      (filterv
                                     #(and (contains? hash-attrs %)
                                           (not (contains? scan-attrs %)))
                                     vars)
                   anchor-vars     (filterv #(contains? scan-attrs %) vars)
                   composition?    (and (seq value-vars)
-                                        (not-any?
-                                          #(contains? qu/*lookup-attrs* %) vars)
-                                        (= (count vars)
-                                           (+ (count anchor-vars)
-                                              (count value-vars))))
+                                       (not-any?
+                                         #(contains? qu/*lookup-attrs* %) vars)
+                                       (= (count vars)
+                                          (+ (count anchor-vars)
+                                             (count value-vars))))
                   output-plan     (mapv
                                     (fn [var]
                                       (if-let [idx (get attrs1 var)]
@@ -748,19 +768,20 @@
                                     ^long idx))))
                     (.add output (aclone output-scratch)))]
               (if composition?
-                (let [value-key     (projection-key-fn hash-attrs value-vars)
-                      anchor-key    (projection-key-fn scan-attrs anchor-vars)
-                      value-domain  (QueryKey$KeySet.)
-                      groups        (QueryKey$KeyMap.)]
+                (let [value-key    (projection-key-fn hash-attrs value-vars)
+                      anchor-key   (projection-key-fn scan-attrs anchor-vars)
+                      value-domain (QueryKey$KeySet.)
+                      groups       (QueryKey$KeyMap.)]
                   (dotimes [i (.size hash-input-tuples)]
                     (.add value-domain
                           (value-key (.get hash-input-tuples i))))
                   (let [domain-size (.size value-domain)]
                     (dotimes [i (.size scan-tuples)]
                       (let [^objects scan-tuple (.get scan-tuples i)
-                            anchor               (anchor-key scan-tuple)
-                            ^Set known       (.get groups anchor)]
-                        (when-not (and known (= (.size known) domain-size))
+                            anchor              (anchor-key scan-tuple)
+                            ^Set known          (.get groups anchor)]
+                        (when-not (and known
+                                       (= (.size known) domain-size))
                           (let [join-key (scan-key-fn scan-tuple)]
                             (when-some [bucket (if lhash
                                                  (long-bucket lhash join-key)
@@ -822,8 +843,10 @@
 
 (defn subtract-rel
   [a b]
-  (let [{attrs-a :attrs, ^List tuples-a :tuples} a
-        {attrs-b :attrs, ^List tuples-b :tuples} b
+  (let [{attrs-a :attrs, ^List tuples-a :tuples}
+        a
+        {attrs-b :attrs, ^List tuples-b :tuples}
+        b
         attrs    (qu/intersect-keys attrs-a attrs-b)
         key-fn-b (tuple-key-fn attrs-b attrs)
         key-fn-a (second (tuple-key-fns attrs-a attrs))
@@ -850,7 +873,8 @@
         width     (+ (count (:attrs left)) (count (:attrs right)))
         workspace (reserve! 0 (allocation-bytes (+ 4096 (* 128 width))
                                                 m (+ 512 (* 32 width))))
-        retained  (volatile! nil) success? (volatile! false)]
+        retained  (volatile! nil)
+        success?  (volatile! false)]
     (try
       (vreset! retained
                (reserve! n (allocation-bytes (+ 2048 (* 128 width)) n 16)))
@@ -862,4 +886,5 @@
         result)
       (finally
         (release! workspace)
-        (when (and @retained (not @success?)) (release! @retained))))))
+        (when (and @retained
+                   (not @success?)) (release! @retained))))))

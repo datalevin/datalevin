@@ -15,7 +15,7 @@
    [datalevin.bits :as b]
    [datalevin.constants :as c]
    [datalevin.db :as db]
-   [datalevin.inline :refer [assoc]]
+   [datalevin.inline :as inl :refer [assoc]]
    [datalevin.interface :as i]
    [datalevin.lmdb :as lmdb]
    [datalevin.pipe :as p]
@@ -91,7 +91,8 @@
         (object-array (map bindings output-cols))))))
 
 (defn- read-correlated-all
-  [path demand bounds work db input-cols access-cols output-cols source observe-batch]
+  [path demand bounds work db input-cols access-cols output-cols source
+   observe-batch]
   (let [tuples (FastList.)]
     (doseq [input-tuple source]
       (let [bindings   (tuple-bindings input-cols input-tuple)
@@ -107,7 +108,8 @@
 (defn read-step-access
   [path demand bounds work db input-cols access-cols cols source observe-batch]
   (if (and (= :query-source (:method path))
-           (satisfies? qaccess/IBatchedAccessMethod (:implementation path)))
+           (inl/implements-protocol? qaccess/IBatchedAccessMethod
+                                     (:implementation path)))
     (qaccess/-execute-batched-access
       (:implementation path) path demand bounds work
       db input-cols cols source)
@@ -205,15 +207,16 @@
             (let [domain  (b/bitmap64)
                   visited (long-array 1)
 
-                  _ (i/visit-list-key-range
-                      lmdb c/ave
-                      (fn [entry]
-                        (let [n (aget visited 0)]
-                          (when (zero? (bit-and n 4095)) (parallel/check!))
-                          (aset visited 0 (unchecked-inc n)))
-                        (b/bitmap64-add
-                          domain (.getLong ^ByteBuffer (lmdb/v entry) 0)))
-                      [:closed key key] :avg :id true)
+                  _
+                  (i/visit-list-key-range
+                    lmdb c/ave
+                    (fn [entry]
+                      (let [n (aget visited 0)]
+                        (when (zero? (bit-and n 4095)) (parallel/check!))
+                        (aset visited 0 (unchecked-inc n)))
+                      (b/bitmap64-add
+                        domain (.getLong ^ByteBuffer (lmdb/v entry) 0)))
+                    [:closed key key] :avg :id true)
 
                   member? #(b/bitmap64-contains? domain (long %))
                   run
@@ -231,7 +234,8 @@
                                     (int (quot (* (long i) n) ranges))
                                     (int (quot (* (inc (long i)) n) ranges))))
                         (range ranges))))]
-              (if (and (seq results) (every? some? results))
+              (if (and (seq results)
+                       (every? some? results))
                 (let [out (FastList.)]
                   (doseq [^List rows results] (.addAll out rows))
                   out)

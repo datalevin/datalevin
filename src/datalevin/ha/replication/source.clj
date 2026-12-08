@@ -66,7 +66,7 @@
 
 (defn- ha-default-follower-source-endpoints
   [m lease]
-  (let [local-endpoint (:ha-local-endpoint m)
+  (let [local-endpoint  (:ha-local-endpoint m)
         leader-endpoint (ha-leader-endpoint m lease)
         ordered-members (ordered-ha-members m)
         fallback-endpoints
@@ -126,7 +126,7 @@
 (defn- ha-source-watermark-lsn
   [leader-endpoint source-endpoint watermark]
   (when (:reachable? watermark)
-    (let [last-lsn (some-> (:last-applied-lsn watermark) long)
+    (let [last-lsn  (some-> (:last-applied-lsn watermark) long)
           txlog-lsn (some-> (or (:txlog-last-applied-lsn watermark)
                                 (:last-applied-lsn watermark))
                             long)]
@@ -137,8 +137,8 @@
 (defn- ha-source-authority-check
   [lease source-endpoint watermark]
   (let [leader-endpoint (:leader-endpoint lease)
-        leader-node-id (:leader-node-id lease)
-        lease-term (:term lease)]
+        leader-node-id  (:leader-node-id lease)
+        lease-term      (:term lease)]
     (cond
       (= source-endpoint leader-endpoint)
       {:ok? true}
@@ -397,7 +397,8 @@
       (if-let [source-endpoint (first remaining)]
         (let [attempt
               (try
-                (let [leader-source? (= source-endpoint leader-endpoint)
+                (let [leader-source?
+                      (= source-endpoint leader-endpoint)
                       source-watermark
                       (when-not leader-source?
                         (or (get source-watermarks
@@ -474,7 +475,9 @@
                            :gap-error
                            {:source-endpoint source-endpoint
                             :message
-                            "Follower txlog replay source is behind local cursor"
+                            (clojure.core/str
+                              "Follower txlog replay source is behind local "
+                              "cursor")
                             :data
                             {:error        :ha/txlog-source-behind
                              :expected-lsn (long next-lsn)

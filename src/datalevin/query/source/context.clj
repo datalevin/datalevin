@@ -27,9 +27,11 @@
     (cond
       (value/plain-map? query) (select-keys query [:query-source :timeout])
       (sequential? query)
-      (let [tokens (volatile! []) read! (inputs/item-reader query)]
+      (let [tokens (volatile! [])
+            read!  (inputs/item-reader query)]
         (try
-          (loop [section nil header {}]
+          (loop [section nil
+                 header  {}]
             (control/check-active! ctl)
             ;; Retain a conservative work charge until this walk completes;
             ;; an infinite top-level query cannot bypass the invocation quota.
@@ -54,7 +56,8 @@
   [runtime form]
   ;; Ordinary timeout syntax follows the first item of a sequential form.
   ;; Bound that descent without copying or walking an unused timeout tail.
-  (loop [form form depth 0]
+  (loop [form  form
+         depth 0]
     (control/check-active! (:control runtime))
     (when (> depth 128) (fail! :query-source/limit :syntax))
     (if (sequential? form) (recur (first form) (inc depth))
@@ -84,14 +87,19 @@
   [runtime form]
   (let [vector-form? (vector? form)
         ;; A custom value supplied its own charge, even if it looks like syntax.
-        _ (when (value/custom-value? form) (header! runtime form))
-        qm (if vector-form? (parser/query->map form) form)
-        options (:query-source qm)
-        timeout (:timeout qm)]
-    (when (and vector-form? (next options)) (fail! :query-source/invalid :context))
+        _            (when (value/custom-value? form) (header! runtime form))
+        qm           (if vector-form? (parser/query->map form) form)
+        options      (:query-source qm)
+        timeout      (:timeout qm)]
+    (when (and vector-form?
+               (next options)) (fail! :query-source/invalid
+                                                   :context))
     (cond-> qm
-      (some? options) (assoc :query-source (options! (if vector-form? (first options) options)))
-      (some? timeout) (assoc :timeout (timeout! runtime (if vector-form? (first timeout) timeout))))))
+      (some? options)
+      (assoc :query-source (options! (if vector-form? (first options) options)))
+      (some? timeout)
+      (assoc :timeout (timeout! runtime (if vector-form? (first timeout)
+                                          timeout))))))
 
 (defn read!
   "Read a bounded invocation header without copying query constants or input

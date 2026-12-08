@@ -43,20 +43,23 @@
 (defn validate-definition
   "Validate the owner-independent envelope without interpreting its payload."
   [entry props]
-  (let [body-keys (filter #(and (qualified-keyword? %) (= "definition" (name %)))
+  (let [body-keys (filter #(and (qualified-keyword? %)
+                                (= "definition" (name %)))
                           (keys props))]
     (when-not (and (keyword? (:datalevin/definition-kind props))
                    (= 1 (count body-keys))
                    (= 2 (count props))
                    (map? (get props (first body-keys))))
-      (raise "Schema definitions require a keyword kind and one owner-namespaced definition map"
+      (raise "Schema definitions require a keyword kind and one "
+             "owner-namespaced definition map"
              {:error :schema/validation :attribute entry})))
   props)
 
 (defn validate-schema-entry-transition
   "Definitions and native attributes cannot replace one another in place."
   [entry old-props new-props]
-  (when (and old-props (not= (definition? old-props) (definition? new-props)))
+  (when (and old-props
+             (not= (definition? old-props) (definition? new-props)))
     (raise "Cannot convert between a native attribute and a schema definition"
            {:error :schema/validation :attribute entry})))
 
@@ -64,7 +67,9 @@
   "Reject attribute conditions that require an opted-out AVE index."
   [schema attr]
   (when (:db/noindex (schema attr))
-    (raise "Attribute " attr " has :db/noindex true; call index-attr to enable value searches, or bind the entity before reading the attribute"
+    (raise "Attribute "
+           attr " has :db/noindex true; call index-attr to enable value "
+                "searches, or bind the entity before reading the attribute"
            {:error :query/unindexed-attribute :attribute attr})))
 
 (defn populated-attribute?
@@ -91,7 +96,8 @@
               (fn [kv]
                 (= aid (.-a ^Retrieved (b/read-buffer (lmdb/v kv) :avg))))
               [:all] :id [:all] :avg true)
-        (raise "Changing :db/noindex is not allowed when data exist; use index-attr to enable indexing"
+        (raise "Changing :db/noindex is not allowed when data exist; use "
+               "index-attr to enable indexing"
                {:error :schema/validation :attribute attr :key :db/noindex})))))
 
 (defn validate-closed-schema
@@ -100,7 +106,8 @@
   (when (definition? (schema attr))
     (raise "Schema definitions cannot store datoms"
            {:error :schema/definition-not-attribute :attribute attr}))
-  (when (and (opts :closed-schema?) (not (schema attr)))
+  (when (and (opts :closed-schema?)
+             (not (schema attr)))
     (raise "Attribute is not defined in schema when
 `:closed-schema?` is true: " attr {:attr attr :value value})))
 
@@ -133,14 +140,17 @@
         seen     (volatile! #{})
         violate? (volatile! false)
         visitor  (fn [kv]
-                   (let [avg ^Retrieved (b/read-buffer (lmdb/k kv) :avg)
-                         v   (idx/retrieved->v lmdb avg)
+                   (let [avg     ^Retrieved (b/read-buffer (lmdb/k kv) :avg)
+                         v       (idx/retrieved->v lmdb avg)
                          custom? (instance? CustomReference (.-v avg))
                          duplicate?
                          (if custom?
-                           (let [^bytes ref (.-reference ^CustomReference (.-v avg))
-                                 prefix (Arrays/copyOf ref (- (alength ref) Long/BYTES))]
-                             (when-not (Arrays/equals ^bytes @bucket ^bytes prefix)
+                           (let [^bytes ref
+                                 (.-reference ^CustomReference (.-v avg))
+                                 prefix (Arrays/copyOf
+                                          ref (- (alength ref) Long/BYTES))]
+                             (when-not (Arrays/equals ^bytes @bucket ^bytes
+                                                      prefix)
                                (vreset! bucket prefix)
                                (vreset! seen #{}))
                              (contains? @seen v))
@@ -159,7 +169,8 @@
 (defn validate-uniqueness-change
   "Validate uniqueness change is consistent with existing data."
   [store lmdb attr old new]
-  (when (and (not old) new)
+  (when (and (not old)
+             new)
     (let [low-datom  (d/datom c/e0 attr c/v0)
           high-datom (d/datom c/emax attr c/vmax)]
       (when (populated? store :ave low-datom high-datom)
@@ -333,7 +344,7 @@
                 :option :ha-members}))
     (doseq [[idx m] (map-indexed vector members)]
       (validate-ha-member m idx))
-    (let [node-ids (mapv :node-id members)
+    (let [node-ids   (mapv :node-id members)
           sorted-ids (vec (sort node-ids))]
       (when-not (= (count node-ids) (count (set node-ids)))
         (raise "Option :ha-members contains duplicate :node-id values"
@@ -356,7 +367,9 @@
             :option option
             :value  hook}))
   (let [cmd (:cmd hook)]
-    (when-not (and (vector? cmd) (seq cmd) (every? u/non-blank-string? cmd))
+    (when-not (and (vector? cmd)
+                   (seq cmd)
+                   (every? u/non-blank-string? cmd))
       (raise (str "HA " hook-label
                   " hook :cmd must be a non-empty vector of non-blank strings")
              {:error  :ha/validation
@@ -370,7 +383,9 @@
                               " hook :retries must be a non-negative integer")]
                         [:retry-delay-ms u/non-negative-int?
                          (str "HA " hook-label
-                              " hook :retry-delay-ms must be a non-negative integer")]]]
+                              (clojure.core/str
+                                " hook :retry-delay-ms must be a "
+                                "non-negative integer"))]]]
     (when-not (pred (get hook k))
       (raise msg
              {:error  :ha/validation
@@ -387,7 +402,8 @@
   [hook]
   (when-not (some? hook)
     (raise
-      "Consensus HA requires :ha-fencing-hook at startup; failover is disabled without it"
+      "Consensus HA requires :ha-fencing-hook at startup; failover is "
+      "disabled without it"
       {:error :ha/missing-fencing-hook
        :option :ha-fencing-hook
        :value hook}))
@@ -410,15 +426,17 @@
     (when-not (and (u/non-blank-string? username)
                    (not (s/includes? username ":")))
       (raise
-        "Option :ha-client-credentials :username must be a non-blank string without ':'"
+        "Option :ha-client-credentials :username must be a non-blank string "
+        "without ':'"
         {:error       :ha/validation
          :option      :ha-client-credentials
          :credentials credentials}))
     (when-not (u/non-blank-string? password)
-      (raise "Option :ha-client-credentials :password must be a non-blank string"
-             {:error       :ha/validation
-              :option      :ha-client-credentials
-              :credentials credentials})))
+      (raise
+        "Option :ha-client-credentials :password must be a non-blank string"
+        {:error       :ha/validation
+         :option      :ha-client-credentials
+         :credentials credentials})))
   true)
 
 (defn- validate-ha-voter
@@ -476,11 +494,12 @@
    (when (or require-local-runtime?
              (contains? cp :raft-dir))
      (when-not (u/non-blank-string? (:raft-dir cp))
-       (raise "Option :ha-control-plane :raft-dir must be a non-blank durable path"
-              {:error  :ha/validation
-               :option :ha-control-plane
-               :field  :raft-dir
-               :value  (:raft-dir cp)})))
+       (raise
+         "Option :ha-control-plane :raft-dir must be a non-blank durable path"
+         {:error  :ha/validation
+          :option :ha-control-plane
+          :field  :raft-dir
+          :value  (:raft-dir cp)})))
    (doseq [[k v] [[:rpc-timeout-ms (:rpc-timeout-ms cp)]
                   [:election-timeout-ms (:election-timeout-ms cp)]
                   [:operation-timeout-ms (:operation-timeout-ms cp)]]]
@@ -516,11 +535,12 @@
                  :peer-ids peer-ids}))
        (when (or require-local-runtime? local-peer-present?)
          (when-not (= local-count 1)
-           (raise "HA local control-plane peer must appear exactly once in :voters"
-                  {:error         :ha/validation
-                   :option        :ha-control-plane
-                   :local-peer-id local-peer-id
-                   :matches       local-count})))
+           (raise
+             "HA local control-plane peer must appear exactly once in :voters"
+             {:error         :ha/validation
+              :option        :ha-control-plane
+              :local-peer-id local-peer-id
+              :matches       local-count})))
        (when-not (= (count promotable-node-ids)
                     (count (set promotable-node-ids)))
          (raise "Promotable HA voters must map one-to-one by :ha-node-id"
@@ -559,7 +579,7 @@
 (defn derive-ha-membership-hash
   "Derive deterministic SHA-256 membership hash for consensus HA options."
   [opts]
-  (let [payload (pr-str (canonical-ha-membership-payload opts))
+  (let [payload           (pr-str (canonical-ha-membership-payload opts))
         ^MessageDigest md (MessageDigest/getInstance "SHA-256")]
     (u/hexify (.digest md (.getBytes payload StandardCharsets/UTF_8)))))
 
@@ -580,7 +600,8 @@
   [opts]
   (let [opts (or opts {})
         mode (:ha-mode opts)]
-    (when (and (some? mode) (not= mode :consensus-lease))
+    (when (and (some? mode)
+               (not= mode :consensus-lease))
       (raise "Option :ha-mode expects nil or :consensus-lease"
              {:error  :ha/validation
               :option :ha-mode
@@ -593,18 +614,21 @@
                 :option :wal?
                 :value  (:wal? opts)}))
       (when (= :relaxed (:wal-durability-profile opts))
-        (raise "Consensus-lease HA requires :wal-durability-profile :strict or :extra"
+        (raise "Consensus-lease HA requires :wal-durability-profile :strict "
+               "or :extra"
                {:error  :ha/validation
                 :option :wal-durability-profile
                 :value  (:wal-durability-profile opts)}))
       (let [node-id                (:ha-node-id opts)
-            members                (validate-ha-members-shape (:ha-members opts))
+            members                (validate-ha-members-shape
+                                     (:ha-members opts))
             member-ids             (mapv :node-id members)
             member-id-set          (set member-ids)
             renew-ms               (:ha-lease-renew-ms opts)
             timeout-ms             (:ha-lease-timeout-ms opts)
             stale-leader-window-ms
-            (when (and (integer? renew-ms) (integer? timeout-ms))
+            (when (and (integer? renew-ms)
+                       (integer? timeout-ms))
               (- (long timeout-ms) (long renew-ms)))
             base-delay-ms          (:ha-promotion-base-delay-ms opts)
             rank-delay-ms          (:ha-promotion-rank-delay-ms opts)
@@ -621,22 +645,25 @@
             follower-target-batch-bytes
             (long (or (:ha-follower-target-batch-bytes opts)
                       c/*ha-follower-target-batch-bytes*))
-            cp                     (validate-ha-control-plane-shape (:ha-control-plane opts) false)
+            cp                     (validate-ha-control-plane-shape
+                                     (:ha-control-plane opts) false)
             voters                 (:voters cp)
             local-peer-id          (:local-peer-id cp)
             local-voter            (when local-peer-id
-                                     (first (filter #(= local-peer-id (:peer-id %))
-                                                    voters)))
+                                     (first
+                                       (filter #(= local-peer-id (:peer-id %))
+                                               voters)))
             promotable-node-id-set (->> voters
                                         (filter :promotable?)
                                         (map :ha-node-id)
                                         set)
             db-identity            (:db-identity opts)]
         (when-not (u/non-blank-string? db-identity)
-          (raise "Option :db-identity must be a non-blank string in consensus mode"
-                 {:error  :ha/validation
-                  :option :db-identity
-                  :value  db-identity}))
+          (raise
+            "Option :db-identity must be a non-blank string in consensus mode"
+            {:error  :ha/validation
+             :option :db-identity
+             :value  db-identity}))
         (when-not (and (u/positive-int? renew-ms)
                        (u/positive-int? timeout-ms)
                        (u/positive-int? base-delay-ms)
@@ -648,10 +675,11 @@
                   :base-delay-ms base-delay-ms
                   :rank-delay-ms rank-delay-ms}))
         (when-not (u/non-negative-int? max-lag-lsn)
-          (raise "Option :ha-max-promotion-lag-lsn must be a non-negative integer"
-                 {:error  :ha/validation
-                  :option :ha-max-promotion-lag-lsn
-                  :value  max-lag-lsn}))
+          (raise
+            "Option :ha-max-promotion-lag-lsn must be a non-negative integer"
+            {:error  :ha/validation
+             :option :ha-max-promotion-lag-lsn
+             :value  max-lag-lsn}))
         (when-not (u/non-negative-int? demotion-drain-ms)
           (raise "Option :ha-demotion-drain-ms must be a non-negative integer"
                  {:error  :ha/validation
@@ -663,15 +691,17 @@
                   :option :ha-clock-skew-budget-ms
                   :value  clock-skew-budget-ms}))
         (when-not (u/positive-int? follower-max-batch-records)
-          (raise "Option :ha-follower-max-batch-records must be a positive integer"
-                 {:error  :ha/validation
-                  :option :ha-follower-max-batch-records
-                  :value  follower-max-batch-records}))
+          (raise
+            "Option :ha-follower-max-batch-records must be a positive integer"
+            {:error  :ha/validation
+             :option :ha-follower-max-batch-records
+             :value  follower-max-batch-records}))
         (when-not (u/positive-int? follower-target-batch-bytes)
-          (raise "Option :ha-follower-target-batch-bytes must be a positive integer"
-                 {:error  :ha/validation
-                  :option :ha-follower-target-batch-bytes
-                  :value  follower-target-batch-bytes}))
+          (raise
+            "Option :ha-follower-target-batch-bytes must be a positive integer"
+            {:error  :ha/validation
+             :option :ha-follower-target-batch-bytes
+             :value  follower-target-batch-bytes}))
         (when (< (long timeout-ms) (unchecked-multiply 2 (long renew-ms)))
           (raise "Option :ha-lease-timeout-ms must be >= 2 * :ha-lease-renew-ms"
                  {:error               :ha/validation
@@ -682,7 +712,9 @@
                   (> (unchecked-multiply 2 (long clock-skew-budget-ms))
                      (long stale-leader-window-ms)))
           (raise
-            (str "Option :ha-clock-skew-budget-ms is too large for the lease window; "
+            (str (clojure.core/str
+                   "Option :ha-clock-skew-budget-ms is too large for the "
+                   "lease window; ")
                  "require 2 * :ha-clock-skew-budget-ms <= "
                  "(:ha-lease-timeout-ms - :ha-lease-renew-ms)")
             {:error                   :ha/validation
@@ -698,9 +730,11 @@
         (when (some? (:ha-clock-skew-hook opts))
           (validate-ha-clock-skew-hook-shape (:ha-clock-skew-hook opts)))
         (let [missing (seq (sort (remove promotable-node-id-set member-id-set)))
-              extras  (seq (sort (remove member-id-set promotable-node-id-set)))]
+              extras  (seq
+                        (sort (remove member-id-set promotable-node-id-set)))]
           (when (or missing extras)
-            (raise "Promotable control-plane voters must map exactly to :ha-members node IDs"
+            (raise "Promotable control-plane voters must map exactly to "
+                   ":ha-members node IDs"
                    {:error                     :ha/validation
                     :missing-promotable-voters missing
                     :extra-promotable-voters   extras
@@ -708,10 +742,11 @@
                     :promotable-voters         (sort promotable-node-id-set)})))
         (when (some? node-id)
           (when-not (u/positive-int? node-id)
-            (raise "Option :ha-node-id must be a positive integer in consensus mode"
-                   {:error  :ha/validation
-                    :option :ha-node-id
-                    :value  node-id}))
+            (raise
+              "Option :ha-node-id must be a positive integer in consensus mode"
+              {:error  :ha/validation
+               :option :ha-node-id
+               :value  node-id}))
           (when-not (contains? member-id-set node-id)
             (raise "Option :ha-node-id must exist in :ha-members"
                    {:error      :ha/validation
@@ -720,28 +755,32 @@
                     :ha-members member-ids}))
           (when local-voter
             (when-not (:promotable? local-voter)
-              (raise "Local control-plane voter must be promotable in consensus mode"
-                     {:error         :ha/validation
-                      :local-peer-id local-peer-id
-                      :voter         local-voter}))
+              (raise
+                "Local control-plane voter must be promotable in consensus mode"
+                {:error         :ha/validation
+                 :local-peer-id local-peer-id
+                 :voter         local-voter}))
             (when-not (= node-id (:ha-node-id local-voter))
-              (raise "Local control-plane voter :ha-node-id must match :ha-node-id"
-                     {:error       :ha/validation
-                      :ha-node-id  node-id
-                      :local-voter local-voter}))))
+              (raise
+                "Local control-plane voter :ha-node-id must match :ha-node-id"
+                {:error       :ha/validation
+                 :ha-node-id  node-id
+                 :local-voter local-voter}))))
         (when-let [expected (:ha-membership-hash opts)]
           (when-not (u/non-blank-string? expected)
-            (raise "Option :ha-membership-hash must be a non-blank string when provided"
+            (raise "Option :ha-membership-hash must be a non-blank string "
+                   "when provided"
                    {:error  :ha/validation
                     :option :ha-membership-hash
                     :value  expected}))
           (let [derived (derive-ha-membership-hash opts)]
             (when-not (= expected derived)
-              (raise "Local HA membership hash does not match authoritative hash"
-                     {:error    :ha/validation
-                      :option   :ha-membership-hash
-                      :expected expected
-                      :derived  derived})))))))
+              (raise
+                "Local HA membership hash does not match authoritative hash"
+                {:error    :ha/validation
+                 :option   :ha-membership-hash
+                 :expected expected
+                 :derived  derived})))))))
   opts)
 
 (defn validate-ha-options
@@ -755,7 +794,8 @@
             members       (:ha-members opts)
             member-ids    (mapv :node-id members)
             member-id-set (set member-ids)
-            cp            (validate-ha-control-plane-shape (:ha-control-plane opts))
+            cp            (validate-ha-control-plane-shape
+                            (:ha-control-plane opts))
             voters        (:voters cp)
             local-peer-id (:local-peer-id cp)
             local-voter   (first (filter #(= local-peer-id (:peer-id %))
@@ -764,10 +804,11 @@
           (validate-ha-fencing-hook-required
             (:ha-fencing-hook opts)))
         (when-not (u/positive-int? node-id)
-          (raise "Option :ha-node-id must be a positive integer in consensus mode"
-                 {:error  :ha/validation
-                  :option :ha-node-id
-                  :value  node-id}))
+          (raise
+            "Option :ha-node-id must be a positive integer in consensus mode"
+            {:error  :ha/validation
+             :option :ha-node-id
+             :value  node-id}))
         (when-not (contains? member-id-set node-id)
           (raise "Option :ha-node-id must exist in :ha-members"
                  {:error      :ha/validation
@@ -775,10 +816,11 @@
                   :ha-node-id node-id
                   :ha-members member-ids}))
         (when-not (:promotable? local-voter)
-          (raise "Local control-plane voter must be promotable in consensus mode"
-                 {:error         :ha/validation
-                  :local-peer-id local-peer-id
-                  :voter         local-voter}))
+          (raise
+            "Local control-plane voter must be promotable in consensus mode"
+            {:error         :ha/validation
+             :local-peer-id local-peer-id
+             :voter         local-voter}))
         (when-not (= node-id (:ha-node-id local-voter))
           (raise "Local control-plane voter :ha-node-id must match :ha-node-id"
                  {:error       :ha/validation
@@ -811,9 +853,14 @@
 
       (= k :ha-control-plane)
       (when (some? v)
-        (when-let [local-fields (seq (sort (filter #(contains? v %)
-                                                   non-persistable-ha-control-plane-option-keys)))]
-          (raise "Option :ha-control-plane cannot persist node-local fields via assoc-opt"
+        (when-let [local-fields
+                   (seq
+                     (sort
+                       (filter
+                         #(contains? v %)
+                         non-persistable-ha-control-plane-option-keys)))]
+          (raise "Option :ha-control-plane cannot persist node-local fields "
+                 "via assoc-opt"
                  {:option       k
                   :value        v
                   :local-fields local-fields}))
@@ -835,17 +882,21 @@
                {:option k :value v}))
 
       (= k :write-batch-delay-us)
-      (when-not (and (integer? v) (<= 0 (long v) 1000000))
-        (raise "Option :write-batch-delay-us expects an integer from 0 to 1000000"
-               {:option k :value v}))
+      (when-not (and (integer? v)
+                     (<= 0 (long v) 1000000))
+        (raise
+          "Option :write-batch-delay-us expects an integer from 0 to 1000000"
+          {:option k :value v}))
 
       (non-negative-int-opts k)
-      (when-not (and (integer? v) (not (neg? ^long v)))
+      (when-not (and (integer? v)
+                     (not (neg? ^long v)))
         (raise "Option " k " expects a non-negative integer, got " v
                {:option k :value v}))
 
       (positive-int-opts k)
-      (when-not (and (integer? v) (pos? ^long v))
+      (when-not (and (integer? v)
+                     (pos? ^long v))
         (raise "Option " k " expects a positive integer, got " v
                {:option k :value v}))
 
@@ -873,7 +924,8 @@
   "Validate that a key does not exceed the LMDB max key size (511 bytes).
    For KV API use — Datalog keys use the giant mechanism and never overflow."
   [key key-type]
-  (when (and key (not (size-exempt-key-types key-type)))
+  (when (and key
+             (not (size-exempt-key-types key-type)))
     (when (> ^long (b/measure-size key) c/+max-key-size+)
       (raise "Key cannot be larger than 511 bytes" {:input key}))))
 
@@ -936,7 +988,8 @@
 (defn validate-encoded-key
   "LMDB keys and duplicate values contain between 1 and 511 encoded bytes."
   [value]
-  (when-not (and (bytes? value) (<= 1 (alength ^bytes value) c/+max-key-size+))
+  (when-not (and (bytes? value)
+                 (<= 1 (alength ^bytes value) c/+max-key-size+))
     (raise "Encoded key or duplicate value must contain 1 to 511 bytes"
            {:error :kv/invalid-encoded-size})))
 
@@ -944,9 +997,16 @@
   "Validate physical WAL rows without interpreting their :raw bytes as user
   data types. Typed metadata retains its ordinary validation."
   [^KVTxData tx validate-data?]
-  (let [op (.-op tx) k (.-k tx) kt (.-kt tx) v (.-v tx) vt (.-vt tx)]
+  (let [op (.-op tx)
+        k  (.-k tx)
+        kt (.-kt tx)
+        v  (.-v tx)
+        vt (.-vt tx)]
     (if (= :clear op)
-      (when-not (and (nil? k) (nil? v) (= :raw kt) (= :raw vt)
+      (when-not (and (nil? k)
+                     (nil? v)
+                     (= :raw kt)
+                     (= :raw vt)
                      (empty? (.-flags tx)))
         (raise "Invalid physical DBI clear" {:error :kv/invalid-encoded-size}))
       (do
@@ -959,14 +1019,16 @@
                                  (if (#{:put-list :del-list} op)
                                    (validate-encoded-key v)
                                    (when-not (bytes? v)
-                                     (raise "Physical WAL value must contain encoded bytes" {})))
+                                     (raise "Physical WAL value must "
+                                            "contain encoded bytes" {})))
                                  (validate-kv-value v vt validate-data?)))]
           (case op
             :put (validate-value v)
             (:put-list :del-list)
             (do
               (when-not (or (sequential? v) (instance? java.util.List v))
-                (raise "Physical WAL list value must be a sequential collection" {}))
+                (raise "Physical WAL list value must be a sequential collection"
+                       {}))
               (doseq [value v] (validate-value value)))
             :del nil))))))
 
@@ -1030,7 +1092,10 @@
                  :key       :db.attr/preds
                  :value     preds}]
     (when-not preds'
-      (raise a " :db.attr/preds must be a qualified symbol, predicate UDF descriptor map, registered UDF keyword id, or a sequential collection of those"
+      (raise
+        a " :db.attr/preds must be a qualified symbol, predicate UDF "
+          "descriptor map, registered UDF keyword id, or a sequential "
+          "collection of those"
                ex-data))
     (when (empty? preds')
       (raise a " :db.attr/preds cannot be empty" ex-data))
@@ -1038,7 +1103,9 @@
       (cond
         (symbol? pred)
         (when-not (qualified-symbol? pred)
-          (raise a " :db.attr/preds entries must be qualified symbols, predicate UDF descriptor maps, or registered UDF keyword ids, got: "
+          (raise
+            a " :db.attr/preds entries must be qualified symbols, predicate "
+              "UDF descriptor maps, or registered UDF keyword ids, got: "
                    pred
                    (assoc ex-data :predicate pred)))
 
@@ -1049,7 +1116,9 @@
         nil
 
         :else
-        (raise a " :db.attr/preds entries must be qualified symbols, predicate UDF descriptor maps, or registered UDF keyword ids, got: "
+        (raise
+          a " :db.attr/preds entries must be qualified symbols, predicate "
+            "UDF descriptor maps, or registered UDF keyword ids, got: "
                  pred
                  (assoc ex-data :predicate pred))))))
 
@@ -1068,7 +1137,8 @@
     (when (empty? domains)
       (raise a " :db.embedding/domains cannot be empty" ex-data))
     (doseq [domain domains]
-      (when-not (and (string? domain) (not (s/blank? domain)))
+      (when-not (and (string? domain)
+                     (not (s/blank? domain)))
         (raise a " :db.embedding/domains entries must be non-blank strings"
                  (assoc ex-data :value domain))))))
 
@@ -1128,7 +1198,8 @@
                 :option :embedding-domains
                 :value embedding-domains}))
     (doseq [[domain config] embedding-domains]
-      (when-not (and (string? domain) (not (s/blank? domain)))
+      (when-not (and (string? domain)
+                     (not (s/blank? domain)))
         (raise "Embedding domain names must be non-blank strings"
                  {:error :store/validation
                   :option :embedding-domains
@@ -1170,7 +1241,8 @@
                 :option :search-domains
                 :value search-domains}))
     (doseq [[domain config] search-domains]
-      (when-not (and (string? domain) (not (s/blank? domain)))
+      (when-not (and (string? domain)
+                     (not (s/blank? domain)))
         (raise "Search domain names must be non-blank strings"
                  {:error :store/validation
                   :option :search-domains
@@ -1206,7 +1278,8 @@
                 :option :vector-domains
                 :value vector-domains}))
     (doseq [[domain config] vector-domains]
-      (when-not (and (string? domain) (not (s/blank? domain)))
+      (when-not (and (string? domain)
+                     (not (s/blank? domain)))
         (raise "Vector domain names must be non-blank strings"
                  {:error :store/validation
                   :option :vector-domains
@@ -1229,8 +1302,10 @@
                 :selector selector}))
     (doseq [seg segments]
       (when-not (or (keyword? seg) (string? seg)
-                    (and (integer? seg) (not (neg? ^long seg))))
-        (raise "Idoc path selector segments must be keywords, strings, or non-negative integers"
+                    (and (integer? seg)
+                         (not (neg? ^long seg))))
+        (raise "Idoc path selector segments must be keywords, strings, or "
+               "non-negative integers"
                  {:error :store/validation
                   :where where
                   :key k
@@ -1276,7 +1351,8 @@
                 :option :idoc-domains
                 :value idoc-domains}))
     (doseq [[domain config] idoc-domains]
-      (when-not (and (string? domain) (not (s/blank? domain)))
+      (when-not (and (string? domain)
+                     (not (s/blank? domain)))
         (raise "Idoc domain names must be non-blank strings"
                  {:error :store/validation
                   :option :idoc-domains
@@ -1293,9 +1369,12 @@
     (when (contains? opts k)
       (validate-option-mutation k (get opts k))))
   (let [base-ms (:async-secondary-index-retry-base-ms opts)
-        max-ms (:async-secondary-index-retry-max-ms opts)]
-    (when (and base-ms max-ms (> (long base-ms) (long max-ms)))
-      (raise "Option :async-secondary-index-retry-base-ms must be <= :async-secondary-index-retry-max-ms"
+        max-ms  (:async-secondary-index-retry-max-ms opts)]
+    (when (and base-ms
+               max-ms
+               (> (long base-ms) (long max-ms)))
+      (raise "Option :async-secondary-index-retry-base-ms must be <= "
+             ":async-secondary-index-retry-max-ms"
                {:option :async-secondary-index-retry-base-ms
                 :value base-ms
                 :max-retry-ms max-ms})))
@@ -1310,10 +1389,12 @@
   (doseq [[a kv] schema :when (not (definition? kv))]
     (let [comp? (:db/isComponent kv false)]
       (validate-schema-key a :db/isComponent (:db/isComponent kv) #{true false})
-      (when (and comp? (not (identical? (:db/valueType kv) :db.type/ref)))
+      (when (and comp?
+                 (not (identical? (:db/valueType kv) :db.type/ref)))
         (raise
           "Bad attribute specification for " a
-          ": {:db/isComponent true} should also have {:db/valueType :db.type/ref}"
+          ": {:db/isComponent true} should also have {:db/valueType "
+          ":db.type/ref}"
           {:error     :schema/validation
            :attribute a
            :key       :db/isComponent})))
@@ -1369,7 +1450,8 @@
                (not (some tuple-props (keys kv))))
       (raise
         "Bad attribute specification for " a
-        ": {:db/valueType :db.type/tuple} should also have :db/tupleAttrs, :db/tupleTypes, or :db/tupleType"
+        ": {:db/valueType :db.type/tuple} should also have :db/tupleAttrs, :"
+        "db/tupleTypes, or :db/tupleType"
         {:error     :schema/validation
          :attribute a
          :key       :db/valueType}))
@@ -1384,7 +1466,8 @@
 
         (let [attrs (:db/tupleAttrs kv)]
           (when-not (sequential? attrs)
-            (raise a " :db/tupleAttrs must be a sequential collection, got: " attrs ex-data))
+            (raise a " :db/tupleAttrs must be a sequential collection, got: "
+                   attrs ex-data))
 
           (when (empty? attrs)
             (raise a " :db/tupleAttrs can\u2019t be empty" ex-data))
@@ -1392,17 +1475,25 @@
           (doseq [attr attrs
                   :let [ex-data (assoc ex-data :value attr)]]
             (when (definition? (schema attr))
-              (raise a " :db/tupleAttrs must refer to native attributes" ex-data))
+              (raise a " :db/tupleAttrs must refer to native attributes"
+                     ex-data))
             (when (contains? (schema attr) :db/tupleAttrs)
-              (raise a " :db/tupleAttrs can\u2019t depend on another tuple attribute: " attr ex-data))
+              (raise
+                a
+                " :db/tupleAttrs can\u2019t depend on another tuple attribute: "
+                attr ex-data))
 
-            (when (identical? :db.cardinality/many (:db/cardinality (schema attr)))
-              (raise a " :db/tupleAttrs can\u2019t depend on :db.cardinality/many attribute: " attr ex-data))
+            (when (identical? :db.cardinality/many
+                              (:db/cardinality (schema attr)))
+              (raise
+                a " :db/tupleAttrs can’t depend on :db.cardinality/many "
+                  "attribute: " attr ex-data))
 
             (when-let [value-type (:db/valueType (schema attr))]
               (when-not (c/tuple-value-types value-type)
                 (raise
-                  a " :db/tupleAttrs can\u2019t depend on attribute with unsupported tuple component type: "
+                  a " :db/tupleAttrs can’t depend on attribute with "
+                    "unsupported tuple component type: "
                   attr " (" value-type ")" ex-data)))))))
 
     (when (contains? kv :db/tupleType)
@@ -1412,7 +1503,8 @@
             attr    (:db/tupleType kv)]
         (when-not (c/tuple-value-types attr)
           (raise
-            a " :db/tupleType must be a supported scalar tuple component type, got: "
+            a " :db/tupleType must be a supported scalar tuple component "
+              "type, got: "
             attr ex-data))))
 
     (when (contains? kv :db/tupleTypes)
@@ -1420,10 +1512,12 @@
                      :attribute a
                      :key       :db/tupleTypes}
             attrs   (:db/tupleTypes kv)]
-        (when-not (and (sequential? attrs) (< 1 (count attrs))
+        (when-not (and (sequential? attrs)
+                       (< 1 (count attrs))
                        (every? c/tuple-value-types attrs))
           (raise
-            a " :db/tupleTypes must be a sequential collection of more than one supported scalar tuple component types, got: "
+            a " :db/tupleTypes must be a sequential collection of more than "
+              "one supported scalar tuple component types, got: "
             attrs ex-data))))))
 
 (defn validate-attr
@@ -1442,11 +1536,13 @@
 
 (defn validate-datom-unique
   "Validate unique constraint on a datom. Called from db.clj's validate-datom
-   with pre-resolved unique? and found? predicates to avoid circular dependency."
+   with pre-resolved unique? and found? predicates to avoid circular
+   dependency."
   [unique? ^Datom datom found?]
   (let [a (.-a datom)
         v (.-v datom)]
-    (when (and unique? (d/datom-added datom))
+    (when (and unique?
+               (d/datom-added datom))
       (when-some [found (found?)]
         (raise "Cannot add " datom " because of unique constraint: " found
                  {:error     :transact/unique
@@ -1469,7 +1565,8 @@
     (if (<= 2 (count upsert-ids))
       (let [[e1 [a1 v1]] (first upsert-ids)
             [e2 [a2 v2]] (second upsert-ids)]
-        (raise "Conflicting upserts: " [a1 v1] " resolves to " e1 ", but " [a2 v2] " resolves to " e2
+        (raise "Conflicting upserts: " [a1 v1] " resolves to " e1 ", but "
+               [a2 v2] " resolves to " e2
                {:error     :transact/upsert
                 :assertion [e1 a1 v1]
                 :conflict  [e2 a2 v2]}))
@@ -1480,7 +1577,8 @@
                 (some? eid)
                 (not (tempid-fn? eid))
                 (not= upsert-id eid))
-          (raise "Conflicting upsert: " [a v] " resolves to " upsert-id ", but entity already has :db/id " eid
+          (raise "Conflicting upsert: " [a v] " resolves to " upsert-id
+                 ", but entity already has :db/id " eid
                  {:error     :transact/upsert
                   :assertion [upsert-id a v]
                   :conflict  {:db/id eid}}))
@@ -1543,15 +1641,18 @@
 (defn validate-tempid-op
   "Validate that tempids are only used with :db/add."
   [tempid? op entity]
-  (when (and tempid? (not (identical? op :db/add)))
-    (raise "Can't use tempid in '" entity "'. Tempids are allowed in :db/add only"
+  (when (and tempid?
+             (not (identical? op :db/add)))
+    (raise "Can't use tempid in '" entity
+           "'. Tempids are allowed in :db/add only"
              {:error :transact/syntax, :op entity})))
 
 (defn validate-ensure-arity
   "Validate :db/ensure arity: expected predicate and at least one argument."
   [argc entity]
   (when (< (long argc) 3)
-    (raise "Bad arity for :db/ensure, expected predicate and at least one argument: "
+    (raise
+      "Bad arity for :db/ensure, expected predicate and at least one argument: "
              entity
              {:error :transact/syntax
               :operation :db/ensure
@@ -1566,7 +1667,8 @@
                 (qualified-symbol? pred)
                 (udf/descriptor? pred)
                 (keyword? pred))
-    (raise ":db/ensure predicate must be a function, var, qualified symbol, UDF descriptor, or registered UDF id: "
+    (raise ":db/ensure predicate must be a function, var, qualified symbol, "
+           "UDF descriptor, or registered UDF id: "
              pred
              {:error :transact/syntax
               :operation :db/ensure
@@ -1601,12 +1703,14 @@
   [multival? e a ov nv datoms]
   (if multival?
     (when-not (some (fn [^Datom d] (d/value-equal? (.-v d) ov)) datoms)
-      (raise ":db.fn/cas failed on datom [" e " " a " " (map :v datoms) "], expected " ov
+      (raise ":db.fn/cas failed on datom [" e " " a " " (map :v datoms)
+             "], expected " ov
                {:error :transact/cas, :old datoms, :expected ov, :new nv}))
     (let [v (:v (first datoms))]
       (when-not (d/value-equal? v ov)
         (raise ":db.fn/cas failed on datom [" e " " a " " v "], expected " ov
-                 {:error :transact/cas, :old (first datoms), :expected ov, :new nv})))))
+                 {:error :transact/cas, :old (first datoms), :expected ov,
+                  :new nv})))))
 
 (defn validate-patch-idoc-arity
   "Validate patchIdoc arity: expected 4 or 5 items."
@@ -1626,11 +1730,14 @@
 (defn validate-patch-idoc-cardinality
   "Validate patchIdoc cardinality rules for old value."
   [many? old-v a]
-  (when (and many? (nil? old-v))
+  (when (and many?
+             (nil? old-v))
     (raise "Idoc patch requires old value for cardinality many attribute: "
              a {:attribute a}))
-  (when (and (not many?) (some? old-v))
-    (raise "Idoc patch old value is only supported for cardinality many attribute: "
+  (when (and (not many?)
+             (some? old-v))
+    (raise
+      "Idoc patch old value is only supported for cardinality many attribute: "
              a {:attribute a})))
 
 (defn validate-patch-idoc-old-value
@@ -1645,12 +1752,14 @@
   [fun op entity]
   (when-not (fn? fun)
     (raise "Entity " op " expected to have :db/fn attribute with fn? value"
-             {:error :transact/syntax, :operation :db.fn/call, :tx-data entity})))
+             {:error :transact/syntax, :operation :db.fn/call,
+              :tx-data entity})))
 
 (defn validate-installed-callable-entity
   "Validate stored function attributes on an entity map."
   [entity]
-  (when (and (contains? entity :db/fn) (contains? entity :db/udf))
+  (when (and (contains? entity :db/fn)
+             (contains? entity :db/udf))
     (raise "Entity cannot have both :db/fn and :db/udf at " entity
              {:error :transact/syntax, :tx-data entity}))
   (when (contains? entity :db/udf)
@@ -1667,7 +1776,8 @@
 (defn validate-installed-udf-ident
   "Validate that an installed descriptor matches the entity ident when known."
   [ident descriptor at]
-  (when (and ident (not= ident (:udf/id descriptor)))
+  (when (and ident
+             (not= ident (:udf/id descriptor)))
     (raise "Installed :db/udf id must match :db/ident at " at
              {:error      :transact/syntax
               :db/ident   ident
@@ -1679,7 +1789,8 @@
   [ident op entity]
   (when-not ident
     (raise "Can\u2019t find entity for transaction fn " op
-             {:error :transact/syntax, :operation :db.fn/call, :tx-data entity})))
+             {:error :transact/syntax, :operation :db.fn/call,
+              :tx-data entity})))
 
 (defn validate-tuple-direct-write
   "Validate that tuple attrs cannot be modified directly."
@@ -1691,7 +1802,13 @@
 (defn validate-tx-op
   "Validate that the operation is a known transaction operation."
   [op entity]
-  (raise "Unknown operation at " entity ", expected :db/add, :db/retract, :db/ensure, :db.fn/call, :db.fn/retractAttribute, :db.fn/retractEntity or an ident corresponding to an installed transaction function (e.g. {:db/ident <keyword> :db/fn <Ifn>} or {:db/ident <keyword> :db/udf <descriptor>}, usage of :db/ident requires {:db/unique :db.unique/identity} in schema)"
+  (raise "Unknown operation at "
+         entity ", expected :db/add, :db/retract, :db/ensure, :db.fn/call, :"
+                "db.fn/retractAttribute, :db.fn/retractEntity or an ident "
+                "corresponding to an installed transaction function (e.g. "
+                "{:db/ident <keyword> :db/fn <Ifn>} or {:db/ident <keyword> "
+                ":db/udf <descriptor>}, usage of :db/ident requires "
+                "{:db/unique :db.unique/identity} in schema)"
            {:error :transact/syntax, :operation op, :tx-data entity}))
 
 (defn validate-tx-entity-type
@@ -1747,7 +1864,9 @@
   "Validate that a reverse attribute has :db/valueType :db.type/ref in schema."
   [ref? a eid vs]
   (when-not ref?
-    (raise "Bad attribute " a ": reverse attribute name requires {:db/valueType :db.type/ref} in schema"
+    (raise "Bad attribute "
+           a ": reverse attribute name requires {:db/valueType "
+             ":db.type/ref} in schema"
              {:error   :transact/syntax, :attribute a,
               :context {:db/id eid, a vs}})))
 

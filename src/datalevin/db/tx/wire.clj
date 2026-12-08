@@ -10,13 +10,16 @@
 (ns ^:no-doc datalevin.db.tx.wire
   "Portable prepared definitions. Only source data and parameter paths cross
   the wire; compiled metadata and execution operands stay on their owner."
-  (:require [datalevin.db.tx.compile :as compile]
-            [datalevin.client-op :as cop]
-            [datalevin.db.tx.template :as template]
-            [datalevin.util :refer [raise]]
-            [datalevin.prepare :as prepare]
-            [datalevin.prepared :as prepared])
-  (:import [datalevin.db.tx.plan TxParam WriteOp]))
+  (:require
+   [datalevin.db.tx.compile :as compile]
+   [datalevin.db.tx.plan :as plan]
+   [datalevin.client-op :as cop]
+   [datalevin.db.tx.template :as template]
+   [datalevin.util :refer [raise]]
+   [datalevin.prepare :as prepare]
+   [datalevin.prepared :as prepared])
+  (:import
+   [datalevin.db.tx.plan TxParam WriteOp]))
 
 (defrecord RemoteOperation [id source compiled definition])
 
@@ -49,10 +52,10 @@
 
 (defn- container?
   [value]
-  (contains? #{clojure.lang.PersistentArrayMap clojure.lang.PersistentHashMap
-               clojure.lang.PersistentVector
-               clojure.lang.APersistentVector$SubVector}
-             (class value)))
+  (let [t (class value)]
+    (or (plan/plain-map? value)
+        (identical? clojure.lang.PersistentVector t)
+        (identical? clojure.lang.APersistentVector$SubVector t))))
 
 (defn- encode-form
   [form]
@@ -128,10 +131,13 @@
   [{:keys [form parameters]}]
   (reduce
     (fn [result [path key]]
-      (when-not (and (vector? path) (seq path) (keyword? key))
+      (when-not (and (vector? path)
+                     (seq path)
+                     (keyword? key))
         (raise "Invalid prepared parameter path"
                {:error :prepared/definition}))
-      (loop [value result keys (seq path)]
+      (loop [value result
+             keys  (seq path)]
         (when-let [k (first keys)]
           (when-not (and
                       (container? value)

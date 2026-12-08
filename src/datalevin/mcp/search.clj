@@ -107,7 +107,8 @@
                                             "query")}
                           (contains? arguments "opts")
                           (assoc "opts" (arg/decode-datavalue
-                                          (arg/require-map (get arguments "opts")
+                                          (arg/require-map
+                                            (get arguments "opts")
                                                        "opts"))))
         result          (get (shared/exec-request (:session-state @state)
                                                   {"op"   "search"
@@ -191,7 +192,8 @@
                                                "queryVector")}
                           (contains? arguments "opts")
                           (assoc "opts" (arg/decode-datavalue
-                                          (arg/require-map (get arguments "opts")
+                                          (arg/require-map
+                                            (get arguments "opts")
                                                        "opts"))))
         result          (get (shared/exec-request (:session-state @state)
                                                   {"op"   "search-vec"

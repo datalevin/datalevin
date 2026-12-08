@@ -1,8 +1,9 @@
 (ns ldbc-snb-bench.queries.common
   "Shared helpers and rules for LDBC SNB queries."
-  (:import [java.time Duration ZoneOffset ZonedDateTime]
-           [java.time.temporal ChronoUnit]
-           [java.util Date]))
+  (:import
+   [java.time Duration ZoneOffset ZonedDateTime]
+   [java.time.temporal ChronoUnit]
+   [java.util Date]))
 
 ;; ============================================================
 ;; Date Functions
@@ -26,11 +27,13 @@
 (defn birthday-in-window?
   "Return true if the birthday is in [month-21, nextMonth-22)."
   [^Date birthday month]
-  (let [m (month-of birthday)
-        d (day-of birthday)
+  (let [m          (month-of birthday)
+        d          (day-of birthday)
         next-month (if (= 12 month) 1 (inc month))]
-    (or (and (= m month) (>= d 21))
-        (and (= m next-month) (< d 22)))))
+    (or (and (= m month)
+             (>= d 21))
+        (and (= m next-month)
+             (< d 22)))))
 
 (defn minutes-between
   "Return the whole-minute difference between two instants."
@@ -67,7 +70,8 @@
      (tagclass-descendant ?root ?parent)]])
 
 (def rule-friends-3
-  "Find friends within 3 hops, call (min ?dist) in :find to get the minimum distance."
+  "Find friends within 3 hops, call (min ?dist) in :find to get the minimum
+  distance."
   '[[(friends-3 ?start ?friend ?dist)
      [?k :knows/person1 ?start]
      [?k :knows/person2 ?friend]

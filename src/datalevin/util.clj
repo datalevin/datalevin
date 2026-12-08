@@ -123,7 +123,8 @@
         (if (and (= 2 (count implementations))
                  (contains? implementations java.util.Date)
                  (contains? implementations java.time.Instant))
-          (or (instance? java.util.Date value) (instance? java.time.Instant value))
+          (or (instance? java.util.Date value)
+              (instance? java.time.Instant value))
           (inst? value)))))
 
 (defmacro some-of
@@ -239,7 +240,8 @@
 (defn empty-dir?
   "test if the given File is an empty directory"
   [^File file]
-  (and (.isDirectory file) (-> file .list empty?)))
+  (and (.isDirectory file)
+       (-> file .list empty?)))
 
 (defn copy-file
   "copy a file src to dst"
@@ -286,14 +288,17 @@
                             StandardOpenOption/WRITE])))
 
 (defn force-parent-directory!
-  "Sync the directory entry for path on platforms that support directory channels."
+  "Sync the directory entry for path on platforms that support directory
+  channels."
   [path]
   ;; Windows FileChannel rejects directory paths with AccessDeniedException.
-  (when (and path (not (windows?)))
+  (when (and path
+             (not (windows?)))
     (when-let [^File parent (.getParentFile (io/file path))]
       (with-open [^FileChannel ch (FileChannel/open
                                    (.toPath parent)
-                                   (into-array OpenOption [StandardOpenOption/READ]))]
+                                   (into-array OpenOption
+                                               [StandardOpenOption/READ]))]
         (PosixFsync/fsync ch)))))
 
 (defn atomic-replace-path!
@@ -303,15 +308,18 @@
                          StandardCopyOption/REPLACE_EXISTING])))
 
 (defn durably-replace-file!
-  "Force the new file before atomic replacement and sync the containing directory."
+  "Force the new file before atomic replacement and sync the containing
+  directory."
   ([target data] (durably-replace-file! target data atomic-replace-path!))
   ([target ^bytes data move!]
-   (let [^Path target (.toPath (.getAbsoluteFile ^File (io/file target)))
+   (let [^Path target
+         (.toPath (.getAbsoluteFile ^File (io/file target)))
          tmp (Files/createTempFile (.getParent target) "datalevin-" ".tmp"
                                    (make-array FileAttribute 0))]
      (try
        (with-open [^FileChannel ch (FileChannel/open tmp
-                                    (into-array OpenOption [StandardOpenOption/WRITE]))]
+                                    (into-array OpenOption
+                                                [StandardOpenOption/WRITE]))]
          (let [buffer (ByteBuffer/wrap data)]
            (while (.hasRemaining buffer) (.write ch buffer)))
          (.force ch true))
@@ -325,7 +333,8 @@
 ;; macros and funcs to support writing defrecords and updating
 ;; (replacing) builtins, i.e., Object/hashCode, IHashEq hasheq, etc.
 ;; code taken from prismatic:
-;;  https://github.com/Prismatic/schema/commit/e31c419c56555c83ef9ee834801e13ef3c112597
+;;  https://github.com/Prismatic/schema
+;;  Commit e31c419c56555c83ef9ee834801e13ef3c112597
 ;;
 
 (defn- get-sig
@@ -358,7 +367,8 @@
         body     (macroexpand-1 (list* 'defrecord name fields impls))]
     (walk/postwalk
       (fn [form]
-        (if (and (sequential? form) (= 'deftype* (first form)))
+        (if (and (sequential? form)
+                 (= 'deftype* (first form)))
           (->> form
                dedupe-interfaces
                (remove (fn [method]
@@ -381,7 +391,8 @@
   `(deftype ~name ~fields
      ~@(mapcat (fn [form]
                  (let [expanded (macroexpand-1 form)]
-                   (if (and (seq? expanded) (= 'do (first expanded)))
+                   (if (and (seq? expanded)
+                            (= 'do (first expanded)))
                      (rest expanded)
                      [form])))
                body)))
@@ -399,7 +410,8 @@
                 (try
                   ~@body
                   (catch Exception e#
-                    (if (and (> attempts# 1) (~condition-fn e#))
+                    (if (and (> attempts# 1)
+                             (~condition-fn e#))
                       (~helper-fn (dec attempts#))
                       (throw e#))))
                 (raise "Invalid number of attempts" {:num ~n})))]
@@ -427,7 +439,8 @@
        (reify
          java.util.Comparator
          (compare [_# ~a1 ~a2]
-           (let [~arg1 ~arg1 ~arg2 ~arg2]
+           (let [~arg1 ~arg1
+                 ~arg2 ~arg2]
              ~@body))
          clojure.lang.IFn
          (invoke [this# ~a1 ~a2]
@@ -451,7 +464,8 @@
 (defmacro case-tree [qs vs] (-case-tree qs vs))
 
 (defn sym-name-eqs [sym str]
-  (and (symbol? sym) (= (name sym) str)))
+  (and (symbol? sym)
+       (= (name sym) str)))
 
 (defn ensure-vec [x]
   (cond
@@ -487,16 +501,20 @@
         (s/replace #"(\p{javaLowerCase})(\p{javaUpperCase})" "$1 $2")
         (s/split #"[^\w0-9]+"))))
 
-(defn non-blank-string? [x] (and (string? x) (not (s/blank? x))))
+(defn non-blank-string? [x] (and (string? x)
+                                 (not (s/blank? x))))
 
-(defn positive-int? [x] (and (integer? x) (pos? ^long x)))
+(defn positive-int? [x] (and (integer? x)
+                             (pos? ^long x)))
 
-(defn non-negative-int? [x] (and (integer? x) (not (neg? ^long x))))
+(defn non-negative-int? [x] (and (integer? x)
+                                 (not (neg? ^long x))))
 
 (defn- canonical-lisp-case?
   [^String s]
   (let [n (.length s)]
-    (loop [i 0 after-hyphen? true]
+    (loop [i             0
+           after-hyphen? true]
       (if (= i n)
         (not after-hyphen?)
         (let [ch (int (.charAt s i))]
@@ -505,7 +523,8 @@
             (recur (inc i) false)
 
             (= ch 45)
-            (and (not after-hyphen?) (recur (inc i) true))
+            (and (not after-hyphen?)
+                 (recur (inc i) true))
 
             :else false))))))
 
@@ -551,7 +570,8 @@
 (defn some-indexed
   "Similar to some, but return [res idx]"
   [pred coll]
-  (loop [idx 0 s coll]
+  (loop [idx 0
+         s   coll]
     (when (seq s)
       (let [val (first s)]
         (if-let [res (pred val)]
@@ -625,7 +645,8 @@
 
 (defn index-of
   [pred xs]
-  (loop [i 0 xs xs]
+  (loop [i  0
+         xs xs]
     (when (seq xs)
       (if (pred (first xs))
         i
@@ -656,7 +677,9 @@
 (defn keep-idxs
   "take a set of idxs to keep"
   [kp-idxs-set coll]
-  (loop [i 0, xs (seq coll), result (transient [])]
+  (loop [i      0,
+         xs     (seq coll),
+         result (transient [])]
     (if xs
       (recur (unchecked-inc-int i)
              (next xs)
@@ -668,7 +691,9 @@
 (defn remove-idxs
   "take a set of idxs to remove"
   [rm-idxs-set coll]
-  (loop [i 0, xs (seq coll), result (transient [])]
+  (loop [i      0,
+         xs     (seq coll),
+         result (transient [])]
     (if xs
       (recur (unchecked-inc-int i)
              (next xs)
@@ -682,9 +707,12 @@
   ([k x] x)
   ([k x y] (if (< (compare (k x) (k y)) 0) x y))
   ([k x y & more]
-   (let [kx     (k x) ky (k y)
+   (let [kx     (k x)
+         ky     (k y)
          [v kv] (if (< (compare kx ky) 0) [x kx] [y ky])]
-     (loop [v v kv kv more more]
+     (loop [v    v
+            kv   kv
+            more more]
        (if more
          (let [w  (first more)
                kw (k w)]
@@ -717,8 +745,10 @@
 (defn same-sign?
   [^long x ^long y]
   (or (= x y 0)
-      (and (< x 0) (< y 0))
-      (and (> x 0) (> y 0))))
+      (and (< x 0)
+           (< y 0))
+      (and (> x 0)
+           (> y 0))))
 
 (defn n-bits-mask ^long [^long n] (dec (bit-shift-left 1 n)))
 
@@ -835,7 +865,8 @@
 (defn factorial
   [^long n]
   {:pre [(integer? n) (not (neg? n))]}
-  (loop [acc 1 n n]
+  (loop [acc 1
+         n   n]
     (if (zero? n) acc (recur (* acc n) (dec n)))))
 
 (defn n-permutations
@@ -882,9 +913,11 @@
 (def ^:private last-tempid (atom -1000000))
 
 (defn tempid
-  "Allocates and returns an unique temporary id (a negative integer). Ignores `part`. Returns `x` if it is specified.
+  "Allocates and returns an unique temporary id (a negative integer). Ignores
+  `part`. Returns `x` if it is specified.
 
-   Exists for Datomic API compatibility. Prefer using negative integers directly if possible."
+   Exists for Datomic API compatibility. Prefer using negative integers directly
+   if possible."
   ([part]
    (if (= part :db.part/tx)
      :db/current-tx
@@ -895,9 +928,11 @@
      x)))
 
 (defn resolve-tempid
-  "Does a lookup in tempids map, returning an entity id that tempid was resolved to.
+  "Does a lookup in tempids map, returning an entity id that tempid was resolved
+  to.
 
-   Exists for Datomic API compatibility. Prefer using map lookup directly if possible."
+   Exists for Datomic API compatibility. Prefer using map lookup directly if
+   possible."
   [_db tempids tempid]
   (get tempids tempid))
 

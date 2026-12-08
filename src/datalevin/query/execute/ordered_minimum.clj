@@ -93,7 +93,8 @@
             (cond
               (= :giant value)        :giant
               (nil? value)            nil
-              (and (symbol? v) (not (contains? env v)))
+              (and (symbol? v)
+                   (not (contains? env v)))
               (witness kv meter (next steps) (assoc env v value))
               (= value (get env v v)) (witness kv meter (next steps) env)))))
     true))
@@ -103,7 +104,8 @@
   ;; The index uses UTF-8 and an embedded NUL can compare against the index
   ;; separator. Only a short NUL-free ASCII frontier proves Java string MIN.
   (or (int? value)
-      (and (string? value) (< (count value) 128)
+      (and (string? value)
+           (< (count value) 128)
            (every? #(<= 1 (int %) 127) value))))
 
 (defn- minimum
@@ -111,7 +113,8 @@
   (or (exhausted meter)
       (let [rows (page
                    meter prefix-size
-                   #(i/visit-list-key-range kv c/ave % (attr-range aid) :int :id)
+                   #(i/visit-list-key-range kv c/ave % (attr-range aid) :int
+                                            :id)
                    #(vector (eid %) (scalar (l/k %))))]
         (or (some (fn [[id value]]
                     (cond
@@ -138,7 +141,8 @@
 
 (defn- native-reader
   [database]
-  (when (and (instance? DB database) (instance? Store (.-store ^DB database))
+  (when (and (instance? DB database)
+             (instance? Store (.-store ^DB database))
              (not (db/pending-tx-cache? database)))
     (let [kv (.-lmdb ^Store (.-store ^DB database))]
       (when-not (l/writing? kv) kv))))
@@ -158,7 +162,8 @@
   "Inspect the referenced schema and run all witnesses on the same snapshot.
   Plan-only callers receive the eligible attributes without reading postings."
   [parsed inputs run? planned!]
-  (when (and *enabled?* (= 1 (count inputs)))
+  (when (and *enabled?*
+             (= 1 (count inputs)))
     (when-let [shape (planner/shape parsed)]
       (when-let [kv (native-reader (first inputs))]
         (let [attributes   (distinct (map :attr (:patterns shape)))

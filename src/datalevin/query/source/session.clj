@@ -2,37 +2,47 @@
   "Captured alias requirements and grouped acquisition for the revised contract.
   Public source execution validates captured descriptors before acquisition.
   Native read contexts remain engine-owned."
-  (:require [clojure.set :as set]
-            [datalevin.query.source :as source]
-            [datalevin.query.source.control :as control]
-            [datalevin.query.source.permissions :as permissions]
-            [datalevin.query.source.runtime :as rt]
-            [datalevin.query.source.schema :as schema]
-            [datalevin.query.source.value :as value :refer [fail!]])
-  (:import [java.io Closeable]
-           [java.util IdentityHashMap]))
+  (:require
+   [datalevin.inline :as inl]
+   [clojure.set :as set]
+   [datalevin.query.source :as source]
+   [datalevin.query.source.control :as control]
+   [datalevin.query.source.permissions :as permissions]
+   [datalevin.query.source.runtime :as rt]
+   [datalevin.query.source.schema :as schema]
+   [datalevin.query.source.value :as value :refer [fail!]])
+  (:import
+   [java.io Closeable]
+   [java.util IdentityHashMap]))
 
 (def ^:private rank {:best-effort 0 :statement 1 :snapshot 2})
 (def ^:private common-keys
-  [:spi-version :features :query-id :authorization :consistency :control :limits])
+  [:spi-version :features :query-id :authorization :consistency :control
+   :limits])
 
-(defrecord Prepared [control query-id groups requirements native-requirements planning state])
+(defrecord Prepared [control query-id groups requirements native-requirements
+                     planning state])
 
 (defn- ensure! [ok phase]
   (when-not ok (fail! :query-source/invalid phase)))
 
 (defn- fields! [m required optional phase]
-  (ensure! (and (value/plain-map? m) (every? #(contains? m %) required)
-                (every? #(or (required %) (optional %) (qualified-keyword? %)) (keys m))) phase))
+  (ensure! (and (value/plain-map? m)
+                (every? #(contains? m %) required)
+                (every? #(or (required %) (optional %) (qualified-keyword? %))
+                        (keys m))) phase))
 
 (defn- source-symbol? [x]
-  (and (symbol? x) (.startsWith (name x) "$")))
+  (and (symbol? x)
+       (.startsWith (name x) "$")))
 
 (defn- nonnegative? [x]
-  (and (integer? x) (<= 0 x Long/MAX_VALUE)))
+  (and (integer? x)
+       (<= 0 x Long/MAX_VALUE)))
 
 (defn- positive? [x]
-  (and (nonnegative? x) (pos? (long x))))
+  (and (nonnegative? x)
+       (pos? (long x))))
 
 (defn- at-least? [actual minimum]
   (>= (long (rank actual)) (long (rank minimum))))
@@ -45,17 +55,21 @@
 
 (def ^:private planning-defaults
   {:max-alternatives 32 :estimate-max-age-ms 300000 :estimate-budget-ms 100
-   :estimate-max-requests 8 :local-row-ns 1000 :local-column-ns 250 :cost-model :elapsed})
+   :estimate-max-requests 8 :local-row-ns 1000 :local-column-ns 250
+   :cost-model :elapsed})
 
 (def ^:private planning-keys
-  (into (set (keys planning-defaults)) [:link-rtt-ns :transfer-ns-per-byte :source-ns-per-cost-unit]))
+  (into (set (keys planning-defaults)) [:link-rtt-ns :transfer-ns-per-byte
+                                        :source-ns-per-cost-unit]))
 
 (defn- options! [ctl options aliases]
-  (fields! options #{} #{:limits :authorization :consistency :sources :planning :native-extrema :ignore-nil-extrema} :context)
-  (let [default (get options :consistency :snapshot)
+  (fields! options #{} #{:limits :authorization :consistency :sources :planning
+                         :native-extrema :ignore-nil-extrema} :context)
+  (let [default   (get options :consistency :snapshot)
         overrides (get options :sources {})
-        planning (get options :planning {})]
-    (ensure! (and (contains? rank default) (value/plain-map? overrides)
+        planning  (get options :planning {})]
+    (ensure! (and (contains? rank default)
+                  (value/plain-map? overrides)
                   (set/subset? (set (keys overrides)) aliases)) :context)
     (doseq [[_ override] overrides]
       (fields! override #{:consistency} #{} :context)
@@ -70,37 +84,52 @@
       (ensure! (value/plain-map? specs) :context)
       (doseq [[variable spec] specs]
         (fields! spec #{:source :attribute} #{} :context)
-        (ensure! (and (symbol? variable) (.startsWith (name variable) "?")
-                      (contains? aliases (:source spec)) (keyword? (:attribute spec))) :context)))
+        (ensure! (and (symbol? variable)
+                      (.startsWith (name variable) "?")
+                      (contains? aliases (:source spec))
+                      (keyword? (:attribute spec))) :context)))
     (let [variables (get options :ignore-nil-extrema #{})]
       (ensure! (and (set? variables)
-                    (every? #(and (symbol? %) (.startsWith (name %) "?")) variables)) :context))
+                    (every? #(and (symbol? %) (.startsWith (name %) "?"))
+                            variables)) :context))
     (when (some? (:limits options))
       (let [limits (:limits options)]
         (ensure! (value/plain-map? limits) :context)
         (doseq [[k v] limits]
-          (ensure! (and (contains? control/default-limits k) (nonnegative? v)
-                        (or (not (#{:batch-rows :batch-bytes :binding-rows :binding-bytes
-                                    :in-flight-batches :concurrent-requests} k)) (positive? v))
-                        ;; The caller creates the runtime first. A stronger parent
-                        ;; cap is fine; silently ignoring a requested cap is not.
-                        (<= (long (get (control/limits ctl) k)) (long v))) :context))))
+          (ensure! (and (contains? control/default-limits k)
+                        (nonnegative? v)
+                        (or (not (#{:batch-rows :batch-bytes :binding-rows
+                                    :binding-bytes
+                                    :in-flight-batches :concurrent-requests} k))
+                            (positive? v))
+                        ;; The caller creates the runtime first. A stronger
+                        ;; parent
+                        ;; cap is fine; silently ignoring a requested cap is
+                        ;; not.
+                        (<= (long (get (control/limits ctl) k)) (long v)))
+                   :context))))
     {:native-extrema (get options :native-extrema {})
      :ignore-nil-extrema (get options :ignore-nil-extrema #{})
-     :requirements (into {} (map (fn [alias] [alias (get-in overrides [alias :consistency] default)])) aliases)
+     :requirements (into {}
+                         (map (fn [alias]
+                                [alias (get-in overrides [alias :consistency]
+                                               default)])) aliases)
      :authorization (get options :authorization {:principal-id :application})
      :planning (merge planning-defaults (select-keys planning planning-keys))}))
 
 (deftype ^:private InvocationOptions [control normalized])
 
 (defn invocation-options!
-  "Normalize admitted options before input or provider callbacks and own the result."
+  "Normalize admitted options before input or provider callbacks and own the
+  result."
   [runtime options aliases]
-  (let [ctl (:control runtime)
-        normalized (options! ctl options (into #{} (map #(with-meta % nil)) aliases))
-        token (rt/charge-copy! runtime normalized)]
+  (let [ctl        (:control runtime)
+        normalized (options! ctl options (into #{} (map #(with-meta % nil))
+                                               aliases))
+        token      (rt/charge-copy! runtime normalized)]
     (rt/own! runtime #(control/release! token))
-    (InvocationOptions. ctl (value/owned-copy normalized #(control/check-active! ctl)))))
+    (InvocationOptions. ctl (value/owned-copy normalized
+                                              #(control/check-active! ctl)))))
 
 (defn validate-options! [runtime options aliases]
   (options! (:control runtime) options aliases)
@@ -112,35 +141,51 @@
   (let [{:keys [pattern-contract logical-schema scope completion]} descriptor]
     {:pattern-contract
      {:kind (:kind pattern-contract)
-      :attributes (into {} (map (fn [[a t]] [a (select-keys t [:entity-type :value-type])]))
+      :attributes (into {}
+                        (map (fn [[a t]]
+                               [a (select-keys t [:entity-type :value-type])]))
                         (:attributes pattern-contract))}
      :logical-schema
-     {:domains (into {} (map (fn [[id d]] [id (select-keys d [:entity-type])])) (:domains logical-schema))
-      :attributes (into {} (map (fn [[a d]] [a (select-keys d [:entity-domain :cardinality :absence
-                                                              :reference-domain])]))
+     {:domains (into {} (map (fn [[id d]] [id (select-keys d [:entity-type])]))
+                     (:domains logical-schema))
+      :attributes (into {}
+                        (map (fn [[a d]]
+                               [a (select-keys d [:entity-domain :cardinality
+                                                  :absence
+                                                 :reference-domain])]))
                         (:attributes logical-schema))}
      :scope (select-keys scope [:id :kind :parameters])
      :completion (select-keys completion [:domain :extent])}))
 
 (defn- compatible-views! [runtime entries]
   (reduce (fn [accepted {:keys [descriptor]}]
-            (let [id (:definition-id descriptor)
-                  scope (:scope descriptor)
+            (let [id         (:definition-id descriptor)
+                  scope      (:scope descriptor)
                   scope-view (select-keys scope [:kind :parameters])]
               (when-let [previous (get-in accepted [:scopes (:id scope)])]
                 (ensure! (= previous scope-view) :descriptor))
               (if-let [previous (get-in accepted [:definitions id])]
                 (do
-                  (when-not (= (:definition-fingerprint previous) (:definition-fingerprint descriptor))
+                  (when-not (= (:definition-fingerprint previous)
+                               (:definition-fingerprint descriptor))
                     (fail! :query-source/stale-definition :descriptor))
                   (when-not (identical? previous descriptor)
                     (let [nodes (reduce + (for [d [previous descriptor]]
-                                            (+ (count (get-in d [:pattern-contract :attributes]))
-                                               (count (get-in d [:logical-schema :domains]))
-                                               (count (get-in d [:logical-schema :attributes])))))
+                                            (+
+                                              (count
+                                                (get-in d [:pattern-contract
+                                                           :attributes]))
+                                              (count (get-in d [:logical-schema
+                                                                :domains]))
+                                              (count
+                                                (get-in d [:logical-schema
+                                                           :attributes])))))
                           token (control/reserve! (:control runtime)
-                                                 {:retained-bytes (+ 4096 (* 512 (long nodes)))})]
-                      (try (ensure! (= (logical-view previous) (logical-view descriptor)) :descriptor)
+                                                 {:retained-bytes
+                                                    (+ 4096
+                                                       (* 512 (long nodes)))})]
+                      (try (ensure! (= (logical-view previous)
+                                       (logical-view descriptor)) :descriptor)
                            (finally (control/release! token)))))
                   (assoc-in accepted [:scopes (:id scope)] scope-view))
                 (-> accepted
@@ -150,28 +195,40 @@
 
 (defn- prepare-entries!
   [runtime entries options ^IdentityHashMap captured]
-  (let [ctl (:control runtime) tokens (volatile! []) retained? (volatile! false)
+  (let [ctl        (:control runtime)
+        tokens     (volatile! [])
+        retained?  (volatile! false)
         own-token! (fn [token] (vswap! tokens conj token) token)]
     (try
       (control/check-active! ctl)
       (ensure! (vector? entries) :inputs)
-      (own-token! (control/reserve! ctl {:retained-bytes (+ 2048 (* 2048 (count entries)))}))
+      (own-token! (control/reserve!
+                    ctl {:retained-bytes (+ 2048 (* 2048 (count entries)))}))
       (let [raw-aliases (mapv :symbol entries)
-            aliases (into #{} (map #(when (symbol? %) (with-meta % nil))) raw-aliases)
-            _ (ensure! (and (every? source-symbol? raw-aliases)
-                            (= (count aliases) (count raw-aliases))) :inputs)
-            _ (doseq [alias raw-aliases] (own-token! (rt/charge-metadata! runtime alias :inputs)))
-            {:keys [requirements authorization planning native-extrema ignore-nil-extrema]}
-            (if (and captured (instance? InvocationOptions options))
-              (let [checked ^InvocationOptions options
+            aliases     (into #{} (map #(when (symbol? %) (with-meta % nil)))
+                              raw-aliases)
+            _
+            (ensure! (and (every? source-symbol? raw-aliases)
+                          (= (count aliases) (count raw-aliases))) :inputs)
+            _
+            (doseq [alias raw-aliases]
+              (own-token! (rt/charge-metadata! runtime alias :inputs)))
+            {:keys [requirements authorization planning native-extrema
+                    ignore-nil-extrema]}
+            (if (and captured
+                     (instance? InvocationOptions options))
+              (let [checked    ^InvocationOptions options
                     normalized (.-normalized checked)]
                 (ensure! (and (identical? ctl (.-control checked))
-                              (= aliases (set (keys (:requirements normalized))))) :context)
+                              (= aliases
+                                 (set (keys (:requirements normalized)))))
+                         :context)
                 normalized)
               (let [options (if (nil? options) {} options)
-                    token (rt/charge-metadata! runtime options :context 1024)
-                    normalized (try (options! ctl options aliases)
-                                    (finally (control/release! token)))]
+                    token   (rt/charge-metadata! runtime options :context 1024)
+                    normalized
+                    (try (options! ctl options aliases)
+                         (finally (control/release! token)))]
                 (own-token! (rt/charge-copy! runtime normalized))
                 (value/owned-copy normalized #(control/check-active! ctl))))
             descriptors (when-not captured (IdentityHashMap.))
@@ -181,52 +238,86 @@
                     (let [symbol (with-meta symbol nil)]
                       (if descriptor
                         (do
-                          (ensure! (and (nil? native) (satisfies? source/IQuerySource source)) :inputs)
+                          (ensure! (and (nil? native)
+                                        (inl/implements-protocol?
+                                          source/IQuerySource source))
+                                   :inputs)
                           (if captured
-                            (ensure! (identical? descriptor (.get captured source)) :descriptor)
-                            (when-not (.containsKey ^IdentityHashMap descriptors descriptor)
-                              (own-token! (rt/charge-metadata! runtime descriptor :descriptor))
-                              (schema/admitted-source-info! descriptor #(control/check-active! ctl))
-                              (.put ^IdentityHashMap descriptors descriptor true)))
-                          {:symbol symbol :source source :descriptor descriptor})
-                        (do (ensure! (some? native) :inputs) {:symbol symbol :native native})))) entries)
-            physical (group-by #(select-keys (:descriptor %) [:source-instance-id :compute-context-id])
-                               (filter :descriptor entries))
-            group-keys (into [] (distinct)
-                             (map #(select-keys (:descriptor %) [:source-instance-id :compute-context-id])
-                                  (filter :descriptor entries)))
-            common {:spi-version 2 :features #{} :query-id (:query-id runtime) :authorization authorization
-                    :control ctl :limits (control/limits ctl)}
+                            (ensure! (identical? descriptor
+                                                 (.get captured source))
+                                     :descriptor)
+                            (when-not (.containsKey ^IdentityHashMap descriptors
+                                                    descriptor)
+                              (own-token! (rt/charge-metadata!
+                                            runtime descriptor :descriptor))
+                              (schema/admitted-source-info!
+                                descriptor #(control/check-active! ctl))
+                              (.put ^IdentityHashMap descriptors descriptor
+                                    true)))
+                          {:symbol symbol :source source
+                           :descriptor descriptor})
+                        (do (ensure! (some? native) :inputs)
+                          {:symbol symbol :native native})))) entries)
+            physical    (group-by #(select-keys (:descriptor %)
+                                                [:source-instance-id
+                                                 :compute-context-id])
+                                  (filter :descriptor entries))
+            group-keys  (into [] (distinct)
+                              (map #(select-keys (:descriptor %)
+                                                 [:source-instance-id
+                                                  :compute-context-id])
+                                   (filter :descriptor entries)))
+            common
+            {:spi-version 2 :features #{} :query-id (:query-id runtime)
+             :authorization authorization
+             :control ctl :limits (control/limits ctl)}
             groups
             (mapv (fn [members]
                     (control/check-active! ctl)
-                    (let [minimum (strongest (map #(requirements (:symbol %)) members))
-                          features (reduce set/intersection #{} (map #(get-in % [:descriptor :features]) members))
-                          _ (compatible-views! runtime members)]
+                    (let [minimum  (strongest (map #(requirements (:symbol %))
+                                                   members))
+                          features (reduce set/intersection #{}
+                                           (map
+                                             #(get-in % [:descriptor :features])
+                                             members))
+                          _        (compatible-views! runtime members)]
                       (doseq [{:keys [descriptor]} members]
-                        (when-not (and (supports? (:read-capabilities descriptor) minimum)
-                                       (set/subset? (:required-features descriptor) features))
+                        (when-not (and (supports? (:read-capabilities
+                                                    descriptor) minimum)
+                                       (set/subset? (:required-features
+                                                      descriptor) features))
                           (fail! :query-source/unsupported :acquisition)))
                       {:aliases (mapv :symbol members) :entries members
-                       :request (assoc common :features features :consistency minimum
-                                              :source-descriptors (into [] (distinct) (map :descriptor members))
-                                              :read-requirements (select-keys requirements (map :symbol members)))}))
+                       :request (assoc common :features features :consistency
+                                       minimum
+                                              :source-descriptors
+                                       (into [] (distinct)
+                                             (map :descriptor members))
+                                              :read-requirements
+                                       (select-keys requirements
+                                                    (map :symbol members)))}))
                   ;; Preserve query input order, including for >32 groups. Hash
                   ;; iteration order must not determine acquisition or cleanup.
                   (mapv physical group-keys))
-            prepared (->Prepared ctl (:query-id runtime) groups requirements
-                                 (select-keys requirements (map :symbol (filter :native entries))) planning
-                                 (atom :prepared))
-            prepared (assoc prepared :native-extrema native-extrema :ignore-nil-extrema ignore-nil-extrema)
-            held @tokens]
+            prepared    (->Prepared ctl (:query-id runtime) groups requirements
+                                    (select-keys requirements
+                                                 (map :symbol
+                                                      (filter :native entries)))
+                                    planning
+                                    (atom :prepared))
+            prepared    (assoc prepared :native-extrema native-extrema
+                               :ignore-nil-extrema ignore-nil-extrema)
+            held        @tokens]
         (rt/own! runtime #(do (reset! (:state prepared) :closed)
                              (doseq [token held] (control/release! token))))
         (vreset! retained? true)
         prepared)
-      (finally (when-not @retained? (doseq [token @tokens] (control/release! token)))))))
+      (finally (when-not @retained? (doseq [token @tokens]
+                                      (control/release! token)))))))
 
 (defn prepare!
-  "Admit raw descriptors once per identity and prepare all groups before acquisition."
+  "Admit raw descriptors once per identity and prepare all groups before
+  acquisition."
   [runtime entries options]
   (prepare-entries! runtime entries options nil))
 
@@ -236,33 +327,46 @@
   (prepare-entries! runtime entries options captured))
 
 (defn- session-info! [request info]
-  (fields! info #{:spi-version :features :session-id :source-instance-id :compute-context-id
-                  :authorization-token :consistency :acquired-at-ms :data-version :request-constraints}
+  (fields! info #{:spi-version :features :session-id :source-instance-id
+                  :compute-context-id
+                  :authorization-token :consistency :acquired-at-ms
+                  :data-version :request-constraints}
            #{:consumption :consumption-groups} :session)
-  (ensure! (and (= 2 (:spi-version info)) (= (:features request) (:features info))
-                (some? (:session-id info)) (some? (:authorization-token info))
-                (nonnegative? (:acquired-at-ms info)) (contains? rank (:consistency info))) :session)
+  (ensure! (and (= 2 (:spi-version info))
+                (= (:features request)
+                   (:features info))
+                (some? (:session-id info))
+                (some? (:authorization-token info))
+                (nonnegative? (:acquired-at-ms info))
+                (contains? rank (:consistency info))) :session)
   (let [actual (:consistency info)]
     (when-not (and (at-least? actual (:consistency request))
-                   (every? #(supports? (:read-capabilities %) actual) (:source-descriptors request)))
+                   (every? #(supports? (:read-capabilities %) actual)
+                           (:source-descriptors request)))
       (fail! :query-source/unsupported :session))
     (ensure! (or (= :snapshot actual) (nil? (:data-version info))) :session))
   (doseq [descriptor (:source-descriptors request)]
-    (ensure! (= (select-keys descriptor [:source-instance-id :compute-context-id])
-                (select-keys info [:source-instance-id :compute-context-id])) :session))
-  (permissions/request-constraints! (:request-constraints info) #(control/check-active! (:control request)))
+    (ensure!
+      (= (select-keys descriptor [:source-instance-id :compute-context-id])
+         (select-keys info [:source-instance-id :compute-context-id]))
+      :session))
+  (permissions/request-constraints! (:request-constraints info)
+                                    #(control/check-active! (:control request)))
   info)
 
 (defn- close-after-error! [runtime primary closers]
-  (control/cancel! (:control runtime) (select-keys (ex-data primary) [:error :phase]))
+  (control/cancel! (:control runtime) (select-keys (ex-data primary)
+                                                   [:error :phase]))
   (doseq [close (reverse closers)]
     (try (close)
          (catch Throwable e
-           (.addSuppressed ^Throwable primary (rt/redacted-error runtime :close e)))))
+           (.addSuppressed ^Throwable primary
+                           (rt/redacted-error runtime :close e)))))
   (throw primary))
 
 (defn groups-by-alias [groups]
-  (into {} (mapcat (fn [group] (map #(vector % group) (:aliases group)))) groups))
+  (into {} (mapcat (fn [group] (map #(vector % group) (:aliases group))))
+        groups))
 
 (defn acquire!
   "Acquire and validate every prepared group eagerly, once. Own a returned
@@ -270,17 +374,23 @@
   immediately unwind all acquired groups on failure. Providers own setup I/O
   request admission; this helper creates no duplicate backend limiter."
   [runtime prepared]
-  (let [ctl (:control runtime) closers (volatile! [])
-        own! (fn [runtime action]
-               (let [close (rt/own! runtime action)] (vswap! closers conj close) close))
+  (let [ctl       (:control runtime)
+        closers   (volatile! [])
+        own!
+        (fn [runtime action]
+          (let [close (rt/own! runtime action)] (vswap! closers conj close)
+            close))
         snapshot! (fn [runtime identifier]
                     (let [token (rt/charge-copy! runtime identifier)]
                       (own! runtime #(control/release! token))
-                      (value/diagnostic-copy identifier #(control/check-active! ctl))))]
+                      (value/diagnostic-copy identifier
+                                             #(control/check-active! ctl))))]
     (control/check-active! ctl)
-    (ensure! (and (instance? Prepared prepared) (identical? ctl (:control prepared))
+    (ensure! (and (instance? Prepared prepared)
+                  (identical? ctl (:control prepared))
                   (= (:query-id runtime) (:query-id prepared))
-                  (compare-and-set! (:state prepared) :prepared :acquiring)) :acquisition)
+                  (compare-and-set! (:state prepared) :prepared :acquiring))
+             :acquisition)
     (try
       (let [groups
             (mapv
@@ -288,31 +398,56 @@
                 (rt/with-context runtime {:source-symbol (first aliases)}
                   (fn [runtime]
                     (let [session (rt/invoke runtime :acquisition
-                                    #(source/-open-session (:source (first entries)) request))]
-                      (ensure! (satisfies? source/IQuerySourceSession session) :session)
-                      (let [close (own! runtime #(source/-close-session! session))
-                            registration (source/register-cancel! ctl #(source/-cancel-session! session %))]
+                                    #(source/-open-session
+                                      (:source (first entries)) request))]
+                      (ensure! (inl/implements-protocol?
+                                 source/IQuerySourceSession session)
+                               :session)
+                      (let [close (own! runtime
+                                        #(source/-close-session! session))
+                            registration
+                            (source/register-cancel!
+                              ctl #(source/-cancel-session!
+                                    session %))]
                         (own! runtime #(try (close)
-                                            (finally (source/unregister-cancel! registration)))))
-                      (let [info (rt/invoke runtime :session #(source/-session-info session))
-                            token (rt/charge-metadata! runtime info :session 2048)]
+                                            (finally (source/unregister-cancel!
+                                                       registration)))))
+                      (let [info  (rt/invoke runtime :session
+                                             #(source/-session-info session))
+                            token (rt/charge-metadata! runtime info :session
+                                                       2048)]
                         (try
                           (session-info! request info)
                           (let [consumption (permissions/consumption ctl info)
-                                _ (own! runtime #(.close ^Closeable consumption))
-                                retained (control/reserve! ctl {:retained-bytes 2048})
-                                _ (own! runtime #(control/release! retained))
+                                _
+                                (own! runtime
+                                      #(.close ^Closeable consumption))
+                                retained    (control/reserve!
+                                              ctl {:retained-bytes 2048})
+                                _
+                                (own! runtime #(control/release! retained))
                                 constraints (:request-constraints info)]
-                            (assoc group :session session :consumption consumption
-                                         :context (select-keys request common-keys)
+                            (assoc group :session session :consumption
+                                   consumption
+                                         :context
+                                   (select-keys request common-keys)
                                          :actual-consistency (:consistency info)
-                                         :session-id (snapshot! runtime (:session-id info))
-                                         :authorization-token (snapshot! runtime (:authorization-token info))
-                                         :data-version (snapshot! runtime (:data-version info))
+                                         :session-id
+                                   (snapshot! runtime (:session-id info))
+                                         :authorization-token
+                                   (snapshot! runtime
+                                              (:authorization-token info))
+                                         :data-version
+                                   (snapshot! runtime (:data-version info))
                                          :request-constraints
-                                         {:max-concurrent-requests (:max-concurrent-requests constraints)
-                                          :rate-limit (when-some [rate (:rate-limit constraints)]
-                                                        {:requests (:requests rate) :per-ms (:per-ms rate)})}))
+                                         {:max-concurrent-requests
+                                            (:max-concurrent-requests
+                                              constraints)
+                                          :rate-limit
+                                            (when-some [rate (:rate-limit
+                                                               constraints)]
+                                              {:requests (:requests rate)
+                                               :per-ms (:per-ms rate)})}))
                           (finally (control/release! token))))))))
               (:groups prepared))]
         (control/check-active! ctl)
@@ -320,24 +455,37 @@
         groups)
       (catch Throwable e
         (reset! (:state prepared) :failed)
-        (close-after-error! runtime (rt/redacted-error runtime (or (:phase (ex-data e)) :acquisition) e) @closers)))))
+        (close-after-error! runtime
+                            (rt/redacted-error runtime
+                                               (or (:phase (ex-data e))
+                                                   :acquisition) e)
+                            @closers)))))
 
 (defn explain!
   "Copy per-alias requested/actual guarantees and the physical group minimum.
   Authorization, effective tokens, backend metadata, and source values stay
   private. Native read guarantees are reported by the existing native engine."
   [runtime groups]
-  (let [n (reduce + (map #(count (:aliases %)) groups))
+  (let [n     (reduce + (map #(count (:aliases %)) groups))
         token (control/reserve! (:control runtime)
-                {:retained-bytes (value/add-charge 1024 (value/multiply-charge 1024 n))})]
+                {:retained-bytes (value/add-charge
+                                   1024 (value/multiply-charge 1024 n))})]
     (try
       (let [result (into []
-                         (mapcat (fn [{:keys [aliases request actual-consistency data-version]}]
+                         (mapcat (fn [{:keys [aliases request actual-consistency
+                                              data-version]}]
                                    (map (fn [alias]
                                           (rt/diagnostic-copy! runtime
-                                            {:source alias :requested-consistency (get-in request [:read-requirements alias])
-                                             :effective-consistency (:consistency request)
-                                             :consistency actual-consistency :data-version data-version})) aliases))) groups)]
+                                            {:source alias
+                                             :requested-consistency
+                                               (get-in request
+                                                       [:read-requirements
+                                                        alias])
+                                             :effective-consistency
+                                               (:consistency request)
+                                             :consistency actual-consistency
+                                             :data-version data-version}))
+                                        aliases))) groups)]
         (rt/own! runtime #(control/release! token))
         result)
       (catch Throwable e (control/release! token) (throw e)))))

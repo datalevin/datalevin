@@ -30,7 +30,8 @@
             (schema-attr :sex       :db.type/keyword)
             (schema-attr :age       :db.type/long)
             (schema-attr :salary    :db.type/long)
-            (schema-attr :follows   :db.type/ref, :db/cardinality :db.cardinality/many)])
+            (schema-attr :follows   :db.type/ref, :db/cardinality
+                         :db.cardinality/many)])
         conn))))
 
 

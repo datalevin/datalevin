@@ -9,8 +9,9 @@
 ;;
 (ns ^:no-doc datalevin.query.optimizer.ordered-minimum
   "Plan independent ordered minima over connected, scalar reference joins."
-  (:require [datalevin.parser :as dp]
-            [datalevin.query.optimizer.aggregate :as aggregate])
+  (:require
+   [datalevin.parser :as dp]
+   [datalevin.query.optimizer.aggregate :as aggregate])
   (:import
    [datalevin.parser BindScalar Constant DefaultSrc Pattern
     SrcVar Variable]))
@@ -20,14 +21,17 @@
   (when (and (instance? Pattern clause)
              (instance? DefaultSrc (:source clause)))
     (let [[e a v :as terms] (:pattern clause)]
-      (when (and (= 3 (count terms)) (instance? Variable e)
-                 (instance? Constant a) (keyword? (:value a)))
+      (when (and (= 3 (count terms))
+                 (instance? Variable e)
+                 (instance? Constant a)
+                 (keyword? (:value a)))
         (let [value (if (instance? Variable v) (:symbol v)
                         (when (instance? Constant v)
                           (let [x (:value v)]
                             (when (or (string? x) (int? x))
                               x))))]
-          (when (and (some? value) (not= (:symbol e) value))
+          (when (and (some? value)
+                     (not= (:symbol e) value))
             {:e (:symbol e) :attr (:value a) :v value}))))))
 
 (defn- recognize
@@ -44,7 +48,8 @@
                    (<= 2 (count qwhere) 32))
           (let [targets  (mapv aggregate/minimum-var elements)
                 patterns (mapv triple qwhere)]
-            (when (and (every? some? targets) (every? some? patterns))
+            (when (and (every? some? targets)
+                       (every? some? patterns))
               {:targets targets :patterns patterns})))))))
 
 (defn prepare-query
@@ -91,7 +96,9 @@
   ;; Prefer scalar checks to opening another posting list. Preserve clause
   ;; order among equally priced steps.
   (or (some #(when (bound (:e %)) %) remaining)
-      (some #(when (and (= :db.type/ref (:type %)) (:indexed? %) (bound (:v %)))
+      (some #(when (and (= :db.type/ref (:type %))
+                        (:indexed? %)
+                        (bound (:v %)))
                %)
             remaining)))
 
@@ -104,7 +111,9 @@
                            (#{:db.type/string :db.type/long} (:type %)))
                   %)
                patterns)]
-    (loop [remaining (remove #{root} patterns) bound #{e v} steps []]
+    (loop [remaining (remove #{root} patterns)
+           bound     #{e v}
+           steps     []]
       (if (empty? remaining)
         ;; Leave single-entity aggregations to the ordinary aggregate planner.
         (when (some #(= :ave (:op %)) steps) (assoc root :steps steps))
@@ -116,6 +125,7 @@
 (defn plan
   [{:keys [patterns targets]} schema]
   (let [patterns (mapv #(typed-pattern schema %) patterns)]
-    (when (and (every? some? patterns) (consistent-types? patterns))
+    (when (and (every? some? patterns)
+               (consistent-types? patterns))
       (let [roots (mapv #(witness-plan patterns %) targets)]
         (when (every? some? roots) roots)))))

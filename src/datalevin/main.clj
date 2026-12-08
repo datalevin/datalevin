@@ -40,22 +40,19 @@
   Datalevin (version: " c/version ")"))
 
 (def ^:private commands
-  #{"admin" "copy" "drop" "dump" "exec" "help" "load" "mcp" "repl" "serv" "stat"})
+  #{"admin" "copy" "drop" "dump" "exec" "help" "load" "mcp" "repl" "serv"
+    "stat"})
 
 (def ^:private serv-help
-  "
-  Command serv - run as a server.
-
-  Optional options:
-         --host        Listening host, default is 127.0.0.1
-      -p --port        Listening port, default is 8898
-      -r --root        Root data directory, default is /var/lib/datalevin
-      -v --verbose     Show detailed logging messages
-         --migration-threads COUNT  Maximum concurrent database migrations at startup
-
-  Examples:
-      dtlv -p 8899 -v serv
-      DATALEVIN_DEFAULT_PASSWORD=secret dtlv --host 0.0.0.0 -r /data/dtlv serv")
+  (clojure.core/str
+    "\n  Command serv - run as a server.\n\n  Optional options:\n         -"
+    "-host        Listening host, default is 127.0.0.1\n      -p --port    "
+    "    Listening port, default is 8898\n      -r --root        Root data "
+    "directory, default is /var/lib/datalevin\n      -v --verbose     Show "
+    "detailed logging messages\n         --migration-threads COUNT  "
+    "Maximum concurrent database migrations at startup\n\n  Examples:\n    "
+    "  dtlv -p 8899 -v serv\n      DATALEVIN_DEFAULT_PASSWORD=secret dtlv -"
+    "-host 0.0.0.0 -r /data/dtlv serv"))
 
 (def ^:private stat-help
   "
@@ -172,7 +169,9 @@
 
 (defn- repl-help []
   (println "")
-  (println "In addition to some Clojure core functions, the following functions are available:")
+  (println (clojure.core/str
+             "In addition to some Clojure core functions, the following "
+             "functions are available:"))
   (doseq [ns    i/user-facing-ns
           :when (not= ns 'datalevin.constants)
           :let  [fs (->> ns
@@ -195,10 +194,9 @@
   "")
 
 (def ^:private repl-header
-  "
-  Type (help) to see available functions. some Clojure core functions are also available.
-  Type (exit) to exit.
-  ")
+  (clojure.core/str
+    "\n  Type (help) to see available functions. some Clojure core "
+    "functions are also available.\n  Type (exit) to exit.\n  "))
 
 (defn- usage [options-summary]
   (->> [version-str
@@ -251,23 +249,27 @@
     :default c/default-idle-timeout
     :parse-fn #(Long/parseLong %)
     :validate [#(<= 0 ^long %) "Must be a natural number"]]
-   [nil "--migration-threads COUNT" "Maximum concurrent database migrations at startup"
+   [nil "--migration-threads COUNT"
+    "Maximum concurrent database migrations at startup"
     :parse-fn #(Integer/parseInt %)
     :validate [pos-int? "Must be positive"]]
    [nil "--max-connections COUNT" "Maximum admitted server connections"
     :default c/default-server-max-connections
     :parse-fn #(Integer/parseInt %)
     :validate [pos-int? "Must be positive"]]
-   [nil "--max-unauthenticated-connections COUNT" "Maximum connections awaiting authentication"
+   [nil "--max-unauthenticated-connections COUNT"
+    "Maximum connections awaiting authentication"
     :default c/default-server-max-unauthenticated-connections
     :parse-fn #(Integer/parseInt %)
     :validate [pos-int? "Must be positive"]]
-   [nil "--max-message-size BYTES" "Maximum received payload bytes before and after decompression"
+   [nil "--max-message-size BYTES"
+    "Maximum received payload bytes before and after decompression"
     :default datalevin.io.WireCompression/DEFAULT_MAX_MESSAGE_SIZE
     :parse-fn #(Integer/parseInt %)
     :validate [#(<= 1 (long %) (- Integer/MAX_VALUE c/message-header-size))
                "Must be positive and leave room for the frame header"]]
-   [nil "--authentication-timeout-ms MS" "Deadline from socket acceptance to authentication"
+   [nil "--authentication-timeout-ms MS"
+    "Deadline from socket acceptance to authentication"
     :default c/default-server-authentication-timeout-ms
     :parse-fn #(Integer/parseInt %)
     :validate [pos-int? "Must be positive"]]
@@ -275,7 +277,8 @@
     :default c/default-server-read-timeout-ms
     :parse-fn #(Integer/parseInt %)
     :validate [pos-int? "Must be positive"]]
-   [nil "--write-timeout-ms MS" "Deadline for sending a response, including copy-out"
+   [nil "--write-timeout-ms MS"
+    "Deadline for sending a response, including copy-out"
     :default c/default-server-write-timeout-ms
     :parse-fn #(Integer/parseInt %)
     :validate [pos-int? "Must be positive"]]
@@ -303,14 +306,16 @@
     (cond
       pod?               {:command "pods"}
       (:version options) {:exit-message version-str :ok? true}
-      (and (= command "admin") (:help options))
+      (and (= command "admin")
+           (:help options))
       {:exit-message admin/help :ok? true}
       (:help options)    {:exit-message (usage summary) :ok? true}
       errors             {:exit-message (str (error-msg errors)
                                              \newline
                                              (usage summary))
                           :exit-code (when (= command "admin") 2)}
-      (and (:dry-run options) (not= command "admin"))
+      (and (:dry-run options)
+           (not= command "admin"))
       {:exit-message "--dry-run is only supported by admin wal-gc" :exit-code 2}
       (= command "admin") (admin/validate-options options (rest arguments))
       (commands command) {:command   command
@@ -444,16 +449,19 @@
   If `nippy?` is true, dump is in nippy binary format, and `dest-file` must be
   given.
 
-  If `dbis` is not empty, will dump raw data of only the named key-value sub-databases,
+  If `dbis` is not empty, will dump raw data of only the named key-value
+  sub-databases,
   unless `datalog?` is true."
   ([src-dir dest-file dbis list? datalog? all?]
    (dump src-dir dest-file dbis list? datalog? all? false))
   ([src-dir dest-file dbis list? datalog? all? nippy?]
    (assert (if nippy? dest-file true) "dest-file must be given for nippy")
    (let [f (when dest-file (FileOutputStream. ^String dest-file))
-         w (when (and f (not nippy?))
+         w (when (and f
+                      (not nippy?))
              (BufferedWriter. (OutputStreamWriter. f)))
-         d (when (and f nippy?) (DataOutputStream. f))
+         d (when (and f
+                      nippy?) (DataOutputStream. f))
          o *out*]
      (binding [*out* (or w o)]
        (cond
@@ -487,7 +495,8 @@
   from `src-file` if given, or from stdin.
 
   If `datalog?` is true, the content are expected to be schema and datoms.
-  If neither `datalog?` nor `dbi` is specified, the input format is auto-detected.
+  If neither `datalog?` nor `dbi` is specified, the input format is
+  auto-detected.
 
   If `nippy?` is true, load a nippy binary file, `src-file` must be given.
 
@@ -497,8 +506,10 @@
   ([dir src-file dbi datalog? nippy?]
    (assert (if nippy? src-file true) "src-file must be given for nippy")
    (let [f  (when src-file (FileInputStream. ^String src-file))
-         r  (when (and f (not nippy?)) (InputStreamReader. f))
-         in (if (and f nippy?)
+         r  (when (and f
+                       (not nippy?)) (InputStreamReader. f))
+         in (if (and f
+                     nippy?)
               (DataInputStream. f)
               (PushbackReader. (or r *in*)))]
      (cond
@@ -578,7 +589,8 @@
             (#{'(exit) '(quit)} next-form ) (exit)
             (= next-form '(help))           (do (repl-help) (recur))
 
-            (and (list? next-form) (= ((comp name first) next-form) "doc"))
+            (and (list? next-form)
+                 (= ((comp name first) next-form) "doc"))
             (do (document (first (next next-form))) (recur))
 
             :else (when-not (= ::sci/eof next-form)
@@ -595,7 +607,8 @@
   (let [{:keys [command options arguments summary exit-message ok? exit-code]}
         (validate-args args)]
     (if exit-message
-      (if (and (= exit-code 2) (not ok?))
+      (if (and (= exit-code 2)
+               (not ok?))
         (binding [*out* *err*] (exit 2 exit-message))
         (exit (if ok? 0 1) exit-message))
       (case command

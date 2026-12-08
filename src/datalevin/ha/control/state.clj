@@ -134,13 +134,13 @@
 
 (defn lease-entry
   [state db-identity]
-  (let [entry (get-in state [:leases db-identity])
-        entry (if (map? entry) entry {})
-        lease (:lease entry)
+  (let [entry   (get-in state [:leases db-identity])
+        entry   (if (map? entry) entry {})
+        lease   (:lease entry)
         version (long (or (:version entry) 0))
-        term (long (max 0
-                        (long (or (:term entry) 0))
-                        (long (lease/observed-term lease))))
+        term    (long (max 0
+                           (long (or (:term entry) 0))
+                           (long (lease/observed-term lease))))
         leader-last-applied-lsn
         (long (max 0
                    (long (or (:leader-last-applied-lsn entry) 0))
@@ -194,7 +194,8 @@
                 :lease            lease
                 :version          current-version}}
 
-      (and (some? observed-lease) (not= observed-lease lease))
+      (and (some? observed-lease)
+           (not= observed-lease lease))
       {:state  state
        :result {:ok?              false
                 :reason           :observed-lease-mismatch
@@ -202,7 +203,8 @@
                 :lease            lease
                 :version          current-version}}
 
-      (and lease (not= db-identity (:db-identity lease)))
+      (and lease
+           (not= db-identity (:db-identity lease)))
       {:state  state
        :result {:ok?              false
                 :reason           :db-identity-mismatch
@@ -210,7 +212,8 @@
                 :lease            lease
                 :version          current-version}}
 
-      (and lease (not (lease/lease-expired? lease effective-now-ms)))
+      (and lease
+           (not (lease/lease-expired? lease effective-now-ms)))
       {:state  state
        :result {:ok?              false
                 :reason           :lease-not-expired
@@ -357,7 +360,7 @@
   [state {:keys [db-identity leader-node-id term] :as req}]
   (validate-release-request! req)
   (let [{:keys [lease version] :as entry} (lease-entry state db-identity)
-        current-version (long version)]
+        current-version                   (long version)]
     (cond
       (nil? lease)
       {:state state
@@ -388,12 +391,12 @@
                 :version current-version}}
 
       :else
-      (let [new-version (inc current-version)
+      (let [new-version   (inc current-version)
             retained-term (long (max (long (:term entry))
                                      (long (lease/observed-term lease))
                                      (long term)))
-            retained-lsn (max (long (:leader-last-applied-lsn entry))
-                              (long (or (:leader-last-applied-lsn lease) 0)))]
+            retained-lsn  (max (long (:leader-last-applied-lsn entry))
+                               (long (or (:leader-last-applied-lsn lease) 0)))]
         {:state (assoc-in state [:leases db-identity]
                           (lease-entry-record nil
                                               new-version
@@ -472,7 +475,8 @@
                   :updated?                 true
                   :membership-hash          membership-hash
                   :previous-membership-hash existing
-                  :cleared-leases           (if clear-leases? lease-count 0)}}))))
+                  :cleared-leases           (if clear-leases? lease-count
+                                              0)}}))))
 
 (defn- apply-read-state-transition
   [state db-identity now-ms]

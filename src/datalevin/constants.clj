@@ -123,11 +123,14 @@
   #{:nordahead :notls})
 
 (def default-dbi-flags
-  "Default DBI flags is `#{:create :counted :prefix-compression}`. See http://www.lmdb.tech/doc/group__mdb__dbi__open.html for a list of flags for stock LMDB, and https://github.com/huahaiy/dlmdb for additional flags."
+  "Default DBI flags is `#{:create :counted :prefix-compression}`. See
+  http://www.lmdb.tech/doc/group__mdb__dbi__open.html for a list of flags for
+  stock LMDB, and https://github.com/huahaiy/dlmdb for additional flags."
   #{:create :counted :prefix-compression})
 
 (def default-put-flags
-  "Default LMDB put flag is `#{}`. See http://www.lmdb.tech/doc/group__mdb__put.html for full list of flags"
+  "Default LMDB put flag is `#{}`. See
+  http://www.lmdb.tech/doc/group__mdb__put.html for full list of flags"
   #{})
 
 (def ^:const +max-key-size+
@@ -167,7 +170,8 @@
 (def ^:no-doc ^:const type-long-neg   (unchecked-byte 0xC0))
 (def ^:no-doc ^:const type-long-pos   (unchecked-byte 0xC1))
 (def ^:no-doc ^:const type-int
-  "Signed 32-bit tuple component, with its payload sign bit flipped for ordering."
+  "Signed 32-bit tuple component, with its payload sign bit flipped for
+  ordering."
   (unchecked-byte 0xC2))
 (def ^:no-doc ^:const type-custom     (unchecked-byte 0xF0))
 (def ^:no-doc ^:const type-bigint     (unchecked-byte 0xF1))
@@ -275,11 +279,13 @@
   "dbi name for Datalog options is `datalevin/opts`"
   "datalevin/opts")
 (def ^:const ha-client-ops
-  "dbi name for persisted HA client write replay records is `datalevin/ha-client-ops`"
+  "dbi name for persisted HA client write replay records is
+  `datalevin/ha-client-ops`"
   "datalevin/ha-client-ops")
 
 (def ^:const secondary-index-jobs
-  "dbi name for durable async secondary index jobs is `datalevin/secondary-index-jobs`"
+  "dbi name for durable async secondary index jobs is
+  `datalevin/secondary-index-jobs`"
   "datalevin/secondary-index-jobs")
 
 ;; compression
@@ -459,7 +465,8 @@
   false)
 
 (def ^{:dynamic true
-       :doc     "Maximum serialized vector blob bytes to use in-memory buffer mode before file-spool mode"}
+       :doc     "Maximum serialized vector blob bytes to use in-memory buffer
+  mode before file-spool mode"}
   *vec-max-buffer-bytes* (* 128 1024 1024))
 
 (def ^{:dynamic true
@@ -493,7 +500,8 @@
   *max-dbs* 128)
 
 (def ^{:dynamic true
-       :doc     "Default number of concurrent readers allowed for a DB file is 1024. Can be set as `:max-readers` option when opening the DB."}
+       :doc     "Default number of concurrent readers allowed for a DB file is
+  1024. Can be set as `:max-readers` option when opening the DB."}
   *max-readers* 1024)
 
 (def ^{:dynamic true
@@ -501,7 +509,8 @@
   *init-db-size* 1000)
 
 (def ^{:dynamic true
-       :doc     "Initial maximal value size is 16384 bytes, automatically grown"}
+       :doc
+         "Initial maximal value size is 16384 bytes, automatically grown"}
   *init-val-size* 16384)
 
 (defn ^:no-doc pick-mapsize
@@ -514,7 +523,8 @@
                    *init-db-size*))))
 
 (def ^{:dynamic true
-       :doc     "The number of samples considered when build the key compression dictionary is 65536"}
+       :doc     "The number of samples considered when build the key
+  compression dictionary is 65536"}
   *compress-sample-size* 65536)
 
 (def ^{:dynamic true :no-doc true
@@ -527,7 +537,8 @@
   *giants-zstd-level* 3)
 
 (def ^{:dynamic true
-       :doc     "Time interval between automatic LMDB sync to disk, in seconds, default is 300"}
+       :doc     "Time interval between automatic LMDB sync to disk, in seconds,
+  default is 300"}
   lmdb-sync-interval 300)
 
 ;; wal
@@ -537,15 +548,21 @@
   *wal?* false)
 
 (def ^{:dynamic true
-       :doc     "WAL rollout mode. `:active` uses WAL write path; `:rollback` bypasses WAL writes and falls back to legacy LMDB write path while keeping WAL APIs available in degraded mode."}
+       :doc     "WAL rollout mode. `:active` uses WAL write path; `:rollback`
+  bypasses WAL writes and falls back to legacy LMDB write path while keeping
+  WAL APIs available in degraded mode."}
   *wal-rollout-mode* :active)
 
 (def ^{:dynamic true
-       :doc     "Rollback switch. When true and `:wal?` is enabled, write path bypasses WAL and uses legacy LMDB writes."}
+       :doc     "Rollback switch. When true and `:wal?` is enabled, write path
+  bypasses WAL and uses legacy LMDB writes."}
   *wal-rollback?* false)
 
 (def ^{:dynamic true
-       :doc     "WAL durability profile. `:strict` is the default and waits for durable log ack per txn using fsync semantics. `:relaxed` enables batched durability. `:extra` is stricter (SQLite-style extra durability, e.g. fullsync on macOS)."}
+       :doc     "WAL durability profile. `:strict` is the default and waits for
+  durable log ack per txn using fsync semantics. `:relaxed` enables batched
+  durability. `:extra` is stricter (SQLite-style extra durability, e.g.
+  fullsync on macOS)."}
   *wal-durability-profile* :strict)
 
 (def ^{:dynamic true
@@ -557,15 +574,19 @@
   *wal-commit-marker-version* 1)
 
 (def ^{:dynamic true
-       :doc     "WAL force mode for segment sync operations: `:fdatasync`, `:fsync`, `:extra`, or `:none`."}
+       :doc     "WAL force mode for segment sync operations: `:fdatasync`,
+  `:fsync`, `:extra`, or `:none`."}
   *wal-sync-mode* :fdatasync)
 
 (def ^{:dynamic true
-       :doc     "WAL group-commit threshold by number of logical write requests, including requests batched into one WAL record (primarily affects `:relaxed` durability profile)."}
+       :doc     "WAL group-commit threshold by number of logical write
+  requests, including requests batched into one WAL record (primarily affects
+  `:relaxed` durability profile)."}
   *wal-group-commit* 128)
 
 (def ^{:dynamic true
-       :doc     "WAL group-commit threshold by milliseconds (primarily affects `:relaxed` durability profile)."}
+       :doc     "WAL group-commit threshold by milliseconds (primarily affects
+  `:relaxed` durability profile)."}
   *wal-group-commit-ms* 10)
 
 (def ^{:dynamic true
@@ -597,7 +618,8 @@
   *wal-segment-prealloc?* true)
 
 (def ^{:dynamic true
-       :doc     "WAL segment preallocation mode. :native uses file preallocation, :none disables preallocation."}
+       :doc     "WAL segment preallocation mode. :native uses file
+  preallocation, :none disables preallocation."}
   *wal-segment-prealloc-mode* :native)
 
 (def ^{:dynamic true
@@ -613,39 +635,48 @@
   *wal-retention-ms* (* 7 24 60 60 1000))
 
 (def ^{:dynamic true
-       :doc     "Maximum number of WAL segment record-index entries kept in memory for open tx-log serving."}
+       :doc     "Maximum number of WAL segment record-index entries kept in
+  memory for open tx-log serving."}
   *wal-records-cache-segments* 64)
 
 (def ^{:dynamic true
-       :doc "Maximum retained bytes, including index key estimates, for encoded WAL transfer batches. Zero disables reuse."}
+       :doc "Maximum retained bytes, including index key estimates, for encoded
+  WAL transfer batches. Zero disables reuse."}
   *wal-transfer-cache-bytes* (* 16 1024 1024))
 
 (def ^{:dynamic true
-       :doc "Maximum encoded WAL transfer batches retained per open WAL runtime."}
+       :doc
+         "Maximum encoded WAL transfer batches retained per open WAL runtime."}
   *wal-transfer-cache-batches* 32)
 
 (def ^{:dynamic true
-       :doc     "Replica heartbeat TTL in milliseconds for WAL retention floor computation."}
+       :doc     "Replica heartbeat TTL in milliseconds for WAL retention floor
+  computation."}
   *wal-replica-floor-ttl-ms* 30000)
 
 (def ^{:dynamic true
-       :doc     "Grace window before retention-pressure pin backpressure starts rejecting writes."}
+       :doc     "Grace window before retention-pressure pin backpressure starts
+  rejecting writes."}
   *wal-retention-pin-backpressure-threshold-ms* 300000)
 
 (def ^{:dynamic true
-       :doc     "Vector checkpoint cadence target in milliseconds for WAL mode."}
+       :doc
+         "Vector checkpoint cadence target in milliseconds for WAL mode."}
   *wal-vec-checkpoint-interval-ms* 300000)
 
 (def ^{:dynamic true
-       :doc     "Vector replay lag threshold in LSNs before checkpointing is recommended."}
+       :doc     "Vector replay lag threshold in LSNs before checkpointing is
+  recommended."}
   *wal-vec-max-lsn-delta* 100000)
 
 (def ^{:dynamic true
-       :doc     "Maximum serialized vector blob bytes to use in-memory buffer mode in WAL workflows."}
+       :doc     "Maximum serialized vector blob bytes to use in-memory buffer
+  mode in WAL workflows."}
   *wal-vec-max-buffer-bytes* *vec-max-buffer-bytes*)
 
 (def ^{:dynamic true
-       :doc     "Chunk size in bytes for vector blobs persisted to LMDB in WAL workflows."}
+       :doc     "Chunk size in bytes for vector blobs persisted to LMDB in WAL
+  workflows."}
   *wal-vec-chunk-bytes* *vec-chunk-bytes*)
 
 (def ^:const wal-marker-a
@@ -657,11 +688,13 @@
   :wal/marker-b)
 
 (def ^:const wal-snapshot-current-lsn
-  "kv-info key for snapshot current LSN used by WAL retention floor computation."
+  "kv-info key for snapshot current LSN used by WAL retention floor
+  computation."
   :wal/snapshot-current-lsn)
 
 (def ^:const wal-snapshot-previous-lsn
-  "kv-info key for snapshot previous LSN used by WAL retention floor computation."
+  "kv-info key for snapshot previous LSN used by WAL retention floor
+  computation."
   :wal/snapshot-previous-lsn)
 
 (def ^:const ha-local-applied-lsn
@@ -673,11 +706,13 @@
   :wal/local-payload-lsn)
 
 (def ^:const wal-replica-floors
-  "kv-info key for replica floor heartbeat map used by WAL retention floor computation."
+  "kv-info key for replica floor heartbeat map used by WAL retention floor
+  computation."
   :wal/replica-floors)
 
 (def ^:const wal-backup-pins
-  "kv-info key for backup/snapshot pin map used by WAL retention floor computation."
+  "kv-info key for backup/snapshot pin map used by WAL retention floor
+  computation."
   :wal/backup-pins)
 
 (defn ^:no-doc wal-option-key?
@@ -697,7 +732,8 @@
 (defn ^:no-doc canonical-wal-option-key
   [k]
   (if (legacy-txn-log-option-key? k)
-    (raise "Legacy txn-log option key is no longer supported. Use WAL option keys (for example :wal? and :wal-durability-profile)."
+    (raise "Legacy txn-log option key is no longer supported. Use WAL "
+           "option keys (for example :wal? and :wal-durability-profile)."
              {:option k})
     k))
 
@@ -717,15 +753,18 @@
 ;; datalog db
 
 (def ^{:dynamic true
-       :doc     "Default WAL mode for new Datalog stores. This does not affect direct KV-only `open-kv` usage."}
+       :doc     "Default WAL mode for new Datalog stores. This does not affect
+  direct KV-only `open-kv` usage."}
   *datalog-wal?* false)
 
 (def ^{:dynamic true
-       :doc     "Default WAL durability profile for Datalog stores when WAL is enabled explicitly."}
+       :doc     "Default WAL durability profile for Datalog stores when WAL is
+  enabled explicitly."}
   *datalog-wal-durability-profile* :strict)
 
 (def ^{:dynamic true :no-doc true
-       :doc     "Legacy compatibility binding; preparation uses one shared interpreter."}
+       :doc     "Legacy compatibility binding; preparation uses one shared
+  interpreter."}
   *use-prepare-path* false)
 
 (def ^{:dynamic true
@@ -736,11 +775,15 @@
   *ordered-datom-writes?* false)
 
 (def ^{:dynamic true
-       :doc     "Maximum number of top-level transaction forms combined into one Datalog async transaction."}
+       :doc     "Maximum number of top-level transaction forms combined into
+  one Datalog async transaction."}
   *datalog-async-batch-max-forms* 100000)
 
 (def ^{:dynamic true
-       :doc     "Optional collection window in milliseconds for Datalog async transactions. Defaults to zero (no waiting). Set a positive root value to collect more submissions; full batches run immediately and arrivals do not extend the window. Executor threads do not inherit caller bindings."}
+       :doc     "Optional collection window in milliseconds for Datalog async
+  transactions. Defaults to zero (no waiting). Set a positive root value to
+  collect more submissions; full batches run immediately and arrivals do not
+  extend the window. Executor threads do not inherit caller bindings."}
   *datalog-async-coalesce-ms* 0)
 
 (def ^{:dynamic true
@@ -748,19 +791,24 @@
   *db-background-sampling?* true)
 
 (def ^{:dynamic true
-       :doc     "Maximum async secondary index jobs processed by each in-process worker run"}
+       :doc     "Maximum async secondary index jobs processed by each
+  in-process worker run"}
   *async-secondary-index-worker-max-jobs* 100)
 
 (def ^{:dynamic true
-       :doc     "Lease duration for claimed async secondary index jobs in milliseconds"}
+       :doc
+         "Lease duration for claimed async secondary index jobs in
+  milliseconds"}
   *async-secondary-index-worker-lease-ms* 300000)
 
 (def ^{:dynamic true
-       :doc     "Base retry delay for failed async secondary index jobs in milliseconds"}
+       :doc     "Base retry delay for failed async secondary index jobs in
+  milliseconds"}
   *async-secondary-index-retry-base-ms* 1000)
 
 (def ^{:dynamic true
-       :doc     "Maximum retry delay for failed async secondary index jobs in milliseconds"}
+       :doc     "Maximum retry delay for failed async secondary index jobs in
+  milliseconds"}
   *async-secondary-index-retry-max-ms* 60000)
 
 (def ^{:dynamic true
@@ -774,27 +822,33 @@ Set to 0 to validate every cached read against the server."}
 ;; HA control plane (consensus lease)
 
 (def ^{:dynamic true
-       :doc     "Default HA mode. Nil keeps HA disabled unless explicitly configured."}
+       :doc
+         "Default HA mode. Nil keeps HA disabled unless explicitly configured."}
   *ha-mode* nil)
 
 (def ^{:dynamic true
-       :doc     "Default leader lease renew interval in milliseconds for consensus-lease HA."}
+       :doc     "Default leader lease renew interval in milliseconds for
+  consensus-lease HA."}
   *ha-lease-renew-ms* 5000)
 
 (def ^{:dynamic true
-       :doc     "Default leader lease timeout in milliseconds for consensus-lease HA."}
+       :doc
+         "Default leader lease timeout in milliseconds for consensus-lease HA."}
   *ha-lease-timeout-ms* 15000)
 
 (def ^{:dynamic true
-       :doc     "Default safety margin in milliseconds subtracted from the local lease deadline during HA write admission."}
+       :doc     "Default safety margin in milliseconds subtracted from the
+  local lease deadline during HA write admission."}
   *ha-write-admission-lease-margin-ms* 100)
 
 (def ^{:dynamic true
-       :doc     "Default base delay in milliseconds before candidate promotion attempt."}
+       :doc     "Default base delay in milliseconds before candidate promotion
+  attempt."}
   *ha-promotion-base-delay-ms* 300)
 
 (def ^{:dynamic true
-       :doc     "Default per-rank delay in milliseconds for deterministic candidate staggering."}
+       :doc     "Default per-rank delay in milliseconds for deterministic
+  candidate staggering."}
   *ha-promotion-rank-delay-ms* 700)
 
 (def ^{:dynamic true
@@ -802,37 +856,45 @@ Set to 0 to validate every cached read against the server."}
   *ha-max-promotion-lag-lsn* 0)
 
 (def ^{:dynamic true
-       :doc     "Default grace period in milliseconds for a demoting leader to drain admitted writes before becoming a follower."}
+       :doc     "Default grace period in milliseconds for a demoting leader to
+  drain admitted writes before becoming a follower."}
   *ha-demotion-drain-ms* 1000)
 
 (def ^{:dynamic true
-       :doc     "Default maximum tolerated clock skew in milliseconds before auto-failover pauses."}
+       :doc     "Default maximum tolerated clock skew in milliseconds before
+  auto-failover pauses."}
   *ha-clock-skew-budget-ms* 100)
 
 (def ^{:dynamic true
-       :doc     "Default maximum number of txlog records a follower may fetch per replication batch."}
+       :doc     "Default maximum number of txlog records a follower may fetch
+  per replication batch."}
   *ha-follower-max-batch-records* 4096)
 
 (def ^{:dynamic true
-       :doc     "Default approximate serialized-byte target for adaptive follower replication batches."}
+       :doc     "Default approximate serialized-byte target for adaptive
+  follower replication batches."}
   *ha-follower-target-batch-bytes* 1048576)
 
 (def ^{:dynamic true
-       :doc     "Default minimum number of follower replication batches between persisted local-applied-LSN writes."}
+       :doc     "Default minimum number of follower replication batches between
+  persisted local-applied-LSN writes."}
   *ha-follower-persist-every-batches* 32)
 
 (def ^{:dynamic true
-       :doc     "Default maximum interval in milliseconds between persisted local-applied-LSN writes during follower catch-up."}
+       :doc     "Default maximum interval in milliseconds between persisted
+  local-applied-LSN writes during follower catch-up."}
   *ha-follower-persist-interval-ms* 1000)
 
 (def ^{:dynamic true
-       :doc     "Default consensus control-plane config map. Nil requires explicit configuration when HA is enabled."}
+       :doc     "Default consensus control-plane config map. Nil requires
+  explicit configuration when HA is enabled."}
   *ha-control-plane* nil)
 
 ;; datalog query engine
 
 (def ^{:dynamic true
-       :doc     "Limit of the number of items hold in global query result cache"}
+       :doc
+         "Limit of the number of items hold in global query result cache"}
   query-result-cache-size 1024)
 
 (def ^{:dynamic true
@@ -840,11 +902,13 @@ Set to 0 to validate every cached read against the server."}
   query-plan-cache-size 1024)
 
 (def ^{:dynamic true
-       :doc     "Limit of the number of wildcard path patterns held in each idoc index cache"}
+       :doc     "Limit of the number of wildcard path patterns held in each
+  idoc index cache"}
   idoc-pattern-cache-size 1024)
 
 (def ^{:dynamic true
-       :doc     "Limit of the number of range scans held in each idoc index cache"}
+       :doc
+         "Limit of the number of range scans held in each idoc index cache"}
   idoc-range-cache-size 1024)
 
 (def ^{:dynamic true
@@ -853,7 +917,8 @@ above which, the same number of items will be sampled instead"}
   init-exec-size-threshold 1000)
 
 (def ^{:dynamic true
-       :doc     "Upper bound on access-plan search expansions and on the layer size
+       :doc
+         "Upper bound on access-plan search expansions and on the layer size
 at which join search merges orders covering the same nodes. Join search also
 retains the 32 cheapest prefixes when a reduced layer exceeds 128 entries."}
   plan-search-max Integer/MAX_VALUE)
@@ -906,7 +971,8 @@ must be capable of saving before the planner expands their placement states."}
   magic-cost-link-probe 2.5)
 
 (def ^{:dynamic true
-       :doc     "Cost per tuple retrieved from index in indexed nested loop join"}
+       :doc
+         "Cost per tuple retrieved from index in indexed nested loop join"}
   magic-cost-link-retrieval 1.2)
 
 (def ^{:dynamic true
@@ -952,36 +1018,44 @@ must be capable of saving before the planner expands their placement states."}
   sample-processing-interval 10)
 
 (def ^{:dynamic true
-       :doc     "Change ratio of an attribute's values, beyond which re-sampling will be done"}
+       :doc     "Change ratio of an attribute's values, beyond which
+  re-sampling will be done"}
   sample-change-ratio 0.05)
 
 
 (def ^{:dynamic true
-       :doc     "Max milliseconds to wait for a tuple before failing. nil to wait forever."}
+       :doc     "Max milliseconds to wait for a tuple before failing. nil to
+  wait forever."}
   query-pipe-timeout 3000000)
 
 (def ^{:dynamic true
-       :doc     "Maximum queue size for a tuple pipe. Producers block when full, providing back-pressure."}
+       :doc     "Maximum queue size for a tuple pipe. Producers block when
+  full, providing back-pressure."}
   query-pipe-capacity 10000000)
 
 (def ^{:dynamic true
-       :doc     "Batch size for pipelined scans. Tuples are buffered, sorted, then scanned in batch for sequential seeks. Set to 0 to disable batching."}
+       :doc     "Batch size for pipelined scans. Tuples are buffered, sorted,
+  then scanned in batch for sequential seeks. Set to 0 to disable batching."}
   query-pipe-batch-size 12384)
 
 (def ^{:dynamic true
-       :doc     "Enable single-layer partition execution for eligible linear query-plan segments."}
+       :doc     "Enable single-layer partition execution for eligible linear
+  query-plan segments."}
   query-partitioned-execution? true)
 
 (def ^{:dynamic true
-       :doc     "Minimum materialized input size before partition execution is considered."}
+       :doc     "Minimum materialized input size before partition execution is
+  considered."}
   query-partition-min-input-size 8000)
 
 (def ^{:dynamic true
-       :doc     "Target input tuples per participant when sizing a partitioned query segment."}
+       :doc     "Target input tuples per participant when sizing a partitioned
+  query segment."}
   query-partition-target-size 2000)
 
 (def ^{:dynamic true
-       :doc     "Minimum number of contiguous safe index steps required for partition execution."}
+       :doc     "Minimum number of contiguous safe index steps required for
+  partition execution."}
   query-partition-min-step-count 3)
 
 
@@ -1011,9 +1085,11 @@ Used in English analyzer."}
     s))
 
 (def ^{:dynamic true
-       :doc     "batch size when using search index writer and `:index-position?` is `false`"}
+       :doc     "batch size when using search index writer and
+  `:index-position?` is `false`"}
   *index-writer-batch-size* 500)
 
 (def ^{:dynamic true
-       :doc     "batch size  when using search index writer and `:index-position?` is `true`"}
+       :doc     "batch size  when using search index writer and
+  `:index-position?` is `true`"}
   *index-writer-batch-size-pos* 200000)

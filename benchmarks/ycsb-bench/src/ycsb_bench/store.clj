@@ -1,33 +1,42 @@
 (ns ycsb-bench.store
   "KV and Datalog implementations of the same logical record operations."
-  (:require [datalevin.core :as d]
-            [datalevin.interpret :as inter]
-            [datalevin.kv :as kv]
-            [datalevin.server :as server]
-            [datalevin.util :as u]
-            [ycsb-bench.server :as owned-server]
-            [ycsb-bench.workload :as w])
-  (:import [java.net URI]
-           [java.nio.file Files]
-           [java.nio.file.attribute FileAttribute]))
+  (:require
+   [datalevin.core :as d]
+   [datalevin.inline :as inl]
+   [datalevin.interpret :as inter]
+   [datalevin.kv :as kv]
+   [datalevin.server :as server]
+   [datalevin.util :as u]
+   [ycsb-bench.server :as owned-server]
+   [ycsb-bench.workload :as w])
+  (:import
+   [java.net URI]
+   [java.nio.file Files]
+   [java.nio.file.attribute FileAttribute]))
 
 (set! *warn-on-reflection* true)
 
 (defprotocol Records
-  (put-records! [store records] "Insert [key values] pairs; SQL commits each record separately.")
+  (put-records! [store records]
+                "Insert [key values] pairs; SQL commits each record
+  separately.")
   (read-record [store id] "Return all fields, eagerly.")
-  (update-field! [store id field value] "Replace one field, preserving the other fields.")
+  (update-field! [store id field value]
+                 "Replace one field, preserving the other fields.")
   (scan-records [store start n]
     "Read up to n ordered [key values] records starting at start (inclusive).")
   (record-count [store] "Count logical records.")
-  (storage-info [store] "Return storage settings and engine details for reports.")
+  (storage-info [store]
+                "Return storage settings and engine details for reports.")
   (close-store! [store]))
 
 (defprotocol WorkerStores
   (worker-store [store worker] "Return the handle assigned to this worker."))
 
 (defn for-worker [store worker]
-  (if (satisfies? WorkerStores store) (worker-store store worker) store))
+  (if (inl/implements-protocol? WorkerStores store)
+    (worker-store store worker)
+    store))
 
 (defn- wal-info [handle]
   (assoc (select-keys (kv/txlog-watermarks handle)
@@ -58,7 +67,8 @@
     {:find [fields]
      :in '[$ ?key]
      :where (into '[[?entity :ycsb/key ?key]]
-                  (map (fn [attribute field] ['?entity attribute field]) attributes fields))}))
+                  (map (fn [attribute field] ['?entity attribute field])
+                       attributes fields))}))
 
 (defn scan-query
   "Select an application key range and project its payload fields directly.
@@ -70,7 +80,8 @@
      :in '[$ ?start ?limit]
      :where (into '[[?entity :ycsb/key ?key]
                     [(>= ?key ?start)]]
-                  (map (fn [attribute field] ['?entity attribute field]) attributes fields))
+                  (map (fn [attribute field] ['?entity attribute field])
+                       attributes fields))
      :order-by '[?key]
      :limit '?limit}))
 
@@ -87,7 +98,8 @@
   Records
   (put-records! [_ records]
     (d/transact-kv handle "records"
-                   (mapv (fn [[key values]] [:put key (vec values) #{:nooverwrite}]) records)
+                   (mapv (fn [[key values]] [:put key (vec values)
+                                             #{:nooverwrite}]) records)
                    :string :data))
   (read-record [_ key] (kv-read reader key))
   (update-field! [_ key field value]
@@ -117,7 +129,8 @@
     (or (d/execute-prepared reader [key])
         (throw (ex-info "Missing or incomplete Datalog record" {:id key}))))
   (update-field! [_ key field value]
-    (d/transact-ack! conn [[:db/add [:ycsb/key key] (nth attributes field) value]]))
+    (d/transact-ack! conn [[:db/add [:ycsb/key key] (nth attributes field)
+                            value]]))
   (scan-records [_ start n]
     (if (pos? (long n))
       (mapv (fn [row] [(first row) (subvec row 1)])
@@ -142,43 +155,50 @@
       (let [handle (d/open-kv path (assoc common :mapsize 4096))]
         (try
           (d/open-dbi handle "records")
-          (->KVRecords handle (d/prepare-get-value handle "records" :string :data)
+          (->KVRecords handle (d/prepare-get-value handle "records" :string
+                                                   :data)
                        workload (u/dtlv-uri? path))
           (catch Throwable t (d/close-kv handle) (throw t))))
       :datalog
-      (let [attributes (mapv #(keyword "ycsb" (str "field" %)) (range field-count))
-            schema (merge (zipmap attributes
-                                 (repeat {:db/valueType :db.type/string
-                                          :db/noindex true}))
-                          application-key-schema)
-            conn (d/create-conn path schema (assoc common :kv-opts {:mapsize 4096}
-                                                  :cache-limit 0 :background-sampling? false))]
+      (let [attributes (mapv #(keyword "ycsb" (str "field" %))
+                             (range field-count))
+            schema     (merge (zipmap attributes
+                                     (repeat {:db/valueType :db.type/string
+                                              :db/noindex true}))
+                              application-key-schema)
+            conn       (d/create-conn path schema
+                                      (assoc common :kv-opts {:mapsize 4096}
+                                            :cache-limit 0 :background-sampling?
+                                             false))]
         (try
           (let [scan-reader (delay (d/prepare-q @conn (scan-query attributes)))]
             ;; E prepares its single scan query before timing. Point workloads
             ;; do not register an unused query; diagnostic scans prepare on
             ;; first use.
             (when (= workload :e) (force scan-reader))
-            (->DatalogRecords conn attributes (d/prepare-q @conn (point-query attributes))
+            (->DatalogRecords conn attributes
+                              (d/prepare-q @conn (point-query attributes))
                               scan-reader workload))
           (catch Throwable t (d/close conn) (throw t)))))))
 
 (defn- verify-wal! [store durability]
-  (let [actual (select-keys (storage-info store)
-                           [:wal? :write-path-enabled? :durability-profile])
-        expected {:wal? true :write-path-enabled? true :durability-profile durability}]
+  (let [actual   (select-keys (storage-info store)
+                             [:wal? :write-path-enabled? :durability-profile])
+        expected {:wal? true :write-path-enabled? true
+                  :durability-profile durability}]
     (when-not (= expected actual)
       (throw (ex-info "Datalevin WAL settings do not match the benchmark"
                       {:expected expected :actual actual}))))
   store)
 
 (defn- open-store! [api path {:keys [pool-size timeout-ms durability] :as opts}]
-  (let [common  {:wal? true :wal-durability-profile durability
-                 :client-opts {:pool-size pool-size :time-out timeout-ms}}
-        store (open-application-key-store! api path (merge opts common))]
+  (let [common {:wal? true :wal-durability-profile durability
+                :client-opts {:pool-size pool-size :time-out timeout-ms}}
+        store  (open-application-key-store! api path (merge opts common))]
     (try (verify-wal! store durability)
          (catch Throwable t
-           (try (close-store! store) (catch Throwable cleanup (.addSuppressed t cleanup)))
+           (try (close-store! store) (catch Throwable cleanup
+                                       (.addSuppressed t cleanup)))
            (throw t)))))
 
 (defn- close-stores! [stores]
@@ -197,7 +217,8 @@
   Records
   (put-records! [_ records] (put-records! (first stores) records))
   (read-record [_ id] (read-record (first stores) id))
-  (update-field! [_ id field value] (update-field! (first stores) id field value))
+  (update-field! [_ id field value] (update-field! (first stores) id field
+                                                   value))
   (scan-records [_ start n] (scan-records (first stores) start n))
   (record-count [_] (record-count (first stores)))
   (storage-info [_] (merge (storage-info (first stores)) info))
@@ -214,41 +235,52 @@
   "Call f with a function that opens a fresh database for each callback.
   Databases have separate files; remote phases share one owned server process.
   Each callback's handles close before the next database is opened."
-  [{:keys [api mode keep-db? threads pool-size datalog-handles durability] :as options} f]
-  (let [root (str (Files/createTempDirectory "datalevin-ycsb-"
-                                            (make-array FileAttribute 0)))
-        srv  (atom nil)
-        database-id (atom 0)
-        independent? (and (= api :datalog) (= mode :remote)
+  [{:keys [api mode keep-db? threads pool-size datalog-handles durability]
+    :as options} f]
+  (let [root
+        (str (Files/createTempDirectory "datalevin-ycsb-"
+                                       (make-array FileAttribute 0)))
+        srv          (atom nil)
+        database-id  (atom 0)
+        independent? (and (= api :datalog)
+                          (= mode :remote)
                           (= datalog-handles :independent))
         handle-count (if independent? threads 1)
-        failure (volatile! nil)]
+        failure      (volatile! nil)]
     (try
       (when (= mode :remote) (reset! srv (owned-server/start! root options)))
-      (let [info (cond-> {:client-topology
-                           {:handles (if independent? :independent :shared)
-                            :handle-count handle-count}}
-                     (= mode :remote)
-                     (assoc :server (:info @srv)
-                            :client-topology
-                            {:handles (if independent? :independent :shared)
-                             :handle-count handle-count :read-connections pool-size
-                             :dedicated-transaction-connections
-                             (if (and (not independent?) (> (long pool-size) 1)) 1 0)}))
+      (let [info   (cond-> {:client-topology
+                             {:handles (if independent? :independent :shared)
+                              :handle-count handle-count}}
+                       (= mode :remote)
+                       (assoc :server (:info @srv)
+                              :client-topology
+                              {:handles (if independent? :independent :shared)
+                               :handle-count handle-count
+                               :read-connections pool-size
+                               :dedicated-transaction-connections
+                               (if (and (not independent?)
+                                        (> (long pool-size) 1))
+                                 1 0)}))
             with-fresh-store
             (fn [callback]
               (let [database-name (str "ycsb-" (swap! database-id inc))
-                    path (if (= mode :embedded)
-                           (str root "/" database-name)
-                           (remote-uri (get-in @srv [:info :port]) database-name
-                                       (server/get-default-password)))
-                    stores (atom [])
-                    failure (volatile! nil)]
+                    path
+                    (if (= mode :embedded)
+                      (str root "/" database-name)
+                      (remote-uri (get-in @srv [:info :port]) database-name
+                                  (server/get-default-password)))
+                    stores        (atom [])
+                    failure       (volatile! nil)]
                 (try
                   (dotimes [_ handle-count]
                     (swap! stores conj
-                           (open-store! api path (cond-> options independent? (assoc :pool-size 1)))))
-                  (let [result (callback (->StoreGroup @stores (assoc info :database-name database-name)))]
+                           (open-store! api path (cond-> options independent?
+                                                   (assoc :pool-size 1)))))
+                  (let [result (callback
+                                 (->StoreGroup @stores
+                                               (assoc info :database-name
+                                                      database-name)))]
                     (doseq [store @stores] (verify-wal! store durability))
                     result)
                   (catch Throwable t (vreset! failure t) (throw t))

@@ -4,7 +4,8 @@
 
    LUBM tests ontology reasoning and rule inference on hierarchical data.
    See: http://swat.cse.lehigh.edu/projects/lubm/"
-  (:import [java.util Random]))
+  (:import
+   [java.util Random]))
 
 ;; =============================================================================
 ;; LUBM Instance Sizes
@@ -31,12 +32,14 @@
    :worksFor {:db/valueType :db.type/ref}
    :teacherOf {:db/valueType :db.type/ref :db/cardinality :db.cardinality/many}
    :advisor {:db/valueType :db.type/ref}
-   :takesCourse {:db/valueType :db.type/ref :db/cardinality :db.cardinality/many}
+   :takesCourse {:db/valueType :db.type/ref
+                 :db/cardinality :db.cardinality/many}
    :undergraduateDegreeFrom {:db/valueType :db.type/ref}
    :mastersDegreeFrom {:db/valueType :db.type/ref}
    :doctoralDegreeFrom {:db/valueType :db.type/ref}
    :subOrganizationOf {:db/valueType :db.type/ref}
-   :publicationAuthor {:db/valueType :db.type/ref :db/cardinality :db.cardinality/many}
+   :publicationAuthor {:db/valueType :db.type/ref
+                       :db/cardinality :db.cardinality/many}
    :researchInterest {:db/valueType :db.type/string}})
 
 ;; =============================================================================
@@ -179,22 +182,22 @@
    Each university has ~15 departments, each department has professors,
    graduate students, undergraduate students, and courses."
   [num-universities]
-  (let [rng (Random. 42)
-        depts-per-uni 15
-        profs-per-dept 10
-        grad-students-per-dept 30
+  (let [rng                         (Random. 42)
+        depts-per-uni               15
+        profs-per-dept              10
+        grad-students-per-dept      30
         undergrad-students-per-dept 100
-        courses-per-dept 20]
+        courses-per-dept            20]
 
     (vec
       (for [uni-num (range num-universities)
             dept-num (range depts-per-uni)
-            :let [uni-id (+ 1000000 uni-num)
-                  dept-id (+ 2000000 (* uni-num 100) dept-num)
+            :let [uni-id      (+ 1000000 uni-num)
+                  dept-id     (+ 2000000 (* uni-num 100) dept-num)
                   ;; University entity
-                  uni-entity {:db/id uni-id
-                              :type :University
-                              :name (str "University" uni-num)}
+                  uni-entity  {:db/id uni-id
+                               :type :University
+                               :name (str "University" uni-num)}
                   ;; Department entity
                   dept-entity {:db/id dept-id
                                :type :Department
@@ -203,7 +206,8 @@
                   ;; Professors
                   prof-entities
                   (for [p (range profs-per-dept)
-                        :let [id (+ 3000000 (* uni-num 10000) (* dept-num 100) p)
+                        :let [id   (+ 3000000 (* uni-num 10000) (* dept-num 100)
+                                      p)
                               name (gen-name rng)
                               type (case (mod p 3)
                                      0 :FullProfessor
@@ -214,23 +218,30 @@
                      :name name
                      :email (gen-email name dept-num)
                      :worksFor dept-id
-                     :researchInterest (nth research-areas (.nextInt rng (count research-areas)))})
+                     :researchInterest (nth research-areas
+                                            (.nextInt
+                                              rng (count research-areas)))})
                   ;; Courses
                   course-entities
                   (for [c (range courses-per-dept)
-                        :let [id (+ 4000000 (* uni-num 10000) (* dept-num 100) c)
-                              is-grad? (< c 5)]]
+                        :let [id (+ 4000000 (* uni-num 10000) (* dept-num 100)
+                                    c)
+                              is-grad?
+                              (< c 5)]]
                     {:db/id id
                      :type (if is-grad? :GraduateCourse :Course)
                      :name (str "Course" dept-num "-" c)})
-                  course-ids (mapv :db/id course-entities)
-                  prof-ids (mapv :db/id prof-entities)
+                  course-ids  (mapv :db/id course-entities)
+                  prof-ids    (mapv :db/id prof-entities)
                   ;; Graduate students
                   grad-entities
                   (for [s (range grad-students-per-dept)
-                        :let [id (+ 5000000 (* uni-num 100000) (* dept-num 1000) s)
-                              name (gen-name rng)
-                              advisor-id (nth prof-ids (.nextInt rng (count prof-ids)))
+                        :let [id
+                              (+ 5000000 (* uni-num 100000) (* dept-num 1000)
+                                 s)
+                              name    (gen-name rng)
+                              advisor-id
+                              (nth prof-ids (.nextInt rng (count prof-ids)))
                               courses (take 3 (shuffle course-ids))]]
                     {:db/id id
                      :type :GraduateStudent
@@ -242,8 +253,10 @@
                   ;; Undergraduate students
                   undergrad-entities
                   (for [s (range undergrad-students-per-dept)
-                        :let [id (+ 6000000 (* uni-num 100000) (* dept-num 1000) s)
-                              name (gen-name rng)
+                        :let [id
+                              (+ 6000000 (* uni-num 100000) (* dept-num 1000)
+                                 s)
+                              name    (gen-name rng)
                               courses (take 5 (shuffle (drop 5 course-ids)))]]
                     {:db/id id
                      :type :UndergraduateStudent

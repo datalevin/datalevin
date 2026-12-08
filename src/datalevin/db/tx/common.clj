@@ -27,7 +27,8 @@
   "Whether a report has no resolved datoms or temporary IDs."
   [report]
   `(let [report# ~report]
-     (and (empty? (:tx-data report#)) (empty? (:tempids report#)))))
+     (and (empty? (:tx-data report#))
+          (empty? (:tempids report#)))))
 
 (defn stamped-report
   "Attach resolved datoms and advance the report's transaction counter.
@@ -40,9 +41,10 @@
 
 (definline addition-transition
   "Classify an addition against its prepared old value as :new, :same or
-  :replace. Compare logical values while retaining the old value for retraction."
+  :replace. Compare logical values while retaining the old value for
+  retraction."
   [old-value value]
-  `(let [old# ~old-value
+  `(let [old#   ~old-value
          value# ~value]
      (cond
        (nil? old#) :new
@@ -50,7 +52,8 @@
        :else :replace)))
 
 (defn emit-transition
-  "Append a normalized, non-nil cardinality-one value and return the output state.
+  "Append a normalized, non-nil cardinality-one value and return the output
+  state.
   append accepts state and one datom (conj, conj! or an array cursor adapter).
   A supplied addition is retained, including its metadata and transaction ID;
   otherwise construct it only for a changed value. Prepared old values retain
@@ -97,11 +100,13 @@
   ([db preparation]
    (or (boolean preparation)
        (let [resolver *resolver-index*]
-         (and (some? resolver) (identical? resolver (:eavt db))))
+         (and (some? resolver)
+              (identical? resolver (:eavt db))))
        ;; A returned simulated DB remains a valid resolver view outside the
        ;; invocation that produced it. Committed caches never pass this bound.
        (let [^SortedSet index (:eavt db)]
-         (and index (not (.isEmpty index))
+         (and index
+              (not (.isEmpty index))
               (> (long (:max-tx db)) (long (or (i/max-tx (:store db)) 0))))))))
 
 (defprotocol BatchPreparation
@@ -109,7 +114,8 @@
   (restore-preparation! [context db]))
 
 (defprotocol ScalarDatomBuffer
-  "Thread-confined batch scratch space. A failed lease uses request-local storage;
+  "Thread-confined batch scratch space. A failed lease uses request-local
+  storage;
   callers must clear the array and release it without publishing it."
   (acquire-scalar-datom-buffer! [context capacity])
   (release-scalar-datom-buffer! [context buffer]))
@@ -122,6 +128,13 @@
   (materialize-scalar-pending! [context db])
   (discard-scalar-pending! [context]))
 
+(definline materialize-pending-scalars!
+  "Materialize the active batch owner's scalar index before general execution."
+  [db]
+  `(let [preparation# *batch-prepare*]
+     (when (instance? datalevin.db.tx.common.ScalarPendingIndex preparation#)
+       (materialize-scalar-pending! preparation# ~db))))
+
 (defn scalar-pending-index
   "Return the owner's E/A index while preparation contains only scalar writes."
   ([] (scalar-pending-index *batch-prepare*))
@@ -133,7 +146,7 @@
   "Make previously frozen writes visible to ordinary native reads in user code."
   []
   (when-let [context *batch-prepare*]
-    (if (satisfies? BatchPreparation context)
+    (if (instance? datalevin.db.tx.common.BatchPreparation context)
       (flush-preparation! context)
       (when-let [flush! (:flush! context)] (flush!)))))
 
@@ -220,7 +233,8 @@
   ([db e a stored? resolver?]
    (if resolver?
      (let [^SortedSet cached (.subSet ^TreeSortedSet (:eavt db)
-                                      (datom e a nil tx0) (datom e a nil txmax))]
+                                      (datom e a nil tx0)
+                                      (datom e a nil txmax))]
        (if (.isEmpty cached)
          (when stored? (i/ea-first-datom (:store db) e a))
          (or (first-added-datom cached)
@@ -237,7 +251,8 @@
   (let [^Datom pending
         (when (resolver-index-active? db)
           (let [^SortedSet cached (.subSet ^TreeSortedSet (:eavt db)
-                                           (datom e a v tx0) (datom e a v txmax))]
+                                           (datom e a v tx0)
+                                           (datom e a v txmax))]
             (when-not (.isEmpty cached) (.first cached))))]
     (if pending
       (when (d/datom-added pending) pending)
@@ -250,9 +265,10 @@
   ([db e a] (preparation-first-v db e a nil))
   ([db e a read-stored]
    (let [preparation *batch-prepare*
-         pending (scalar-pending-index preparation)]
+         pending     (scalar-pending-index preparation)]
      (preparation-first-v db e a read-stored pending
-                          (when-not pending (resolver-index-active? db preparation)))))
+                          (when-not pending
+                            (resolver-index-active? db preparation)))))
   ([db e a read-stored ^LongObjectHashMap pending resolver?]
    (if pending
      (if-let [^Datom datom (some-> ^HashMap (.get pending (long e)) (.get a))]
@@ -425,8 +441,10 @@
   ([many? value]
    (and many?
         (or
-          (and (some? value) (.isArray (class value)))
-          (and (coll? value) (not (map? value)))))))
+          (and (some? value)
+               (.isArray (class value)))
+          (and (coll? value)
+               (not (map? value)))))))
 
 (defn ref? ^Boolean [db attr] (is-attr? db attr :db.type/ref))
 
@@ -459,11 +477,13 @@
   [value]
   (or (string? value) (keyword? value) (symbol? value) (number? value)
       (boolean? value) (uuid? value)
-      (and (vector? value) (every? immutable-lookup-value? value))))
+      (and (vector? value)
+           (every? immutable-lookup-value? value))))
 
 (defn- stored-lookup-ref-eid
   [store attr value ^HashMap entries]
-  (if (and entries (immutable-lookup-value? value))
+  (if (and entries
+           (immutable-lookup-value? value))
     (let [key    [attr value]
           cached (.getOrDefault entries key ::uncached)]
       (if-not (identical? cached ::uncached)
@@ -491,10 +511,12 @@
                       (resolver-index-active? db preparation)
                       (let [store (:store db)]
                         (stored-lookup-ref-eid
-                          store attr value (lookup-ref-cache-entries store preparation))))))
+                          store attr value (lookup-ref-cache-entries
+                                             store preparation))))))
 
 (defn lookup-ref-reader
-  "Capture lookup ownership for one callback-free scalar program under its writer."
+  "Capture lookup ownership for one callback-free scalar program under its
+  writer."
   [db]
   (let [preparation *batch-prepare*
         pending     (unique-pending-index preparation)
@@ -508,7 +530,8 @@
 (defn entid
   [db eid]
   (cond
-    (and (integer? eid) (not (neg? ^long eid)))
+    (and (integer? eid)
+         (not (neg? ^long eid)))
     eid
 
     (sequential? eid)

@@ -59,8 +59,10 @@
         ;; The factor covers aligned operands, results, numeric conversions,
         ;; powers, and arithmetic scratch; fixed space covers carry/count bits.
         ;; A finite MathContext can request a much wider decimal quotient than
-        ;; its operands, even when avg eventually converts that result to double.
-        (let [precision (if (and decimal? *math-context*)
+        ;; its operands, even when avg eventually converts that result to
+        ;; double.
+        (let [precision (if (and decimal?
+                                 *math-context*)
                           (long (.getPrecision ^MathContext *math-context*))
                           0)]
           (value/add-charge
@@ -103,7 +105,8 @@
                (or wide? (wide-number? x))
                (or decimal? (instance? BigDecimal x))])
             [128 false false] values)
-          precision (if (and decimal? *math-context*)
+          precision (if (and decimal?
+                             *math-context*)
                       (long (.getPrecision ^MathContext *math-context*))
                       0)
           token

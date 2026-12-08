@@ -1,12 +1,13 @@
 (ns ycsb-bench.application-key-test
-  (:require [clojure.test :refer [deftest is testing]]
-            [datalevin.core :as d]
-            [datalevin.bits :as bits]
-            [datalevin.query :as query]
-            [ycsb-bench.runner :as runner]
-            [ycsb-bench.sql :as sql]
-            [ycsb-bench.store :as store]
-            [ycsb-bench.workload :as w]))
+  (:require
+   [clojure.test :refer [deftest is testing]]
+   [datalevin.core :as d]
+   [datalevin.bits :as bits]
+   [datalevin.query :as query]
+   [ycsb-bench.runner :as runner]
+   [ycsb-bench.sql :as sql]
+   [ycsb-bench.store :as store]
+   [ycsb-bench.workload :as w]))
 
 (def options
   (runner/options {:workload :e :records 30
@@ -52,13 +53,13 @@
 
 (deftest scrambled-keyspace-stays-fixed-as-commits-advance
   (let [draws (atom [0.0 0.04])
-        rng (proxy [java.util.Random] []
-              (nextDouble [] (let [u (first @draws)] (swap! draws next) u)))]
+        rng   (proxy [java.util.Random] []
+                (nextDouble [] (let [u (first @draws)] (swap! draws next) u)))]
     (is (= 42439 (w/choose-key rng :zipfian 100001 50000)))
     (is (= 91481 (w/choose-key rng :zipfian 100001 100000))))
   (let [draws (atom [0.04 0.0])
-        rng (proxy [java.util.Random] []
-              (nextDouble [] (let [u (first @draws)] (swap! draws next) u)))]
+        rng   (proxy [java.util.Random] []
+                (nextDouble [] (let [u (first @draws)] (swap! draws next) u)))]
     (is (= 42439 (w/choose-key rng :zipfian 100001 50000))
         "Reject an uncommitted ordinal, then redraw with the same modulus")
     (is (nil? @draws))))
@@ -70,36 +71,45 @@
       (with-store
         (assoc options :system system :api api :mode mode :workload workload)
         (fn [group]
-          (let [db (store/for-worker group 0)
-                other (store/for-worker group 1)
-                info (store/storage-info group)
+          (let [db      (store/for-worker group 0)
+                other   (store/for-worker group 1)
+                info    (store/storage-info group)
                 ;; Lexical order differs from insertion order and numeric order.
                 records [["user90" (values 0)] ["user40" (values 1)]
                          ["user10" (values 2)] ["user30" (values 3)]
                          ["user2" (values 4)]]]
             (store/put-records! db records)
             (is (= 5 (store/record-count db)))
-            (is (= (if (= workload :d) :application-key-latest-v1 :application-key-range-v1)
+            (is (= (if (= workload :d) :application-key-latest-v1
+                     :application-key-range-v1)
                    (:workload-model info)))
-            (is (= (if (= system :datalevin) :ycsb/key :YCSB_KEY) (:record-key info)))
+            (is (= (if (= system :datalevin) :ycsb/key :YCSB_KEY)
+                   (:record-key info)))
             (is (= :string (:key-type info)))
             (is (= :none (:payload-indexes info)))
             (doseq [[key fields] records]
               (is (= fields (store/read-record db key))))
-            (doseq [start ["" "user10" "user11" "user30" "user31" "user40" "user90" "zz"]
+            (doseq [start ["" "user10" "user11" "user30" "user31" "user40"
+                           "user90" "zz"]
                     n (range 1 6)]
-              (let [expected (vec (take n (filter #(not (neg? (compare (first %) start)))
-                                                   (sort-by first records))))]
-                (is (= expected (store/scan-records db start n)) (str [start n]))))
+              (let [expected
+                    (vec (take n (filter #(not (neg? (compare (first %) start)))
+                                          (sort-by first records))))]
+                (is (= expected (store/scan-records db start n))
+                    (str [start n]))))
             (is (empty? (store/scan-records db "user40" 0)))
-            (when (and (= system :datalevin) (= api :datalog))
+            (when (and (= system :datalevin)
+                       (= api :datalog))
               (let [conn (:conn db)
-                    ids (mapv #(:db/id (d/pull @conn [:db/id] [:ycsb/key %]))
-                              (sort (map first records)))]
+                    ids  (mapv #(:db/id (d/pull @conn [:db/id] [:ycsb/key %]))
+                               (sort (map first records)))]
                 (is (every? integer? ids))
-                (is (not= ids (vec (sort ids))) "Key order must not follow entity IDs")
-                (is (= {:db/valueType :db.type/string :db/unique :db.unique/value}
-                       (select-keys (get (d/schema conn) :ycsb/key) [:db/valueType :db/unique])))
+                (is (not= ids (vec (sort ids)))
+                    "Key order must not follow entity IDs")
+                (is
+                  (= {:db/valueType :db.type/string :db/unique :db.unique/value}
+                     (select-keys (get (d/schema conn) :ycsb/key)
+                                  [:db/valueType :db/unique])))
                 (is (nil? (get (d/schema conn) :post/key)))))
             (when (#{:sqlite :postgres} system)
               (is (= [] (get-in info [:configuration :secondary-indexes])))
@@ -107,9 +117,11 @@
             ;; A new key can land inside a previously scanned page.
             (store/put-records! other [["user50" (values 5)]])
             (let [prepared (some-> db :scan-reader deref)]
-              (is (= [["user40" (values 1)] ["user50" (values 5)] ["user90" (values 0)]]
+              (is (= [["user40" (values 1)] ["user50" (values 5)]
+                      ["user90" (values 0)]]
                      (store/scan-records db "user40" 3)))
-              (is (= [["user50" (values 5)]] (store/scan-records db "user41" 1)))
+              (is (= [["user50" (values 5)]]
+                     (store/scan-records db "user41" 1)))
               (when prepared (is (identical? prepared @(:scan-reader db)))))
             (is (= 6 (store/record-count db))))
           {})))))
@@ -121,69 +133,81 @@
         (assoc options :system :datalevin :api :datalog :mode mode
                :threads 2 :pool-size 2)
         (fn [group]
-          (let [db (store/for-worker group 0)
-                other (store/for-worker group 1)
+          (let [db       (store/for-worker group 0)
+                other    (store/for-worker group 1)
                 ;; Identical payloads remain distinct rows, in key order rather
                 ;; than insertion or internal entity order.
-                records [["user90" (values 0)] ["user10" (values 0)]
-                         ["user30" (values 1)] ["user2" (values 2)]]
+                records  [["user90" (values 0)] ["user10" (values 0)]
+                          ["user30" (values 1)] ["user2" (values 2)]]
                 prepared @(:scan-reader db)
-                encoded-reader (query/query-reader (store/scan-query (:attributes db)))
-                scan (fn [start n]
-                       (let [rows (store/scan-records db start n)]
-                         (is (identical? prepared @(:scan-reader db)))
-                         (is (<= (count rows) n))
-                         (when (= mode :embedded)
-                           (let [view @(:conn db)
-                                 encoded (encoded-reader view [view start n] true)]
-                             (is (instance? datalevin.read_encode.ReadResult encoded)
-                                 "The field range uses direct storage encoding")
-                             (is (= rows
-                                    (mapv (fn [row] [(first row) (subvec row 1)])
-                                          (bits/deserialize (bits/serialize encoded)))))))
-                         rows))]
+                encoded-reader
+                (query/query-reader (store/scan-query (:attributes db)))
+                scan
+                (fn [start n]
+                  (let [rows (store/scan-records db start n)]
+                    (is (identical? prepared @(:scan-reader db)))
+                    (is (<= (count rows) n))
+                    (when (= mode :embedded)
+                      (let [view    @(:conn db)
+                            encoded (encoded-reader view [view start n]
+                                                    true)]
+                        (is (instance? datalevin.read_encode.ReadResult
+                                       encoded)
+                            "The field range uses direct storage encoding")
+                        (is (= rows
+                               (mapv
+                                 (fn [row] [(first row) (subvec row 1)])
+                                 (bits/deserialize
+                                   (bits/serialize encoded)))))))
+                    rows))]
             (store/put-records! db records)
             (is (= :fields (:scan-projection (store/storage-info db))))
             (is (= (vec (sort-by first records)) (scan "" 100)))
-            (is (= [["user2" (values 2)] ["user30" (values 1)]] (scan "user11" 2)))
+            (is (= [["user2" (values 2)] ["user30" (values 1)]]
+                   (scan "user11" 2)))
             (is (empty? (scan "zz" 3)))
             (store/update-field! other "user30" 10 "edit")
             (store/put-records! other [["user25" (values 3)]])
-            (is (= [["user25" (values 3)] ["user30" (assoc (values 1) 10 "edit")]]
-                   (scan "user21" 2))))
+            (is
+              (= [["user25" (values 3)] ["user30" (assoc (values 1) 10 "edit")]]
+                 (scan "user21" 2))))
           {})))))
 
 (deftest concurrent-string-key-load-warmup-measurement-and-validation
   (doseq [workload [:d :e]
           [system api mode] conditions]
     (testing (str [system api mode workload])
-      (let [result (runner/run-case! (assoc options :system system :api api :mode mode
-                                                  :workload workload
-                                                  :value-audit? true))
+      (let [result  (runner/run-case! (assoc options :system system :api api
+                                             :mode mode
+                                                   :workload workload
+                                                   :value-audit? true))
             inserts (get-in result [:measured :by-operation :insert :count] 0)]
         (is (pos? inserts))
-        (is (= (if (= workload :d) :application-key-latest-v1 :application-key-range-v1)
+        (is (= (if (= workload :d) :application-key-latest-v1
+                 :application-key-range-v1)
                (get-in result [:configuration :workload-model])))
-        (is (= :ycsb-fnv64-decimal (get-in result [:configuration :key-generator])))
+        (is (= :ycsb-fnv64-decimal
+               (get-in result [:configuration :key-generator])))
         (is (= :passed (get-in result [:validation :status])))
         (is (= :passed (get-in result [:validation :value-checks :status])))
         (is (= (+ 30 inserts) (get-in result [:validation :records])))
         (is (= 200 (get-in result [:measured :operations])))
         (is (pos? (get-in result [:measured :by-operation
-                                  (if (= workload :d) :read :scan) :count])))))))
+                                  (if (= workload :d) :read :scan)
+                                  :count])))))))
 
 (deftest latest-reads-use-client-generated-string-keys
-  (let [opts (assoc options :workload :d :distribution :latest)
+  (let [opts  (assoc options :workload :d :distribution :latest)
         space (w/keyspace 2)
-        rng (proxy [java.util.Random] [17] (nextDouble [] 0.0))
+        rng   (proxy [java.util.Random] [17] (nextDouble [] 0.0))
         calls (atom [])
-        db (reify store/Records
-             (read-record [_ key]
-               (swap! calls conj [:read key])
-               (values 0))
-             (put-records! [_ records]
-               (swap! calls conj [:insert (ffirst records)])))
-        cdf (w/zipf-cdf 3)]
+        db    (reify store/Records
+                (read-record [_ key]
+                  (swap! calls conj [:read key])
+                  (values 0))
+                (put-records! [_ records]
+                  (swap! calls conj [:insert (ffirst records)])))
+        cdf   (w/zipf-cdf 3)]
     (#'runner/execute! db space rng cdf opts :read)
     (#'runner/execute! db space rng cdf opts :insert)
     (#'runner/execute! db space rng cdf opts :read)
@@ -204,12 +228,13 @@
         (assoc options :system system :api api :mode mode :workload workload
                :durability durability :threads 2 :pool-size 2)
         (fn [group]
-          (let [db (store/for-worker group 0)
-                other (store/for-worker group 1)
-                a (w/application-key 0)
-                b (w/application-key 1)
+          (let [db       (store/for-worker group 0)
+                other    (store/for-worker group 1)
+                a        (w/application-key 0)
+                b        (w/application-key 1)
                 original (values 0)]
-            (is (= :reject-duplicates (:insert-semantics (store/storage-info group))))
+            (is (= :reject-duplicates
+                   (:insert-semantics (store/storage-info group))))
             (store/put-records! db [[a original]])
             (doseq [records [[[a (values 1)]]
                              [[b (values 1)] [a (values 2)]]
@@ -232,21 +257,23 @@
         (assoc options :system system :api api :mode mode :workload workload
                :threads 2 :pool-size 2)
         (fn [group]
-          (let [start (promise)
-                key (w/application-key 0)
+          (let [start    (promise)
+                key      (w/application-key 0)
                 attempts (mapv (fn [worker]
                                  (future
                                    @start
                                    (let [record (values worker)]
                                      (try
-                                       (store/put-records! (store/for-worker group worker)
+                                       (store/put-records!
+                                         (store/for-worker group worker)
                                                           [[key record]])
                                        {:status :inserted :values record}
-                                       (catch Exception e {:status :rejected :error e})))))
+                                       (catch Exception e
+                                         {:status :rejected :error e})))))
                                [0 1])]
             (deliver start true)
-            (let [results (mapv deref attempts)
-                  winners (filter #(= :inserted (:status %)) results)
+            (let [results  (mapv deref attempts)
+                  winners  (filter #(= :inserted (:status %)) results)
                   statuses (frequencies (map :status results))]
               ;; Separate transactions have one winner. Datalevin collector
               ;; members share one atomic native transaction, so a duplicate
@@ -275,34 +302,41 @@
                   (is (= (values 3) (store/read-record group key)))
                   (is (= 1 (store/record-count group)))))
               (let [stored (store/read-record group key)]
-                (is (thrown? Exception (store/put-records! group [[key (values 4)]])))
+                (is (thrown? Exception
+                             (store/put-records! group [[key (values 4)]])))
                 (is (= stored (store/read-record group key)))
                 (is (= 1 (store/record-count group))))))
           {})))))
 
 (deftest page-checks-and-final-validation
-  (let [a ["a" (values 1)], b ["b" (values 2)], c ["c" (values 3)]]
+  (let [a ["a" (values 1)],
+        b ["b" (values 2)],
+        c ["c" (values 3)]]
     (is (nil? (#'runner/validate-key-page! [a b c] "a" 3 options)))
     (is (nil? (#'runner/validate-key-page! [a c] "a" 3 options)))
     (doseq [bad [[] [b] [a a] [a c b] [a [1 (values 0)]]]]
-      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Incorrect application-key page"
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo
+                            #"Incorrect application-key page"
                            (#'runner/validate-key-page! bad "a" 3 options))))
     (is (thrown? clojure.lang.ExceptionInfo
                  (#'runner/validate-key-page! [a b c] "a" 2 options))))
-  (let [keys (vec (sort (map w/application-key (range 10))))
-        scans (atom [])
-        truncate? (atom false)
+  (let [keys       (vec (sort (map w/application-key (range 10))))
+        scans      (atom [])
+        truncate?  (atom false)
         fake-store (reify store/Records
                      (record-count [_] 10)
                      (scan-records [_ start n]
                        (swap! scans conj [start n])
                        (mapv #(vector % (values 0))
                              (take (if @truncate? 1 n)
-                                   (drop-while #(neg? (compare % start)) keys)))))]
-    (is (= :passed (:status (#'runner/validate-database! fake-store 10 options))))
+                                   (drop-while #(neg? (compare % start))
+                                               keys)))))]
+    (is
+      (= :passed (:status (#'runner/validate-database! fake-store 10 options))))
     (is (= [[(nth keys 0) 5] [(nth keys 5) 5]] @scans))
     (reset! truncate? true)
-    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Missing or unordered application keys"
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo
+                          #"Missing or unordered application keys"
                          (#'runner/validate-database! fake-store 10 options)))))
 
 (deftest point-workload-string-key-operations
@@ -310,28 +344,36 @@
           [system api mode] conditions]
     (testing (str [system api mode workload])
       (with-store
-        (assoc options :system system :api api :mode mode :workload workload :threads 1 :pool-size 1)
+        (assoc options :system system :api api :mode mode :workload workload
+               :threads 1 :pool-size 1)
         (fn [db]
           (let [keys (mapv w/application-key (range 4))
-                key (first keys)]
+                key  (first keys)]
             (is (= :string (:key-type (store/storage-info db))))
-            (is (= :ycsb-fnv64-decimal (:key-generator (store/storage-info db))))
-            (store/put-records! db (mapv #(vector % (vec (repeat 12 "aaaa"))) keys))
+            (is (= :ycsb-fnv64-decimal
+                   (:key-generator (store/storage-info db))))
+            (store/put-records! db (mapv #(vector % (vec (repeat 12 "aaaa")))
+                                         keys))
             (is (= 4 (store/record-count db)))
-            (when (and (= system :datalevin) (= api :datalog))
+            (when (and (= system :datalevin)
+                       (= api :datalog))
               (let [conn (:conn (store/for-worker db 0))]
-                (is (= (set keys) (set (d/q '[:find [?key ...] :where [_ :ycsb/key ?key]] @conn))))
+                (is (= (set keys) (set (d/q '[:find [?key ...] :where
+                                              [_ :ycsb/key ?key]] @conn))))
                 (doseq [[ordinal k] (map-indexed vector keys)]
-                  (let [entity-id (:db/id (d/pull @conn [:db/id] [:ycsb/key k]))]
+                  (let [entity-id (:db/id (d/pull @conn [:db/id]
+                                                  [:ycsb/key k]))]
                     (is (integer? entity-id))
                     (is (not= (w/fnvhash64 ordinal) entity-id))))))
             (store/update-field! db key 1 "zzzz")
             (store/read-record db key)
             (store/update-field! db key 0 "baaa")
             (is (= ["baaa" "zzzz"] (subvec (store/read-record db key) 0 2)))
-            (is (thrown? Exception (store/put-records! db [[key (vec (repeat 12 "oops"))]])))
+            (is (thrown? Exception (store/put-records!
+                                     db [[key (vec (repeat 12 "oops"))]])))
             (is (= ["baaa" "zzzz"] (subvec (store/read-record db key) 0 2)))
-            (is (thrown? Exception (store/update-field! db (w/application-key 99) 1 "oops")))
+            (is (thrown? Exception (store/update-field!
+                                     db (w/application-key 99) 1 "oops")))
             (is (= 4 (store/record-count db)))
             (doseq [k (next keys)]
               (is (= (vec (repeat 12 "aaaa")) (store/read-record db k)))))
@@ -342,10 +384,13 @@
           [system api mode] conditions]
     (testing (str [system api mode workload])
       (let [result (runner/run-case!
-                     (assoc options :system system :api api :mode mode :workload workload
-                            :records 8 :ops 100 :warmup 10 :threads 2 :pool-size 2
+                     (assoc options :system system :api api :mode mode :workload
+                            workload
+                            :records 8 :ops 100 :warmup 10 :threads 2 :pool-size
+                            2
                             :field-count 3 :value-audit? true))]
-        (is (= :ycsb-fnv64-decimal (get-in result [:configuration :key-generator])))
+        (is (= :ycsb-fnv64-decimal
+               (get-in result [:configuration :key-generator])))
         (is (= :passed (get-in result [:validation :value-checks :status])))
         (is (= 8 (get-in result [:validation :records])))
         (is (= 100 (get-in result [:measured :operations])))))))

@@ -1,10 +1,11 @@
 (ns datalevin.server.preparation-test
-  (:require [clojure.test :refer [deftest is use-fixtures]]
-            [datalevin.core :as d]
-            [datalevin.db :as db]
-            [datalevin.server.handlers :as handlers]
-            [datalevin.test.core :refer [db-fixture]]
-            [taoensso.timbre :as log]))
+  (:require
+   [clojure.test :refer [deftest is use-fixtures]]
+   [datalevin.core :as d]
+   [datalevin.db :as db]
+   [datalevin.server.handlers :as handlers]
+   [datalevin.test.core :refer [db-fixture]]
+   [taoensso.timbre :as log]))
 
 (use-fixtures :each db-fixture)
 
@@ -33,12 +34,12 @@
                        (ex-info "compiler defect" {:source :compiler})
                        (ex-info "compiler defect" {:input 7})]]
         (let [entries (atom [])
-              actual (with-preparation-log entries
-                       #(binding [db/*tx-compiler-observer*
-                                  (fn [_ _] (throw failure))]
-                          (caught-exception
-                            (fn [] (#'handlers/prepare-server-tx
-                                     @cn [[:db/add 1 :value 7]])))))]
+              actual  (with-preparation-log entries
+                        #(binding [db/*tx-compiler-observer*
+                                   (fn [_ _] (throw failure))]
+                           (caught-exception
+                             (fn [] (#'handlers/prepare-server-tx
+                                      @cn [[:db/add 1 :value 7]])))))]
           (is (identical? failure actual))
           (is (empty? @entries))
           (is (= 0 (:value (d/entity @cn 1)))))))))
@@ -49,15 +50,18 @@
       (doseq [forms-fn [#(vector [:db/add 1 :name %]) #(vector {:name %})]
               failure [(NullPointerException. "binding defect")
                        (ex-info "binding defect" {:source :binding})]]
-        (let [value (proxy [Object] [] (toString [] (throw failure)))
-              forms (forms-fn value)
-              entries (atom []) events (atom [])
+        (let [value    (proxy [Object] [] (toString [] (throw failure)))
+              forms    (forms-fn value)
+              entries  (atom [])
+              events   (atom [])
               prepared (with-preparation-log entries
                          #(binding [db/*tx-compiler-observer*
-                                    (fn [event details] (swap! events conj [event details]))]
+                                    (fn [event details]
+                                      (swap! events conj [event details]))]
                             (#'handlers/prepare-server-tx @cn forms)))]
           (is (nil? prepared))
-          (is (= [[:compiler-exception {:phase :server-binding :exception failure}]] @events))
+          (is (= [[:compiler-exception {:phase :server-binding
+                                        :exception failure}]] @events))
           (is (= [:warn] (mapv :level @entries)))
           (is (identical? failure (:?err (first @entries)))))))))
 
@@ -65,25 +69,28 @@
   (with-db {}
     (fn [cn]
       (let [failure (IllegalStateException. "binding defect")
-            value (proxy [Object] [] (toString [] (throw failure)))
-            actual (binding [db/*tx-compiler-observer*
-                             (fn [event details]
-                               (when (= :compiler-exception event)
-                                 (throw (:exception details))))]
-                     (caught-exception
-                       #(#'handlers/prepare-server-tx @cn [[:db/add 1 :name value]])))]
+            value   (proxy [Object] [] (toString [] (throw failure)))
+            actual  (binding [db/*tx-compiler-observer*
+                              (fn [event details]
+                                (when (= :compiler-exception event)
+                                  (throw (:exception details))))]
+                      (caught-exception
+                        #(#'handlers/prepare-server-tx
+                          @cn [[:db/add 1 :name value]])))]
         (is (identical? failure actual))))))
 
 (deftest validation-failures-retain-the-writer-retry
   (with-db {:validate-data? true}
     (fn [cn]
-      (let [forms [[:db/add 1 :name 42]]
-            entries (atom []) events (atom [])
+      (let [forms    [[:db/add 1 :name 42]]
+            entries  (atom [])
+            events   (atom [])
             prepared (with-preparation-log entries
                        #(binding [db/*tx-compiler-observer*
-                                  (fn [event details] (swap! events conj [event details]))]
+                                  (fn [event details]
+                                    (swap! events conj [event details]))]
                           (#'handlers/prepare-server-tx @cn forms)))
-            failure (:exception (second (first @events)))]
+            failure  (:exception (second (first @events)))]
         (is (nil? prepared))
         (is (= [:compiler-exception] (mapv first @events)))
         (is (re-find #"Invalid data" (ex-message failure)))
@@ -96,8 +103,10 @@
 (deftest successful-preparation-and-declines-have-no-compiler-exceptions
   (with-db {}
     (fn [cn]
-      (let [events (atom []) entries (atom []) callbacks (atom 0)
-            host-value (proxy [Object] [] (toString [] "bound"))
+      (let [events        (atom [])
+            entries       (atom [])
+            callbacks     (atom 0)
+            host-value    (proxy [Object] [] (toString [] "bound"))
             dynamic-forms [[:db.fn/call (fn [_] (swap! callbacks inc)
                                          [[:db/add 1 :value 7]])]]]
         (with-preparation-log entries
@@ -106,7 +115,8 @@
              (doseq [forms [[[:db/add 1 :value 7]]
                             [[:db/add 1 :name host-value]]
                             [{:name host-value}]]]
-               (is (= :compiled (first (#'handlers/prepare-server-tx @cn forms)))))
+               (is (= :compiled
+                      (first (#'handlers/prepare-server-tx @cn forms)))))
              (is (nil? (#'handlers/prepare-server-tx @cn dynamic-forms)))))
         (is (zero? (count (filter #{:compiler-exception} @events))))
         (is (empty? @entries))

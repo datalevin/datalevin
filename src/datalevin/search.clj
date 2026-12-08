@@ -10,6 +10,7 @@
 (ns ^:no-doc datalevin.search
   "Full-text search engine"
   (:require
+   [datalevin.inline :as inl]
    [datalevin.lmdb :as l]
    [datalevin.interface :as if
     :refer [clear-dbi env-dir get-value visit transact-kv closed-kv? open-dbi]]
@@ -86,8 +87,8 @@
         (let [indices ^RoaringBitmap (.-indices sl)
               items   ^GrowingIntArray (.-items sl)
               doc-id  (int doc-id)]
-          (loop [max-w 0.0
-                 item-idx 0
+          (loop [max-w                     0.0
+                 item-idx                  0
                  ^PeekableIntIterator iter (.getIntIterator indices)]
             (if (.hasNext iter)
               (let [did (.next iter)
@@ -163,29 +164,35 @@
                   true (merge {:has-next? hn?}))))))
 
 (defn- candidate-score
-  ^double [^Candidate candidate did ^IntDoubleHashMap wqs ^IntShortHashMap norms]
+  ^double [^Candidate candidate did ^IntDoubleHashMap wqs ^IntShortHashMap
+           norms]
   (if-let [^objects alternatives (.-alternatives candidate)]
-    (let [best (loop [i (int 0), best (double 0.0)]
+    (let [best (loop [i    (int 0),
+                      best (double 0.0)]
                  (if (< i (alength alternatives))
                    (let [^objects entry (aget alternatives i)
-                         postings (aget entry 0)
-                         boost    (double (aget entry 1))
-                         tf       (sl/get postings did)]
+                         postings       (aget entry 0)
+                         boost          (double (aget entry 1))
+                         tf             (sl/get postings did)]
                      (recur (unchecked-inc-int i)
-                            (if tf (max best (* boost (double (tf* tf)))) best)))
+                            (if tf (max best (* boost (double (tf* tf))))
+                              best)))
                    best))]
-      (/ (* (.get wqs (.-tid candidate)) (double best)) (double (.get norms did))))
+      (/ (* (.get wqs (.-tid candidate)) (double best))
+         (double (.get norms did))))
     (real-score (.-tid candidate) did (get-tf candidate did) wqs norms)))
 
 (defn- find-pivot
   [^IntDoubleHashMap mxs tao-1 minimal-score
    ^"[Ldatalevin.search.Candidate;" candidates]
   (let [n (alength candidates)]
-    (loop [score 0.0 p 0]
+    (loop [score 0.0
+           p     0]
       (if (< p n)
         (let [candidate ^Candidate (aget candidates p)
               s         (+ score ^double (.get mxs (.-tid candidate)))]
-          (if (and (<= ^long tao-1 p) (< ^double minimal-score s))
+          (if (and (<= ^long tao-1 p)
+                   (< ^double minimal-score s))
             [s p (get-did candidate)]
             (recur s (inc p))))
         (let [n-1 (dec n)]
@@ -195,7 +202,9 @@
   [wqs ^IntDoubleHashMap mxs norms pivot-did minimal-score mxscore tao n
    ^"[Ldatalevin.search.Candidate;" candidates]
   (let [c (alength candidates)]
-    (loop [score mxscore hits 0 k 0]
+    (loop [score mxscore
+           hits  0
+           k     0]
       (if (< k c)
         (let [candidate ^Candidate (aget candidates k)
               did       (get-did candidate)]
@@ -264,7 +273,8 @@
                      (.andNot result))
               iter (.getIntIterator ^RoaringBitmap bm')]
           (when (.hasNext ^PeekableIntIterator iter)
-            (.add lst (Candidate. tid (nth rsls i) (get score-groups tid) iter))))))))
+            (.add lst (Candidate. tid (nth rsls i) (get score-groups tid)
+                                  iter))))))))
 
 (defn- next-candidates
   [did ^"[Ldatalevin.search.Candidate;" candidates]
@@ -291,9 +301,12 @@
     -0.1
     (nth (.top pq) 0)))
 
-(declare doc-ref->id stored-doc-entry remove-doc* add-doc* hydrate-query display-xf
-         cached-search-results score-docs get-rawtext new-search-engine* restore-search-state!
-         parse-query* parse-query get-pos-info hydrate-matching-query invalidate-cache!)
+(declare doc-ref->id stored-doc-entry remove-doc* add-doc* hydrate-query
+         display-xf
+         cached-search-results score-docs get-rawtext new-search-engine*
+         restore-search-state!
+         parse-query* parse-query get-pos-info hydrate-matching-query
+         invalidate-cache!)
 
 (defprotocol IPositions
   (cur-pos [this] "return the current position, or nil if there is no more")
@@ -345,14 +358,16 @@
 (defn- segment-doc
   [engine did tids max-dist group-tids]
   (let [max-dist (long max-dist)
-        pos-lst (FastList.)
-        spans   (FastList.)]
+        pos-lst  (FastList.)
+        spans    (FastList.)]
     (doseq [tid tids]
       (when-let [poss (if-let [actual-tids (get group-tids tid)]
                         (let [positions (into (sorted-set)
                                               (mapcat
                                                 (fn [actual-tid]
-                                                  (when-let [info (get-pos-info engine did actual-tid)]
+                                                  (when-let [info (get-pos-info
+                                                                    engine did
+                                                                    actual-tid)]
                                                     (first info))))
                                               actual-tids)]
                           (when (seq positions)
@@ -416,16 +431,20 @@
   (let [result (IntDoubleHashMap.)]
     (doseq [tid tids
             :let [^objects alts (get score-groups tid)
-                  boost (loop [i (int 0), best (double -1.0), boost (double 0.0)]
-                          (if (< i (alength alts))
-                            (let [^objects entry (aget alts i)
-                                  tf (sl/get (aget entry 0) did)
-                                  b  (double (aget entry 1))
-                                  score (if tf (* b (double (tf* tf))) -1.0)]
-                              (if (or (> score best) (and (= score best) (> b boost)))
-                                (recur (unchecked-inc-int i) score b)
-                                (recur (unchecked-inc-int i) best boost)))
-                            boost))]]
+                  boost
+                  (loop [i     (int 0),
+                         best  (double -1.0),
+                         boost (double 0.0)]
+                    (if (< i (alength alts))
+                      (let [^objects entry (aget alts i)
+                            tf             (sl/get (aget entry 0) did)
+                            b              (double (aget entry 1))
+                            score          (if tf (* b (double (tf* tf))) -1.0)]
+                        (if (or (> score best) (and (= score best)
+                                                    (> b boost)))
+                          (recur (unchecked-inc-int i) score b)
+                          (recur (unchecked-inc-int i) best boost)))
+                      boost))]]
       (.put result (int tid) (* (.get wqs (int tid)) (double boost))))
     result))
 
@@ -433,9 +452,9 @@
   [engine max-dist tids wqs norms ^PriorityQueue pq0 ^PriorityQueue pq context]
   (dotimes [_ (.size pq0)]
     (let [[tscore did] (.pop pq0)
-          weights (if-let [groups (:score-groups context)]
-                    (matching-proximity-weights tids did wqs groups)
-                    wqs)]
+          weights      (if-let [groups (:score-groups context)]
+                         (matching-proximity-weights tids did wqs groups)
+                         wqs)]
       (if-let [pscore (proximity-score engine max-dist tids did weights norms
                                      (:score-group-tids context))]
         (.insertWithOverflow pq [pscore did])
@@ -492,7 +511,8 @@
   (let [no-phrases? (empty? phrases)
         tid         (.-tid candidate)]
     (when (< ^double minimal-score (.get mxs tid))
-      (loop [did (get-did candidate) minscore minimal-score]
+      (loop [did      (get-did candidate)
+             minscore minimal-score]
         (let [score (candidate-score candidate did wqs norms)]
           (when (and (< ^double minscore ^double score)
                      (or no-phrases? (match-phrases context did)))
@@ -548,7 +568,8 @@
 
 (defn- parse-vector
   [query-analyzer [op & exps]]
-  (if (and (seq exps) (operators op))
+  (if (and (seq exps)
+           (operators op))
     (let [es (into []
                    (comp
                      (map #(parse-query* query-analyzer %))
@@ -660,7 +681,7 @@
 
         :and
         (let [^RoaringBitmap acc (boolean-bm tmid bms max-doc first-arg)
-              cnt (count query)]
+              cnt                (count query)]
           (loop [i 2]
             (if (< i cnt)
               (let [^RoaringBitmap bm (boolean-bm tmid bms max-doc
@@ -671,7 +692,7 @@
 
         :or
         (let [^RoaringBitmap acc (boolean-bm tmid bms max-doc first-arg)
-              cnt (count query)]
+              cnt                (count query)]
           (loop [i 2]
             (if (< i cnt)
               (let [^RoaringBitmap bm (boolean-bm tmid bms max-doc
@@ -685,12 +706,12 @@
   (let [wqs (IntDoubleHashMap.)
         mxs (IntDoubleHashMap.)]
     (loop [qterms qterms
-           rtids (transient [])
-           rbms  (transient [])
-           rsls  (transient [])
-           tmid  (transient {})
-           bms   (transient {})
-           tms   (transient {})]
+           rtids  (transient [])
+           rbms   (transient [])
+           rsls   (transient [])
+           tmid   (transient {})
+           bms    (transient {})
+           tms    (transient {})]
       (if-let [{:keys [id mw sl tm wq bm]} (first qterms)]
         (let [bm        (or bm (.-indices ^SparseIntArrayList sl))
               required? (req tm)]
@@ -724,7 +745,8 @@
           (comp
             (map (fn [did]
                    (when (and (or (nil? matching-groups)
-                                  (= did (first (stored-doc-entry engine (live-docs did)))))
+                                  (= did (first (stored-doc-entry
+                                                  engine (live-docs did)))))
                               (or no-phrases? (match-phrases context did)))
                      [0.1 did])))
             (remove nil?)
@@ -750,7 +772,8 @@
 (def default-search-opts {:display             c/default-display
                           :top                 c/default-top
                           :offset              0
-                          :paging-cache-pages  c/default-search-paging-cache-pages
+                          :paging-cache-pages
+                            c/default-search-paging-cache-pages
                           :proximity-expansion c/default-proximity-expansion
                           :proximity-max-dist  c/default-proximity-max-dist
                           :doc-filter          c/default-doc-filter})
@@ -820,10 +843,10 @@
 
 (defmacro ^:private with-document-write-lock
   [lmdb documents state & body]
-  `(let [lmdb# ~lmdb
+  `(let [lmdb#      ~lmdb
          documents# ~documents
-         state# ~state
-         observer# *document-write-observer*]
+         state#     ~state
+         observer#  *document-write-observer*]
      (when observer# (observer# :before-lmdb-lock lmdb# documents#))
      ;; Secondary-job completion and snapshot capture already own this monitor.
      ;; Direct mutations must acquire it before the shared document state too.
@@ -840,7 +863,8 @@
                     ;; write; an enclosing writer restores on native cleanup.
                     (when-not rtx#
                       (try (l/restore-transaction-state! state# lmdb#)
-                           (catch Throwable cleanup# (.addSuppressed t# cleanup#))))
+                           (catch Throwable cleanup#
+                             (.addSuppressed t# cleanup#))))
                     (throw t#)))))))))
 
 (deftype SearchEngine [lmdb
@@ -913,25 +937,28 @@
                               (or (:doc-filter search-opts)
                                   (:doc-filter default-search-opts))}
                        :as   opts}]
-    (let [fuzzy (search-option opts search-opts :fuzzy nil)
-          prefix (search-option opts search-opts :prefix nil)
-          max-term-visits (search-option opts search-opts :max-term-visits 1000000)]
+    (let [fuzzy           (search-option opts search-opts :fuzzy nil)
+          prefix          (search-option opts search-opts :prefix nil)
+          max-term-visits (search-option opts search-opts :max-term-visits
+                                         1000000)]
       (try
-        (when-let [context (some-> {:engine this :max-doc max-doc :live-docs docs
+        (when-let [context (some-> {:engine this :max-doc max-doc
+                                    :live-docs docs
                                    :fuzzy fuzzy
                                    :prefix prefix
                                    :max-prefix-expansions
-                                   (search-option opts search-opts :max-prefix-expansions nil)
+                                   (search-option opts search-opts
+                                                  :max-prefix-expansions nil)
                                    :max-term-visits max-term-visits}
                                  (parse-query query-analyzer query)
                                  required-terms
                                  hydrate-query
                                  setup-env)]
-          (let [{:keys [tms]} context
+          (let [{:keys [tms]}              context
                 {:keys [offset limit top]} (search-page opts search-opts)
-                offset (long offset)
-                limit  (long limit)
-                top    (long top)]
+                offset                     (long offset)
+                limit                      (long limit)
+                top                        (long top)]
             (sequence
               (comp (drop offset)
                     (take limit)
@@ -959,8 +986,10 @@
             (.flush dos)
             (.close dos)
             (.clear-docs this)
-            (let [new (or (new-search-engine* lmdb opts (nil? @(l/write-txn lmdb)))
-                          (raise "Re-index cannot create search DBIs inside an open transaction" {}))
+            (let [new (or (new-search-engine* lmdb opts
+                                              (nil? @(l/write-txn lmdb)))
+                          (raise "Re-index cannot create search DBIs inside "
+                                 "an open transaction" {}))
                   dis (DataInputStream. (FileInputStream. ^String dfname))]
               (doseq [[doc-ref rawtext] (nippy/thaw-from-in! dis)]
                 (if/add-doc new doc-ref rawtext))
@@ -1027,7 +1056,8 @@
       (:term query)
       (phrase-stats-empty (if protected? query (:term query)))
 
-      (and protected? (or (contains? query :fuzzy) (contains? query :prefix)))
+      (and protected?
+           (or (contains? query :fuzzy) (contains? query :prefix)))
       (phrase-stats-empty query)
 
       :else
@@ -1035,7 +1065,8 @@
 
     (vector? query)
     (let [[op & args] query]
-      (if (and (seq args) (operators op))
+      (if (and (seq args)
+               (operators op))
         (let [child-pos? (if (= op :not) (not pos?) pos?)
               children   (mapv #(analyze-phrase-query query-analyzer
                                                       phrase-cache
@@ -1045,7 +1076,7 @@
               rewritten  (vec (cons op (mapv :query children)))]
           (case op
             :not
-            (let [stats (merge-phrase-stats children set/union)
+            (let [stats       (merge-phrase-stats children set/union)
                   first-child (first children)]
               {:query    rewritten
                :all      (:all stats)
@@ -1084,7 +1115,8 @@
   (let [position? (.-index-position? ^SearchEngine engine)
         phrases   (volatile! {})
         expanded? (sq/expanded? query fuzzy prefix)
-        prepared  (handle-maps position? phrases query-analyzer query expanded?)]
+        prepared  (handle-maps position? phrases query-analyzer query
+                               expanded?)]
     (if expanded?
       (when-let [parsed (sq/parse-groups query-analyzer prepared fuzzy prefix)]
         (merge context parsed {:phrases @phrases}))
@@ -1144,7 +1176,8 @@
   [^SearchEngine engine {:keys [query phrases matching-groups] :as context} top
    proximity-expansion proximity-max-dist]
   (wrap-cache
-    engine [:search-results query phrases matching-groups top proximity-expansion
+    engine [:search-results query phrases matching-groups top
+            proximity-expansion
             proximity-max-dist]
     (raw-search-results engine context top proximity-expansion
                         proximity-max-dist)))
@@ -1247,20 +1280,20 @@
 
 (defn- add-doc*
   [^SearchEngine engine doc-ref doc-text]
-  (let [terms-dbi       (.-terms-dbi engine)
-        positions-dbi   (.-positions-dbi engine)
-        terms           ^SpillableMap (.-terms engine)
-        max-term        (.-max-term engine)
-        index-position? (.-index-position? engine)
-        include-text?   (.-include-text? engine)
-        result          ((.-analyzer engine) doc-text)
-        new-terms       ^HashMap (collect-terms result)
-        unique          (.size new-terms)
-        doc-id          (.incrementAndGet ^AtomicInteger (.-max-doc engine))
-        term-set        (IntHashSet.)
+  (let [terms-dbi        (.-terms-dbi engine)
+        positions-dbi    (.-positions-dbi engine)
+        terms            ^SpillableMap (.-terms engine)
+        max-term         (.-max-term engine)
+        index-position?  (.-index-position? engine)
+        include-text?    (.-include-text? engine)
+        result           ((.-analyzer engine) doc-text)
+        new-terms        ^HashMap (collect-terms result)
+        unique           (.size new-terms)
+        doc-id           (.incrementAndGet ^AtomicInteger (.-max-doc engine))
+        term-set         (IntHashSet.)
         dictionary-terms ^ArrayList (ArrayList.)
-        ^LRUCache cache (.-cache engine)
-        txs             (FastList.)]
+        ^LRUCache cache  (.-cache engine)
+        txs              (FastList.)]
     (when include-text? (.add txs (l/kv-tx :put (.-rawtext-dbi engine) doc-id
                                            doc-text :int :string)))
     (.put ^SpillableMap (.-docs engine) doc-id doc-ref)
@@ -1326,9 +1359,10 @@
   ^IntShortHashMap added-norms]
   (if (aget ^booleans (.-recompute pending) 0)
     (let [^SparseIntArrayList postings (.-postings pending)
-          indices ^ImmutableBitmapDataProvider (.-indices postings)
-          items   ^GrowingIntArray (.-items postings)
-          ^PeekableIntIterator iter (.getIntIterator indices)]
+          indices
+          ^ImmutableBitmapDataProvider (.-indices postings)
+          items                        ^GrowingIntArray (.-items postings)
+          ^PeekableIntIterator iter    (.getIntIterator indices)]
       (loop [max-weight 0.0
              item-idx   0]
         (if (.hasNext iter)
@@ -1377,10 +1411,10 @@
                   (let [term (.getKey kv)
                         [^IntArrayList positions ^IntArrayList offsets]
                         (.getValue kv)
-                        tf (.size positions)
+                        tf   (.size positions)
                         ^PendingTerm pending
                         (pending-term! engine pending-terms term true)
-                        tid (.-id pending)]
+                        tid  (.-id pending)]
                     (let [^doubles max-weight (.-max-weight pending)]
                       (aset-double max-weight 0
                                    (add-max-weight (aget max-weight 0)
@@ -1409,7 +1443,8 @@
             (let [^PendingTerm pending (.getValue kv)]
               (when (.-fresh pending)
                 (.put terms (.-id pending) (.getKey kv))
-                (.put ^TermDictionary (.-dictionary engine) (.getKey kv) (.-id pending)))))
+                (.put ^TermDictionary (.-dictionary engine) (.getKey kv)
+                      (.-id pending)))))
           (doseq [[doc-id doc-ref unique] new-docs]
             (.put docs-map doc-id doc-ref)
             (.put norms doc-id unique)))
@@ -1422,21 +1457,21 @@
   transaction. Intended for synchronous secondary indexing."
   [^SearchEngine engine ^List ops]
   (with-document-write-lock (.-lmdb engine) (.-docs engine) engine
-    (let [terms-dbi       (.-terms-dbi engine)
-          positions-dbi   (.-positions-dbi engine)
-          rawtext-dbi     (.-rawtext-dbi engine)
-          terms           ^SpillableMap (.-terms engine)
-          docs-map        ^SpillableMap (.-docs engine)
-          norms           ^IntShortHashMap (.-norms engine)
-          index-position? (.-index-position? engine)
-          include-text?   (.-include-text? engine)
-          pending-terms   (HashMap.)
-          pending-doc-ids (HashMap.)
+    (let [terms-dbi         (.-terms-dbi engine)
+          positions-dbi     (.-positions-dbi engine)
+          rawtext-dbi       (.-rawtext-dbi engine)
+          terms             ^SpillableMap (.-terms engine)
+          docs-map          ^SpillableMap (.-docs engine)
+          norms             ^IntShortHashMap (.-norms engine)
+          index-position?   (.-index-position? engine)
+          include-text?     (.-include-text? engine)
+          pending-terms     (HashMap.)
+          pending-doc-ids   (HashMap.)
           pending-doc-terms (HashMap.)
-          deleted-refs    (HashSet.)
-          added-norms     (IntShortHashMap.)
-          state-actions   (FastList.)
-          txs             (FastList.)]
+          deleted-refs      (HashSet.)
+          added-norms       (IntShortHashMap.)
+          state-actions     (FastList.)
+          txs               (FastList.)]
       (try
         (letfn [(remove-term! [term doc-id]
                   (when-let [^PendingTerm pending
@@ -1465,10 +1500,10 @@
                         (.add txs (l/kv-tx :put rawtext-dbi doc-id doc-text
                                            :int :string)))
                       (doseq [^Map$Entry kv (.entrySet doc-terms)]
-                        (let [term (.getKey kv)
+                        (let [term    (.getKey kv)
                               [^IntArrayList positions ^IntArrayList offsets]
                               (.getValue kv)
-                              tf (.size positions)
+                              tf      (.size positions)
                               ^PendingTerm pending
                               (pending-term! engine pending-terms term true)
                               term-id (.-id pending)]
@@ -1532,7 +1567,8 @@
             (let [^PendingTerm pending (.getValue kv)]
               (when (.-fresh pending)
                 (.put terms (.-id pending) (.getKey kv))
-                (.put ^TermDictionary (.-dictionary engine) (.getKey kv) (.-id pending)))))
+                (.put ^TermDictionary (.-dictionary engine) (.getKey kv)
+                      (.-id pending)))))
           (doseq [action state-actions]
             (let [kind   (nth action 0)
                   doc-id (nth action 1)]
@@ -1572,25 +1608,34 @@
   (when (and (some? max-prefix-expansions)
              (not (and (pos-int? max-prefix-expansions)
                        (<= (long max-prefix-expansions) Integer/MAX_VALUE))))
-    (raise ":max-prefix-expansions must be nil or an integer between 1 and 2147483647"
+    (raise ":max-prefix-expansions must be nil or an integer between 1 and 2"
+           "147483647"
            {:max-prefix-expansions max-prefix-expansions}))
-  (let [^TermDictionary dictionary (.-dictionary engine)
-        terms      (.-terms engine)
-        infos      (HashMap.)
-        ^TermDictionary$Budget budget (TermDictionary$Budget. (long max-term-visits))
-        freq       (frequencies tokens)
-        info       (fn [tid]
-                     (if (.containsKey infos tid)
-                       (.get infos tid)
-                       (let [term (terms tid)
-                             [id mw postings] (when term (query-term-info engine term))
-                             df (when postings (sl/size postings))
-                             result (when (and df (pos? (long df)))
-                                      {:id id :tm term :mw mw :sl postings :df df})]
-                         (.put infos tid result)
-                         result)))
-        ^IntPredicate live (reify IntPredicate
-                     (test [_ tid] (boolean (info tid))))
+  (let [^TermDictionary dictionary
+        (.-dictionary engine)
+        terms       (.-terms engine)
+        infos       (HashMap.)
+        ^TermDictionary$Budget budget
+        (TermDictionary$Budget.
+          (long max-term-visits))
+        freq        (frequencies tokens)
+        info        (fn [tid]
+                      (if (.containsKey infos tid)
+                        (.get infos tid)
+                        (let [term   (terms tid)
+                              [id mw postings]
+                              (when term
+                                (query-term-info engine term))
+                              df     (when postings (sl/size postings))
+                              result (when (and df
+                                                (pos? (long df)))
+                                       {:id id :tm term :mw mw :sl postings
+                                        :df df})]
+                          (.put infos tid result)
+                          result)))
+        ^IntPredicate live
+        (reify IntPredicate
+  (test [_ tid] (boolean (info tid))))
         group-data
         (into []
               (keep-indexed
@@ -1599,37 +1644,47 @@
                   (let [members
                         (if (= mode :exact)
                           (when-let [[tid] (query-term-info engine term)]
-                            (when-let [entry (info tid)] [(assoc entry :boost 1.0)]))
+                            (when-let [entry (info tid)]
+                              [(assoc entry :boost 1.0)]))
                           (mapv
                             (fn [^TermDictionary$Match match]
                               (assoc (info (.-termId match))
-                                     :boost (/ 1.0 (inc (long (.-distance match))))))
+                                     :boost
+                                     (/ 1.0 (inc (long (.-distance match))))))
                             (case mode
                               :prefix (.prefix dictionary ^String term
-                                               (int (or max-prefix-expansions Integer/MAX_VALUE))
+                                               (int (or max-prefix-expansions
+                                                        Integer/MAX_VALUE))
                                                budget live)
-                              :fuzzy (.fuzzy dictionary ^String term (int max-edits)
-                                             (boolean transpositions?) (int max-expansions)
+                              :fuzzy (.fuzzy dictionary ^String term
+                                             (int max-edits)
+                                             (boolean transpositions?)
+                                             (int max-expansions)
                                              budget live))))]
                     (when (seq members)
                       (let [bm (RoaringBitmap.)
                             df (reduce max (map :df members))
                             mw (reduce max (map #(* (double (:boost %))
                                                     (double (:mw %))) members))
-                            alts (into-array Object
-                                             (map #(object-array [(:sl %) (:boost %)])
-                                                  members))]
+                            alts
+                            (into-array Object
+                                        (map #(object-array
+                                               [(:sl %) (:boost %)])
+                                             members))]
                         (doseq [{:keys [sl]} members]
                           (.or bm (bitmap-provider->roaring
                                     (.-indices ^SparseIntArrayList sl))))
-                        {:id (inc (long idx)) :tm key :bm bm :sl nil :df df :mw mw
+                        {:id (inc (long idx)) :tm key :bm bm :sl nil :df df
+                         :mw mw
                          :wq (* (double (tf* (long (get freq key 1))))
                                 (double (idf df (.get max-doc))))
                          :alts alts :members members})))))
               matching-groups)
-        phrase-terms (distinct (mapcat identity (concat (:req phrases) (:fbd phrases))))
+        phrase-terms
+        (distinct (mapcat identity (concat (:req phrases) (:fbd phrases))))
         phrase-info (keep (fn [term]
-                            (when-let [[tid] (query-term-info engine term)] (info tid)))
+                            (when-let [[tid] (query-term-info engine term)]
+                              (info tid)))
                           phrase-terms)
         members     (concat (mapcat :members group-data) phrase-info)]
     (when (or (seq group-data) (empty? req))
@@ -1637,7 +1692,8 @@
              :qterms (vec (sort-by :df group-data))
              :score-groups (into {} (map (juxt :id :alts)) group-data)
              :score-group-tids (into {} (map (fn [{:keys [id members]}]
-                                               [id (mapv :id members)])) group-data)
+                                               [id (mapv :id members)]))
+                                     group-data)
              :matched-terms (into {} (map (juxt :id :tm)) members)
              :phrase-tmid (into {} (map (juxt :tm :id)) members)))))
 
@@ -1729,12 +1785,12 @@
    (init-terms lmdb terms-dbi (sp/new-spillable-map) (TermDictionary.)))
   ([lmdb terms-dbi ^SpillableMap terms ^TermDictionary dictionary]
    (let [max-id (volatile! 0)
-         load (fn [kv]
-                (let [term (b/read-buffer (l/k kv) :string)
-                      id (b/read-buffer (l/v kv) :int)]
-                  (when (< ^int @max-id ^int id) (vreset! max-id id))
-                  (.put terms id term)
-                  (.put dictionary term id)))]
+         load   (fn [kv]
+                  (let [term (b/read-buffer (l/k kv) :string)
+                        id   (b/read-buffer (l/v kv) :int)]
+                    (when (< ^int @max-id ^int id) (vreset! max-id id))
+                    (.put terms id term)
+                    (.put dictionary term id)))]
      (visit lmdb terms-dbi load [:all-back])
      [@max-id terms dictionary])))
 
@@ -1743,14 +1799,14 @@
    (init-docs lmdb docs-dbi (IntShortHashMap.) (sp/new-spillable-map)))
   ([lmdb docs-dbi ^IntShortHashMap norms ^SpillableMap docs]
    (let [max-id (volatile! 0)
-         load (fn [kv]
-                (let [ref (b/read-buffer (l/k kv) :data)
-                      vb (l/v kv)
-                      id (b/read-buffer vb :int)
-                      norm (b/read-buffer vb :short)]
-                  (when (< ^int @max-id ^int id) (vreset! max-id id))
-                  (.put docs id ref)
-                  (.put norms id norm)))]
+         load   (fn [kv]
+                  (let [ref  (b/read-buffer (l/k kv) :data)
+                        vb   (l/v kv)
+                        id   (b/read-buffer vb :int)
+                        norm (b/read-buffer vb :short)]
+                    (when (< ^int @max-id ^int id) (vreset! max-id id))
+                    (.put docs id ref)
+                    (.put norms id norm)))]
      (visit lmdb docs-dbi load [:all-back])
      [@max-id norms docs])))
 
@@ -1764,8 +1820,8 @@
     (.clear ^TermDictionary (.-dictionary engine))
     (.clear ^IntShortHashMap (.-norms engine))
     (invalidate-cache! engine)
-    (let [[max-doc] (init-docs committed-db (.-docs-dbi engine)
-                              (.-norms engine) (.-docs engine))
+    (let [[max-doc]  (init-docs committed-db (.-docs-dbi engine)
+                               (.-norms engine) (.-docs engine))
           [max-term] (init-terms committed-db (.-terms-dbi engine)
                                 (.-terms engine) (.-dictionary engine))]
       (.set ^AtomicInteger (.-max-doc engine) (int max-doc))
@@ -1785,12 +1841,12 @@
   ;; A registered view can outlive its transaction. Use the committing
   ;; handle's write monitor for the shared state.
   (with-document-write-lock lmdb (.-docs engine) engine
-    (let [^SpillableMap terms (.-terms engine)
+    (let [^SpillableMap terms        (.-terms engine)
           ^TermDictionary dictionary (.-dictionary engine)
-          ^SpillableMap docs (.-docs engine)
-          ^IntShortHashMap norms (.-norms engine)
-          ^AtomicInteger max-term (.-max-term engine)
-          ^AtomicInteger max-doc (.-max-doc engine)]
+          ^SpillableMap docs         (.-docs engine)
+          ^IntShortHashMap norms     (.-norms engine)
+          ^AtomicInteger max-term    (.-max-term engine)
+          ^AtomicInteger max-doc     (.-max-doc engine)]
       (doseq [^Map$Entry entry (when hit-terms (.entrySet hit-terms))]
         (let [term (.getKey entry)
               tid  (int (first (.getValue entry)))]
@@ -1806,8 +1862,8 @@
 
 (defn- publish-writer-batch
   [lmdb terms-dbi hit-terms new-docs]
-  (let [owner (if/kv-info lmdb)
-        engines (locking open-engines (vec (.keySet open-engines)))
+  (let [owner     (if/kv-info lmdb)
+        engines   (locking open-engines (vec (.keySet open-engines)))
         published (when (< 1 (count engines)) (IdentityHashMap.))]
     (doseq [^SearchEngine engine engines
             :when (and (if owner
@@ -1816,7 +1872,8 @@
                        (= terms-dbi (.-terms-dbi engine)))]
       ;; Transfer shares the metadata guarded by docs, including ID counters.
       ;; Every view owns a separate cache and must see the committed terms.
-      (if (and published (.put published (.-docs engine) true))
+      (if (and published
+               (.put published (.-docs engine) true))
         (when hit-terms (invalidate-cache! engine))
         (publish-writer-state! lmdb engine hit-terms new-docs)))))
 
@@ -1835,7 +1892,8 @@
 
 (defn- analyzer-token-int?
   [x]
-  (and (integer? x) (<= 0 (long x) Integer/MAX_VALUE)))
+  (and (integer? x)
+       (<= 0 (long x) Integer/MAX_VALUE)))
 
 (defn- analyzer-token
   [udf-desc token]
@@ -1896,7 +1954,8 @@
                 #(resolve-analyzer-option udf-registry domain :analyzer %)))
       (cond-> (contains? opts :query-analyzer)
         (update :query-analyzer
-                #(resolve-analyzer-option udf-registry domain :query-analyzer %)))
+                #(resolve-analyzer-option udf-registry domain :query-analyzer
+                                          %)))
       (dissoc :udf-registry)))
 
 (defn new-search-engine*
@@ -1907,13 +1966,14 @@
   ([lmdb {:keys [domain]
           :or   {domain c/default-domain}
           :as   opts} create?]
-   (let [opts (resolve-analyzer-options (assoc opts :domain domain))
+   (let [opts          (resolve-analyzer-options (assoc opts :domain domain))
          {:keys [analyzer query-analyzer index-position? include-text?
                  search-opts]
           :or   {analyzer        (default-opts :analyzer)
                  index-position? (default-opts :index-position?)
                  include-text?   (default-opts :include-text?)
-                 search-opts     (default-opts :search-opts)}} opts
+                 search-opts     (default-opts :search-opts)}}
+         opts
          terms-dbi     (str domain "/" c/terms)
          docs-dbi      (str domain "/" c/docs)
          positions-dbi (str domain "/" c/positions)
@@ -1925,7 +1985,7 @@
          (open-dbis lmdb terms-dbi docs-dbi positions-dbi rawtext-dbi)
          (doseq [dbi [terms-dbi docs-dbi positions-dbi rawtext-dbi]]
            (if/get-dbi lmdb dbi false)))
-       (let [[max-doc norms docs] (init-docs lmdb docs-dbi)
+       (let [[max-doc norms docs]        (init-docs lmdb docs-dbi)
              [max-term terms dictionary] (init-terms lmdb terms-dbi)]
          (register-engine
            (->SearchEngine lmdb
@@ -1955,7 +2015,7 @@
   ([lmdb]
    (new-search-engine lmdb {}))
   ([lmdb opts]
-   (if (satisfies? if/IRemoteKV lmdb)
+   (if (inl/implements-protocol? if/IRemoteKV lmdb)
      (if/remote-new-search-engine lmdb opts)
      (new-search-engine* lmdb opts))))
 
@@ -2018,7 +2078,8 @@
         (doseq [^Map$Entry kv (.entrySet new-terms)]
           (let [term                                            (.getKey kv)
                 [^IntArrayList positions ^IntArrayList offsets] (.getValue kv)
-                tf                                              (.size positions)
+                tf                                              (.size
+                                                                  positions)
 
                 [tid mw sl]
                 (or (.get hit-terms term)
@@ -2076,11 +2137,12 @@
                  index-position? false
                  include-text?   false}
           :as   opts}]
-   (let [opts (resolve-analyzer-options (assoc opts :domain domain))
+   (let [opts          (resolve-analyzer-options (assoc opts :domain domain))
          {:keys [analyzer index-position? include-text?]
           :or   {analyzer        a/en-analyzer
                  index-position? false
-                 include-text?   false}} opts
+                 include-text?   false}}
+         opts
          terms-dbi     (str domain "/" c/terms)
          docs-dbi      (str domain "/" c/docs)
          positions-dbi (str domain "/" c/positions)

@@ -95,7 +95,8 @@
 (defn- base-work
   ^double [[init merge-step]]
   (let [rows (long (:mcount init))]
-    (+ (* rows (double c/magic-cost-init-scan-e)) (merge-work merge-step rows))))
+    (+ (* rows (double c/magic-cost-init-scan-e))
+       (merge-work merge-step rows))))
 
 (defn key-access
   "Compile the checks left after a scan or a probe supplies the join key."
@@ -103,7 +104,10 @@
   (let [clauses                  (:free (nodes entity))
         pos                      (u/index-of #(= key (:var %)) clauses)
         {:keys [attr range val]} (when (some? pos) (nth clauses pos))]
-    (when (and attr (nil? range) (nil? val) (not (:db/noindex (schema attr))))
+    (when (and attr
+               (nil? range)
+               (nil? val)
+               (not (:db/noindex (schema attr))))
       (let [rows (long (db/-count database [nil attr nil]))]
         (when (<= 1 rows scan-row-limit)
           ;; Compile the same entity checks with the join attribute as the
@@ -115,7 +119,8 @@
                 [_ merge-step] (:steps (scan/base-plan
                                          database {entity node}
                                          entity true false #{key}))
-                checks         (mapv (fn [[a opts]] [a (assoc opts :skip? true)])
+                checks         (mapv (fn [[a opts]]
+                                       [a (assoc opts :skip? true)])
                                      (:attrs-v merge-step))
                 fields         (count checks)
                 predicates     (count (filter (comp :pred second) checks))
@@ -147,9 +152,12 @@
         ;; With a different initial attribute, two finite bounds become
         ;; separate comparisons for every posting instead of AVE bounds.
         range-cost
-        (if (and key-access (not= attr (:attr init))
+        (if (and key-access
+                 (not= attr (:attr init))
                  (some (fn [[[_ lo] [_ hi]]]
-                         (and (int? lo) (int? hi) (not= lo hi)))
+                         (and (int? lo)
+                              (int? hi)
+                              (not= lo hi)))
                        (:range init)))
           (double c/magic-cost-pred)
           0.0)
@@ -157,7 +165,8 @@
                         (+ (double key-scan-cost)
                            (* (long key-rows) range-cost)))
         posting-cost  (when key-access (+ (double posting-cost) range-cost))
-        key-scan?     (and key-access (< (double key-scan-cost) filter-cost))
+        key-scan?     (and key-access
+                           (< (double key-scan-cost) filter-cost))
         scan-cost     (if key-scan? (double key-scan-cost) filter-cost)
         scan-access   (if key-scan? :key-scan :scan)
         distinct-keys (when domain (min (double anchor-size) (double domain)))
@@ -195,7 +204,8 @@
               target    (:steps (scan/base-plan
                                   database nodes parent false false required))
               index     (cols/find-index parent (:cols last-step))]
-          (when (and target index)
+          (when (and target
+                     index)
             (let [merge-step (scan/merge-scan-step
                                database last-step index [entity parent] target)]
               {:steps (conj steps merge-step)
@@ -218,9 +228,11 @@
             (fn [[e key]]
               (let [steps (:steps (bases e))
                     index (cols/find-index key (:cols (peek steps)))]
-                (when (and index (contains? anchor-vars key))
+                (when (and index
+                           (contains? anchor-vars key))
                   (price-branch
-                    steps index (anchor-vars key) (key-accesses [e key]) size))))
+                    steps index (anchor-vars key) (key-accesses [e key])
+                    size))))
             keys)]
       (when (every? some? branches)
         (let [build-costs (cons cost (map :cost branches))
@@ -258,7 +270,7 @@
 (defn- cheaper?
   [{:keys [work cost size largest-scan branches]} original]
   (let [original-cost (double (:cost original))
-        scan-cost (double cost)]
+        scan-cost     (double cost)]
     (and (or (<= (* 2.0 (double size)) (double (:size original)))
              (and (< 1 (count (:branches original)))
                   (<= (double size) (double (:size original)))
@@ -296,7 +308,8 @@
     (let [entities (:out (peek steps))
           nodes    (select-keys graph entities)
           schema   (db/-schema database)]
-      (when (and (= (count entities) (count nodes)) (<= 3 (count nodes) 8))
+      (when (and (= (count entities) (count nodes))
+                 (<= 3 (count nodes) 8))
         (when-let [shapes (seq (anchor-shapes schema nodes))]
           (let [steps    (filterv #(not= :identity (plan/step-type %)) steps)
                 original (original-count database steps estimates)]

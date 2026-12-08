@@ -103,7 +103,8 @@
                     ;; not. Preserve all other exclusions, including Lein's.
                     :uberjar-exclusions
                     ~(with-meta
-                       (into (:uberjar-exclusions leiningen.core.project/defaults)
+                       (into (:uberjar-exclusions
+                               leiningen.core.project/defaults)
                              common-uberjar-exclusions)
                        {:replace true})
                     :uberjar-name "test0.uberjar.jar"}
@@ -122,13 +123,14 @@
              "--add-opens=java.base/sun.nio.ch=ALL-UNNAMED"]
   :javac-options ["--release" "21"]
   :jar-exclusions [#"datalevin/tx_state([$_.]|$)"
-                       #"datalevin/tx_state/(kv|view)([/$_.]|$)"
-                       #"datalevin/tx_state/[A-Z][^/]*\.class$"
-                       #"datalevin/tx_group/(Receipt|Deferred)\.class$"
-                       #"datalevin/binding/cpp/IPendingReader\.class$"
-                       #"datalevin/tx_group/test_support"
-                       #"datalevin/tx_group/batch/(env|private|recovery)([/$_.]|$)"
-                       #"_test" #"\/test\/" #"test\d" #"\/data\.json" #"all\.json"
+                   #"datalevin/tx_state/(kv|view)([/$_.]|$)"
+                   #"datalevin/tx_state/[A-Z][^/]*\.class$"
+                   #"datalevin/tx_group/(Receipt|Deferred)\.class$"
+                   #"datalevin/binding/cpp/IPendingReader\.class$"
+                   #"datalevin/tx_group/test_support"
+                   #"datalevin/tx_group/batch/(env|private|recovery)([/$_.]|$)"
+                   #"_test" #"\/test\/" #"test\d" #"\/data\.json"
+                   #"all\.json"
                    #"\.csv" #"\.edn" #"\.java"
                    #"\.md" #"\.txt"
                    #"^java/"
@@ -138,7 +140,8 @@
                    #"rust/fuzz/target/"
                    #"rust/test-adapter/target/"
                    #"client_quickstart_check\.clj"]
-  :uberjar-exclusions ~(conj common-uberjar-exclusions #"datalevin/test_adapter")
+  :uberjar-exclusions ~(conj common-uberjar-exclusions
+                             #"datalevin/test_adapter")
   :deploy-repositories [["clojars" {:url           "https://repo.clojars.org"
                                     :username      :env/clojars_username
                                     :password      :env/clojars_password

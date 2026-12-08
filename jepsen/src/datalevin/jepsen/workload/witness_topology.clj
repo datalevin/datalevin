@@ -86,12 +86,13 @@
             (recur snapshot))
 
           :else
-          (throw (ex-info "Timed out waiting for witness-topology register convergence"
-                          {:logical-nodes logical-nodes
-                           :timeout-ms timeout-ms
-                           :expected-values expected-values
-                           :snapshot snapshot
-                           :previous-snapshot last-snapshot})))))))
+          (throw (ex-info
+                   "Timed out waiting for witness-topology register convergence"
+                   {:logical-nodes logical-nodes
+                    :timeout-ms timeout-ms
+                    :expected-values expected-values
+                    :snapshot snapshot
+                    :previous-snapshot last-snapshot})))))))
 
 (defn- wait-for-initial-registers!
   [test key-count]
@@ -148,55 +149,59 @@
 (defn- run-scenario!
   [test key-count]
   (ensure-registers-initialized! test key-count)
-  (let [cluster-id             (:datalevin/cluster-id test)
-        leader-before          (:leader (local/wait-for-single-leader!
-                                         cluster-id
-                                         converge-timeout-ms))
-        _                      (local/with-leader-conn
-                                 test
-                                 schema
-                                 (fn [conn]
-                                   (write-register-pairs! conn baseline-writes)))
-        baseline-target-lsn    (local/effective-local-lsn cluster-id leader-before)
-        _                      (local/wait-for-live-nodes-at-least-lsn!
-                                 cluster-id
-                                 baseline-target-lsn
-                                 converge-timeout-ms)
-        baseline-expected      (leader-register-values test key-count)
-        _                      (wait-for-register-values-on-nodes!
-                                 test
-                                 (-> (local/cluster-state cluster-id)
-                                     :live-nodes
-                                     sort
-                                     vec)
-                                 baseline-expected
-                                 converge-timeout-ms
-                                 key-count)
-        _                      (local/stop-node! cluster-id leader-before)
-        leader-after           (:leader (local/wait-for-single-leader!
-                                         cluster-id
-                                         converge-timeout-ms))
-        live-after-stop        (-> (local/cluster-state cluster-id)
-                                   :live-nodes
-                                   sort
-                                   vec)
-        _                      (local/with-leader-conn
-                                 test
-                                 schema
-                                 (fn [conn]
-                                   (write-register-pairs! conn failover-writes)))
-        target-lsn             (local/effective-local-lsn cluster-id leader-after)
-        _                      (local/wait-for-live-nodes-at-least-lsn!
-                                 cluster-id
-                                 target-lsn
-                                 converge-timeout-ms)
-        expected               (leader-register-values test key-count)
-        nodes                  (wait-for-register-values-on-nodes!
-                                 test
-                                 live-after-stop
-                                 expected
-                                 converge-timeout-ms
-                                 key-count)]
+  (let [cluster-id          (:datalevin/cluster-id test)
+        leader-before       (:leader (local/wait-for-single-leader!
+                                      cluster-id
+                                      converge-timeout-ms))
+        _                   (local/with-leader-conn
+                              test
+                              schema
+                              (fn [conn]
+                                (write-register-pairs!
+                                  conn baseline-writes)))
+        baseline-target-lsn (local/effective-local-lsn cluster-id
+                                                       leader-before)
+        _                   (local/wait-for-live-nodes-at-least-lsn!
+                              cluster-id
+                              baseline-target-lsn
+                              converge-timeout-ms)
+        baseline-expected   (leader-register-values test key-count)
+        _                   (wait-for-register-values-on-nodes!
+                              test
+                              (-> (local/cluster-state cluster-id)
+                                  :live-nodes
+                                  sort
+                                  vec)
+                              baseline-expected
+                              converge-timeout-ms
+                              key-count)
+        _                   (local/stop-node! cluster-id leader-before)
+        leader-after        (:leader (local/wait-for-single-leader!
+                                      cluster-id
+                                      converge-timeout-ms))
+        live-after-stop     (-> (local/cluster-state cluster-id)
+                                :live-nodes
+                                sort
+                                vec)
+        _                   (local/with-leader-conn
+                              test
+                              schema
+                              (fn [conn]
+                                (write-register-pairs!
+                                  conn failover-writes)))
+        target-lsn          (local/effective-local-lsn cluster-id
+                                                       leader-after)
+        _                   (local/wait-for-live-nodes-at-least-lsn!
+                              cluster-id
+                              target-lsn
+                              converge-timeout-ms)
+        expected            (leader-register-values test key-count)
+        nodes               (wait-for-register-values-on-nodes!
+                              test
+                              live-after-stop
+                              expected
+                              converge-timeout-ms
+                              key-count)]
     {:leader-before leader-before
      :stopped-node leader-before
      :leader-after leader-after
@@ -238,32 +243,34 @@
   []
   (reify checker/Checker
     (check [_ _test history _opts]
-      (let [oks (->> history
-                     (filter (fn [{:keys [type f value]}]
-                               (and (= :ok type)
-                                    (= :exercise f)
-                                    (map? value))))
-                     (map :value)
-                     vec)
-            failures (->> history
-                          (filter (fn [{:keys [type f]}]
-                                    (and (= :exercise f)
-                                         (#{:fail :info} type))))
-                          (mapv (fn [{:keys [type error value]}]
-                                  {:type type
-                                   :error error
-                                   :value value})))
-            missing-failover (->> oks
-                                  (remove failover-observed?)
-                                  vec)
+      (let [oks        (->> history
+                            (filter (fn [{:keys [type f value]}]
+                                      (and (= :ok type)
+                                           (= :exercise f)
+                                           (map? value))))
+                            (map :value)
+                            vec)
+            failures   (->> history
+                            (filter (fn [{:keys [type f]}]
+                                      (and (= :exercise f)
+                                           (#{:fail :info} type))))
+                            (mapv (fn [{:keys [type error value]}]
+                                    {:type type
+                                     :error error
+                                     :value value})))
+            missing-failover
+            (->> oks
+                 (remove failover-observed?)
+                 vec)
             mismatches (->> oks
                             (mapcat (fn [{:keys [expected nodes]}]
-                                      (keep (fn [[logical-node {:keys [values]}]]
-                                              (when (not= expected values)
-                                                {:logical-node logical-node
-                                                 :expected expected
-                                                 :actual values}))
-                                            nodes)))
+                                      (keep
+                                        (fn [[logical-node {:keys [values]}]]
+                                          (when (not= expected values)
+                                            {:logical-node logical-node
+                                             :expected expected
+                                             :actual values}))
+                                        nodes)))
                             vec)]
         {:valid? (boolean (and (seq oks)
                                (empty? failures)
@@ -325,7 +332,10 @@
                                (if (= data-nodes default-data-nodes)
                                  default-control-nodes
                                  (throw (ex-info
-                                         "witness-topology requires explicit control nodes for custom data nodes"
+                                         (clojure.core/str
+                                           "witness-topology requires "
+                                           "explicit control nodes for "
+                                           "custom data nodes")
                                          {:nodes data-nodes})))))]
     (when-not (= 2 (count data-nodes))
       (throw (ex-info "witness-topology requires exactly 2 data nodes"
@@ -340,15 +350,16 @@
       (throw (ex-info "witness-topology control nodes must be unique"
                       {:control-nodes control-nodes})))
     (when (some #(not (contains? (set control-nodes) %)) data-nodes)
-      (throw (ex-info "witness-topology control nodes must include both data nodes"
-                      {:nodes data-nodes
-                       :control-nodes control-nodes})))
+      (throw
+        (ex-info "witness-topology control nodes must include both data nodes"
+                 {:nodes data-nodes
+                  :control-nodes control-nodes})))
     {:data-nodes data-nodes
      :control-nodes control-nodes}))
 
 (defn workload
   [opts]
-  (let [key-count                      (long (or (:key-count opts) 4))
+  (let [key-count                          (long (or (:key-count opts) 4))
         {:keys [data-nodes control-nodes]} (workload-topology opts)]
     {:client (->Client nil key-count)
      :generator (gen/once (scenario-op))

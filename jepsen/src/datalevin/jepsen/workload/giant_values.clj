@@ -124,7 +124,7 @@
                                                               payload-bytes))
                                          :payload-bytes  (count payload)}]))
                                 rows)
-            values       (mapv values-by-key (range (long key-count)))]
+            values        (mapv values-by-key (range (long key-count)))]
         {:values values
          :node-diagnostics (local/node-diagnostics cluster-id logical-node)
          :ready? (and (= (long key-count) (count values))
@@ -140,7 +140,7 @@
   [cluster-id key-count payload-bytes]
   (let [timeout-ms (local/workload-setup-timeout-ms cluster-id
                                                     default-setup-timeout-ms)
-        deadline (+ (System/currentTimeMillis) timeout-ms)]
+        deadline   (+ (System/currentTimeMillis) timeout-ms)]
     (loop [last-snapshot nil]
       (let [live-nodes (-> (local/cluster-state cluster-id) :live-nodes sort)
             snapshot   (into {}
@@ -204,7 +204,8 @@
       (d/transact! conn [{:db/id entid
                           :giant/key k
                           :giant/version version
-                          :giant/payload (payload-for k version payload-bytes)}])
+                          :giant/payload (payload-for k version
+                                                      payload-bytes)}])
       (d/transact! conn [(giant-entity k version payload-bytes)]))
     ;; Linearizability should reflect the requested write value, not a later
     ;; overlapping state observed by an immediate readback.

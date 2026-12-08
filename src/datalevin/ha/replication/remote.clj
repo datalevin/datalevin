@@ -353,7 +353,7 @@
 (defn normalize-leader-watermark-result
   [lease result]
   (let [leader-endpoint (:leader-endpoint lease)
-        authority-lsn (long (or (:leader-last-applied-lsn lease) 0))]
+        authority-lsn   (long (or (:leader-last-applied-lsn lease) 0))]
     (if (:reachable? result)
       (update result
               :last-applied-lsn
@@ -382,7 +382,8 @@
         vec)))
 
 (defn ha-member-watermarks
-  [parallel-mapv fetch-watermark db-name m extra-endpoints prefetched-watermarks]
+  [parallel-mapv fetch-watermark db-name m extra-endpoints
+   prefetched-watermarks]
   (let [endpoints (ha-member-watermark-endpoints m extra-endpoints)]
     (into {}
           (parallel-mapv

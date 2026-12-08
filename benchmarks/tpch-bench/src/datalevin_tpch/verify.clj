@@ -45,7 +45,7 @@
   ([db n] (datalevin-rows db (q/datalog n) nil))
   ([db query timeout-ms]
    (let [query (cond-> query timeout-ms (conj :timeout timeout-ms))
-         res (d/q query db)]
+         res   (d/q query db)]
      (if (coll? res) (mapv vec res) [[res]]))))
 
 (def ^:private column-comparisons
@@ -53,7 +53,8 @@
   monetary aggregates, averages and ratios allow rounding tolerance. Singleton
   values (including balances/prices), COUNTs, Q12's conditional counts and
   Q1/Q18's SUM(l_quantity) require exact equality."
-  {1  [:exact :exact :exact :relative :relative :relative :relative :relative :relative :exact]
+  {1  [:exact :exact :exact :relative :relative :relative :relative :relative
+       :relative :exact]
    2  [:exact :exact :exact :exact :exact :exact :exact :exact]
    3  [:exact :relative :exact :exact]
    4  [:exact :exact]
@@ -128,7 +129,8 @@
                  (let [va (nth a column)
                        vb (nth b column)]
                    (case (rules column)
-                     :exact    (if (and (number? va) (number? vb))
+                     :exact    (if (and (number? va)
+                                        (number? vb))
                                  (zero? (compare va vb))
                                  (= va vb))
                      :relative (c/close-enough? va vb))))
@@ -138,12 +140,15 @@
   "Match complete rows without reusing an oracle occurrence. Boundary sort-key
   equality alone cannot establish identity, projected values, or multiplicity."
   [rules expected actual]
-  (loop [remaining (normalize rules expected) rows (seq (normalize rules actual))]
+  (loop [remaining (normalize rules expected)
+         rows      (seq (normalize rules actual))]
     (if-let [row (first rows)]
       (if-let [index (first (keep-indexed
                              (fn [i candidate]
-                               (when (rows-match? rules [candidate] [row]) i)) remaining))]
-        (recur (into (subvec remaining 0 index) (subvec remaining (inc index))) (next rows))
+                               (when (rows-match? rules [candidate] [row]) i))
+                              remaining))]
+        (recur (into (subvec remaining 0 index) (subvec remaining (inc index)))
+               (next rows))
         false)
       true)))
 
@@ -154,29 +159,41 @@
   boundary, every returned row must match an actual oracle occurrence; only
   which eligible tied rows were selected is unspecified."
   [n expected actual]
-  (let [rules (or (column-comparisons n)
-                  (throw (ex-info "No result comparison rules for query" {:query n})))
-        width (count rules)
+  (let [rules    (or (column-comparisons n)
+                     (throw (ex-info "No result comparison rules for query"
+                                     {:query n})))
+        width    (count rules)
         ordering (vec (or (q/ordering n) []))
-        limit (q/limit n)
-        expected-count (if limit (min limit (count expected)) (count expected))]
+        limit    (q/limit n)
+        expected-count
+        (if limit (min limit (count expected)) (count expected))]
     (and (every? #(= width (count %)) expected)
          (every? #(= width (count %)) actual)
          (= expected-count (count actual))
          (ordered? n expected)
          (ordered? n actual)
-         (if (and limit (= limit expected-count) (seq ordering))
-           (let [boundary (nth expected (dec limit))
-                 [prefix tail] (split-with #(not (same-ordering-key? rules ordering boundary %)) expected)
-                 tied (take-while #(same-ordering-key? rules ordering boundary %) tail)
-                 [actual-prefix actual-tied] (split-at (count prefix) actual)]
-             (and (rows-match? rules (normalize rules prefix) (normalize rules actual-prefix))
+         (if (and limit
+                  (= limit expected-count)
+                  (seq ordering))
+           (let [boundary      (nth expected (dec limit))
+                 [prefix tail] (split-with
+                                 #(not (same-ordering-key?
+                                         rules ordering boundary %)) expected)
+                 tied
+                 (take-while #(same-ordering-key? rules ordering boundary
+                                                  %) tail)
+                 [actual-prefix actual-tied]
+                 (split-at (count prefix) actual)]
+             (and (rows-match? rules (normalize rules prefix)
+                               (normalize rules actual-prefix))
                   (rows-subset? rules tied actual-tied)))
-           (rows-match? rules (normalize rules expected) (normalize rules actual))))))
+           (rows-match? rules (normalize rules expected)
+                        (normalize rules actual))))))
 
 (defn- require-store! [file kind]
   (when-not (.exists (io/file file))
-    (throw (ex-info (str "Missing " (name kind) " database: " file "; load the TPC-H data first")
+    (throw (ex-info (str "Missing " (name kind) " database: " file
+                         "; load the TPC-H data first")
                     {:database kind :path (str file)}))))
 
 (defn- table-counts!
@@ -187,11 +204,15 @@
               stmt (.createStatement conn)]
     (into (array-map)
       (for [table c/table-order
-            :let [actual (d/count-datoms db nil (dt/attribute (first (c/attrs table))) nil)
-                  expected (with-open [rs (.executeQuery stmt (str "SELECT count(*) FROM " table))]
-                             (.next rs) (.getLong rs 1))]]
+            :let [actual (d/count-datoms
+                           db nil (dt/attribute (first (c/attrs table))) nil)
+                  expected
+                  (with-open [rs (.executeQuery
+                                   stmt (str "SELECT count(*) FROM " table))]
+                    (.next rs) (.getLong rs 1))]]
         (do
-          (when-not (and (pos? expected) (= expected actual))
+          (when-not (and (pos? expected)
+                         (= expected actual))
             (throw (ex-info "TPC-H table row counts do not match"
                             {:table table :sqlite expected :datalevin actual})))
           [table expected])))))
@@ -201,26 +222,28 @@
   [db counts]
   (let [ranges
         (mapv (fn [table]
-                (let [marker (dt/attribute (first (c/attrs table)))
+                (let [marker  (dt/attribute (first (c/attrs table)))
                       [lo hi] (first (d/q [:find '(min ?e) '(max ?e)
                                           :where ['?e marker]] db))]
                   {:table table :first lo :last hi}))
               c/table-order)]
     (doseq [[a b] (partition 2 1 ranges)]
-      (when-not (and (pos? (:first a)) (< (:last a) (:first b)))
+      (when-not (and (pos? (:first a))
+                     (< (:last a) (:first b)))
         (throw (ex-info "TPC-H entity ranges overlap" {:left a :right b}))))
     {:entity-ranges ranges
      :reference-counts
      (into {}
        (for [[column [ref target]] dt/references
              :let [expected (counts (namespace column))
-                   actual (d/count-datoms db nil ref nil)
-                   key (first (c/attrs target))
+                   actual   (d/count-datoms db nil ref nil)
+                   key      (first (c/attrs target))
                    dangling (d/q [:find '?target :limit 1 :where
                                   ['?e ref '?target]
                                   (list 'not ['?target key])] db)]]
          (do
-           (when-not (and (= actual expected) (empty? dangling))
+           (when-not (and (= actual expected)
+                          (empty? dangling))
              (throw (ex-info "TPC-H reference integrity check failed"
                              {:attribute ref :expected expected :actual actual
                               :missing-targets dangling})))
@@ -230,21 +253,28 @@
   (print (format "  q%-2d ... " n))
   (flush)
   (try
-    (let [t0 (System/nanoTime)
+    (let [t0       (System/nanoTime)
           expected (sqlite-rows db-file (reference-sql config n))
-          t1 (System/nanoTime)
-          actual (datalevin-rows db query timeout-ms)
-          t2 (System/nanoTime)
-          ok? (results-match? n expected actual)
-          result {:query n :ok? ok? :reference-rows (count expected)
-                  :expected-rows (if-let [limit (q/limit n)] (min limit (count expected)) (count expected))
-                  :actual-rows (count actual)
-                  :sqlite-ms (/ (- t1 t0) 1.0e6) :datalevin-ms (/ (- t2 t1) 1.0e6)}]
+          t1       (System/nanoTime)
+          actual   (datalevin-rows db query timeout-ms)
+          t2       (System/nanoTime)
+          ok?      (results-match? n expected actual)
+          result   {:query n :ok? ok? :reference-rows (count expected)
+                    :expected-rows (if-let [limit (q/limit n)]
+                                     (min limit (count expected))
+                                     (count expected))
+                    :actual-rows (count actual)
+                    :sqlite-ms (/ (- t1 t0) 1.0e6)
+                    :datalevin-ms (/ (- t2 t1) 1.0e6)}]
       (println (format "%s (Datalevin %.1f ms; SQLite %.1f ms)"
-                       (if ok? "PASS" "FAIL") (:datalevin-ms result) (:sqlite-ms result)))
-      (when-not (ordered? n expected) (println "    SQLite result violates ORDER BY"))
-      (when-not (ordered? n actual) (println "    Datalevin result violates ORDER BY"))
-      (when (and (not ok?) dump?)
+                       (if ok? "PASS" "FAIL") (:datalevin-ms result)
+                       (:sqlite-ms result)))
+      (when-not (ordered? n expected)
+        (println "    SQLite result violates ORDER BY"))
+      (when-not (ordered? n actual)
+        (println "    Datalevin result violates ORDER BY"))
+      (when (and (not ok?)
+                 dump?)
         (println "    sqlite:   " (pr-str expected))
         (println "    datalevin:" (pr-str actual)))
       result)
@@ -259,27 +289,33 @@
   timings include preparation and consumption; they are not benchmark passes.
   :timeout-ms optionally applies the native query deadline to each translation."
   [{:keys [dir sqlite queries dump? out timeout-ms] :as opts}]
-  (let [config (c/workload opts)
+  (let [config  (c/workload opts)
         db-file (.getPath (c/project-file (or sqlite (c/sqlite-name config))))
-        db-dir (.getPath (c/project-file (or dir (c/datalevin-dir config))))
-        ids (if (or (nil? queries) (= queries :all)) (q/query-ids) (vec queries))
-        _ (when-not (and (seq ids) (every? (set (q/query-ids)) ids)
-                         (= (count ids) (count (set ids)))
-                         (or (nil? timeout-ms) (pos-int? timeout-ms)))
-            (throw (ex-info "Invalid verification query selection or timeout" {:queries queries :timeout-ms timeout-ms})))
-        save! (fn [report]
-                (when out (spit (c/project-file out) (str (pr-str report) "\n")))
-                report)]
-    (save! {:status :preflight :workload (:workload config) :queries ids :results []})
+        db-dir  (.getPath (c/project-file (or dir (c/datalevin-dir config))))
+        ids     (if (or (nil? queries) (= queries :all)) (q/query-ids)
+                  (vec queries))
+        _
+        (when-not (and (seq ids)
+                       (every? (set (q/query-ids)) ids)
+                       (= (count ids) (count (set ids)))
+                       (or (nil? timeout-ms) (pos-int? timeout-ms)))
+          (throw (ex-info "Invalid verification query selection or timeout"
+                          {:queries queries :timeout-ms timeout-ms})))
+        save!   (fn [report]
+                  (when out (spit (c/project-file out)
+                                  (str (pr-str report) "\n")))
+                  report)]
+    (save! {:status :preflight :workload (:workload config) :queries ids
+            :results []})
     (require-store! (io/file db-dir "data.mdb") :datalevin)
     (require-store! db-file :sqlite)
     (let [forms (q/workload-queries config)
-          conn (d/get-conn db-dir)]
+          conn  (d/get-conn db-dir)]
       (try
-        (let [db (d/db conn)
-              _ (dt/require-reference-schema! conn)
+        (let [db     (d/db conn)
+              _      (dt/require-reference-schema! conn)
               counts (table-counts! db db-file)
-              model (model-checks! db counts)
+              model  (model-checks! db counts)
               report {:status :running :workload (:workload config)
                       :queries ids :table-counts counts
                       :model model
@@ -287,12 +323,14 @@
                       :clojure-version (clojure-version) :results []}
               result (reduce (fn [report n]
                                (save! (update report :results conj
-                                              (verify-one db db-file config (get forms n)
+                                              (verify-one db db-file config
+                                                          (get forms n)
                                                           n dump? timeout-ms))))
                              (save! report) ids)
               passed (count (filter :ok? (:results result)))]
           (println (format "\n%d/%d queries passed" passed (count ids)))
-          (save! (assoc result :status :complete :ok? (= passed (count ids)) :passed passed)))
+          (save! (assoc result :status :complete :ok? (= passed (count ids))
+                        :passed passed)))
         (finally (d/close conn))))))
 
 (defn verify

@@ -111,7 +111,7 @@
 
 (defn sync-mode
   [info]
-  (let [mode (or (:wal-sync-mode info) c/*wal-sync-mode*)
+  (let [mode    (or (:wal-sync-mode info) c/*wal-sync-mode*)
         profile (durability-profile info)]
     (if (= :extra profile)
       (if (= :none mode) :none :extra)
@@ -229,7 +229,7 @@
   [^long segment-id ^String path record]
   (let [payload (tcodec/decode-commit-row-payload-header
                  ^bytes (:body record))
-        lsn (long (or (:lsn payload) 0))]
+        lsn     (long (or (:lsn payload) 0))]
     (when-not (pos? lsn)
       (raise "Txn-log payload missing valid positive LSN"
              {:type :txlog/corrupt
@@ -245,7 +245,8 @@
 (defn- scan-closed-segment-last-record-summary-once
   [^long segment-id ^File file allow-preallocated-tail?]
   (let [path (.getPath file)
-        last-record-summary-v (volatile! nil)
+        last-record-summary-v
+        (volatile! nil)
         scan (scan-segment
               path
               {:allow-preallocated-tail? allow-preallocated-tail?
@@ -309,86 +310,94 @@
 (defn init-runtime-state
   [info marker-state]
   (when (:wal-shared? info)
-    (raise "Shared-WAL mode is no longer supported" {:option :wal-shared? :value true}))
+    (raise "Shared-WAL mode is no longer supported"
+           {:option :wal-shared? :value true}))
   (validate-runtime-config! info)
-  (let [dir               (or (:wal-dir info)
-                              (str (:dir info) u/+separator+ "txlog"))
-        _                 (u/create-dirs dir)
-        segments          (segment-files dir)
-        closed-segments   (vec (butlast segments))
-        active-id         (if (seq segments) (:id (last segments)) 1)
-        active-path       (segment-path dir active-id)
-        profile           (durability-profile info)
-        sync-mode*        (sync-mode info)
-        sync-on-write?    (sync-on-write? profile sync-mode*)
-        _                 (when-not (.exists (io/file active-path))
-                            (let [^FileChannel tmp-ch
-                                  (open-segment-channel
-                                   active-path
-                                   sync-on-write?)]
-                              (try
-                                nil
-                                (finally
-                                  (.close tmp-ch)))))
-        active-last-record-summary-v (volatile! nil)
-        active-last-lsn-v            (volatile! 0)
-        active-scan       (truncate-partial-tail!
-                           active-path
-                           {:allow-preallocated-tail? true
-                            :collect-records? false
-                            :on-record
-                            (fn [record]
-                              (let [payload
-                                    (tcodec/decode-commit-row-payload-header
-                                     ^bytes (:body record))
-                                    lsn (long (or (:lsn payload) 0))]
-                                (when-not (pos? lsn)
-                                  (raise "Txn-log payload missing valid positive LSN"
-                                         {:type :txlog/corrupt
-                                          :segment-id (long active-id)
-                                          :path active-path
-                                          :offset (long (:offset record))
-                                          :record record}))
-                                (vreset! active-last-lsn-v lsn)
-                                (vreset! active-last-record-summary-v
-                                        {:lsn lsn
-                                         :segment-id (long active-id)
-                                         :offset (long (:offset record))
-                                         :checksum (long (:checksum record))})))})
-        active-offset     (segment-end-offset active-scan)
+  (let [dir                 (or (:wal-dir info)
+                                (str (:dir info) u/+separator+ "txlog"))
+        _                   (u/create-dirs dir)
+        segments            (segment-files dir)
+        closed-segments     (vec (butlast segments))
+        active-id           (if (seq segments) (:id (last segments)) 1)
+        active-path         (segment-path dir active-id)
+        profile             (durability-profile info)
+        sync-mode*          (sync-mode info)
+        sync-on-write?      (sync-on-write? profile sync-mode*)
+        _                   (when-not (.exists (io/file active-path))
+                              (let [^FileChannel tmp-ch
+                                    (open-segment-channel
+                                     active-path
+                                     sync-on-write?)]
+                                (try
+                                  nil
+                                  (finally
+                                    (.close tmp-ch)))))
+        active-last-record-summary-v
+        (volatile! nil)
+        active-last-lsn-v   (volatile! 0)
+        active-scan
+        (truncate-partial-tail!
+         active-path
+         {:allow-preallocated-tail? true
+          :collect-records? false
+          :on-record
+          (fn [record]
+            (let [payload
+                  (tcodec/decode-commit-row-payload-header
+                   ^bytes (:body record))
+                  lsn (long (or (:lsn payload) 0))]
+              (when-not (pos? lsn)
+                (raise
+                  "Txn-log payload missing valid positive LSN"
+                  {:type :txlog/corrupt
+                   :segment-id (long active-id)
+                   :path active-path
+                   :offset (long (:offset record))
+                   :record record}))
+              (vreset! active-last-lsn-v lsn)
+              (vreset! active-last-record-summary-v
+                      {:lsn lsn
+                       :segment-id (long active-id)
+                       :offset (long (:offset record))
+                       :checksum (long
+                                   (:checksum record))})))})
+        active-offset       (segment-end-offset active-scan)
         txlog-records-cache {}
-        closed-bytes      (reduce
-                            (fn [acc {:keys [id file]}]
-                              (if (= ^long (long id) ^long active-id)
-                                acc
-                                (+ ^long acc ^long (.length ^File file))))
-                            0 segments)
-        total-bytes       (+ ^long closed-bytes ^long active-offset)
-        meta-path         (meta-path dir)
-        meta              (read-meta-file meta-path)
-        meta-cur          (:current meta)
-        marker-cur        (:current marker-state)
-        last-from-active  (long @active-last-lsn-v)
-        last-from-closed-summary (when (zero? last-from-active)
-                                   (latest-closed-record-summary!
-                                    closed-segments))
+        closed-bytes        (reduce
+                              (fn [acc {:keys [id file]}]
+                                (if (= ^long (long id) ^long active-id)
+                                  acc
+                                  (+ ^long acc ^long (.length ^File file))))
+                              0 segments)
+        total-bytes         (+ ^long closed-bytes ^long active-offset)
+        meta-path           (meta-path dir)
+        meta                (read-meta-file meta-path)
+        meta-cur            (:current meta)
+        marker-cur          (:current marker-state)
+        last-from-active    (long @active-last-lsn-v)
+        last-from-closed-summary
+        (when (zero? last-from-active)
+          (latest-closed-record-summary!
+           closed-segments))
         last-record-summary (or @active-last-record-summary-v
                                 last-from-closed-summary)
-        last-from-closed (long (or (:lsn last-from-closed-summary) 0))
-        last-from-seg     (long (max last-from-active
-                                     last-from-closed))
-        meta-committed-lsn (long (or (:last-committed-lsn meta-cur) 0))
-        meta-durable-lsn   (long (or (:last-durable-lsn meta-cur) 0))
-        meta-applied-lsn   (long (or (:last-applied-lsn meta-cur) 0))
+        last-from-closed    (long (or (:lsn last-from-closed-summary) 0))
+        last-from-seg       (long (max last-from-active
+                                       last-from-closed))
+        meta-committed-lsn  (long (or (:last-committed-lsn meta-cur) 0))
+        meta-durable-lsn    (long (or (:last-durable-lsn meta-cur) 0))
+        meta-applied-lsn    (long (or (:last-applied-lsn meta-cur) 0))
         ;; Only the private snapshot/WAL opener supplies this already verified
         ;; floor. It preserves LSNs when retention has removed covered segments.
-        last-committed    (long (max last-from-seg
-                                     (long (or (:wal-recovery-floor info) 0))))
-        last-durable      (long (min last-committed
-                                     (max meta-durable-lsn last-from-seg
-                                          (long (or (:wal-recovery-floor info) 0)))))
-        last-applied      (long (min last-committed
-                                     (max 0 meta-applied-lsn)))
+        last-committed
+        (long (max last-from-seg
+                   (long (or (:wal-recovery-floor info) 0))))
+        last-durable        (long (min last-committed
+                                       (max meta-durable-lsn last-from-seg
+                                            (long (or (:wal-recovery-floor info)
+                                                      0)))))
+        last-applied        (long (min last-committed
+                                       (max 0 meta-applied-lsn)))
         startup-watermark-warning
         (when (or (> meta-committed-lsn last-from-seg)
                   (> meta-durable-lsn last-from-seg)
@@ -402,106 +411,131 @@
            :recovered-last-committed-lsn last-committed
            :recovered-last-durable-lsn last-durable
            :recovered-last-applied-lsn last-applied})
-        _                 (when startup-watermark-warning
-                            (log/warn
-                             "Txn-log meta watermarks exceed scanned WAL; using segment scan"
-                             startup-watermark-warning))
-        last-sync-ms      (long (or (:updated-ms meta-cur)
-                                    (System/currentTimeMillis)))
-        now               (System/currentTimeMillis)
-        ch                (open-segment-channel active-path sync-on-write?)
-        prealloc-mode     (segment-prealloc-mode info)
-        prealloc?         (and (segment-prealloc? info)
-                               (not= prealloc-mode :none))
+        _                   (when startup-watermark-warning
+                              (log/warn
+                               (clojure.core/str
+                                 "Txn-log meta watermarks exceed scanned WAL; "
+                                 "using segment scan")
+                               startup-watermark-warning))
+        last-sync-ms        (long (or (:updated-ms meta-cur)
+                                      (System/currentTimeMillis)))
+        now                 (System/currentTimeMillis)
+        ch                  (open-segment-channel active-path sync-on-write?)
+        prealloc-mode       (segment-prealloc-mode info)
+        prealloc?           (and (segment-prealloc? info)
+                                 (not= prealloc-mode :none))
         state
-        {:dir                    dir
-         :fault-context          (select-keys info [:db-identity
-                                                    :ha-node-id
-                                                    :db-name])
-         :meta-path              meta-path
-         :meta-lock-path         (meta-lock-path dir)
-         :sync-lock-path         (sync-lock-path dir)
-         :sync-lock-channel      (volatile! nil)
-         :recovery-lock-path     (recovery-lock-path dir)
-         :maintenance-lock-path  (maintenance-lock-path dir)
-         :segment-id             (volatile! active-id)
-         :segment-created-ms     (volatile! now)
-         :segment-channel        (volatile! ch)
-         :segment-offset         (volatile! active-offset)
+        {:dir dir
+         :fault-context
+         (select-keys
+           info
+           [:db-identity
+            :ha-node-id
+            :db-name])
+
+         :meta-path meta-path
+         :meta-lock-path (meta-lock-path dir)
+         :sync-lock-path (sync-lock-path dir)
+         :sync-lock-channel (volatile! nil)
+         :recovery-lock-path (recovery-lock-path dir)
+         :maintenance-lock-path (maintenance-lock-path dir)
+         :segment-id (volatile! active-id)
+         :segment-created-ms (volatile! now)
+         :segment-channel (volatile! ch)
+         :segment-offset (volatile! active-offset)
          ;; Only completed preparation in this live owner can prove a next
          ;; segment empty. Reopening never restores this single-use proof.
-         :prepared-next-segment  (volatile! nil)
-         :append-lock            (Object.)
-         :runtime-control        (volatile! nil)
-         :segment-roll-lock      (ReentrantLock.)
-         :next-lsn               (volatile! (inc last-committed))
-         :segment-max-bytes      (long (segment-max-bytes info))
-         :segment-max-ms         (long (segment-max-ms info))
-         :segment-prealloc?      prealloc?
-         :segment-prealloc-mode  prealloc-mode
+         :prepared-next-segment (volatile! nil)
+         :append-lock (Object.)
+         :runtime-control (volatile! nil)
+         :segment-roll-lock (ReentrantLock.)
+         :next-lsn (volatile! (inc last-committed))
+         :segment-max-bytes (long (segment-max-bytes info))
+         :segment-max-ms (long (segment-max-ms info))
+         :segment-prealloc? prealloc?
+         :segment-prealloc-mode prealloc-mode
          :segment-prealloc-bytes (long (segment-prealloc-bytes info))
-         :durability-profile     profile
-         :sync-mode              sync-mode*
-         :sync-on-write?         sync-on-write?
-         :commit-marker?         (commit-marker? info)
-         :commit-marker-version  (long (commit-marker-version info))
-         :meta-last-applied-lsn  (volatile! last-applied)
-         :meta-revision          (volatile! (long (or (:revision meta-cur) -1)))
-         :meta-flush-max-txs     (long (meta-flush-max-txs info))
-         :meta-flush-max-ms      (long (meta-flush-max-ms info))
-         :meta-dirty?            (volatile! false)
+         :durability-profile profile
+         :sync-mode sync-mode*
+         :sync-on-write? sync-on-write?
+         :commit-marker? (commit-marker? info)
+         :commit-marker-version (long (commit-marker-version info))
+         :meta-last-applied-lsn (volatile! last-applied)
+         :meta-revision (volatile! (long (or (:revision meta-cur) -1)))
+         :meta-flush-max-txs (long (meta-flush-max-txs info))
+         :meta-flush-max-ms (long (meta-flush-max-ms info))
+         :meta-dirty? (volatile! false)
          :meta-commits-since-flush (volatile! 0)
-         :meta-last-flush-ms     (volatile! last-sync-ms)
-         :marker-revision        (volatile! (or (:revision marker-cur)
-                                                -1))
+         :meta-last-flush-ms (volatile! last-sync-ms)
+         :marker-revision
+         (volatile!
+           (or
+             (:revision marker-cur)
+             -1))
+
          ;; Last successful LMDB commit: transaction ID, marker revision,
          ;; payload LSN. Accessed only while holding the environment write lock.
-         :lmdb-commit-metadata   (long-array [-1 -1 0])
+         :lmdb-commit-metadata (long-array [-1 -1 0])
          :commit-metadata-write (tcodec/new-commit-metadata)
          ;; Committed LMDB snapshot ID and its full recovery floor, including
          ;; snapshot metadata. Also guarded by the environment write lock.
-         :lmdb-runtime-floor    (long-array [-1 0])
-         :kv-encode-buffer      (volatile! nil)
-         :commit-wait-ms         (long (commit-wait-ms info))
+         :lmdb-runtime-floor (long-array [-1 0])
+         :kv-encode-buffer (volatile! nil)
+         :commit-wait-ms (long (commit-wait-ms info))
 
-         :sync-manager (new-sync-manager
-                         {:last-durable-lsn  last-durable
-                          :last-appended-lsn last-committed
-                          :last-sync-ms      last-sync-ms
-                          :group-commit      (long (group-commit info))
-                          :group-commit-ms   (long (group-commit-ms info))
-                          :sync-adaptive?    (sync-adaptive? info)
-                          ;; Buffered private fsync can combine adjacent
-                          ;; records in one force. DSYNC already pays the
-                          ;; durability cost at append, so it does not collect here.
-                          :collect-window-ns (if sync-on-write?
-                                               0 sync-collect-window-ns)
-                          ;; Prepared WAL batches use full-prefix accounting.
-                          :full-prefix?      (boolean (:wal-full-prefix? info))})
+         :sync-manager
+         (new-sync-manager
+           {:last-durable-lsn last-durable
+            :last-appended-lsn last-committed
+            :last-sync-ms last-sync-ms
+            :group-commit (long (group-commit info))
+            :group-commit-ms (long (group-commit-ms info))
+            :sync-adaptive? (sync-adaptive? info)
+            ;; Buffered private fsync can combine adjacent
+            ;; records in one force. DSYNC already pays the
+            ;; durability cost at append, so it does not collect
+            ;; here.
+            :collect-window-ns
+            (if sync-on-write?
+              0
+              sync-collect-window-ns)
 
-         :segment-roll-count                      (volatile! 0)
-         :segment-roll-duration-ms                (volatile! 0)
-         :segment-prealloc-success-count          (volatile! 0)
-         :segment-prealloc-failure-count          (volatile! 0)
+            ;; Prepared WAL batches use full-prefix accounting.
+            :full-prefix?
+            (boolean
+              (:wal-full-prefix? info))})
+
+         :segment-roll-count (volatile! 0)
+         :segment-roll-duration-ms (volatile! 0)
+         :segment-prealloc-success-count (volatile! 0)
+         :segment-prealloc-failure-count (volatile! 0)
          :append-near-roll-durations
          (volatile! (long-array append-near-roll-sample-max))
+
          :append-near-roll-sorted-durations
          (volatile! (long-array append-near-roll-stats-array-size))
-         :append-p99-near-roll-ms                 (volatile! nil)
-         :retention-backpressure-last-check-ms    (volatile! 0)
-         :retention-backpressure-state            (volatile! nil)
+
+         :append-p99-near-roll-ms (volatile! nil)
+         :retention-backpressure-last-check-ms (volatile! 0)
+         :retention-backpressure-state (volatile! nil)
          :retention-backpressure-blocked-since-ms (volatile! nil)
-         :segment-summaries-cache                 (volatile! {})
-         :txlog-records-cache                     (volatile! txlog-records-cache)
-         :txlog-transfer-cache                    (transfer/create-cache)
-         :retention-total-bytes                   (volatile! total-bytes)
+         :segment-summaries-cache (volatile! {})
+         :txlog-records-cache
+         (volatile!
+           txlog-records-cache)
+
+         :txlog-transfer-cache (transfer/create-cache)
+         :retention-total-bytes (volatile! total-bytes)
          ;; Preserve the tail record summary so a clean reopen can validate the
          ;; current commit marker without walking the full retained WAL again.
-         :last-record-summary                     last-record-summary
-         :startup-warnings                        (cond-> []
-                                                    startup-watermark-warning
-                                                    (conj startup-watermark-warning))
-         :fatal-error                             (volatile! nil)}]
+         :last-record-summary last-record-summary
+         :startup-warnings
+         (cond-> []
+           startup-watermark-warning
+           (conj
+             startup-watermark-warning))
+
+         :fatal-error (volatile! nil)}]
     (when startup-watermark-warning
       (try
         (tseg/with-file-lock
@@ -623,7 +657,7 @@
   ^long [^long duration-ms]
   (if (<= duration-ms (long append-near-roll-linear-bucket-max-ms))
     duration-ms
-    (let [lg (long (- 63 (Long/numberOfLeadingZeros duration-ms)))
+    (let [lg       (long (- 63 (Long/numberOfLeadingZeros duration-ms)))
           tail-idx (long (max 0 (- lg
                                    (long append-near-roll-tail-base-shift))))]
       (long (+ (long append-near-roll-linear-bucket-count)
@@ -637,8 +671,8 @@
     (let [tail-idx (long (max 0
                               (- bucket-idx
                                  (long append-near-roll-linear-bucket-count))))
-          shift (long (+ (inc (long append-near-roll-tail-base-shift))
-                         tail-idx))]
+          shift    (long (+ (inc (long append-near-roll-tail-base-shift))
+                            tail-idx))]
       (if (>= shift 63)
         Long/MAX_VALUE
         (dec (bit-shift-left 1 shift))))))
@@ -646,15 +680,15 @@
 (defn- append-near-roll-hist-inc!
   [^longs stats ^long duration-ms]
   (let [bucket-idx (append-near-roll-bucket-idx duration-ms)
-        hist-idx (+ (long append-near-roll-stats-hist-offset) bucket-idx)]
+        hist-idx   (+ (long append-near-roll-stats-hist-offset) bucket-idx)]
     (aset-long stats hist-idx
                (long (inc (long (aget stats hist-idx)))))))
 
 (defn- append-near-roll-hist-dec!
   [^longs stats ^long duration-ms]
   (let [bucket-idx (append-near-roll-bucket-idx duration-ms)
-        hist-idx (+ (long append-near-roll-stats-hist-offset) bucket-idx)
-        current (long (aget stats hist-idx))]
+        hist-idx   (+ (long append-near-roll-stats-hist-offset) bucket-idx)
+        current    (long (aget stats hist-idx))]
     (when (pos? current)
       (aset-long stats hist-idx (dec current)))))
 
@@ -663,10 +697,11 @@
   (if (pos? sample-size)
     (let [rank (long (inc (quot (* 99 (dec sample-size)) 100)))]
       (loop [bucket-idx 0
-             seen 0]
+             seen       0]
         (if (< bucket-idx (long append-near-roll-hist-bucket-count))
-          (let [cnt (long (aget stats (+ (long append-near-roll-stats-hist-offset)
-                                         bucket-idx)))
+          (let [cnt   (long
+                        (aget stats (+ (long append-near-roll-stats-hist-offset)
+                                       bucket-idx)))
                 seen* (+ ^long seen ^long cnt)]
             (if (>= seen* rank)
               (append-near-roll-bucket-upper-ms bucket-idx)
@@ -677,17 +712,18 @@
 
 (defn- ensure-append-near-roll-structures!
   [samples-v sorted-v]
-  (let [ring0 @samples-v
-        stats0 @sorted-v
-        ring-ok? (and (instance? long-array-class ring0)
-                      (= (alength ^longs ring0)
-                         append-near-roll-sample-max))
+  (let [ring0     @samples-v
+        stats0    @sorted-v
+        ring-ok?  (and (instance? long-array-class ring0)
+                       (= (alength ^longs ring0)
+                          append-near-roll-sample-max))
         stats-ok? (and (instance? long-array-class stats0)
                        (= (alength ^longs stats0)
                           append-near-roll-stats-array-size))]
-    (if (and ring-ok? stats-ok?)
+    (if (and ring-ok?
+             stats-ok?)
       [ring0 stats0]
-      (let [^longs ring (long-array append-near-roll-sample-max)
+      (let [^longs ring  (long-array append-near-roll-sample-max)
             ^longs stats (long-array append-near-roll-stats-array-size)]
         (vreset! samples-v ring)
         (vreset! sorted-v stats)
@@ -703,12 +739,12 @@
         (locking metrics-lock
           (let [[^longs ring ^longs stats]
                 (ensure-append-near-roll-structures! samples-v sorted-v)
-                head (long (aget stats append-near-roll-stats-head-idx))
-                size (long (aget stats append-near-roll-stats-size-idx))
-                full? (>= size (long append-near-roll-sample-max))
-                dropped (when full?
-                          (long (aget ring (int head))))
-                size* (if full? size (inc size))
+                head      (long (aget stats append-near-roll-stats-head-idx))
+                size      (long (aget stats append-near-roll-stats-size-idx))
+                full?     (>= size (long append-near-roll-sample-max))
+                dropped   (when full?
+                            (long (aget ring (int head))))
+                size*     (if full? size (inc size))
                 next-head (if (= (inc head) (long append-near-roll-sample-max))
                             0
                             (inc head))]
@@ -719,7 +755,8 @@
             (aset-long stats append-near-roll-stats-head-idx next-head)
             (aset-long stats append-near-roll-stats-size-idx size*)
             (when p99-v
-              (vreset! p99-v (append-near-roll-p99-from-hist stats size*)))))))))
+              (vreset! p99-v (append-near-roll-p99-from-hist
+                               stats size*)))))))))
 
 (defn should-roll-segment?
   [^long segment-bytes ^long segment-created-ms ^long now-ms
@@ -727,21 +764,21 @@
     :or {segment-max-bytes (* 256 1024 1024)
          segment-max-ms 300000}}]
   (let [segment-max-bytes (long segment-max-bytes)
-        segment-max-ms (long segment-max-ms)]
+        segment-max-ms    (long segment-max-ms)]
     (or (>= segment-bytes segment-max-bytes)
         (>= (- now-ms segment-created-ms) segment-max-ms))))
 
 (defn- maybe-roll-segment-candidate?
   [state ^long now-ms]
   (let [created-src (:segment-created-ms state)
-        created (long (if (instance? clojure.lang.IDeref created-src)
-                        @created-src
-                        (or created-src now-ms)))
-        offset-src (:segment-offset state)
-        offset (when (some? offset-src)
-                 (long (if (instance? clojure.lang.IDeref offset-src)
-                         @offset-src
-                         offset-src)))]
+        created     (long (if (instance? clojure.lang.IDeref created-src)
+                            @created-src
+                            (or created-src now-ms)))
+        offset-src  (:segment-offset state)
+        offset      (when (some? offset-src)
+                      (long (if (instance? clojure.lang.IDeref offset-src)
+                              @offset-src
+                              offset-src)))]
     (if (some? offset)
       (should-roll-segment? offset
                             created
@@ -759,14 +796,16 @@
             (let [append-lock (or (:append-lock state) state)
                   roll-candidate
                   (locking append-lock
-                    (let [sync-manager (:sync-manager state)
-                          pending? (and sync-manager
-                                        (sync-manager-pending? sync-manager))
+                    (let [sync-manager    (:sync-manager state)
+                          pending?
+                          (and sync-manager
+                               (sync-manager-pending? sync-manager))
                           ^FileChannel ch @(:segment-channel state)
-                          created (long @(:segment-created-ms state))
-                          bytes (if-let [segment-offset (:segment-offset state)]
-                                  (long @segment-offset)
-                                  (.size ch))]
+                          created         (long @(:segment-created-ms state))
+                          bytes
+                          (if-let [segment-offset (:segment-offset state)]
+                            (long @segment-offset)
+                            (.size ch))]
                       (when (and (not pending?)
                                  (should-roll-segment?
                                   bytes created now-ms
@@ -775,41 +814,47 @@
                         {:segment-id (long @(:segment-id state))
                          :channel ch})))]
               (when-let [{:keys [segment-id channel]} roll-candidate]
-                (let [roll-start-ms (System/currentTimeMillis)
-                      next-id (inc ^long segment-id)
-                      dir (:dir state)
-                      tmp-path (prepared-segment-path dir next-id)
-                      next-path (segment-path dir next-id)
-                      tmp-file (io/file tmp-path)
-                      next-file (io/file next-path)
-                      tmp-exists? (.exists tmp-file)
-                      next-exists? (.exists next-file)
-                      prepared (tseg/take-prepared-segment-proof! state next-id)
-                      final-path (activate-next-segment! dir next-id)
+                (let [roll-start-ms        (System/currentTimeMillis)
+                      next-id              (inc ^long segment-id)
+                      dir                  (:dir state)
+                      tmp-path             (prepared-segment-path dir next-id)
+                      next-path            (segment-path dir next-id)
+                      tmp-file             (io/file tmp-path)
+                      next-file            (io/file next-path)
+                      tmp-exists?          (.exists tmp-file)
+                      next-exists?         (.exists next-file)
+                      prepared
+                      (tseg/take-prepared-segment-proof! state next-id)
+                      final-path           (activate-next-segment! dir next-id)
                       preserve-preallocated-tail?
                       (and (preallocation-enabled-state? state)
                            tmp-exists?
                            (not next-exists?))
-                      next-offset (activated-segment-offset
-                                   final-path
-                                   preserve-preallocated-tail?
-                                   prepared)
+                      next-offset          (activated-segment-offset
+                                            final-path
+                                            preserve-preallocated-tail?
+                                            prepared)
                       ^FileChannel next-ch (open-segment-channel
                                             next-path
                                             (boolean (:sync-on-write? state)))
-                      swapped? (volatile! false)]
+                      swapped?             (volatile! false)]
                   (try
                     (let [swap-result
                           (locking append-lock
-                            (let [sync-manager (:sync-manager state)
-                                  pending? (and sync-manager
-                                                (sync-manager-pending? sync-manager))
+                            (let [sync-manager       (:sync-manager state)
+                                  pending?           (and sync-manager
+                                                          (sync-manager-pending?
+                                                            sync-manager))
                                   current-segment-id (long @(:segment-id state))
-                                  ^FileChannel current-channel @(:segment-channel state)
-                                  created (long @(:segment-created-ms state))
-                                  bytes (if-let [segment-offset (:segment-offset state)]
-                                          (long @segment-offset)
-                                          (.size current-channel))]
+                                  ^FileChannel current-channel
+                                  @(:segment-channel state)
+                                  created
+                                  (long @(:segment-created-ms state))
+                                  bytes
+                                  (if-let [segment-offset (:segment-offset
+                                                            state)]
+                                    (long @segment-offset)
+                                    (.size current-channel))]
                               (when (and (= segment-id current-segment-id)
                                          (identical? channel current-channel)
                                          (not pending?)
@@ -822,7 +867,8 @@
                                 (vreset! swapped? true)
                                 (vreset! (:segment-id state) next-id)
                                 (vreset! (:segment-channel state) next-ch)
-                                (when-let [segment-offset (:segment-offset state)]
+                                (when-let [segment-offset (:segment-offset
+                                                            state)]
                                   (vreset! segment-offset next-offset))
                                 (vreset! (:segment-created-ms state) now-ms)
                                 {:old-channel current-channel
@@ -998,20 +1044,20 @@
 (defn flush-meta!
   ([state] (flush-meta! state true))
   ([state force?]
-   (let [dirty-v (:meta-dirty? state)
-         commits-v (:meta-commits-since-flush state)
-         commits (long (or (some-> commits-v deref) 0))
-         max-txs (long (or (:meta-flush-max-txs state) 0))
-         max-ms (long (or (:meta-flush-max-ms state) 0))
+   (let [dirty-v      (:meta-dirty? state)
+         commits-v    (:meta-commits-since-flush state)
+         commits      (long (or (some-> commits-v deref) 0))
+         max-txs      (long (or (:meta-flush-max-txs state) 0))
+         max-ms       (long (or (:meta-flush-max-ms state) 0))
          last-flush-v (:meta-last-flush-ms state)
-         now-ms (System/currentTimeMillis)
-         elapsed-ms (max 0 (- ^long now-ms
-                              ^long (long (or (some-> last-flush-v deref)
-                                              now-ms))))
-         txs-due? (and (pos? max-txs)
-                       (>= ^long commits ^long max-txs))
-         time-due? (and (pos? max-ms)
-                        (>= ^long elapsed-ms ^long max-ms))]
+         now-ms       (System/currentTimeMillis)
+         elapsed-ms   (max 0 (- ^long now-ms
+                                ^long (long (or (some-> last-flush-v deref)
+                                                now-ms))))
+         txs-due?     (and (pos? max-txs)
+                           (>= ^long commits ^long max-txs))
+         time-due?    (and (pos? max-ms)
+                           (>= ^long elapsed-ms ^long max-ms))]
      (when (and (some-> dirty-v deref)
                 (or force? txs-due? time-due?))
        (let [written (publish-meta-current! state)]
@@ -1070,17 +1116,17 @@
   ([commit-marker? marker-revision append-info]
    (when commit-marker?
      (let [revision (inc (long marker-revision))
-           marker {:revision revision
-                   :applied-lsn (long (:lsn append-info))
-                   :txlog-segment-id (long (:segment-id append-info))
-                   :txlog-record-offset (long (:offset append-info))
-                   :txlog-record-crc (long (or (:checksum append-info) 0))
-                   :updated-ms (long (or (:now-ms append-info)
-                                         (System/currentTimeMillis)))}
-           slot (tcodec/encode-commit-marker-slot marker)
-           row [:put c/kv-info
-                (commit-marker-key-for-revision revision)
-                slot :keyword :bytes]]
+           marker   {:revision revision
+                     :applied-lsn (long (:lsn append-info))
+                     :txlog-segment-id (long (:segment-id append-info))
+                     :txlog-record-offset (long (:offset append-info))
+                     :txlog-record-crc (long (or (:checksum append-info) 0))
+                     :updated-ms (long (or (:now-ms append-info)
+                                           (System/currentTimeMillis)))}
+           slot     (tcodec/encode-commit-marker-slot marker)
+           row      [:put c/kv-info
+                     (commit-marker-key-for-revision revision)
+                     slot :keyword :bytes]]
        {:revision revision
         :marker marker
         :row row}))))
@@ -1088,13 +1134,15 @@
 (defn encode-commit-row-payload
   "Encode canonical txn-log payload as raw binary bytes."
   ([lsn tx-time rows] (tcodec/encode-commit-row-payload lsn tx-time rows))
-  ([lsn tx-time rows opts] (tcodec/encode-commit-row-payload lsn tx-time rows opts)))
+  ([lsn tx-time rows opts] (tcodec/encode-commit-row-payload lsn tx-time rows
+                                                             opts)))
 
 (defn prepare-commit-rows
   [commit-state append-info rows]
   (let [^FastList rows0 (tcodec/ensure-fast-list rows)
-        applied-prefix-count (.size rows0)
-        marker-entry (next-commit-marker-entry commit-state append-info)]
+        applied-prefix-count
+        (.size rows0)
+        marker-entry    (next-commit-marker-entry commit-state append-info)]
     (when marker-entry
       (.add rows0 (:row marker-entry)))
     {:rows rows0
@@ -1118,7 +1166,7 @@
   terminal failure notification; it cannot capture pending roots, application
   ranges or completion indexes. Returns the previous reference."
   [state control]
-  (let [slot (:runtime-control state)
+  (let [slot     (:runtime-control state)
         previous @slot]
     (vreset! slot control)
     previous))
@@ -1143,36 +1191,38 @@
     (throw-if-fatal! state))
   (when before-append!
     (before-append! state))
-  (let [lsn-v (:next-lsn state)
-        lsn (long @lsn-v)
-        now (System/currentTimeMillis)
-        sync-manager (:sync-manager state)
-        _ (when-not sync-manager
-            (raise "Txn-log sync manager is not available"
-                   {:type :txlog/no-sync-manager}))
-        _ (ensure-sync-manager-healthy! sync-manager)
-        ^long sid @(:segment-id state)
+  (let [lsn-v           (:next-lsn state)
+        lsn             (long @lsn-v)
+        now             (System/currentTimeMillis)
+        sync-manager    (:sync-manager state)
+        _               (when-not sync-manager
+                          (raise "Txn-log sync manager is not available"
+                                 {:type :txlog/no-sync-manager}))
+        _               (ensure-sync-manager-healthy! sync-manager)
+        ^long sid       @(:segment-id state)
         ^FileChannel ch @(:segment-channel state)
-        _ (when-not ch
-            (raise "Txn-log segment channel is not available"
-                   {:type :txlog/no-segment-channel}))
-        segment-offset (:segment-offset state)
-        offset (long (if segment-offset
-                       @segment-offset
-                       (.size ch)))
+        _               (when-not ch
+                          (raise "Txn-log segment channel is not available"
+                                 {:type :txlog/no-segment-channel}))
+        segment-offset  (:segment-offset state)
+        offset          (long (if segment-offset
+                                @segment-offset
+                                (.size ch)))
         append-start-ms now
-        near-roll? (near-roll-append? state offset)
-        _ (tcodec/patch-commit-row-payload-buffer-header! body lsn now)
-        append-res (try
-                     (tseg/write-record-at! ch offset body)
-                     (catch Throwable e
-                       ;; A partial record cannot be reused by another caller.
-                       ;; Recovery owns the tail once any append I/O fails.
-                       (when-let [fatal (:fatal-error state)] (vreset! fatal e))
-                       (notify-runtime-failure! state e)
-                       (when mark-fatal! (mark-fatal! state e))
-                       (throw e)))
-        next-offset (+ offset (long (:size append-res)))]
+        near-roll?      (near-roll-append? state offset)
+        _
+        (tcodec/patch-commit-row-payload-buffer-header! body lsn now)
+        append-res
+        (try
+          (tseg/write-record-at! ch offset body)
+          (catch Throwable e
+            ;; A partial record cannot be reused by another caller.
+            ;; Recovery owns the tail once any append I/O fails.
+            (when-let [fatal (:fatal-error state)] (vreset! fatal e))
+            (notify-runtime-failure! state e)
+            (when mark-fatal! (mark-fatal! state e))
+            (throw e)))
+        next-offset     (+ offset (long (:size append-res)))]
     (when segment-offset
       (vreset! segment-offset next-offset))
     (when-let [total-bytes-v (:retention-total-bytes state)]
@@ -1198,12 +1248,13 @@
 
 (defn- append-prepared-record!
   [state rows hooks]
-  (let [spooled? (spool/spool? rows)
-        opts {:ha-term (:ha-term hooks)}
+  (let [spooled?         (spool/spool? rows)
+        opts             {:ha-term (:ha-term hooks)}
         ^ByteBuffer body (if spooled?
                            (spool/payload-buffer! rows opts)
-                           (tcodec/encode-commit-row-payload-buffer 0 0 rows opts))
-        append-lock (or (:append-lock state) state)]
+                           (tcodec/encode-commit-row-payload-buffer
+                             0 0 rows opts))
+        append-lock      (or (:append-lock state) state)]
     (try
       (locking append-lock
         (let [batch (append-record-under-lock! state body hooks)]
@@ -1232,7 +1283,8 @@
   (let [f (:before-sync! (control state))]
     (when f (f state round))
     ;; Standalone admin writes share these hooks with the batch runtime.
-    (when (and hook (not (identical? f hook))) (hook state round))))
+    (when (and hook
+               (not (identical? f hook))) (hook state round))))
 
 (defn- after-sync-round! [state round hook]
   (when-let [f (:after-sync! (control state))]
@@ -1262,8 +1314,8 @@
       (try
         (let [sync-begin (capture-sync-round-prefix state ch sync-begin)
               target-lsn (:target-lsn sync-begin)
-              reason (:reason sync-begin)
-              done-ms (System/currentTimeMillis)]
+              reason     (:reason sync-begin)
+              done-ms    (System/currentTimeMillis)]
           (before-sync-round! state sync-begin before-sync!)
           (mark-meta-dirty! state)
           (record-fsync-ms! sync-manager 0 false)
@@ -1286,9 +1338,9 @@
           (throw e)))
       (if-let [lock-state (try-acquire-sync-lock! state)]
         (try
-          (let [sync-begin (capture-sync-round-prefix state ch sync-begin)
-                target-lsn (:target-lsn sync-begin)
-                reason (:reason sync-begin)
+          (let [sync-begin     (capture-sync-round-prefix state ch sync-begin)
+                target-lsn     (:target-lsn sync-begin)
+                reason         (:reason sync-begin)
                 durable-before (long @(:last-durable-lsn sync-manager))]
             (if (<= ^long target-lsn ^long durable-before)
               (let [done-ms (System/currentTimeMillis)]
@@ -1358,9 +1410,9 @@
   [{:keys [monitor] :as manager} lsn timeout-ms deadline-ns]
   (locking monitor
     (loop []
-      (let [last-durable-lsn (long @(:last-durable-lsn manager))
-            healthy? (boolean @(:healthy? manager))
-            failure @(:failure manager)
+      (let [last-durable-lsn  (long @(:last-durable-lsn manager))
+            healthy?          (boolean @(:healthy? manager))
+            failure           @(:failure manager)
             sync-in-progress? (boolean @(:sync-in-progress? manager))]
         (cond
           (<= ^long lsn ^long last-durable-lsn)
@@ -1399,14 +1451,17 @@
   ([state ^FileChannel ch sync-manager lsn timeout-ms hooks]
    (wait-strict-durable! state ch sync-manager lsn timeout-ms hooks nil))
   ([state ^FileChannel ch sync-manager lsn timeout-ms hooks initial-sync-begin]
-   (let [lsn (long lsn)
+   (let [lsn        (long lsn)
          timeout-ms (long timeout-ms)
-         deadline (long (or (::wait-deadline-ns hooks)
-                            (lifetime/deadline timeout-ms)))]
-     (loop [last-sync-ms nil last-sync-reason nil sync-begin initial-sync-begin]
+         deadline   (long (or (::wait-deadline-ns hooks)
+                              (lifetime/deadline timeout-ms)))]
+     (loop [last-sync-ms     nil
+            last-sync-reason nil
+            sync-begin       initial-sync-begin]
        ;; Settle a claimed sync round before returning or timing out.
        (if sync-begin
-         (let [sync-res (perform-sync-round! state ch sync-manager sync-begin hooks)]
+         (let [sync-res (perform-sync-round! state ch sync-manager sync-begin
+                                             hooks)]
            (when-not sync-res
              (await-durable-retry-window!
               sync-manager lsn
@@ -1415,12 +1470,14 @@
                   (or (:sync-reason sync-res) last-sync-reason) nil))
          (if (<= lsn (long @(:last-durable-lsn sync-manager)))
            {:sync-done-ms last-sync-ms
-            :sync-reason (or last-sync-reason @(:last-sync-reason sync-manager))}
+            :sync-reason (or last-sync-reason
+                             @(:last-sync-reason sync-manager))}
            (let [remaining-ns (- deadline (lifetime/nano-time))
-                 remaining (max 0 (quot (+ remaining-ns 999999) 1000000))]
+                 remaining    (max 0 (quot (+ remaining-ns 999999) 1000000))]
              (when-not (pos? remaining-ns)
                (raise "Timed out waiting for durable LSN"
-                      {:type :txlog/commit-timeout :lsn lsn :timeout-ms timeout-ms}))
+                      {:type :txlog/commit-timeout :lsn lsn
+                       :timeout-ms timeout-ms}))
              (if-let [round (do (await-sync-collection!
                                  sync-manager (more-work-predicate state))
                                 (begin-sync! sync-manager lsn))]
@@ -1441,7 +1498,7 @@
              (not (boolean @(:sync-in-progress? manager)))
              (> (long @(:last-appended-lsn manager))
                 (long @(:last-durable-lsn manager))))
-    (let [stall (max 1 (long @(:collect-stall-ns manager)))
+    (let [stall    (max 1 (long @(:collect-stall-ns manager)))
           deadline (+ (lifetime/nano-time)
                       (max 1 (long @(:collect-window-ns manager))))]
       (loop []
@@ -1453,7 +1510,8 @@
           (vreset! (:collect-waiter manager) (Thread/currentThread))
           (try
             (LockSupport/parkNanos (max 1 (min stall
-                                                (- deadline (lifetime/nano-time)))))
+                                                (- deadline
+                                                   (lifetime/nano-time)))))
             (finally (vreset! (:collect-waiter manager) nil)))
           (recur))))))
 
@@ -1476,18 +1534,18 @@
 
 (defn- append-durable-relaxed!
   [state batch lsn hooks]
-  (let [ch (append/channel batch)
+  (let [ch           (append/channel batch)
         sync-manager (append/sync-manager batch)
-        sync-begin (begin-append-sync! sync-manager lsn false nil)
-        sync-res (when sync-begin
-                   (perform-sync-round! state
-                                        ch
-                                        sync-manager
-                                        sync-begin
-                                        hooks))
-        synced? (or (some? sync-res)
-                    (<= ^long lsn
-                        ^long @(:last-durable-lsn sync-manager)))
+        sync-begin   (begin-append-sync! sync-manager lsn false nil)
+        sync-res     (when sync-begin
+                       (perform-sync-round! state
+                                            ch
+                                            sync-manager
+                                            sync-begin
+                                            hooks))
+        synced?      (or (some? sync-res)
+                         (<= ^long lsn
+                             ^long @(:last-durable-lsn sync-manager)))
         sync-done-ms (:sync-done-ms sync-res)]
     (when (append/near-roll? batch)
       (record-append-near-roll-ms!
@@ -1499,17 +1557,19 @@
 
 (defn- append-durable-strict!
   [state batch lsn deadline-ns hooks]
-  (let [ch (append/channel batch)
-        sync-manager (append/sync-manager batch)
-        timeout-ms (long (append/timeout-ms batch))
+  (let [ch              (append/channel batch)
+        sync-manager    (append/sync-manager batch)
+        timeout-ms      (long (append/timeout-ms batch))
         append-start-ms (long (append/started-ms batch))
-        hooks (assoc hooks ::wait-deadline-ns deadline-ns)
-        _ (when (and (>= (lifetime/nano-time) (long deadline-ns))
-                     (> (long lsn) (long @(:last-durable-lsn sync-manager))))
-            (raise "Timed out waiting for durable LSN"
-                   {:type :txlog/commit-timeout :lsn lsn :timeout-ms timeout-ms}))
-        sync-begin (begin-append-sync! sync-manager lsn true
-                                       (more-work-predicate state))
+        hooks           (assoc hooks ::wait-deadline-ns deadline-ns)
+        _
+        (when (and (>= (lifetime/nano-time) (long deadline-ns))
+                   (> (long lsn) (long @(:last-durable-lsn sync-manager))))
+          (raise "Timed out waiting for durable LSN"
+                 {:type :txlog/commit-timeout :lsn lsn
+                  :timeout-ms timeout-ms}))
+        sync-begin      (begin-append-sync! sync-manager lsn true
+                                            (more-work-predicate state))
         done-ms
         (if (and (:sync-on-write? state)
                  (pos? (long timeout-ms))
@@ -1540,7 +1600,8 @@
   "Insert a transaction and return a singleton append batch without a sync wait.
   Encoding is outside the insertion lock; LSN, file order, and appended progress
   are published together inside it. Synchronous-write channels still perform
-  their configured I/O during append. Shared-WAL callers must retain the existing
+  their configured I/O during append. Shared-WAL callers must retain the
+  existing
   external process-ownership protocol."
   [state rows hooks]
   (with-wal-use state
@@ -1575,10 +1636,10 @@
   current owner releases, bounded by `deadline-ns` (zero uses the configured
   commit wait). Returns the owner token."
   [state deadline-ns]
-  (let [manager (:sync-manager state)
+  (let [manager         (:sync-manager state)
         ^Object monitor (:monitor manager)
-        deadline (wal-ownership-deadline state deadline-ns)
-        token (Object.)]
+        deadline        (wal-ownership-deadline state deadline-ns)
+        token           (Object.)]
     (locking monitor
       (loop []
         (ensure-sync-manager-healthy! manager)
@@ -1598,7 +1659,7 @@
 
 (defn- release-wal-ownership!
   [state token]
-  (let [manager (:sync-manager state)
+  (let [manager         (:sync-manager state)
         ^Object monitor (:monitor manager)]
     (locking monitor
       (when (identical? token @(:wal-owner manager))
@@ -1632,8 +1693,8 @@
   still means the record is durable (`:committed`). The original cause, its data
   and the record's identity (segment, offset, checksum) are preserved."
   [batch cause]
-  (let [lsn (long (append/last-lsn batch))
-        manager (append/sync-manager batch)
+  (let [lsn      (long (append/last-lsn batch))
+        manager  (append/sync-manager batch)
         durable? (boolean
                   (and manager
                        (<= lsn (long @(:last-durable-lsn manager)))))
@@ -1694,8 +1755,9 @@
   "Complete through the batch's last LSN and return its commit metadata for
   native/legacy callers. Engine waiters use complete-prefix! directly."
   [state batch hooks]
-  (let [lsn (append/last-lsn batch)
-        synced? (complete-prefix! state batch lsn (append/deadline-ns batch) hooks)]
+  (let [lsn     (append/last-lsn batch)
+        synced? (complete-prefix! state batch lsn (append/deadline-ns batch)
+                                  hooks)]
     (assoc (append/commit-info batch lsn) :synced? synced?)))
 
 (defn append-identity
@@ -1712,7 +1774,8 @@
   "Verify a failed request's own record, not just its tentative LSN. This
   bounded read is only on the error/reconciliation path, never normal commit."
   ([state batch]
-   (boolean (and batch (durable-append? state batch (append/last-lsn batch)))))
+   (boolean (and batch
+                 (durable-append? state batch (append/last-lsn batch)))))
   ([state batch lsn]
    (boolean
     (when (and batch
@@ -1723,15 +1786,17 @@
         ;; Own a separate read handle: runtime I/O may already be fenced while
         ;; an application owner is unwinding. No live append handle is used.
         (let [identity (append-identity batch lsn)
-              offset (long (:offset identity))
-              size (long (:size (append/record-info batch lsn)))
-              path (segment-path (:dir state) (:segment-id identity))
-              record (first (:records
-                             (tseg/scan-segment path
-                                                {:start-offset offset
-                                                 :max-offset (+ offset size)})))]
+              offset   (long (:offset identity))
+              size     (long (:size (append/record-info batch lsn)))
+              path     (segment-path (:dir state) (:segment-id identity))
+              record   (first (:records
+                               (tseg/scan-segment path
+                                                  {:start-offset offset
+                                                   :max-offset (+ offset
+                                                                  size)})))]
           (and record
-               (= identity (scanned-record-summary (:segment-id identity) path record))))
+               (= identity (scanned-record-summary (:segment-id identity) path
+                                                   record))))
         (catch Exception _ false))))))
 
 (defn ^:redef prepare-append-body
@@ -1773,43 +1838,50 @@
   roots/entries before advertising the prefix. Inputs remain unchanged and may
   be reused; callers must not modify them while insertion is in progress.
   No per-transaction durability receipts."
-  [state expected-lsn bodies {:keys [before-append! register-appends!] :as hooks}]
+  [state expected-lsn bodies {:keys [before-append! register-appends!]
+                              :as hooks}]
   (let [body-count (count bodies)]
     (when (zero? body-count)
-      (throw (IllegalArgumentException. "A prepared WAL batch cannot be empty")))
+      (throw (IllegalArgumentException.
+               "A prepared WAL batch cannot be empty")))
     (with-wal-use state
       (let [expected-lsn (long expected-lsn)
-            group (tcodec/prepare-commit-row-group bodies)
-            now (System/currentTimeMillis)]
+            group        (tcodec/prepare-commit-row-group bodies)
+            now          (System/currentTimeMillis)]
         (maybe-roll-segment! state now)
         (locking (or (:append-lock state) state)
           (when-let [check (:check-admission! (control state))]
             (check))
           (when-let [error (some-> (:fatal-error state) deref)]
-            (throw (ex-info "Txn-log runtime is in fatal state" {:type :txlog/fatal} error)))
+            (throw (ex-info "Txn-log runtime is in fatal state"
+                            {:type :txlog/fatal} error)))
           (when-let [check (:throw-if-fatal! hooks)] (check state))
           (when-not (= expected-lsn (long @(:next-lsn state)))
             (raise "Prepared WAL prefix changed before insertion"
                    {:type :txlog/stale-preparation :outcome :not-committed}))
           (let [^FileChannel ch @(:segment-channel state)
-                sid (long @(:segment-id state))
-                offset (long @(:segment-offset state))
-                manager (:sync-manager state)]
+                sid             (long @(:segment-id state))
+                offset          (long @(:segment-offset state))
+                manager         (:sync-manager state)]
             (ensure-sync-manager-healthy! manager)
             (when before-append! (before-append! state))
             (let [result (try
-                           (tseg/write-prepared-record-at! ch offset group expected-lsn now
-                                                           (:commit-position hooks) sid)
+                           (tseg/write-prepared-record-at! ch offset group
+                                                           expected-lsn now
+                                                           (:commit-position
+                                                             hooks) sid)
                            (catch Throwable e
                              (fail-append! state hooks e
                                            (if (runtime-control state)
-                                             (append-write-error expected-lsn sid offset e)
+                                             (append-write-error
+                                               expected-lsn sid offset e)
                                              e))))
-                  end (+ (long (:offset result)) (long (:size result)))
-                  deadline (lifetime/deadline (:commit-wait-ms state))
-                  batch (append/create expected-lsn sid ch manager now deadline
-                                       (:commit-wait-ms state) false [result]
-                                       (::ownership-token hooks))]
+                  end    (+ (long (:offset result)) (long (:size result)))
+                  deadline
+                  (lifetime/deadline (:commit-wait-ms state))
+                  batch  (append/create expected-lsn sid ch manager now deadline
+                                        (:commit-wait-ms state) false [result]
+                                        (::ownership-token hooks))]
               (try
                 (vreset! (:segment-offset state) end)
                 (when-let [total (:retention-total-bytes state)]
@@ -1820,10 +1892,13 @@
                 ;; One physical record still represents every logical request
                 ;; for the relaxed/adaptive group-commit threshold.
                 (append-sync-transition! manager expected-lsn now
-                                         {:force? (not= :relaxed (:durability-profile state))
+                                         {:force? (not= :relaxed
+                                                        (:durability-profile
+                                                          state))
                                           :begin? false
-                                          :request-count (or (:request-count hooks)
-                                                             body-count)})
+                                          :request-count
+                                            (or (:request-count hooks)
+                                                body-count)})
                 batch
                 (catch Throwable e
                   (fail-append! state hooks e
@@ -1851,7 +1926,7 @@
   (when-not (some? @(:runtime-control state))
     (raise "WAL-only insertion requires a bound runtime control"
            {:type :txlog/no-runtime-control}))
-  (let [ctl (runtime-control state)
+  (let [ctl   (runtime-control state)
         token (claim-wal-ownership! state 0)]
     (try
       (append-prepared-batch-pending!
@@ -1863,7 +1938,8 @@
         (release-wal-ownership! state token)))))
 
 (defn begin-prepared-group!
-  "Claim WAL ownership and append one prepared group, retaining ownership for the
+  "Claim WAL ownership and append one prepared group, retaining ownership for
+  the
   matching `finish-prepared-group!`.
 
   The pair is one ownership span, so a maintenance force cannot claim ownership
@@ -1885,12 +1961,13 @@
    (begin-prepared-group! state expected-lsn bodies deadline-ns phase-context
                           (count bodies)))
   ([state expected-lsn bodies deadline-ns phase-context request-count]
-   (begin-prepared-group! state expected-lsn bodies deadline-ns phase-context request-count nil))
+   (begin-prepared-group! state expected-lsn bodies deadline-ns phase-context
+                          request-count nil))
   ([state expected-lsn bodies deadline-ns phase-context request-count position]
    (when-not (some? @(:runtime-control state))
      (raise "WAL-only insertion requires a bound runtime control"
             {:type :txlog/no-runtime-control}))
-   (let [ctl (runtime-control state)
+   (let [ctl   (runtime-control state)
          token (try
                  (claim-wal-ownership! state deadline-ns)
                  (catch Throwable t
@@ -1934,7 +2011,7 @@
   A stale or standalone append cannot finish another span. The span's claim is
   released even when receipt validation or policy completion throws."
   [state batch deadline-ns]
-  (let [token (append/ownership-token batch)
+  (let [token   (append/ownership-token batch)
         manager (:sync-manager state)]
     (try
       (when-not (identical? manager (append/sync-manager batch))
@@ -1968,25 +2045,27 @@
     (let [append
           (locking (or (:append-lock state) state)
             (when throw-if-fatal! (throw-if-fatal! state))
-            (let [first-lsn (long @(:next-lsn state))
-                  now (System/currentTimeMillis)
+            (let [first-lsn       (long @(:next-lsn state))
+                  now             (System/currentTimeMillis)
                   bodies
                   (mapv (fn [^long index record]
                           (let [lsn (+ first-lsn index)]
                             (when-not (= lsn (long (:lsn record)))
-                              (raise "Follower replay batch has a nonconsecutive LSN"
-                                     {:type :txlog/ha-replay-lsn-mismatch
-                                      :expected-lsn lsn :record-lsn (:lsn record)}))
+                              (raise
+                                "Follower replay batch has a nonconsecutive LSN"
+                                {:type :txlog/ha-replay-lsn-mismatch
+                                 :expected-lsn lsn :record-lsn (:lsn record)}))
                             (tcodec/encode-commit-row-payload
                              lsn (long (or (:tx-time record) (:ts record) now))
                              (tcodec/compact-replay-rows (:rows record))
                              {:ha-term (:ha-term record)})))
                         (range (count records)) records)
                   ^FileChannel ch @(:segment-channel state)
-                  sid (long @(:segment-id state))
-                  offset (long @(:segment-offset state))
-                  manager (:sync-manager state)]
-              (when-not (and ch manager)
+                  sid             (long @(:segment-id state))
+                  offset          (long @(:segment-offset state))
+                  manager         (:sync-manager state)]
+              (when-not (and ch
+                             manager)
                 (raise "Txn-log replay runtime is not available"
                        {:type :txlog/no-replay-runtime}))
               (when before-append! (before-append! state))
@@ -1997,10 +2076,11 @@
                                 ;; records. Only recovery may reuse this tail.
                                 (when mark-fatal! (mark-fatal! state e))
                                 (throw e)))
-                    last-result (peek results)
-                    end (+ (long (:offset last-result))
-                           (long (:size last-result)))
-                    lsn (long (:lsn (peek records)))]
+                    last-result
+                    (peek results)
+                    end     (+ (long (:offset last-result))
+                               (long (:size last-result)))
+                    lsn     (long (:lsn (peek records)))]
                 (vreset! (:segment-offset state) end)
                 (when-let [total (:retention-total-bytes state)]
                   (vreset! total (+ (long @total) (- end offset))))
@@ -2019,17 +2099,18 @@
   [state hooks]
   (with-wal-use state
   (let [sync-manager (:sync-manager state)
-        timeout-ms (long (:commit-wait-ms state))
-        before (sync-manager-state sync-manager)
-        target-lsn (long (:last-appended-lsn before))
-        durable-lsn (long (:last-durable-lsn before))]
+        timeout-ms   (long (:commit-wait-ms state))
+        before       (sync-manager-state sync-manager)
+        target-lsn   (long (:last-appended-lsn before))
+        durable-lsn  (long (:last-durable-lsn before))]
     (when (> target-lsn durable-lsn)
-      (let [^FileChannel ch @(:segment-channel state)
-            _ (when-not ch
-                (raise "Txn-log segment channel is not available"
-                       {:type :txlog/no-segment-channel}))
-            _ (when-let [before-claim (:before-force-claim! hooks)]
-                (before-claim state target-lsn))
+      (let [^FileChannel ch
+            @(:segment-channel state)
+            _          (when-not ch
+                         (raise "Txn-log segment channel is not available"
+                                {:type :txlog/no-segment-channel}))
+            _          (when-let [before-claim (:before-force-claim! hooks)]
+                         (before-claim state target-lsn))
             sync-begin (begin-append-sync! sync-manager target-lsn true nil)]
         (wait-strict-durable! state ch sync-manager target-lsn timeout-ms hooks
                               sync-begin)))
@@ -2058,19 +2139,21 @@
     (try
       (with-wal-use state
         (let [sync-manager (:sync-manager state)
-              timeout-ms (long (:commit-wait-ms state))
-              target-lsn (long target-lsn)
-              deadline (if (pos? (long deadline-ns))
-                         (long deadline-ns)
-                         (lifetime/deadline timeout-ms))
-              before (sync-manager-state sync-manager)
-              durable-lsn (long (:last-durable-lsn before))]
+              timeout-ms   (long (:commit-wait-ms state))
+              target-lsn   (long target-lsn)
+              deadline     (if (pos? (long deadline-ns))
+                             (long deadline-ns)
+                             (lifetime/deadline timeout-ms))
+              before       (sync-manager-state sync-manager)
+              durable-lsn  (long (:last-durable-lsn before))]
           (when (> target-lsn durable-lsn)
-            (let [^FileChannel ch @(:segment-channel state)
-                  _ (when-not ch
-                      (raise "Txn-log segment channel is not available"
-                             {:type :txlog/no-segment-channel}))
-                  sync-begin (begin-append-sync! sync-manager target-lsn true nil)]
+            (let [^FileChannel ch
+                  @(:segment-channel state)
+                  _          (when-not ch
+                               (raise "Txn-log segment channel is not available"
+                                      {:type :txlog/no-segment-channel}))
+                  sync-begin (begin-append-sync! sync-manager target-lsn true
+                                                 nil)]
               (wait-strict-durable! state ch sync-manager target-lsn timeout-ms
                                     {::wait-deadline-ns deadline}
                                     sync-begin)))
@@ -2107,7 +2190,7 @@
     (let [target (locking (:monitor manager)
                    (when @(:sync-requested? manager)
                      (let [appended (long @(:last-appended-lsn manager))
-                           durable (long @(:last-durable-lsn manager))]
+                           durable  (long @(:last-durable-lsn manager))]
                        ;; Append publication uses this monitor too. Clear only
                        ;; when the current prefix, rather than a stale target,
                        ;; is durable.
@@ -2130,19 +2213,21 @@
   manager state; the maintenance owner uses it to bound its timed wait."
   ^long [state]
   (let [manager (:sync-manager state)]
-    (if-not (and manager (boolean @(:healthy? manager)))
+    (if-not (and manager
+                 (boolean @(:healthy? manager)))
       0
-      (let [appended (long @(:last-appended-lsn manager))
-            durable (long @(:last-durable-lsn manager))
-            unsynced (long @(:unsynced-count manager))
+      (let [appended        (long @(:last-appended-lsn manager))
+            durable         (long @(:last-durable-lsn manager))
+            unsynced        (long @(:unsynced-count manager))
             group-commit-ms (long @(:group-commit-ms manager))]
         (cond
           (<= appended durable) 0
           (boolean @(:sync-requested? manager)) (lifetime/nano-time)
-          (and (pos? unsynced) (pos? group-commit-ms))
+          (and (pos? unsynced)
+               (pos? group-commit-ms))
           (let [due-in-ms (- (+ (long @(:last-sync-ms manager)) group-commit-ms)
                              (System/currentTimeMillis))
-                now (lifetime/nano-time)]
+                now       (lifetime/nano-time)]
             (if (pos? due-in-ms)
               (+ now (* 1000000 due-in-ms))
               now))
@@ -2228,12 +2313,12 @@
 
 (defn- avg-by-mode
   [totals counts]
-  (let [batch-total (+ (long (or (get totals :batch-count) 0))
-                       (long (or (get totals :batch-time) 0)))
-        batch-count (+ (long (or (get counts :batch-count) 0))
-                       (long (or (get counts :batch-time) 0)))
-        forced-total (long (or (get totals :forced) 0))
-        forced-count (long (or (get counts :forced) 0))
+  (let [batch-total   (+ (long (or (get totals :batch-count) 0))
+                         (long (or (get totals :batch-time) 0)))
+        batch-count   (+ (long (or (get counts :batch-count) 0))
+                         (long (or (get counts :batch-time) 0)))
+        forced-total  (long (or (get totals :forced) 0))
+        forced-count  (long (or (get counts :forced) 0))
         unknown-total (long (or (get totals :unknown) 0))
         unknown-count (long (or (get counts :unknown) 0))]
     {:batched (avg-ms batch-total batch-count)
@@ -2260,10 +2345,10 @@
          full-prefix? false
          collect-window-ns 0
          collect-stall-ns sync-collect-stall-ns}}]
-  (let [last-durable-lsn* (long last-durable-lsn)
+  (let [last-durable-lsn*  (long last-durable-lsn)
         last-appended-lsn* (long last-appended-lsn)
-        full-prefix? (boolean full-prefix?)
-        pending0 (max 0 (- last-appended-lsn* last-durable-lsn*))]
+        full-prefix?       (boolean full-prefix?)
+        pending0           (max 0 (- last-appended-lsn* last-durable-lsn*))]
     {:monitor (Object.)
    :last-durable-lsn (volatile! last-durable-lsn*)
    :last-appended-lsn (volatile! last-appended-lsn*)
@@ -2333,11 +2418,13 @@
            commit-wait-count-by-reason
            healthy?
            failure]}]
-  (let [last-durable-lsn* (long @last-durable-lsn)
-        last-appended-lsn* (long @last-appended-lsn)
-        totals (sync-reason-array->map commit-wait-ms-total-by-reason)
-        counts (sync-reason-array->map commit-wait-count-by-reason)
-        commit-wait-ms-total* (long @commit-wait-ms-total)
+  (let [last-durable-lsn*         (long @last-durable-lsn)
+        last-appended-lsn*        (long @last-appended-lsn)
+        totals
+        (sync-reason-array->map commit-wait-ms-total-by-reason)
+        counts
+        (sync-reason-array->map commit-wait-count-by-reason)
+        commit-wait-ms-total*     (long @commit-wait-ms-total)
         commit-wait-sample-count* (long @commit-wait-sample-count)]
     {:last-durable-lsn last-durable-lsn*
      :last-appended-lsn last-appended-lsn*
@@ -2378,7 +2465,7 @@
   ([manager duration-ms]
    (record-fsync-ms! manager duration-ms true))
   ([{:keys [monitor] :as manager} duration-ms snapshot?]
-   (let [v (long (max 0 (long (or duration-ms 0))))
+   (let [v   (long (max 0 (long (or duration-ms 0))))
          now (now-ms)]
      (locking monitor
        (vreset! (:last-fsync-ms manager) v)
@@ -2388,14 +2475,14 @@
 
 (defn- record-commit-wait-under-monitor!
   [manager duration-ms now reason]
-  (let [v (long (max 0 (long (or duration-ms 0))))
-        reason* (normalize-sync-reason
-                 (or reason @(:last-sync-reason manager) :unknown))
-        idx (sync-reason-idx reason*)
+  (let [v                  (long (max 0 (long (or duration-ms 0))))
+        reason*            (normalize-sync-reason
+                            (or reason @(:last-sync-reason manager) :unknown))
+        idx                (sync-reason-idx reason*)
         ^longs wait-totals (:commit-wait-ms-total-by-reason manager)
         ^longs wait-counts (:commit-wait-count-by-reason manager)
-        total-v (:commit-wait-ms-total manager)
-        sample-count-v (:commit-wait-sample-count manager)]
+        total-v            (:commit-wait-ms-total manager)
+        sample-count-v     (:commit-wait-sample-count manager)]
     (vreset! (:last-commit-wait-ms manager) v)
     (vreset! (:last-commit-wait-at-ms manager) now)
     (vreset! total-v (+ ^long @total-v v))
@@ -2457,35 +2544,38 @@
 
 (defn- drop-durable-group-counts!
   [manager ^long durable-lsn]
-  (let [^datalevin.txlog.weights.WeightQueue queue (:pending-group-counts manager)
+  (let [^datalevin.txlog.weights.WeightQueue queue
+        (:pending-group-counts manager)
         extra-count (:pending-group-extra-count manager)]
-    (vreset! extra-count (- (long @extra-count) (.dropThrough queue durable-lsn)))))
+    (vreset! extra-count (- (long @extra-count)
+                            (.dropThrough queue durable-lsn)))))
 
 (defn- request-sync-on-append-under-monitor!
   [manager lsn now request-count]
   (ensure-sync-manager-healthy! manager)
   (let [last-appended-lsn (long @(:last-appended-lsn manager))
-        unsynced-count (long @(:unsynced-count manager))
-        sync-requested? (boolean @(:sync-requested? manager))
-        group-commit (long @(:group-commit manager))
-        group-commit-ms (long @(:group-commit-ms manager))
-        last-sync-ms (long @(:last-sync-ms manager))
-        lsn* (long lsn)
-        new-appended (max last-appended-lsn lsn*)
-        appended-delta (max 0 (- ^long new-appended ^long last-appended-lsn))
-        extra-count (if (pos? appended-delta)
-                      (max 0 (dec (long request-count))) 0)
-        unsynced-after (+ unsynced-count appended-delta extra-count)
-        elapsed (max 0 (- ^long (long now) ^long last-sync-ms))
-        count? (>= ^long unsynced-after ^long group-commit)
-        time? (and (pos? unsynced-after)
-                   (pos? group-commit-ms)
-                   (>= elapsed group-commit-ms))
-        reason (cond
-                 count? :batch-count
-                 time? :batch-time
-                 :else nil)]
-    (when (and (not (:full-prefix? manager)) (pos? extra-count))
+        unsynced-count    (long @(:unsynced-count manager))
+        sync-requested?   (boolean @(:sync-requested? manager))
+        group-commit      (long @(:group-commit manager))
+        group-commit-ms   (long @(:group-commit-ms manager))
+        last-sync-ms      (long @(:last-sync-ms manager))
+        lsn*              (long lsn)
+        new-appended      (max last-appended-lsn lsn*)
+        appended-delta    (max 0 (- ^long new-appended ^long last-appended-lsn))
+        extra-count       (if (pos? appended-delta)
+                            (max 0 (dec (long request-count))) 0)
+        unsynced-after    (+ unsynced-count appended-delta extra-count)
+        elapsed           (max 0 (- ^long (long now) ^long last-sync-ms))
+        count?            (>= ^long unsynced-after ^long group-commit)
+        time?             (and (pos? unsynced-after)
+                               (pos? group-commit-ms)
+                               (>= elapsed group-commit-ms))
+        reason            (cond
+                            count? :batch-count
+                            time? :batch-time
+                            :else nil)]
+    (when (and (not (:full-prefix? manager))
+               (pos? extra-count))
       (.addWeight ^datalevin.txlog.weights.WeightQueue
                   (:pending-group-counts manager) lsn* extra-count)
       (vreset! (:pending-group-extra-count manager)
@@ -2496,7 +2586,8 @@
     (when-let [waiter @(:collect-waiter manager)]
       (LockSupport/unpark ^Thread waiter))
     (.notifyAll ^Object (:monitor manager))
-    (when (and reason (not sync-requested?))
+    (when (and reason
+               (not sync-requested?))
       (vreset! (:sync-requested? manager) true)
       (vreset! (:sync-request-reason manager) reason)
       {:request? true
@@ -2513,12 +2604,12 @@
   ([{:keys [monitor] :as manager} now]
    (locking monitor
      (ensure-sync-manager-healthy! manager)
-     (let [pending (max 0 (long @(:unsynced-count manager)))
+     (let [pending         (max 0 (long @(:unsynced-count manager)))
            sync-requested? (boolean @(:sync-requested? manager))
-           group-commit (long @(:group-commit manager))
+           group-commit    (long @(:group-commit manager))
            group-commit-ms (long @(:group-commit-ms manager))
-           last-sync-ms (long @(:last-sync-ms manager))
-           elapsed (max 0 (- ^long (long now) ^long last-sync-ms))]
+           last-sync-ms    (long @(:last-sync-ms manager))
+           elapsed         (max 0 (- ^long (long now) ^long last-sync-ms))]
        (when (and (pos? pending)
                   (not sync-requested?)
                   (or (>= pending group-commit)
@@ -2534,9 +2625,10 @@
 (defn- request-sync-now-under-monitor!
   [manager]
   (ensure-sync-manager-healthy! manager)
-  (let [pending (max 0 (long @(:unsynced-count manager)))
+  (let [pending         (max 0 (long @(:unsynced-count manager)))
         sync-requested? (boolean @(:sync-requested? manager))]
-    (when (and (pos? pending) (not sync-requested?))
+    (when (and (pos? pending)
+               (not sync-requested?))
       (vreset! (:sync-requested? manager) true)
       (vreset! (:sync-request-reason manager) :forced)
       {:request? true :reason :forced})))
@@ -2549,18 +2641,19 @@
 (defn- begin-sync-under-monitor!
   [manager lsn]
   (ensure-sync-manager-healthy! manager)
-  (let [sync-in-progress? (boolean @(:sync-in-progress? manager))
-        last-appended-lsn (long @(:last-appended-lsn manager))
-        last-durable-lsn (long @(:last-durable-lsn manager))
-        sync-requested? (boolean @(:sync-requested? manager))
+  (let [sync-in-progress?   (boolean @(:sync-in-progress? manager))
+        last-appended-lsn   (long @(:last-appended-lsn manager))
+        last-durable-lsn    (long @(:last-durable-lsn manager))
+        sync-requested?     (boolean @(:sync-requested? manager))
         sync-request-reason @(:sync-request-reason manager)]
     (if sync-in-progress?
       nil
       (if (and (> last-appended-lsn last-durable-lsn)
                (or (nil? lsn) (> (long lsn) last-durable-lsn)))
         (let [target-lsn last-appended-lsn
-              lsn* (when (some? lsn) (long lsn))]
-          (if (and lsn* (> (long lsn*) (long target-lsn)))
+              lsn*       (when (some? lsn) (long lsn))]
+          (if (and lsn*
+                   (> (long lsn*) (long target-lsn)))
             nil
             (let [reason (if sync-requested?
                            (or sync-request-reason :unknown)
@@ -2571,7 +2664,8 @@
               (vreset! (:last-sync-reason manager) reason)
               {:target-lsn target-lsn
                :reason reason})))
-        (when (and sync-requested? (<= last-appended-lsn last-durable-lsn))
+        (when (and sync-requested?
+                   (<= last-appended-lsn last-durable-lsn))
           (vreset! (:sync-requested? manager) false)
           (vreset! (:sync-request-reason manager) nil)
           nil)))))
@@ -2600,36 +2694,41 @@
                                                               lsn
                                                               now
                                                               request-count))
-           _ (when force?
-               (request-sync-now-under-monitor! sync-manager))
-           sync-begin (when (and begin? (or force? requested?))
+           _          (when force?
+                        (request-sync-now-under-monitor! sync-manager))
+           sync-begin (when (and begin?
+                                 (or force? requested?))
                         (begin-sync-under-monitor! sync-manager begin-lsn))]
        sync-begin))))
 
 (defn- complete-sync-success-under-monitor!
   [{:keys [monitor] :as manager} target-lsn now reason]
-  (let [last-durable-lsn (long @(:last-durable-lsn manager))
-        last-appended-lsn (long @(:last-appended-lsn manager))
-        full-prefix? (boolean (:full-prefix? manager))
-        sync-requested? (boolean @(:sync-requested? manager))
+  (let [last-durable-lsn    (long @(:last-durable-lsn manager))
+        last-appended-lsn   (long @(:last-appended-lsn manager))
+        full-prefix?        (boolean (:full-prefix? manager))
+        sync-requested?     (boolean @(:sync-requested? manager))
         sync-request-reason @(:sync-request-reason manager)
-        target (long (or target-lsn last-appended-lsn last-durable-lsn))
+        target
+        (long (or target-lsn last-appended-lsn last-durable-lsn))
         ;; Full-prefix mode confirms the whole captured append prefix, so D
         ;; covers A and U clears. Compatibility keeps weighted-tail accounting.
-        durable (if full-prefix?
-                  (max ^long last-durable-lsn ^long last-appended-lsn)
-                  (max ^long last-durable-lsn target))
-        _ (when-not full-prefix? (drop-durable-group-counts! manager durable))
-        pending-after (if full-prefix?
-                        0
-                        (+ (max 0 (- last-appended-lsn durable))
-                           (long @(:pending-group-extra-count manager))))
-        reason* (normalize-sync-reason
-                 (or reason
-                     @(:last-sync-reason manager)
-                     :forced))
-        reason-idx (sync-reason-idx reason*)
-        keep-request? (and sync-requested? (pos? pending-after))
+        durable
+        (if full-prefix?
+          (max ^long last-durable-lsn ^long last-appended-lsn)
+          (max ^long last-durable-lsn target))
+        _
+        (when-not full-prefix? (drop-durable-group-counts! manager durable))
+        pending-after       (if full-prefix?
+                              0
+                              (+ (max 0 (- last-appended-lsn durable))
+                                 (long @(:pending-group-extra-count manager))))
+        reason*             (normalize-sync-reason
+                             (or reason
+                                 @(:last-sync-reason manager)
+                                 :forced))
+        reason-idx          (sync-reason-idx reason*)
+        keep-request?       (and sync-requested?
+                                 (pos? pending-after))
         next-request-reason (when keep-request?
                               (or sync-request-reason :forced))]
     (vreset! (:last-sync-reason manager) reason*)
@@ -2673,7 +2772,7 @@
   (try
     (before-sync-round! state sync-begin before-sync!)
     (let [done-ms (System/currentTimeMillis)
-          reason (:reason sync-begin)]
+          reason  (:reason sync-begin)]
       (mark-meta-dirty! state)
       (locking (:monitor manager)
         (vreset! (:last-fsync-ms manager) 0)
@@ -2697,7 +2796,8 @@
   ([manager ex]
    (complete-sync-failure! manager ex true))
   ([manager ex snapshot?]
-   (let [failure (or ex (ex-info "Txn-log sync failed" {:type :txlog/sync-failed}))]
+   (let [failure (or ex (ex-info "Txn-log sync failed"
+                                 {:type :txlog/sync-failed}))]
      (mark-unhealthy! manager failure snapshot?))))
 
 (defn await-durable-lsn!
@@ -2707,8 +2807,8 @@
    (locking monitor
      (loop [deadline (+ ^long start-ms (max 0 ^long timeout-ms))]
        (let [last-durable-lsn (long @(:last-durable-lsn manager))
-             healthy? (boolean @(:healthy? manager))
-             failure @(:failure manager)]
+             healthy?         (boolean @(:healthy? manager))
+             failure          @(:failure manager)]
          (cond
            (<= ^long lsn ^long last-durable-lsn)
            {:durable? true :last-durable-lsn last-durable-lsn}
@@ -2720,7 +2820,7 @@
                            failure))
 
            :else
-           (let [now (now-ms)
+           (let [now       (now-ms)
                  remaining (- ^long deadline ^long now)]
              (if (pos? remaining)
                (do

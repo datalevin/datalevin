@@ -1,10 +1,13 @@
 (ns datalevin.query.source.value
   "Owned logical values and explicit custom-value validation/accounting hooks."
-  (:import [clojure.lang APersistentVector$SubVector BigInt Ratio RT Sorted]
-           [datalevin.utl QueryKey]
-           [java.math BigDecimal BigInteger]
-           [java.time Duration Instant LocalDate LocalDateTime LocalTime OffsetTime Period]
-           [java.util Date UUID]))
+  (:require [datalevin.inline :as inl])
+  (:import
+   [clojure.lang APersistentVector$SubVector BigInt Ratio RT Sorted]
+   [datalevin.utl QueryKey]
+   [java.math BigDecimal BigInteger]
+   [java.time Duration Instant LocalDate LocalDateTime LocalTime
+    OffsetTime Period]
+   [java.util Date UUID]))
 
 (def scalar-types
   #{:boolean :long :bigint :double :float :bigdec :string :keyword :symbol
@@ -15,15 +18,15 @@
   codec or change equality. Implementations must include all retained backing
   storage in their conservative charge and perform no I/O in either method."
   (-logical-type [value] "Return this value's complete custom type descriptor.")
-  (-retained-bytes [value] "Return a conservative positive integer heap charge."))
+  (-retained-bytes [value]
+                   "Return a conservative positive integer heap charge."))
 
 (defn custom-value?
   "Recognize direct protocol implementations without walking Java supertypes
   for every ordinary scalar/container. Preserve externally extended types when
   the protocol has extension entries; no value or class cache is retained."
   [x]
-  (or (instance? datalevin.query.source.value.IQuerySourceValue x)
-      (boolean (and (seq (:impls IQuerySourceValue)) (satisfies? IQuerySourceValue x)))))
+  (inl/implements-protocol? IQuerySourceValue x))
 
 (declare matches-type?)
 
@@ -33,7 +36,8 @@
   [x]
   (cond (nil? x) :data
         (custom-value? x) (-logical-type x)
-        :else (or (some #(when (matches-type? % x) %) (disj scalar-types :data)) :data)))
+        :else (or (some #(when (matches-type? % x) %) (disj scalar-types :data))
+                  :data)))
 
 (defn fail!
   ([category phase] (fail! category phase {}))
@@ -42,54 +46,67 @@
    (throw (ex-info "Query-source contract violation"
                    (merge {:error category :phase phase} context)))))
 
-(defn plain-map? [x] (and (map? x) (not (record? x))))
+(defn plain-map? [x] (and (map? x)
+                          (not (record? x))))
 
 (def ^:private maximum-depth 128)
 
 (defn- check-depth! [depth phase]
-  (when (> (long depth) (long maximum-depth)) (fail! :query-source/limit phase)))
+  (when (> (long depth) (long maximum-depth))
+    (fail! :query-source/limit phase)))
 
 (defn- custom-comparator? [x]
-  (and (sorted? x) (not (identical? RT/DEFAULT_COMPARATOR (.comparator ^Sorted x)))))
+  (and (sorted? x)
+       (not (identical? RT/DEFAULT_COMPARATOR (.comparator ^Sorted x)))))
 
 (defn- owned-copy* [x check! depth]
   (when check! (check!))
   (check-depth! depth :values)
   (if (custom-value? x)
     x
-    (let [_ (when (custom-comparator? x) (fail! :query-source/unsupported :values))
-          copy-child #(owned-copy* % check! (inc (long depth)))
+    (let [_    (when (custom-comparator? x) (fail! :query-source/unsupported
+                                                   :values))
+          copy-child
+          #(owned-copy* % check! (inc (long depth)))
           copy (cond
                  (bytes? x) (aclone ^bytes x)
                  (= Date (class x)) (Date. (.getTime ^Date x))
                  (vector? x)
                  ;; Map entries and other vector implementations need a plain
                  ;; vector, just as vector views must detach their backing.
-                 (let [base (if (instance? clojure.lang.PersistentVector x) x (into [] x))]
+                 (let [base (if (instance? clojure.lang.PersistentVector x) x
+                              (into [] x))]
                    (reduce-kv (fn [out i v]
                                 (let [copied (copy-child v)]
-                                  (if (identical? v copied) out (assoc out i copied)))) base base))
+                                  (if (identical? v copied) out
+                                    (assoc out i copied)))) base base))
                  (plain-map? x)
                  (reduce-kv (fn [out k v]
-                              (let [key (copy-child k) val (copy-child v)]
-                                (cond (not (identical? k key)) (assoc (dissoc out k) key val)
+                              (let [key (copy-child k)
+                                    val (copy-child v)]
+                                (cond (not (identical? k key))
+                                  (assoc (dissoc out k) key val)
                                       (not (identical? v val)) (assoc out k val)
                                       :else out))) x x)
                  (set? x)
                  (reduce (fn [out v]
                            (let [copied (copy-child v)]
-                             (if (identical? v copied) out (conj (disj out v) copied)))) x x)
+                             (if (identical? v copied) out
+                               (conj (disj out v) copied)))) x x)
                  (list? x)
                  (let [copied (mapv copy-child x)]
-                   (if (every? true? (map identical? x copied)) x (apply list copied)))
+                   (if (every? true? (map identical? x copied)) x
+                     (apply list copied)))
                  :else x)]
       (when check! (check!))
       (if-let [metadata (when (instance? clojure.lang.IObj copy) (meta x))]
         (let [copied (copy-child metadata)]
-          (if (identical? (meta copy) copied) copy (with-meta copy copied))) copy))))
+          (if (identical? (meta copy) copied) copy (with-meta copy copied)))
+        copy))))
 
 (defn owned-copy
-  "Detach mutable leaves and vector views, including in metadata. Share unchanged
+  "Detach mutable leaves and vector views, including in metadata. Share
+  unchanged
   persistent containers after checking every child. Custom values
   follow their immutable opt-in contract and are retained as supplied. The
   caller must reserve the value's charge before copying retained query state.
@@ -111,7 +128,8 @@
 
 (defn diagnostic-copy
   "Copy a validated non-secret portable identifier for diagnostics. Preserve
-  its value, detach collection backing, and omit Clojure metadata at every level.
+  its value, detach collection backing, and omit Clojure metadata at every
+  level.
   The caller must reserve copy space and supply its cancellation check."
   [x check!]
   (diagnostic-copy* x check! 0))
@@ -120,14 +138,16 @@
   "Add exact charge values. A pair of longs stays on the primitive path;
   larger integer charges use BigInt arithmetic without boxed math."
   ([a b]
-   (if (and (instance? Long a) (instance? Long b))
+   (if (and (instance? Long a)
+            (instance? Long b))
      (+' (long a) (long b))
      (.add ^BigInt (bigint a) ^BigInt (bigint b))))
   ([a b c] (add-charges (add-charges a b) c))
   ([a b c d] (add-charges (add-charges (add-charges a b) c) d)))
 
 (defn add-charge
-  "Add fixed overhead with primitive dispatch for long charges and exact overflow."
+  "Add fixed overhead with primitive dispatch for long charges and exact
+  overflow."
   [^long overhead charge]
   (if (instance? Long charge)
     (+' overhead (long charge))
@@ -141,7 +161,8 @@
     (.multiply (BigInt/valueOf factor) ^BigInt (bigint charge))))
 
 (defn at-most?
-  "Compare against a long bound, preserving exact charges and deadlines beyond it."
+  "Compare against a long bound, preserving exact charges and deadlines beyond
+  it."
   [n ^long maximum]
   (if (instance? Long n)
     (<= (long n) maximum)
@@ -165,7 +186,8 @@
   (let [child? #(portable*? % check! (inc (long depth)))]
     (and (metadata-node? x)
          (cond
-           (plain-map? x) (every? (fn [[k v]] (and (child? k) (child? v))) x)
+           (plain-map? x) (every? (fn [[k v]] (and (child? k)
+                                                   (child? v))) x)
            (or (vector? x) (set? x) (list? x)) (every? child? x)
            :else true)
          (if-let [metadata (meta x)] (child? metadata) true))))
@@ -186,19 +208,24 @@
 (defn- collection-overhead [x observe! backing? metadata! depth]
   (add-charges
     (charge-part (+ 64 (* 48 (count x))) observe!)
-    (if-let [m (meta x)] (value-charge* m observe! backing? metadata! (inc (long depth))) 0)
+    (if-let [m (meta x)] (value-charge* m observe! backing? metadata!
+                                        (inc (long depth))) 0)
     ;; A view pins the entire parent, including elements outside its range
     ;; and the parent's metadata. An owned copy detaches that parent.
-    (if (and backing? (instance? APersistentVector$SubVector x))
-      (value-charge* (.-v ^APersistentVector$SubVector x) observe! true metadata! (inc (long depth))) 0)))
+    (if (and backing?
+             (instance? APersistentVector$SubVector x))
+      (value-charge* (.-v ^APersistentVector$SubVector x) observe! true
+                     metadata! (inc (long depth))) 0)))
 
 (defn- value-charge* [x observe! backing? metadata! depth]
   (when observe! (observe! 0))
   (if metadata! (metadata! x depth) (check-depth! depth :values))
   (cond
-    (and (nil? metadata!) (custom-value? x))
+    (and (nil? metadata!)
+         (custom-value? x))
     (let [n (-retained-bytes x)]
-      (when-not (and (integer? n) (<= 64 n Long/MAX_VALUE))
+      (when-not (and (integer? n)
+                     (<= 64 n Long/MAX_VALUE))
         (fail! :query-source/invalid :values))
       (charge-part n observe!))
     (nil? x) (charge-part 8 observe!)
@@ -211,7 +238,8 @@
       (charge-part 96 observe!)
       (value-charge* (namespace x) observe! backing? metadata! depth)
       (value-charge* (name x) observe! backing? metadata! depth)
-      (if-let [m (meta x)] (value-charge* m observe! backing? metadata! (inc (long depth))) 0))
+      (if-let [m (meta x)] (value-charge* m observe! backing? metadata!
+                                          (inc (long depth))) 0))
     (instance? UUID x) (charge-part 48 observe!)
     (= Date (class x)) (charge-part 64 observe!)
     (or (instance? Instant x) (instance? Duration x) (instance? Period x)
@@ -224,24 +252,34 @@
     (charge-part (+' 64 (quot (+ 7 (.bitLength ^BigInteger x)) 8)) observe!)
     (instance? clojure.lang.BigInt x)
     (add-charges (charge-part 32 observe!)
-                 (value-charge* (biginteger x) observe! backing? metadata! depth))
+                 (value-charge* (biginteger x) observe! backing? metadata!
+                                depth))
     (instance? BigDecimal x)
     (add-charges (charge-part 64 observe!)
-                 (value-charge* (.unscaledValue ^BigDecimal x) observe! backing? metadata! depth))
+                 (value-charge* (.unscaledValue ^BigDecimal x) observe! backing?
+                                metadata! depth))
     (ratio? x) (add-charges (charge-part 64 observe!)
-                            (value-charge* (.numerator ^Ratio x) observe! backing? metadata! depth)
-                            (value-charge* (.denominator ^Ratio x) observe! backing? metadata! depth))
+                            (value-charge* (.numerator ^Ratio x) observe!
+                                           backing? metadata! depth)
+                            (value-charge* (.denominator ^Ratio x) observe!
+                                           backing? metadata! depth))
     (custom-comparator? x) (fail! :query-source/unsupported :values)
     (plain-map? x)
     (add-charges
       (charge-part (+ 96 (* 64 (count x))) observe!)
-      (reduce (fn [n [k v]] (add-charges n (value-charge* k observe! backing? metadata! (inc (long depth)))
-                                          (value-charge* v observe! backing? metadata! (inc (long depth))))) 0 x)
-      (if-let [m (meta x)] (value-charge* m observe! backing? metadata! (inc (long depth))) 0))
+      (reduce (fn [n [k v]]
+                (add-charges n (value-charge* k observe! backing? metadata!
+                                              (inc (long depth)))
+                              (value-charge* v observe! backing? metadata!
+                                             (inc (long depth))))) 0 x)
+      (if-let [m (meta x)] (value-charge* m observe! backing? metadata!
+                                          (inc (long depth))) 0))
     (or (vector? x) (set? x) (list? x))
     (add-charges
       (collection-overhead x observe! backing? metadata! depth)
-      (reduce (fn [n child] (add-charges n (value-charge* child observe! backing? metadata! (inc (long depth))))) 0 x))
+      (reduce (fn [n child]
+                (add-charges n (value-charge* child observe! backing? metadata!
+                                              (inc (long depth))))) 0 x))
     :else (fail! :query-source/unsupported :values)))
 
 (defn value-charge
@@ -262,7 +300,8 @@
    (value-charge* x observe! true
                   (fn [node depth]
                     (check-depth! depth phase)
-                    (when-not (metadata-node? node) (fail! :query-source/invalid phase))
+                    (when-not (metadata-node? node)
+                      (fail! :query-source/invalid phase))
                     (when visit! (visit! node)))
                   0)))
 
@@ -286,9 +325,13 @@
     (check-depth! depth :types)
     (if (map? t)
       (case (:kind t)
-        :tuple (and (vector? x) (= (count x) (count (:elements t)))
-                    (every? true? (map #(matches-type*? %1 %2 charged? check! (inc (long depth))) (:elements t) x)))
-        :custom (and (custom-value? x) (= t (-logical-type x)))
+        :tuple (and (vector? x)
+                    (= (count x) (count (:elements t)))
+                    (every? true? (map #(matches-type*? %1 %2 charged? check!
+                                                        (inc (long depth)))
+                                       (:elements t) x)))
+        :custom (and (custom-value? x)
+                     (= t (-logical-type x)))
         false)
       (case t
         :boolean (boolean? x)
@@ -308,7 +351,8 @@
                        (catch clojure.lang.ExceptionInfo e
                          ;; Resource failure must not become a type mismatch.
                          (when check! (check!))
-                         (when (#{:query-source/limit :query-source/cancelled :query/timeout} (:error (ex-data e)))
+                         (when (#{:query-source/limit :query-source/cancelled
+                                  :query/timeout} (:error (ex-data e)))
                            (throw e))
                          false)))
         false))))
@@ -333,29 +377,37 @@
       (and (not (matches-type? type x check!))
            (not (or (custom-value? x)
                     (= :custom (:kind type))
-                    (and (number? x) (#{:long :bigint :float :double :bigdec} type))
-                    (and (= :tuple (:kind type)) (sequential? x)))))))
+                    (and (number? x)
+                         (#{:long :bigint :float :double :bigdec}
+                           type))
+                    (and (= :tuple (:kind type))
+                         (sequential? x)))))))
 
 (defn- execution-value* [x check! depth]
   (when check! (check!))
   (check-depth! depth :values)
   (cond
-    (plain-map? x) (doseq [[k v] x] (execution-value* k check! (inc (long depth))) (execution-value* v check! (inc (long depth))))
-    (or (vector? x) (set? x) (list? x)) (run! #(execution-value* % check! (inc (long depth))) x)))
+    (plain-map? x) (doseq [[k v] x]
+                     (execution-value* k check! (inc (long depth)))
+                     (execution-value* v check! (inc (long depth))))
+    (or (vector? x) (set? x) (list? x))
+    (run! #(execution-value* % check! (inc (long depth))) x)))
 
 (defn execution-value!
   ([x] (execution-value! x nil))
   ([x check!] (execution-value* x check! 0)))
 
 (defn rows!
-  "Validate logical rows before copying or sizing their retained representation."
+  "Validate logical rows before copying or sizing their retained
+  representation."
   [columns rows]
   (when-not (and (vector? rows)
-                (every? #(and (vector? %) (= (count columns) (count %))) rows))
+                 (every? #(and (vector? %) (= (count columns) (count %))) rows))
     (fail! :query-source/invalid :batch))
   (doseq [row rows, [column x] (map vector columns row)]
     (copy-charge x)
-    (when-not (if (nil? x) (:nullable? column) (matches-type*? (:type column) x true nil))
+    (when-not (if (nil? x) (:nullable? column)
+                (matches-type*? (:type column) x true nil))
       (fail! :query-source/invalid :batch)))
   rows)
 
@@ -366,7 +418,8 @@
    (when-not (vector? rows) (fail! :query-source/invalid :batch))
    ;; Ordinary empty batches transfer no row state. Empty views or metadata
    ;; can still pin data, and need a charge and a reservation of their own.
-   (if (and (empty? rows) (nil? (meta rows))
+   (if (and (empty? rows)
+            (nil? (meta rows))
             (not (instance? APersistentVector$SubVector rows))) 0
        (add-charges
          (charge-part 64 observe!)
@@ -376,15 +429,18 @@
          (collection-overhead rows observe! true nil 0)
          (reduce
            (fn [n row]
-             (when-not (and (vector? row) (= (count columns) (count row)))
+             (when-not (and (vector? row)
+                            (= (count columns) (count row)))
                (fail! :query-source/invalid :batch))
              (let [width (count row)
                    row-bytes
-                   (loop [i 0 size (collection-overhead row observe! true nil 0)]
+                   (loop [i    0
+                          size (collection-overhead row observe! true nil
+                                                    0)]
                      (if (= i width)
                        size
-                       (let [x (nth row i)
-                             bytes (value-charge x observe!)
+                       (let [x      (nth row i)
+                             bytes  (value-charge x observe!)
                              column (nth columns i)]
                          ;; The value walk already validated nested :data.
                          (when-not (if (nil? x) (:nullable? column)
@@ -395,7 +451,8 @@
            0 rows)))))
 
 (defn- binding-id? [x]
-  (and (integer? x) (<= 0 x Long/MAX_VALUE)))
+  (and (integer? x)
+       (<= 0 x Long/MAX_VALUE)))
 
 (defn dependent-batch-charge-bytes
   "Charge the dependent batch shape, including IDs on an empty final batch.
@@ -405,10 +462,12 @@
   ([columns rows binding-ids observe!]
    (dependent-batch-charge-bytes columns rows binding-ids observe! nil))
   ([columns rows binding-ids observe! admitted-column-bytes]
-   (when-not (and (vector? rows) (vector? binding-ids)
+   (when-not (and (vector? rows)
+                  (vector? binding-ids)
                   (= (count rows) (count binding-ids)))
      (fail! :query-source/invalid :batch))
-   (let [bytes (add-charges (batch-charge-bytes columns rows observe! admitted-column-bytes)
+   (let [bytes (add-charges (batch-charge-bytes columns rows observe!
+                                                admitted-column-bytes)
                             (charge-part 64 observe!)
                             (value-charge binding-ids observe!))]
      (doseq [id binding-ids]
@@ -422,7 +481,10 @@
   The observer can reject quota excess before descending into retained values."
   ([requires bindings] (binding-charge-bytes requires bindings nil))
   ([requires bindings observe!]
-   (when-not (and (vector? requires) (seq requires) (vector? bindings) (seq bindings))
+   (when-not (and (vector? requires)
+                  (seq requires)
+                  (vector? bindings)
+                  (seq bindings))
      (fail! :query-source/invalid :batch))
    (let [bytes (add-charges (charge-part 64 observe!)
                             (value-charge requires observe!)
@@ -430,12 +492,18 @@
      (dotimes [i (count bindings)]
        (when observe! (observe! 0))
        (let [{:keys [binding-id values] :as binding} (nth bindings i)]
-         (when-not (and (plain-map? binding) (contains? binding :binding-id) (contains? binding :values)
-                        (every? #(or (#{:binding-id :values} %) (qualified-keyword? %)) (keys binding))
-                        (binding-id? binding-id) (vector? values) (= (count requires) (count values)))
+         (when-not (and (plain-map? binding)
+                        (contains? binding :binding-id)
+                        (contains? binding :values)
+                        (every? #(or (#{:binding-id :values} %)
+                                     (qualified-keyword? %)) (keys binding))
+                        (binding-id? binding-id)
+                        (vector? values)
+                        (= (count requires) (count values)))
            (fail! :query-source/invalid :batch))
          (doseq [[column x] (map vector requires values)]
-           (when-not (if (nil? x) (:nullable? column) (matches-type*? (:type column) x true nil))
+           (when-not (if (nil? x) (:nullable? column)
+                       (matches-type*? (:type column) x true nil))
              (fail! :query-source/invalid :batch)))
          ;; Batches are already capped before execution. Pairwise validation
          ;; avoids allocating an uncharged secondary dedup index while sizing.

@@ -59,9 +59,9 @@
         val-type       (b/read-buffer (.rewind vb) :byte)]
     (when (and (not= key-type c/type-hete-tuple)
                (not= val-type c/type-bytes))
-      (let [k (decode-kv-info-buffer kb
-                                     (when (= key-type c/type-keyword)
-                                       :keyword))
+      (let [k        (decode-kv-info-buffer kb
+                                            (when (= key-type c/type-keyword)
+                                              :keyword))
             dbi-key? (and (vector? k)
                           (= 2 (count k))
                           (= :dbis (nth k 0)))]
@@ -85,7 +85,8 @@
                                 [:dbis :db.value/sysMax]]
                                [:keyword :string]))
         types (into {}
-                    (map (fn [[[_ type-name] definition]] [type-name definition]))
+                    (map (fn [[[_ type-name] definition]]
+                           [type-name definition]))
                     (get-range lmdb c/kv-info
                                [:closed [:types c/v0] [:types c/vmax]]
                                [:keyword :keyword]))
@@ -127,7 +128,8 @@
 
 (defn- write-version-file
   [^File dir version]
-  (when (and version (not (s/blank? ^String version)))
+  (when (and version
+             (not (s/blank? ^String version)))
     (u/durably-replace-file! (version-file dir)
                             (.getBytes ^String version StandardCharsets/UTF_8))
     version))
@@ -143,11 +145,15 @@
              {:msg (.getMessage e)}))))
 
 (defn needs-migration?
-  "Check the version marker for startup scheduling. The actual open rechecks it."
+  "Check the version marker for startup scheduling. The actual open rechecks
+  it."
   [dir]
-  (when (and c/require-migration? (.isFile (io/file dir c/data-file-name)))
-    (when-let [version (some-> (read-version-file (io/file dir)) c/parse-version)]
-      (neg? (long (c/compare-storage-versions version (c/parse-version c/version)))))))
+  (when (and c/require-migration?
+             (.isFile (io/file dir c/data-file-name)))
+    (when-let [version (some-> (read-version-file (io/file dir))
+                         c/parse-version)]
+      (neg? (long (c/compare-storage-versions version
+                                              (c/parse-version c/version)))))))
 
 (defn open-existing-raw
   "Open staged, uncompressed LMDB bytes for metadata finalization only. Never
@@ -218,8 +224,9 @@
                             temp? (conj :nosync))
         _                 (when (and (or temp? (some #{:inmemory} flags))
                                      (or key-compress val-compress))
-                            (raise "Compression requires a persistent environment"
-                                   {:error :compression/persistent-only}))
+                            (raise
+                              "Compression requires a persistent environment"
+                              {:error :compression/persistent-only}))
         ;; Reject a bad dictionary before creating data.mdb without a VERSION
         ;; file. An existing environment must first read its raw manifest.
         prepared          (when (and (not temp?)
@@ -236,35 +243,38 @@
                                 local-handle-key)
                               (throw t)))]
     (try
-      (let [inmemory?     (some #{:inmemory} flags)
-            ;; MDB_INMEMORY on Windows expects a simple env identifier instead of
+      (let [inmemory?      (some #{:inmemory} flags)
+            ;; MDB_INMEMORY on Windows expects a simple env identifier instead
+            ;; of
             ;; a filesystem path (which may include ':' or '\').
-            env-path      (if (and inmemory? (u/windows?))
-                            (str "datalevin-inmemory-" (UUID/randomUUID))
-                            dir)
-            mapsize       (* (long
-                               (if (or inmemory? (not (.exists ^File db-file)))
-                                 mapsize
-                                 (c/pick-mapsize db-file)))
-                             1024 1024)
-            flags         (cond-> flags
-                            inmemory? (conj :nosync))
-            new-env?      (and (not inmemory?) (not (.exists db-file)))
+            env-path       (if (and inmemory?
+                                    (u/windows?))
+                             (str "datalevin-inmemory-" (UUID/randomUUID))
+                             dir)
+            mapsize        (* (long
+                                (if (or inmemory? (not (.exists ^File db-file)))
+                                  mapsize
+                                  (c/pick-mapsize db-file)))
+                              1024 1024)
+            flags          (cond-> flags
+                             inmemory? (conj :nosync))
+            new-env?       (and (not inmemory?)
+                                (not (.exists db-file)))
             ;; A persistent native database must never be created ahead of
             ;; the version marker required to open it again.
-            _             (when new-env?
-                            (if temp?
-                              (spit (version-file dir-file) c/version)
-                              (write-version-file dir-file c/version)))
-            ^Env env      (Env/create env-path mapsize max-readers max-dbs
-                                      (buffer/kv-flags flags))
-            info          (cond-> (merge opts {:dir dir
-                                               :flags flags
-                                               :max-readers max-readers
-                                               :max-dbs max-dbs
-                                               :temp? temp?})
-                            key-compress (assoc :key-compress key-compress)
-                            val-compress (assoc :val-compress val-compress))
+            _              (when new-env?
+                             (if temp?
+                               (spit (version-file dir-file) c/version)
+                               (write-version-file dir-file c/version)))
+            ^Env env       (Env/create env-path mapsize max-readers max-dbs
+                                       (buffer/kv-flags flags))
+            info           (cond-> (merge opts {:dir dir
+                                                :flags flags
+                                                :max-readers max-readers
+                                                :max-dbs max-dbs
+                                                :temp? temp?})
+                             key-compress (assoc :key-compress key-compress)
+                             val-compress (assoc :val-compress val-compress))
             info-ref       (volatile! info)
             scheduled-sync (volatile! nil)
             lmdb           (new-lmdb env info-ref scheduled-sync)]
@@ -283,7 +293,8 @@
           (let [loaded-info (when (pos? ^long (i/entries lmdb c/kv-info))
                               (load-info-from-kv lmdb))
 
-                {:keys [manifest key-codec value-codec key-compress val-compress]}
+                {:keys [manifest key-codec value-codec key-compress
+                        val-compress]}
                 (or (when (empty? loaded-info) prepared)
                     (cp/open-compression dir opts loaded-info))
                 merged-info (assoc (merge loaded-info info)
@@ -331,16 +342,20 @@
                         {:dir dir} e))))))
 
 (defn open-env
-  "Validate and open a native environment using the supplied handle constructor."
+  "Validate and open a native environment using the supplied handle
+  constructor."
   [new-lmdb dir opts]
-  (let [migration-kv-types (:migration-kv-types opts)
+  (let [migration-kv-types
+        (:migration-kv-types opts)
 
-        opts (c/canonicalize-wal-opts (dissoc opts :migration-kv-types))
+        opts      (c/canonicalize-wal-opts (dissoc opts :migration-kv-types))
 
-        _ (when (and (= :independent (:write-mode opts))
-                     (not protocol/*independent-native-open?*))
-            (raise "Use the public embedded KV opener for independent write mode"
-                   {:error :txlog/write-protocol-mismatch}))
+        _
+        (when (and (= :independent (:write-mode opts))
+                   (not protocol/*independent-native-open?*))
+          (raise
+            "Use the public embedded KV opener for independent write mode"
+            {:error :txlog/write-protocol-mismatch}))
 
         inmemory? (or (nil? dir)
                       (:inmemory? opts)
@@ -368,8 +383,8 @@
                        (c/parse-version version)]
                 (let [current-version (c/parse-version c/version)
 
-                      order (long (c/compare-storage-versions
-                                    stored-version current-version))]
+                      order           (long (c/compare-storage-versions
+                                              stored-version current-version))]
                   (cond
                     (neg? order)
                     (do
@@ -389,5 +404,7 @@
                 (raise "Corrupt VERSION file" {:input version})))
             (open-kv* new-lmdb dir dir-file db-file opts))
           :else
-          (raise "Database requires migration. Please follow instruction at https://github.com/datalevin/datalevin/blob/master/doc/upgrade.md"
+          (raise "Database requires migration. Please follow instruction at "
+                 "https://github.com/datalevin/datalevin/blob/master/doc/upg"
+                 "rade.md"
                  {:dir dir}))))))

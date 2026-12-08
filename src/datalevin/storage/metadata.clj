@@ -22,7 +22,8 @@
 (defn schema-revision-tx
   "Advance the schema token in the caller's serialized metadata transaction."
   [lmdb]
-  (lmdb/kv-tx :put c/meta :schema-revision (inc (schema-revision lmdb)) :attr :long))
+  (lmdb/kv-tx :put c/meta :schema-revision (inc (schema-revision lmdb)) :attr
+              :long))
 
 (defn next-last-modified
   "Advance the metadata version even within one millisecond or after clock

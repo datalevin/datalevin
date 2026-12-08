@@ -8,13 +8,15 @@
 ;; You must not remove this notice, or any other, from this software.
 ;;
 (ns ^:no-doc datalevin.mcp.resources
-  "Manage session resource IDs, underlying JSON API handles, and write admission."
+  "Manage session resource IDs, underlying JSON API handles, and write
+  admission."
   (:require
    [clojure.string :as str]
    [datalevin.json-api.shared :as shared]
    [datalevin.mcp.arguments :as arg]
    [datalevin.util :refer [raise]])
-  (:import [java.util UUID]))
+  (:import
+   [java.util UUID]))
 
 (defn- gen-id
   [prefix]
@@ -48,7 +50,8 @@
                         (arg/require-map (get arguments "clientOpts")
                                      "clientOpts")))]
     (cond
-      (and opts client-opts) (assoc opts :client-opts client-opts)
+      (and opts
+           client-opts) (assoc opts :client-opts client-opts)
       client-opts            {:client-opts client-opts}
       opts                   opts
       :else                  nil)))
@@ -185,19 +188,20 @@
 
 (defn- open-database
   [state arguments]
-  (let [{:keys [target remote]} (require-open-target arguments)
-        opts       (merge-open-opts arguments)
-        args       {"dir" target}
-        args       (cond-> args
-                     (contains? arguments "schema")
-                     (assoc "schema" (arg/decode-datavalue
-                                       (get arguments "schema"))))
-        args       (cond-> args
-                     opts
-                     (assoc "opts" opts))
-        op         (if (true? (get arguments "create"))
-                     "create-conn"
-                     "get-conn")
+  (let [{:keys [target remote]}
+        (require-open-target arguments)
+        opts        (merge-open-opts arguments)
+        args        {"dir" target}
+        args        (cond-> args
+                      (contains? arguments "schema")
+                      (assoc "schema" (arg/decode-datavalue
+                                        (get arguments "schema"))))
+        args        (cond-> args
+                      opts
+                      (assoc "opts" opts))
+        op          (if (true? (get arguments "create"))
+                      "create-conn"
+                      "get-conn")
         conn-handle (get (shared/exec-request (:session-state @state)
                                               {"op"   op
                                                "args" args})
@@ -225,7 +229,8 @@
 
 (defn- open-kv-store
   [state arguments]
-  (let [{:keys [target remote]} (require-open-target arguments)
+  (let [{:keys [target remote]}
+        (require-open-target arguments)
         opts      (merge-open-opts arguments)
         kv-handle (get (shared/exec-request (:session-state @state)
                                             {"op"   "open-kv"
@@ -295,16 +300,16 @@
 
 (defn- open-vector-index
   [state arguments]
-  (let [kv-id            (arg/require-string (get arguments "kv") "kv")
-        kv-handle*       (kv-handle state kv-id)
-        opts             (arg/decode-datavalue
-                           (arg/require-map (get arguments "opts") "opts"))
-        vector-handle    (get (shared/exec-request (:session-state @state)
-                                                   {"op"   "new-vector-index"
-                                                    "args" {"kv"   kv-handle*
-                                                            "opts" opts}})
-                              "result")
-        vector-index-id  (register-vector-index! state vector-handle kv-id)]
+  (let [kv-id           (arg/require-string (get arguments "kv") "kv")
+        kv-handle*      (kv-handle state kv-id)
+        opts            (arg/decode-datavalue
+                          (arg/require-map (get arguments "opts") "opts"))
+        vector-handle   (get (shared/exec-request (:session-state @state)
+                                                  {"op"   "new-vector-index"
+                                                   "args" {"kv"   kv-handle*
+                                                           "opts" opts}})
+                             "result")
+        vector-index-id (register-vector-index! state vector-handle kv-id)]
     {"vectorIndex" vector-index-id
      "kv"          kv-id}))
 

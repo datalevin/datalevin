@@ -31,7 +31,7 @@
   (let [cache-key
         (fn [seed budget]
           (binding [u/*reservoir-sampling-seed* seed
-                    c/init-exec-size-threshold budget]
+                    c/init-exec-size-threshold  budget]
             (#'db/e-sample-cache-key :movie/title 10000)))]
     (is (= (cache-key 42 1000) (cache-key 42 1000)))
     (is (not= (cache-key 42 1000) (cache-key 43 1000)))
@@ -42,7 +42,8 @@
 (deftest test-uuid
   (let [now-ms (loop []
                  (let [ts (now)]
-                   (if (> ^long (mod ts 1000) 900) ;; sleeping over end of a second
+                   (if (> ^long (mod ts 1000)
+                          900) ;; sleeping over end of a second
                      (recur)
                      ts)))
         now    (int (/ ^long now-ms 1000))]

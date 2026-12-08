@@ -9,13 +9,15 @@
 ;;
 (ns ^:no-doc datalevin.storage.tuples
   "Schema-derived composite tuple datoms for prepared bulk loads."
-  (:require [datalevin.constants :as c]
-            [datalevin.datom :as d]
-            [datalevin.interface :as i]
-            [datalevin.storage.schema :as schema])
-  (:import [datalevin.datom Datom]
-           [java.util Objects]
-           [org.eclipse.collections.impl.list.mutable FastList]))
+  (:require
+   [datalevin.constants :as c]
+   [datalevin.datom :as d]
+   [datalevin.interface :as i]
+   [datalevin.storage.schema :as schema])
+  (:import
+   [datalevin.datom Datom]
+   [java.util Objects]
+   [org.eclipse.collections.impl.list.mutable FastList]))
 
 (defn prepare-bulk-datoms
   "Reconcile affected composites against a batch's final source values.
@@ -23,18 +25,18 @@
   Explicit composite datoms from exports are derived again from their sources,
   so input order and batch boundaries cannot leave stale tuple values."
   [store datoms]
-  (let [store-schema (i/schema store)
-        rschema (i/rschema store)
-        tuple-attrs (:db/tupleAttrs rschema)
-        sources (schema/attr-tuples store-schema rschema)
+  (let [store-schema     (i/schema store)
+        rschema          (i/rschema store)
+        tuple-attrs      (:db/tupleAttrs rschema)
+        sources          (schema/attr-tuples store-schema rschema)
         ^FastList result (FastList.)
         [values affected]
         (reduce
           (fn [[values affected] ^Datom datom]
-            (let [e (.-e datom)
-                  a (.-a datom)
-                  v (.-v datom)
-                  tuples (get sources a)
+            (let [e          (.-e datom)
+                  a          (.-a datom)
+                  v          (.-v datom)
+                  tuples     (get sources a)
                   composite? (contains? tuple-attrs a)]
               (when-not (or composite? tuples) (.add result datom))
               [(if tuples
@@ -42,9 +44,9 @@
                    (if (d/datom-added datom)
                      (do (.add result datom)
                          (assoc values key v))
-                     (let [current (if-some [entry (find values key)]
-                                     (val entry)
-                                     (i/ea-first-v store e a))
+                     (let [current  (if-some [entry (find values key)]
+                                      (val entry)
+                                      (i/ea-first-v store e a))
                            matches? (Objects/deepEquals current v)]
                        (when matches? (.add result datom))
                        (assoc values key
@@ -54,17 +56,18 @@
                  composite? (conj [e a]))]))
           [{} #{}] datoms)]
     (doseq [[e a] affected]
-      (let [value (mapv (fn [source]
-                          (if-some [entry (find values [e source])]
-                            (val entry)
-                            (i/ea-first-v store e source)))
-                        (:db/tupleAttrs (store-schema a)))
-            value (when-not (every? nil? value) value)
+      (let [value   (mapv (fn [source]
+                            (if-some [entry (find values [e source])]
+                              (val entry)
+                              (i/ea-first-v store e source)))
+                          (:db/tupleAttrs (store-schema a)))
+            value   (when-not (every? nil? value) value)
             current (i/slice store :eav
                              (d/datom e a c/v0) (d/datom e a c/vmax))]
         (doseq [^Datom datom current
                 :when (not= (.-v datom) value)]
           (.add result (d/delete datom)))
-        (when (and value (not-any? #(= (:v %) value) current))
+        (when (and value
+                   (not-any? #(= (:v %) value) current))
           (.add result (d/datom e a value)))))
     result))

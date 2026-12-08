@@ -33,7 +33,9 @@
 
    "datalevin_open_database"
    {"name"        "datalevin_open_database"
-    "description" "Open a local path or remote dtlv:// Datalog database for this MCP session."
+    "description" (clojure.core/str
+                    "Open a local path or remote dtlv:// Datalog database "
+                    "for this MCP session.")
     "inputSchema" (object-schema
                     {"dir"        {"type" "string"}
                      "uri"        {"type" "string"}
@@ -52,7 +54,9 @@
 
    "datalevin_open_kv"
    {"name"        "datalevin_open_kv"
-    "description" "Open a local path or remote dtlv:// Datalevin KV store for this MCP session."
+    "description" (clojure.core/str
+                    "Open a local path or remote dtlv:// Datalevin KV store "
+                    "for this MCP session.")
     "inputSchema" (object-schema
                     {"dir"        {"type" "string"}
                      "uri"        {"type" "string"}
@@ -69,7 +73,9 @@
 
    "datalevin_open_search_index"
    {"name"        "datalevin_open_search_index"
-    "description" "Open a text search index backed by an opened Datalevin KV store for this MCP session."
+    "description" (clojure.core/str
+                    "Open a text search index backed by an opened Datalevin "
+                    "KV store for this MCP session.")
     "inputSchema" (object-schema
                     {"kv"   {"type" "string"}
                      "opts" json-value-schema}
@@ -84,7 +90,9 @@
 
    "datalevin_add_document"
    {"name"        "datalevin_add_document"
-    "description" "Add one document to an opened Datalevin search index. Disabled unless writes are enabled at startup."
+    "description" (clojure.core/str
+                    "Add one document to an opened Datalevin search index. D"
+                    "isabled unless writes are enabled at startup.")
     "inputSchema" (object-schema
                     {"searchIndex" {"type" "string"}
                      "docRef"      json-value-schema
@@ -94,7 +102,9 @@
 
    "datalevin_remove_document"
    {"name"        "datalevin_remove_document"
-    "description" "Remove one document from an opened Datalevin search index. Disabled unless writes are enabled at startup."
+    "description" (clojure.core/str
+                    "Remove one document from an opened Datalevin search "
+                    "index. Disabled unless writes are enabled at startup.")
     "inputSchema" (object-schema
                     {"searchIndex" {"type" "string"}
                      "docRef"      json-value-schema}
@@ -102,14 +112,18 @@
 
    "datalevin_clear_documents"
    {"name"        "datalevin_clear_documents"
-    "description" "Remove all documents from an opened Datalevin search index. Disabled unless writes are enabled at startup."
+    "description" (clojure.core/str
+                    "Remove all documents from an opened Datalevin search "
+                    "index. Disabled unless writes are enabled at startup.")
     "inputSchema" (object-schema
                     {"searchIndex" {"type" "string"}}
                     ["searchIndex"])}
 
    "datalevin_document_indexed"
    {"name"        "datalevin_document_indexed"
-    "description" "Check whether a document reference is present in an opened Datalevin search index."
+    "description" (clojure.core/str
+                    "Check whether a document reference is present in an "
+                    "opened Datalevin search index.")
     "inputSchema" (object-schema
                     {"searchIndex" {"type" "string"}
                      "docRef"      json-value-schema}
@@ -117,7 +131,9 @@
 
    "datalevin_document_count"
    {"name"        "datalevin_document_count"
-    "description" "Return the number of indexed documents in an opened Datalevin search index."
+    "description" (clojure.core/str
+                    "Return the number of indexed documents in an opened "
+                    "Datalevin search index.")
     "inputSchema" (object-schema
                     {"searchIndex" {"type" "string"}}
                     ["searchIndex"])}
@@ -133,7 +149,9 @@
 
    "datalevin_open_vector_index"
    {"name"        "datalevin_open_vector_index"
-    "description" "Open a vector index backed by an opened Datalevin KV store for this MCP session."
+    "description" (clojure.core/str
+                    "Open a vector index backed by an opened Datalevin KV "
+                    "store for this MCP session.")
     "inputSchema" (object-schema
                     {"kv"   {"type" "string"}
                      "opts" json-value-schema}
@@ -155,7 +173,9 @@
 
    "datalevin_add_vector"
    {"name"        "datalevin_add_vector"
-    "description" "Add one vector to an opened Datalevin vector index. Disabled unless writes are enabled at startup."
+    "description" (clojure.core/str
+                    "Add one vector to an opened Datalevin vector index. "
+                    "Disabled unless writes are enabled at startup.")
     "inputSchema" (object-schema
                     {"vectorIndex" {"type" "string"}
                      "vectorRef"   json-value-schema
@@ -164,7 +184,9 @@
 
    "datalevin_remove_vector"
    {"name"        "datalevin_remove_vector"
-    "description" "Remove one vector from an opened Datalevin vector index. Disabled unless writes are enabled at startup."
+    "description" (clojure.core/str
+                    "Remove one vector from an opened Datalevin vector "
+                    "index. Disabled unless writes are enabled at startup.")
     "inputSchema" (object-schema
                     {"vectorIndex" {"type" "string"}
                      "vectorRef"   json-value-schema}
@@ -172,7 +194,9 @@
 
    "datalevin_vector_indexed"
    {"name"        "datalevin_vector_indexed"
-    "description" "Check whether a vector reference is present in an opened Datalevin vector index."
+    "description" (clojure.core/str
+                    "Check whether a vector reference is present in an "
+                    "opened Datalevin vector index.")
     "inputSchema" (object-schema
                     {"vectorIndex" {"type" "string"}
                      "vectorRef"   json-value-schema}
@@ -189,7 +213,8 @@
 
    "datalevin_kv_get"
    {"name"        "datalevin_kv_get"
-    "description" "Get one value from a named DBI in an opened Datalevin KV store."
+    "description"
+      "Get one value from a named DBI in an opened Datalevin KV store."
     "inputSchema" (object-schema
                     {"kv"        {"type" "string"}
                      "dbi"       {"type" "string"}
@@ -201,7 +226,8 @@
 
    "datalevin_kv_range"
    {"name"        "datalevin_kv_range"
-    "description" "Read a paged key range from a named DBI in an opened Datalevin KV store."
+    "description"
+      "Read a paged key range from a named DBI in an opened Datalevin KV store."
     "inputSchema" (object-schema
                     {"kv"        {"type" "string"}
                      "dbi"       {"type" "string"}
@@ -214,7 +240,10 @@
 
    "datalevin_kv_transact"
    {"name"        "datalevin_kv_transact"
-    "description" "Execute KV write operations against an opened Datalevin KV store. Disabled unless writes are enabled at startup."
+    "description" (clojure.core/str
+                    "Execute KV write operations against an opened "
+                    "Datalevin KV store. Disabled unless writes are enabled "
+                    "at startup.")
     "inputSchema" (object-schema
                     {"kv"        {"type" "string"}
                      "dbi"       {"type" "string"}
@@ -234,7 +263,8 @@
 
    "datalevin_datoms"
    {"name"        "datalevin_datoms"
-    "description" "Read a paged Datalevin datom index range from an opened database."
+    "description"
+      "Read a paged Datalevin datom index range from an opened database."
     "inputSchema" (object-schema
                     {"database" {"type" "string"}
                      "index"    {"type" "string"}
@@ -247,7 +277,8 @@
 
    "datalevin_search_datoms"
    {"name"        "datalevin_search_datoms"
-    "description" "Search datoms by entity, attribute, and/or value in an opened database."
+    "description"
+      "Search datoms by entity, attribute, and/or value in an opened database."
     "inputSchema" (object-schema
                     {"database" {"type" "string"}
                      "e"        json-value-schema
@@ -259,7 +290,8 @@
 
    "datalevin_count_datoms"
    {"name"        "datalevin_count_datoms"
-    "description" "Count datoms by entity, attribute, and/or value in an opened database."
+    "description"
+      "Count datoms by entity, attribute, and/or value in an opened database."
     "inputSchema" (object-schema
                     {"database" {"type" "string"}
                      "e"        json-value-schema
@@ -295,7 +327,10 @@
 
    "datalevin_transact"
    {"name"        "datalevin_transact"
-    "description" "Execute Datalog transaction data against an opened Datalevin database. Disabled unless writes are enabled at startup."
+    "description" (clojure.core/str
+                    "Execute Datalog transaction data against an opened "
+                    "Datalevin database. Disabled unless writes are enabled "
+                    "at startup.")
     "inputSchema" (object-schema
                     {"database" {"type" "string"}
                      "txData"   {"type" "array"}

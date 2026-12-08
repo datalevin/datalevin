@@ -11,7 +11,7 @@
    [java.sql DriverManager SQLException]))
 
 (deftest sqlite-native-writer-wait-isolates-terminal-rollback
-  (let [dir (u/tmp-dir (str "tpcc-native-wait-" (random-uuid)))
+  (let [dir  (u/tmp-dir (str "tpcc-native-wait-" (random-uuid)))
         path (str dir "/sqlite.db")]
     (try
       (.mkdirs (u/file dir))
@@ -24,13 +24,14 @@
             (#'sqlite/load-table! conn table rows))))
       (#'sqlite/enable-wal! path)
       (with-open [owner (#'sqlite/open-conn path)
-                  peer (#'sqlite/open-conn path)]
+                  peer  (#'sqlite/open-conn path)]
         (.setAutoCommit owner false)
         (#'sqlite/exec! owner "UPDATE warehouse SET w_ytd=w_ytd+7 WHERE w_id=1")
         (let [attempted (promise)
-              worker (future
-                       (deliver attempted true)
-                       (sqlite/payment! peer {:w 1 :d 1 :c 1 :amount 5.0 :by-name? false}))]
+              worker    (future
+                          (deliver attempted true)
+                          (sqlite/payment! peer {:w 1 :d 1 :c 1 :amount 5.0
+                                                 :by-name? false}))]
           (try
             @attempted
             (is (= :waiting (deref worker 100 :waiting))
@@ -39,8 +40,12 @@
               (.rollback owner)
               (.setAutoCommit owner true)))
           (is (= :ok (:status @worker)))
-          (is (= 300005.0 (double (ffirst (#'sqlite/qall peer "SELECT w_ytd FROM warehouse")))))
-          (is (= 1 (long (ffirst (#'sqlite/qall peer "SELECT COUNT(*) FROM history")))))))
+          (is (= 300005.0
+                 (double (ffirst (#'sqlite/qall
+                                   peer "SELECT w_ytd FROM warehouse")))))
+          (is
+            (= 1 (long (ffirst (#'sqlite/qall
+                                 peer "SELECT COUNT(*) FROM history")))))))
       (finally (u/delete-files dir)))))
 
 (deftest postgres-retry-latency-includes-all-attempts
@@ -50,7 +55,8 @@
                    (fn []
                      (if (= 1 (swap! calls inc))
                        (do (Thread/sleep 40)
-                           (throw (SQLException. "serialization failure" "40001")))
+                           (throw (SQLException. "serialization failure"
+                                                 "40001")))
                        {:status :ok})))]
     (is (= 2 @calls))
     (is (= {:status :ok} res))

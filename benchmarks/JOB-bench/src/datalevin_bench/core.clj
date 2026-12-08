@@ -194,7 +194,8 @@
                 (d/datom eid :movie-link/linked-movie
                          (+ ^long title-base (Long/parseLong linked-movie)))
                 (d/datom eid :movie-link/link-type
-                         (+ ^long link-type-base (Long/parseLong link-type)))])))
+                         (+ ^long link-type-base
+                            (Long/parseLong link-type)))])))
       cat)
     (csv-rows reader)))
 
@@ -243,9 +244,11 @@
               (conj (d/datom eid :aka-title/episode-of
                              (+ ^long title-base (Long/parseLong episode-of))))
               (not (s/blank? season-nr))
-              (conj (d/datom eid :aka-title/season-nr (Long/parseLong season-nr)))
+              (conj (d/datom eid :aka-title/season-nr
+                             (Long/parseLong season-nr)))
               (not (s/blank? episode-nr))
-              (conj (d/datom eid :aka-title/episode-nr (Long/parseLong episode-nr)))
+              (conj (d/datom eid :aka-title/episode-nr
+                             (Long/parseLong episode-nr)))
               (not (s/blank? note))
               (conj (d/datom eid :aka-title/note note))))))
       cat)
@@ -261,7 +264,8 @@
               (not (s/blank? country-code))
               (conj (d/datom eid :company-name/country-code country-code))
               (not (s/blank? imdb-id))
-              (conj (d/datom eid :company-name/imdb-id (Long/parseLong imdb-id)))
+              (conj (d/datom eid :company-name/imdb-id
+                             (Long/parseLong imdb-id)))
               (not (s/blank? name-pcode-nf))
               (conj (d/datom eid :company-name/name-pcode-nf name-pcode-nf))
               (not (s/blank? name-pcode-sf))
@@ -357,7 +361,8 @@
             (cond-> [(d/datom eid :movie-info-idx/movie
                               (+ ^long title-base (Long/parseLong movie)))
                      (d/datom eid :movie-info-idx/info-type
-                              (+ ^long info-type-base (Long/parseLong info-type)))
+                              (+ ^long info-type-base
+                                 (Long/parseLong info-type)))
                      (d/datom eid :movie-info-idx/info info)]
               (not (s/blank? note))
               (conj (d/datom eid :movie-info-idx/note note))))))
@@ -408,7 +413,8 @@
             (cond-> [(d/datom eid :person-info/person
                               (+ ^long name-base (Long/parseLong person)))
                      (d/datom eid :person-info/info-type
-                              (+ ^long info-type-base (Long/parseLong info-type)))
+                              (+ ^long info-type-base
+                                 (Long/parseLong info-type)))
                      (d/datom eid :person-info/info info)]
               (not (s/blank? note))
               (conj (d/datom eid :person-info/note note))))))
@@ -461,7 +467,8 @@
                               (+ ^long role-type-base (Long/parseLong role)))]
               (not (s/blank? person-role))
               (conj (d/datom eid :cast-info/person-role
-                             (+ ^long char-name-base (Long/parseLong person-role))))
+                             (+ ^long char-name-base
+                                (Long/parseLong person-role))))
               (not (s/blank? note))
               (conj (d/datom eid :cast-info/note note))
               (not (s/blank? nr-order))
@@ -508,7 +515,8 @@
     (doseq [^java.util.List row (csv-rows reader)]
       (let [id (Long/parseLong (.get row 0))]
         (when-not (<= 1 id max-id)
-          (throw (ex-info (str "Primary key outside JOB entity ID range for " table)
+          (throw (ex-info (str "Primary key outside JOB entity ID range for "
+                               table)
                           {:table table :id id :max-id max-id})))))))
 
 (defn- validate-id-ranges! []
@@ -533,7 +541,8 @@
                            (d/empty-db "db" schema {:closed-schema? true
                                                     :kv-opts {:mapsize 100000}})
                            tables)
-        load-elapsed (- (System/currentTimeMillis) load-start)]
+        load-elapsed
+        (- (System/currentTimeMillis) load-start)]
     (println (format "Total load time: %d ms (%.1f s)"
                      load-elapsed (/ load-elapsed 1000.0)))
     (println "Running analyze...")
@@ -819,8 +828,10 @@
 (def q-6b '[:find (min ?k.keyword) (min ?n.name) (min ?t.title)
             :where
             [?k :keyword/keyword ?k.keyword]
-            [(in ?k.keyword ["superhero", "sequel", "second-part", "marvel-comics",
-                             "based-on-comic", "tv-special", "fight", "violence"])]
+            [(in ?k.keyword ["superhero", "sequel", "second-part",
+                             "marvel-comics",
+                             "based-on-comic", "tv-special", "fight",
+                             "violence"])]
             [?n :name/name ?n.name]
             [(like ?n.name "%Downey%Robert%")]
             [?t :title/production-year ?t.production-year]
@@ -849,8 +860,10 @@
 (def q-6d '[:find (min ?k.keyword) (min ?n.name) (min ?t.title)
             :where
             [?k :keyword/keyword ?k.keyword]
-            [(in ?k.keyword ["superhero", "sequel", "second-part", "marvel-comics",
-                             "based-on-comic", "tv-special", "fight", "violence"])]
+            [(in ?k.keyword ["superhero", "sequel", "second-part",
+                             "marvel-comics",
+                             "based-on-comic", "tv-special", "fight",
+                             "violence"])]
             [?n :name/name ?n.name]
             [(like ?n.name "%Downey%Robert%")]
             [?t :title/production-year ?t.production-year]
@@ -879,8 +892,10 @@
 (def q-6f '[:find (min ?k.keyword) (min ?n.name) (min ?t.title)
             :where
             [?k :keyword/keyword ?k.keyword]
-            [(in ?k.keyword ["superhero", "sequel", "second-part", "marvel-comics",
-                             "based-on-comic", "tv-special", "fight", "violence"])]
+            [(in ?k.keyword ["superhero", "sequel", "second-part",
+                             "marvel-comics",
+                             "based-on-comic", "tv-special", "fight",
+                             "violence"])]
             [?n :name/name ?n.name]
             [?t :title/production-year ?t.production-year]
             [(< 2000 ?t.production-year)]
@@ -901,7 +916,8 @@
             [(<= "A" ?n.name-pcode-cf "F")]
             [?n :name/gender ?n.gender]
             [?n :name/name ?n.name]
-            [(or (= ?n.gender "m") (and (= ?n.gender "f") (like ?n.name "B%")))]
+            [(or (= ?n.gender "m") (and (= ?n.gender "f")
+                                        (like ?n.name "B%")))]
             [?pi :person-info/note "Volker Boehm"]
             [?t :title/production-year ?t.production-year]
             [(<= 1980 ?t.production-year 1995)]
@@ -950,7 +966,8 @@
             [(<= "A" ?n.name-pcode-cf "F")]
             [?n :name/gender ?n.gender]
             [?n :name/name ?n.name]
-            [(or (= ?n.gender "m") (and (= ?n.gender "f") (like ?n.name "A%")))]
+            [(or (= ?n.gender "m") (and (= ?n.gender "f")
+                                        (like ?n.name "A%")))]
             [?pi :person-info/note _]
             [?pi :person-info/info ?pi.info]
             [?t :title/production-year ?t.production-year]
@@ -1417,11 +1434,13 @@
              [?it1 :info-type/info "countries"]
              [?it2 :info-type/info "rating"]
              [?k :keyword/keyword ?k.keyword]
-             [(in ?k.keyword ["murder", "murder-in-title", "blood", "violence"])]
+             [(in ?k.keyword ["murder", "murder-in-title", "blood",
+                              "violence"])]
              [?kt :kind-type/kind "movie"]
              [?mi :movie-info/info ?mi.info]
              [(in ?mi.info ["Sweden", "Norway", "Germany", "Denmark", "Swedish",
-                            "Denish", "Norwegian", "German", "USA", "American"])]
+                            "Denish", "Norwegian", "German", "USA",
+                            "American"])]
              [?mi-idx :movie-info-idx/info ?mi-idx.info]
              [(< ?mi-idx.info "8.5")]
              [?t :title/production-year ?t.production-year]
@@ -1445,7 +1464,8 @@
              [?kt :kind-type/kind "movie"]
              [?mi :movie-info/info ?mi.info]
              [(in ?mi.info ["Sweden", "Norway", "Germany", "Denmark", "Swedish",
-                            "Denish", "Norwegian", "German", "USA", "American"])]
+                            "Denish", "Norwegian", "German", "USA",
+                            "American"])]
              [?mi-idx :movie-info-idx/info ?mi-idx.info]
              [(< "6.0" ?mi-idx.info)]
              [?t :title/production-year ?t.production-year]
@@ -1467,12 +1487,14 @@
              [?it1 :info-type/info "countries"]
              [?it2 :info-type/info "rating"]
              [?k :keyword/keyword ?k.keyword]
-             [(in ?k.keyword ["murder", "murder-in-title", "blood", "violence"])]
+             [(in ?k.keyword ["murder", "murder-in-title", "blood",
+                              "violence"])]
              [?kt :kind-type/kind ?kt.kind]
              [(in ?kt.kind ["movie" "episode"])]
              [?mi :movie-info/info ?mi.info]
              [(in ?mi.info ["Sweden", "Norway", "Germany", "Denmark", "Swedish",
-                            "Danish", "Norwegian", "German", "USA", "American"])]
+                            "Danish", "Norwegian", "German", "USA",
+                            "American"])]
              [?mi-idx :movie-info-idx/info ?mi-idx.info]
              [(< ?mi-idx.info "8.5")]
              [?t :title/production-year ?t.production-year]
@@ -1497,7 +1519,8 @@
              [?mi :movie-info/note ?mi.note]
              [(like ?mi.note "%internet%")]
              [?mi :movie-info/info ?mi.info]
-             [(and (like ?mi.info "USA:%") (like ?mi.info "% 200%"))]
+             [(and (like ?mi.info "USA:%")
+                   (like ?mi.info "% 200%"))]
              [?t :title/production-year ?t.production-year]
              [(< 2000 ?t.production-year)]
              [?at :aka-title/movie ?t]
@@ -1523,7 +1546,8 @@
              [?mi :movie-info/note ?mi.note]
              [(like ?mi.note "%internet%")]
              [?mi :movie-info/info ?mi.info]
-             [(and (like ?mi.info "USA:%") (like ?mi.info "% 200%"))]
+             [(and (like ?mi.info "USA:%")
+                   (like ?mi.info "% 200%"))]
              [?t :title/production-year ?t.production-year]
              [(<= 2005 ?t.production-year 2010)]
              [?at :aka-title/movie ?t]
@@ -1921,7 +1945,8 @@
              [(like ?cct2.kind "%complete%")]
              [?chn :char-name/name ?chn.name]
              [(not-like ?chn.name "%Sherlock%")]
-             [(or (like ?chn.name "%Tony%Stark%") (like ?chn.name "%Iron%Man%"))]
+             [(or (like ?chn.name "%Tony%Stark%")
+                  (like ?chn.name "%Iron%Man%"))]
              [?k :keyword/keyword ?k.keyword]
              [(in ?k.keyword ["superhero", "sequel", "second-part",
                               "marvel-comics", "based-on-comic",
@@ -1948,7 +1973,8 @@
              [(like ?cct2.kind "%complete%")]
              [?chn :char-name/name ?chn.name]
              [(not-like ?chn.name "%Sherlock%")]
-             [(or (like ?chn.name "%Tony%Stark%") (like ?chn.name "%Iron%Man%"))]
+             [(or (like ?chn.name "%Tony%Stark%")
+                  (like ?chn.name "%Iron%Man%"))]
              [?k :keyword/keyword ?k.keyword]
              [(in ?k.keyword ["superhero", "sequel", "second-part",
                               "marvel-comics", "based-on-comic",
@@ -2081,7 +2107,8 @@
              [?it1 :info-type/info "countries"]
              [?it2 :info-type/info "rating"]
              [?k :keyword/keyword ?k.keyword]
-             [(in ?k.keyword ["murder", "murder-in-title", "blood", "violence"])]
+             [(in ?k.keyword ["murder", "murder-in-title", "blood",
+                              "violence"])]
              [?kt :kind-type/kind ?kt.kind]
              [(in ?kt.kind ["movie", "episode"])]
              [?mc :movie-companies/note ?mc.note]
@@ -2114,7 +2141,8 @@
              [?it1 :info-type/info "countries"]
              [?it2 :info-type/info "rating"]
              [?k :keyword/keyword ?k.keyword]
-             [(in ?k.keyword ["murder", "murder-in-title", "blood", "violence"])]
+             [(in ?k.keyword ["murder", "murder-in-title", "blood",
+                              "violence"])]
              [?kt :kind-type/kind ?kt.kind]
              [(in ?kt.kind ["movie", "episode"])]
              [?mc :movie-companies/note ?mc.note]
@@ -2147,7 +2175,8 @@
              [?it1 :info-type/info "countries"]
              [?it2 :info-type/info "rating"]
              [?k :keyword/keyword ?k.keyword]
-             [(in ?k.keyword ["murder", "murder-in-title", "blood", "violence"])]
+             [(in ?k.keyword ["murder", "murder-in-title", "blood",
+                              "violence"])]
              [?kt :kind-type/kind ?kt.kind]
              [(in ?kt.kind ["movie", "episode"])]
              [?mc :movie-companies/note ?mc.note]
@@ -2155,7 +2184,8 @@
              [(like ?mc.note "%(200%)%")]
              [?mi :movie-info/info ?mi.info]
              [(in ?mi.info ["Sweden", "Norway", "Germany", "Denmark", "Swedish",
-                            "Danish", "Norwegian", "German", "USA", "American"])]
+                            "Danish", "Norwegian", "German", "USA",
+                            "American"])]
              [?mi-idx :movie-info-idx/info ?mi-idx.info]
              [(< ?mi-idx.info "8.5")]
              [?t :title/production-year ?t.production-year]
@@ -2181,12 +2211,14 @@
              [?it1 :info-type/info "countries"]
              [?it2 :info-type/info "rating"]
              [?k :keyword/keyword ?k.keyword]
-             [(in ?k.keyword ["murder", "murder-in-title", "blood", "violence"])]
+             [(in ?k.keyword ["murder", "murder-in-title", "blood",
+                              "violence"])]
              [?kt :kind-type/kind ?kt.kind]
              [(in ?kt.kind ["movie", "episode"])]
              [?mi :movie-info/info ?mi.info]
              [(in ?mi.info ["Sweden", "Norway", "Germany", "Denmark", "Swedish",
-                            "Danish", "Norwegian", "German", "USA", "American"])]
+                            "Danish", "Norwegian", "German", "USA",
+                            "American"])]
              [?mi-idx :movie-info-idx/info ?mi-idx.info]
              [(< ?mi-idx.info "8.5")]
              [?t :title/production-year ?t.production-year]
@@ -2244,7 +2276,8 @@
              [?mi :movie-info/note ?mi.note]
              [(like ?mi.note "%internet%")]
              [?mi :movie-info/info ?mi.info]
-             [(and (like ?mi.info "% 200%") (like ?mi.info "USA:%"))]
+             [(and (like ?mi.info "% 200%")
+                   (like ?mi.info "USA:%"))]
              [?t :title/production-year ?t.production-year]
              [(< 2000 ?t.production-year)]
              [?t :title/kind ?kt]
@@ -2291,7 +2324,8 @@
              :where
              [?ci :cast-info/note ?ci.note]
              [(in ?ci.note ["(voice)", "(voice: Japanese version)",
-                            "(voice) (uncredited)", "(voice: English version)"])]
+                            "(voice) (uncredited)",
+                            "(voice: English version)"])]
              [?cn :company-name/country-code "[us]"]
              [?it :info-type/info "release dates"]
              [?k :keyword/keyword ?k.keyword]
@@ -2325,7 +2359,8 @@
              :where
              [?ci :cast-info/note ?ci.note]
              [(in ?ci.note ["(voice)", "(voice: Japanese version)",
-                            "(voice) (uncredited)", "(voice: English version)"])]
+                            "(voice) (uncredited)",
+                            "(voice: English version)"])]
              [?cn :company-name/country-code "[us]"]
              [?cn :company-name/name "DreamWorks Animation"]
              [?it :info-type/info "release dates"]
@@ -2411,7 +2446,8 @@
              [?mi-idx :movie-info-idx/info ?mi-idx.info]
              ])
 
-(def q-25c '[:find (min ?mi.info) (min ?mi-idx.info) (min ?n.name) (min ?t.title)
+(def q-25c '[:find (min ?mi.info) (min ?mi-idx.info) (min ?n.name)
+             (min ?t.title)
              :where
              [?ci :cast-info/note ?ci.note]
              [(in ?ci.note ["(writer)", "(head writer)", "(written by)",
@@ -2640,7 +2676,8 @@
              [?it1 :info-type/info "countries"]
              [?it2 :info-type/info "rating"]
              [?k :keyword/keyword ?k.keyword]
-             [(in ?k.keyword ["murder", "murder-in-title", "blood", "violence"])]
+             [(in ?k.keyword ["murder", "murder-in-title", "blood",
+                              "violence"])]
              [?kt :kind-type/kind ?kt.kind]
              [(in ?kt.kind ["movie", "episode"])]
              [?mc :movie-companies/note ?mc.note]
@@ -2648,7 +2685,8 @@
              [(like ?mc.note "%(200%)%")]
              [?mi :movie-info/info ?mi.info]
              [(in ?mi.info ["Sweden", "Norway", "Germany", "Denmark", "Swedish",
-                            "Danish", "Norwegian", "German", "USA", "American"])]
+                            "Danish", "Norwegian", "German", "USA",
+                            "American"])]
              [?mi-idx :movie-info-idx/info ?mi-idx.info]
              [(< ?mi-idx.info "8.5")]
              [?t :title/production-year ?t.production-year]
@@ -2680,7 +2718,8 @@
              [?it1 :info-type/info "countries"]
              [?it2 :info-type/info "rating"]
              [?k :keyword/keyword ?k.keyword]
-             [(in ?k.keyword ["murder", "murder-in-title", "blood", "violence"])]
+             [(in ?k.keyword ["murder", "murder-in-title", "blood",
+                              "violence"])]
              [?kt :kind-type/kind ?kt.kind]
              [(in ?kt.kind ["movie", "episode"])]
              [?mc :movie-companies/note ?mc.note]
@@ -2719,7 +2758,8 @@
              [?it1 :info-type/info "countries"]
              [?it2 :info-type/info "rating"]
              [?k :keyword/keyword ?k.keyword]
-             [(in ?k.keyword ["murder", "murder-in-title", "blood", "violence"])]
+             [(in ?k.keyword ["murder", "murder-in-title", "blood",
+                              "violence"])]
              [?kt :kind-type/kind ?kt.kind]
              [(in ?kt.kind ["movie", "episode"])]
              [?mc :movie-companies/note ?mc.note]
@@ -2727,7 +2767,8 @@
              [(like ?mc.note "%(200%)%")]
              [?mi :movie-info/info ?mi.info]
              [(in ?mi.info ["Sweden", "Norway", "Germany", "Denmark", "Swedish",
-                            "Danish", "Norwegian", "German", "USA", "American"])]
+                            "Danish", "Norwegian", "German", "USA",
+                            "American"])]
              [?mi-idx :movie-info-idx/info ?mi-idx.info]
              [(< ?mi-idx.info "8.5")]
              [?t :title/production-year ?t.production-year]
@@ -2803,7 +2844,8 @@
              [?it3 :info-type/info "height"]
              [?k :keyword/keyword "computer-animation"]
              [?mi :movie-info/info ?mi.info]
-             [(and (like ?mi.info "USA:%") (like ?mi.info "%200%"))]
+             [(and (like ?mi.info "USA:%")
+                   (like ?mi.info "%200%"))]
              [?n :name/gender "f"]
              [?n :name/name ?n.name]
              [(like ?n.name "%An%")]
@@ -2836,7 +2878,8 @@
              [?chn :char-name/name ?chn.name]
              [?ci :cast-info/note ?ci.note]
              [(in ?ci.note ["(voice)", "(voice: Japanese version)",
-                            "(voice) (uncredited)", "(voice: English version)"])]
+                            "(voice) (uncredited)",
+                            "(voice: English version)"])]
              [?cn :company-name/country-code "[us]"]
              [?it :info-type/info "release dates"]
              [?it3 :info-type/info "trivia"]
@@ -2869,7 +2912,8 @@
              [?cc :complete-cast/status ?cct2]
              ])
 
-(def q-30a '[:find (min ?mi.info) (min ?mi-idx.info) (min ?n.name) (min ?t.title)
+(def q-30a '[:find (min ?mi.info) (min ?mi-idx.info) (min ?n.name)
+             (min ?t.title)
              :where
              [?cct1 :comp-cast-type/kind ?cct1.kind]
              [(in ?cct1.kind ["cast" "crew"])]
@@ -2903,7 +2947,8 @@
              [?t :title/title ?t.title]
              ])
 
-(def q-30b '[:find (min ?mi.info) (min ?mi-idx.info) (min ?n.name) (min ?t.title)
+(def q-30b '[:find (min ?mi.info) (min ?mi-idx.info) (min ?n.name)
+             (min ?t.title)
              :where
              [?cct1 :comp-cast-type/kind ?cct1.kind]
              [(in ?cct1.kind ["cast" "crew"])]
@@ -2939,7 +2984,8 @@
              [?mi-idx :movie-info-idx/info ?mi-idx.info]
              ])
 
-(def q-30c '[:find (min ?mi.info) (min ?mi-idx.info) (min ?n.name) (min ?t.title)
+(def q-30c '[:find (min ?mi.info) (min ?mi-idx.info) (min ?n.name)
+             (min ?t.title)
              :where
              [?cct1 :comp-cast-type/kind "cast"]
              [?cct2 :comp-cast-type/kind "complete+verified"]
@@ -2971,7 +3017,8 @@
              [?mi-idx :movie-info-idx/info ?mi-idx.info]
              ])
 
-(def q-31a '[:find (min ?mi.info) (min ?mi-idx.info) (min ?n.name) (min ?t.title)
+(def q-31a '[:find (min ?mi.info) (min ?mi-idx.info) (min ?n.name)
+             (min ?t.title)
              :where
              [?ci :cast-info/note ?ci.note]
              [(in ?ci.note ["(writer)", "(head writer)", "(written by)",
@@ -3002,7 +3049,8 @@
              ])
 
 ;; good plan
-(def q-31b '[:find (min ?mi.info) (min ?mi-idx.info) (min ?n.name) (min ?t.title)
+(def q-31b '[:find (min ?mi.info) (min ?mi-idx.info) (min ?n.name)
+             (min ?t.title)
              :where
              [?ci :cast-info/note ?ci.note]
              [(in ?ci.note ["(writer)", "(head writer)", "(written by)",
@@ -3038,7 +3086,8 @@
              [?mi-idx :movie-info-idx/info ?mi-idx.info]
              ])
 
-(def q-31c '[:find (min ?mi.info) (min ?mi-idx.info) (min ?n.name) (min ?t.title)
+(def q-31c '[:find (min ?mi.info) (min ?mi-idx.info) (min ?n.name)
+             (min ?t.title)
              :where
              [?ci :cast-info/note ?ci.note]
              [(in ?ci.note ["(writer)", "(head writer)", "(written by)",

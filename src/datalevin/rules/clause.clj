@@ -35,7 +35,8 @@
 
 (defn ensure-src-where
   [src clause]
-  (if (and src (sourceable-clause? clause))
+  (if (and src
+           (sourceable-clause? clause))
     (ensure-src src clause)
     clause))
 
@@ -102,7 +103,8 @@
                                                     (= 'and (first branch)))
                                              (rest branch)
                                              [branch])]
-                               (some (fn [c] (and (vector? c) (= v (first c))))
+                               (some (fn [c] (and (vector? c)
+                                                  (= v (first c))))
                                      clauses)))
                            branches))))
             binding-vars))
@@ -239,7 +241,8 @@
                                       (filterv
                                         (fn [clause]
                                           (when (sequential? clause)
-                                            (stratum-set (shape/clause-head clause))))
+                                            (stratum-set
+                                              (shape/clause-head clause))))
                                         clauses)))))
                         branches)
                   idx)))

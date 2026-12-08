@@ -19,17 +19,22 @@
       :hu/dump-hu-tucker (apply hu/dump-hu-tucker arguments)
       :hu/load-hu-tucker (apply hu/load-hu-tucker arguments)
       :compression/key-compressor (apply compress/key-compressor arguments)
-      :compression/load-key-compressor (apply compress/load-key-compressor arguments)
+      :compression/load-key-compressor (apply compress/load-key-compressor
+                                              arguments)
       :compression/val-compressor (apply compress/val-compressor arguments)
-      :compression/load-val-compressor (apply compress/load-val-compressor arguments)
+      :compression/load-val-compressor (apply compress/load-val-compressor
+                                              arguments)
       :compression/zstd-compress
       (let [[dictionary source destination] arguments]
         (i/bf-compress (compress/val-compressor dictionary) source destination))
       :compression/zstd-decompress
       (let [[dictionary source destination] arguments]
-        (i/bf-uncompress (compress/val-compressor dictionary) source destination))
-      :csv/read-csv (let [[input options] arguments] (apply csv/read-csv input options))
-      :csv/write-csv (let [[writer data options] arguments] (apply csv/write-csv writer data options))
+        (i/bf-uncompress (compress/val-compressor dictionary) source
+                         destination))
+      :csv/read-csv (let [[input options] arguments]
+                      (apply csv/read-csv input options))
+      :csv/write-csv (let [[writer data options] arguments]
+                       (apply csv/write-csv writer data options))
       :bits/serialize (apply bits/serialize arguments)
       :bits/deserialize (apply bits/deserialize arguments)
       :bits/encode-base64 (apply bits/encode-base64 arguments)
@@ -71,7 +76,9 @@
       :q (apply d/q arguments)
       :close-db (apply d/close-db arguments)
       (adapter/unsupported! :adapter operation
-                            "Operation is not exposed by the reference adapter")))
+                            (clojure.core/str
+                              "Operation is not exposed by the reference "
+                              "adapter"))))
   (stop! [_])
   (backend-info [_] {:backend :reference :runtime :clojure}))
 

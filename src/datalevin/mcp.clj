@@ -191,7 +191,8 @@
 (defn- call-tool
   [state name arguments wrap-fn]
   (if-let [{:keys [handler]} (get tool-specs name)]
-    (response/tool-response (handler state arguments) false wrap-fn *mcp-limits*)
+    (response/tool-response (handler state arguments) false wrap-fn
+                            *mcp-limits*)
     (throw (ex-info (str "Unknown tool: " name)
                     {:code :unknown-tool
                      :tool name}))))
@@ -250,9 +251,9 @@
 
 (defn ^:no-doc handle-message
   [state message]
-  (let [message (arg/require-map message "request")
-        method  (get message "method")
-        id      (get message "id")
+  (let [message     (arg/require-map message "request")
+        method      (get message "method")
+        id          (get message "id")
         response-id (when (valid-request-id? id) id)]
     (try
       (cond
@@ -276,12 +277,12 @@
         (handle-request state message))
       (catch clojure.lang.ExceptionInfo e
         (let [{:keys [code] :as data} (ex-data e)
-              rpc-code (case code
-                         :invalid-request -32600
-                         :invalid-params -32602
-                         :method-not-found -32601
-                         :parse-error -32700
-                         -32000)]
+              rpc-code                (case code
+                                        :invalid-request -32600
+                                        :invalid-params -32602
+                                        :method-not-found -32601
+                                        :parse-error -32700
+                                        -32000)]
           (jsonrpc-error response-id
                          rpc-code
                          (or (.getMessage e) (str (class e)))

@@ -12,8 +12,9 @@
   Q1 predicate `l_shipdate <= date '1998-12-01' - interval '90' day` becomes the
   bound `\"1998-09-02\"`. Dates are stored as ISO-8601 strings, which compare
   correctly lexicographically."
-  (:require [clojure.walk :as walk]
-            [datalevin-tpch.jcch :as jcch]))
+  (:require
+   [clojure.walk :as walk]
+   [datalevin-tpch.jcch :as jcch]))
 
 ;; Q1: Pricing Summary Report
 (def q-1
@@ -165,8 +166,10 @@
     [?o :orders/customer ?c]
     [?c :customer/nation ?n2]
     [?n2 :nation/name ?cust-nation]
-    [(or (and (= ?supp-nation "FRANCE") (= ?cust-nation "GERMANY"))
-         (and (= ?supp-nation "GERMANY") (= ?cust-nation "FRANCE")))]
+    [(or (and (= ?supp-nation "FRANCE")
+              (= ?cust-nation "GERMANY"))
+         (and (= ?supp-nation "GERMANY")
+              (= ?cust-nation "FRANCE")))]
     [(subs ?l-shipdate 0 4) ?ys]
     [(parse-long ?ys) ?l-year]
     [?l :lineitem/extendedprice ?ep]
@@ -200,8 +203,10 @@
     [(- 1 ?disc) ?x]
     [(* ?ep ?x) ?volume]
     (or-join [?nation ?weight]
-             (and [(= ?nation "BRAZIL")] [(ground 1.0) ?weight])
-             (and [(not= ?nation "BRAZIL")] [(ground 0.0) ?weight]))
+             (and [(= ?nation "BRAZIL")]
+                  [(ground 1.0) ?weight])
+             (and [(not= ?nation "BRAZIL")]
+                  [(ground 0.0) ?weight]))
     [(* ?volume ?weight) ?bz]
     [(subs ?o-orderdate 0 4) ?ys]
     [(parse-long ?ys) ?o-year]])
@@ -302,8 +307,12 @@
     [?o :orders/orderpriority ?o-pri]
     [(or (= ?o-pri "1-URGENT") (= ?o-pri "2-HIGH")) ?hi]
     (or-join [?hi ?high ?low]
-             (and [(= ?hi true)] [(ground 1) ?high] [(ground 0) ?low])
-             (and [(= ?hi false)] [(ground 0) ?high] [(ground 1) ?low]))])
+             (and [(= ?hi true)]
+                  [(ground 1) ?high]
+                  [(ground 0) ?low])
+             (and [(= ?hi false)]
+                  [(ground 0) ?high]
+                  [(ground 1) ?low]))])
 
 ;; Q13: Customer Distribution
 ;; Count qualifying orders once and look up each customer's count. An absent
@@ -339,7 +348,8 @@
     [?l :lineitem/discount ?d]
     [(- 1 ?d) ?x]
     [(* ?ep ?x) ?v]
-    [(or (and ?promo? ?v) 0.0) ?contrib]])
+    [(or (and ?promo?
+              ?v) 0.0) ?contrib]])
 
 ;; Q15: Top Supplier
 ;; Compute supplier totals once and retain every supplier tied for the maximum.
@@ -438,12 +448,15 @@
     (or-join [?l ?ep ?discount]
              (and [?p :part/brand "Brand#12"]
                   [?p :part/container ?cont]
-                  [(or (= ?cont "SM CASE") (= ?cont "SM BOX") (= ?cont "SM PACK") (= ?cont "SM PKG"))]
+                  [(or (= ?cont "SM CASE") (= ?cont "SM BOX")
+                       (= ?cont "SM PACK") (= ?cont "SM PKG"))]
                   [?p :part/size ?size]
-                  [(>= ?size 1)] [(<= ?size 5)]
+                  [(>= ?size 1)]
+                  [(<= ?size 5)]
                   [?l :lineitem/part ?p]
                   [?l :lineitem/quantity ?qty]
-                  [(>= ?qty 1)] [(<= ?qty 11)]
+                  [(>= ?qty 1)]
+                  [(<= ?qty 11)]
                   [?l :lineitem/shipmode ?mode]
                   [(or (= ?mode "AIR") (= ?mode "AIR REG"))]
                   [?l :lineitem/shipinstruct "DELIVER IN PERSON"]
@@ -451,12 +464,15 @@
                   [?l :lineitem/discount ?discount])
              (and [?p :part/brand "Brand#23"]
                   [?p :part/container ?cont]
-                  [(or (= ?cont "MED BAG") (= ?cont "MED BOX") (= ?cont "MED PKG") (= ?cont "MED PACK"))]
+                  [(or (= ?cont "MED BAG") (= ?cont "MED BOX")
+                       (= ?cont "MED PKG") (= ?cont "MED PACK"))]
                   [?p :part/size ?size]
-                  [(>= ?size 1)] [(<= ?size 10)]
+                  [(>= ?size 1)]
+                  [(<= ?size 10)]
                   [?l :lineitem/part ?p]
                   [?l :lineitem/quantity ?qty]
-                  [(>= ?qty 10)] [(<= ?qty 20)]
+                  [(>= ?qty 10)]
+                  [(<= ?qty 20)]
                   [?l :lineitem/shipmode ?mode]
                   [(or (= ?mode "AIR") (= ?mode "AIR REG"))]
                   [?l :lineitem/shipinstruct "DELIVER IN PERSON"]
@@ -464,12 +480,15 @@
                   [?l :lineitem/discount ?discount])
              (and [?p :part/brand "Brand#34"]
                   [?p :part/container ?cont]
-                  [(or (= ?cont "LG CASE") (= ?cont "LG BOX") (= ?cont "LG PACK") (= ?cont "LG PKG"))]
+                  [(or (= ?cont "LG CASE") (= ?cont "LG BOX")
+                       (= ?cont "LG PACK") (= ?cont "LG PKG"))]
                   [?p :part/size ?size]
-                  [(>= ?size 1)] [(<= ?size 15)]
+                  [(>= ?size 1)]
+                  [(<= ?size 15)]
                   [?l :lineitem/part ?p]
                   [?l :lineitem/quantity ?qty]
-                  [(>= ?qty 20)] [(<= ?qty 30)]
+                  [(>= ?qty 20)]
+                  [(<= ?qty 30)]
                   [?l :lineitem/shipmode ?mode]
                   [(or (= ?mode "AIR") (= ?mode "AIR REG"))]
                   [?l :lineitem/shipinstruct "DELIVER IN PERSON"]
@@ -582,38 +601,47 @@
 
 (defn- jcch-substitutions [n params]
   (case n
-    1 {"1998-09-02" (jcch/shift-date "1998-12-01" "day" (- (parse-long (first params))))}
+    1 {"1998-09-02" (jcch/shift-date "1998-12-01" "day"
+                                     (- (parse-long (first params))))}
     2 (let [[size suffix region] params]
         {15 (parse-long size) "%BRASS" (str "%" suffix) "EUROPE" region})
     3 (let [[segment date] params] {"BUILDING" segment "1995-03-15" date})
-    4 (let [[date] params] {"1993-07-01" date "1993-10-01" (jcch/shift-date date "month" 3)})
+    4 (let [[date] params]
+        {"1993-07-01" date "1993-10-01" (jcch/shift-date date "month" 3)})
     5 (let [[region date] params]
-        {"ASIA" region "1994-01-01" date "1995-01-01" (jcch/shift-date date "year" 1)})
+        {"ASIA" region "1994-01-01" date
+         "1995-01-01" (jcch/shift-date date "year" 1)})
     6 (let [[date discount quantity] params
-            discount (bigdec discount)]
+            discount                 (bigdec discount)]
         {"1994-01-01" date "1995-01-01" (jcch/shift-date date "year" 1)
          0.05 (double (- discount 0.01M)) 0.07 (double (+ discount 0.01M))
          24 (parse-long quantity)})
     7 (zipmap ["FRANCE" "GERMANY" "1995-01-01" "1996-12-31"] params)
-    8 (zipmap ["BRAZIL" "AMERICA" "ECONOMY ANODIZED STEEL" "1995-01-01" "1996-12-31"] params)
+    8 (zipmap ["BRAZIL" "AMERICA" "ECONOMY ANODIZED STEEL" "1995-01-01"
+               "1996-12-31"] params)
     9 {"%green%" (str "%" (first params) "%")}
     10 (zipmap ["1993-10-01" "1994-01-01"] params)
-    11 (let [[nation fraction] params] {"GERMANY" nation 0.0001 (parse-double fraction)})
+    11 (let [[nation fraction] params]
+         {"GERMANY" nation 0.0001 (parse-double fraction)})
     12 (let [[first-mode second-mode date] params]
          {"MAIL" first-mode "SHIP" second-mode
           "1994-01-01" date "1995-01-01" (jcch/shift-date date "year" 1)})
     13 (let [[first-word second-word] params]
          {"%special%requests%" (str "%" first-word "%" second-word "%")})
-    14 (let [[date] params] {"1995-09-01" date "1995-10-01" (jcch/shift-date date "month" 1)})
-    15 (let [[date] params] {"1996-01-01" date "1996-04-01" (jcch/shift-date date "month" 3)})
+    14 (let [[date] params]
+         {"1995-09-01" date "1995-10-01" (jcch/shift-date date "month" 1)})
+    15 (let [[date] params]
+         {"1996-01-01" date "1996-04-01" (jcch/shift-date date "month" 3)})
     16 (let [[brand type-prefix & sizes] params
-             predicate #(list '= '?p-size %)]
+             predicate                   #(list '= '?p-size %)]
          (into {"Brand#45" brand "MEDIUM POLISHED%" (str type-prefix "%")}
                (zipmap (map predicate [49 14 23 45 19 3 36 9])
                        (map (comp predicate parse-long) sizes))))
     17 (zipmap ["Brand#23" "MED BOX"] params)
-    19 (let [[small-brand medium-brand large-brand small-qty medium-qty large-qty] params]
-         (merge {"Brand#12" small-brand "Brand#23" medium-brand "Brand#34" large-brand}
+    19 (let [[small-brand medium-brand large-brand small-qty medium-qty
+              large-qty] params]
+         (merge {"Brand#12" small-brand "Brand#23" medium-brand
+                 "Brand#34" large-brand}
                 (quantity-bounds 1 11 (parse-long small-qty))
                 (quantity-bounds 10 20 (parse-long medium-qty))
                 (quantity-bounds 20 30 (parse-long large-qty))))
@@ -638,7 +666,8 @@
            :where
            [?l :lineitem/order ?o]
            [?l :lineitem/quantity ?q]
-           [(or (and (<= ?q ::ceiling) ?q) 0) ?eligible]] $) [[?o ?qsum _]]]
+           [(or (and (<= ?q ::ceiling)
+                     ?q) 0) ?eligible]] $) [[?o ?qsum _]]]
       [?o :orders/orderkey ?ok]
       [?o :orders/customer ?c]
       [?o :orders/orderdate ?o-orderdate]
@@ -656,8 +685,9 @@
                    [n (cond
                         (nil? values) (datalog n)
                         (= n 18) (jcch-large-volume-query values)
-                        :else (walk/postwalk-replace (jcch-substitutions n values)
-                                                     (datalog n)))])))
+                        :else (walk/postwalk-replace
+                                (jcch-substitutions n values)
+                                (datalog n)))])))
           (query-ids))))
 
 (defn ordering

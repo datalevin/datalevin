@@ -47,7 +47,7 @@
 (defn- presence-bitmap
   ^Roaring64Bitmap [^List rows]
   (let [bitmap (Roaring64Bitmap.)
-        n (long (if rows (.size rows) 0))]
+        n      (long (if rows (.size rows) 0))]
     (dotimes [i n]
       (when (zero? (bit-and i 4095)) (parallel/check!))
       (.addLong bitmap (long (aget ^objects (.get rows i) 0))))
@@ -55,13 +55,13 @@
 
 (defn- qualifying-keys
   ^LongHashSet [^List roots ^List dimensions root-index dimension]
-  (let [qualifying (LongHashSet.)
-        lookup     (LongHashSet.)
-        root-index (long root-index)
+  (let [qualifying      (LongHashSet.)
+        lookup          (LongHashSet.)
+        root-index      (long root-index)
         dimension-index (long (:anchor-index dimension))
-        key-index (long (:index dimension))
-        dn (long (if dimensions (.size dimensions) 0))
-        rn (long (if roots (.size roots) 0))]
+        key-index       (long (:index dimension))
+        dn              (long (if dimensions (.size dimensions) 0))
+        rn              (long (if roots (.size roots) 0))]
     (dotimes [i dn]
       (when (zero? (bit-and i 4095)) (parallel/check!))
       (.add lookup (long (aget ^objects (.get dimensions i) key-index))))
@@ -75,12 +75,13 @@
 (defn- count-matches
   ^long [^LongHashSet keys ^Roaring64Bitmap presence ^List rows]
   (let [n (long (if rows (.size rows) 0))]
-    (loop [i 0 total 0]
+    (loop [i     0
+           total 0]
       (if (< i n)
         (let [^objects row (.get rows i)]
           (when (zero? (bit-and i 4095)) (parallel/check!))
           (recur (inc i) (if (and (.contains keys (long (aget row 1)))
-                                 (.contains presence (long (aget row 0))))
+                                  (.contains presence (long (aget row 0))))
                           (inc total) total)))
         total))))
 
@@ -144,7 +145,8 @@
                       (.or presence bitmap))
                     (reduce
                       (fn [^long total rows]
-                        (Math/addExact total (count-matches keys presence rows)))
+                        (Math/addExact total
+                                       (count-matches keys presence rows)))
                       0 (drop (count id-ranges) scans)))))))))
       (finally
         (i/return-rtx lmdb rtx)))))

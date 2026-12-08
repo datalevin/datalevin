@@ -12,6 +12,7 @@
   consumes captured, validated envelopes; it does not negotiate or acquire a
   source, call a provider, sample rows, or install a query execution path."
   (:require
+   [datalevin.inline :as inl]
    [clojure.set :as set]
    [datalevin.parser]
    [datalevin.query.access :as access]
@@ -31,13 +32,17 @@
 
 (defn- ensure! [ok] (when-not ok (fail! :query-source/invalid :planning)))
 
-(defn- nonnegative-id? [x] (and (integer? x) (<= 0 x Long/MAX_VALUE)))
+(defn- nonnegative-id? [x] (and (integer? x)
+                                (<= 0 x Long/MAX_VALUE)))
 
-(defn- variable? [x] (and (symbol? x) (.startsWith (name x) "?")))
+(defn- variable? [x] (and (symbol? x)
+                          (.startsWith (name x) "?")))
 
-(defn- source-symbol? [x] (and (symbol? x) (.startsWith (name x) "$")))
+(defn- source-symbol? [x] (and (symbol? x)
+                               (.startsWith (name x) "$")))
 
-(defn- alternative-id? [x] (or (keyword? x) (and (string? x) (seq x))))
+(defn- alternative-id? [x] (or (keyword? x) (and (string? x)
+                                                 (seq x))))
 
 (defn- columns!
   [columns check!]
@@ -55,12 +60,15 @@
   "Compare Unicode code points, including supplementary characters. Java's
   UTF-16 string ordering is different for some valid identifiers."
   [^String a ^String b check!]
-  (loop [i 0 j 0 n 0]
+  (loop [i 0
+         j 0
+         n 0]
     (when (zero? (bit-and n 255)) (check!))
     (cond
       (= i (.length a)) (if (= j (.length b)) 0 -1)
       (= j (.length b)) 1
-      :else             (let [x (.codePointAt a i) y (.codePointAt b j)]
+      :else             (let [x (.codePointAt a i)
+                              y (.codePointAt b j)]
                           (if (= x y)
                             (recur (+ i (Character/charCount x))
                                    (+ j (Character/charCount y)) (inc n))
@@ -75,7 +83,8 @@
 (defn compare-keys
   "Compare admitted structural identifiers in canonical Unicode/numeric order."
   ^long [a b check!]
-  (let [tag (key-tag a) other (key-tag b)]
+  (let [tag   (key-tag a)
+        other (key-tag b)]
     (if (not= tag other) (compare tag other)
         (case tag
           0 0
@@ -111,25 +120,37 @@
   (let [{:keys [source-symbol region-id scope-id clauses bindings
                 available-inputs required-vars max-alternatives demand]}
         request]
-    (ensure! (and (source-symbol? source-symbol) (nonnegative-id? region-id)
-                  (string? scope-id) (seq scope-id)
-                  (integer? max-alternatives) (<= 1 max-alternatives Long/MAX_VALUE)
-                  (= {:quality :exact :ordering [] :offset 0 :limit nil} demand)))
-    (ensure! (and (vector? clauses) (value/plain-map? bindings) (set? required-vars)
-                  (every? variable? (keys bindings)) (every? variable? required-vars)))
+    (ensure! (and (source-symbol? source-symbol)
+                  (nonnegative-id? region-id)
+                  (string? scope-id)
+                  (seq scope-id)
+                  (integer? max-alternatives)
+                  (<= 1 max-alternatives Long/MAX_VALUE)
+                  (= {:quality :exact :ordering [] :offset 0 :limit nil}
+                     demand)))
+    (ensure! (and (vector? clauses)
+                  (value/plain-map? bindings)
+                  (set? required-vars)
+                  (every? variable? (keys bindings))
+                  (every? variable? required-vars)))
     (columns! available-inputs check!)
     (reduce (fn [by-id {:keys [id kind terms] :as clause}]
               (check!)
-              (ensure! (and (value/plain-map? clause) (nonnegative-id? id)
-                            (not (contains? by-id id)) (#{:pattern :predicate} kind)))
+              (ensure! (and (value/plain-map? clause)
+                            (nonnegative-id? id)
+                            (not (contains? by-id id))
+                            (#{:pattern :predicate} kind)))
               (when (= :pattern kind)
-                (ensure! (and (= 3 (count terms)) (= :const (first (second terms)))
+                (ensure! (and (= 3 (count terms))
+                              (= :const (first (second terms)))
                               (keyword? (second (second terms))))))
               (assoc by-id id clause))
             {} clauses)))
 
 (defn- covered-patterns! [by-id covers prefilters anchor]
-  (ensure! (and (set? covers) (set? prefilters) (contains? covers anchor)
+  (ensure! (and (set? covers)
+                (set? prefilters)
+                (contains? covers anchor)
                 (= :pattern (:kind (get by-id anchor)))))
   (doseq [id prefilters]
     (ensure! (and (not (contains? covers id))
@@ -144,11 +165,12 @@
 (defn- validate-candidate!
   [{:keys [request by-id available bound-vars check!]} alternative]
   (let [{:keys [id covers prefilters requires columns
-                properties scope-id completion]} alternative
+                properties scope-id completion]}
+        alternative
 
         {:keys [bindings required-vars]} request
-        access           (:access alternative)
-        anchor           (:anchor-clause access)]
+        access                           (:access alternative)
+        anchor                           (:anchor-clause access)]
     (ensure!
       (and (alternative-id? id)
            (some? (:plan alternative))
@@ -165,7 +187,8 @@
           covered-patterns (covered-patterns! by-id covers prefilters anchor)
           required         (column-map (columns! requires check!))
           output           (column-map (columns! columns check!))
-          provided         (into (into bound-vars (keys required)) (keys output))
+          provided         (into (into bound-vars (keys required))
+                                 (keys output))
           covered-vars     (into #{}
                                  (mapcat #(contract/variables (get by-id %)))
                                  covers)]
@@ -192,8 +215,9 @@
       covered-patterns)))
 
 (defn- build-candidate!
-  [runtime {:keys [request by-id check!]} alternative consumption implementation covered-patterns]
-  (let [{:keys [source-symbol region-id]} request
+  [runtime {:keys [request by-id check!]} alternative consumption implementation
+   covered-patterns]
+  (let [{:keys [source-symbol region-id]}             request
         {:keys [id requires columns access scope-id]} alternative
         ;; These are structural identifiers/columns only. Do not retain provider
         ;; annotations, labels, handles, estimates, or request values in a key.
@@ -255,16 +279,17 @@
 
 (defn- indexed-candidate!
   [runtime index alternative consumption implementation]
-  (let [metadata (rt/charge-metadata! runtime (dissoc alternative :plan) :planning 2048)]
+  (let [metadata (rt/charge-metadata! runtime (dissoc alternative :plan)
+                                      :planning 2048)]
     (try
       (build-candidate! runtime index alternative consumption implementation
                         (validate-candidate! index alternative))
       (finally (control/release! metadata)))))
 
 (defn- request-index! [runtime request]
-  (let [ctl (:control runtime)
+  (let [ctl    (:control runtime)
         check! #(control/check-active! ctl)
-        by-id (index-request-clauses! request check!)]
+        by-id  (index-request-clauses! request check!)]
     {:request request :check! check! :by-id by-id
      :available (column-map (:available-inputs request))
      :bound-vars (set (keys (:bindings request)))}))
@@ -272,7 +297,7 @@
 (defn candidate!
   "Build one access plan from a captured request and alternative."
   [runtime request alternative consumption implementation]
-  (ensure! (satisfies? access/IAccessMethod implementation))
+  (ensure! (inl/implements-protocol? access/IAccessMethod implementation))
   (indexed-candidate! runtime (request-index! runtime request)
                       alternative consumption implementation))
 
@@ -283,7 +308,7 @@
   (control/release! (::reservation plan)))
 
 (defn- candidate-batch! [implementation build alternatives]
-  (ensure! (satisfies? access/IAccessMethod implementation))
+  (ensure! (inl/implements-protocol? access/IAccessMethod implementation))
   (reduce (fn [plans alternative]
             (try
               (conj plans (build alternative))
@@ -296,14 +321,15 @@
   "Validate raw alternatives against an indexed request."
   [runtime index alternatives consumption implementation]
   (candidate-batch! implementation
-                    #(indexed-candidate! runtime index % consumption implementation)
+                    #(indexed-candidate! runtime index % consumption
+                                         implementation)
                     alternatives))
 
 (defn captured-candidates!
   "Build plans from the response already admitted against this request index."
   [runtime index response consumption implementation]
   (let [alternatives (envelope/indexed-alternatives runtime index response)
-        by-id (:by-id index)]
+        by-id        (:by-id index)]
     (candidate-batch!
       implementation
       (fn [{:keys [covers] :as alternative}]
@@ -312,16 +338,19 @@
         (let [covers   (with-meta covers nil)
               patterns (if (= 1 (count covers)) covers
                          (reduce (fn [ids id]
-                                   (if (= :predicate (:kind (by-id id))) (disj ids id) ids))
+                                   (if (= :predicate (:kind (by-id id)))
+                                     (disj ids id) ids))
                                  covers covers))]
-          (build-candidate! runtime index alternative consumption implementation patterns)))
+          (build-candidate! runtime index alternative consumption implementation
+                            patterns)))
       alternatives)))
 
 (defn candidates!
   "Validate a raw request once when building its alternatives."
   [runtime request alternatives consumption implementation]
   (if (seq alternatives)
-    (indexed-candidates! runtime (request-index! runtime request) alternatives consumption implementation)
+    (indexed-candidates! runtime (request-index! runtime request) alternatives
+                         consumption implementation)
     []))
 
 (defn- options [plan] (get-in plan [:path :options]))
@@ -336,15 +365,21 @@
     (:work-keys (options plan))))
 
 (defn- fresh-rows
-  "Return a usable advisory row count, including zero. Staleness never proves emptiness."
+  "Return a usable advisory row count, including zero. Staleness never proves
+  emptiness."
   [plan ^long now ^long max-age]
-  (let [estimate (:advisory-estimate plan)
+  (let [estimate                                   (:advisory-estimate plan)
         {:keys [kind observed-at-ms valid-for-ms]} (:provenance estimate)]
-    (when (and (#{:low :medium :high} (:confidence estimate)) (#{:exact :statistics :heuristic} kind)
-               (integer? observed-at-ms) (<= 0 observed-at-ms now))
-      (let [age (- now (long observed-at-ms))
-            rows (get estimate (if (seq (:requires (options plan))) :rows-per-binding :rows))]
-        (when (and (number? rows) (not (neg? (compare rows 0))) (<= age max-age)
+    (when (and (#{:low :medium :high} (:confidence estimate))
+               (#{:exact :statistics :heuristic} kind)
+               (integer? observed-at-ms)
+               (<= 0 observed-at-ms now))
+      (let [age  (- now (long observed-at-ms))
+            rows (get estimate (if (seq (:requires (options plan)))
+                                 :rows-per-binding :rows))]
+        (when (and (number? rows)
+                   (not (neg? (compare rows 0)))
+                   (<= age max-age)
                    (or (nil? valid-for-ms) (< age (long valid-for-ms))))
           rows)))))
 
@@ -354,25 +389,33 @@
 (defn- elapsed-cost
   [plan tuples limits now max-age]
   (when (some? (fresh-rows plan now max-age))
-    (let [o (options plan)
+    (let [o     (options plan)
           batch (min (long (:binding-rows limits))
-                     (long (get-in o [:capture :alternative :constraints :max-binding-rows]
+                     (long (get-in o [:capture :alternative :constraints
+                                      :max-binding-rows]
                                    (:binding-rows limits))))]
-      (join-cost/access-time (:advisory-estimate plan) tuples batch (seq (:requires o))))))
+      (join-cost/access-time (:advisory-estimate plan) tuples batch
+                             (seq (:requires o))))))
 
 (defn repeatable-estimate
   "Borrow fresh advisory quantities for a repeatable, stable branch access.
   This does not grant an open or infer completeness from a row estimate."
   [runtime plan planning]
   (let [o (options plan)
-        alternative (get-in o [:capture :alternative])
+        alternative
+        (get-in o [:capture :alternative])
         p (permissions/planning-permission (:consumption o) alternative)]
-    (when (and (= :many (:opens p)) (= :identical (get-in alternative [:properties :replay])))
+    (when (and (= :many (:opens p))
+               (= :identical (get-in alternative [:properties :replay])))
       (when-some [rows (fresh-rows plan (System/currentTimeMillis)
                                    (get planning :estimate-max-age-ms 300000))]
         (let [limit (long (:binding-rows (control/limits (:control runtime))))]
-          {:rows rows :estimate (:advisory-estimate plan) :dependent? (boolean (seq (:requires o)))
-           :batch (min limit (long (get-in alternative [:constraints :max-binding-rows] limit)))})))))
+          {:rows rows :estimate (:advisory-estimate plan)
+           :dependent? (boolean (seq (:requires o)))
+           :batch (min limit
+                       (long (get-in alternative
+                                     [:constraints :max-binding-rows]
+                                     limit)))})))))
 
 (defn price-schedule
   "Price a previously validated schedule without provider callbacks or rows."
@@ -404,15 +447,16 @@
   IDs that must finish before this step (for example a residual's boundary).
   This function neither samples nor executes the supplied step."
   [runtime region-id id requires columns after step]
-  (let [ctl   (:control runtime) check! #(control/check-active! ctl)
-        token (rt/charge-metadata!
-                runtime [region-id id requires columns after] :planning)]
+  (let [ctl    (:control runtime)
+        check! #(control/check-active! ctl)
+        token  (rt/charge-metadata!
+                 runtime [region-id id requires columns after] :planning)]
     (try
       (ensure! (and (nonnegative-id? region-id)
                     (nonnegative-id? id)
                     (set? after)
-                    (or (satisfies? plan/IStep step)
-                        (satisfies? plan/IStepFactory step))))
+                    (or (inl/implements-protocol? plan/IStep step)
+                        (inl/implements-protocol? plan/IStepFactory step))))
       (columns! requires check!)
       (columns! columns check!)
       (ensure! (and (= (set (map :variable requires)) (:in step))
@@ -444,7 +488,8 @@
   The dependency scheduler must still prove their ordering. Only variables
   visible in this region can enter a provider request."
   [runtime region input-columns operators]
-  (let [ctl       (:control runtime) check! #(control/check-active! ctl)
+  (let [ctl       (:control runtime)
+        check!    #(control/check-active! ctl)
         owner     (:owner region)
         token     (rt/charge-metadata! runtime input-columns :planning)
         workspace (volatile! nil)]
@@ -472,7 +517,8 @@
                         (concat (:patterns region) operators))))}))
       ;; Mapped facts are optimistic potential producers in this necessary
       ;; preflight. They do not become execution seeds. Even with all of those
-      ;; variables, an unseeded local dependency cannot be repaired by a provider
+      ;; variables, an unseeded local dependency cannot be repaired by a
+      ;; provider
       ;; response, so reject it before acquiring any provider session. This is
       ;; only a variable-availability proof: private outputs need not share a
       ;; type or be exported. The typed scheduler checks actual interfaces.
@@ -557,7 +603,8 @@
         (into [seed] (remove #(identical? seed %) choices))
         choices))))
 
-(defn- schedule-region! [runtime region-id input-columns requests plans operators planning indexes]
+(defn- schedule-region! [runtime region-id input-columns requests plans
+                         operators planning indexes]
    (let [started      (System/nanoTime)
          now          (System/currentTimeMillis)
          count-key    #(cardinality-key
@@ -588,8 +635,10 @@
        (let [required
              (reduce
                (fn [work request]
-                 (vswap! charges conj (rt/charge-copy! runtime (request-metadata request)))
-                 (let [source (:source-symbol request)
+                 (vswap! charges conj
+                         (rt/charge-copy! runtime (request-metadata request)))
+                 (let [source
+                       (:source-symbol request)
                        by-id (if indexes
                                (let [index (get indexes source)]
                                  (ensure! (identical? request (:request index)))
@@ -602,62 +651,66 @@
                                   work))
                               work by-id)))
                #{} requests)
-             request-map (into {}
-                               (map (juxt :source-symbol identity))
-                               requests)
-             _           (ensure! (= (count requests) (count request-map)))
+             request-map   (into {}
+                                 (map (juxt :source-symbol identity))
+                                 requests)
+             _             (ensure! (= (count requests) (count request-map)))
              live-vars
              (if (contains? planning :required-vars)
                (:required-vars planning)
                (into #{} (mapcat :required-vars) requests))
 
-             _ (doseq [plan plans]
-                 (check!)
-                 (let [o       (options plan)
-                       request (get request-map (:source-symbol o))]
-                   (ensure! (and request
-                                 (= region-id (:region-id o))
-                                 (set/subset? (work-keys plan) required)))
-                   (let [captured (get-in o [:capture :request])]
-                     (if (:datalevin.query.source/region-sources captured)
-                       (do
+             _
+             (doseq [plan plans]
+               (check!)
+               (let [o       (options plan)
+                     request (get request-map (:source-symbol o))]
+                 (ensure! (and request
+                               (= region-id (:region-id o))
+                               (set/subset? (work-keys plan) required)))
+                 (let [captured (get-in o [:capture :request])]
+                   (if (:datalevin.query.source/region-sources captured)
+                     (do
+                       (ensure!
+                         (and (= :join (get-in o [:access :kind]))
+                              (identical? (:source-descriptor request)
+                                          (:source-descriptor captured))
+                              (= (select-keys
+                                   request
+                                   [:control :query-id :region-id :scope-id])
+                                 (select-keys
+                                   captured [:control :query-id :region-id
+                                             :scope-id]))))
+                       (doseq [{:keys [symbol descriptor]}
+                               (:datalevin.query.source/region-sources
+                                captured)]
                          (ensure!
-                           (and (= :join (get-in o [:access :kind]))
-                                (identical? (:source-descriptor request)
-                                            (:source-descriptor captured))
-                                (= (select-keys
-                                     request
-                                     [:control :query-id :region-id :scope-id])
-                                   (select-keys
-                                     captured [:control :query-id :region-id
-                                               :scope-id]))))
-                         (doseq [{:keys [symbol descriptor]}
-                                 (:datalevin.query.source/region-sources
-                                  captured)]
+                           (identical? descriptor
+                                       (:source-descriptor
+                                        (request-map symbol)))))
+                       (doseq [clause (:clauses captured)
+                               :when  (= :pattern (:kind clause))]
+                         (let [alias    (:source-symbol clause)
+                               original (dissoc clause :source-symbol)]
                            (ensure!
-                             (identical? descriptor
-                                         (:source-descriptor
-                                          (request-map symbol)))))
-                         (doseq [clause (:clauses captured)
-                                 :when  (= :pattern (:kind clause))]
-                           (let [alias (:source-symbol clause)
-                                 original (dissoc clause :source-symbol)]
-                             (ensure!
-                               (if indexes
-                                 (= original (get-in indexes [alias :by-id (:id clause)]))
-                                 (some #(= % original) (:clauses (request-map alias))))))))
-                       (ensure! (identical? request captured))))))
+                             (if indexes
+                               (= original (get-in indexes [alias :by-id
+                                                            (:id clause)]))
+                               (some #(= % original)
+                                     (:clauses (request-map alias))))))))
+                     (ensure! (identical? request captured))))))
 
-             _ (doseq [[source-symbol candidates]
-                       (group-by #(get-in % [:expr :source]) plans)]
-                 (ensure!
-                   (<= (count candidates)
-                       (long (:max-alternatives (request-map source-symbol)))))
-                 (ensure!
-                   (= (count candidates)
-                      (count
-                        (set (map #(get-in % [:path :options :alternative-id])
-                                  candidates))))))
+             _
+             (doseq [[source-symbol candidates]
+                     (group-by #(get-in % [:expr :source]) plans)]
+               (ensure!
+                 (<= (count candidates)
+                     (long (:max-alternatives (request-map source-symbol)))))
+               (ensure!
+                 (= (count candidates)
+                    (count
+                      (set (map #(get-in % [:path :options :alternative-id])
+                                candidates))))))
 
              candidates
              (->> plans
@@ -717,10 +770,10 @@
                                  operators)
              required      (set/union required local-work)
 
-             _ (doseq [operator operators]
-                 (ensure! (set/subset? (:after operator) required)))
+             _             (doseq [operator operators]
+                             (ensure! (set/subset? (:after operator) required)))
 
-             seeded       (set (map :variable input-columns))
+             seeded        (set (map :variable input-columns))
              early?
              (fn [operator]
                (let [keys    (:binding-inputs (:step operator))
@@ -729,7 +782,8 @@
                      (seq (set/intersection keys seeded))
                      (and (nil? driver)
                           (or (:binding-bound? (:step operator))
-                              ;; A native producer can enable a dependent provider access.
+                              ;; A native producer can enable a dependent
+                              ;; provider access.
                               (and (not (:binding-enumerate? (:step operator)))
                                    (some
                                      (fn [plan]
@@ -776,19 +830,19 @@
                           (into result
                                 (map #(vector (:id %) rank))
                                 ready)))))
-             deferred?    #(contains? ranks (:id %))
-             core-choice  (fn [operator]
-                            {:kind      :core
-                             :value     operator
-                             :covers    #{[:core region-id (:id operator)]}
-                             :requires  (:requires operator)
-                             :columns   (:columns operator)
-                             :after     (:after operator)
-                             :resources #{}})
-             ordered-core (sort-by :id operators)
-             alternatives #(or (:scope-alternatives %) (:union-alternatives %))
-             conditional  (filterv alternatives ordered-core)
-             ordinary     (remove alternatives ordered-core)
+             deferred?     #(contains? ranks (:id %))
+             core-choice   (fn [operator]
+                             {:kind      :core
+                              :value     operator
+                              :covers    #{[:core region-id (:id operator)]}
+                              :requires  (:requires operator)
+                              :columns   (:columns operator)
+                              :after     (:after operator)
+                              :resources #{}})
+             ordered-core  (sort-by :id operators)
+             alternatives  #(or (:scope-alternatives %) (:union-alternatives %))
+             conditional   (filterv alternatives ordered-core)
+             ordinary      (remove alternatives ordered-core)
              choices
              (into
                (mapv core-choice (remove deferred? ordinary))
@@ -860,7 +914,8 @@
                   :local-column-ns (get planning :local-column-ns 250)}))]
          (when-not (= :complete (:status result))
            (fail! :query-source/unsupported :planning))
-         ;; Native/core steps remain private and keep their shared implementation.
+         ;; Native/core steps remain private and keep their shared
+         ;; implementation.
          ;; Only selected external AccessPlans enter the provider explanation.
          (let [selected   (:choices result)
                plan-count (count (filter #(= :access (:kind %)) selected))]
@@ -911,8 +966,10 @@
   Inputs are actual seeds from the enclosing engine operator. Optional captured
   core operators contribute typed outputs only after their dependencies run.
   Never infer an export from another region or inspect outer rows. Regions with
-  fused candidates use :eav-fusion-v1. Fresh provider cardinalities rank accesses
-  before structural tie breaks: first work item, lookup priority, wider coverage,
+  fused candidates use :eav-fusion-v1. Fresh provider cardinalities rank
+  accesses
+  before structural tie breaks: first work item, lookup priority, wider
+  coverage,
   then canonical identity. Counts never prove completeness or emptiness.
   Single-pattern regions retain :eav-structural-v1. Feasibility
   search shares the invocation ledger and the existing 4096-state bound.
@@ -922,13 +979,17 @@
   ([runtime region-id input-columns requests plans operators]
    (schedule! runtime region-id input-columns requests plans operators {}))
   ([runtime region-id input-columns requests plans operators planning]
-   (schedule-region! runtime region-id input-columns requests plans operators planning nil)))
+   (schedule-region! runtime region-id input-columns requests plans operators
+                     planning nil)))
 
 (defn schedule-work!
   "Reuse captured request indexes for every schedule of this region."
-  [runtime {:keys [region requests candidates request-indexes]} inputs operators planning]
-  (assoc (schedule-region! runtime (:region-id region) inputs requests candidates operators
-                           (assoc planning :required-vars (:required-vars region)) request-indexes)
+  [runtime {:keys [region requests candidates request-indexes]} inputs operators
+   planning]
+  (assoc (schedule-region! runtime (:region-id region) inputs requests
+                           candidates operators
+                           (assoc planning :required-vars
+                                  (:required-vars region)) request-indexes)
          :input-columns inputs))
 
 (defn validate-query!
@@ -952,7 +1013,9 @@
                                    (value/multiply-charge 512 n))})]
       (try
         (ensure! (= (count schedules) (count (set (map :region-id schedules)))))
-        (loop [remaining (seq schedules) used #{} work #{}]
+        (loop [remaining (seq schedules)
+               used      #{}
+               work      #{}]
           (when-let [schedule (first remaining)]
             (control/check-active! ctl)
             (ensure! (#{:eav-structural-v1 :eav-fusion-v1} (:policy schedule)))

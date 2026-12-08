@@ -1,6 +1,8 @@
 (ns datalevin.migration-kv-codec
-  (:require [datalevin.bits :as b])
-  (:import [java.util Arrays]))
+  (:require
+   [datalevin.bits :as b])
+  (:import
+   [java.util Arrays]))
 
 (defn- decode-index-value
   [^bytes bytes type]

@@ -44,7 +44,8 @@
   [schema a b]
   (let [aid-a (:db/aid (schema a))
         aid-b (:db/aid (schema b))]
-    (if (and aid-a aid-b)
+    (if (and aid-a
+             aid-b)
       (Long/compare (long aid-a) (long aid-b))
       (d/nil-cmp a b))))
 
@@ -66,9 +67,9 @@
 
 (defn- tx-cache-index-comparator
   [db index]
-  (let [store (:store db)
-        schema (schema store)
-        kv (when (instance? Store store) (.-lmdb ^Store store))
+  (let [store     (:store db)
+        schema    (schema store)
+        kv        (when (instance? Store store) (.-lmdb ^Store store))
         value-cmp (cd/value-comparator kv (constantly schema))]
     (case index
       :eav #(cmp-datoms-eavt-schema schema value-cmp %1 %2)
@@ -78,7 +79,7 @@
 (defn- tx-cache-range-datoms
   [db index start-datom end-datom]
   (let [store (:store db)
-        kv (when (instance? Store store) (.-lmdb ^Store store))]
+        kv    (when (instance? Store store) (.-lmdb ^Store store))]
     (filter (idx/datom-range-predicate kv (schema store) start-datom end-datom)
             (case index :eav (:eavt db) :ave (:avet db) nil))))
 
@@ -96,7 +97,8 @@
   [db index start-datom end-datom base]
   (if-not (tx-cache-active? db)
     base
-    (if-let [cached (seq (tx-cache-range-datoms db index start-datom end-datom))]
+    (if-let [cached (seq (tx-cache-range-datoms db index start-datom
+                                                end-datom))]
       (merge-tx-cache-datoms db index base cached)
       base)))
 

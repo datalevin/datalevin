@@ -285,9 +285,9 @@
         edges        (data/generate-tc-instance instance-key)
         conn         (create-tc-db edges)]
     (try
-      (let [db (d/db conn)
-            _  (d/analyze db)
-            _  (System/gc)
+      (let [db               (d/db conn)
+            _                (d/analyze db)
+            _                (System/gc)
             [result time-ms] (core/time-once (run-tc-query db))]
         {:system "datalevin"
          :benchmark (str "tc:" instance-name)
@@ -305,9 +305,9 @@
         relations    (data/generate-sg-instance instance-key)
         conn         (create-sg-db relations)]
     (try
-      (let [db (d/db conn)
-            _  (d/analyze db)
-            _  (System/gc)
+      (let [db               (d/db conn)
+            _                (d/analyze db)
+            _                (System/gc)
             [result time-ms] (core/time-once (run-sg-query db))]
         {:system "datalevin"
          :benchmark (str "sg:" instance-name)
@@ -325,9 +325,9 @@
         relations    (data/generate-join1-instance instance-key)
         conn         (create-join1-db relations)]
     (try
-      (let [db (d/db conn)
-            _  (d/analyze db)
-            _  (System/gc)
+      (let [db               (d/db conn)
+            _                (d/analyze db)
+            _                (System/gc)
             [result time-ms] (core/time-once (run-join1-query db))]
         {:system "datalevin"
          :benchmark (str "join1:" instance-name)
@@ -341,16 +341,17 @@
   "Run DBLP benchmark on an instance. Returns result map.
    Instance can be: small (2K papers), medium (8K), large (64K)"
   [instance-name]
-  (let [instance-key (keyword instance-name)
-        _ (when-not (contains? dblp/dblp-instances instance-key)
-            (throw (ex-info (str "Unknown DBLP instance: " instance-name)
-                            {:available (keys dblp/dblp-instances)})))
+  (let [instance-key
+        (keyword instance-name)
+        _      (when-not (contains? dblp/dblp-instances instance-key)
+                 (throw (ex-info (str "Unknown DBLP instance: " instance-name)
+                                 {:available (keys dblp/dblp-instances)})))
         datoms (dblp/load-dblp-instance instance-key)
         conn   (create-dblp-db datoms)]
     (try
-      (let [db (d/db conn)
-            _  (d/analyze db)
-            _  (System/gc)
+      (let [db               (d/db conn)
+            _                (d/analyze db)
+            _                (System/gc)
             [result time-ms] (core/time-once (run-dblp-query db))]
         {:system "datalevin"
          :benchmark (str "dblp:" instance-name)
@@ -365,16 +366,17 @@
    Instance can be: lubm-1 (1 uni), lubm-10 (10 unis), lubm-50 (50 unis)
    Runs LUBM Q2 (graduate students with type inference)."
   [instance-name]
-  (let [instance-key (keyword instance-name)
-        _ (when-not (contains? lubm/lubm-instances instance-key)
-            (throw (ex-info (str "Unknown LUBM instance: " instance-name)
-                            {:available (keys lubm/lubm-instances)})))
+  (let [instance-key
+        (keyword instance-name)
+        _      (when-not (contains? lubm/lubm-instances instance-key)
+                 (throw (ex-info (str "Unknown LUBM instance: " instance-name)
+                                 {:available (keys lubm/lubm-instances)})))
         datoms (lubm/load-lubm-instance instance-key)
         conn   (create-lubm-db datoms)]
     (try
-      (let [db (d/db conn)
-            _  (d/analyze db)
-            _  (System/gc)
+      (let [db               (d/db conn)
+            _                (d/analyze db)
+            _                (System/gc)
             ;; Run Q2 as the main benchmark (tests type inference rules)
             [result time-ms] (core/time-once (run-lubm-q2 db))]
         {:system "datalevin"

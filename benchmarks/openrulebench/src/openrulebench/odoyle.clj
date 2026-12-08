@@ -112,7 +112,7 @@
             sib)))
 
 (defn fire-session [session]
-  (loop [s session
+  (loop [s          session
          iterations 0]
     (if (> iterations 100000)
       s  ; safety limit
@@ -150,7 +150,8 @@
 
 (defn run-portable-benchmark
   [{:keys [family binding spec] :as task}]
-  (when-not (and (#{:tc :sg} family) (= :ff binding))
+  (when-not (and (#{:tc :sg} family)
+                 (= :ff binding))
     (throw (ex-info "O'Doyle supports only free/free TC and SG tasks"
                     {:task task})))
   (let [task-data (core/generate-task-data task)
@@ -184,10 +185,10 @@
 (defn run-tc-benchmark
   "Run TC benchmark on an OpenRuleBench instance. Returns result map."
   [instance-name]
-  (let [edges (data/generate-tc-instance (keyword instance-name))
+  (let [edges   (data/generate-tc-instance (keyword instance-name))
         ;; Session construction and base-fact insertion are benchmark setup.
         session (create-tc-session edges)
-        _ (System/gc)
+        _       (System/gc)
         outcome (run-with-timeout
                   #(core/time-once
                      (query-tc-all (fire-session session))))]
@@ -207,11 +208,11 @@
   [instance-name]
   (let [relations (data/generate-sg-instance (keyword instance-name))
         ;; Match Datalevin's boundary: time rule evaluation and querying only.
-        session (create-sg-session relations)
-        _ (System/gc)
-        outcome (run-with-timeout
-                  #(core/time-once
-                     (query-sg-all (fire-session session))))]
+        session   (create-sg-session relations)
+        _         (System/gc)
+        outcome   (run-with-timeout
+                    #(core/time-once
+                       (query-sg-all (fire-session session))))]
     (if (= :ok (:status outcome))
       (let [[result time-ms] (:result outcome)]
         {:system "odoyle"

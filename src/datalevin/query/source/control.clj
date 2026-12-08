@@ -8,7 +8,8 @@
 ;; You must not remove this notice, or any other, from this software.
 ;;
 (ns ^:no-doc datalevin.query.source.control
-  "Invocation-owned controls, cancellation deadlines, and shared resource ledger."
+  "Invocation-owned controls, cancellation deadlines, and shared resource
+  ledger."
   (:require
    [datalevin.query.source.value :as value :refer [fail!]])
   (:import
@@ -68,7 +69,8 @@
                  (keys limits))
                (every?
                  (fn [[k v]]
-                   (and (integer? v) (<= 0 v Long/MAX_VALUE)
+                   (and (integer? v)
+                        (<= 0 v Long/MAX_VALUE)
                         (or (not (#{:batch-rows :batch-bytes :binding-rows
                                     :binding-bytes :in-flight-batches
                                     :concurrent-requests}
@@ -85,7 +87,8 @@
          ;; Normal deadlines fit in a long. Preserve exact arithmetic for huge
          ;; timeouts, without allocating BigInteger comparisons at every value.
          local-deadline (if (and local-deadline
-                                 (<= (.bitLength ^BigInteger local-deadline) 63))
+                                 (<= (.bitLength ^BigInteger local-deadline)
+                                     63))
                           (.longValue ^BigInteger local-deadline)
                           local-deadline)
          deadlines      (keep identity
@@ -191,7 +194,8 @@
 
 (defn reserve!
   [^Control control charges]
-  (when-not (and (map? charges) (every? ledger-keys (keys charges))
+  (when-not (and (map? charges)
+                 (every? ledger-keys (keys charges))
                  (every? #(and (integer? %) (<= 0 % Long/MAX_VALUE))
                          (vals charges)))
     (fail! :query-source/invalid :reserve))

@@ -10,6 +10,7 @@
 (ns ^:no-doc datalevin.idoc
   "Indexed document writes and candidate retrieval."
   (:require
+   [datalevin.inline :as inl]
    [datalevin.bits :as b]
    [datalevin.constants :as c]
    [datalevin.datom :as d]
@@ -142,11 +143,12 @@
   [lmdb {:keys [domain format] :as opts}]
   (let [[doc-ref-dbi doc-index-dbi path-dict-dbi]
         (open-dbis lmdb domain)
-        format      (or format document/default-format)
-        path-filter (compile-path-filter format opts)
-        max-path    (init-paths lmdb path-dict-dbi)
+        format         (or format document/default-format)
+        path-filter    (compile-path-filter format opts)
+        max-path       (init-paths lmdb path-dict-dbi)
 
-        [max-doc doc-refs all-doc-ids] (init-doc-refs lmdb doc-ref-dbi)
+        [max-doc doc-refs all-doc-ids]
+        (init-doc-refs lmdb doc-ref-dbi)
 
         path-cache     (ConcurrentHashMap.)
         path-seg-cache (ConcurrentHashMap.)
@@ -235,7 +237,7 @@
   "Return alternating document ids and document references for one bounded
   candidate batch."
   [^IdocIndex index doc-ids]
-  (let [refs  (FastList. (* 2 (count doc-ids)))
+  (let [refs       (FastList. (* 2 (count doc-ids)))
         ^Lock lock (state-read-lock index)]
     (.lock lock)
     (try
@@ -287,10 +289,11 @@
        (when root
          (let [pid-int (int pid)]
            (loop [^PathTrieNode node root
-                  segs segs']
+                  segs               segs']
              (if (seq segs)
-               (let [seg (first segs)
-                     ^ConcurrentHashMap children (.-children node)
+               (let [seg   (first segs)
+                     ^ConcurrentHashMap children
+                     (.-children node)
                      child (or (.get children seg)
                                (let [n (new-path-trie)]
                                  (or (.putIfAbsent children seg n) n)))]
@@ -342,19 +345,20 @@
 
 (defn apply-state-actions!
   [^FastList state-actions]
-  (when (and state-actions (not (.isEmpty state-actions)))
+  (when (and state-actions
+             (not (.isEmpty state-actions)))
     (let [^IdentityHashMap by-index (IdentityHashMap.)]
       (doseq [action state-actions]
-        (let [^IdocIndex index (nth action 0)
+        (let [^IdocIndex index  (nth action 0)
               ^FastList actions (or (.get by-index index)
                                      (let [actions (FastList.)]
                                        (.put by-index index actions)
                                        actions))]
           (.add actions action)))
       (doseq [^Map$Entry entry (.entrySet by-index)]
-        (let [^IdocIndex index (.getKey entry)
+        (let [^IdocIndex index  (.getKey entry)
               ^FastList actions (.getValue entry)
-              ^Lock lock (state-write-lock index)]
+              ^Lock lock        (state-write-lock index)]
           (.lock lock)
           (try
             (doseq [action actions]
@@ -515,7 +519,7 @@
 
 (defn- remote-doc-ref-entries
   [lmdb doc-ref-dbi docs]
-  (when (satisfies? i/IRemoteKV lmdb)
+  (when (inl/implements-protocol? i/IRemoteKV lmdb)
     (let [doc-refs    (map first docs)
           lookup-refs (vec (distinct (mapcat doc-ref-lookups doc-refs)))
           ids         (i/remote-batch-get-values lmdb doc-ref-dbi lookup-refs
@@ -563,7 +567,7 @@
                                                         state-actions
                                                         pending-paths)]]
                (doseq [v    values
-                       :let [idx (indexable-key pid v)
+                       :let [idx       (indexable-key pid v)
                              ^List ids (or (.get idx->ids idx)
                                            (let [ids (FastList.)]
                                              (.put idx->ids idx ids)
@@ -618,11 +622,11 @@
   ([^IdocIndex index ^FastList txs ^FastList state-actions
     ^HashMap pending-paths ^HashMap pending-doc-ids docs]
    (when (seq docs)
-     (let [lmdb           (.-lmdb index)
-           index-dbi      (.-doc-index-dbi index)
-           doc-ref-dbi    (.-doc-ref-dbi index)
+     (let [lmdb            (.-lmdb index)
+           index-dbi       (.-doc-index-dbi index)
+           doc-ref-dbi     (.-doc-ref-dbi index)
            doc-ref-entries (remote-doc-ref-entries lmdb doc-ref-dbi docs)
-           idx->ids       (HashMap.)]
+           idx->ids        (HashMap.)]
        (doseq [[doc-ref doc] docs]
          (when-let [[doc-id stored-ref]
                     (or (pending-doc-entry pending-doc-ids doc-ref)
@@ -630,11 +634,13 @@
                           (get doc-ref-entries doc-ref)
                           (stored-doc-entry index doc-ref)))]
            (doseq [[path values] (path/doc->path-values-mutable doc []
-                                                           (.-path-filter index))
-                   :let          [pid (planned-path-id index path pending-paths)]]
+                                                           (.-path-filter
+                                                             index))
+                   :let          [pid (planned-path-id index path
+                                                       pending-paths)]]
              (when pid
                (doseq [v    values
-                       :let [idx (indexable-key pid v)
+                       :let [idx       (indexable-key pid v)
                              ^List ids (or (.get idx->ids idx)
                                            (let [ids (FastList.)]
                                              (.put idx->ids idx ids)
@@ -670,7 +676,8 @@
     old-ref old-doc new-ref new-doc]
    (if-let [[doc-id stored-old-ref]
             (planned-doc-entry index old-ref pending-doc-ids)]
-     (if (and (= old-ref new-ref) (= old-doc new-doc))
+     (if (and (= old-ref new-ref)
+              (= old-doc new-doc))
        :doc-updated
        (let [tx-count          (.size txs)
              index-dbi         (.-doc-index-dbi index)
@@ -734,7 +741,8 @@
     old-ref old-doc new-ref new-doc {:keys [paths]}]
    (if-let [[doc-id stored-old-ref]
             (planned-doc-entry index old-ref pending-doc-ids)]
-     (if (and (= old-ref new-ref) (= old-doc new-doc))
+     (if (and (= old-ref new-ref)
+              (= old-doc new-doc))
        :doc-updated
        (let [tx-count       (.size txs)
              index-dbi      (.-doc-index-dbi index)
@@ -803,7 +811,8 @@
 
 (defn doc-ref->doc
   [lmdb doc-ref]
-  (if (and (vector? doc-ref) (identical? :g (first doc-ref)))
+  (if (and (vector? doc-ref)
+           (identical? :g (first doc-ref)))
     (let [datom (idx/gt->datom lmdb (second doc-ref))]
       (when datom (d/datom-v datom)))
     (peek doc-ref)))
@@ -904,19 +913,23 @@
   (let [[lo-t lo-v] (when lo (document/value-type lo))
         [hi-t hi-v] (when hi (document/value-type hi))
         vt          (or lo-t hi-t)]
-    (when (and lo-t hi-t (not= lo-t hi-t))
+    (when (and lo-t
+               hi-t
+               (not= lo-t hi-t))
       (raise "Range bounds must have the same type" {:lo lo :hi hi}))
     (when (identical? vt :data)
-      (raise "Range predicates do not support :data values" {:value (or lo hi)}))
-    (let [^LRUCache range-cache          (.-range-cache index)
-          ^AtomicLong index-version      (.-index-version index)
+      (raise "Range predicates do not support :data values"
+             {:value (or lo hi)}))
+    (let [^LRUCache range-cache (.-range-cache index)
+          ^AtomicLong index-version
+          (.-index-version index)
 
-          version   (.get index-version)
-          min-key   (indexable-key* pid vt c/v0)
-          max-key   (indexable-key* pid vt c/vmax)
-          low       (if lo (indexable-key* pid vt lo-v) min-key)
-          high      (if hi (indexable-key* pid vt hi-v) max-key)
-          cache-key [(b/pr-indexable low) (b/pr-indexable high)]]
+          version               (.get index-version)
+          min-key               (indexable-key* pid vt c/v0)
+          max-key               (indexable-key* pid vt c/vmax)
+          low                   (if lo (indexable-key* pid vt lo-v) min-key)
+          high                  (if hi (indexable-key* pid vt hi-v) max-key)
+          cache-key             [(b/pr-indexable low) (b/pr-indexable high)]]
       (letfn [(compute []
                 (let [ids     (RoaringBitmap.)
                       visitor (fn [kv]
@@ -943,7 +956,8 @@
 
 (defn- ids-for-predicate
   [^IdocIndex index format expr ctx-path]
-  (let [{:keys [op path args ^long pos]} (predicate/parse-predicate expr ctx-path)
+  (let [{:keys [op path args ^long pos]} (predicate/parse-predicate
+                                           expr ctx-path)
         path                             (path/normalize-path format path)
         arg-count                        (count args)
         before                           (when (pos? pos) (nth args (dec pos)))
@@ -955,14 +969,16 @@
         {:keys [lo hi]}                  bounds]
     (case op
       :nil?           (ids-for-eq index path :json/null)
-      (:> :>= :< :<=) (do (when (and (nil? lo) (nil? hi))
+      (:> :>= :< :<=) (do (when (and (nil? lo)
+                                     (nil? hi))
                             (raise "Predicate requires bounds" {:expr expr}))
                           (ids-for-range index path lo hi))
       (raise "Unknown idoc predicate" {:op op}))))
 
 (defn- strict-predicate-verify-ids
   [^IdocIndex index format expr ctx-path]
-  (let [{:keys [op path args ^long pos]} (predicate/parse-predicate expr ctx-path)
+  (let [{:keys [op path args ^long pos]} (predicate/parse-predicate
+                                           expr ctx-path)
         path                             (path/normalize-path format path)
         arg-count                        (count args)
         before                           (when (pos? pos) (nth args (dec pos)))
@@ -976,7 +992,8 @@
             lo-ids          (when (some? lo) (ids-for-eq index path lo))
             hi-ids          (when (some? hi) (ids-for-eq index path hi))]
         (cond
-          (and lo-ids hi-ids)
+          (and lo-ids
+               hi-ids)
           (do
             (.or ^RoaringBitmap lo-ids ^RoaringBitmap hi-ids)
             lo-ids)
@@ -1001,7 +1018,8 @@
 (defn- or-candidate-ids
   [candidates]
   (let [candidates (vec candidates)]
-    (when (and (seq candidates) (every? some? candidates))
+    (when (and (seq candidates)
+               (every? some? candidates))
       (b/bitmaps-or candidates))))
 
 (defn- ids-for-expr
@@ -1028,7 +1046,8 @@
         :not nil
         (raise "Unknown idoc logical operator" {:op op})))
 
-    (and (sequential? expr) (not (vector? expr)))
+    (and (sequential? expr)
+         (not (vector? expr)))
     (ids-for-predicate index format expr ctx-path)
 
     :else
@@ -1048,8 +1067,10 @@
         verify  (when strict?
                   (strict-predicate-verify-ids index format expr nil))
         exact?  (if strict?
-                  (and (some? ids) (b/bitmap-empty? verify))
-                  (and (some? ids) (predicate/exact-expr? expr)))]
+                  (and (some? ids)
+                       (b/bitmap-empty? verify))
+                  (and (some? ids)
+                       (predicate/exact-expr? expr)))]
     (if (nil? ids)
       {:ids (all-doc-ids index) :exact? false}
       {:ids ids :exact? exact? :verify verify})))
