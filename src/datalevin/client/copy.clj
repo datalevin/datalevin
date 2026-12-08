@@ -299,7 +299,11 @@
           (let [msg (receive-message)]
             (if (map? msg)
               (let [{:keys [type]} msg]
-                (if (= type :copy-done)
+                (case type
+                  ;; A read can lose HA admission between result batches.
+                  ;; Discard the partial result and use normal request routing.
+                  :error-response msg
+                  :copy-done
                   (merge
                     {:type   :command-complete
                      :result (let [items (persistent! data)]

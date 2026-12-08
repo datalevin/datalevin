@@ -16,6 +16,7 @@
    [datalevin.bits :as b]
    [datalevin.binding.cpp :as cpp]
    [datalevin.client-op :as cop]
+   [datalevin.command :as cmd]
    [datalevin.constants :as c]
    [datalevin.core :as d]
    [datalevin.db :as db]
@@ -36,6 +37,7 @@
    [datalevin.server.connection :as connection]
    [datalevin.server.capture :as capture]
    [datalevin.server.copy :as scopy]
+   [datalevin.server.ha :as sha]
    [datalevin.server.prepared :as prepared]
    [datalevin.server.auth :as auth
     :refer [view-act alter-act create-act control-act database-obj user-obj
@@ -325,7 +327,47 @@
                       :ha-retry-endpoints
                       (ha-read-retry-endpoints state)}))))
       (when (ha-runtime-read-state? state)
-        (db/refresh-cache-if-stale dt-store)))))
+        (db/refresh-cache-if-stale dt-store))
+      (when (:ha-authority state) state))))
+
+(defn- check-ha-read-publication!
+  [deps server db-name expected ^Store store]
+  ;; The payload and its watermark become visible in the same LMDB commit.
+  ;; The publisher's in-memory watermark can still lag the data just encoded.
+  (let [local     (long (or (i/get-value (kv/raw-lmdb (.-lmdb store)) c/kv-info
+                                         c/wal-local-payload-lsn :keyword :data)
+                            0))
+        ;; :db-state can be the connection's admission-time snapshot.
+        state     (get ((:dbs deps) server) db-name)
+        lease     (:ha-authority-lease state)
+        confirmed (:leader-last-applied-lsn lease)]
+    (when-let [err (ha-read-admission-error db-name state)]
+      (raise "HA read admission rejected" err))
+    (when-not (and (sha/same-ha-runtime-state? state expected :ha-renew-loop-running?)
+                   (some? (:db-identity lease))
+                   (= (:ha-db-identity state) (:db-identity lease))
+                   (= (:ha-node-id state) (:leader-node-id lease))
+                   (integer? (:term lease))
+                   (= (:ha-leader-term expected) (:ha-leader-term state)
+                      (:ha-authority-term state) (:term lease))
+                   (integer? confirmed)
+                   (<= local (long confirmed)))
+      (raise "HA read includes data without authority confirmation"
+             {:error :ha/read-rejected :reason :unconfirmed-read
+              :retryable? true :db-name db-name
+              :ha-local-payload-lsn local :ha-confirmed-lsn confirmed
+              :ha-retry-endpoints (ha-read-retry-endpoints state)}))))
+
+(defn- with-ha-read-floor
+  [deps server db-name writing? message store f]
+  (let [expected (ensure-ha-read-floor! deps server db-name writing? message store)]
+    (if (and expected (cmd/read-only? (:type message)))
+      ;; Prepared reads can access storage during encoding. Check each finished
+      ;; frame before sending any bytes, including streamed result batches.
+      (binding [connection/*before-response-send*
+                #(check-ha-read-publication! deps server db-name expected store)]
+        (f))
+      (f))))
 
 (defn- kv-store
   [deps server skey db-name writing?]
@@ -606,13 +648,14 @@
    (fn [deps server skey {:keys [args writing?] :as message}]
      (let [db-name (nth args 0)
            store   (dt-store deps server skey db-name writing?)]
-       (ensure-ha-read-floor! deps server db-name writing? message store)
-       (write-result!
-         deps skey
-         (if direct-write?
-           (with-direct-db-transaction-slot
-             deps server db-name writing? #(apply op store (rest args)))
-           (apply op store (rest args))))))))
+       (with-ha-read-floor deps server db-name writing? message store
+         (fn []
+           (write-result!
+             deps skey
+             (if direct-write?
+               (with-direct-db-transaction-slot
+                 deps server db-name writing? #(apply op store (rest args)))
+               (apply op store (rest args))))))))))
 
 (defn- sampling-dt-handler
   [op]
@@ -646,11 +689,8 @@
   (fn [deps server skey {:keys [args writing?] :as message}]
     (let [db-name (nth args 0)
           store   (dt-store deps server skey db-name writing?)]
-      (ensure-ha-read-floor! deps server db-name writing? message store)
-      (write-or-copy-result!
-       deps
-       skey
-       (apply op store (rest args))))))
+      (with-ha-read-floor deps server db-name writing? message store
+        #(write-or-copy-result! deps skey (apply op store (rest args)))))))
 
 (defn- copying-kv-handler
   [op]
@@ -687,12 +727,8 @@
     (let [args    (deserialize-arg args idx)
           db-name (nth args 0)
           store   (dt-store deps server skey db-name writing?)]
-      (ensure-ha-read-floor! deps server db-name writing?
-                             message store)
-      (write-or-copy-result!
-       deps
-       skey
-       (apply op store (rest args))))))
+      (with-ha-read-floor deps server db-name writing? message store
+        #(write-or-copy-result! deps skey (apply op store (rest args)))))))
 
 (defn- deserialized-copying-kv-handler
   [idx op]
@@ -1979,10 +2015,10 @@
   [deps server skey {:keys [args writing?] :as message}]
   (let [db-name  (nth args 0)
         dt-store (dt-store deps server skey db-name writing?)]
-    (ensure-ha-read-floor! deps server db-name writing? message dt-store)
-    (write-result! deps skey
-                   (store-db-info dt-store (i/init-max-eid dt-store)
-                                  (durable-dt-store-max-tx dt-store)))))
+    (with-ha-read-floor deps server db-name writing? message dt-store
+      #(write-result! deps skey
+                      (store-db-info dt-store (i/init-max-eid dt-store)
+                                     (durable-dt-store-max-tx dt-store))))))
 
 (defn tx-data+db-info
   [deps server skey message]
@@ -2476,9 +2512,14 @@
                                :notification-dirty? (volatile! false)}
                         datalog?
                         (merge
-                          (let [wstore (st/transfer store wlmdb)
-                                opts   ((:current-runtime-opts deps)
-                                        ((:db-state deps) server db-name))]
+                          (let [state (db-state deps server db-name)
+                                ;; The writer now owns its base snapshot. Later
+                                ;; reads in this transaction may see its writes.
+                                _ (when (:ha-authority state)
+                                    (check-ha-read-publication!
+                                      deps server db-name state store))
+                                wstore (st/transfer store wlmdb)
+                                opts ((:current-runtime-opts deps) state)]
                             {:wstore wstore
                              :wdt-db ((:new-runtime-db deps) wstore opts)})))
                       runner ((:write-txn-runner deps) server db-name skey
@@ -3082,36 +3123,36 @@
   [deps server skey {:keys [args writing?] :as message}]
   (let [db-name (nth args 0)
         store   (dt-store deps server skey db-name writing?)]
-    (ensure-ha-read-floor! deps server db-name writing? message store)
-    (sapi/q deps server skey message)))
+    (with-ha-read-floor deps server db-name writing? message store
+      #(sapi/q deps server skey message))))
 
 (defn pull
   [deps server skey {:keys [args writing?] :as message}]
   (let [db-name (nth args 0)
         store   (dt-store deps server skey db-name writing?)]
-    (ensure-ha-read-floor! deps server db-name writing? message store)
-    (sapi/pull deps server skey message)))
+    (with-ha-read-floor deps server db-name writing? message store
+      #(sapi/pull deps server skey message))))
 
 (defn pull-many
   [deps server skey {:keys [args writing?] :as message}]
   (let [db-name (nth args 0)
         store   (dt-store deps server skey db-name writing?)]
-    (ensure-ha-read-floor! deps server db-name writing? message store)
-    (sapi/pull-many deps server skey message)))
+    (with-ha-read-floor deps server db-name writing? message store
+      #(sapi/pull-many deps server skey message))))
 
 (defn explain
   [deps server skey {:keys [args writing?] :as message}]
   (let [db-name (nth args 0)
         store   (dt-store deps server skey db-name writing?)]
-    (ensure-ha-read-floor! deps server db-name writing? message store)
-    (sapi/explain deps server skey message)))
+    (with-ha-read-floor deps server db-name writing? message store
+      #(sapi/explain deps server skey message))))
 
 (defn fulltext-datoms
   [deps server skey {:keys [args writing?] :as message}]
   (let [db-name (nth args 0)
         store   (dt-store deps server skey db-name writing?)]
-    (ensure-ha-read-floor! deps server db-name writing? message store)
-    (sapi/fulltext-datoms deps server skey message)))
+    (with-ha-read-floor deps server db-name writing? message store
+      #(sapi/fulltext-datoms deps server skey message))))
 
 (defn new-search-engine
   [deps server ^SelectionKey skey message]

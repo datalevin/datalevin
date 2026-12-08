@@ -29,21 +29,21 @@
   Numeric ids use the in-memory maximum; lookup references and idents read db."
   ^Long [db e]
   (let [eid (cond
-              (integer? e)
-              (when (pos? (long e)) (long e))
+              (instance? Long e) e
 
-              (and (sequential? e)
-                   (= 2 (count e)))
-              (try (txcommon/entid db e) (catch Throwable _ nil))
+              (integer? e) (long e)
 
-              (keyword? e)
+              (or (keyword? e)
+                  (and (sequential? e)
+                       (= 2 (count e))))
               (try (txcommon/entid db e) (catch Throwable _ nil))
 
               :else nil)]
-    (when (and eid
-               (pos? (long eid))
-               (<= (long eid) (long (:max-eid db))))
-      (long eid))))
+    (when eid
+      (let [id (long eid)]
+        (when (and (pos? id) (<= id (long (:max-eid db))))
+          ;; Keep a canonical Long without allocating a second box.
+          (if (instance? Long eid) eid id))))))
 
 (defn- resolve-scalar-update-reference!
   "Reuse an entity resolution within one read-only preparation request."
@@ -140,8 +140,8 @@
               (if (and eid
                        (or (nil? match) (some? expected))
                        (or (nil? value) (some? value')))
-                (do (aset-long required-eid 0 (max (aget required-eid 0)
-                                                   (long eid)))
+                (do (aset required-eid 0 (max (aget required-eid 0)
+                                              (long eid)))
                     (conj! out [eid attr opcode expected value' tx annotations
                                 (if reference? value' raw-value)]))
                 (reduced nil))))
@@ -179,11 +179,12 @@
   (when-not (:auto-entity-time? (:opts ctx))
     (let [infos             (HashMap.)
           resolve-entities? (volatile! false)
+          max-eid           (long (:max-eid db))
           candidates
           (compile/collect-scalar-candidates
             forms map?
             #(when (plan/resolved-positive-ref? %) %)
-            #(<= (long %) (long (:max-eid db)))
+            #(<= (long %) max-eid)
             (fn [candidates seen e attr value _]
               (when-let [^AttrInfo info (compile/scalar-attribute-info
                                           (:schema ctx)

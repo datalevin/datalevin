@@ -265,7 +265,15 @@ or the renew loop stalls too long, the node stops admitting writes and demotes.
 
 Consensus-lease Datalog reads require a fresh cached authority observation,
 local leader ownership, and an unexpired lease. They also enforce any client
-transaction floor. A rejected read includes leader/retry endpoints; a consensus
+transaction floor. Before sending a result, the server checks that the current
+authority lease confirms the latest locally committed payload LSN. A newer
+local commit can therefore cause a read to retry even when its query began
+on a confirmed snapshot. The check uses local LMDB metadata and the cached
+lease. A streamed query repeats the check for each frame and discards a partial
+result on rejection. Explicit Datalog transactions check their base snapshot
+when they acquire the writer, so they can subsequently read their own writes.
+
+A rejected read includes leader/retry endpoints; a consensus
 follower does not serve these reads as if it were the leader. Standalone replicas
 without a consensus authority can serve reads through the normal client APIs.
 

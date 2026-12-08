@@ -2256,16 +2256,16 @@
 (defn- cache-commit-metadata!
   [state txn-id marker-entry payload-lsn metadata-changed?]
   (when-let [^longs cache (:lmdb-commit-metadata state)]
-    (aset-long cache 0 (long txn-id))
-    (aset-long cache 1 (long (or (:revision marker-entry) -1)))
-    (aset-long cache 2 (long payload-lsn)))
+    (aset cache 0 (long txn-id))
+    (aset cache 1 (long (or (:revision marker-entry) -1)))
+    (aset cache 2 (long payload-lsn)))
   (when-let [^longs cache (:lmdb-runtime-floor state)]
     ;; Only the internal marker/payload rows changed recovery metadata. A user
     ;; metadata write (including a deletion) requires a fresh read next time.
     (when (and (not metadata-changed?)
                (= (dec (long txn-id)) (aget cache 0)))
-      (aset-long cache 0 (long txn-id))
-      (aset-long cache 1 (max (aget cache 1) (long payload-lsn))))))
+      (aset cache 0 (long txn-id))
+      (aset cache 1 (max (aget cache 1) (long payload-lsn))))))
 
 (defn ^:redef write-batch-commit-metadata!
   "Stage the WAL record position in an owned collector transaction.
@@ -2323,8 +2323,8 @@
         ;; Only committed metadata may be remembered across an abort.
         (when (and cache
                    (not metadata-changed?))
-          (aset-long cache 0 snapshot-id)
-          (aset-long cache 1 floor-lsn))
+          (aset cache 0 snapshot-id)
+          (aset cache 1 floor-lsn))
         floor-lsn))))
 
 (defn align-runtime-txlog-payload-floor!

@@ -559,9 +559,12 @@
   "Write using an exclusively owned buffer. The caller supplies
   synchronization."
   ([ch bf msg wire-opts] (write-message-owned ch bf msg wire-opts nil))
-  ([^SocketChannel ch ^ByteBuffer bf msg wire-opts timeout-ms]
+  ([ch bf msg wire-opts timeout-ms]
+   (write-message-owned ch bf msg wire-opts timeout-ms nil))
+  ([^SocketChannel ch ^ByteBuffer bf msg wire-opts timeout-ms before-send!]
    (.clear bf)
    (write-message-bf bf msg c/message-format-nippy wire-opts)
+   (when before-send! (before-send!))
    ;; Encoding and custom codecs are synchronous. Their elapsed time consumes
    ;; the budget, and an overrun must never be followed by a socket write.
    (cr/check! :send)
@@ -582,11 +585,13 @@
   ([ch buffer-v msg wire-opts]
    (write-message-growing! ch buffer-v msg wire-opts nil))
   ([ch buffer-v msg wire-opts timeout-ms]
+   (write-message-growing! ch buffer-v msg wire-opts timeout-ms nil))
+  ([ch buffer-v msg wire-opts timeout-ms before-send!]
    (try
      (loop []
        (let [^ByteBuffer buffer @buffer-v]
          (when-not (try
-                     (write-message-owned ch buffer msg wire-opts timeout-ms)
+                     (write-message-owned ch buffer msg wire-opts timeout-ms before-send!)
                      true
                      (catch BufferOverflowException e
                        (when (= Integer/MAX_VALUE (.capacity buffer))

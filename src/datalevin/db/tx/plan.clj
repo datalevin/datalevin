@@ -145,7 +145,7 @@
             slot  (or (.get positions key)
                       (let [slot (.size positions)]
                         (.put positions key slot) slot))]
-        (aset-int slots i (int slot))))
+        (aset slots i (int slot))))
     (ScalarSequence. entries slots (.size positions))))
 
 (deftype BlindEntity [tempid ^FastList attrs])

@@ -233,6 +233,10 @@
           (when-not (identical? thread (Thread/currentThread))
             (.interrupt thread)))))))
 
+(def ^:dynamic *before-response-send*
+  "Optional admission check after encoding a response frame and before sending."
+  nil)
+
 (defn write-message!
   "Send on the connection owner, retaining only bounded idle scratch. Lock the
   stable attachment rather than a buffer that may be replaced during a write."
@@ -243,7 +247,8 @@
         (let [{:keys [write-bf wire-opts]} @state
               buffer-v                     (volatile! write-bf)]
           (try
-            (p/write-message-growing! (.channel key) buffer-v message wire-opts)
+            (p/write-message-growing! (.channel key) buffer-v message wire-opts
+                                      nil *before-response-send*)
             (finally (vswap! state assoc :write-bf @buffer-v))))))))
 
 (defn accept!

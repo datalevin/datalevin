@@ -1690,7 +1690,7 @@
   (let [max-eid (long (:max-eid db))]
     (every? (fn [form]
               (let [e (entity-id form)]
-                (or (not (instance? Long e)) (<= (long e) max-eid))))
+                (or (not (instance? Long e)) (<= (.longValue ^Long e) max-eid))))
             forms)))
 
 (defn- compile-at-checkpoint

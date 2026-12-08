@@ -629,7 +629,7 @@
         updates      (HashSet.)
         corrections? (volatile! false)
         inserts?     (volatile! false)
-        required-eid (volatile! 0)
+        required-eid (long-array 1)
         typed?       (volatile! true)]
     (when (and (not (:auto-entity-time? (:opts ctx)))
                (bindings
@@ -651,7 +651,7 @@
                                        true)
                                      (reduced false)))
                                  true fields)
-                           (vreset! required-eid (max (long @required-eid) e))
+                           (aset required-eid 0 (max (aget required-eid 0) e))
                            true))
                        (when (and
                                (map? (:source op))
@@ -671,7 +671,7 @@
                              (.add entries (MixedInsert. e attrs))
                              (vreset! inserts? true) true))))))))
       (compile/finish-mixed-plan
-        ctx infos updates entries corrections? @inserts? @required-eid
+        ctx infos updates entries corrections? @inserts? (aget required-eid 0)
         @typed?))))
 
 (defn- bind-scalar-program
@@ -696,8 +696,8 @@
                       tx        (when-let [f (:tx op)] (f row))]
                   (when e
                     (if (instance? Long e)
-                      (aset-long required-eid 0
-                                 (max (aget required-eid 0) (long e)))
+                      (aset required-eid 0
+                            (max (aget required-eid 0) (.longValue ^Long e)))
                       (do (vreset! aliases? true) (vreset! resolve? true))))
                   (and e
                        (not (and (map? (:source op))
@@ -856,10 +856,10 @@
     :blind
     (let [e (:db/id row)]
       (cond
-        (and (instance? Long e)
-             (pos? (long e))) :scalar
-        (or (string? e) (and (instance? Long e)
-                             (neg? (long e)))) :blind))))
+        (instance? Long e) (let [id (.longValue ^Long e)]
+                             (cond (pos? id) :scalar
+                                   (neg? id) :blind))
+        (string? e)        :blind))))
 
 (defn- automatic-add? [row]
   (and (identical? clojure.lang.PersistentVector (class row))
@@ -885,7 +885,7 @@
             entity (nth row 1)]
         (when (and (keyword? attr)
                    (instance? Long entity)
-                   (pos? (long entity))
+                   (pos? (.longValue ^Long entity))
                    (or (= 1 (count forms))
                        (let [second-row (nth forms 1)]
                          (and (automatic-add? second-row)
@@ -1033,15 +1033,16 @@
             (when-let [row (bind-scalar-map-row template row-width original)]
               (let [e (entity row)]
                 (when (and (instance? Long e)
-                           (pos? (long e)))
-                  (aset-long eids index (long e))
-                  (let [first-row  (if positions
-                                     (long (.getIfAbsentPut positions (long e)
+                           (pos? (.longValue ^Long e)))
+                  (let [e          (.longValue ^Long e)
+                        _          (aset eids index e)
+                        first-row  (if positions
+                                     (long (.getIfAbsentPut positions e
                                                             (int index)))
                                      index)
                         bound-rows (if (identical? original row) bound-rows
                                        (assoc bound-rows index row))
-                        max-eid    (max max-eid (long e))]
+                        max-eid    (max max-eid e)]
                     (if (= first-row index)
                       (recur (unchecked-inc index) max-eid bound-rows slot-bases
                              next-base)
@@ -1049,8 +1050,8 @@
                             existing    (aget bases first-row)
                             base        (if (zero? existing) (int next-base)
                                           existing)]
-                        (aset-int bases first-row base)
-                        (aset-int bases index base)
+                        (aset bases first-row base)
+                        (aset bases index base)
                         (recur (unchecked-inc index) max-eid bound-rows bases
                                (if (zero? existing) (+ next-base fields)
                                  next-base)))))))))

@@ -446,11 +446,14 @@
     (let [owners (.get seen attr)]
       (cond
         (nil? owners)                  (do (.put seen attr e) true)
-        (instance? LongHashSet owners) (.add ^LongHashSet owners (long e))
-        (== (long owners) (long e))    false
+        (instance? LongHashSet owners) (.add ^LongHashSet owners
+                                             (.longValue ^Long e))
+        (== (.longValue ^Long owners)
+            (.longValue ^Long e))          false
         :else
         (do (.put seen attr (doto (LongHashSet.)
-                              (.add (long owners)) (.add (long e))))
+                              (.add (.longValue ^Long owners))
+                              (.add (.longValue ^Long e))))
             true)))
     (let [^HashSet aliases
           (or (.get seen scalar-aliases-marker)
@@ -623,8 +626,8 @@
                  (reduce (fn [layouts [eid ^HashMap slots]]
                            (let [positions (int-array width)]
                              (dotimes [j width]
-                               (aset-int positions j
-                                         (int (.get slots (aget names j)))))
+                               (aset positions j
+                                     (int (.get slots (aget names j)))))
                              (assoc layouts eid
                                     (ScalarEntityRead. names aids positions))))
                          layouts group))
@@ -640,7 +643,7 @@
   hashed; both compiled operands and legacy mixed preflight use this proof."
   [^HashSet updates e attr]
   (and (instance? Long e)
-       (pos? (long e))
+       (pos? (.longValue ^Long e))
        (keyword? attr)
        (.add updates [e attr])))
 
@@ -681,7 +684,7 @@
                      enabled?
                      (or (not explicit?) (string? tempid)
                          (and (instance? Long tempid)
-                              (neg? (long tempid))))
+                              (neg? (.longValue ^Long tempid))))
                      (> (count entity) (if explicit? 1 0))
                      (reduce-kv insert? true entity)))))
           ::unsupported-mixed-preflight)
@@ -700,7 +703,7 @@
                      (identical? :db/add op)
                      (let [[_ e attr value] entity]
                        (and (instance? Long e)
-                            (pos? (long e))
+                            (pos? (.longValue ^Long e))
                             (keyword? attr)
                             (some? value)
                             (.-update? ^AttrInfo (attribute-info!
@@ -712,7 +715,7 @@
   "Prove an inert supplied transaction or concrete entity ID."
   [e]
   (if (instance? Long e)
-    (pos? (long e))
+    (pos? (.longValue ^Long e))
     (and (contains? inert-id-classes (class e))
          (inert-scalar-value? e)
          (plan/resolved-positive-ref? e))))
@@ -881,7 +884,7 @@
   [value]
   (cond
     (string? value) value
-    (instance? Long value) (when (neg? (long value)) value)
+    (instance? Long value) (when (neg? (.longValue ^Long value)) value)
     (and (contains? inert-id-classes (class value))
          (inert-scalar-value? value))
     (try
@@ -1408,7 +1411,7 @@
     :db.type/tuple (mixed-tuple-ready? info value)
     :db.type/ref
     (or (and (instance? Long value)
-             (not (neg? (long value))))
+             (not (neg? (.longValue ^Long value))))
         (when-let [key (literal-tempid-key value)] (.contains tempids key))
         (and (ordinary-nonnegative-id? value)
              (do (vreset! corrections? true) true)))
@@ -1532,7 +1535,7 @@
    (mixed-update-operand ctx infos e attr value false))
   ([ctx ^HashMap infos e attr value allow-extended?]
    (when (and (instance? Long e)
-              (pos? (long e))
+              (pos? (.longValue ^Long e))
               (keyword? attr)
               (pos? (count (name attr)))
               (some? value)
@@ -1642,14 +1645,15 @@
                    (identical? :db/add (nth form 0)))
               (let [[_ e a v] form]
                 (when (positive-literal-id? e)
-                  (when-let [^AttrInfo info
-                             (append-mixed-update!
-                               ctx infos updates entries (long e)
-                               a v corrections?)]
-                    (recur (unchecked-inc index) inserts?
-                           (max required-eid (long e))
-                           (and typed?
-                                (.-typed? info))))))
+                  (let [e (long e)]
+                    (when-let [^AttrInfo info
+                               (append-mixed-update!
+                                 ctx infos updates entries e
+                                 a v corrections?)]
+                      (recur (unchecked-inc index) inserts?
+                             (max required-eid e)
+                             (and typed?
+                                  (.-typed? info)))))))
               :else nil))
           (finish-mixed-plan
             ctx infos updates entries corrections? inserts?
@@ -1817,7 +1821,7 @@
   opaque sequence/numeric conversion at its established caller checkpoint."
   [ctx source e attr operations]
   (when (and (instance? Long e)
-             (pos? (long e))
+             (pos? (.longValue ^Long e))
              (patch-attribute-info ctx attr operations))
     (plan/patch-plan ctx source e attr operations)))
 
@@ -2484,7 +2488,7 @@
             (when (and e
                        (or (nil? tx) (positive-literal-id? tx)))
               (if (instance? Long e)
-                (aset-long required-eid 0 (max (aget required-eid 0) (long e)))
+                (aset required-eid 0 (max (aget required-eid 0) (.longValue ^Long e)))
                 (vreset! aliases? true))
               (let [fields (:fields op)]
                 (loop [i 0]
@@ -2683,8 +2687,9 @@
               (when (match-row? row)
                 (let [e (nth row 1)]
                   (when (and (instance? Long e)
-                             (pos? (long e)))
-                    (let [raw   (nth row 3)
+                             (pos? (.longValue ^Long e)))
+                    (let [e     (.longValue ^Long e)
+                          raw   (nth row 3)
                           value (prepared-scalar-value ctx info raw)]
                       (when-not (identical? operand-decline value)
                         (recur (unchecked-inc index)
@@ -2692,9 +2697,8 @@
                                    (assoc bound index (assoc row 3 value)))
                                (or dependent?
                                    (and seen
-                                        (not (.add ^LongHashSet seen
-                                                   (long e)))))
-                               (max required-eid (long e)))))))))
+                                        (not (.add ^LongHashSet seen e))))
+                               (max required-eid e))))))))
             (plan/with-scalar-eid-bound
               (if dependent?
                 (plan/->TxPlan
@@ -2816,7 +2820,7 @@
 (defn- upsert-id?
   [v]
   (or (string? v) (and (instance? Long v)
-                       (not (zero? (long v))))))
+                       (not (zero? (.longValue ^Long v))))))
 
 (defn- note-upsert-use!
   [^objects upserts tempid]
