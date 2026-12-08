@@ -39,6 +39,24 @@
   "Private binding result, distinct from every possible user value."
   (Object.))
 
+(defn scalar-update-strategy?
+  [strategy]
+  (case strategy
+    (:scalar :scalar-operations :scalar-aliases :scalar-map) true
+    false))
+
+(defn request-route
+  "Select an executor for the prepared operands. Identity ownership still
+  resolves on the writer and can turn an upsert candidate into an insert."
+  [plan identity-upsert?]
+  (let [strategy (:strategy plan)]
+    (case strategy
+      :blind (if (and identity-upsert? (:identity-upsert-av plan))
+               :identity-upsert
+               :blind-insert)
+      :patch :patch-idoc
+      (if (scalar-update-strategy? strategy) :scalar-update strategy))))
+
 (def ^:private ordinary-unique-types
   #{:db.type/boolean :db.type/instant :db.type/keyword :db.type/long
     :db.type/string :db.type/symbol :db.type/uuid :db.type/ref})

@@ -97,7 +97,9 @@
     (is (= 7 ((:entity layout) (first rows))))
     (is (= :scalar-map-sequence (:strategy bound) (:strategy next-bound)))
     (is (identical? rows (.-rows operands)))
-    (is (= [1 2 1 0 2] (vec (.-first-rows operands))))
+    (is (= [:text :value] (vec (.-attributes operands))))
+    (is (= [1 3 1 0 3] (vec (.-slot-bases operands))))
+    (is (= 4 (.-slot-count operands)))
     (is (= 7 (.-max-eid operands)))
     (is (= 2 (.-max-eid ^ScalarMapRows (:entries next-bound))))
     (is (nil? (execute/execute-scalar-map-report

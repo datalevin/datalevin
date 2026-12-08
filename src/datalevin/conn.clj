@@ -263,27 +263,24 @@
 
 (defn- direct-local-transact!
   "Resolve and commit a general request under the shared native writer."
-  ([conn tx-data tx-meta] (direct-local-transact! conn tx-data tx-meta nil))
-  ([conn tx-data tx-meta request-shape]
-   (direct-local-transact! conn tx-data tx-meta request-shape nil))
-  ([conn tx-data tx-meta request-shape outcome]
-   (locking conn
-     (let [report
-           (with-transaction [tx conn]
-             ;; General resolution reads entity state (including CAS).
-             ;; Acquiring the writer only during commit lets another
-             ;; connection invalidate those reads before they are written.
-             ;; This standalone path already owns a fresh writer DB.
-             (let [db     ^DB @tx
-                   report (db/transact-tx-data
-                            (db/->TxReport db db [] {} tx-meta)
-                            tx-data false (:max-eid db) request-shape outcome)]
-               (reset! tx (db/carry-runtime-opts (:db-after report) db))
-               report))
-           after @conn]
-       (assoc report
-              :db-before (db/transfer-report-db (:db-before report) after)
-              :db-after after)))))
+  [conn tx-data tx-meta request-shape outcome]
+  (locking conn
+    (let [report
+          (with-transaction [tx conn]
+            ;; General resolution reads entity state (including CAS).
+            ;; Acquiring the writer only during commit lets another
+            ;; connection invalidate those reads before they are written.
+            ;; This standalone path already owns a fresh writer DB.
+            (let [db     ^DB @tx
+                  report (db/transact-tx-data
+                           (db/->TxReport db db [] {} tx-meta)
+                           tx-data false (:max-eid db) request-shape outcome)]
+              (reset! tx (db/carry-runtime-opts (:db-after report) db))
+              report))
+          after @conn]
+      (assoc report
+             :db-before (db/transfer-report-db (:db-before report) after)
+             :db-after after))))
 
 (def ^:private direct-local-blind-transact! local/direct-blind-transact!)
 
@@ -309,104 +306,6 @@
         report)
       (when *local-wal-identity-upsert?*
         (try-direct-local-identity-transact! conn prepared tx-meta))))
-
-(declare transact-local-in-native-txn!)
-
-(defn- single-identity-entity?
-  "Check whether one map names an identity attribute and warrants allowing a
-   small unique request into blind preparation."
-  [^DB db tx-data]
-  (let [entities (seq tx-data)
-        entity   (first entities)]
-    (and entities
-         (nil? (next entities))
-         (map? entity)
-         (boolean (some #(db/-is-attr? db % :db.unique/identity)
-                        (keys entity))))))
-
-(defn- maybe-direct-local-blind-transact!
-  [conn tx-data tx-meta kind]
-  (let [database            @conn
-        identity-candidate? (and *local-wal-identity-upsert?*
-                                 (single-identity-entity? database tx-data))]
-    (when-let [prepared (local/prepare-classified-blind-tx
-                          database tx-data identity-candidate? false)]
-      (cond
-        (#{:mixed :ordered} (:strategy prepared))
-        (transact-local-in-native-txn! conn tx-data tx-meta kind prepared)
-
-        (and identity-candidate? (:identity-upsert-av prepared))
-        (try-direct-local-identity-transact! conn prepared tx-meta)
-
-        :else
-        (try-direct-local-blind-transact! conn prepared tx-meta)))))
-
-(defn- maybe-direct-local-scalar-update!
-  [conn tx-data tx-meta]
-  (when-let [prepared (db/prepare-admitted-request ^DB @conn tx-data
-                                                   {:strategy :scalar})]
-    (when-let [report (local/direct-scalar-update!
-                        conn prepared tx-meta tx-data)]
-      (observe-local-wal-tx-path! :scalar-update)
-      report)))
-
-(defn- maybe-direct-local-wal-transact!
-  [conn tx-data tx-meta kind]
-  (case kind
-    (:scalar :scalar-operations :scalar-aliases)
-    (maybe-direct-local-scalar-update! conn tx-data tx-meta)
-    :patch
-    (when *local-wal-patch-idoc?*
-      (when-let [prepared (db/prepare-admitted-request @conn tx-data
-                                                       {:strategy :patch})]
-        (when-let [report (local/direct-patch-idoc-transact!
-                            conn prepared tx-meta)]
-          (observe-local-wal-tx-path! :patch-idoc)
-          report)))
-    :blind
-    (when-let [prepared (local/prepare-classified-blind-tx @conn tx-data true false)]
-      (cond
-        (#{:mixed :ordered} (:strategy prepared))
-        (transact-local-in-native-txn! conn tx-data tx-meta kind prepared)
-
-        (and *local-wal-identity-upsert?* (:identity-upsert-av prepared))
-        (try-direct-local-identity-transact! conn prepared tx-meta)
-
-        :else
-        (try-direct-local-blind-transact! conn prepared tx-meta)))
-    nil))
-
-(defn- prepared-local-wal-transact!
-  [conn tx-data tx-meta request-shape]
-  (let [report (direct-local-transact! conn tx-data tx-meta request-shape)]
-    (observe-local-wal-tx-path! :general)
-    report))
-
-(defn- transact-direct-declined-family!
-  [conn tx-data tx-meta decision wal?]
-  (let [shape (:request-shape decision)]
-    (if (identical? :blind shape)
-      (let [database @conn
-            identity-only? (and (not wal?) *local-wal-identity-upsert?*
-                                (single-identity-entity? database tx-data))
-            prepared (db/finish-blind-admission
-                       database tx-data decision (or wal? identity-only?) false)]
-        (or (case (:strategy prepared)
-              :ordered
-              (if identity-only?
-                (direct-local-transact! conn tx-data tx-meta shape prepared)
-                (transact-local-in-native-txn! conn tx-data tx-meta shape prepared))
-
-              :blind
-              (if (and *local-wal-identity-upsert?* (:identity-upsert-av prepared))
-                (try-direct-local-identity-transact! conn prepared tx-meta)
-                (try-direct-local-blind-transact! conn prepared tx-meta))
-              nil)
-            (let [fallback (if (txcompile/family-decline? prepared) prepared decision)
-                  report (direct-local-transact! conn tx-data tx-meta shape fallback)]
-              (when wal? (observe-local-wal-tx-path! :general))
-              report)))
-      (transact-local-in-native-txn! conn tx-data tx-meta shape decision))))
 
 (defn- standalone-remote-transaction?
   [conn]
@@ -449,13 +348,33 @@
 (def ^:private guarded-local-request? local/guarded-request?)
 
 (defn- transact-local-in-native-txn!
-  ([conn tx-data tx-meta kind outcome]
-   (transact-local-in-native-txn!
-     conn tx-data tx-meta kind outcome
-     (when-not (identical? :general kind) kind)))
-  ([conn tx-data tx-meta kind outcome request-shape]
-   (local/transact-in-native-txn!
-     conn tx-data tx-meta kind outcome request-shape #'transact-local-in-write-txn!)))
+  [conn tx-data tx-meta kind outcome request-shape]
+  (local/transact-in-native-txn!
+    conn tx-data tx-meta kind outcome request-shape #'transact-local-in-write-txn!))
+
+(defn- execute-standalone-request!
+  [conn tx-data tx-meta kind wal?
+   {:keys [route plan request-shape fallback fallback-plan]}]
+  (or (case route
+        :blind-insert (try-direct-local-blind-transact! conn plan tx-meta)
+        :identity-upsert (try-direct-local-identity-transact! conn plan tx-meta)
+        :scalar-update
+        (when-let [report (local/direct-scalar-update! conn plan tx-meta tx-data)]
+          (observe-local-wal-tx-path! :scalar-update)
+          report)
+        :patch-idoc
+        (when-let [report (local/direct-patch-idoc-transact! conn plan tx-meta)]
+          (observe-local-wal-tx-path! :patch-idoc)
+          report)
+        nil)
+      (case fallback
+        :native (transact-local-in-native-txn!
+                  conn tx-data tx-meta kind fallback-plan request-shape)
+        :general
+        (let [report (direct-local-transact!
+                       conn tx-data tx-meta request-shape fallback-plan)]
+          (when wal? (observe-local-wal-tx-path! :general))
+          report))))
 
 (defn- transact-local-in-owned-txn!
   ([conn tx-data tx-meta kind outcome]
@@ -481,77 +400,33 @@
                              (txcompile/stable-request-shape tx-data)))
          kind          (when-not outcome (or kind request-shape))
          direct?       (local/direct-transact-eligible? conn)
-         wal?          (and (not direct?) (local/wal-transact-eligible? conn))
-         outcome       (if (or direct? wal?)
-                         (db/finish-scalar-admission @conn tx-data outcome :direct)
-                         outcome)]
-     (cond
-       (and (or direct? wal?) (txcompile/family-decline? outcome))
-       (transact-direct-declined-family! conn tx-data tx-meta outcome wal?)
-
-       (and (or direct? wal?)
-            (identical? :scalar-decline (:outcome outcome)))
-       (let [report (direct-local-transact! conn tx-data tx-meta request-shape outcome)]
-         (when wal? (observe-local-wal-tx-path! :general))
-         report)
-
-       (and outcome (or direct? wal?))
-       ;; Keep the existing blind commit policies. A stale plan or a declined
-       ;; owner/uniqueness proof retries through the authoritative writer hook.
-       (or (when (#{:scalar :scalar-operations :scalar-aliases :scalar-map}
-                   (:strategy outcome))
-             (when-let [report (local/direct-scalar-update!
-                                 conn outcome tx-meta tx-data)]
-               (observe-local-wal-tx-path! :scalar-update)
-               report))
-           (when (identical? :blind (:strategy outcome))
-             (if (and *local-wal-identity-upsert?*
-                      (:identity-upsert-av outcome))
-               (try-direct-local-identity-transact! conn outcome tx-meta)
-               (try-direct-local-blind-transact! conn outcome tx-meta)))
-           (transact-local-in-native-txn!
-             conn tx-data tx-meta kind outcome request-shape))
-
-       direct?
-       (let [kind (or kind request-shape)]
-         (or (case kind
-               :blind (maybe-direct-local-blind-transact! conn tx-data tx-meta kind)
-               (:scalar :scalar-operations :scalar-aliases)
-               (maybe-direct-local-scalar-update! conn tx-data tx-meta)
-               (:mixed :explicit-additions)
-               (transact-local-in-native-txn!
-                 conn tx-data tx-meta kind nil request-shape)
-               nil)
-             (direct-local-transact! conn tx-data tx-meta request-shape)))
-       :else
-       (if wal?
-         (let [kind (or kind request-shape)]
-           (or (maybe-direct-local-wal-transact! conn tx-data tx-meta kind)
-               (when (#{:mixed :explicit-additions} kind)
-                 (transact-local-in-native-txn!
-                   conn tx-data tx-meta kind nil request-shape))
-               (prepared-local-wal-transact!
-                 conn tx-data tx-meta request-shape)))
-         (let [store (.-store ^DB @conn)]
-           (if (and (instance? Store store)
-                    (l/writing? (.-lmdb ^Store store))
-                    (Thread/holdsLock (l/write-txn (.-lmdb ^Store store)))
-                    ;; Keep the nested watchdog when a global timeout is enabled.
-                    ;; An explicit outer timeout is still enforced by its owner.
-                    (nil? (l/explicit-transaction-timeout)))
-             ;; The owner commits and publishes this request's resulting view.
-             (transact-local-in-owned-txn!
-               conn tx-data tx-meta kind outcome request-shape)
-             (let [report (with-transaction [c conn]
-                            (assert (active-conn-structural? c))
-                            (let [before ^DB @c
-                                  report (if (instance? Store (.-store before))
-                                           (transact-local-in-write-txn!
-                                             before tx-data tx-meta kind outcome request-shape)
-                                           (with before tx-data tx-meta))]
-                              (reset! c (db/carry-runtime-opts (:db-after report) before))
-                              report))]
-               (assoc report :db-after @conn)))))))))
+         wal?          (and (not direct?) (local/wal-transact-eligible? conn))]
+     (if (or direct? wal?)
+       (execute-standalone-request!
+         conn tx-data tx-meta kind wal?
+         (db/prepare-standalone-request @conn tx-data outcome kind request-shape
+                                        wal? *local-wal-identity-upsert?*
+                                        *local-wal-patch-idoc?*))
+       (let [store (.-store ^DB @conn)]
+         (if (and (instance? Store store)
+                  (l/writing? (.-lmdb ^Store store))
+                  (Thread/holdsLock (l/write-txn (.-lmdb ^Store store)))
+                  ;; Keep the nested watchdog when a global timeout is enabled.
+                  ;; An explicit outer timeout is still enforced by its owner.
+                  (nil? (l/explicit-transaction-timeout)))
+           ;; The owner commits and publishes this request's resulting view.
+           (transact-local-in-owned-txn!
+             conn tx-data tx-meta kind outcome request-shape)
+           (let [report (with-transaction [c conn]
+                          (assert (active-conn-structural? c))
+                          (let [before ^DB @c
+                                report (if (instance? Store (.-store before))
+                                         (transact-local-in-write-txn!
+                                           before tx-data tx-meta kind outcome request-shape)
+                                         (with before tx-data tx-meta))]
+                            (reset! c (db/carry-runtime-opts (:db-after report) before))
+                            report))]
+             (assoc report :db-after @conn))))))))
 
 (defn- notify-listeners!
   [conn report]
@@ -657,6 +532,7 @@
         (db/prepare-local-tx-data
           before tx-data tx-meta (System/currentTimeMillis) outcome nil
           {:stage? false :owned-max-eid (:max-eid before)
+           :request-route :scalar-update
            :retain-staging? (some? txcommon/*batch-prepare*)})
         independent?
         (db/request-storage-independent? report)
@@ -738,6 +614,7 @@
              outcome       (if control
                              (db/finish-scalar-admission @conn tx-data outcome :collected)
                              outcome)
+             scalar?       (txcompile/scalar-update-strategy? (:strategy outcome))
              kind
              (when-not (or outcome
                            (and (not owned?)
@@ -745,10 +622,7 @@
                request-shape)]
          ;; Owned scalar requests retain the enclosing writer's staging and
          ;; failure partition rather than entering the standalone scalar runner.
-         (if (and outcome (not owned?)
-                  (nil? (l/explicit-transaction-timeout))
-                  (#{:scalar :scalar-operations :scalar-aliases :scalar-map}
-                    (:strategy outcome)))
+         (if (and scalar? (not owned?) (nil? (l/explicit-transaction-timeout)))
            (transact-compiled-local! conn tx-data tx-meta outcome control)
            (if control
              (let [observe!
@@ -775,8 +649,7 @@
                        (fn [tx]
                          (observe! @tx)
                          ;; Preserve the timed runner's nested transaction rules.
-                         (if (#{:scalar :scalar-operations :scalar-aliases :scalar-map}
-                               (:strategy outcome))
+                         (if scalar?
                            (transact-local-in-owned-txn!
                              tx tx-data tx-meta nil outcome request-shape)
                            (-transact! tx tx-data tx-meta kind outcome request-shape)))

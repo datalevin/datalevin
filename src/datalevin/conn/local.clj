@@ -88,146 +88,6 @@
         ;; structural decision can still be carried into that scope.
         true)))
 
-(defn prepare-classified-blind-tx
-  [db tx-data allow-small-unique? check-unique-avs?]
-  (db/prepare-classified-blind-request db tx-data
-    {:request-shape :blind :allow-small-unique? allow-small-unique?
-     :check-unique-avs? check-unique-avs?}))
-
-(defn direct-blind-transact!
-  [conn prepared tx-meta]
-  (locking conn
-    (let [db    ^DB (deref conn)
-          store ^Store (.-store db)]
-      (try
-        (let [kv             (.-lmdb store)
-              prepared-store (volatile! nil)
-              result
-              (l/with-transaction-kv [kv1 kv]
-                (let [store1 (s/transfer store kv1)
-                      db1    (db/refresh-writer-counters (db/transfer db store1))
-                      fused? (boolean (:fuse-unique-inserts? prepared))]
-                  (when-let [report (db/stamp-direct-blind-insert
-                                      db1 prepared tx-meta fused?)]
-                    (vreset! prepared-store store1)
-                    (binding [s/*enforce-blind-unique-inserts?* fused?
-                              c/*ordered-datom-writes?*         true]
-                      (db/commit-prepared-tx-data!
-                        db1 (:tx-data report) report))
-                    report)))]
-          (when result
-            (let [report    result
-                  new-store ^Store (s/transfer ^Store @prepared-store kv)
-                  new-db    (-> (:db-after report)
-                                (db/transfer new-store)
-                                (db/carry-runtime-opts db)
-                                (db/adopt-current-db!))]
-              (reset! conn new-db)
-              (assoc report :db-after @conn))))
-        (catch clojure.lang.ExceptionInfo e
-          (if (l/blind-unique-collision? e)
-            nil
-            (throw e)))))))
-
-(defn direct-identity-transact!
-  [conn prepared tx-meta]
-  (locking conn
-    (let [db    ^DB @conn
-          store ^Store (.-store db)]
-      (when (db/blind-local-tx-valid? db prepared)
-        (let [kv             (.-lmdb store)
-              prepared-store (volatile! nil)
-              result
-              (l/with-transaction-kv [kv1 kv]
-                (let [store1 (s/transfer store kv1)
-                      db1    (db/refresh-writer-counters
-                               (db/transfer db store1))]
-                  (when-let [[report upsert? :as result]
-                             (or
-                               (db/stamp-blind-local-identity-tx
-                                 db1 prepared tx-meta)
-                               (when-let [report
-                                          (db/stamp-blind-local-upsert-tx
-                                            db1 prepared tx-meta)]
-                                 [report true]))]
-                    (vreset! prepared-store store1)
-                    (binding [s/*enforce-blind-unique-inserts?* false
-                              c/*ordered-datom-writes?*
-                              (not upsert?)]
-                      (db/commit-prepared-tx-data!
-                        db1 (:tx-data report) report))
-                    result)))]
-          (when result
-            (let [[report upsert?] result
-                  new-store        ^Store (s/transfer
-                                            ^Store @prepared-store kv)
-                  new-db           (-> (:db-after report)
-                                       (db/transfer new-store)
-                                       (db/carry-runtime-opts db)
-                                       (db/adopt-current-db!))
-                  report           (assoc report :db-after new-db)]
-              (reset! conn new-db)
-              [report upsert?])))))))
-
-(defn direct-patch-idoc-transact!
-  [conn prepared tx-meta]
-  (locking conn
-    (let [db    ^DB @conn
-          store ^Store (.-store db)]
-      (when (and (identical? (:schema (:ctx prepared)) (i/schema (:store db)))
-                 (identical? (:opts (:ctx prepared)) (i/opts (:store db))))
-        (let [kv             (.-lmdb store)
-              prepared-store (volatile! nil)
-              result
-              (l/with-transaction-kv [kv1 kv]
-                (let [store1 ^Store (s/transfer store kv1)
-                      db1    ^DB    (db/transfer db store1)]
-                  (when-let [report
-                             (db/stamp-prepared-request db1 prepared
-                                                        tx-meta)]
-                    (vreset! prepared-store store1)
-                    (db/commit-prepared-tx-data!
-                      db1 (:tx-data report) report)
-                    report)))]
-          (when result
-            (let [report    result
-                  new-store ^Store (s/transfer
-                                     ^Store @prepared-store kv)
-                  new-db    (-> (:db-after report)
-                                (db/transfer new-store)
-                                (db/carry-runtime-opts db)
-                                (db/adopt-current-db!))
-                  report    (assoc report :db-after new-db)]
-              (reset! conn new-db)
-              report)))))))
-
-(defn direct-scalar-update!
-  "Resolve a scalar plan through the compiler hook and commit in one native writer."
-  [conn prepared tx-meta tx-data]
-  (locking conn
-    (let [db    ^DB (deref conn)
-          store ^Store (.-store db)
-          kv             (.-lmdb store)
-          prepared-store (volatile! nil)
-          result
-          (l/with-transaction-kv [kv1 kv]
-            (let [store1 (s/transfer store kv1)
-                  db1    (db/refresh-writer-counters (db/transfer db store1))]
-              (when-let [report (db/prepare-local-tx-data
-                                  db1 tx-data tx-meta
-                                  (System/currentTimeMillis) prepared)]
-                (vreset! prepared-store store1)
-                (db/commit-prepared-tx-data! db1 (:tx-data report) report)
-                report)))]
-      (when result
-        (let [new-store ^Store (s/transfer ^Store @prepared-store kv)
-              new-db    (-> (:db-after result)
-                            (db/transfer new-store)
-                            (db/carry-runtime-opts db)
-                            (db/adopt-current-db!))]
-          (reset! conn new-db)
-          (assoc result :db-after @conn))))))
-
 (defn commit-writing-report!
   [db report ordered? path independent-scalar? fused? observe!]
   (let [proof       (::txexec/staged-resolver-trace report)
@@ -252,9 +112,7 @@
       (when (txcommon/retain-pending-index? preparation)
         (txcommon/stage-batch-datoms!
           (:db-after report) (:tx-data report) preparation)))
-    (if (and preparation
-             (not fused?)
-             (not s/*enforce-blind-unique-inserts?*)
+    (if (and (= s/*enforce-blind-unique-inserts?* fused?)
              (= c/*ordered-datom-writes?* ordered?))
       (db/commit-prepared-tx-data!
         (:db-after report) (:tx-data report) report independent-scalar?)
@@ -270,10 +128,90 @@
         ;; The eager conditional put also drained preceding frozen writes.
         ;; Subsequent simple requests can read LMDB without rebuilding hashes.
         (txcommon/discard-scalar-pending! preparation)))
-    (observe! path)
+    (when observe! (observe! path))
     (if (identical? (:db-before report) db)
       report
       (assoc report :db-before db))))
+
+(defn- with-direct-writer
+  "Pass write! the published DB, the current writer DB, and a function to
+  commit a stamped report. Publish the resulting report after native commit."
+  [conn admit? write!]
+  (locking conn
+    (let [before ^DB @conn]
+      (when (or (nil? admit?) (admit? before))
+        (let [store  ^Store (.-store before)
+              kv     (.-lmdb store)
+              report
+              (l/with-transaction-kv [writer kv]
+                (let [database (-> before
+                                   (db/transfer (s/transfer store writer))
+                                   db/refresh-writer-counters)
+                      commit!  (fn [report ordered? fused?]
+                                 (commit-writing-report!
+                                   database report ordered? nil false fused? nil))]
+                  (write! before database commit!)))]
+          (when report
+            (let [after (-> (:db-after report)
+                            (db/transfer (s/transfer (:store (:db-after report)) kv))
+                            (db/carry-runtime-opts before)
+                            (db/adopt-current-db!))]
+              (reset! conn after)
+              (assoc report :db-after after))))))))
+
+(defn direct-blind-transact!
+  [conn prepared tx-meta]
+  (let [fused? (boolean (:fuse-unique-inserts? prepared))]
+    (try
+      (with-direct-writer
+        conn nil
+        (fn [_ db commit!]
+          (when-let [report (db/stamp-direct-blind-insert db prepared tx-meta fused?)]
+            (commit! report true fused?))))
+      (catch clojure.lang.ExceptionInfo e
+        (if (l/blind-unique-collision? e)
+          nil
+          (throw e))))))
+
+(defn direct-identity-transact!
+  [conn prepared tx-meta]
+  (let [upsert? (volatile! false)]
+    (when-let [report
+               (with-direct-writer
+                 conn #(db/blind-local-tx-valid? % prepared)
+                 (fn [_ db commit!]
+                   (when-let [[report identity-upsert?]
+                              (or (db/stamp-blind-local-identity-tx db prepared tx-meta)
+                                  (when-let [report (db/stamp-blind-local-upsert-tx
+                                                      db prepared tx-meta)]
+                                    [report true]))]
+                     (vreset! upsert? identity-upsert?)
+                     (commit! report (not identity-upsert?) false))))]
+      [report @upsert?])))
+
+(defn direct-patch-idoc-transact!
+  [conn prepared tx-meta]
+  (with-direct-writer
+    conn (fn [db]
+           (let [store (:store db)
+                 ctx   (:ctx prepared)]
+             (and (identical? (:schema ctx) (i/schema store))
+                  (identical? (:opts ctx) (i/opts store)))))
+    (fn [_ db commit!]
+      (when-let [report (db/stamp-prepared-request db prepared tx-meta)]
+        (commit! report c/*ordered-datom-writes?* s/*enforce-blind-unique-inserts?*)))))
+
+(defn direct-scalar-update!
+  "Resolve a scalar plan through the compiler hook and commit in one native writer."
+  [conn prepared tx-meta tx-data]
+  (with-direct-writer
+    conn nil
+    (fn [_ db commit!]
+      (when-let [report (db/prepare-local-tx-data
+                          db tx-data tx-meta (System/currentTimeMillis) prepared nil
+                          {:stage? false :owned-max-eid (:max-eid db)
+                           :request-route :scalar-update})]
+        (commit! report c/*ordered-datom-writes?* s/*enforce-blind-unique-inserts?*)))))
 
 (defn commit-blind-insert!
   [db prepared tx-meta fuse-unique? observe!]
@@ -295,13 +233,10 @@
           true :blind-insert (false? (:has-many? prepared)) false observe!)))))
 
 (defn- execute-local-request!
-  [^DB db tx-data tx-meta outcome fuse-unique? request-shape
+  [^DB db tx-data tx-meta route outcome fuse-unique? request-shape
    identity-upsert? observe!]
-  (or (when (and outcome (identical? :blind (:strategy outcome))
-                 fuse-unique? (:fuse-unique-inserts? outcome)
-                 (not (and identity-upsert?
-                           (:identity-upsert-av outcome)))
-                 (db/blind-local-tx-valid? db outcome))
+  (or (when (and (identical? :blind-insert route)
+                 fuse-unique? (:fuse-unique-inserts? outcome))
         (commit-blind-insert! db outcome tx-meta true observe!))
       (let [after        (if (or outcome txcommon/*batch-prepare*)
                            db (db/transfer db (.-store db)))
@@ -314,6 +249,7 @@
                             :retain-staging?  (some? txcommon/*batch-prepare*)
                             :owned-max-eid    (:max-eid db)
                             :request-shape    request-shape
+                            :request-route    route
                             :identity-upsert? identity-upsert?})
             route        (db/compiled-request-route report)
             independent? (db/request-storage-independent? report)
@@ -336,24 +272,12 @@
                           (when-not outcome
                             (txcompile/stable-request-shape tx-data)))
         kind          (or kind request-shape)
-        outcome
-        (cond
-          (and (txcompile/family-decline? outcome)
-               (identical? :blind (:request-shape outcome)))
-          (db/finish-blind-admission db tx-data outcome true (not fuse-unique?))
-
-          outcome outcome
-
-          (identical? kind :blind)
-          (prepare-classified-blind-tx db tx-data true (not fuse-unique?))
-
-          :else
-          (db/prepare-writer-request
-            db tx-data request-shape (and patch-idoc? (identical? kind :patch))))
-        outcome (db/finish-scalar-admission db tx-data outcome :owned)]
+        [route outcome] (db/prepare-owned-request
+                          db tx-data outcome kind request-shape fuse-unique?
+                          identity-upsert? patch-idoc?)]
     (db/seed-request-storage-attributes! db outcome)
     (execute-local-request!
-      db tx-data tx-meta outcome fuse-unique? request-shape
+      db tx-data tx-meta route outcome fuse-unique? request-shape
       identity-upsert? observe!)))
 
 (defn transact-in-native-txn!
@@ -361,24 +285,12 @@
   ;; Resolve old values and allocate new IDs after acquiring the writer, just
   ;; as for nested requests. Other forms use the dynamic compiler driver
   ;; inside that transaction, preserving ordered resolution and rollback.
-  (locking conn
-    (let [before ^DB @conn
-          store  ^Store (.-store before)
-          kv (.-lmdb store)
-          report
-          (l/with-transaction-kv [kv1 kv]
-            (let [store1   (s/transfer store kv1)
-                  database (db/refresh-writer-counters
-                             (db/transfer before store1))]
-              (transact-in-writer!
-                database tx-data tx-meta kind outcome request-shape)))
-          after
-          (-> (:db-after report)
-              (db/transfer (s/transfer (:store (:db-after report)) kv))
-              (db/carry-runtime-opts before)
-              (db/adopt-current-db!))]
-      (reset! conn after)
-      (assoc report :db-before before :db-after after))))
+  (with-direct-writer
+    conn nil
+    (fn [before db _]
+      ;; The writer hook handles its own staging and commit.
+      (assoc (transact-in-writer! db tx-data tx-meta kind outcome request-shape)
+             :db-before before))))
 
 (defn transact-in-owned-txn!
   [conn tx-data tx-meta kind outcome request-shape transact-in-writer!]

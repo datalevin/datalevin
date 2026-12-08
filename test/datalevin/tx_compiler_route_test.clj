@@ -7,7 +7,8 @@
             [datalevin.db :as db]
             [datalevin.db.tx.compile :as compile]
             [datalevin.db.tx.execute :as execute]
-            [datalevin.test.core :refer [db-fixture]]))
+            [datalevin.test.core :refer [db-fixture]]
+            [datalevin.util :as u]))
 
 (use-fixtures :each db-fixture)
 
@@ -259,6 +260,29 @@
           (is (= metadata (:tx-meta report)))
           (is (= (inc (:max-tx @tx)) (:max-tx (:db-after report))))
           (is (= {:n 1} (:doc (d/entity @tx 1)))))))))
+
+(deftest direct-patch-refreshes-the-writer-tx-after-a-peer-commit
+  (let [dir  (u/tmp-dir (str "direct-patch-writer-" (random-uuid)))
+        opts {:wal? true :background-sampling? false :snapshot-scheduler? false}]
+    (try
+      (with-open [peer (d/create-conn dir {:doc {:db/valueType :db.type/idoc}
+                                         :value {:db/valueType :db.type/long}}
+                        opts)]
+        (d/transact! peer [{:db/id 1 :doc {:n 1} :value 0}])
+        (with-open [connection (d/create-conn dir nil opts)]
+          (let [peer-tx  (:max-tx (:db-after (d/transact! peer [[:db/add 1 :value 1]])))
+                stale-tx (:max-tx @connection)
+                paths    (atom [])
+                forms    [[:db.fn/patchIdoc 1 :doc [[:set [:n] 2]]]]
+                report   (binding [conn/*local-wal-tx-path-observer* #(swap! paths conj %)]
+                           (#'conn/-transact! connection forms nil))]
+            (is (< stale-tx peer-tx))
+            (is (= [:patch-idoc] @paths))
+            (is (= peer-tx (:max-tx (:db-before report))))
+            (is (= (inc (long peer-tx)) (get (:tempids report) :db/current-tx)))
+            (is (identical? @connection (:db-after report)))
+            (is (= {:n 2} (:doc (d/entity @connection 1)))))))
+      (finally (u/delete-files dir)))))
 
 (deftest normalized-patch-operands-drive-owned-execution
   (with-open [cn (d/create-conn nil {:doc {:db/valueType :db.type/idoc}

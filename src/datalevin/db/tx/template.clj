@@ -871,7 +871,8 @@
 ;; Constructed only for eligible schema fields. The cached descriptors and
 ;; accessors can therefore be used with any invocation matching this shape.
 (defrecord ^:private ScalarMapTemplate
-  [ctx strategy fields entity field-count canonical-step same-keys? read-layout])
+  [ctx strategy fields entity field-count attributes canonical-step same-keys?
+   read-layout])
 
 (defn- prepare-automatic-scalar-map
   [ctx names]
@@ -882,7 +883,8 @@
                       names)
         fields (filterv some? columns)]
     (when (compile/canonical-binding-fields? fields)
-      (let [canonical-step
+      (let [attributes (mapv first fields)
+            canonical-step
             (fn [index attr value]
               (let [index (long index)]
                 (if (and (keyword? attr) (= attr (nth names index))
@@ -892,9 +894,10 @@
                   (unchecked-inc index)
                   (reduced -1))))]
         (->ScalarMapTemplate
-          ctx :scalar-map fields :db/id (count fields) canonical-step
+          ctx :scalar-map fields :db/id (count fields) (object-array attributes)
+          canonical-step
           (automatic-map-key-matcher names)
-          (compile/prepare-scalar-entity-read (:schema ctx) (mapv first fields)))))))
+          (compile/prepare-scalar-entity-read (:schema ctx) attributes))))))
 
 (defn- bind-scalar-map-row
   [^ScalarMapTemplate template ^long width row]
@@ -941,8 +944,8 @@
 (defn- scalar-map-read-ids
   "The storage projection accepts nil at positions with no read. Each repeated
   entity needs its stored values only at its first occurrence."
-  [^longs eids first-rows ^LongIntHashMap positions]
-  (if first-rows
+  [^longs eids slot-bases ^LongIntHashMap positions]
+  (if slot-bases
     (let [ids (object-array (alength eids))]
       (.forEachKeyValue positions
                         (reify LongIntProcedure
@@ -957,36 +960,40 @@
         size       (count rows)
         eids       (long-array size)
         positions  (when (> size 1) (LongIntHashMap. (int size)))
-        width      (inc (long (.-field-count template)))
+        fields     (long (.-field-count template))
+        row-width  (inc fields)
         entity     (.-entity template)]
     ;; Matching rows have the same distinct, nonempty attribute set. Their
     ;; entity IDs alone prove that no entity/attribute pair is repeated.
     (when (pos? size)
-      (loop [index 0 max-eid 0 bound-rows rows first-rows nil]
+      (loop [index 0 max-eid 0 bound-rows rows slot-bases nil next-base 1]
         (if (< index size)
           (let [original (nth rows index)]
-            (when-let [row (bind-scalar-map-row template width original)]
+            (when-let [row (bind-scalar-map-row template row-width original)]
               (let [e (entity row)]
                 (when (and (instance? Long e) (pos? (long e)))
                   (aset-long eids index (long e))
                   (let [first-row (if positions
                                     (long (.getIfAbsentPut positions (long e) (int index)))
-                                    index)]
-                    (recur (unchecked-inc index) (max max-eid (long e))
-                           (if (identical? original row) bound-rows
-                               (assoc bound-rows index row))
-                           (if (= first-row index) first-rows
-                               (let [^ints links (or first-rows (int-array size))
-                                     position (inc (long first-row))]
-                                 (aset-int links first-row position)
-                                 (aset-int links index position)
-                                 links))))))))
+                                    index)
+                        bound-rows (if (identical? original row) bound-rows
+                                       (assoc bound-rows index row))
+                        max-eid    (max max-eid (long e))]
+                    (if (= first-row index)
+                      (recur (unchecked-inc index) max-eid bound-rows slot-bases next-base)
+                      (let [^ints bases (or slot-bases (int-array size))
+                            existing    (aget bases first-row)
+                            base        (if (zero? existing) (int next-base) existing)]
+                        (aset-int bases first-row base)
+                        (aset-int bases index base)
+                        (recur (unchecked-inc index) max-eid bound-rows bases
+                               (if (zero? existing) (+ next-base fields) next-base)))))))))
           (let [layout (.-read-layout template)]
             (plan/->TxPlan
-              (.-ctx template) (if first-rows :scalar-map-sequence :scalar-map)
-              (ScalarMapRows. bound-rows eids max-eid layout
-                              (when layout (scalar-map-read-ids eids first-rows positions))
-                              first-rows)
+              (.-ctx template) (if slot-bases :scalar-map-sequence :scalar-map)
+              (ScalarMapRows. bound-rows eids max-eid (.-attributes template) layout
+                              (when layout (scalar-map-read-ids eids slot-bases positions))
+                              slot-bases (dec next-base))
               nil)))))))
 
 (defn- bind-automatic-template

@@ -1831,6 +1831,90 @@
           (prepare-admitted-request
             db forms (assoc options :strategy :blind))))))
 
+(defn- single-identity-entity?
+  [db forms]
+  (let [entities (seq forms)
+        entity   (first entities)]
+    (and entities (nil? (next entities)) (map? entity)
+         (some #(-is-attr? db % :db.unique/identity) (keys entity)))))
+
+(defn ^:no-doc prepare-standalone-request
+  "Finish caller admission and select the standalone executor and its writer
+  fallback. A declined fast path retains its original binding checkpoint."
+  [db forms outcome kind request-shape wal? identity-upsert? patch-idoc?]
+  (let [outcome          (finish-scalar-admission db forms outcome :direct)
+        declined?        (txcompile/family-decline? outcome)
+        request-shape    (if declined? (:request-shape outcome) request-shape)
+        kind             (if declined? request-shape (or kind request-shape))
+        bind-blind?      (and (identical? :blind kind) (or declined? (nil? outcome)))
+        single-identity? (and bind-blind? (not wal?) identity-upsert?
+                              (single-identity-entity? db forms))
+        prepared
+        (cond
+          (and bind-blind? declined?)
+          (finish-blind-admission db forms outcome (or wal? single-identity?) false)
+
+          outcome outcome
+
+          bind-blind?
+          (prepare-classified-blind-request
+            db forms {:request-shape :blind :allow-small-unique? (or wal? single-identity?)
+                      :check-unique-avs? false})
+
+          (#{:scalar :scalar-operations :scalar-aliases} kind)
+          (prepare-admitted-request db forms {:strategy :scalar})
+
+          (and wal? patch-idoc? (identical? :patch kind))
+          (prepare-admitted-request db forms {:strategy :patch}))
+        route
+        (txcompile/request-route prepared (and identity-upsert?
+                                                (or outcome wal? single-identity?)))
+        native?
+        (cond
+          declined?
+          (or (not bind-blind?)
+              (and (identical? :ordered route) (not single-identity?)))
+
+          outcome (not (identical? :scalar-decline (:outcome outcome)))
+
+          :else (or (#{:mixed :explicit-additions} kind)
+                    (#{:mixed :ordered} route)))
+        fallback-plan
+        (cond
+          native? prepared
+          (and declined? (or (identical? :ordered route)
+                             (txcompile/family-decline? prepared))) prepared
+          :else outcome)]
+    {:route (case route
+              (:blind-insert :identity-upsert :scalar-update) route
+              :patch-idoc (when-not outcome route)
+              nil)
+     :plan prepared
+     :request-shape request-shape
+     :fallback (if native? :native :general)
+     :fallback-plan fallback-plan}))
+
+(defn ^:no-doc prepare-owned-request
+  "Finish admission under the native writer and return the route and operands."
+  [db forms outcome kind request-shape fuse-unique? identity-upsert? patch-idoc?]
+  (let [prepared
+        (cond
+          (and (txcompile/family-decline? outcome)
+               (identical? :blind (:request-shape outcome)))
+          (finish-blind-admission db forms outcome true (not fuse-unique?))
+
+          outcome outcome
+
+          (identical? :blind kind)
+          (prepare-classified-blind-request
+            db forms {:request-shape :blind :check-unique-avs? (not fuse-unique?)})
+
+          :else
+          (prepare-writer-request db forms request-shape
+                                  (and patch-idoc? (identical? :patch kind))))
+        prepared (finish-scalar-admission db forms prepared :owned)]
+    [(txcompile/request-route prepared identity-upsert?) prepared]))
+
 (def ^:private fresh-request-keys
   #{:db-before :db-after :tx-data :tempids :tx-meta ::txexec/max-eid-before})
 
@@ -1898,7 +1982,7 @@
 
 (defn- execute-request-plan
   "Share execution after the entry adapter has checked plan provenance."
-  [initial plan {:keys [owned-max-eid identity-upsert? tx-time]
+  [initial plan {:keys [owned-max-eid identity-upsert? tx-time request-route]
                  :or   {identity-upsert? true}}]
   (if (identical? :dynamic (:strategy plan))
     (let [report (txdynamic/execute-dynamic-region
@@ -1906,17 +1990,18 @@
       (when-let [observe *tx-compiler-observer*]
         (observe :execute-dynamic plan))
       (assoc report ::compiled-route :compiled-dynamic))
-    (let [db      (:db-after initial)
-          before  (max (long (:max-eid db))
-                       (long (or owned-max-eid
-                                 (::txexec/max-eid-before initial)
-                                 (i/init-max-eid (:store db)))))
-          db      (assoc db :max-eid before)
-          initial (assoc initial :db-after db)
-          tx-id   (inc (long (:max-tx db)))
-          strategy (:strategy plan)]
-      (case strategy
-        (:scalar :scalar-operations :scalar-aliases :scalar-map)
+    (let [db       (:db-after initial)
+          before   (max (long (:max-eid db))
+                        (long (or owned-max-eid
+                                  (::txexec/max-eid-before initial)
+                                  (i/init-max-eid (:store db)))))
+          db       (assoc db :max-eid before)
+          initial  (assoc initial :db-after db)
+          tx-id    (inc (long (:max-tx db)))
+          strategy (:strategy plan)
+          route    (or request-route (txcompile/request-route plan identity-upsert?))]
+      (case route
+        :scalar-update
         (when-let [report
                    (if (identical? :scalar-map strategy)
                      (txexec/execute-scalar-map-report
@@ -1969,9 +2054,9 @@
                 (compiled-report
                   report :compiled-ordered false (:ctx plan))))))
 
-        :blind
+        (:blind-insert :identity-upsert)
         (when-let [[report upsert?]
-                   (if (and identity-upsert? (:identity-upsert-av plan))
+                   (if (identical? :identity-upsert route)
                      (stamp-blind-local-identity-tx db plan (:tx-meta initial))
                      (stamp-blind-batch db plan (:tx-meta initial) identity-upsert?))]
           (compiled-report
@@ -1992,7 +2077,7 @@
             (observe :execute-ordered-program plan))
           (compiled-report initial report :compiled-ordered false (:ctx plan)))
 
-        :patch
+        :patch-idoc
         (when-let [report (txexec/execute-patch-region initial plan)]
           (when-let [observe *tx-compiler-observer*]
             (observe :execute-patch plan))
@@ -2076,7 +2161,10 @@
                 selected))))
         prepared
         (when (instance? TxPlan selected)
-          (let [options (assoc options :tx-time tx-time)]
+          (let [options (cond-> (assoc options :tx-time tx-time)
+                          (and (:request-route options)
+                               (not (identical? selected outcome)))
+                          (dissoc :request-route))]
             (if (::bound-operands? selected)
               (execute-bound-request initial selected options)
               (execute-compiled-request initial selected options))))

@@ -23,6 +23,21 @@
       (is (not= (i/dir (:store @reader)) (i/dir (:store @writer))))
       (f reader writer))))
 
+(deftest limited-index-reads-on-a-remote-store
+  (with-connections
+    (fn [reader writer]
+      (d/transact! writer [{:db/id 10 :name "A"} {:db/id 100 :name "A"}
+                           {:db/id 500 :name "A"} {:db/id 800 :name "B"}])
+      ;; A separate reader has no pending datoms to satisfy the limit locally.
+      (let [db @reader]
+        (doseq [[op read expected]
+                [[:datoms #(d/datoms db :ave :name nil nil %) [10 100 500 800]]
+                 [:seek #(d/seek-datoms db :eav 50 nil nil %) [100 500 800]]
+                 [:rseek #(d/rseek-datoms db :eav 501 nil nil %) [500 100 10]]]
+                limit [2 1 0 10]]
+          (testing (str op " with limit " limit)
+            (is (= (vec (take limit expected)) (mapv :e (read limit))))))))))
+
 (def ^:private index-reads
   [[:eav-all #(d/datoms % :eav) ["old"] ["new"]]
    [:eav-entity #(d/datoms % :eav 1) ["old"] ["new"]]

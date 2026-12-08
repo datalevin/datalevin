@@ -9,8 +9,9 @@
 - [HA] some robustness issues due to power loss or shutdown.
 
 ### Improved
-- [Planner] Jeffrey smoothing for samples and guard sampled fanout reuse by
-  provenance, improving query robustness.
+- [Storage] gated DLMDB commit that enables more work hiding, raising
+  single writer single row throughput by more than 30% in WAL mode.
+- [Planner] Jeffrey smoothing for samples, improving query robustness.
 - [Planner] earlier stopping for base and fanout sampling.
 - [Planner] provenance key to fanout ratio cache.
 - [Planner] add count plans for counting queries.
@@ -29,6 +30,9 @@
 - [Bench] TPC-C and TPC-H benchmarks.
 
 ### Fixed
+- [Client] Forward the limit for remote `datoms`, `seek-datoms`, and
+  `rseek-datoms` calls. A 1.2.11 client can use these reads against a
+  1.2.10 server.
 - [Datalog] a concurrent scan sorting race.
 - [dtlv] interpreter handling of quoted form
   [#395](https://github.com/datalevin/datalevin/issues/395).

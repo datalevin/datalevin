@@ -31,7 +31,7 @@
    [org.eclipse.collections.impl.list.mutable FastList]
    [org.eclipse.collections.impl.map.mutable.primitive LongObjectHashMap]
    [org.eclipse.collections.impl.set.sorted.mutable TreeSortedSet]
-   [java.util Arrays HashMap HashSet List]))
+   [java.util Arrays HashSet List]))
 
 (defn- select-scalar-rows
   [store ids ^ScalarEntityRead layout]
@@ -155,60 +155,98 @@
               (aset out i (projected-value row (nth entry attr-offset)))))))
       out)))
 
-(defn- scalar-update-datoms
-  [db entries tx-id entry-offset]
-  (let [entry-offset (long entry-offset)
-        n            (count entries)
-        attr-offset  (inc entry-offset)
-        value-offset (+ 2 entry-offset)]
-    (if (= n 1)
-      (let [entry     (nth entries 0)
-            e         (nth entry entry-offset)
-            attr      (nth entry attr-offset)
-            value     (nth entry value-offset)
-            old-value (txcommon/preparation-first-v db e attr)]
-        (txcommon/emit-transition conj [] e attr old-value value tx-id))
-      (let [preparation txcommon/*batch-prepare*
-            read-old    (txcommon/scalar-value-reader db preparation)]
-        (if-let [^objects buffer
-                 (when (and (<= n 16)
-                            (instance? datalevin.db.tx.common.ScalarDatomBuffer
-                                       preparation))
-                   (txcommon/acquire-scalar-datom-buffer! preparation (* 2 n)))]
-          (try
-            (let [append (fn [out datom]
-                           (let [out (long out)]
-                             (aset buffer out datom)
-                             (unchecked-inc out)))]
-              (loop [i 0 out 0]
-                (if (< i n)
-                  (let [entry     (nth entries i)
-                        e         (nth entry entry-offset)
-                        attr      (nth entry attr-offset)
-                        value     (nth entry value-offset)
-                        old-value (read-old db e attr)]
-                    (recur (unchecked-inc i)
-                           (long (txcommon/emit-transition
-                                   append out e attr old-value value tx-id))))
-                  ;; The final tail is owned by this request. Never publish the
-                  ;; scratch array: later stamps reuse it, including after abort.
-                  (if (zero? out) []
-                      (LazilyPersistentVector/createOwning
-                        (Arrays/copyOf buffer (int out)))))))
-            (finally
-              (Arrays/fill buffer (int 0) (int (* 2 n)) nil)
-              (txcommon/release-scalar-datom-buffer! preparation buffer)))
-          (loop [i 0 out (transient [])]
-            (if (< i n)
-              (let [entry     (nth entries i)
-                    e         (nth entry entry-offset)
-                    attr      (nth entry attr-offset)
-                    value     (nth entry value-offset)
-                    old-value (read-old db e attr)]
-                (recur (unchecked-inc i)
-                       (txcommon/emit-transition
-                         conj! out e attr old-value value tx-id)))
-              (persistent! out))))))))
+(def ^:private unread-scalar-slot (Object.))
+
+(defn- scalar-slots
+  ^objects [size]
+  (let [slots (object-array (int size))]
+    (Arrays/fill slots unread-scalar-slot)
+    slots))
+
+(defmacro ^:private scalar-loop
+  "Inline the step in the loop so the operand and output layouts need no
+  per-row callback. A scratch cursor is primitive; vector state is not."
+  [[index start out initial] size & step]
+  `(loop [~index ~start ~out ~initial]
+     (if (< ~index ~size)
+       (recur (unchecked-inc ~index) (do ~@step))
+       ~out)))
+
+(defmacro ^:private stamp-scalar
+  "Read, emit and optionally forward one scalar transition. The program
+  variant carries Datoms for CAS diagnostics and physical retractions."
+  [append out [e attr value tx-id annotations] read-old
+   {:keys [slots slot forward? instruction] :or {forward? true}}]
+  (let [slot-index (gensym "slot")
+        old        (gensym "old")
+        old-value  (gensym "old-value")
+        add?       (gensym "add?")
+        before     (gensym "before")
+        result     (gensym "result")
+        datom      (with-meta old {:tag 'datalevin.datom.Datom})
+        slots      (when slots (with-meta slots {:tag 'objects}))
+        [opcode match raw-value default-tx] instruction
+        emit       (if annotations
+                     `(txcommon/emit-transition
+                        ~append ~out ~e ~attr ~old-value ~value ~tx-id ~annotations)
+                     `(txcommon/emit-transition
+                        ~append ~out ~e ~attr ~old-value ~value ~tx-id))]
+    `(let [~slot-index ~(when slots `(int ~slot))
+           ~old ~(if slots
+                   `(let [saved# (if ~forward? (aget ~slots ~slot-index) unread-scalar-slot)]
+                      (if (identical? saved# unread-scalar-slot) ~read-old saved#))
+                   read-old)
+           ~old-value ~(if instruction `(idx/datom-prepared-value ~datom) old)
+           ~add? ~(if instruction `(case ~opcode (:add :cas) true false) true)
+           ~before ~(when slots `(when ~forward? (count ~out)))
+           ~result
+           ~(if instruction
+              `(do
+                 (when (identical? :cas ~opcode)
+                   (vld/validate-cas-value
+                     false ~e ~attr ~match ~raw-value (when ~old [~old])))
+                 (if ~add?
+                   ~emit
+                   (if (and ~old
+                            (or (identical? :clear ~opcode)
+                                (nil? ~match)
+                                (zero? (long (d/compare-index-values (.-v ~datom) ~match)))))
+                     (~append ~out (idx/retraction ~e ~attr ~old-value ~default-tx))
+                     ~out)))
+              emit)]
+       ~(when slots
+          `(when ~forward?
+             ;; A redundant add keeps the stored reference, including giants.
+             (aset ~slots ~slot-index
+                   (if (= ~before (count ~result))
+                     ~old
+                     ~(if instruction
+                        `(when ~add? (nth ~result (dec (count ~result))))
+                        value)))))
+       ~result)))
+
+(defmacro ^:private stamp-scalar-entry
+  "Read vector operands with compile-time choices for stamps and forwarding."
+  [append out db entry [entry-offset attr-offset value-offset] tx-id read-old
+   stamps? projection index forwarding]
+  (let [entry-sym   (gensym "entry")
+        e           (gensym "e")
+        attr        (gensym "attr")
+        annotations (gensym "annotations")]
+    `(let [~entry-sym ~entry
+           ~e (nth ~entry-sym ~entry-offset)
+           ~attr (nth ~entry-sym ~attr-offset)
+           value# (nth ~entry-sym ~value-offset)
+           tx# ~(if stamps? `(long (or (nth ~entry-sym (inc ~value-offset) nil) ~tx-id)) tx-id)
+           ~annotations ~(when stamps? `(nth ~entry-sym (+ ~value-offset 2) nil))]
+       (stamp-scalar
+         ~append ~out [~e ~attr value# tx# ~(when stamps? annotations)]
+         ~(if projection
+            `(if-some [v# (when ~projection (aget ~(with-meta projection {:tag 'objects}) ~index))]
+               (when-not (identical? v# projected-absent) v#)
+               (~read-old ~db ~e ~attr))
+            `(~read-old ~db ~e ~attr))
+         ~forwarding))))
 
 (defn scalar-entities-within-bound?
   "Check the current writer's allocation floor before scalar execution."
@@ -242,122 +280,99 @@
    (let [entry-offset (long entry-offset)
          n            (count entries)
          attr-offset  (inc entry-offset)
-         value-offset (+ 2 entry-offset)]
-     (if (and specialize? (nil? layouts))
-       (scalar-update-datoms db entries tx-id entry-offset)
-       (let [^objects old-values (projected-operand-values db entries layouts attr-offset)
-             read-old (if (and (< 1 n) (nil? old-values))
-                        (txcommon/scalar-value-reader db)
+         value-offset (+ 2 entry-offset)
+         specialize?  (and specialize? (nil? layouts))]
+     (if (and specialize? (= n 1))
+       (stamp-scalar-entry conj [] db (nth entries 0)
+         [entry-offset attr-offset value-offset] tx-id
+         txcommon/preparation-first-v false nil nil nil)
+       (let [preparation txcommon/*batch-prepare*
+             ^objects projected (projected-operand-values db entries layouts attr-offset)
+             read-old (if (and (< 1 n) (nil? projected))
+                        (txcommon/scalar-value-reader db preparation)
                         txcommon/preparation-first-v)]
-         (loop [i 0, out (transient [])]
-           (if (< i n)
-             (let [entry       (nth entries i)
-                   e           (nth entry entry-offset)
-                   attr        (nth entry attr-offset)
-                   value       (nth entry value-offset)
-                   ;; Explicit additions select this loop and retain their
-                   ;; supplied transaction ID in the next operand slot.
-                   tx-id       (long (or (nth entry (inc value-offset) nil)
-                                         tx-id))
-                   annotations (nth entry (+ value-offset 2) nil)
-                   old-value   (if-some [v (when old-values (aget old-values i))]
-                                 (when-not (identical? v projected-absent) v)
-                                 (read-old db e attr))]
-               (recur (unchecked-inc i)
-                      (txcommon/emit-transition
-                        conj! out e attr old-value value tx-id annotations)))
-             (persistent! out))))))))
+         (if specialize?
+           (if-let [^objects buffer
+                    (when (and (<= n 16)
+                               (instance? datalevin.db.tx.common.ScalarDatomBuffer preparation))
+                      (txcommon/acquire-scalar-datom-buffer! preparation (* 2 n)))]
+             (try
+               (let [append (fn [out datom]
+                              (let [out (long out)]
+                                (aset buffer out datom)
+                                (unchecked-inc out)))
+                     used   (long
+                              (scalar-loop [i 0 out 0] n
+                                (long (stamp-scalar-entry append out db (nth entries i)
+                                        [entry-offset attr-offset value-offset] tx-id
+                                        read-old false nil nil nil))))]
+                 ;; The batch buffer is borrowed, including on retry or abort.
+                 (if (zero? used) []
+                     (LazilyPersistentVector/createOwning (Arrays/copyOf buffer (int used)))))
+               (finally
+                 (Arrays/fill buffer (int 0) (int (* 2 n)) nil)
+                 (txcommon/release-scalar-datom-buffer! preparation buffer)))
+             (persistent!
+               (scalar-loop [i 0 out (transient [])] n
+                 (stamp-scalar-entry conj! out db (nth entries i)
+                   [entry-offset attr-offset value-offset] tx-id read-old false nil nil nil))))
+           (persistent!
+             (scalar-loop [i 0 out (transient [])] n
+               (stamp-scalar-entry conj! out db (nth entries i)
+                 [entry-offset attr-offset value-offset] tx-id read-old true projected i nil)))))))))
+
+(defn- scalar-report [report db tx-id datoms]
+  (assoc report :db-after (assoc db :max-tx tx-id)
+         :tx-data datoms :tempids {:db/current-tx tx-id}))
+
+(defmacro ^:private slotted-scalar-datoms
+  [db operands tx-id read-old program?]
+  (let [entries (gensym "entries")
+        indices (with-meta (gensym "indices") {:tag 'ints})
+        slots   (gensym "slots")
+        i       (gensym "i")
+        out     (gensym "out")]
+    `(let [operands# ~operands
+           ~entries (.-entries ^ScalarSequence operands#)
+           ~indices (.-slots ^ScalarSequence operands#)
+           ~slots (scalar-slots (.-slot-count ^ScalarSequence operands#))
+           n# (count ~entries)]
+       (persistent!
+         (scalar-loop [~i 0 ~out (transient [])] n#
+           ~(if program?
+              `(let [[e# attr# opcode# match# value# tx# annotations# raw-value#]
+                     (nth ~entries ~i)]
+                 (stamp-scalar conj! ~out [e# attr# value# (long (or tx# ~tx-id)) annotations#]
+                   (~read-old ~db e# attr#)
+                   {:slots ~slots :slot (aget ~indices ~i)
+                    :instruction [opcode# match# raw-value# ~tx-id]}))
+              `(stamp-scalar-entry conj! ~out ~db (nth ~entries ~i)
+                 [0 1 2] ~tx-id ~read-old true nil nil
+                 {:slots ~slots :slot (aget ~indices ~i)})))))))
 
 (defn execute-scalar-sequence
-  "Execute a typed, concrete-EID replacement chain. Slots forward the prepared
-  value between dependent operations; the existing pending view seeds each slot.
-  No callbacks, refs, uniqueness or tuple effects enter this region. Every
-  logical transition is retained, and no shared pending state is mutated here."
+  "Run an add-only sequence, forwarding values without mutating the pending view."
   ([report ^ScalarSequence operands tx-id]
-   (execute-scalar-sequence
-     report operands tx-id
+   (execute-scalar-sequence report operands tx-id
      (if (< 1 (count (.-entries operands)))
        (txcommon/scalar-value-reader (:db-after report))
        txcommon/preparation-first-v)))
   ([report ^ScalarSequence operands tx-id read-old]
-   (let [entries     (.-entries operands)
-         ^ints slots (.-slots operands)
-         values      (object-array (int (.-slot-count operands)))
-         initialized (boolean-array (alength values)) db (:db-after report)]
-     (loop [i 0 out (transient [])]
-       (if (< i (count entries))
-         (let [entry  (nth entries i)
-               e      (nth entry 0)
-               attr   (nth entry 1)
-               value  (nth entry 2)
-               slot   (aget slots i)
-               old    (if (aget initialized slot) (aget values slot)
-                          (read-old db e attr))
-               before (count out)
-               out
-               (txcommon/emit-transition
-                 conj! out e attr old value
-                 (long (or (nth entry 3 nil) tx-id)) (nth entry 4 nil))]
-           ;; Retain physical old-value references on a redundant addition.
-           (aset values slot (if (= before (count out)) old value))
-           (aset-boolean initialized slot true)
-           (recur (unchecked-inc i) out))
-         (assoc report :db-after (assoc db :max-tx tx-id)
-                :tx-data (persistent! out)
-                :tempids {:db/current-tx tx-id}))))))
+   (let [db (:db-after report)]
+     (scalar-report report db tx-id
+       (slotted-scalar-datoms db operands tx-id read-old false)))))
 
 (defn execute-scalar-program
-  "Execute typed add/CAS/retract instructions through owned E/A datom slots.
-  Initial reads honor the writer's pending view. Forwarded datoms preserve CAS
-  diagnostics, giant retraction references and redundant-addition semantics."
+  "Run add, CAS and retract instructions, forwarding Datoms for retractions."
   ([report ^ScalarSequence operands tx-id]
-   (execute-scalar-program
-     report operands tx-id
+   (execute-scalar-program report operands tx-id
      (if (< 1 (count (.-entries operands)))
        (txcommon/scalar-datom-reader (:db-after report))
        txcommon/preparation-first-datom)))
   ([report ^ScalarSequence operands tx-id read-old]
-   (let [entries     (.-entries operands)
-         ^ints slots (.-slots operands)
-         values      (object-array (int (.-slot-count operands)))
-         initialized (boolean-array (alength values))
-         db          (:db-after report)]
-     (loop [i 0 out (transient [])]
-       (if (< i (count entries))
-         (let [[e attr opcode match value tx annotations raw-value]
-               (nth entries i)
-               slot       (aget slots i)
-               ^Datom old (if (aget initialized slot)
-                            (aget values slot)
-                            (read-old db e attr))
-               old-value  (idx/datom-prepared-value old)
-               addition?  (#{:add :cas} opcode)
-
-               _ (when (= :cas opcode)
-                   (vld/validate-cas-value
-                     false e attr match raw-value (when old [old])))
-
-               before   (count out)
-               out
-               (if addition?
-                 (txcommon/emit-transition
-                   conj! out e attr old-value value (long (or tx tx-id))
-                   annotations)
-                 (if (and old
-                          (or (= :clear opcode)
-                              (nil? match)
-                              (zero? (long (d/compare-index-values (.-v old)
-                                                                   match)))))
-                   (conj! out (idx/retraction e attr old-value tx-id)) out))
-               changed? (not= before (count out))]
-           (aset values slot (if changed?
-                               (when addition? (nth out (dec (count out))))
-                               old))
-           (aset-boolean initialized slot true)
-           (recur (unchecked-inc i) out))
-         (assoc report :db-after (assoc db :max-tx tx-id)
-                :tx-data (persistent! out)
-                :tempids {:db/current-tx tx-id}))))))
+   (let [db (:db-after report)]
+     (scalar-report report db tx-id
+       (slotted-scalar-datoms db operands tx-id read-old true)))))
 
 (defn execute-scalar-report
   "Emit already-bound scalar operands into a fresh adapter-owned report.
@@ -367,58 +382,61 @@
    (execute-scalar-report report entries layouts tx-id specialize? 0))
   ([report entries layouts tx-id specialize? entry-offset]
    (when (and (empty? (:tx-data report)) (empty? (:tempids report)))
-     (let [db      (:db-after report)
-           tx-data (execute-scalar-region
-                     db entries layouts tx-id specialize? entry-offset)]
-       (assoc report :db-after (assoc db :max-tx tx-id) :tx-data tx-data
-              :tempids {:db/current-tx tx-id})))))
+     (let [db (:db-after report)]
+       (scalar-report report db tx-id
+         (execute-scalar-region db entries layouts tx-id specialize? entry-offset))))))
+
+(defmacro ^:private scalar-map-datoms
+  [db rows eids attributes size projected read-old tx-id slots bases]
+  (let [row-index (gensym "row-index")
+        column    (gensym "column")
+        base      (gensym "base")]
+    ;; Keep the row and column cursors in one loop. A nested loop used as
+    ;; a recur argument compiles to a fresh closure for each map row.
+    `(let [width# (alength ~attributes)]
+       (loop [~row-index 0 ~column (long width#) row# nil e# 0
+              projected# nil ~base -1 out# (transient [])]
+         (if (== ~column width#)
+           (if (< ~row-index ~size)
+             (recur (unchecked-inc ~row-index) 0
+                    (nth ~rows ~row-index) (aget ~eids ~row-index)
+                    (when ~projected (or (nth ~projected ~row-index) {}))
+                    ~(if bases `(dec (aget ~bases ~row-index)) -1)
+                    out#)
+             (persistent! out#))
+           (let [attr# (aget ~attributes ~column)
+                 value# (.valAt ^clojure.lang.ILookup row# attr#)]
+             (recur ~row-index (unchecked-inc ~column) row# e# projected# ~base
+                    (stamp-scalar conj! out# [e# attr# value# ~tx-id nil]
+                      (if projected# (get projected# attr#) (~read-old ~db e# attr#))
+                      ~(when slots
+                         `{:slots ~slots :slot (+ ~base ~column)
+                           :forward? (>= ~base 0)})))))))))
 
 (defn execute-scalar-map-report
-  "Stamp homogeneous map rows in input order with one shared read layout."
+  "Stamp homogeneous map rows using their field order and shared read layout."
   [report ^ScalarMapRows operands tx-id]
   (let [db (:db-after report)]
     (when (and (empty? (:tx-data report)) (empty? (:tempids report))
                (<= (.-max-eid operands) (long (:max-eid db))))
       (let [rows        (.-rows operands)
             ^longs eids (.-eids operands)
-            layout      (.-read-layout operands)
+            ^objects attributes (.-attributes operands)
             size        (count rows)
-            ^ints first-rows (.-first-rows operands)
-            forwarded   (when first-rows (object-array size))
+            layout      (.-read-layout operands)
             projected   (when layout
                           ((projection-reader db) (.-read-ids operands) layout))
             read-old    (if (and (< 1 size) (nil? projected))
                           (txcommon/scalar-value-reader db)
                           txcommon/preparation-first-v)
-            tx-data
-            (loop [index 0 out (transient [])]
-              (if (< index size)
-                (let [e (aget eids index)
-                      slot (if first-rows (dec (aget first-rows index)) -1)
-                      prior (when (>= slot 0) (aget forwarded slot))
-                      ^HashMap next-values
-                      (or prior (when (= slot index)
-                                  (aset forwarded slot (HashMap.))))
-                      old-values (or prior (when projected (or (nth projected index) {})))]
-                  (recur
-                    (unchecked-inc index)
-                    (reduce-kv
-                      (fn [out attr value]
-                        (if (identical? :db/id attr)
-                          out
-                          (let [old (if old-values (get old-values attr)
-                                        (read-old db e attr))
-                                before (when next-values (count out))
-                                out (txcommon/emit-transition
-                                      conj! out e attr old value tx-id)]
-                            ;; Redundant additions retain a stored giant's reference.
-                            (when next-values
-                              (.put next-values attr (if (= before (count out)) old value)))
-                            out)))
-                      out (nth rows index))))
-                (persistent! out)))]
-        (assoc report :db-after (assoc db :max-tx tx-id) :tx-data tx-data
-               :tempids {:db/current-tx tx-id})))))
+            ^ints bases (.-slot-bases operands)]
+        (scalar-report report db tx-id
+          (if bases
+            (let [slots (scalar-slots (.-slot-count operands))]
+              (scalar-map-datoms db rows eids attributes size projected read-old
+                                 tx-id slots bases))
+            (scalar-map-datoms db rows eids attributes size projected read-old
+                               tx-id nil nil)))))))
 
 (defn execute-blind-inserts
   "Bind normalized new-entity operands and emit datoms without reading raw forms.

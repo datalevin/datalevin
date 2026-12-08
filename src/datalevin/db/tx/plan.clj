@@ -91,10 +91,11 @@
 ;; bound operand vector. Homogeneous row layouts already have row-aligned reads.
 (deftype ScalarEntityRead [^objects names ^longs aids ^ints operand-slots])
 
-;; For a repeated entity, first-rows holds its first row index plus one at
-;; every occurrence. Zero denotes an independent row. Distinct batches omit it.
-(deftype ScalarMapRows [rows ^longs eids ^long max-eid
-                        ^ScalarEntityRead read-layout read-ids ^ints first-rows])
+;; Repeated entities share a contiguous range of slots in field order.
+;; A row carries its slot base plus one, or zero when it is independent.
+(deftype ScalarMapRows [rows ^longs eids ^long max-eid ^objects attributes
+                        ^ScalarEntityRead read-layout read-ids
+                        ^ints slot-bases ^long slot-count])
 
 (deftype ScalarSequence [entries ^ints slots ^long slot-count])
 

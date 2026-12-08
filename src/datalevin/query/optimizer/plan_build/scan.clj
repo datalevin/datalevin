@@ -220,12 +220,12 @@
         n           (.size input)]
     (if (or (nil? target) (<= n (long target)))
       [init (assoc step :sample (-sample step db input))]
-      (let [rows (FastList. input)
-            _    (Collections/shuffle
-                   rows (if-some [seed u/*reservoir-sampling-seed*]
+      (let [rows        (FastList. input)
+            ^Random rng (if-some [seed u/*reservoir-sampling-seed*]
                           (Random. (long seed))
-                          (ThreadLocalRandom/current)))
-            out  (FastList.)]
+                          (ThreadLocalRandom/current))
+            _           (Collections/shuffle rows rng)
+            out         (FastList.)]
         (loop [i 0]
           (if (or (>= i n) (>= (.size out) (long target)))
             [(assoc init :sample (FastList. (.subList rows 0 i)))

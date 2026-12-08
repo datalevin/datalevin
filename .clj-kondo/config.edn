@@ -31,6 +31,7 @@
  {datalevin.parser/deftrecord clojure.core/defrecord
   datalevin.binding.cpp/def-native-env clojure.core/deftype
   datalevin.bits/with-serialized-bf clojure.core/let
+  datalevin.db.tx.execute/scalar-loop clojure.core/let
   datalevin.test-adapter.bits/with-serialized-bf clojure.core/let
   datalevin.util/defrecord-updatable clojure.core/defrecord
   clojure.test.check.clojure-test/defspec clojure.test/deftest}
