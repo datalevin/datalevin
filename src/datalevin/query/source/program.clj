@@ -1,62 +1,84 @@
+;;
+;; Copyright (c) Huahai Yang. All rights reserved.
+;; The use and distribution terms for this software are covered by the
+;; Eclipse Public License 2.0 (https://opensource.org/license/epl-2-0)
+;; which can be found in the file LICENSE at the root of this distribution.
+;; By using this software in any fashion, you are agreeing to be bound by
+;; the terms of this license.
+;; You must not remove this notice, or any other, from this software.
+;;
 (ns ^:no-doc datalevin.query.source.program
-  "Compile captured v2 regions into shared, materialized plan steps. Scoped
+  "Compile captured regions into shared, materialized plan steps. Scoped
   calls execute complete child regions once and join their projected results
   back to the original outer witnesses. No alternate Datalog interpreter."
   (:refer-clojure :exclude [run!])
-  (:require [clojure.set :as set]
-            [datalevin.db :as db]
-            [datalevin.join :as join]
-            [datalevin.parser :as parser]
-            [datalevin.query.access :as query-access]
-            [datalevin.query.access.dependency :as dependency]
-            [datalevin.query.execute :as execute]
-            [datalevin.query.execute.result :as result]
-            [datalevin.query.plan :as plan]
-            [datalevin.query.resolve :as resolve]
-            [datalevin.query.source.access :as access]
-            [datalevin.query.source.arithmetic :as arithmetic]
-            [datalevin.query.source.collection :as collection]
-            [datalevin.query.source.control :as control]
-            [datalevin.query.source.cursor :as cursor]
-            [datalevin.query.source.context :as context]
-            [datalevin.query.source.diagnostics :as diagnostics]
-            [datalevin.query.source.expression :as expression]
-            [datalevin.query.source.extrema :as extrema]
-            [datalevin.query.source.input-program :as input-program]
-            [datalevin.query.source.key-demand :as key-demand]
-            [datalevin.query.source.fragment :as fragment]
-            [datalevin.query.source.grouped :as grouped]
-            [datalevin.query.source.inputs :as inputs]
-            [datalevin.query.source.native :as native]
-            [datalevin.query.source.normalize :as normalize]
-            [datalevin.query.source.native-plan :as native-plan]
-            [datalevin.query.source.native-rules :as native-rules]
-            [datalevin.query.source.planning :as planning]
-            [datalevin.query.source.partial-aggregate :as partial-aggregate]
-            [datalevin.query.source.region :as region]
-            [datalevin.query.source.relational :as relational]
-            [datalevin.query.source.runtime :as rt]
-            [datalevin.query.source.scope :as scope]
-            [datalevin.query.source.session :as session]
-            [datalevin.query.source.semijoin :as semijoin]
-            [datalevin.query.source.site-join :as site-join]
-            [datalevin.query.source.value :as value :refer [fail!]]
-            [datalevin.relation :as relation]
-            [datalevin.spill :as spill]
-            [datalevin.timeout :as timeout])
-  (:import [datalevin.parser Constant DefaultSrc FindColl FindRel FindScalar FindTuple Function Not Pattern Predicate RuleExpr SrcVar Variable]
-           [datalevin.utl QueryKey QueryKey$KeySet]
-           [java.util AbstractList List]
-           [org.eclipse.collections.impl.list.mutable FastList]))
+  (:require
+   [clojure.set :as set]
+   [datalevin.db :as db]
+   [datalevin.join :as join]
+   [datalevin.parser :as parser]
+   [datalevin.query.access :as query-access]
+   [datalevin.query.access.dependency :as dependency]
+   [datalevin.query.execute :as execute]
+   [datalevin.query.execute.result :as result]
+   [datalevin.query.plan :as plan]
+   [datalevin.query.resolve :as resolve]
+   [datalevin.query.source.access :as access]
+   [datalevin.query.source.arithmetic :as arithmetic]
+   [datalevin.query.source.collection :as collection]
+   [datalevin.query.source.control :as control]
+   [datalevin.query.source.cursor :as cursor]
+   [datalevin.query.source.context :as context]
+   [datalevin.query.source.diagnostics :as diagnostics]
+   [datalevin.query.source.expression :as expression]
+   [datalevin.query.source.extrema :as extrema]
+   [datalevin.query.source.input-program :as input-program]
+   [datalevin.query.source.key-demand :as key-demand]
+   [datalevin.query.source.fragment :as fragment]
+   [datalevin.query.source.grouped :as grouped]
+   [datalevin.query.source.inputs :as inputs]
+   [datalevin.query.source.native :as native]
+   [datalevin.query.source.normalize :as normalize]
+   [datalevin.query.source.native-plan :as native-plan]
+   [datalevin.query.source.native-rules :as native-rules]
+   [datalevin.query.source.planning :as planning]
+   [datalevin.query.source.partial-aggregate :as partial-aggregate]
+   [datalevin.query.source.region :as region]
+   [datalevin.query.source.relational :as relational]
+   [datalevin.query.source.runtime :as rt]
+   [datalevin.query.source.scope :as scope]
+   [datalevin.query.source.session :as session]
+   [datalevin.query.source.semijoin :as semijoin]
+   [datalevin.query.source.site-join :as site-join]
+   [datalevin.query.source.value :as value :refer [fail!]]
+   [datalevin.relation :as relation]
+   [datalevin.spill :as spill]
+   [datalevin.timeout :as timeout])
+  (:import
+   [datalevin.parser Constant DefaultSrc FindColl FindRel FindScalar FindTuple
+    Function Not Pattern Predicate RuleExpr SrcVar Variable]
+   [datalevin.utl QueryKey QueryKey$KeySet]
+   [java.util AbstractList List]
+   [org.eclipse.collections.impl.list.mutable FastList]))
 
 (defn- ensure! [ok] (when-not ok (fail! :query-source/invalid :execution)))
+
 (defn- unsupported! [] (fail! :query-source/unsupported :planning))
-(defn- fail-program! [runtime compilation error]
-  (let [error (rt/redacted-error runtime (or (:phase (ex-data error)) :execution) error)]
-    (control/cancel! (:control runtime) (select-keys (ex-data error) [:error :phase]))
-    (try ((:close compilation))
-         (catch Throwable secondary (.addSuppressed ^Throwable error secondary)))
+
+(defn- fail-program!
+  [runtime compilation error]
+  (let [error (rt/redacted-error
+                runtime (or (:phase (ex-data error))
+                            :execution)
+                error)]
+    (control/cancel!
+      (:control runtime) (select-keys (ex-data error) [:error :phase]))
+    (try
+      ((:close compilation))
+      (catch Throwable secondary
+        (.addSuppressed ^Throwable error secondary)))
     (throw error)))
+
 (defn- columns-map [columns] (into {} (map (juxt :variable identity)) columns))
 (defn- child-id [branch] (if (map? branch) (:region-id branch) branch))
 (defn- canonical [variables check!]

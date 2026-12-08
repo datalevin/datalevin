@@ -57,3 +57,18 @@
   "Materialize the exact record's commit metadata only at an API/native boundary."
   [batch lsn]
   (assoc (record-info batch lsn) :lsn (long lsn) :segment-id (segment-id batch)))
+
+(deftype PendingCommit [record check! drain! ^:unsynchronized-mutable receipt]
+  Runnable
+  (run [_] (set! receipt (check!)))
+  java.lang.AutoCloseable
+  (close [_] (drain!))
+  clojure.lang.IDeref
+  (deref [_] receipt))
+
+(defn marker-info
+  "A staged marker needs the assigned position. Only a completed append has a receipt."
+  [token]
+  (if (instance? PendingCommit token)
+    (.-record ^PendingCommit token)
+    (commit-info token (last-lsn token))))

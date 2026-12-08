@@ -90,9 +90,15 @@ WAL supports three durability profiles in WAL:
 Embedded Datalog writes use the same admission collector as embedded KV writes,
 for both WAL and durable non-WAL stores. Idle writes take the direct fast path;
 under contention, a submitting thread executes the next group. Synchronous
-Datalog writes do not hand off to a separate executor or use a queue cooldown.
+The submitting thread owns the native writer through commit.
 WAL sync policy remains independent of request collection: `:strict` and
 `:extra` wait for their required sync; `:relaxed` retains deferred syncing.
+
+With strict WAL and HA disabled, the embedded Datalog writer can flush its
+dirty pages while the WAL worker syncs the group's record. It stages the commit
+marker once the worker assigns the record's position and checksum. DLMDB
+publishes the new pages to readers only after the worker confirms durability.
+If the worker has already finished, the writer uses the ordinary native commit.
 
 Standalone private-WAL `:strict` and `:relaxed` KV writes and remote KV/Datalog transactions
 also collect requests waiting for the writer. The next submitting thread

@@ -14,10 +14,10 @@
          nrepl/bencode                                 {:mvn/version "1.2.0"}
          org.babashka/sci                              {:mvn/version "0.15.60"}
          org.clojure/tools.cli                         {:mvn/version "1.4.256"}
-         org.clojars.huahaiy/dtlvnative-macosx-arm64   {:mvn/version "1.2.2"}
-         org.clojars.huahaiy/dtlvnative-linux-arm64    {:mvn/version "1.2.2"}
-         org.clojars.huahaiy/dtlvnative-linux-x86_64   {:mvn/version "1.2.2"}
-         org.clojars.huahaiy/dtlvnative-windows-x86_64 {:mvn/version "1.2.2"}
+         org.clojars.huahaiy/dtlvnative-macosx-arm64   {:mvn/version "1.2.4"}
+         org.clojars.huahaiy/dtlvnative-linux-arm64    {:mvn/version "1.2.4"}
+         org.clojars.huahaiy/dtlvnative-linux-x86_64   {:mvn/version "1.2.4"}
+         org.clojars.huahaiy/dtlvnative-windows-x86_64 {:mvn/version "1.2.4"}
          org.eclipse.collections/eclipse-collections   {:mvn/version "13.0.0"}
          org.roaringbitmap/RoaringBitmap               {:mvn/version "1.6.31"}
          org.bouncycastle/bcpkix-jdk18on               {:mvn/version "1.87"}

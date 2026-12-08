@@ -26,7 +26,7 @@
     :ensure-body-ready! :application-error! :before-batch! :before-body!
     :before-append! :finish-preparation! :storage-rows! :storage-tail! :committed!})
 (def ^:private storage-callbacks #{:finish-preparation! :storage-rows! :storage-tail!})
-(def ^:private native-callbacks #{:apply-fn :transact! :write-metadata!})
+(def ^:private native-callbacks #{:apply-fn :transact! :write-metadata! :install-commit-gate!})
 (def ^:private control-callbacks
   #{:check-admission! :throw-if-fatal! :before-append! :before-sync! :mark-fatal! :on-failure!})
 (def ^:private factory-keys

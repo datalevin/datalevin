@@ -313,7 +313,8 @@
                 (not (contains? tuple-source-attrs attr))
                 ;; Exactly aid/type proves that all exclusion flags are absent.
                 ;; Rich schemas retain the same individual eligibility checks.
-                (or (and (= 2 (count props)) (or (some? vt) (contains? props :db/valueType)))
+                (or (and (= 2 (count props))
+                         (or (some? vt) (contains? props :db/valueType)))
                     (and (not (identical? (:db/cardinality props)
                                           :db.cardinality/many))
                          (nil? (:db/unique props))
@@ -481,7 +482,8 @@
 (defn blind-identity-entity-read
   [store-schema ^FastList entities identity-av]
   (when identity-av
-    (when-let [attrs (blind-projection-attrs (.get entities 0) (first identity-av))]
+    (when-let [attrs (blind-projection-attrs
+                       (.get entities 0) (first identity-av))]
       (prepare-scalar-entity-read store-schema attrs))))
 
 (defn scalar-update-entity-reads
@@ -505,7 +507,8 @@
                           attributes)))
                     nil (.entrySet widths))]
          (reduce (fn [i entry]
-                   (when-let [^HashMap slots (get attributes (nth entry entry-offset))]
+                   (when-let [^HashMap slots (get attributes
+                                                  (nth entry entry-offset))]
                      (.put slots (nth entry (inc (long entry-offset))) i))
                    (inc (long i)))
                  0 entries)
@@ -513,18 +516,22 @@
          ;; read is identical. Sort the projection only once per attribute set.
          (reduce-kv
            (fn [layouts names group]
-             (if-let [^ScalarEntityRead layout (prepare-scalar-entity-read store-schema names)]
+             (if-let [^ScalarEntityRead layout (prepare-scalar-entity-read
+                                                 store-schema names)]
                (let [^objects names (.-names layout)
-                     aids (.-aids layout)
-                     width (alength names)]
+                     aids           (.-aids layout)
+                     width          (alength names)]
                  (reduce (fn [layouts [eid ^HashMap slots]]
                            (let [positions (int-array width)]
                              (dotimes [j width]
-                               (aset-int positions j (int (.get slots (aget names j)))))
-                             (assoc layouts eid (ScalarEntityRead. names aids positions))))
+                               (aset-int positions j
+                                         (int (.get slots (aget names j)))))
+                             (assoc layouts eid
+                                    (ScalarEntityRead. names aids positions))))
                          layouts group))
                layouts))
-           nil (group-by (fn [[_ ^HashMap slots]] (.keySet slots)) attributes)))))))
+           nil (group-by (fn [[_ ^HashMap slots]] (.keySet slots))
+                         attributes)))))))
 
 (def ^:private inert-value-classes
   #{String Long Integer Short Byte Double Float Boolean
@@ -971,7 +978,8 @@
                                      (reduced false)))
                                  (do
                                    (when literal-proof
-                                     (vreset! literal-proof blind-attribute-decline))
+                                     (vreset!
+                                       literal-proof blind-attribute-decline))
                                    (reduced false)))))
                            true source))
                   (doto entries (.add (BlindSource. source attrs)))
@@ -1003,7 +1011,8 @@
                   (if (= 1 (.size entities)) (some? identity-av)
                       (every? #(blind-identity-upsert-av schema %)
                               entities)))))]
-     (when-let [distinctness (when-not (.isEmpty entities) (blind-av-distinctness avs true))]
+     (when-let [distinctness (when-not (.isEmpty entities)
+                               (blind-av-distinctness avs true))]
        ;; Each binder transfers its private list here. Only its read-only view
        ;; escapes, and each pair is an immutable vector or MapEntry.
        (let [proven-avs (when (identical? :immutable distinctness)
@@ -1016,12 +1025,15 @@
                         :unique-avs (or proven-avs avs)
                         :independent-identity-upserts? independent-identities?
                         :identity-upsert-av identity-av
-                        :identity-upsert-reads (when independent-identities? (:entity-reads layout))
+                        :identity-upsert-reads (when independent-identities?
+                                                 (:entity-reads layout))
                         :identity-upsert-read
                         (if layout
                           (when identity-av (first (:entity-reads layout)))
-                          (blind-identity-entity-read schema entities identity-av)))
-           proven-avs (assoc ::unique-av-proof (BlindUniqueAVProof. proven-avs))))))))
+                          (blind-identity-entity-read
+                            schema entities identity-av)))
+           proven-avs
+           (assoc ::unique-av-proof (BlindUniqueAVProof. proven-avs))))))))
 
 (defn- accept-bound-blind-value!
   "Prove one corrected value before emission. True emits, ::duplicate skips a
@@ -1170,7 +1182,7 @@
              (nil? (meta forms)) (pos? (count forms)))
     (let [literal-proof (when binding? (volatile! true))]
       (if-let [^BlindTemplate template
-                (compile-blind-template ctx forms {:literal-proof literal-proof})]
+               (compile-blind-template ctx forms {:literal-proof literal-proof})]
         (cond
           (and (not allow-small-unique?)
                (= 1 (count forms))
@@ -1181,7 +1193,8 @@
           template
           :else
           (lower-literal-blind-template template check-unique-avs?))
-        (when (and literal-proof (identical? blind-attribute-decline @literal-proof))
+        (when (and literal-proof
+                   (identical? blind-attribute-decline @literal-proof))
           blind-attribute-decline)))))
 
 (defn- compile-blind-plan
@@ -1198,11 +1211,13 @@
   [ctx forms options]
   (let [candidate (compile-blind-candidate ctx forms options true)]
     (cond
-      (identical? ::small-unique-decline candidate) nil
-      (and candidate (not (identical? blind-attribute-decline candidate))) candidate
+      (identical? ::small-unique-decline candidate)              nil
+      (and candidate
+           (not (identical? blind-attribute-decline candidate))) candidate
       ;; This same captured attempt has already declined the blind rule. Keep
       ;; normal mixed/ordered priority without rebuilding its blind operands.
-      :else (compile-tx ctx forms (assoc options :skip-blind? true)))))
+      :else
+      (compile-tx ctx forms (assoc options :skip-blind? true)))))
 
 (defn compile-blind-region
   "Build new-map operands once, then correct, deduplicate and collect owned AVs.
@@ -1563,9 +1578,10 @@
                 (let [n (count form) annotations (meta form)]
                   (when (and (or (= n 4) (= n 5))
                              (identical? :db/add (nth form 0))
-                             (or (nil? annotations) (application-add-metadata? annotations)))
-                    (let [e (nth form 1)
-                          kind (cond (positive-literal-id? e) 4
+                             (or (nil? annotations)
+                                 (application-add-metadata? annotations)))
+                    (let [e    (nth form 1)
+                          kind (cond (positive-literal-id? e)  4
                                      (literal-scalar-alias? e) 8)]
                       (when kind
                         (cond
@@ -1730,7 +1746,8 @@
 
 (defn- non-ordinary-shape? [shape]
   ;; The scalar-aliases classifier saw a lookup ref or ident entity operand.
-  (or (identical? :dynamic-non-ordinary shape) (identical? :scalar-aliases shape)))
+  (or (identical? :dynamic-non-ordinary shape)
+      (identical? :scalar-aliases shape)))
 
 (defn literal-request-shape
   "Recognize an independent family or declarative program without demanding input."
@@ -1821,29 +1838,37 @@
   (when-let [e (scalar-entity-operand ctx raw-e aliases?)]
     (let [schema (:schema ctx) sources (:db/attrTuples (:rschema ctx))
           infos  (when aliases? (HashMap.))]
-      (if-let [^AttrInfo info (scalar-operand-info schema sources infos attr value
-                                                   allow-references? aliases?)]
+      (if-let [^AttrInfo info (scalar-operand-info
+                                schema sources infos attr value
+                                allow-references? aliases?)]
         (let [vt (.-value-type info) validate? (:validate-data? (:opts ctx))]
           (cond
             (if aliases? (alias-value-unchanged? validate? vt value)
                 (canonical-scalar-value? validate? vt value))
-            (scalar-entry-plan ctx forms e attr value
-                               (and operation? (instance? Long raw-e)) aliases?)
-            (and (not aliases?) (scalar-validation-rejection? validate? vt value))
+            (scalar-entry-plan
+              ctx forms e attr value
+              (and operation? (instance? Long raw-e)) aliases?)
+            (and (not aliases?)
+                 (scalar-validation-rejection? validate? vt value))
             (do
-              (when binding (vreset! binding (singleton-candidates e attr value vt)))
+              (when binding
+                (vreset! binding (singleton-candidates e attr value vt)))
               {:outcome :needs-writer :ctx ctx :input forms})
             :else
-            (if-some [corrected (when (and allow-coercion? (pure-scalar-coercion? vt value))
-                                  (try (prepare/correct-scalar-value validate? vt value)
+            (if-some [corrected (when (and allow-coercion?
+                                           (pure-scalar-coercion? vt value))
+                                  (try (prepare/correct-scalar-value
+                                         validate? vt value)
                                        (catch Exception _ nil)))]
               (scalar-entry-plan ctx forms e attr corrected false aliases?)
               (when (and binding (not aliases?))
                 (vreset! binding (singleton-candidates e attr value vt))
                 nil))))
-        (when-let [^AttrInfo info (runtime-scalar-info schema sources infos attr value
-                                                      aliases? binding)]
-          (vreset! binding (singleton-candidates e attr value (.-value-type info)))
+        (when-let [^AttrInfo info (runtime-scalar-info
+                                    schema sources infos attr value
+                                    aliases? binding)]
+          (vreset!
+            binding (singleton-candidates e attr value (.-value-type info)))
           nil)))))
 
 (defn- correct-scalar-prefix!
@@ -1869,12 +1894,15 @@
 
 (defn- correct-literal-candidates!
   [^FastList candidates validate? binding]
-  (let [end (correct-scalar-prefix!
-              candidates
-              (fn [vt value]
-                (if-some [corrected (try (prepare/correct-scalar-value validate? vt value)
-                                         (catch Exception _ nil))]
-                  corrected operand-decline)))]
+  (let [end
+        (correct-scalar-prefix!
+          candidates
+          (fn [vt value]
+            (if-some [corrected (try
+                                  (prepare/correct-scalar-value
+                                    validate? vt value)
+                                  (catch Exception _ nil))]
+              corrected operand-decline)))]
     (if (= end (.size candidates))
       true
       (when binding
@@ -2033,16 +2061,22 @@
                                 @resolved-entities?
                                 (not (instance? Long e)))
                        (vreset! resolved-entities? false))
-                     (let [pure (scalar-operand-info schema sources infos attr value
-                                                     allow-references? aliases?)]
+                     (let [pure (scalar-operand-info
+                                  schema sources infos attr value
+                                  allow-references? aliases?)]
                        (when-let [^AttrInfo info
-                                  (or pure (runtime-scalar-info schema sources infos
-                                                                attr value aliases? binding))]
-                         (let [vt     (.-value-type info)
-                               ready? (and pure
-                                           (if aliases?
-                                             (alias-value-unchanged? validate? vt value)
-                                             (canonical-scalar-value? validate? vt value)))]
+                                  (or pure
+                                      (runtime-scalar-info
+                                        schema sources infos
+                                        attr value aliases? binding))]
+                         (let [vt (.-value-type info)
+                               ready?
+                               (and
+                                 pure
+                                 (if aliases?
+                                   (alias-value-unchanged? validate? vt value)
+                                   (canonical-scalar-value?
+                                     validate? vt value)))]
                            (when-not ready?
                              (when @canonical? (vreset! canonical? false))
                              (when (and pure (not aliases?)
@@ -2051,7 +2085,9 @@
                                           validate? vt value))
                                (vreset! rejected? true))
                              (when (and @coercible?
-                                        (not (and pure (pure-scalar-coercion? vt value))))
+                                        (not (and pure
+                                                  (pure-scalar-coercion?
+                                                    vt value))))
                                (vreset! coercible? false)))
                            (let [retain? (and @canonical? @raw-operations?)]
                              (when (and retained? (not retain?))
@@ -2060,7 +2096,8 @@
                                  (scalar-distinct-count seen)))
                              (or (append-scalar-candidate!
                                    (when-not retain? candidates)
-                                   seen e attr value (when-not ready? (or vt :data)))
+                                   seen e attr value
+                                   (when-not ready? (or vt :data)))
                                  (when binding
                                    (vreset! binding :duplicate)
                                    nil)))))))))]
@@ -2413,20 +2450,22 @@
         entities  (FastList. (count rows))
         avs       (FastList.)
         fuse?     (volatile! (:fuse? template))]
-    (when (reduce (fn [_ row]
-                    (if (or (nil? match-row?) (match-row? row))
-                      (let [e (when explicit? (entity row))
-                            attrs (when (or (not explicit?)
-                                            (when-let [key (prepared-tempid-key e)]
-                                              (.add tempids key)))
-                                    (bound-blind-attrs ctx row fields avs fuse?))]
-                        (if attrs
-                          (do (.add entities (BlindEntity. e attrs)) true)
-                          (reduced false)))
-                      (reduced false)))
-                  true rows)
-      (finish-blind-plan ctx (:infos template) entities
-                         (when-not (.isEmpty avs) avs) false @fuse? layout))))
+    (when (reduce
+            (fn [_ row]
+              (if (or (nil? match-row?) (match-row? row))
+                (let [e     (when explicit? (entity row))
+                      attrs (when (or (not explicit?)
+                                      (when-let [key (prepared-tempid-key e)]
+                                        (.add tempids key)))
+                              (bound-blind-attrs ctx row fields avs fuse?))]
+                  (if attrs
+                    (do (.add entities (BlindEntity. e attrs)) true)
+                    (reduced false)))
+                (reduced false)))
+            true rows)
+      (finish-blind-plan
+        ctx (:infos template) entities
+        (when-not (.isEmpty avs) avs) false @fuse? layout))))
 
 (defn bind-prepared-blind-rows
   "Fill final blind operands for a compiled flat, typed program. Multiple
@@ -2444,30 +2483,35 @@
         (loop [row-index 0]
           (if (< row-index row-count)
             (let [row (nth rows row-index)]
-              (when
-                  (loop [op-index 0]
-                    (if (< op-index op-count)
-                      (let [operation (nth operations op-index)
-                            explicit? (contains? (:source operation) :db/id)
-                            e         (when explicit? ((:entity operation) row))
-                            key       (when explicit? (prepared-tempid-key e))]
-                        (when-let [attrs (when (or (not explicit?)
-                                                   (and key (.add tempids key)))
-                                           (bound-blind-attrs
-                                             ctx row (:fields operation) avs fuse?))]
-                          (.add entities (BlindEntity. e attrs))
-                          (recur (unchecked-inc op-index))))
-                      true))
+              (when (loop [op-index 0]
+                      (if (< op-index op-count)
+                        (let [operation (nth operations op-index)
+                              explicit? (contains? (:source operation) :db/id)
+                              e         (when explicit?
+                                          ((:entity operation) row))
+                              key       (when explicit?
+                                          (prepared-tempid-key e))]
+                          (when-let [attrs (when (or (not explicit?)
+                                                     (and key
+                                                          (.add tempids key)))
+                                             (bound-blind-attrs
+                                               ctx row (:fields operation)
+                                               avs fuse?))]
+                            (.add entities (BlindEntity. e attrs))
+                            (recur (unchecked-inc op-index))))
+                        true))
                 (recur (unchecked-inc row-index))))
             true))
       (finish-blind-plan
-        ctx (:infos template) entities (when-not (.isEmpty avs) avs) false
-        @fuse? layout))))
+        ctx (:infos template) entities
+        (when-not (.isEmpty avs) avs) false @fuse? layout))))
 
 (defn bind-scalar-operations
   "Reuse immutable operation vectors, replacing only pure corrected operands."
   [ctx forms ^AttrInfo info match-row?]
-  (when (and info (.-update? info) (.-typed? info)
+  (when (and info
+             (.-update? info)
+             (.-typed? info)
              (not (:auto-entity-time? (:opts ctx))))
     (let [forms (snapshot-request forms)
           size  (count forms)
@@ -2479,19 +2523,22 @@
               (when (match-row? row)
                 (let [e (nth row 1)]
                   (when (and (instance? Long e) (pos? (long e)))
-                    (let [raw (nth row 3)
+                    (let [raw   (nth row 3)
                           value (prepared-scalar-value ctx info raw)]
                       (when-not (identical? operand-decline value)
                         (recur (unchecked-inc index)
                                (if (identical? raw value) bound
                                    (assoc bound index (assoc row 3 value)))
                                (or dependent?
-                                   (and seen (not (.add ^LongHashSet seen (long e)))))
+                                   (and seen
+                                        (not (.add ^LongHashSet seen
+                                                   (long e)))))
                                (max required-eid (long e)))))))))
             (plan/with-scalar-eid-bound
               (if dependent?
-                (plan/->TxPlan ctx :scalar-sequence
-                               (plan/scalar-sequence (mapv #(subvec % 1) bound)) nil)
+                (plan/->TxPlan
+                  ctx :scalar-sequence
+                  (plan/scalar-sequence (mapv #(subvec % 1) bound)) nil)
                 (assoc (plan/->TxPlan ctx :scalar-operations bound nil)
                        :single-attribute? true))
               required-eid)))))))
@@ -2610,15 +2657,18 @@
                            (:db/attrTuples (:rschema ctx)) attr)]
       (if-some [eligible? (.-ordered? info)]
         (when eligible? (.-props info))
-        (let [props  (.-props info) vt (.-value-type info)
+        (let [props (.-props info) vt (.-value-type info)
               eligible?
-              (and (not (:db.attr/preds props)) (not (:db/embedding props)) (not (:db/vector props))
+              (and (not (:db.attr/preds props))
+                   (not (:db/embedding props))
+                   (not (:db/vector props))
                    (or (contains? ordinary-scalar-types vt)
                        (#{:db.type/ref :db.type/tuple} vt))
                    ;; Tuple metadata can establish the type of an untyped
                    ;; attribute. An ordinary scalar needs a declared type.
                    (if (ordered-tuple-props? props)
-                     (ordered-tuple-types? (ordered-tuple-types ctx infos props 8))
+                     (ordered-tuple-types?
+                       (ordered-tuple-types ctx infos props 8))
                      (some? vt))
                    (every?
                      (fn [[tuple _]]
@@ -2711,10 +2761,11 @@
       (.add declarations attr)
       (.add declarations value)
       (when (aget upserts upsert-late-slot)
-        (let [^ArrayList candidates (or (aget upserts upsert-candidates-slot)
-                                        (let [candidates (ArrayList.)]
-                                          (aset upserts upsert-candidates-slot candidates)
-                                          candidates))]
+        (let [^ArrayList candidates
+              (or (aget upserts upsert-candidates-slot)
+                  (let [candidates (ArrayList.)]
+                    (aset upserts upsert-candidates-slot candidates)
+                    candidates))]
           (.add candidates [subject attr value]))))
     (decline-late-upserts! upserts)))
 
@@ -2799,9 +2850,11 @@
 
        :else
        (when (and (inert-scalar-value? value) (some? value))
-         (let [upserts (active-upserts upserts)
-               validate? (:validate-data? (:opts ctx))
-               canonical? (canonical-scalar-value? (or (some? upserts) validate?) vt value)]
+         (let [upserts    (active-upserts upserts)
+               validate?  (:validate-data? (:opts ctx))
+               canonical? (canonical-scalar-value? (or (some? upserts)
+                                                       validate?)
+                                                   vt value)]
            (when upserts
              (if canonical?
                (when (identical? :identity kind)
@@ -2836,10 +2889,13 @@
            (let [e (:db/id form)]
              (and (not (keyword? e)) (ordered-entity? ctx infos e))))
        (let [upserts (active-upserts upserts)
+
              _ (when upserts
                  (if (nil? (meta form))
-                   (begin-upsert-form! upserts (:db/id form) (not (contains? form :db/id)))
+                   (begin-upsert-form!
+                     upserts (:db/id form) (not (contains? form :db/id)))
                    (decline-late-upserts! upserts)))
+
              result
              (reduce-kv
                (fn [_ attr value]
@@ -2849,39 +2905,52 @@
                      (let [reverse? (plan/reverse-ref-attr? attr)
                            straight
                            (if reverse?
-                             (some (fn [a]
-                                     (when (and (= (namespace a) (namespace attr))
-                                                (= (name a) (subs (name attr) 1))) a))
-                                   (keys (:schema ctx)))
+                             (some
+                               (fn [a]
+                                 (when (and (= (namespace a) (namespace attr))
+                                            (= (name a) (subs (name attr) 1)))
+                                   a))
+                               (keys (:schema ctx)))
                              attr)
                            props    (ordered-attribute-props ctx infos straight)
                            lookup?  (ordered-lookup? ctx infos value)
-                           multi?   (and (or reverse?
-                                             (identical? :db.cardinality/many
-                                                         (:db/cardinality props)))
-                                         (literal-many-values? value) (not lookup?))
+                           multi?   (and
+                                      (or reverse?
+                                          (identical? :db.cardinality/many
+                                                      (:db/cardinality props)))
+                                      (literal-many-values? value)
+                                      (not lookup?))
                            kind     (when (and props (active-upserts upserts))
-                                      (if flat? (get layout attr)
-                                          (upsert-field-kind ctx attr props reverse?)))
+                                      (if flat?
+                                        (get layout attr)
+                                        (upsert-field-kind
+                                          ctx attr props reverse?)))
                            upserts  (upsert-field-state upserts kind)]
                        (if (and props
                                 (or (not reverse?)
-                                    (identical? :db.type/ref (:db/valueType props)))
+                                    (identical? :db.type/ref
+                                                (:db/valueType props)))
                                 (if multi?
                                   (do
                                     (when upserts
-                                      (if (identical? clojure.lang.PersistentVector (class value))
-                                        (aset ^objects upserts upsert-extended-slot true)
+                                      (if (identical? clojure.lang.PersistentVector
+                                                      (class value))
+                                        (aset ^objects upserts
+                                              upsert-extended-slot true)
                                         (decline-late-upserts! upserts)))
-                                    (every? #(ordered-map-field?
-                                               ctx infos props % depth flat? upserts kind attr)
-                                            value))
+                                    (every?
+                                      #(ordered-map-field?
+                                         ctx infos props % depth flat?
+                                         upserts kind attr)
+                                      value))
                                   (ordered-map-field?
-                                    ctx infos props value depth flat? upserts kind attr)))
+                                    ctx infos props value depth flat? upserts
+                                    kind attr)))
                          true
                          (reduced
                            (when (and retain-decline?
-                                      (nil? (ordinary-map-field-flags (:schema ctx) attr value)))
+                                      (nil? (ordinary-map-field-flags
+                                              (:schema ctx) attr value)))
                              :dynamic-non-ordinary))))
                      (reduced (when retain-decline? :dynamic-non-ordinary)))))
                true form)]
@@ -2891,7 +2960,8 @@
 (defn- ordered-form?
   [ctx infos form upserts]
   (let [form (if (identical? Datom (class form))
-               (do (decline-late-upserts! upserts) (datom-operation-form form))
+               (do (decline-late-upserts! upserts)
+                   (datom-operation-form form))
                form)]
     (when (and (identical? clojure.lang.PersistentVector (class form))
                (or (nil? (meta form))
@@ -2914,34 +2984,37 @@
                             (:schema ctx)))
                (:db/add :db/retract :db.fn/cas :db/cas :db.fn/retractAttribute)
                (when-let [props (ordered-attribute-props ctx infos attr)]
-                 (and (or (not (:db/isComponent props))
-                          (every?
-                            (fn [[a _]]
-                              (or (= "db" (namespace a))
-                                  (ordered-attribute-props ctx infos a)))
-                            (:schema ctx)))
-                      (case op
-                        :db/add
-                        (and (<= 4 n 5)
-                             (let [kind (when (active-upserts upserts)
-                                          (upsert-field-kind ctx attr props false))]
-                               (when (and (ordered-value? ctx infos props value
-                                                          (upsert-field-state upserts kind)
-                                                          kind attr)
-                                          (or (= n 4) (nil? extra)
-                                              (positive-literal-id? extra)))
-                                 (end-upsert-form! upserts)
-                                 true)))
-                        :db/retract
-                        (and (<= 3 n 4)
-                             (or (nil? value)
-                                 (ordered-value? ctx infos props value)))
-                        :db.fn/retractAttribute (= n 3)
-                        (:db.fn/cas :db/cas)
-                        (and (= n 5)
-                             (or (nil? value)
-                                 (ordered-value? ctx infos props value))
-                             (ordered-value? ctx infos props extra)))))
+                 (and
+                   (or (not (:db/isComponent props))
+                       (every?
+                         (fn [[a _]]
+                           (or (= "db" (namespace a))
+                               (ordered-attribute-props ctx infos a)))
+                         (:schema ctx)))
+                   (case op
+                     :db/add
+                     (and
+                       (<= 4 n 5)
+                       (let [kind (when (active-upserts upserts)
+                                    (upsert-field-kind ctx attr props false))]
+                         (when (and (ordered-value?
+                                      ctx infos props value
+                                      (upsert-field-state upserts kind)
+                                      kind attr)
+                                    (or (= n 4) (nil? extra)
+                                        (positive-literal-id? extra)))
+                           (end-upsert-form! upserts)
+                           true)))
+                     :db/retract
+                     (and (<= 3 n 4)
+                          (or (nil? value)
+                              (ordered-value? ctx infos props value)))
+                     :db.fn/retractAttribute (= n 3)
+                     (:db.fn/cas :db/cas)
+                     (and (= n 5)
+                          (or (nil? value)
+                              (ordered-value? ctx infos props value))
+                          (ordered-value? ctx infos props extra)))))
                false))))))
 
 (def ^:private ordered-schema-proof-marker (Object.))
@@ -2991,11 +3064,13 @@
            (case opcode
              :db/add
              (do
-               (when-let [^objects upserts (upsert-field-state upserts upsert-kind)]
+               (when-let [^objects upserts
+                          (upsert-field-state upserts upsert-kind)]
                  (begin-upsert-form! upserts e false)
                  (aset upserts upsert-extended-slot true))
-               (and (ordered-value? ctx infos props value (active-upserts upserts)
-                                    upsert-kind attr)
+               (and (ordered-value?
+                      ctx infos props value (active-upserts upserts)
+                      upsert-kind attr)
                     (or (nil? extra) (positive-literal-id? extra))
                     (do (end-upsert-form! upserts) true)))
              :db/retract
@@ -3015,29 +3090,34 @@
                           (ordered-attribute-props ctx infos %))
                      (keys source)))
     (let [implicit? (not (contains? source :db/id))
-          fields    (when (nil? (meta source))
-                      (into {}
-                            (keep (fn [a]
-                                    (when-not (identical? :db/id a)
-                                      [a (upsert-field-kind
-                                           ctx a (.-props ^AttrInfo (.get ^HashMap infos a))
-                                           false)])))
-                            (keys source)))]
+          fields
+          (when (nil? (meta source))
+            (into {}
+                  (keep
+                    (fn [a]
+                      (when-not (identical? :db/id a)
+                        [a (upsert-field-kind
+                             ctx a (.-props ^AttrInfo (.get ^HashMap infos a))
+                             false)])))
+                  (keys source)))]
       (cond-> {:implicit? implicit?}
         (and fields (every? some? (vals fields)))
         (assoc :upsert-fields fields
-               :upsert-identity? (and (not implicit?) (some #{:identity} (vals fields)))
-               :upsert-many? (boolean
-                               (some (fn [a]
-                                       (= :db.cardinality/many
-                                          (:db/cardinality (get (:schema ctx) a))))
-                                     (keys fields))))))))
+               :upsert-identity?
+               (and (not implicit?) (some #{:identity} (vals fields)))
+               :upsert-many?
+               (boolean
+                 (some (fn [a]
+                         (= :db.cardinality/many
+                            (:db/cardinality (get (:schema ctx) a))))
+                       (keys fields))))))))
 
 (defn prepared-ordered-map-operands?
   "Check flat value containers with the shared ordered map rules. Nested
   entity expansion retains ordinary preprocessing and private-ID assignment."
   [ctx infos entity definition upserts]
-  (check-ordered-map ctx infos entity 0 false true upserts (:upsert-fields definition)))
+  (check-ordered-map
+    ctx infos entity 0 false true upserts (:upsert-fields definition)))
 
 (defn- ordered-independent-prefix
   "Select a bounded, existing-EID scalar prefix. These operands cannot be a
@@ -3048,19 +3128,20 @@
         (into []
               (take-while
                 (fn [form]
-                  (and (identical? clojure.lang.PersistentVector (class form))
-                       (nil? (meta form)) (= 4 (count form))
-                       (identical? :db/add (nth form 0))
-                       (instance? Long (nth form 1)) (pos? (long (nth form 1)))
-                       (when-let [^AttrInfo info
-                                  (literal-scalar-info
-                                    (:schema ctx) (:db/attrTuples (:rschema ctx))
-                                    (nth form 2) (nth form 3) true infos)]
-                         (and (.-typed? info)
-                              (not (identical? :db.type/ref (.-value-type info)))
-                              (canonical-scalar-value?
-                                true (.-value-type info) (nth form 3))
-                              (.add seen [(nth form 1) (nth form 2)]))))))
+                  (and
+                    (identical? clojure.lang.PersistentVector (class form))
+                    (nil? (meta form)) (= 4 (count form))
+                    (identical? :db/add (nth form 0))
+                    (instance? Long (nth form 1)) (pos? (long (nth form 1)))
+                    (when-let [^AttrInfo info
+                               (literal-scalar-info
+                                 (:schema ctx) (:db/attrTuples (:rschema ctx))
+                                 (nth form 2) (nth form 3) true infos)]
+                      (and (.-typed? info)
+                           (not (identical? :db.type/ref (.-value-type info)))
+                           (canonical-scalar-value?
+                             true (.-value-type info) (nth form 3))
+                           (.add seen [(nth form 1) (nth form 2)]))))))
               (take 8 forms))]
     (when (>= (count prefix) 2)
       (when-let [prepared (compile-scalar-plan
@@ -3068,14 +3149,18 @@
         (when (instance? datalevin.db.tx.plan.TxPlan prepared)
           {:prefix-plan prepared :prefix-count (count prefix)})))))
 
-(defn- ordered-form-shape [ctx infos form retain-decline? upserts]
+(defn- ordered-form-shape
+  [ctx infos form retain-decline? upserts]
   (if (plain-map? form)
-    (let [result (check-ordered-map ctx infos form 0 retain-decline? false upserts nil)]
+    (let [result (check-ordered-map
+                   ctx infos form 0 retain-decline? false upserts nil)]
       (cond
-        (true? result) :ordered
+        (true? result)                            :ordered
         (identical? :dynamic-non-ordinary result) result
         (and retain-decline?
-             (or (some? (meta form)) (keyword? (:db/id form)) (vector? (:db/id form))))
+             (or (some? (meta form))
+                 (keyword? (:db/id form))
+                 (vector? (:db/id form))))
         :dynamic-non-ordinary))
     (if (ordered-form? ctx infos form upserts)
       :ordered
@@ -3090,19 +3175,26 @@
   (when (and (identical? clojure.lang.PersistentVector (class forms))
              (nil? (meta forms)) (seq forms)
              (not (:auto-entity-time? (:opts ctx))))
-    (let [infos (or infos (HashMap.))
+    (let [infos   (or infos (HashMap.))
           rschema (:rschema ctx)
-          upserts (when (some #(not= "db" (namespace %)) (:db.unique/identity rschema))
-                    (late-upsert-analysis (seq (:db.type/tuple rschema))))
-          shape (reduce (fn [_ form]
-                          (let [shape (ordered-form-shape ctx infos form dynamic-fallback? upserts)]
-                            (if (identical? :ordered shape) shape (reduced shape))))
-                        :ordered forms)]
+          upserts
+          (when (some #(not= "db" (namespace %)) (:db.unique/identity rschema))
+            (late-upsert-analysis (seq (:db.type/tuple rschema))))
+          shape
+          (reduce
+            (fn [_ form]
+              (let [shape (ordered-form-shape
+                            ctx infos form dynamic-fallback? upserts)]
+                (if (identical? :ordered shape)
+                  shape
+                  (reduced shape))))
+            :ordered forms)]
       (case shape
-        :ordered (merge (plan/->TxPlan ctx :ordered forms nil)
-                        (ordered-independent-prefix ctx infos forms)
-                        (when-let [candidates (finish-late-upserts upserts)]
-                          {:late-upsert-candidates candidates}))
+        :ordered
+        (merge (plan/->TxPlan ctx :ordered forms nil)
+               (ordered-independent-prefix ctx infos forms)
+               (when-let [candidates (finish-late-upserts upserts)]
+                 {:late-upsert-candidates candidates}))
         :dynamic-non-ordinary (compile-program ctx forms shape)
         nil))))
 
@@ -3150,9 +3242,12 @@
                                        (identical? :duplicate @binding))))
           (compile-mixed-region* ctx forms infos))
         (if admission?
-          (let [decline {:outcome :scalar-decline :ctx ctx
-                         :fallback (or scalar (compile-fallback ctx forms original infos
-                                                               true true shape))}]
+          (let [decline {:outcome :scalar-decline
+                         :ctx     ctx
+                         :fallback
+                         (or scalar
+                             (compile-fallback ctx forms original infos
+                                               true true shape))}]
             (if (or (:auto-entity-time? (:opts ctx))
                     (identical? :ineligible @binding)
                     (identical? :duplicate @binding))
@@ -3166,12 +3261,13 @@
   Admission options retain declined families and pending binding work for
   this request and metadata snapshot."
   ([ctx forms] (compile-tx ctx forms {}))
-  ([ctx forms {:keys [literal-shape request-shape capture-decline?] :as options}]
-   (let [original forms
-         forms    (snapshot-request forms)
+  ([ctx forms {:keys [literal-shape request-shape capture-decline?]
+               :as   options}]
+   (let [original         forms
+         forms            (snapshot-request forms)
          capture-decline? (and capture-decline? (identical? original forms))
-         shape    (or literal-shape request-shape
-                      (classify-request forms))
+         shape            (or literal-shape request-shape
+                              (classify-request forms))
          ;; Reuse each multi-form independent rule's existing metadata table if
          ;; selection proceeds to mixed/ordered rules. Singletons keep direct
          ;; attribute binding; each table belongs to this captured context.
@@ -3192,43 +3288,63 @@
              (compile-patch-region
                ctx form (long (nth form 1)) (nth form 2) (nth form 3)))
            (:scalar :scalar-operations :scalar-aliases)
-           (compile-scalar-family ctx forms original shape infos (some? literal-shape)
-                                  (:scalar-admission? options))
+           (compile-scalar-family
+             ctx forms original shape infos (some? literal-shape)
+             (:scalar-admission? options))
            :blind
            (let [candidate (when-not (:skip-blind? options)
-                             (compile-blind-candidate ctx forms options capture-decline?))]
+                             (compile-blind-candidate
+                               ctx forms options capture-decline?))]
              (cond
                (instance? BlindTemplate candidate)
                ;; A complete template excludes tuples and unresolved refs,
                ;; which are the only blind shapes that can use the mixed rule.
-               {:outcome :family-decline :ctx ctx :input forms :request-shape shape
-                :fallback-shape shape :blind-template candidate}
+               {:outcome        :family-decline
+                :ctx            ctx
+                :input          forms
+                :request-shape  shape
+                :fallback-shape shape
+                :blind-template candidate}
 
-               (and candidate (not (identical? blind-attribute-decline candidate))) candidate
+               (and candidate
+                    (not (identical? blind-attribute-decline candidate)))
+               candidate
 
                :else
                (or (when (needs-ordinary-insert-plan? ctx forms)
                      (compile-mixed-region ctx forms))
                    (when (identical? blind-attribute-decline candidate)
-                     {:outcome :family-decline :ctx ctx :input forms :request-shape shape
-                      :fallback-shape shape :blind-attribute-declined? true}))))
+                     {:outcome                   :family-decline
+                      :ctx                       ctx
+                      :input                     forms
+                      :request-shape             shape
+                      :fallback-shape            shape
+                      :blind-attribute-declined? true}))))
            :mixed
            (compile-mixed-region* ctx forms infos)
            nil)
-         fallback-shape (if (identical? :dynamic-non-ordinary selected) selected shape)]
+         fallback-shape (if (identical? :dynamic-non-ordinary selected)
+                          selected
+                          shape)]
      (cond
-       (and selected (not (identical? ::small-unique-decline selected))
+       (and selected
+            (not (identical? ::small-unique-decline selected))
             (not (identical? :dynamic-non-ordinary selected)))
        selected
 
-       (and capture-decline? (#{:blind :mixed :explicit-additions} shape)
+       (and capture-decline?
+            (#{:blind :mixed :explicit-additions} shape)
             (not (identical? ::small-unique-decline selected)))
-       {:outcome :family-decline :ctx ctx :input forms
-        :request-shape shape :fallback-shape fallback-shape}
+       {:outcome        :family-decline
+        :ctx            ctx
+        :input          forms
+        :request-shape  shape
+        :fallback-shape fallback-shape}
 
        (not literal-shape)
        (compile-fallback
          ctx forms original infos
-         (and (not (dynamic-request-shape? shape)) (not= false (:ordered? options))
+         (and (not (dynamic-request-shape? shape))
+              (not= false (:ordered? options))
               (not (identical? ::small-unique-decline selected)))
          (:dynamic? options) fallback-shape)))))

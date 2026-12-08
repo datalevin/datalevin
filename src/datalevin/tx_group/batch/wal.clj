@@ -79,7 +79,7 @@
   - `:maintenance-deadline-fn` overrides `txlog/maintenance-deadline-ns`.
   - `:service-maintenance-fn` overrides `txlog/service-maintenance!`."
   ([state] (branch state nil))
-  ([state {:keys [append-fn complete-fn
+  ([state {:keys [append-fn complete-fn commit-position
                   maintenance-deadline-fn service-maintenance-fn]}]
    (let [custom-append? (some? append-fn)
          append-fn (or append-fn wal/begin-prepared-group!)
@@ -94,7 +94,7 @@
              (append-fn state lsn bodies (batch/batch-cutoff batch) batch)
              (wal/begin-prepared-group! state lsn bodies
                                         (batch/batch-cutoff batch) batch
-                                        (batch/write-count batch)))))
+                                        (batch/write-count batch) commit-position))))
        (complete-policy! [_ token deadline-ns]
          (complete-fn state token deadline-ns))
        executor/IWalMaintenance

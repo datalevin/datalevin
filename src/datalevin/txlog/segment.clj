@@ -16,6 +16,7 @@
    [datalevin.util :as u :refer [raise]])
   (:import
    [datalevin.io PosixFsync]
+   [datalevin.utl WalPosition]
    [java.io File IOException]
    [java.nio ByteBuffer]
    [java.nio.channels FileChannel FileLock OverlappingFileLockException]
@@ -619,44 +620,48 @@
   Small records assemble once in the bounded direct buffer. Large records
   gather a stamped header and slices of the original payloads without joining
   them. The caller serializes append ownership; inputs remain unchanged."
-  [^FileChannel ch offset group lsn tx-time]
-  (let [offset (long offset)
-        body-size (long (:body-size group))
-        total-size (+ codec/record-header-size body-size)]
-    (if (<= total-size record-buffer-max-cap)
-      (let [^ByteBuffer buffer (record-buffer total-size)]
-        (.clear buffer)
-        (.position buffer codec/record-header-size)
-        (codec/write-commit-row-group! buffer group)
-        (.limit buffer (int total-size))
-        (.position buffer codec/record-header-size)
-        (codec/patch-commit-row-payload-buffer-header! buffer lsn tx-time)
-        (let [checksum (codec/current-record-checksum body-size false buffer)]
-          ;; Header writing resets the limit; the already assembled body stays
-          ;; in place and becomes visible again when the record limit is set.
-          (codec/write-record-header! buffer body-size false checksum)
-          (.limit buffer (int total-size))
-          (write-buffer-at! ch offset buffer)
-          {:offset offset :size total-size :checksum checksum}))
-      (let [bodies (:bodies group)
-            header-size (int (:header-size group))
-            ^ByteBuffer payload-header (ByteBuffer/allocate header-size)
-            ^"[Ljava.nio.ByteBuffer;" buffers (make-array ByteBuffer (+ 2 (count bodies)))]
-        (codec/write-commit-row-group-header! payload-header group)
-        (.flip payload-header)
-        (codec/patch-commit-row-payload-buffer-header! payload-header lsn tx-time)
-        (aset buffers 1 payload-header)
-        (dotimes [idx (count bodies)]
-          (let [^bytes body (nth bodies idx)]
-            (aset buffers (+ idx 2)
-                  (ByteBuffer/wrap body header-size (- (alength body) header-size)))))
-        (let [checksum (codec/current-record-parts-checksum body-size (next (seq buffers)))]
-          (aset buffers 0 (codec/write-record-header!
-                           (.get tl-record-header-buffer) body-size false checksum))
-          (.position ch offset)
-          (write-fully-buffers! ch buffers)
-          (phase! :record-bytes-completely-written ch)
-          {:offset offset :size total-size :checksum checksum})))))
+  ([ch offset group lsn tx-time]
+   (write-prepared-record-at! ch offset group lsn tx-time nil 0))
+  ([^FileChannel ch offset group lsn tx-time ^WalPosition position segment]
+   (let [offset (long offset)
+         body-size (long (:body-size group))
+         total-size (+ codec/record-header-size body-size)]
+     (if (<= total-size record-buffer-max-cap)
+       (let [^ByteBuffer buffer (record-buffer total-size)]
+         (.clear buffer)
+         (.position buffer codec/record-header-size)
+         (codec/write-commit-row-group! buffer group)
+         (.limit buffer (int total-size))
+         (.position buffer codec/record-header-size)
+         (codec/patch-commit-row-payload-buffer-header! buffer lsn tx-time)
+         (let [checksum (codec/current-record-checksum body-size false buffer)]
+           ;; Header writing resets the limit; the already assembled body stays
+           ;; in place and becomes visible again when the record limit is set.
+           (codec/write-record-header! buffer body-size false checksum)
+           (.limit buffer (int total-size))
+           (when position (.publish position (long segment) offset total-size checksum))
+           (write-buffer-at! ch offset buffer)
+           {:offset offset :size total-size :checksum checksum}))
+       (let [bodies (:bodies group)
+             header-size (int (:header-size group))
+             ^ByteBuffer payload-header (ByteBuffer/allocate header-size)
+             ^"[Ljava.nio.ByteBuffer;" buffers (make-array ByteBuffer (+ 2 (count bodies)))]
+         (codec/write-commit-row-group-header! payload-header group)
+         (.flip payload-header)
+         (codec/patch-commit-row-payload-buffer-header! payload-header lsn tx-time)
+         (aset buffers 1 payload-header)
+         (dotimes [idx (count bodies)]
+           (let [^bytes body (nth bodies idx)]
+             (aset buffers (+ idx 2)
+                   (ByteBuffer/wrap body header-size (- (alength body) header-size)))))
+         (let [checksum (codec/current-record-parts-checksum body-size (next (seq buffers)))]
+           (aset buffers 0 (codec/write-record-header!
+                            (.get tl-record-header-buffer) body-size false checksum))
+           (when position (.publish position (long segment) offset total-size checksum))
+           (.position ch offset)
+           (write-fully-buffers! ch buffers)
+           (phase! :record-bytes-completely-written ch)
+           {:offset offset :size total-size :checksum checksum}))))))
 
 (defn- write-records-gathered-at!
   [^FileChannel ch ^long offset bodies]

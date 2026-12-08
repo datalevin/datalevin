@@ -20,7 +20,9 @@
             [datalevin.tx-group.failure :as failure]
             [datalevin.txlog :as wal]
             [datalevin.txlog.append :as append])
-  (:import [datalevin.lmdb DatomKVTxData KVTxData]
+  (:import [datalevin.binding.cpp Rtx]
+           [datalevin.cpp Txn]
+           [datalevin.lmdb DatomKVTxData KVTxData]
            [datalevin.kv.encoding StorageRows]
            [clojure.lang Var]
            [org.eclipse.collections.impl.list.mutable FastList]
@@ -175,10 +177,15 @@
                                                    (batch/check-serving! @collector)))
                             :on-failure! #(when @collector (batch/fence! @collector %))})
                            :native-opts
-                           {:write-metadata! (fn [wdb token]
-                                               (vreset! metadata
-                                                        (kvtx/write-batch-commit-metadata!
+                           (cond-> {:write-metadata!
+                                    (fn [wdb token]
+                                      (vreset! metadata (kvtx/write-batch-commit-metadata!
                                                           wdb state token)))}
+                             (and (:datalog? hooks) (not (:ha-mode @info)))
+                             (assoc :install-commit-gate!
+                                    (fn [wdb gate]
+                                      (let [^Rtx rtx @(l/write-txn wdb)]
+                                        (.setCommitGate ^Txn (.-txn rtx) gate)))))
                            :rmw-opts
                            {:charge-fn (fn [_ _])
                             :finish-preparation! (:finish-preparation! hooks)

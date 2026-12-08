@@ -1890,6 +1890,10 @@
     ],
     "jni": [
         {
+            "type": "java.lang.Runnable",
+            "methods": [{"name": "run", "parameterTypes": []}]
+        },
+        {
             "type": "datalevin.dtlvnative.DTLV",
             "allDeclaredConstructors": true,
             "allPublicConstructors": true,

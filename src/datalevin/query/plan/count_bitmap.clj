@@ -20,26 +20,29 @@
    [datalevin.query.parallel :as parallel]
    [datalevin.storage.metadata :as metadata]
    [datalevin.storage.scan :as scan])
-  (:import [datalevin.db DB]
-           [datalevin.storage Store]
-           [java.util List]
-           [org.eclipse.collections.impl.set.mutable.primitive LongHashSet]
-           [org.roaringbitmap.longlong Roaring64Bitmap]))
+  (:import
+   [datalevin.db DB]
+   [datalevin.storage Store]
+   [java.util List]
+   [org.eclipse.collections.impl.set.mutable.primitive LongHashSet]
+   [org.roaringbitmap.longlong Roaring64Bitmap]))
 
 (def ^:private full-range [[:closed c/v0] [:closed c/vmax]])
 
 (defn- ranges
   [lmdb {:keys [db/aid db/valueType]} ^long rows ^long partitions]
-  (let [ranks (long-array (map #(quot (* (long %) rows) partitions) (range 1 partitions)))
+  (let [ranks (long-array
+                (map #(quot (* (long %) rows) partitions) (range 1 partitions)))
         cuts  (volatile! [])]
     (scan/ave-tuples-scan*
       lmdb aid valueType [full-range] ranks
       (fn [entry]
         (vswap! cuts conj (idx/avg-buffer->v lmdb (lmdb/k entry)))))
     ;; Half-open interiors keep all duplicates of a key in one partition.
-    (mapv (fn [[lo hi]]
-            [[[:closed lo] [(if (= hi c/vmax) :closed :open) hi]]])
-          (partition 2 1 (conj (into [c/v0] (distinct @cuts)) c/vmax)))))
+    (mapv
+      (fn [[lo hi]]
+        [[[:closed lo] [(if (= hi c/vmax) :closed :open) hi]]])
+      (partition 2 1 (conj (into [c/v0] (distinct @cuts)) c/vmax)))))
 
 (defn- presence-bitmap
   ^Roaring64Bitmap [^List rows]
@@ -94,8 +97,9 @@
 
 (defn execute
   "Return the exact count, or nil when concurrent publication invalidates it."
-  [^DB database {:keys [steps root-index dimension attr rows postings presence-attr
-                        presence-rows presence workers schema-revision]} step-execute]
+  [^DB database
+   {:keys [steps root-index dimension attr rows postings presence-attr
+           presence-rows presence workers schema-revision]} step-execute]
   (let [store (.-store database)
         lmdb  (.-lmdb ^Store store)
         raw   (kv/raw-lmdb lmdb)
@@ -105,28 +109,42 @@
       (let [snapshot (parallel/snapshot-id rtx)]
         (when (and (= (long schema-revision) (metadata/schema-revision lmdb))
                    (= snapshot (cpp/committed-txn-id raw)))
-          (let [scan (fn [steps] (reduce #(step-execute %2 database %1) nil steps))
-                id-ranges (ranges lmdb presence (long presence-rows) (long workers))
-                jobs (into [#(scan steps) #(scan (:steps dimension))]
-                       (concat
-                         (map (fn [r]
-                                #(presence-bitmap (db/-init-tuples-list database presence-attr r nil false)))
-                              id-ranges)
-                         (map (fn [r] #(db/-init-tuples-list database attr r nil true))
-                              (ranges lmdb postings (long rows) (* 2 (long workers))))))
-                results (run-scans lmdb snapshot workers jobs)]
+          (let [scan      (fn [steps]
+                            (reduce #(step-execute %2 database %1) nil steps))
+                id-ranges (ranges
+                            lmdb presence (long presence-rows) (long workers))
+                jobs
+                (into [#(scan steps) #(scan (:steps dimension))]
+                      (concat
+                        (map
+                          (fn [r]
+                            #(presence-bitmap
+                               (db/-init-tuples-list
+                                 database presence-attr r nil false)))
+                          id-ranges)
+                        (map
+                          (fn [r]
+                            #(db/-init-tuples-list database attr r nil true))
+                          (ranges
+                            lmdb postings (long rows) (* 2 (long workers))))))
+                results   (run-scans lmdb snapshot workers jobs)]
             ;; Cached tuple reads also have to belong to this publication.
             ;; A newer commit can replace them even while readers are pinned.
             (when (and results
                        (= snapshot (cpp/committed-txn-id raw))
                        (= token (db/cache-token store)))
               (let [[roots dimensions & scans] results
-                    keys (qualifying-keys roots dimensions root-index dimension)]
+                    keys
+                    (qualifying-keys roots dimensions root-index dimension)]
                 (if (.isEmpty keys)
                   0
-                  (let [[^Roaring64Bitmap presence & more] (take (count id-ranges) scans)]
-                    (doseq [^Roaring64Bitmap bitmap more] (.or presence bitmap))
-                    (reduce (fn [^long total rows]
-                              (Math/addExact total (count-matches keys presence rows)))
-                            0 (drop (count id-ranges) scans)))))))))
-      (finally (i/return-rtx lmdb rtx)))))
+                  (let [[^Roaring64Bitmap presence & more]
+                        (take (count id-ranges) scans)]
+                    (doseq [^Roaring64Bitmap bitmap more]
+                      (.or presence bitmap))
+                    (reduce
+                      (fn [^long total rows]
+                        (Math/addExact total (count-matches keys presence rows)))
+                      0 (drop (count id-ranges) scans)))))))))
+      (finally
+        (i/return-rtx lmdb rtx)))))

@@ -5,8 +5,8 @@
 
   Owns the hand-off from ordered preparation, LSN assignment, branch dispatch
   and the join for one sealed batch. The WAL branch writes and completes exactly
-  one record; the native branch applies the same frozen rows and must call
-  `before-commit` before committing, which blocks on the WAL policy outcome.
+  one record. The native branch applies the same frozen rows. A strict Datalog
+  writer may flush native pages before WAL completion and wait at publication.
   The `txlog` and `cpp` adapters implement the production branches; tests also
   drive deterministic fakes.
 
@@ -16,8 +16,10 @@
   except at the gated native commit, and a late branch return cannot publish
   success after the collector fences."
   (:require [datalevin.tx-group.batch :as batch]
-            [datalevin.tx-group.phase :as phase])
-  (:import [java.util.concurrent Executor]
+            [datalevin.tx-group.phase :as phase]
+            [datalevin.txlog.append :as append])
+  (:import [datalevin.utl WalPosition]
+           [java.util.concurrent Executor]
            [java.util.concurrent.atomic AtomicBoolean]
            [java.util.concurrent.locks LockSupport]))
 
@@ -72,6 +74,7 @@
 (defprotocol ^:private IParallelHandoff
   (start-handoff! [handoff batch lsn])
   (drain-handoff! [handoff])
+  (completion-flag [handoff])
   (handoff-error [handoff])
   (clear-handoff! [handoff]))
 
@@ -107,6 +110,7 @@
             (recur)))
         (set! drained? true)
         (when @interrupted? (.interrupt (Thread/currentThread))))))
+  (completion-flag [_] done)
   (handoff-error [_] error)
   (clear-handoff! [_]
     (set! current-batch nil)
@@ -128,8 +132,9 @@
       ;; reuse the slot only after observing the flag; no late completion
       ;; touches it.
       (finally
-        (.set done true)
-        (LockSupport/unpark waiter))))
+        (let [leader waiter]
+          (.set done true)
+          (LockSupport/unpark leader)))))
   clojure.lang.IFn
   (invoke [this]
     (check-commit-gate! current-batch)
@@ -137,6 +142,55 @@
     (when error (throw ^Throwable error))
     (check-commit-gate! current-batch)
     token))
+
+(defn- complete-strict! [handoff ^datalevin.tx_group.batch.Batch batch]
+  (phase/phase! :before-commit-wait batch)
+  (let [receipt (handoff)]
+    (when-not (= :durable @(.wal-status batch))
+      (throw (ex-info "Strict WAL policy did not confirm durability"
+                      {:error :txlog/durability-unconfirmed})))
+    (phase/phase! :before-commit-ready batch)
+    (check-commit-gate! batch)
+    receipt))
+
+(defn adaptive-policy-runner
+  "Let the native writer read the WAL position while strict durability is pending.
+  A pending gate owns the handoff until the native commit or its retries finish."
+  [wal ^Executor worker ^WalPosition position]
+  (let [handoff (ParallelHandoff. wal (AtomicBoolean. false) nil 0 nil nil nil false)
+        ^AtomicBoolean done (completion-flag handoff)
+        clear! #(do (.clear position) (clear-handoff! handoff))
+        drain! #(try
+                  (drain-handoff! handoff)
+                  (when-let [error (handoff-error handoff)] (throw ^Throwable error))
+                  (finally (clear!)))]
+    (fn [batch lsn apply-suffix!]
+      (start-handoff! handoff batch lsn)
+      (.start position)
+      (try
+        (phase/phase! :worker-dispatch batch)
+        (.execute worker handoff)
+        (catch Throwable t (clear!) (throw t)))
+      (try
+        (apply-suffix!)
+        (if (or (.get done) (not (.await position done)))
+          (let [receipt (complete-strict! handoff batch)]
+            (clear!)
+            receipt)
+          (let [record {:lsn lsn :segment-id (.segment position)
+                        :offset (.offset position) :size (.size position)
+                        :checksum (.checksum position)}]
+            (append/->PendingCommit
+              record
+              (fn []
+                (phase/phase! :native-pre-publication batch)
+                (let [receipt (complete-strict! handoff batch)]
+                  (when-not (= record (append/commit-info receipt lsn))
+                    (throw (ex-info "WAL position changed before publication"
+                                    {:error :txlog/commit-position-mismatch :lsn lsn})))
+                  receipt))
+              drain! nil)))
+        (catch Throwable t (drain!) (throw t))))))
 
 (defn policy-runner
   "Start WAL work only after collection freezes. Apply a prepared native suffix

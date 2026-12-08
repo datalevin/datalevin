@@ -1,6 +1,13 @@
 ;;
 ;; Copyright (c) Huahai Yang. All rights reserved.
-;; Distributed under the Eclipse Public License 2.0.
+;; The use and distribution terms for this software are covered by the
+;; Eclipse Public License 2.0 (https://opensource.org/license/epl-2-0)
+;; which can be found in the file LICENSE at the root of this distribution.
+;; By using this software in any fashion, you are agreeing to be bound by
+;; the terms of this license.
+;; You must not remove this notice, or any other, from this software.
+;;
+;;
 (ns ^:no-doc datalevin.query.shape
   "Structural predicates and accessors for raw Datalog query forms."
   (:require
@@ -17,7 +24,8 @@
 
 (defn binding-var? [sym] (and (free-var? sym) (not (placeholder? sym))))
 
-(defn lookup-ref? [x]
+(defn lookup-ref?
+  [x]
   (and (vector? x)
        (= 2 (count x))
        (keyword? (first x))))
@@ -145,13 +153,15 @@
   [branch]
   (if (and-branch? branch) (vec (next branch)) [branch]))
 
-(defn quoted-form? [form]
+(defn quoted-form?
+  [form]
   (and (seq? form)
        (symbol? (first form))
        (#{'quote 'clojure.core/quote} (first form))
        (= 2 (count form))))
 
-(defn collect-vars [clause]
+(defn collect-vars
+  [clause]
   (let [vars (volatile! #{})]
     (letfn [(walk [form]
               (cond

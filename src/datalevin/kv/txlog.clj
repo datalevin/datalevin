@@ -2243,13 +2243,13 @@
       (aset-long cache 1 (max (aget cache 1) (long payload-lsn))))))
 
 (defn ^:redef write-batch-commit-metadata!
-  "Write the existing commit metadata in an owned collector transaction after
-  WAL policy completion. Return the state published only after native commit."
+  "Stage the WAL record position in an owned collector transaction.
+  Return the state published only after native commit."
   [lmdb state token]
   (when token
     (let [^Txn txn          (.-txn ^Rtx @(l/write-txn lmdb))
           txn-id            (.id txn)
-          append-res        (append/commit-info token (append/last-lsn token))
+          append-res        (append/marker-info token)
           metadata-changed? (.hasKvInfoChanges txn)
           payload-lsn
           (max (long (:lsn append-res))

@@ -9,8 +9,10 @@
             [datalevin.tx-group.batch.rmw.member :as member]
             [datalevin.tx-group.batch.rmw.staging :as staging]
             [datalevin.tx-group.batch.wal :as wal]
-            [datalevin.tx-group.phase :as phase])
-  (:import [datalevin.utl RowRegions]
+            [datalevin.tx-group.phase :as phase]
+            [datalevin.txlog.append])
+  (:import [datalevin.txlog.append PendingCommit]
+           [datalevin.utl RowRegions]
            [java.util ArrayList List]))
 
 (defn clean-body-failure?
@@ -122,27 +124,29 @@
            1)
          0)
        weight))
-    (batch/freeze-schedule!
-     batch weight
-     (or (and (some? tail)
-              (or (not (:prepared? tail))
-                  (> (batch/batch-count batch) 1)
-                  (:large? tail)
-                  (> (.size ^java.util.List (:rows tail)) 256)))
-         (and (< suffix-start (batch/batch-count batch))
-              ;; For tiny prepared suffixes the worker handoff costs more
-              ;; than applying the rows inline. Larger suffixes still overlap.
-              (or (:encode-batch? opts)
-                  (not (:collect-prepared-prefix? opts))
-                  (> (long (reduce (fn [total idx]
-                                     (if-let [^bytes body (:wal-body (batch/data (batch/batch-at batch idx)))]
-                                       (+ (long total) (alength body)) total))
-                                   0 (range suffix-start (batch/batch-count batch))))
-                     4096))))
-     ;; A single large frozen tail also repays a worker handoff.
-     (and (some? tail)
-          (or (not (:prepared? tail)) (:large? tail)
-              (> (.size ^java.util.List (:rows tail)) 256))))))
+    (if (and (:install-commit-gate! opts) (pos? weight))
+      (batch/freeze-schedule! batch weight true true)
+      (batch/freeze-schedule!
+       batch weight
+       (or (and (some? tail)
+                (or (not (:prepared? tail))
+                    (> (batch/batch-count batch) 1)
+                    (:large? tail)
+                    (> (.size ^java.util.List (:rows tail)) 256)))
+           (and (< suffix-start (batch/batch-count batch))
+                ;; For tiny prepared suffixes the worker handoff costs more
+                ;; than applying the rows inline. Larger suffixes still overlap.
+                (or (:encode-batch? opts)
+                    (not (:collect-prepared-prefix? opts))
+                    (> (long (reduce (fn [total idx]
+                                       (if-let [^bytes body (:wal-body (batch/data (batch/batch-at batch idx)))]
+                                         (+ (long total) (alength body)) total))
+                                     0 (range suffix-start (batch/batch-count batch))))
+                       4096))))
+       ;; A single large frozen tail also repays a worker handoff.
+       (and (some? tail)
+            (or (not (:prepared? tail)) (:large? tail)
+                (> (.size ^java.util.List (:rows tail)) 256)))))))
 
 (defn- initialize-writer!
   [view failure batch opts]
@@ -194,7 +198,9 @@
                     {:error :txlog/write-deadline-exceeded
                      :outcome :not-committed :retryable? false})))
   (when-let [write-metadata! (:write-metadata! opts)]
-    (write-metadata! wdb token)))
+    (write-metadata! wdb token))
+  (when (instance? PendingCommit token)
+    ((:install-commit-gate! opts) wdb token)))
 
 (defn execute!
   "Resolve members once, freeze storage and WAL, then apply the remaining tail.
@@ -208,28 +214,34 @@
                     :reuse-datalog-member-setup? *reuse-datalog-member-setup?*
                     :defer-storage-encoding? *defer-storage-encoding?*)]
     (phase/phase! :native-start batch)
-    (application/apply-with-frozen-commit-retry!
-     raw batch history
-     (fn [wdb]
-       (initialize-writer! wdb failure batch opts)
-       (let [application (application/create raw wdb batch history failure opts)
-             staging (staging/create
-                      application wal opts
-                      #(member/resume-native-reads! application %1 %2))
-             members (member/create application staging)
-             [weight suffix-start] (apply-prefix! members wal opts batch)
-             [weight suffix-start] (staging/finish! staging weight suffix-start)
-             weight (long weight)]
-         (freeze-wal! batch opts (staging/pending-tail staging) weight suffix-start)
-         (when (and wal (pos? weight))
-           (batch/set-lsn! batch (long (next-lsn!)))
-           (batch/refresh-wal-bodies! batch))
-         (when check-batch! (check-batch! batch))
-         (when-let [before! (:before-append! opts)] (before! batch))
-         (vreset! token (dispatch! application staging wal wake! opts weight suffix-start))
-         (when (zero? weight) (i/abort-transact-kv raw))))
-     (fn [wdb _] (before-commit! batch opts @token wdb)))
-    (when-let [committed! (:committed! opts)] (committed! batch @token))
+    (try
+      (application/apply-with-frozen-commit-retry!
+       raw batch history
+       (fn [wdb]
+         (initialize-writer! wdb failure batch opts)
+         (let [application (application/create raw wdb batch history failure opts)
+               staging (staging/create
+                        application wal opts
+                        #(member/resume-native-reads! application %1 %2))
+               members (member/create application staging)
+               [weight suffix-start] (apply-prefix! members wal opts batch)
+               [weight suffix-start] (staging/finish! staging weight suffix-start)
+               weight (long weight)]
+           (freeze-wal! batch opts (staging/pending-tail staging) weight suffix-start)
+           (when (and wal (pos? weight))
+             (batch/set-lsn! batch (long (next-lsn!)))
+             (batch/refresh-wal-bodies! batch))
+           (when check-batch! (check-batch! batch))
+           (when-let [before! (:before-append! opts)] (before! batch))
+           (vreset! token (dispatch! application staging wal wake! opts weight suffix-start))
+           (when (zero? weight) (i/abort-transact-kv raw))))
+       (fn [wdb _] (before-commit! batch opts @token wdb)))
+      (when-let [committed! (:committed! opts)]
+        (let [result @token]
+          (committed! batch (if (instance? PendingCommit result) @result result))))
+      (finally
+        (let [result @token]
+          (when (instance? PendingCommit result) (.close ^PendingCommit result)))))
     (phase/phase! :native-committed batch)
     (phase/phase! :execution-complete batch)
     (let [values (object-array (batch/batch-count batch))]

@@ -23,6 +23,7 @@ public class Txn {
     private final boolean readOnly;
     private final Thread writerOwner;
     private boolean kvInfoChanged;
+    private Runnable commitGate;
     private IdentityHashMap<Dbi, ReadCursorPool> cursorPools;
 
     public Txn(DTLV.MDB_txn ptr, boolean readOnly) {
@@ -94,6 +95,7 @@ public class Txn {
         checkReady();
         closeCursorPools();
         state = DONE;
+        commitGate = null;
         DTLV.mdb_txn_abort(ptr);
     }
 
@@ -101,6 +103,7 @@ public class Txn {
         if (state == RELEASED) return;
         closeCursorPools();
         if (state == READY || state == RESET) DTLV.mdb_txn_abort(ptr);
+        commitGate = null;
         state = RELEASED;
     }
 
@@ -180,11 +183,20 @@ public class Txn {
         }
     }
 
+    /** Install the publication check on this specific native writer. */
+    public void setCommitGate(Runnable gate) {
+        checkReady();
+        if (!isWriterOwner()) throw new IllegalStateException("Commit gate requires the writer owner");
+        commitGate = gate;
+    }
+
     public void commit() {
         checkReady();
         closeCursorPools();
         state = DONE;
-        Util.checkRc(DTLV.mdb_txn_commit(ptr));
+        Runnable gate = commitGate;
+        commitGate = null;
+        Util.checkRc(gate == null ? DTLV.mdb_txn_commit(ptr) : DTLV.mdb_txn_commit_gated(ptr, gate));
     }
 
     public void reset() {

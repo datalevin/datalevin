@@ -1798,7 +1798,8 @@
             (ensure-sync-manager-healthy! manager)
             (when before-append! (before-append! state))
             (let [result (try
-                           (tseg/write-prepared-record-at! ch offset group expected-lsn now)
+                           (tseg/write-prepared-record-at! ch offset group expected-lsn now
+                                                           (:commit-position hooks) sid)
                            (catch Throwable e
                              (fail-append! state hooks e
                                            (if (runtime-control state)
@@ -1884,6 +1885,8 @@
    (begin-prepared-group! state expected-lsn bodies deadline-ns phase-context
                           (count bodies)))
   ([state expected-lsn bodies deadline-ns phase-context request-count]
+   (begin-prepared-group! state expected-lsn bodies deadline-ns phase-context request-count nil))
+  ([state expected-lsn bodies deadline-ns phase-context request-count position]
    (when-not (some? @(:runtime-control state))
      (raise "WAL-only insertion requires a bound runtime control"
             {:type :txlog/no-runtime-control}))
@@ -1900,6 +1903,7 @@
        (let [batch (append-prepared-batch-pending!
                     state expected-lsn bodies
                     {::ownership-token token
+                     :commit-position position
                      :request-count request-count
                      :throw-if-fatal! (:throw-if-fatal! ctl)
                      :before-append! (:before-append! ctl)

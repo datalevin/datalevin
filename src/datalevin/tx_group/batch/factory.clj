@@ -18,7 +18,8 @@
             [datalevin.tx-group.batch.rmw :as rmw]
             [datalevin.tx-group.batch.wal :as wal]
             [datalevin.tx-group.batch.worker :as worker]
-            [datalevin.txlog :as txlog]))
+            [datalevin.txlog :as txlog])
+  (:import [datalevin.utl WalPosition]))
 
 (defn executor
   "Build the environment executor and worker over a WAL state and native writer.
@@ -69,15 +70,21 @@
                         (blind-exec batch)))
           :native-branch native-branch
           :close! (constantly true)})
-       (let [wal-branch (wal/branch wal-state)
+       (let [position (when (and (= :strict (:durability-profile wal-state))
+                                 (:install-commit-gate! native-opts))
+                        (WalPosition.))
+             wal-branch (wal/branch wal-state {:commit-position position})
              next-lsn! #(long @(:next-lsn wal-state))
              native-branch (when-not rmw-opts
                              (native/branch native-writer native-opts))
              w (apply worker/for-wal wal-branch (apply concat worker-opts))
              policy! (when rmw-opts
-                       (executor/policy-runner wal-branch (:executor w) (:wake! w)))
+                       (if position
+                         (executor/adaptive-policy-runner wal-branch (:executor w) position)
+                         (executor/policy-runner wal-branch (:executor w) (:wake! w))))
              native-rmw (when rmw-opts
                           (cond-> (assoc rmw-opts :collect? true :run-policy! policy!)
+                            position (assoc :install-commit-gate! (:install-commit-gate! native-opts))
                             (:write-metadata! native-opts)
                             (assoc :write-metadata! (:write-metadata! native-opts))))
              exec (when-not rmw-opts
