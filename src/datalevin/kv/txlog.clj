@@ -684,11 +684,12 @@
                {:type :txlog/invalid-range :from-lsn from :upto-lsn upto}))
       (if (< upper (max 1 (long (or from 0))))
         (hydrate [])
-        (let [sid (:txlog-segment-id marker)
-              view (assoc state :read-through-segment sid
-                          :segment-id (volatile! sid)
-                          :segment-offset
-                          (volatile! (marker-end state marker)))]
+        (let [view (if-let [sid (:txlog-segment-id marker)]
+                     (assoc state :read-through-segment sid
+                            :segment-id (volatile! sid)
+                            :segment-offset
+                            (volatile! (marker-end state marker)))
+                     state)]
           (read-record-window view from upper false hydrate))))
     (read-record-window state from upto recovery? hydrate)))
 
@@ -722,16 +723,56 @@
   [state from-lsn]
   (txlog-records-read state from-lsn nil true hydrate-txlog-records))
 
+(defn- read-only-ha-wal-opts [db]
+  (let [info (some-> (i/kv-info db) deref)]
+    (when (= :txlog/ha-node-standalone-write (:wal-read-only-reason info))
+      (update info :wal-dir #(or % (str (:dir info) u/+separator+ "txlog"))))))
+
+(defn- read-only-applied-marker [db]
+  (or (:current (read-commit-marker-state db))
+      {:applied-lsn (persisted-local-payload-lsn db)}))
+
+(defn txlog-read-state [db]
+  (or (txlog/state db)
+      (when (txlog-write-path-enabled? db)
+        (ensure-txlog-ready! db))
+      (when-let [{dir :wal-dir} (read-only-ha-wal-opts db)]
+        ;; Limit standalone reads to materialized records without recovering
+        ;; the WAL or opening a channel for writes.
+        {:dir dir
+         :read-applied-marker
+         (fn []
+           (let [{sid :txlog-segment-id :as marker}
+                 (read-only-applied-marker db)]
+             (if (and sid
+                      (not (.isFile (io/file (txlog/segment-path dir sid)))))
+               (dissoc marker :txlog-segment-id)
+               marker)))})))
+
+(defn local-txlog-watermarks [db]
+  (if-let [state (txlog/state db)]
+    (txlog-watermarks-map db state)
+    (if-let [{dir :wal-dir :as info} (read-only-ha-wal-opts db)]
+      (let [applied (:applied-lsn (read-only-applied-marker db))
+            meta    (:current (txlog/read-meta-file (txlog/meta-path dir)))]
+        {:wal? true
+         :read-only? true
+         :write-path-enabled? false
+         :dir dir
+         :durability-profile (txlog/durability-profile info)
+         :last-committed-lsn applied
+         :last-applied-lsn applied
+         :last-durable-lsn (long (or (:last-durable-lsn meta) 0))})
+      (if (txlog-config-enabled? db)
+        (txlog-rollout-watermarks db (txlog-rollout-mode db))
+        {:wal? false}))))
+
 (defn txlog-watermarks
   [db]
   (try
     (i/txlog-watermarks db)
     (catch IllegalArgumentException _
-      (if-let [state (txlog/state db)]
-        (txlog-watermarks-map db state)
-        (if (txlog-config-enabled? db)
-          (txlog-rollout-watermarks db (txlog-rollout-mode db))
-          {:wal? false})))))
+      (local-txlog-watermarks db))))
 
 (def ^:dynamic *commit-payload-ha-term*
   "Compatibility API context. The low-level WAL receives :ha-term explicitly."
@@ -1530,6 +1571,7 @@
 (def ^:private txlog-recovery-lmdb-file-names
   #{c/data-file-name
     c/version-file-name
+    protocol/write-protocol-file-name
     c/keycode-file-name
     c/valcode-file-name
     "lock.mdb"})

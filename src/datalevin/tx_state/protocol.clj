@@ -22,7 +22,11 @@
 (defonce ^:private ^ConcurrentHashMap compat-holders (ConcurrentHashMap.))
 (def ^:dynamic *replacement-lease* nil)
 
+(def write-protocol-file-name "write-protocol.edn")
+
 (def ^:private modes #{:legacy-writer-v1 :kv-independent-v1})
+;; Earlier binaries reject unknown tags, including under the lease.
+(def ^:private wal-writer-marker (tagged-literal 'datalevin/wal-writer 1))
 (def ^:private open-options
   (into-array OpenOption [StandardOpenOption/CREATE StandardOpenOption/READ
                           StandardOpenOption/WRITE]))
@@ -37,12 +41,17 @@
   [_event _context]
   nil)
 
+(defn- read-wal-writer-marker [version]
+  (when-not (= 1 version)
+    (throw (ex-info "Unsupported WAL writer protocol" {:version version})))
+  wal-writer-marker)
+
 (defn ^:redef read-write-protocol-marker [dir]
-  (let [file (io/file dir "write-protocol.edn")]
+  (let [file (io/file dir write-protocol-file-name)]
     (phase! :before-marker-read file)
     (when (.exists file)
       (let [marker (edn/read-string
-                     {:readers {}
+                     {:readers {'datalevin/wal-writer read-wal-writer-marker}
                       :default (fn [tag _]
                                  (throw (ex-info "Unknown protocol marker tag"
                                                  {:tag tag})))}
@@ -51,13 +60,13 @@
         marker))))
 
 (defn ^:redef publish-write-protocol-marker!
-  "Publish only under exclusive protocol ownership, before native open."
+  "Publish only under exclusive ownership, before installing the protocol."
   [dir marker]
   (let [parent (.toPath (io/file dir))
         tmp    (Files/createTempFile parent "write-protocol-" ".tmp"
                                      (make-array
                                        java.nio.file.attribute.FileAttribute 0))
-        target (.toPath (io/file dir "write-protocol.edn"))]
+        target (.toPath (io/file dir write-protocol-file-name))]
     (try
       (phase! :before-marker-publish target)
       (with-open [ch (FileChannel/open tmp open-options)]
@@ -72,6 +81,12 @@
       (phase! :after-marker-publish target)
       marker
       (finally (Files/deleteIfExists tmp)))))
+
+(defn wal-writer-marker? [dir]
+  (= wal-writer-marker (read-write-protocol-marker dir)))
+
+(defn publish-wal-writer-marker! [dir]
+  (publish-write-protocol-marker! dir wal-writer-marker))
 
 (defn- mismatch! [dir expected actual]
   (throw

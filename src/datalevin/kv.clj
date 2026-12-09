@@ -166,9 +166,7 @@
   ([db from-lsn]
    (open-tx-log-rows db from-lsn nil))
   ([db from-lsn upto-lsn]
-   (if-let [state (or (txlog/state db)
-                      (when (txlog-write-path-enabled? db)
-                        (ensure-txlog-ready! db)))]
+   (if-let [state (kvtx/txlog-read-state db)]
      (txlog/select-open-record-rows
       (committed-txlog-records state from-lsn upto-lsn)
       from-lsn
@@ -183,9 +181,7 @@
 (defn ^:no-doc open-tx-log-batch
   "Serve encoded records for internal replication without materializing rows."
   [db from-lsn upto-lsn]
-  (if-let [state (or (txlog/state db)
-                     (when (txlog-write-path-enabled? db)
-                       (ensure-txlog-ready! db)))]
+  (if-let [state (kvtx/txlog-read-state db)]
     (kvtx/txlog-record-batch state from-lsn upto-lsn)
     (if (txlog-config-enabled? db)
       (transfer/encode-batch [])
@@ -390,20 +386,14 @@
     [_]
     (if-let [control (independent-control db)]
       ((:watermarks control))
-      (if-let [state (txlog/state db)]
-        (txlog-watermarks-map db state)
-        (if (txlog-config-enabled? db)
-          (txlog-rollout-watermarks db (txlog-rollout-mode db))
-          {:wal? false}))))
+      (kvtx/local-txlog-watermarks db)))
 
   (open-tx-log
     [this from-lsn]
     (.open-tx-log this from-lsn nil))
   (open-tx-log
     [_ from-lsn upto-lsn]
-    (if-let [state (or (txlog/state db)
-                       (when (txlog-write-path-enabled? db)
-                         (ensure-txlog-ready! db)))]
+    (if-let [state (kvtx/txlog-read-state db)]
       (txlog/select-open-records
         (committed-txlog-records state from-lsn upto-lsn)
         from-lsn

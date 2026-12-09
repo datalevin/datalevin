@@ -210,9 +210,13 @@
 
 (defn load-opts
   [lmdb]
-  (-> (into {} (get-range lmdb c/opts [:all] :attr :data))
-      c/canonicalize-wal-opts
-      normalize-legacy-ha-nil-sentinels))
+  (let [opts (-> (into {} (get-range lmdb c/opts [:all] :attr :data))
+                 c/canonicalize-wal-opts
+                 normalize-legacy-ha-nil-sentinels)]
+    ;; Persisted KV options omit values duplicated at the store level.
+    (cond-> opts
+      (= :consensus-lease (:ha-mode opts))
+      (assoc-in [:kv-opts :ha-mode] :consensus-lease))))
 
 (defn sync-wal-runtime-opts!
   [lmdb opts]
@@ -224,10 +228,13 @@
                (not (:wal-read-only-reason @(kv-info lmdb))))
       (let [runtime-opts (or (env-opts lmdb) {})
             info-v       (kv-info lmdb)
-            wal-opts     (into {}
-                               (filter (fn [[k _]]
-                                         (c/wal-option-key? k)))
-                               opts)
+            wal-opts     (cond-> (into {}
+                                       (filter (fn [[k _]]
+                                                 (c/wal-option-key? k)))
+                                       opts)
+                           (:wal-writer-protocol runtime-opts)
+                           (dissoc :wal-commit-marker?
+                                   :wal-commit-marker-version))
             runtime-missing?
             (some (fn [[k v]]
                     (not= v (get runtime-opts k)))

@@ -15,6 +15,7 @@
    [datalevin.async :as a]
    [datalevin.constants :as c]
    [datalevin.interface :as i :refer [close-kv env-dir]]
+   [datalevin.tx-state.protocol :as protocol]
    [datalevin.util :as u :refer [raise]])
   (:import
    [datalevin.async IAsyncWork]
@@ -175,9 +176,13 @@ for more details.")
 
 (defn copy-version-file
   [lmdb dest]
-  (let [src (str (env-dir lmdb) u/+separator+ c/version-file-name)
-        dst (str dest u/+separator+ c/version-file-name)]
-    (u/copy-file src dst)))
+  (let [dir (env-dir lmdb)]
+    ;; Keep the fence with raw copies that retain the WAL commit markers.
+    (when (protocol/wal-writer-marker? dir)
+      (let [name protocol/write-protocol-file-name]
+        (u/copy-file (str (io/file dir name)) (str (io/file dest name)))))
+    (u/copy-file (str (io/file dir c/version-file-name))
+                 (str (io/file dest c/version-file-name)))))
 
 (defn copy-compression-files
   [lmdb dest]

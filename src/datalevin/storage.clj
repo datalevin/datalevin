@@ -2453,7 +2453,8 @@
 
 (defn ^:no-doc enqueue-secondary-index-work-if-needed!
   [^Store store]
-  (when (some si/unfinished-job? (secondary-index-jobs store))
+  (when (and (not (:wal-read-only-reason @(i/kv-info (.-lmdb store))))
+             (some si/unfinished-job? (secondary-index-jobs store)))
     (enqueue-secondary-index-work! store))
   store)
 
@@ -3907,7 +3908,8 @@
                        :shared-dir-key dir-key})]
     ;; Upgrade composite tuple attributes after the Store exists so
     ;; legacy :data values can be re-encoded through set-schema.
-    (datalevin.interface/set-schema store nil)
+    (when-not (:wal-read-only-reason @(i/kv-info lmdb))
+      (datalevin.interface/set-schema store nil))
     (when dir-key
       (locking shared-local-stores
         (swap! shared-local-stores
@@ -3955,10 +3957,11 @@
                         {:dir dir :error :txlog/upgrade-pending}))))
          persisted-opts         (load-existing-store-opts dir kv-opts)
          persisted-kv-opts
-         (c/canonicalize-wal-opts
-          (or (:kv-opts (some-> persisted-opts
-                                propagate-top-level-txlog-opts-to-kv-opts))
-              {}))
+         ;; Only this open's options can request an HA writer.
+         (dissoc (-> persisted-opts
+                     propagate-top-level-txlog-opts-to-kv-opts
+                     :kv-opts)
+                 :ha-mode)
          new-db?                (not (existing-store? dir))
          wal-default-kv-opts    (when new-db?
                                   {:wal? c/*datalog-wal?*
@@ -3984,16 +3987,25 @@
                              (not-empty (load-opts lmdb)))
                opts3       (resolve-store-opts dir incoming-opts0 opts
                                                persisted-opts loaded-opts)
+               read-only?  (:wal-read-only-reason @(i/kv-info lmdb))
                raw-open-metadata?
                (or raw-persist-open-opts?
                    (= :consensus-lease (:ha-mode opts3)))]
            (sync-wal-runtime-opts! lmdb opts3)
-           (when (and (not opened-with-wal?)
+           (when (and (not read-only?)
+                      (not opened-with-wal?)
                       (true? (:wal? opts3)))
              (kv/ensure-txlog-ready! lmdb))
-           (let [schema  (if shared-store
-                           (datalevin.interface/set-schema shared-store schema)
-                           (init-schema lmdb schema))
+           (let [schema
+                 (cond
+                   (and read-only?
+                        (empty? schema))
+                   (cd/initialize! lmdb (load-schema lmdb))
+
+                   shared-store
+                   (i/set-schema shared-store schema)
+
+                   :else (init-schema lmdb schema))
                  {:keys [s-domains v-domains e-domains i-domains opts4]}
                  (init-store-domains dir schema opts3
                                      search-opts search-domains
@@ -4003,7 +4015,7 @@
                  store-opts
                  (store-visible-opts opts4)
                  dir-key (shared-local-store-key dir)]
-             (when-not (:wal-read-only-reason @(i/kv-info lmdb))
+             (when-not read-only?
                (if raw-open-metadata?
                  (transact-opts-raw lmdb opts4)
                  (transact-opts lmdb opts4))

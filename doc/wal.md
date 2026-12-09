@@ -33,12 +33,15 @@ The default wait for another process is 30 seconds. Set
 returns `:txlog/writer-lock-timeout` before the transaction runs.
 
 **Upgrade.** Stop all processes using a 1.2.x database and prevent older
-binaries from restarting during the upgrade. Open the database once with this
-implementation and WAL enabled. It recovers the log, installs the new commit
-marker, and records storage version `1.3.0`. Older 1.2.x binaries will refuse
-the upgraded directory. Migrate a 1.0.x or 1.1.x WAL database offline to
-1.2.x first. An existing shared lease defers the upgrade. The KV handle can
-read, and writes report `:txlog/upgrade-pending` until a quiescent reopen.
+binaries from restarting during the upgrade. The first open with shared WAL
+recovers the log, installs the new commit marker, and records the WAL protocol
+in `write-protocol.edn`. Keep that file with the database. The upgraded
+database requires commit markers in both writer modes. Earlier binaries refuse
+the protocol marker when opening the directory. Migrate a 1.0.x or 1.1.x WAL
+database offline to 1.2.x first. An existing shared lease defers the upgrade.
+The KV handle can read, and writes report `:txlog/upgrade-pending` until a
+quiescent reopen with `:multi-process-writes? true`. An exclusive reopen also
+defers an interrupted upgrade until shared WAL is explicitly requested again.
 
 ## Enable WAL
 

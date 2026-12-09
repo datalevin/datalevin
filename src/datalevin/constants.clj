@@ -22,8 +22,6 @@
   "Version number of Datalevin"
   "1.2.11")
 
-(def wal-writer-storage-version "1.3.0")
-
 (def version-file-name
   "Name of the file that stores version on disk"
   "VERSION")

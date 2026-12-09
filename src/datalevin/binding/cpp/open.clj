@@ -109,18 +109,20 @@
                (keep (fn [[k v]] (when (some? v) [:put k v])) new-info))
   (merge new-info (load-info-from-kv lmdb)))
 
-(defn retain-wal-durability-profile!
+(defn- retain-wal-options!
   [lmdb loaded-info info]
   (if-not (true? (:wal? info))
     info
     (let [profile (or (:wal-durability-profile info)
                       c/*wal-durability-profile*)]
       (vld/validate-option-mutation :wal-durability-profile profile)
-      (when-not (= profile (:wal-durability-profile loaded-info))
-        ;; Raw KV stores do not have the Datalog options DBI. Retain the
-        ;; effective profile in kv-info before the WAL runtime starts so an
-        ;; omitted profile on the next open cannot silently change durability.
-        (transact-kv lmdb c/kv-info [[:put :wal-durability-profile profile]]))
+      ;; Retain the native setting and effective profile for implicit reopens.
+      (let [txs (cond-> []
+                  (not (true? (:wal? loaded-info)))
+                  (conj [:del :wal? :keyword] [:put :wal? true])
+                  (not= profile (:wal-durability-profile loaded-info))
+                  (conj [:put :wal-durability-profile profile]))]
+        (when (seq txs) (transact-kv lmdb c/kv-info txs)))
       (assoc info :wal-durability-profile profile))))
 
 (defn- version-file
@@ -145,12 +147,8 @@
       (raise "Unable to read VERSION file"
              {:msg (.getMessage e)}))))
 
-(defn- in-place-wal-upgrade? [stored current]
-  ;; The 1.3 WAL gate changes the commit marker, not the 1.2 LMDB layout.
-  ;; Leave a 1.2 VERSION in place until the exclusive WAL upgrade installs it.
-  (and (= 1 (:major stored) (:major current))
-       (= 2 (:minor stored))
-       (= 3 (:minor current))))
+;; Earlier development builds used VERSION itself as the WAL fence.
+(def ^:private legacy-wal-storage-version "1.3.0")
 
 (defn needs-migration?
   "Check the version marker for startup scheduling. The actual open rechecks
@@ -160,9 +158,8 @@
              (.isFile (io/file dir c/data-file-name)))
     (when-let [version (some-> (read-version-file (io/file dir))
                          c/parse-version)]
-      (let [current (c/parse-version c/version)]
-        (and (neg? (long (c/compare-storage-versions version current)))
-             (not (in-place-wal-upgrade? version current)))))))
+      (neg? (long (c/compare-storage-versions
+                    version (c/parse-version c/version)))))))
 
 (defn open-existing-raw
   "Open staged, uncompressed LMDB bytes for metadata finalization only. Never
@@ -206,9 +203,6 @@
             (catch Throwable cleanup (.addSuppressed e cleanup)))
           (throw e))))))
 
-(defn- wal-format? [dir-file]
-  (= c/wal-writer-storage-version (read-version-file dir-file)))
-
 (defn- check-snapshot-replacement! [dir]
   (let [canonical (.getCanonicalPath (io/file dir))]
     (when (and (.exists (io/file (str canonical ".ha-snapshot-install.edn")))
@@ -216,7 +210,7 @@
       (raise "HA snapshot installation requires recovery"
              {:dir dir :error :txlog/write-protocol-in-use}))))
 
-(defn- read-legacy-store-mode [lmdb loaded]
+(defn- read-legacy-store-mode [lmdb loaded opts]
   (if (and (nil? (:wal-writer-protocol loaded))
            (get-in loaded [:dbis c/opts]))
     (do
@@ -224,7 +218,10 @@
       (vswap! (i/kv-info lmdb) assoc :dbis (:dbis loaded))
       (i/open-dbi lmdb c/opts (get-in loaded [:dbis c/opts]))
       (cond-> loaded
-        (true? (i/get-value lmdb c/opts :wal? :attr :data))
+        ;; A non-WAL replay target can contain the source's Datalog options.
+        (and (not (and (false? (:wal? loaded))
+                       (false? (:wal? opts))))
+             (true? (i/get-value lmdb c/opts :wal? :attr :data)))
         (assoc :wal? true)
         (= :consensus-lease (i/get-value lmdb c/opts :ha-mode :attr :data))
         (assoc :ha-mode :consensus-lease)))
@@ -239,9 +236,11 @@
         (m/legacy-wal? dir major minor patch))))
 
 (defn- check-wal-open! [dir loaded info lease read-only? shared-wal?]
-  (when (and (or (:wal-writer-protocol loaded) (:wal? loaded))
-             (not (true? (:wal? info)))
-             (not read-only?))
+  (when (and (not (true? (:wal? info)))
+             (not read-only?)
+             (or (:wal? loaded)
+                 (:wal-writer-protocol loaded)
+                 (protocol/wal-writer-marker? dir)))
     (raise "Reopen the WAL database read-only or with WAL enabled"
            {:dir dir :error :txlog/wal-required}))
   (when (and (:wal-writer-protocol loaded)
@@ -254,49 +253,73 @@
   (when (and lease
              (:wal? info))
     (cond
-      (nil? (:wal-writer-protocol loaded))
-      (protocol/ensure-exclusive-compat-lease! lease dir)
       (not shared-wal?)
-      (protocol/ensure-exclusive-compat-lease! lease dir false))))
+      (protocol/ensure-exclusive-compat-lease! lease dir false)
+
+      (nil? (:wal-writer-protocol loaded))
+      (protocol/ensure-exclusive-compat-lease! lease dir))))
 
 (defn- refresh-patch-version! [dir-file]
   (let [version (read-version-file dir-file)]
     (when-not (or (= version c/version)
-                  (= version c/wal-writer-storage-version))
+                  (= version legacy-wal-storage-version))
       (let [stored  (c/parse-version version)
             current (c/parse-version c/version)]
-        (cond
-          (zero? (long (c/compare-storage-versions stored current)))
+        (if (zero? (long (c/compare-storage-versions stored current)))
           (write-version-file dir-file c/version)
-          (in-place-wal-upgrade? stored current) nil
-          :else (raise "Database version changed during open"
-                       {:dir dir-file :version version}))))))
+          (raise "Database version changed during open"
+                 {:dir dir-file :version version}))))))
 
 (defn- wrap-open-wal! [lmdb info-ref dir dir-file opts lease shared-wal?]
-  (let [active?  (when (:wal? @info-ref)
-                   ((requiring-resolve
-                      'datalevin.kv.txlog/txlog-write-path-enabled?)
-                    lmdb))
-        wal?     (and lease active?)
-        upgrade? (and wal? (nil? (:wal-writer-protocol @info-ref)))]
+  (let [wal?            (:wal? @info-ref)
+        active?         (when wal?
+                          ((requiring-resolve
+                             'datalevin.kv.txlog/txlog-write-path-enabled?)
+                           lmdb))
+        installed       (:wal-writer-protocol @info-ref)
+        fenced?         (and lease
+                             wal?
+                             (protocol/wal-writer-marker? dir))
+        legacy-version? (and lease
+                             wal?
+                             (= legacy-wal-storage-version
+                                (read-version-file dir-file)))
+        ;; Earlier standalone copies kept the VERSION stamp and omitted the
+        ;; source's commit markers and writer protocol.
+        pending?        (and (not shared-wal?)
+                             (nil? installed)
+                             (or fenced?
+                                 (and legacy-version?
+                                      (some #(i/get-value lmdb c/kv-info %
+                                                          :keyword :bytes)
+                                            [c/wal-marker-a c/wal-marker-b]))))
+        protocol?       (and lease
+                             active?
+                             (or shared-wal? (some? installed)))
+        upgrade?        (and protocol? (nil? installed))
+        install-fence?  (and protocol? (not fenced?))
+        exclusive?      (or upgrade? install-fence? legacy-version?)]
+    (when pending?
+      (raise "Reopen with :multi-process-writes? true to finish the WAL upgrade"
+             {:dir dir :error :txlog/upgrade-pending}))
     (when (and lease
-               (:wal? @info-ref)
+               wal?
                (not active?))
       (protocol/ensure-exclusive-compat-lease! lease dir)
-      (when (:wal-writer-protocol @info-ref)
+      (when (or installed fenced? legacy-version?)
         (raise "Cannot roll back an upgraded WAL database"
                {:dir dir :error :txlog/wal-required})))
-    (when wal?
-      (when upgrade?
-        (protocol/ensure-exclusive-compat-lease! lease dir)
-        ;; Reopen resumes the upgrade if the process dies before the
-        ;; marker transaction. Older binaries must already see the gate.
-        (write-version-file dir-file c/wal-writer-storage-version))
-      (when-not (or upgrade? (= 1 (:wal-writer-protocol @info-ref)))
+    (when protocol?
+      (when-not (or upgrade? (= 1 installed))
         (raise "Unsupported WAL writer protocol" {:dir dir}))
       (when (and (false? (:wal-commit-marker? opts))
                  (not upgrade?))
-        (raise "Shared WAL requires commit markers" {:dir dir}))
+        (raise "WAL writer protocol requires commit markers" {:dir dir}))
+      (when exclusive?
+        (protocol/ensure-exclusive-compat-lease! lease dir))
+      (when install-fence?
+        ;; Fence older opens before recovery can write a version-2 marker.
+        (protocol/publish-wal-writer-marker! dir))
       (when (and upgrade?
                  (false? (:wal-commit-marker? @info-ref)))
         (vswap! info-ref assoc :upgrading-markerless-wal? true))
@@ -305,15 +328,19 @@
       (when shared-wal?
         (vswap! info-ref assoc :wal-writer-lock
                 (writer/open! dir (:wal-writer-lock-timeout-ms opts)))))
+    (when (and active? legacy-version?)
+      (write-version-file dir-file c/version))
     (let [wrapped (l/wrap-open-kv lmdb)]
       (when (and upgrade?
                  (not (i/closed-kv? lmdb)))
         ((requiring-resolve 'datalevin.kv.txlog/finish-protocol-upgrade!)
          lmdb)
         (i/sync lmdb 1)
-        (vswap! info-ref dissoc :upgrading-markerless-wal?)
-        (when shared-wal?
-          (protocol/downgrade-compat-lease! lease dir)))
+        (vswap! info-ref dissoc :upgrading-markerless-wal?))
+      (when (and shared-wal?
+                 exclusive?
+                 (not (i/closed-kv? lmdb)))
+        (protocol/downgrade-compat-lease! lease dir))
       wrapped)))
 
 (defn- open-kv*
@@ -350,9 +377,10 @@
                               (= "rollback" (some-> (:wal-rollout-mode opts)
                                                     name)))
         disabled?         (::read-only-reason opts)
-        want-upgrade?     (and (true? (:wal? opts))
+        want-upgrade?     (and shared-wal?
+                               (true? (:wal? opts))
                                (not rollback?)
-                               (not (wal-format? dir-file)))
+                               (not (protocol/wal-writer-marker? dir)))
         opts              (dissoc opts ::read-only-reason
                                   :wal-writer-protocol :wal-writer-lock
                                   :runtime-opts :compression
@@ -456,7 +484,7 @@
                 _ (set-key-compressor lmdb key-codec)
                 _ (set-val-compressor lmdb value-codec)
                 stored-info loaded-info
-                loaded-info (read-legacy-store-mode lmdb loaded-info)
+                loaded-info (read-legacy-store-mode lmdb loaded-info opts)
                 merged-info (assoc (merge loaded-info info)
                                    :dbis (:dbis loaded-info)
                                    :compression manifest
@@ -474,8 +502,8 @@
                            {:dir dir :error :txlog/ha-node-standalone-write}))
                 merged-info (cond-> merged-info ha? (assoc :ha-mode
                                                            :consensus-lease))
-                merged-info (retain-wal-durability-profile!
-                              lmdb loaded-info merged-info)]
+                merged-info (retain-wal-options!
+                              lmdb stored-info merged-info)]
             (if (empty? loaded-info)
               (vreset! info-ref
                        (assoc (init-info lmdb merged-info)
@@ -571,7 +599,7 @@
           version
           (do
             (when-not (or (= version c/version)
-                          (= version c/wal-writer-storage-version))
+                          (= version legacy-wal-storage-version))
               (if-let [{:keys [major minor patch] :as stored-version}
                        (c/parse-version version)]
                 (let [current-version (c/parse-version c/version)
@@ -579,7 +607,6 @@
                       order           (long (c/compare-storage-versions
                                               stored-version current-version))]
                   (cond
-                    (in-place-wal-upgrade? stored-version current-version) nil
                     (neg? order)
                     (do
                       (when (pre-lease-wal? dir opts stored-version)
