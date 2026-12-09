@@ -266,8 +266,8 @@
         (append-mixed-update! additions options info tx operand false)
         ;; Preserve legacy numeric/key behavior outside symbolic analysis,
         ;; including correction before datom ID coercion.
-        (.add additions (datom e a (prepare/correct-value-with-props
-                                     options props a v) tx)))
+        (let [value (prepare/correct-value-with-props options props a v)]
+          (.add additions (datom e a value tx))))
       (.-typed? info))))
 
 (defn- bind-mixed-additions
