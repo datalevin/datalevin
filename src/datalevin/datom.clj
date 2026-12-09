@@ -96,15 +96,16 @@
   (assoc [d k v] (assoc-datom d k v)))
 
 (defn datom
-  (^Datom [e a v] (Datom. e a v tx0 0 nil))
-  (^Datom [e a v tx] (Datom. e a v tx 0 nil))
+  (^Datom [^long e a v] (Datom. e a v tx0 0 nil))
+  (^Datom [^long e a v ^long tx] (Datom. e a v tx 0 nil))
   (^Datom [e a v tx added]
-   (Datom. e a v (if added tx (- ^long tx)) 0 nil)))
+   (let [tx (long tx)]
+     (datom e a v (if added tx (- tx))))))
 
 (defn delete
   "create a datom that means deleting it"
   [^Datom d]
-  (datom (.-e d) (.-a d) (.-v d) (.-tx d) false))
+  (datom (.-e d) (.-a d) (.-v d) (- (.-tx d))))
 
 (defn datom? [x] (instance? Datom x))
 
