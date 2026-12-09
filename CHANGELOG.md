@@ -37,7 +37,10 @@
   It can combine match counts from independent branches, build branch counts
   in parallel, and use a bitmap to test attribute presence without materializing
   the join result.
-- [HA] reduce latency by removing unneeded timer calls.
+- [HA] reduce latency by removing unnecessary system clock calls.
+- [WAL] embedded WAL databases default to exclusive process ownership. Set
+  `:multi-process-writes? true` on each embedded open to share a database
+  across JVMs. Servers retain exclusive ownership in all modes.
 - [Bench] add skewed and correlated variety of TPC-H (JCC-H), TPC-DS (DSB) and
   STATS-CEB benchmarks.
 - [Deps] update deps.

@@ -90,6 +90,7 @@
             schema-update-required? transact-schema update-schema
             validate-schema-operations]]
    [datalevin.storage.tuples :as tuples]
+   [datalevin.tx-state.protocol :as protocol]
    [datalevin.util :as u :refer [conjv raise]]
    [datalevin.validate :as vld]
    [datalevin.vector :as v])
@@ -3936,6 +3937,22 @@
          opts
          dir
          (or dir (u/tmp-dir (str "datalevin-" (UUID/randomUUID))))
+         ^Store shared-store    (current-shared-local-store dir)
+         _ (when shared-store
+             (let [info @(i/kv-info (.-lmdb shared-store))
+                   ^java.nio.channels.FileLock lock
+                   (some-> (:compat-open-lease info) :lock deref)]
+               (when (and (or protocol/*exclusive-native-open?*
+                              (:exclusive-write-lease? kv-opts)
+                              (:ha-mode kv-opts))
+                          lock
+                          (.isShared lock))
+                 (raise "Exclusive open conflicts with a shared store"
+                        {:dir dir :error :txlog/write-protocol-in-use}))
+               (when (and (:wal? kv-opts)
+                          (not (:wal? info)))
+                 (raise "Reopen the store to enable WAL"
+                        {:dir dir :error :txlog/upgrade-pending}))))
          persisted-opts         (load-existing-store-opts dir kv-opts)
          persisted-kv-opts
          (c/canonicalize-wal-opts
@@ -3951,7 +3968,6 @@
          (cond-> (merge persisted-kv-opts kv-opts)
            wal-default-kv-opts (#(merge wal-default-kv-opts %)))
          opened-with-wal?       (true? (:wal? kv-opts))
-         ^Store shared-store    (current-shared-local-store dir)
          lmdb
          (or (some-> shared-store .-lmdb)
              (lmdb/open-kv dir (cond-> kv-opts
@@ -3987,10 +4003,11 @@
                  store-opts
                  (store-visible-opts opts4)
                  dir-key (shared-local-store-key dir)]
-             (if raw-open-metadata?
-               (transact-opts-raw lmdb opts4)
-               (transact-opts lmdb opts4))
-             (ensure-open-last-modified! lmdb raw-open-metadata?)
+             (when-not (:wal-read-only-reason @(i/kv-info lmdb))
+               (if raw-open-metadata?
+                 (transact-opts-raw lmdb opts4)
+                 (transact-opts lmdb opts4))
+               (ensure-open-last-modified! lmdb raw-open-metadata?))
              (if shared-store
                (attach-shared-store! shared-store lmdb s-domains opts4
                                      store-opts dir-key)

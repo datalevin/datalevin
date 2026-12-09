@@ -16,7 +16,12 @@
    [java.util.concurrent ConcurrentHashMap]
    [java.util.concurrent.atomic AtomicBoolean AtomicInteger]))
 
+(def ^:dynamic *exclusive-native-open?* false)
+
 (defonce ^:private ^ConcurrentHashMap holders (ConcurrentHashMap.))
+(defonce ^:private ^ConcurrentHashMap compat-holders (ConcurrentHashMap.))
+(def ^:dynamic *replacement-lease* nil)
+
 (def ^:private modes #{:legacy-writer-v1 :kv-independent-v1})
 (def ^:private open-options
   (into-array OpenOption [StandardOpenOption/CREATE StandardOpenOption/READ
@@ -88,6 +93,10 @@
                       {:error :txlog/write-protocol-in-use :dir dir
                        :retryable? false}))))
 
+(defn- in-use! [dir]
+  (throw (ex-info "Environment write protocol is already in use"
+                  {:error :txlog/write-protocol-in-use :dir dir})))
+
 (defn ^:redef acquire-write-protocol-lease!
   "Acquire an exclusive independent-mode or shared compatibility-mode lease.
   Same-JVM handles share a canonical-path holder; mode/identity must match."
@@ -101,6 +110,7 @@
   (let [dir (.getCanonicalPath (io/file dir))]
     (phase! :before-protocol-lease dir)
     (locking holders
+      (when (.containsKey compat-holders dir) (in-use! dir))
       (let [holder
             (if-let [holder (.get holders dir)]
               (do
@@ -164,33 +174,87 @@
     (when (= :kv-independent-v1 (:mode (read-write-protocol-marker dir)))
       (mismatch! dir :legacy-writer-v1 :kv-independent-v1))))
 
+(defn- retain-lease [lease]
+  (.incrementAndGet ^AtomicInteger (:references lease))
+  (assoc lease :released? (AtomicBoolean. false)))
+
 (defn acquire-compat-open-lease!
-  "Hold a shared protocol lock for a compatibility native environment. Do not
-  publish a mode marker or change compatibility metadata. Check the marker
-  under the lock, closing the race with independent runtime creation."
-  [dir]
-  (when-not *independent-native-open?*
-    (let [directory
-          (.toPath (io/file dir))
-          _ (Files/createDirectories
-              directory (make-array java.nio.file.attribute.FileAttribute 0))
-          channel
-          (FileChannel/open
-            (.toPath (io/file dir "write-protocol.lock")) open-options)]
-      (try
-        (let [lock (lock! channel dir true)]
-          (assert-native-open! dir)
-          {:channel channel :lock lock :released? (AtomicBoolean. false)})
-        (catch Throwable t (.close channel) (throw t))))))
+  "Hold one channel per directory. A snapshot replacement can transfer its
+  exclusive lease between native handles without releasing the OS lock."
+  ([dir] (acquire-compat-open-lease! dir false))
+  ([dir exclusive?]
+   (when-not *independent-native-open?*
+     (let [dir (.getCanonicalPath (io/file dir))]
+       (locking holders
+         (if-let [owner (.get compat-holders dir)]
+           (if (identical? (:channel owner) (:channel *replacement-lease*))
+             (retain-lease owner)
+             (in-use! dir))
+           (do
+             (when (.containsKey holders dir) (in-use! dir))
+             (Files/createDirectories
+               (.toPath (io/file dir))
+               (make-array java.nio.file.attribute.FileAttribute 0))
+             (let [channel (FileChannel/open
+                             (.toPath (io/file dir "write-protocol.lock"))
+                             open-options)]
+               (try
+                 (let [lock  (lock! channel dir (not exclusive?))
+                       lease {:dir dir :channel channel :lock (volatile! lock)
+                              :references (AtomicInteger. 1)
+                              :released? (AtomicBoolean. false)}]
+                   (assert-native-open! dir)
+                   (.put compat-holders dir lease)
+                   lease)
+                 (catch Throwable t (.close channel) (throw t)))))))))))
+
+(defn ensure-exclusive-compat-lease!
+  "Require sole ownership for an upgrade or a single-process WAL writer."
+  ([lease dir] (ensure-exclusive-compat-lease! lease dir true))
+  ([{:keys [channel lock]} dir upgrade?]
+   (when (.isShared ^FileLock @lock)
+     (.release ^FileLock @lock)
+     (try
+       (vreset! lock (lock! channel dir false))
+       (assert-native-open! dir)
+       (catch Exception e
+         (when-not (.isValid ^FileLock @lock)
+           (vreset! lock (lock! channel dir true)))
+         (if upgrade?
+           (throw (ex-info "Close other database handles before the WAL upgrade"
+                           {:error :txlog/upgrade-pending :dir dir} e))
+           (throw e)))))))
+
+(defn downgrade-compat-lease!
+  "Convert the exclusive upgrade lease to the ordinary shared native lease."
+  [{:keys [channel lock]} dir]
+  (.release ^FileLock @lock)
+  (vreset! lock (lock! channel dir true))
+  (assert-native-open! dir))
 
 (defn release-compat-open-lease!
   "Release only after native teardown, or when native creation never started."
   [lease]
-  (when (and lease
-             (.compareAndSet ^AtomicBoolean (:released? lease) false
-                             true))
-    (try (.release ^FileLock (:lock lease))
-         (finally (.close ^FileChannel (:channel lease))))))
+  (locking holders
+    (when (and lease
+               (.compareAndSet ^AtomicBoolean (:released? lease) false true)
+               (zero? (.decrementAndGet ^AtomicInteger (:references lease))))
+      (try (.release ^FileLock @(:lock lease))
+           (finally
+             (.close ^FileChannel (:channel lease))
+             (.remove compat-holders (:dir lease)))))))
+
+(defn with-replacement-lease!
+  "Keep the live directory exclusively owned across close, swap and reopen."
+  [dir lease f]
+  (let [owner (if lease
+                (locking holders
+                  (ensure-exclusive-compat-lease! lease dir)
+                  (retain-lease lease))
+                (acquire-compat-open-lease! dir true))]
+    (try
+      (binding [*replacement-lease* owner] (f))
+      (finally (release-compat-open-lease! owner)))))
 
 (defn bind-lifetime!
   "Tie protocol ownership to native lifetime before publishing the environment."

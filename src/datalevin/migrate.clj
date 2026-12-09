@@ -111,6 +111,24 @@
       (io/copy in out))
     script))
 
+(defn legacy-wal?
+  "Inspect pre-lease WAL metadata with the source version's read-only LMDB."
+  [dir major minor patch]
+  (let [jar    (ensure-jar major minor patch)
+        script (File/createTempFile "datalevin-wal-probe-" ".clj")]
+    (try
+      (with-open [in (io/input-stream
+                       (io/resource "datalevin/migration_wal_probe.clj"))]
+        (io/copy in script))
+      (case (.trim ^String (run-cmd
+                             (into ["java"] (concat java-opts
+                                                   ["-cp" jar "clojure.main"
+                                                    (.getPath script) dir]))))
+        "true" true
+        "false" false
+        (raise "Unable to identify legacy WAL mode" {:dir dir}))
+      (finally (Files/deleteIfExists (.toPath script))))))
+
 (defn- start-export
   [jar dir ^File tmp-root resource target kv-types]
   (let [_       (copy-export-script tmp-root "datalevin/migration_kv_codec.clj"

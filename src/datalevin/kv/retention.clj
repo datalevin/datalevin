@@ -12,6 +12,7 @@
   (:require
    [datalevin.constants :as c]
    [datalevin.interface :as i]
+   [datalevin.lmdb :as l]
    [datalevin.kv.txlog :as kvtx
     :refer [read-commit-marker-state txlog-backup-pin-floor-state
             txlog-config-enabled? txlog-replica-floor-state
@@ -339,14 +340,18 @@
        (let [result
              (if-let [state (txlog/state db)]
                (or (try
-                     (txlog/try-with-maintenance-lock
-                       state
-                       #(with-runtime-txlog-state-guard
-                          db
-                          (fn []
-                            (if (identical? state (txlog/state db))
-                              (collect!)
-                              ::retry))))
+                     (locking (l/write-txn db)
+                       (kvtx/with-writer!
+                         db
+                         (fn []
+                           (txlog/try-with-maintenance-lock
+                             state
+                             #(with-runtime-txlog-state-guard
+                                db
+                                (fn []
+                                  (if (identical? state (txlog/state db))
+                                    (collect!)
+                                    ::retry)))))))
                      (catch Exception e
                        (assoc (empty-gc-result dry-run?)
                               :errors

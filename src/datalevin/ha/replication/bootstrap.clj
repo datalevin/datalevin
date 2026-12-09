@@ -19,6 +19,7 @@
    [datalevin.interface :as i]
    [datalevin.kv :as kv]
    [datalevin.storage :as st]
+   [datalevin.tx-state.protocol :as protocol]
    [datalevin.util :as u :refer [raise]]
    [taoensso.timbre :as log])
   (:import
@@ -40,7 +41,6 @@
 (def ^:private sync-ha-snapshot-install-target!
   snap/sync-ha-snapshot-install-target!)
 (def ^:private copy-dir-contents! snap/copy-dir-contents!)
-(def ^:private move-path! snap/move-path!)
 (def ^:private write-ha-snapshot-install-marker!
   snap/write-ha-snapshot-install-marker!)
 (def ^:private delete-ha-snapshot-install-marker!
@@ -364,7 +364,7 @@
        :txlog-last-applied-lsn    (or txlog-last-lsn 0)
        :install-last-applied-lsn  install-last-lsn})))
 
-(defn install-ha-local-snapshot!
+(defn- install-snapshot-under-lease!
   [m snapshot-dir]
   (let [store (:store m)]
     (if-not (instance? IStore store)
@@ -375,7 +375,8 @@
       (let [env-dir        (i/dir store)
             backup-dir     (str env-dir ".ha-backup-" (UUID/randomUUID))
             stage-dir      (str env-dir ".ha-install-" (UUID/randomUUID))
-            install-marker {:backup-dir    backup-dir
+            install-marker {:payload-swap? true
+                            :backup-dir    backup-dir
                             :stage-dir     stage-dir
                             :db-name       (some-> store i/db-name)
                             :created-at-ms (System/currentTimeMillis)}
@@ -401,7 +402,7 @@
               (write-ha-snapshot-install-marker!
                 env-dir
                 (assoc install-marker :stage :backup-moving))
-              (move-path! env-dir backup-dir)
+              (snap/move-payload! env-dir backup-dir)
               (write-ha-snapshot-install-marker!
                 env-dir
                 (assoc install-marker :stage :backup-moved))
@@ -410,7 +411,8 @@
               (write-ha-snapshot-install-marker!
                 env-dir
                 (assoc install-marker :stage :snapshot-staged))
-              (move-path! stage-dir env-dir)
+              (snap/move-payload! stage-dir env-dir)
+              (u/delete-files stage-dir)
               (sync-ha-snapshot-install-target! env-dir)
               (let [new-store (open-ha-store-dbis!
                                 (st/open env-dir nil open-opts))
@@ -505,6 +507,17 @@
                                      {:restore-message (ex-message restore-e)
                                       :restore-data
                                       (ex-data restore-e)})}}))))))))))))
+
+(defn install-ha-local-snapshot! [m snapshot-dir]
+  (let [store (:store m)]
+    (if (instance? datalevin.storage.Store store)
+      (let [db    (.-lmdb ^datalevin.storage.Store store)
+            lease (:compat-open-lease @(i/kv-info db))]
+        (protocol/with-replacement-lease!
+          (i/dir store) lease
+          #(binding [protocol/*exclusive-native-open?* true]
+             (install-snapshot-under-lease! m snapshot-dir))))
+      (install-snapshot-under-lease! m snapshot-dir))))
 
 (defn bootstrap-ha-follower-from-snapshot*
   [{:keys [normalize-ha-bootstrap-retry-state

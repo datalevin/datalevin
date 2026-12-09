@@ -51,7 +51,7 @@
 
 (def ^:const commit-marker-slot-payload-size 60)
 (def ^:const commit-marker-slot-size (+ commit-marker-slot-payload-size 4))
-(def ^:const commit-marker-format-major 1)
+(def ^:const commit-marker-format-major 2)
 (def ^:private segment-prealloc-mode-values #{:native :none})
 
 (defmacro ^:private with-wal-use [state & body]
@@ -211,7 +211,7 @@
              {:wal-durability-profile profile
               :allowed                allowed})))
   (let [version (long (commit-marker-version info))]
-    (when-not (= version commit-marker-format-major)
+    (when-not (<= 1 version commit-marker-format-major)
       (raise "Unsupported WAL commit marker version"
              {:wal-commit-marker-version version
               :supported                 commit-marker-format-major})))
@@ -392,10 +392,11 @@
         last-committed
         (long (max last-from-seg
                    (long (or (:wal-recovery-floor info) 0))))
-        last-durable        (long (min last-committed
-                                       (max meta-durable-lsn last-from-seg
-                                            (long (or (:wal-recovery-floor info)
-                                                      0)))))
+        last-durable        (if (:wal-writer-protocol info)
+                              (min last-committed meta-durable-lsn)
+                              (max (min last-committed meta-durable-lsn)
+                                   last-from-seg
+                                   (long (or (:wal-recovery-floor info) 0))))
         last-applied        (long (min last-committed
                                        (max 0 meta-applied-lsn)))
         startup-watermark-warning
@@ -426,6 +427,11 @@
                                  (not= prealloc-mode :none))
         state
         {:dir dir
+         :writer-lock (:wal-writer-lock info)
+         :protocol-v2? (boolean (:wal-writer-protocol info))
+         :next-segment-file (volatile! nil)
+         :tail-probe (when (:wal-writer-lock info)
+                       (ByteBuffer/allocate tcodec/record-header-size))
          :fault-context
          (select-keys
            info
@@ -434,6 +440,8 @@
             :db-name])
 
          :meta-path meta-path
+         :meta-channel (volatile! nil)
+         :meta-lock-channel (volatile! nil)
          :meta-lock-path (meta-lock-path dir)
          :sync-lock-path (sync-lock-path dir)
          :sync-lock-channel (volatile! nil)
@@ -1121,6 +1129,7 @@
                      :txlog-segment-id (long (:segment-id append-info))
                      :txlog-record-offset (long (:offset append-info))
                      :txlog-record-crc (long (or (:checksum append-info) 0))
+                     :txlog-record-end (:end-offset append-info)
                      :updated-ms (long (or (:now-ms append-info)
                                            (System/currentTimeMillis)))}
            slot     (tcodec/encode-commit-marker-slot marker)
@@ -1287,6 +1296,8 @@
                (not (identical? f hook))) (hook state round))))
 
 (defn- after-sync-round! [state round hook]
+  (when (:writer-lock state)
+    (publish-meta-durable! state (:target-lsn round)))
   (when-let [f (:after-sync! (control state))]
     (f state round))
   (when hook (hook state round)))

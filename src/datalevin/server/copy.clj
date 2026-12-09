@@ -212,7 +212,9 @@
         db-identity       (or (:db-identity store-opts)
                               (:db-identity kv-opts)
                               stored-db-identity)]
-    (cond-> (assoc base-meta :db-name db-name :storage-version c/version)
+    (cond-> (assoc base-meta :db-name db-name :storage-version
+                   (if (:wal-writer-protocol kv-opts)
+                     c/wal-writer-storage-version c/version))
       (some? db-identity)
       (assoc :db-identity db-identity)
 
@@ -236,7 +238,7 @@
     c/wal-snapshot-current-lsn c/wal-snapshot-previous-lsn
     :wal-backup-pins :wal-replica-floors :wal-backup-pin-floor-lsn
     :wal-replica-floor-lsn :wal-snapshot-current-lsn :wal-snapshot-previous-lsn
-    :wal-snapshot-floor-lsn :wal-dir :snapshot-dir})
+    :wal-snapshot-floor-lsn :wal-dir :snapshot-dir :wal-writer-protocol})
 
 (defn- without-source-directories
   [opts]

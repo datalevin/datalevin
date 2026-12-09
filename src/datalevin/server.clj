@@ -26,6 +26,7 @@
    [datalevin.binding.cpp :as cpp]
    [datalevin.binding.cpp.lifecycle :as kv-lifecycle]
    [datalevin.protocol :as p]
+   [datalevin.tx-state.protocol :as lease]
    [datalevin.storage :as st]
    [datalevin.storage.options :as store-opts]
    [datalevin.storage.schema :as store-schema]
@@ -103,6 +104,12 @@
 (declare store-closed?)
 (declare ensure-ha-client-op-dbi-open!)
 
+(defn- open-owned-store [dir schema opts]
+  (binding [lease/*exclusive-native-open?* true] (st/open dir schema opts)))
+
+(defn- open-owned-kv [dir opts]
+  (binding [lease/*exclusive-native-open?* true] (l/open-kv dir opts)))
+
 (defn- reopen-store
   [store]
   (cond
@@ -114,7 +121,7 @@
           (catch Throwable _
             nil)))
       (dha/recover-ha-local-store-dir-if-needed! env-dir)
-      (st/open env-dir (i/schema store) (i/opts store)))
+      (open-owned-store env-dir (i/schema store) (i/opts store)))
 
     (instance? ILMDB store)
     (let [env-dir  (i/env-dir store)
@@ -125,7 +132,7 @@
           (catch Throwable _
             nil)))
       (ensure-ha-client-op-dbi-open!
-        (l/open-kv env-dir env-opts)))
+        (open-owned-kv env-dir env-opts)))
 
     :else
     (raise "Unknown store" {})))
@@ -1534,10 +1541,10 @@
     (if datalog?
       (do
         (dha/recover-ha-local-store-dir-if-needed! dir)
-        (st/open dir))
+        (open-owned-store dir nil nil))
       (resources/with-acquired
         (fn [own!]
-          (let [lmdb (own! (l/open-kv dir) i/close-kv)]
+          (let [lmdb (own! (open-owned-kv dir {}) i/close-kv)]
             (ensure-ha-client-op-dbi-open! lmdb)
             (doseq [dbi dbis :when (i/dbi-opts lmdb dbi)]
               (i/get-dbi lmdb dbi false))
@@ -1557,7 +1564,7 @@
           (let [env-dir (i/dir store)]
             (close-store store)
             (dha/recover-ha-local-store-dir-if-needed! env-dir)
-            (st/open env-dir schema opts))
+            (open-owned-store env-dir schema opts))
           (do
             ;; Preserve the legacy remote open-with-schema behavior for plain
             ;; stores, but never synthesize follower-local schema rows on HA
@@ -1813,14 +1820,11 @@
                           (do
                             (dha/recover-ha-local-store-dir-if-needed!
                               dir)
-                            (st/open
-                              dir
-                              open-schema
-                              opts))
+                            (open-owned-store dir open-schema opts))
 
                           :key-value
                           (ensure-ha-client-op-dbi-open!
-                            (l/open-kv dir opts)))
+                            (open-owned-kv dir opts)))
                         (catch Exception e
                           (if (multiple-lmdb-open-error? e)
                             (or
@@ -1946,9 +1950,9 @@
   [root password]
   (resources/with-acquired
     (fn [own!]
-      (let [sys-conn (own! (d/get-conn (str root u/+separator+ c/system-dir)
-                                     server-schema)
-                           d/close)]
+      (let [dir      (str root u/+separator+ c/system-dir)
+            store    (own! (open-owned-store dir server-schema nil) i/close)
+            sys-conn (own! (d/conn-from-db (db/new-db store)) d/close)]
         (when (= 0 (i/datom-count (.-store ^DB (d/db sys-conn)) c/eav))
           (let [s   (salt)
                 h   (password-hashing password s)
@@ -2049,7 +2053,7 @@
           (close-store store))
         (dha/recover-ha-local-store-dir-if-needed! env-dir)
         (add-store server db-name
-                   (st/open env-dir schema old-opts)
+                   (open-owned-store env-dir schema old-opts)
                    true
                    (:ha-runtime-opts rollback-backup)))
       (catch Throwable rollback-t

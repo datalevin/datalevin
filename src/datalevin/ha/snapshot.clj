@@ -16,17 +16,17 @@
    [datalevin.db :as db]
    [datalevin.interface :as i]
    [datalevin.kv :as kv]
-   [datalevin.util :as u :refer [raise]]
-   [taoensso.timbre :as log])
+   [datalevin.tx-state.protocol :as protocol]
+   [datalevin.util :as u :refer [raise]])
   (:import
    [datalevin.io PosixFsync]
    [datalevin.interface IStore ILMDB]
    [datalevin.storage Store]
    [java.io File]
    [java.nio.channels FileChannel]
+   [java.nio.charset StandardCharsets]
    [java.nio.file AtomicMoveNotSupportedException Files Paths
-    StandardCopyOption StandardOpenOption]
-   [java.util UUID]))
+    StandardCopyOption StandardOpenOption]))
 
 (def ^"[Ljava.nio.file.StandardOpenOption;"
   ha-sync-read-open-options
@@ -45,10 +45,16 @@
     (when (.exists parent)
       (fsync-ha-snapshot-path! (.getPath parent)))))
 
+(defn- payload-files [dir]
+  ;; Closing even a second descriptor to a locked inode drops POSIX locks.
+  (remove #(contains? #{"write-protocol.lock" "wal-writer.lock"}
+                      (.getName ^File %))
+          (u/list-files dir)))
+
 (defn sync-ha-snapshot-dir-tree!
   [dir]
   (doseq [^File f (sort-by #(.getName ^File %)
-                           (or (u/list-files dir) []))]
+                           (payload-files dir))]
     (if (.isDirectory f)
       (sync-ha-snapshot-dir-tree! (.getPath f))
       (fsync-ha-snapshot-path! (.getPath f))))
@@ -63,7 +69,7 @@
 (defn copy-dir-contents!
   [src-dir dest-dir]
   (u/create-dirs dest-dir)
-  (doseq [^File f (or (u/list-files src-dir) [])]
+  (doseq [^File f (payload-files src-dir)]
     (let [dst (str dest-dir u/+separator+ (.getName f))]
       (if (.isDirectory f)
         (copy-dir-contents! (.getPath f) dst)
@@ -88,6 +94,17 @@
                  {:error :ha/follower-snapshot-atomic-move-unsupported
                   :src src
                   :dst dst})))))
+
+(defn move-payload!
+  "Move payload entries under the lifetime lease. Preserve the live directory
+  and both lock inodes. A partial backup can be moved back entry by entry."
+  [src dst]
+  (u/create-dirs dst)
+  (fsync-ha-snapshot-parent-dir! dst)
+  (doseq [^File file (payload-files src)]
+    (move-path! (.getPath file) (.getPath (File. ^String dst (.getName file)))))
+  (fsync-ha-snapshot-path! src)
+  (fsync-ha-snapshot-path! dst))
 
 (def ^:private ha-snapshot-install-marker-suffix
   ".ha-snapshot-install.edn")
@@ -131,10 +148,8 @@
 (defn write-ha-snapshot-install-marker!
   [env-dir marker]
   (let [marker-path (ha-snapshot-install-marker-path env-dir)]
-    (spit marker-path
-          (str (pr-str marker) "\n"))
-    (fsync-ha-snapshot-path! marker-path)
-    (fsync-ha-snapshot-parent-dir! marker-path)))
+    (u/durably-replace-file!
+      marker-path (.getBytes (pr-str marker) StandardCharsets/UTF_8))))
 
 (defn delete-ha-snapshot-install-marker!
   [env-dir]
@@ -150,158 +165,40 @@
              (u/file-exists stage-dir))
     (u/delete-files stage-dir)))
 
-(defn- ha-snapshot-install-displaced-path
-  [env-dir]
-  (str env-dir ".ha-restore-displaced-" (UUID/randomUUID)))
+(defn- recover-under-lease! [dir]
+  (when-let [{:keys [backup-dir stage payload-swap?] :as marker}
+             (read-ha-snapshot-install-marker dir)]
+    (when-not (#{:prepare :backup-moving :backup-moved :snapshot-staged} stage)
+      (raise "Unknown HA snapshot installation stage" marker))
+    (cond
+      (and payload-swap?
+           (= stage :backup-moving))
+      (when (u/file-exists backup-dir) (move-payload! backup-dir dir))
 
-(defn restore-ha-snapshot-install-backup!
-  [env-dir backup-dir]
-  (let [displaced-dir
-        (when (u/file-exists env-dir)
-          (let [displaced-dir (ha-snapshot-install-displaced-path env-dir)]
-            (move-path! env-dir displaced-dir)
-            displaced-dir))]
-    (try
-      (move-path! backup-dir env-dir)
-      (when (and displaced-dir
-                 (u/file-exists displaced-dir))
-        (u/delete-files displaced-dir))
-      (catch Exception e
-        (when (and displaced-dir
-                   (u/file-exists displaced-dir)
-                   (not (u/file-exists env-dir))
-                   (u/file-exists backup-dir))
-          (try
-            (move-path! displaced-dir env-dir)
-            (catch Exception rollback-e
-              (log/error
-                rollback-e
-                (clojure.core/str
-                  "HA snapshot install restore failed to roll back "
-                  "displaced store")
-                {:env-dir       env-dir
-                 :backup-dir    backup-dir
-                 :displaced-dir displaced-dir}))))
-        (throw e)))))
+      (u/file-exists backup-dir)
+      (do
+        ;; Keep the backup until marker removal is durable. A crash during
+        ;; rollback can restart the copy. This also restores legacy backups.
+        (doseq [^File f (payload-files dir)] (u/delete-files (.getPath f)))
+        (copy-dir-contents! backup-dir dir)
+        (sync-ha-snapshot-install-target! dir))
 
-(defn- recover-ha-snapshot-install-from-backup!
-  [env-dir {:keys [backup-dir stage] :as marker} log-message]
-  (cond
-    (u/file-exists backup-dir)
-    (do
-      (log/warn log-message
-                {:env-dir    env-dir
-                 :backup-dir backup-dir
-                 :stage      stage})
-      (delete-ha-snapshot-install-stage-dir! marker)
-      (restore-ha-snapshot-install-backup! env-dir backup-dir)
-      (delete-ha-snapshot-install-marker! env-dir)
-      marker)
+      (not (u/file-exists (str dir u/+separator+ c/data-file-name)))
+      (raise "HA snapshot install backup is missing"
+             (assoc marker
+                    :error :ha/follower-snapshot-install-recovery-failed)))
+    (delete-ha-snapshot-install-stage-dir! marker)
+    (delete-ha-snapshot-install-marker! dir)
+    (when (u/file-exists backup-dir) (u/delete-files backup-dir))
+    marker))
 
-    (u/file-exists env-dir)
-    (do
-      (log/warn
-        (clojure.core/str
-          "Completing HA snapshot install recovery after backup was already "
-          "restored")
-        {:env-dir    env-dir
-         :backup-dir backup-dir
-         :stage      stage})
-      (delete-ha-snapshot-install-stage-dir! marker)
-      (delete-ha-snapshot-install-marker! env-dir)
-      marker)
+(defn recover-ha-local-snapshot-install! [dir]
+  (when (read-ha-snapshot-install-marker dir)
+    (if protocol/*replacement-lease*
+      (recover-under-lease! dir)
+      (protocol/with-replacement-lease! dir nil #(recover-under-lease! dir)))))
 
-    :else
-    (raise
-      "HA snapshot install backup is missing during recovery"
-      {:error      :ha/follower-snapshot-install-recovery-failed
-       :env-dir    env-dir
-       :backup-dir backup-dir
-       :stage      stage})))
-
-(defn recover-ha-local-snapshot-install!
-  [env-dir]
-  (when-let [{:keys [backup-dir stage] :as marker}
-             (read-ha-snapshot-install-marker env-dir)]
-    (case stage
-      :prepare
-      (cond
-        (u/file-exists backup-dir)
-        (do
-          (log/warn
-            "Recovering HA snapshot install from staged backup"
-            {:env-dir    env-dir
-             :backup-dir backup-dir
-             :stage      stage})
-          (delete-ha-snapshot-install-stage-dir! marker)
-          (restore-ha-snapshot-install-backup! env-dir backup-dir)
-          (delete-ha-snapshot-install-marker! env-dir)
-          marker)
-
-        (u/file-exists env-dir)
-        (do
-          (delete-ha-snapshot-install-stage-dir! marker)
-          (delete-ha-snapshot-install-marker! env-dir)
-          marker)
-
-        :else
-        (raise
-          "HA snapshot install marker has no recoverable store"
-          {:error      :ha/follower-snapshot-install-recovery-failed
-           :env-dir    env-dir
-           :backup-dir backup-dir
-           :stage      stage}))
-
-      :backup-moving
-      (cond
-        (u/file-exists backup-dir)
-        (do
-          (log/warn
-            "Recovering HA snapshot install while backup move was in progress"
-            {:env-dir    env-dir
-             :backup-dir backup-dir
-             :stage      stage})
-          (delete-ha-snapshot-install-stage-dir! marker)
-          (restore-ha-snapshot-install-backup! env-dir backup-dir)
-          (delete-ha-snapshot-install-marker! env-dir)
-          marker)
-
-        (u/file-exists env-dir)
-        (do
-          (delete-ha-snapshot-install-stage-dir! marker)
-          (delete-ha-snapshot-install-marker! env-dir)
-          marker)
-
-        :else
-        (raise
-          "HA snapshot install marker has no recoverable store"
-          {:error      :ha/follower-snapshot-install-recovery-failed
-           :env-dir    env-dir
-           :backup-dir backup-dir
-           :stage      stage}))
-
-      :backup-moved
-      (recover-ha-snapshot-install-from-backup!
-        env-dir
-        marker
-        "Recovering HA snapshot install after interrupted store swap")
-
-      :snapshot-staged
-      (recover-ha-snapshot-install-from-backup!
-        env-dir
-        marker
-        "Recovering HA snapshot install after interrupted staged snapshot")
-
-      (raise
-        "HA snapshot install marker has an unsupported stage"
-        {:error   :ha/follower-snapshot-install-marker-invalid
-         :env-dir env-dir
-         :marker  marker}))))
-
-(defn recover-ha-local-store-dir-if-needed!
-  [env-dir]
-  (when (read-ha-snapshot-install-marker env-dir)
-    (recover-ha-local-snapshot-install! env-dir)))
+(def recover-ha-local-store-dir-if-needed! recover-ha-local-snapshot-install!)
 
 (defn- close-best-effort!
   [f x]

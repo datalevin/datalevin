@@ -833,6 +833,10 @@
   [k v]
   (let [k (c/canonical-wal-option-key k)]
     (cond
+      (= k :multi-process-writes?)
+      (raise "Select :multi-process-writes? when opening the database"
+             {:option k :value v})
+
       (= k :wal-shared?)
       (when-not (false? v)
         (raise "Shared-WAL mode is no longer supported" {:option k :value v}))

@@ -688,7 +688,8 @@
               (buffer/close-bufval-quiet! stop-vp-w)
               (buffer/clean-buffer-quiet! k-comp-bf-w)
               (try
-                (.sync env 1)
+                (when-not (some #{:rdonly-env} (:flags @info))
+                  (.sync env 1))
                 (catch Throwable e
                   (when-not @close-error
                     (vreset! close-error e))))
@@ -699,6 +700,10 @@
                     (vreset! close-error e))))
               (when (@info :temp?) (u/delete-files (@info :dir)))))
           (when (.isClosed env)
+            (when (:txlog-state @info)
+              ((requiring-resolve 'datalevin.kv.txlog/close-txlog-state!) this))
+            (when-let [lock (:wal-writer-lock @info)]
+              (.close ^java.io.Closeable lock))
             (protocol/release-compat-open-lease! (:compat-open-lease @info))
             (lifecycle/release-local-kv-handle! dir-key)
             (swap! l/lmdb-dirs disj dir)
@@ -726,7 +731,7 @@
             :custom-type-cache :custom-payload-dbi-open? :runtime-opts
             :write-groups :native-lifetime :close-independent!
             :independent-control
-            :compat-open-lease
+            :compat-open-lease :wal-writer-lock :manual-writer-lock
             :unpublished-reader-lsn :await-native-publication!))
 
   (dbi-opts [_ dbi-name] (get-in @info [:dbis dbi-name]))

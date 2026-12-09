@@ -140,12 +140,52 @@
       (assoc :revision (inc (long (or (:revision current) -1)))
              :updated-ms (System/currentTimeMillis))))
 
-(defn- update-meta!
-  [state f]
+(defn- shared-meta-state [local disk]
+  (if disk
+    (let [disk-pos  [(:segment-id disk) (:segment-offset disk)]
+          local-pos [(:segment-id local) (:segment-offset local)]
+          position  (if (neg? (compare local-pos disk-pos)) disk local)]
+      (merge (merge-with max
+                         (select-keys disk [:revision :last-applied-lsn
+                                            :last-committed-lsn
+                                            :last-durable-lsn])
+                         local)
+             (select-keys position [:segment-id :segment-offset])))
+    local))
+
+(defn- shared-channel ^FileChannel [slot path]
+  (or @slot
+      (vreset! slot (seg/open-segment-channel path))))
+
+(defn- publish-shared-meta! [state local]
+  ;; The append monitor serializes these channels within this JVM. Keep both
+  ;; open across sync rounds to avoid opening three files for every fsync.
+  (let [lock-ch (shared-channel (:meta-lock-channel state)
+                                (:meta-lock-path state))
+        data-ch (shared-channel (:meta-channel state) (:meta-path state))]
+    (loop []
+      (if-let [lock (.tryLock lock-ch)]
+        (try
+          (let [disk (newer-slot (read-meta-slot-at data-ch 0)
+                                 (read-meta-slot-at data-ch
+                                                    codec/meta-slot-size))
+                value (next-meta-state (shared-meta-state local disk) identity)
+                slot  (bit-and (long (:revision value)) 1)]
+            (.position data-ch (* slot codec/meta-slot-size))
+            (seg/write-fully! data-ch
+                              (ByteBuffer/wrap (codec/encode-meta-slot value)))
+            value)
+          (finally (.release lock)))
+        (do (Thread/sleep 1) (recur))))))
+
+(defn- update-meta! [state f]
   (locking (or (:append-lock state) state)
-    (let [next-state (next-meta-state (base-meta-state state) f)
-          written    (write-meta-file! (:meta-path state) next-state
-                                       {:sync-mode :none})]
+    (let [local   (f (base-meta-state state))
+          written (if (:writer-lock state)
+                    (publish-shared-meta! state local)
+                    (write-meta-file! (:meta-path state)
+                                      (next-meta-state local identity)
+                                      {:sync-mode :none}))]
       (when-let [revision (:meta-revision state)]
         (vreset! revision (long (:revision written))))
       (when-let [applied (:meta-last-applied-lsn state)]

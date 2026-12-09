@@ -41,7 +41,7 @@
 
 (def ^:const commit-marker-slot-payload-size 60)
 (def ^:const commit-marker-slot-size (+ commit-marker-slot-payload-size 4))
-(def ^:const commit-marker-format-major 1)
+(def ^:const commit-marker-format-major 2)
 (def ^:private commit-marker-magic-bytes
   (byte-array [(byte 0x44) (byte 0x4c) (byte 0x43) (byte 0x4d)])) ; DLCM
 (def ^:private commit-payload-ha-term-flag 0x01)
@@ -402,7 +402,7 @@
   (.clear slot)
   (.limit slot commit-marker-slot-size)
   (.put slot ^bytes commit-marker-magic-bytes)
-  (.put slot (byte commit-marker-format-major))
+  (.put slot (byte (if (pos? (aget fields 7)) 2 1)))
   (.put slot (byte 0))
   (.putShort slot (short 0))
   (.putLong slot (aget fields 0))
@@ -411,8 +411,7 @@
   (.putLong slot (aget fields 3))
   (put-u32 slot (aget fields 4))
   (.putLong slot (aget fields 5))
-  ;; The original encoder zero-filled the unused tail of its 60-byte payload.
-  (.putLong slot 0)
+  (.putLong slot (aget fields 7))
   (let [^CRC32C crc (.get tl-crc32c)]
     (.reset crc)
     (.update crc (.array slot) (.arrayOffset slot)
@@ -423,7 +422,7 @@
 (defn new-commit-metadata
   "Create the environment-owned scratch used by internal WAL metadata puts."
   []
-  (CommitMetadata. (long-array 7)
+  (CommitMetadata. (long-array 8)
                    (ByteBuffer/allocate commit-marker-slot-size)))
 
 (defn prepare-commit-metadata!
@@ -439,6 +438,7 @@
       (aset-long fields 2 (long (:segment-id append-info)))
       (aset-long fields 3 (long (:offset append-info)))
       (aset-long fields 4 (long (or (:checksum append-info) 0)))
+      (aset-long fields 7 (long (or (:end-offset append-info) 0)))
       (aset-long fields 5 (long (or (:now-ms append-info)
                                   (System/currentTimeMillis))))))
   metadata)
@@ -449,6 +449,7 @@
            txlog-segment-id
            txlog-record-offset
            txlog-record-crc
+           txlog-record-end
            updated-ms]
     :or {revision 0
          applied-lsn 0
@@ -459,7 +460,7 @@
   (let [payload (big-endian-buffer!
                  (ByteBuffer/allocate commit-marker-slot-payload-size))]
     (.put payload ^bytes commit-marker-magic-bytes)
-    (.put payload (byte commit-marker-format-major))
+    (.put payload (byte (if txlog-record-end 2 1)))
     (.put payload (byte 0x00))
     (.putShort payload (short 0))
     (.putLong payload (long revision))
@@ -468,6 +469,7 @@
     (.putLong payload (long txlog-record-offset))
     (put-u32 payload (long txlog-record-crc))
     (.putLong payload (long updated-ms))
+    (.putLong payload (long (or txlog-record-end 0)))
     (let [^bytes payload-bytes (.array payload)
           slot
           (big-endian-buffer! (ByteBuffer/allocate commit-marker-slot-size))]
@@ -506,16 +508,22 @@
             txlog-record-offset (.getLong bf)
             txlog-record-crc    (long (read-int-unsigned bf))
             updated-ms          (.getLong bf)]
-        (when-not (= major commit-marker-format-major)
+        (when-not (<= 1 major commit-marker-format-major)
           (raise "Unsupported txn-log commit marker format major"
                  {:major major :expected commit-marker-format-major}))
-        {:revision revision
-         :applied-lsn applied-lsn
-         :txlog-segment-id txlog-segment-id
-         :txlog-record-offset txlog-record-offset
-         :txlog-record-crc txlog-record-crc
-         :updated-ms updated-ms
-         :checksum expected-check}))))
+        (let [end (when (= major 2) (.getLong bf))]
+          (when (and end
+                     (< (long end) txlog-record-offset))
+            (raise "Invalid WAL marker end offset" {:offset txlog-record-offset
+                                                    :end end}))
+          (cond-> {:revision revision
+                   :applied-lsn applied-lsn
+                   :txlog-segment-id txlog-segment-id
+                   :txlog-record-offset txlog-record-offset
+                   :txlog-record-crc txlog-record-crc
+                   :updated-ms updated-ms
+                   :checksum expected-check}
+            end (assoc :txlog-record-end end)))))))
 
 (defn ensure-fast-list
   ^FastList [x]

@@ -9,6 +9,37 @@ is sub-linear, e.g. 2 concurrent write threads may produce close to 2X
 throughput increase compared with a single write thread, while 4 threads produce
 a little over 3X increases.
 
+## Sharing an embedded WAL database
+
+By default, an embedded WAL writer takes an exclusive lease at open and keeps
+it until close. Commits skip the per-batch file lock and WAL tail check. A
+second process opening the directory for reads or writes receives
+`:txlog/write-protocol-in-use`. Servers and HA nodes always use this mode.
+
+To share a persistent KV or Datalog database on the same host, open it with
+`{:wal? true :multi-process-writes? true}` in each participating JVM. This
+option applies to the native open. To switch modes, close the database in
+all processes and reopen it with the desired options.
+
+In shared mode, each write batch takes an operating-system lock before
+reading the WAL position and keeps it through the LMDB commit. An explicit
+write transaction holds the lock for its full body. After a writer
+exits mid-commit, the next writer replays complete records before evaluating
+its own transaction. Keep both `write-protocol.lock` and `wal-writer.lock`
+in the database directory, including when processes are stopped.
+
+The default wait for another process is 30 seconds. Set
+`:wal-writer-lock-timeout-ms` when opening a handle to change it. A timeout
+returns `:txlog/writer-lock-timeout` before the transaction runs.
+
+**Upgrade.** Stop all processes using a 1.2.x database and prevent older
+binaries from restarting during the upgrade. Open the database once with this
+implementation and WAL enabled. It recovers the log, installs the new commit
+marker, and records storage version `1.3.0`. Older 1.2.x binaries will refuse
+the upgraded directory. Migrate a 1.0.x or 1.1.x WAL database offline to
+1.2.x first. An existing shared lease defers the upgrade. The KV handle can
+read, and writes report `:txlog/upgrade-pending` until a quiescent reopen.
+
 ## Enable WAL
 
 ### Datalog
@@ -59,8 +90,7 @@ For direct KV usage (`open-kv`), WAL is also off by default and must be enabled:
     {:wal? true}))
 ```
 
-One Datalevin process owns each WAL directory. Multi-process sharing of a WAL
-directory is unsupported. HA nodes use separate local WAL directories.
+Each HA node owns its own local database and WAL directory.
 
 ### LMDB flags
 

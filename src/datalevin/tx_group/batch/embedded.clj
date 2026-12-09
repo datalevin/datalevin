@@ -20,7 +20,8 @@
    [datalevin.tx-group.batch.rmw :as rmw]
    [datalevin.tx-group.failure :as failure]
    [datalevin.txlog :as wal]
-   [datalevin.txlog.append :as append])
+   [datalevin.txlog.append :as append]
+   [datalevin.txlog.writer-lock :as writer])
   (:import
    [datalevin.binding.cpp Rtx]
    [datalevin.cpp Txn]
@@ -158,6 +159,19 @@
            (> (aget ^longs datom-bytes 0) 4096)
            (not (aget conditional? 0)))
       (assoc :native-tail-bytes (aget ^longs datom-bytes 0))))))
+
+(defn- shared-writer-executor [raw execute!]
+  (fn [b]
+    (let [lock (try
+                 (kvtx/enter-writer! raw)
+                 (catch InterruptedException e
+                   (.interrupt (Thread/currentThread))
+                   (batch/cancel-before-dispatch! e))
+                 (catch clojure.lang.ExceptionInfo e
+                   (if (:retryable? (ex-data e))
+                     (batch/cancel-before-dispatch! e)
+                     (throw e))))]
+      (try (execute! b) (finally (writer/leave! lock))))))
 
 (defn attach!
   "Install the data collector once on an existing embedded WAL handle."
@@ -335,6 +349,8 @@
                               (when-let [committed! (:committed!
                                                       hooks)]
                                 (committed! b)))}})
+                run-batch! (cond->> (:executor runtime)
+                             (:writer-lock state) (shared-writer-executor raw))
                 c
                 (batch/create (fn [b]
                                 ;; Native commit and existing metadata cache
@@ -345,10 +361,8 @@
                                                   (if-let [wrap
                                                            (:wrap-execution
                                                              hooks)]
-                                                    (wrap #((:executor
-                                                              runtime) b) b)
-                                                    ((:executor runtime)
-                                                      b))))]
+                                                    (wrap #(run-batch! b) b)
+                                                    (run-batch! b))))]
                                   ;; Server admission precedes the native
                                   ;; monitor; explicit remote transactions
                                   ;; acquire their semaphore in that order.
@@ -564,7 +578,7 @@
                                 %)
                  :watermarks #(kvtx/txlog-watermarks raw)
                  :last-applied-lsn #(kvtx/local-applied-lsn raw)
-                 :force! #(kvtx/with-runtime-txlog-state-guard
+                 :force! #(kvtx/with-write-txn-lock-before-runtime-txlog-state
                             raw (fn [] (assoc (kvtx/txlog-force-sync! state)
                                               :watermarks
                                               (kvtx/txlog-watermarks-map

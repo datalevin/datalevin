@@ -71,14 +71,15 @@
                      (select-keys existing-opts [:key-type :value-type])
                      (select-keys supplied [:key-type :value-type]))
 
-              raw-existing?
-              (:raw-existing? @info)
+              read-only? (contains? (set (:flags @info)) :rdonly-env)
+              raw-existing? (or read-only? (:raw-existing? @info))
 
               _        (when (and raw-existing?
                                   (not= dbi-name c/kv-info)
                                   (not (contains? info-dbis dbi-name)))
-                         (raise "Raw copy finalization cannot create a DBI"
-                                {:dbi dbi-name}))
+                         (raise "Read-only open cannot create a DBI"
+                                {:dbi dbi-name
+                                 :error (:wal-read-only-reason @info)}))
 
               flags    (cond-> (set flags) raw-existing? (disj :create))
               dupsort? (if (:dupsort flags) true false)
@@ -130,7 +131,13 @@
                                    (i/close-transact-kv lmdb))
                                  (.close native-dbi)
                                  (throw e)))))
-                         (Dbi/create env dbi-name (buffer/kv-flags flags)))
+                         (if read-only?
+                           (with-open [txn (Txn/createReadOnly env)]
+                             (let [dbi (Dbi/open txn dbi-name
+                                                 (buffer/kv-flags flags))]
+                               (.commit txn)
+                               dbi))
+                           (Dbi/create env dbi-name (buffer/kv-flags flags))))
               db       (buffer/->DBI
                          lmdb (when-not raw? k-comp)
                          (when-not (or raw? dupfixed?) v-comp)

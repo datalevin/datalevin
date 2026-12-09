@@ -97,7 +97,7 @@
                         (and (not= k :wal?)
                              (contains? opts k)
                              (= v (get opts k)))))
-              kv-opts)]
+              (dissoc kv-opts :exclusive-write-lease? :multi-process-writes?))]
     (cond-> (dissoc opts :kv-opts)
       (contains? opts :kv-opts)
       (assoc :kv-opts compact-kv-opts))))
@@ -117,7 +117,8 @@
 (defn store-visible-opts
   [opts]
   (-> (persistable-ha-opts opts)
-      (dissoc :embedding-providers
+      (dissoc :exclusive-write-lease? :multi-process-writes?
+              :embedding-providers
               :embedding-domain-providers
               :runtime-opts
               raw-persist-open-opts-key)))
@@ -127,7 +128,8 @@
   (let [opts (-> opts
                  compact-persisted-kv-opts
                  persistable-ha-opts
-                 (dissoc :embedding-providers
+                 (dissoc :exclusive-write-lease? :multi-process-writes?
+                         :embedding-providers
                          :embedding-domain-providers
                          :runtime-opts
                          raw-persist-open-opts-key))
@@ -218,7 +220,8 @@
     (when-let [info (kv-info lmdb)]
       (vswap! info merge
               (select-keys opts [:write-batch-size :write-batch-delay-us])))
-    (when (true? (:wal? opts))
+    (when (and (true? (:wal? opts))
+               (not (:wal-read-only-reason @(kv-info lmdb))))
       (let [runtime-opts (or (env-opts lmdb) {})
             info-v       (kv-info lmdb)
             wal-opts     (into {}
@@ -234,12 +237,16 @@
                     (not= v
                           (get-value lmdb c/kv-info k :keyword :data)))
                   wal-opts)]
+        (when (and (:compat-open-lease @info-v)
+                   (not (:wal? @info-v)))
+          (raise "Reopen with WAL enabled to install the writer protocol"
+                 {:error :txlog/upgrade-pending :dir (:dir @info-v)}))
         (when (and info-v
                    runtime-missing?)
           (vswap! info-v merge wal-opts))
         (when (and info-v
                    persisted-missing?
-                   (not (contains? (or (get-env-flags lmdb) #{}) :rdonly)))
+                   (not (some #{:rdonly :rdonly-env} (get-env-flags lmdb))))
           (kv/transact-kv-without-txlog!
             lmdb
             (mapv (fn [[k v]]
@@ -255,7 +262,9 @@
                          (keep (fn [[k v]]
                                  (let [k' (c/canonical-wal-option-key k)]
                                    (when (and (or (c/wal-option-key? k)
-                                                  (#{:write-batch-size
+                                                  (#{:multi-process-writes?
+                                                     :exclusive-write-lease?
+                                                     :write-batch-size
                                                      :write-batch-delay-us} k))
                                               (not (contains? kv-opts k')))
                                      [k' v]))))
@@ -303,6 +312,7 @@
         (update :kv-opts
                 (fn [kv-opts]
                   (assoc (or kv-opts {})
+                         :ha-mode :consensus-lease
                          :wal? true
                          :wal-durability-profile profile))))))
 
