@@ -140,20 +140,21 @@
          i))))
   ([^objects ops start ^DBI eav txn n]
    (with-open [^Cursor cur (.writeCursor ^IWriteCursor eav txn)]
-     (loop [i (long start)]
-       (if (and (< i (long n))
-                (identical? eav (aget ops i))
-                (eav-row? (aget ops (inc i))))
-         (let [^KVTxData tx (aget ops (inc i))
-               added?       (= :put (.-op tx))]
-           (.putKeyId eav (long (.-k tx)))
-           (.put-val eav (if added? (.-v tx) (nth (.-v tx) 0)) :raw)
-           (if added?
-             (.put cur (int 0))
-             (do (.del eav txn false)
-                 (.reset ^BufVal (.-kp eav))))
-           (recur (+ i 2)))
-         i)))))
+     (let [n (long n)]
+       (loop [i (long start)]
+         (if (and (< i n)
+                  (identical? eav (aget ops i))
+                  (eav-row? (aget ops (inc i))))
+           (let [^KVTxData tx (aget ops (inc i))
+                 added?       (= :put (.-op tx))]
+             (.putKeyId eav (long (.-k tx)))
+             (.put-val eav (if added? (.-v tx) (nth (.-v tx) 0)) :raw)
+             (if added?
+               (.put cur (int 0))
+               (do (.del eav txn false)
+                   (.reset ^BufVal (.-kp eav))))
+             (recur (+ i 2)))
+           i))))))
 
 (defn- transact-kv-rows*
   "Apply the KV portion of a row list after any datom index passes. Only
@@ -580,25 +581,26 @@
    only keys inserted by this attempt, leaving the enclosing writer usable."
   [^DBI ave txn ^objects datoms n]
   (with-open [^Cursor cur (.writeCursor ^IWriteCursor ave txn)]
-    (loop [i 0]
-      (when (< i (long n))
-        (let [^DatomKVTxData tx (aget datoms i)]
-          (when (.-no-overwrite? tx)
-            (try
-              (put-ave-added-datom! ave cur tx (int 0))
-              (catch Exception e
-                (when (l/blind-unique-collision? e)
-                  (dotimes [j i]
-                    (let [^DatomKVTxData previous (aget datoms j)]
-                      (when (.-no-overwrite? previous)
-                        (.put-key ave (.-avg previous) :raw)
-                        (.del ave txn))))
-                  (throw (ex-info (ex-message e)
-                                  (assoc (ex-data e)
-                                         :unique-inserts-rolled-back? true)
-                                  e)))
-                (throw e))))
-          (recur (unchecked-inc i)))))))
+    (let [n (long n)]
+      (loop [i 0]
+        (when (< i n)
+          (let [^DatomKVTxData tx (aget datoms i)]
+            (when (.-no-overwrite? tx)
+              (try
+                (put-ave-added-datom! ave cur tx (int 0))
+                (catch Exception e
+                  (when (l/blind-unique-collision? e)
+                    (dotimes [j i]
+                      (let [^DatomKVTxData previous (aget datoms j)]
+                        (when (.-no-overwrite? previous)
+                          (.put-key ave (.-avg previous) :raw)
+                          (.del ave txn))))
+                    (throw (ex-info (ex-message e)
+                                    (assoc (ex-data e)
+                                           :unique-inserts-rolled-back? true)
+                                    e)))
+                  (throw e))))
+            (recur (unchecked-inc i))))))))
 
 (defn- sort-fused-ave-datoms!
   [^objects datoms ^long n]
@@ -728,17 +730,28 @@
               (not (zero?
                      (Arrays/compareUnsigned first-avg 0 4 third-avg 0 4)))))))
 
+(defn- datom-run-end
+  "Find the next KV or conditional-write barrier in either physical layout."
+  (^long [^List rows ^long start]
+   (loop [end (unchecked-inc start)]
+     (if (and (< end (.size rows))
+              (unconditional-datom? (.get rows end)))
+       (recur (unchecked-inc end))
+       end)))
+  (^long [^objects ops ^long start ^long n]
+   (loop [end (+ start 2)]
+     (if (and (< end n)
+              (unconditional-datom? (aget ops (inc end))))
+       (recur (+ end 2))
+       end))))
+
 (defn- transact-datom-run*
   "Batch one contiguous unconditional run. Stable EAV and AVE sorts retain
   input order for equal physical facts, including repeated add/delete cycles.
   KV rows and conditional unique inserts remain barriers."
   ([^List rows start ^HashMap dbis txn]
    (let [start (long start)
-         end   (long (loop [end (inc start)]
-                       (if (and (< end (.size rows))
-                                (unconditional-datom? (.get rows end)))
-                         (recur (unchecked-inc end))
-                         end)))
+         end   (datom-run-end rows start)
          n     (- end start)]
      (if (and (>= n datom-run-min-items)
               (.-dupfixed? ^DBI (.get dbis c/ave))
@@ -753,11 +766,7 @@
      end))
   ([^objects ops start ^HashMap dbis txn n]
    (let [start (long start)
-         end   (long (loop [end (+ start 2)]
-                       (if (and (< end (long n))
-                                (unconditional-datom? (aget ops (inc end))))
-                         (recur (+ end 2))
-                         end)))
+         end   (datom-run-end ops start (long n))
          count (quot (- end start) 2)]
      (if (and (>= count datom-run-min-items)
               (.-dupfixed? ^DBI (.get dbis c/ave))

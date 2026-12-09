@@ -171,6 +171,11 @@ Witness topologies are supported by making a control-plane voter
 `{:promotable? false}`. A witness contributes to quorum but never becomes a
 Datalevin write leader.
 
+Each local control-plane voter owns four scheduled timers for elections,
+votes, leader step-down and snapshots. They wake at their configured deadlines.
+Stopping a voter releases its timers while other voters in the JVM continue
+to run. See the [idle CPU and failover measurements](measurements/ha-clock-reads-2026-12-08/scheduler.md).
+
 ## Main Design Idea
 
 The control plane grants a time-bounded lease to one node. That node renews

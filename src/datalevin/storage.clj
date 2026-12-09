@@ -108,6 +108,7 @@
    [org.eclipse.collections.impl.map.mutable.primitive LongObjectHashMap]
    [datalevin.datom Datom]
    [datalevin.db.tx.plan AttrInfo]
+   [datalevin.storage.scan EavScanDimensions]
    [datalevin.interface IStore]
    [datalevin.async IAsyncWork]
    [datalevin.bits Retrieved Indexable EncodedGiant]))
@@ -264,10 +265,11 @@
           (if presence-only?
             (eav-filter-presence-list* lmdb in eid-idx
                                        (long (aget ^ints aids 0)))
-            (let [scan-chunk
+            (let [dimensions (EavScanDimensions. (int na) (int nvs) (int eid-idx))
+                  scan-chunk
                   (fn [chunk]
                     (eav-scan-v-list-chunk
-                      lmdb chunk eid-idx attrs-v single? na nvs aids preds fidxs
+                      lmdb chunk dimensions attrs-v single? aids preds fidxs
                       skips cache-eids? gstarts gcounts))]
               ;; Generated predicates create independent chunk-local instances.
               ;; Opaque predicates stay serial.
@@ -1161,9 +1163,10 @@
             get-aid     (comp attr->aid first)
             attrs-v     (sort-by get-aid attrs-v)
             aids        (mapv get-aid attrs-v)
-            na          (count aids)
             maps        (mapv peek attrs-v)
-            nvs         (count (remove :skip? maps))
+            dimensions  (EavScanDimensions. (count aids)
+                                            (count (remove :skip? maps))
+                                            (int eid-idx))
             skips       (boolean-array (map :skip? maps))
             ;; Streaming callers can run independent ranges of the same step.
             preds       (object-array (map (comp qpred/fork-predicate :pred)
@@ -1182,7 +1185,7 @@
             (if (single-attrs? schema attrs-v)
               (loop [tuple (p/produce in)]
                 (when tuple
-                  (eav-scan-v-single* lmdb iter na nvs out tuple eid-idx
+                  (eav-scan-v-single* lmdb iter dimensions out tuple
                                       seen aids preds fidxs skips)
                   (recur (p/produce in))))
               (let [gcounts (group-counts aids)
@@ -1190,7 +1193,7 @@
                     gcounts (int-array gcounts)]
                 (loop [tuple (p/produce in)]
                   (when tuple
-                    (eav-scan-v-multi* lmdb iter na out tuple eid-idx
+                    (eav-scan-v-multi* lmdb iter dimensions out tuple
                                        seen aids preds fidxs skips gstarts
                                        gcounts)
                     (recur (p/produce in)))))))
@@ -1408,10 +1411,7 @@
                       (< index n))
                (let [^ByteBuffer value (lmdb/next-val iter)
                      aid               (b/avg->aid value)
-                     index             (long (loop [j (long index)]
-                                               (if (and (< j n)
-                                                        (< (aget aids j) aid))
-                                                 (recur (inc j)) j)))
+                     index             (entity/advance-aid-index aids index n aid)
                      match?            (and (< index n)
                                             (= aid (aget aids index)))]
                  (when match?

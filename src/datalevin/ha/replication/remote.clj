@@ -311,17 +311,16 @@
                   first-failure (long first-failure)]
               (if (zero? remaining)
                 (finish first-failure)
-                (let [remaining-nanos
-                      (unchecked-subtract
-                        (long deadline-nanos)
-                        (long (hu/ha-now-nanos)))
-                      completed-future
-                      (when (pos? remaining-nanos)
-                        (.poll completion
-                               (long (max 1
-                                          (quot remaining-nanos
-                                                1000000)))
-                               TimeUnit/MILLISECONDS))]
+                ;; A zero-duration timed poll also observes interruption when
+                ;; a result is already queued, just like the blocking wait.
+                (let [completed-future
+                      (or (.poll completion 0 TimeUnit/NANOSECONDS)
+                          (let [remaining-nanos
+                                (unchecked-subtract (long deadline-nanos)
+                                                    (long (hu/ha-now-nanos)))]
+                            (when (pos? remaining-nanos)
+                              (.poll completion remaining-nanos
+                                     TimeUnit/NANOSECONDS))))]
                   (if completed-future
                     (let [[next-remaining next-first-failure]
                           (record-completion

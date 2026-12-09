@@ -1068,27 +1068,21 @@
   ^bytes [^List rowsv ^long start ^long end]
   (let [^ThreadLocal tl    tl-row-encode-buffer
         ^HashMap dbi-cache (.get tl-dbi-name-cache)
-        _                  (.clear dbi-cache)
-        end*               (int end)
-        ^ByteBuffer bf0    (.clear ^ByteBuffer (.get tl))
-        ^ByteBuffer bfN
-        (loop [i              (int start)
-               ^ByteBuffer bf bf0]
-          (if (< i end*)
-            (recur (unchecked-inc-int i)
-                   (write-kv-row! tl bf (.get rowsv i) dbi-cache))
-            bf))
-        len                (.position bfN)
-        out                (byte-array len)]
-    (.flip bfN)
-    (.get bfN out)
-    (maybe-shrink-threadlocal-buffer!
-     tl
-     bfN
-     len
-     tl-row-encode-buffer-initial-cap)
-    (maybe-shrink-bits-buffer!)
-    out))
+        end*               (int end)]
+    (.clear dbi-cache)
+    (loop [i (int start)
+           ^ByteBuffer bf (.clear ^ByteBuffer (.get tl))]
+      (if (< i end*)
+        (recur (unchecked-inc-int i)
+               (write-kv-row! tl bf (.get rowsv i) dbi-cache))
+        (let [len (.position bf)
+              out (byte-array len)]
+          (.flip bf)
+          (.get bf out)
+          (maybe-shrink-threadlocal-buffer!
+           tl bf len tl-row-encode-buffer-initial-cap)
+          (maybe-shrink-bits-buffer!)
+          out)))))
 
 (defn- append-kv-row-bytes!
   ^ByteBuffer [^ByteBuffer bf ^ThreadLocal tl rows]
@@ -1099,19 +1093,15 @@
 
 (defn- append-parallel-kv-row-bytes!
   ^ByteBuffer [^ByteBuffer bf ^ThreadLocal tl ^List rowsv ^long row-count]
-  (let [chunk-size (parallel-row-encode-chunk-size row-count)
-        ranges     (loop [start (long 0)
-                          acc   []]
-                     (if (< start row-count)
-                       (let [end (min row-count (+ start chunk-size))]
-                         (recur end (conj acc [start end])))
-                       acc))]
+  (let [chunk-size (parallel-row-encode-chunk-size row-count)]
     (append-kv-row-bytes!
      bf
      tl
-     (map+ (fn [[start end]]
-             (encode-kv-row-chunk-bytes rowsv (long start) (long end)))
-           ranges))))
+     (map+ (fn [start]
+             (let [start (long start)
+                   end   (min row-count (+ start chunk-size))]
+               (encode-kv-row-chunk-bytes rowsv start end)))
+           (range 0 row-count chunk-size)))))
 
 (defn- decode-kv-row
   [^ByteBuffer bf ^long opcode]
@@ -1528,31 +1518,30 @@
   [^bytes body]
   (let [bf  (ByteBuffer/wrap body)
         {:keys [major lsn ts ha-term op-count]}
-        (decode-commit-row-payload-prefix bf)
-        ops (loop [i   (int 0)
-                   acc []]
-              (if (< i ^long op-count)
-                (let [opcode (int (bb-get-u8 bf {:field :opcode}))]
-                  (if (and (= major commit-payload-format-major)
-                           (or (= opcode op-datom-add)
-                               (= opcode op-datom-retract)))
-                    (let [e      (bb-get-long bf {:field :entity})
-                          n      (bb-get-u16 bf {:field :avg-len})
-                          avg    (bb-get-bytes bf n {:field :avg-bytes})
-                          added? (= opcode op-datom-add)]
-                      ;; Preserve the physical-row API used by recovery, HA,
-                      ;; and open-tx-log, including the original AVE/EAV order.
-                      (recur (unchecked-inc-int i)
-                             (if added?
-                               (conj acc [:put c/ave avg e :raw :id]
-                                     [:put c/eav e avg :id :raw])
-                               (conj acc [:del-list c/ave avg [e] :raw :id]
-                                     [:del-list c/eav e [avg] :id :raw]))))
-                    (recur (unchecked-inc-int i)
-                           (conj acc (decode-kv-row bf opcode)))))
-                acc))]
-    (cond-> {:lsn lsn
-             :ts ts
-             :ops ops}
-      (some? ha-term)
-      (assoc :ha-term (long ha-term)))))
+        (decode-commit-row-payload-prefix bf)]
+    (loop [i   (int 0)
+           ops []]
+      (if (< i ^long op-count)
+        (let [opcode (int (bb-get-u8 bf {:field :opcode}))]
+          (if (and (= major commit-payload-format-major)
+                   (or (= opcode op-datom-add)
+                       (= opcode op-datom-retract)))
+            (let [e      (bb-get-long bf {:field :entity})
+                  n      (bb-get-u16 bf {:field :avg-len})
+                  avg    (bb-get-bytes bf n {:field :avg-bytes})
+                  added? (= opcode op-datom-add)]
+              ;; Preserve the physical-row API used by recovery, HA,
+              ;; and open-tx-log, including the original AVE/EAV order.
+              (recur (unchecked-inc-int i)
+                     (if added?
+                       (conj ops [:put c/ave avg e :raw :id]
+                             [:put c/eav e avg :id :raw])
+                       (conj ops [:del-list c/ave avg [e] :raw :id]
+                             [:del-list c/eav e [avg] :id :raw]))))
+            (recur (unchecked-inc-int i)
+                   (conj ops (decode-kv-row bf opcode)))))
+        (cond-> {:lsn lsn
+                 :ts ts
+                 :ops ops}
+          (some? ha-term)
+          (assoc :ha-term (long ha-term)))))))

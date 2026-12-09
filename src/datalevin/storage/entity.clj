@@ -20,36 +20,35 @@
   (:import
    [java.lang AutoCloseable]))
 
+(defn advance-aid-index
+  "Skip requested attribute IDs below the current EAV attribute."
+  ^long [^longs aids ^long start ^long limit ^long aid]
+  (loop [index start]
+    (if (and (< index limit) (< (aget aids index) aid))
+      (recur (unchecked-inc index))
+      index)))
+
 (defn- projected-entity
   [lmdb iter eid ^objects names ^longs aids id? decode deadline]
   (timeout/assert-time-left deadline)
   (when-some [eid eid]
-    (let [n (alength names)
-          result
-          (loop [index  0
-                 next?  (and (pos? n)
-                             (l/seek-key iter eid :id))
-                 entity (transient (if id? {:db/id eid} {}))]
-            (if (and next?
-                     (< index n))
-              (let [buffer (l/next-val iter)
-                    aid    (b/avg->aid buffer)
-                    index  (long (loop [j (long index)]
-                                   (if (and (< j n)
-                                            (< (aget aids j) aid))
-                                     (recur (inc j)) j)))
-                    match? (and (< index n)
-                                (= aid (aget aids index)))
-                    entity (if match?
-                             (assoc! entity (aget names index)
-                                     (decode lmdb buffer))
-                             entity)
-                    index  (if match? (inc index) index)]
-                (recur index (and (< index n)
-                                  (l/has-next-val iter)) entity))
-              (not-empty (persistent! entity))))]
-      (timeout/assert-time-left deadline)
-      result)))
+    (let [n (alength names)]
+      (loop [index  0
+             next?  (and (pos? n) (l/seek-key iter eid :id))
+             entity (transient (if id? {:db/id eid} {}))]
+        (if (and next? (< index n))
+          (let [buffer (l/next-val iter)
+                aid    (b/avg->aid buffer)
+                index  (advance-aid-index aids index n aid)
+                match? (and (< index n) (= aid (aget aids index)))
+                entity (if match?
+                         (assoc! entity (aget names index) (decode lmdb buffer))
+                         entity)
+                index  (if match? (inc index) index)]
+            (recur index (and (< index n) (l/has-next-val iter)) entity))
+          (let [result (not-empty (persistent! entity))]
+            (timeout/assert-time-left deadline)
+            result))))))
 
 (defn select-entities
   "Project scalar attributes for resolved IDs with one reusable EAV cursor.

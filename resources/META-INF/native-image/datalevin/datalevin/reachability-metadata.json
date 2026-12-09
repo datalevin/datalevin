@@ -1026,6 +1026,10 @@
             "allPublicFields" : true
         },
         {
+            "type": "datalevin.ha.PrivateRaftTimerFactory",
+            "methods": [{"name": "<init>", "parameterTypes": []}]
+        },
+        {
             "type": "datalevin.ha.LMDBLogStorage",
             "allDeclaredMethods": true,
             "fields": [
@@ -1833,6 +1837,9 @@
         }
     ],
     "resources": [
+        {
+            "glob": "META-INF/services/com.alipay.sofa.jraft.util.timer.RaftTimerFactory"
+        },
         {
             "glob": "datalevin/dtlvnative/windows-x86_64/jniDTLV.dll"
         },

@@ -186,7 +186,7 @@
                                        (not (.-ordinary? info)) (bit-clear 0)
                                        (not (.-ordered-derived-tuple? info))
                                        (bit-clear 1))]
-                  (if (zero? flags) (reduced flags) flags)))
+                  (if (zero? (long flags)) (reduced flags) flags)))
               eligibility source-tuples))
           eligibility)
         insert?        (and (bit-test eligibility 0)

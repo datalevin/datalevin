@@ -30,7 +30,7 @@
    [com.alipay.sofa.jraft.rpc RpcClient RpcRequests$ErrorResponse]
    [com.alipay.sofa.jraft.storage.snapshot SnapshotReader SnapshotWriter]
    [com.alipay.sofa.jraft.util RpcFactoryHelper]
-   [datalevin.ha LMDBJRaftServiceFactory]
+   [datalevin.ha LMDBJRaftServiceFactory PrivateRaftTimerFactory]
    [java.nio ByteBuffer]))
 
 (defprotocol ILeaseAuthority
@@ -600,7 +600,7 @@
                   service            (RaftGroupService.
                                        group-id local-peer opts)
                   _                  (vreset! group-service-box service)
-                  node               (.start service)
+                  node               (PrivateRaftTimerFactory/start service)
                   client             (.createRpcClient
                                        (RpcFactoryHelper/rpcFactory))
                   _                  (vreset! rpc-client-box client)]

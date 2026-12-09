@@ -32,6 +32,7 @@
    [java.util.concurrent Callable ForkJoinPool ForkJoinWorkerThread Future]
    [java.nio ByteBuffer]
    [java.lang AutoCloseable]
+   [java.lang.reflect Array]
    [org.eclipse.collections.impl.list.mutable FastList]
    [org.eclipse.collections.impl.map.mutable.primitive LongObjectHashMap]
    [datalevin.bits Indexable Retrieved]
@@ -869,20 +870,22 @@
         [:all] :id :raw true))
     (mapv vec (partition 2 1 (conj (vec (distinct @boundaries)) nil)))))
 
+(deftype EavScanDimensions [^int attr-count ^int value-count ^int entity-index])
+
 (defn read-entity-values
   "Read and filter one entity's scalar attributes in aid order. Returns a values
   array, :skip when no values are requested, :reject when a predicate or fidx
   check fails, or nil when a required attribute is missing."
-  [lmdb iter na nvs ^objects tuple eid-idx ^ints aids ^objects preds
-   ^objects fidxs ^booleans skips]
-  (let [na (long na)
-        te ^long (aget tuple eid-idx)
-        vs (when (pos? ^long nvs) (object-array (int nvs)))]
-    (loop [next? (lmdb/seek-key iter te :id)
+  [lmdb iter ^EavScanDimensions dimensions ^objects tuple eid ^ints aids
+   ^objects preds ^objects fidxs ^booleans skips]
+  (let [na          (.-attr-count dimensions)
+        nvs         (.-value-count dimensions)
+        ^objects vs (when (pos? nvs) (Array/newInstance Object nvs))]
+    (loop [next? (lmdb/seek-key iter eid :id)
            ai    0
            vi    0]
       (if (and next?
-               (< ^long ai ^long na))
+               (< ai na))
         (let [vb ^ByteBuffer (lmdb/next-val iter)
               a  (.getInt vb 0)]
           (cond
@@ -905,7 +908,7 @@
                       (recur (and (< (inc ai) na)
                                   (lmdb/has-next-val iter))
                              (u/long-inc ai) vi)
-                      (do (aset ^objects vs (int vi) v)
+                      (do (aset vs (int vi) v)
                           ;; Stop moving the cursor after the final match.
                           (recur (and (< (inc ai) na)
                                       (lmdb/has-next-val iter))
@@ -915,8 +918,8 @@
             (recur (lmdb/has-next-val iter) ai vi)
             ;; Past a required attribute: it is missing, so stop walking.
             :else nil))
-        (when (== ^long ai ^long na)
-          (if (zero? ^long nvs) :skip vs))))))
+        (when (== ai na)
+          (if (zero? nvs) :skip vs))))))
 
 (defn filter-projected-reference
   "Read a scalar projection once, decoding its payload only for references
@@ -972,18 +975,19 @@
   input tuple. Returns the tuple, :skip when no values are requested, :reject on
   a failed predicate/fidx check, or nil when a required attribute is missing.
   Avoids a separate values array when the entity is not repeated."
-  [lmdb iter na nvs ^objects tuple eid-idx ^ints aids ^objects preds
-   ^objects fidxs ^booleans skips]
-  (let [na   (long na)
-        te   ^long (aget tuple eid-idx)
-        base (alength tuple)
-        res  (when (pos? ^long nvs) (object-array (+ base (int nvs))))]
+  [lmdb iter ^EavScanDimensions dimensions ^objects tuple eid ^ints aids
+   ^objects preds ^objects fidxs ^booleans skips]
+  (let [na           (.-attr-count dimensions)
+        nvs          (.-value-count dimensions)
+        base         (alength tuple)
+        ^objects res (when (pos? nvs)
+                       (Array/newInstance Object (int (+ base nvs))))]
     (when res (System/arraycopy tuple 0 res 0 base))
-    (loop [next? (lmdb/seek-key iter te :id)
+    (loop [next? (lmdb/seek-key iter eid :id)
            ai    0
            vi    0]
       (if (and next?
-               (< ^long ai ^long na))
+               (< ai na))
         (let [vb ^ByteBuffer (lmdb/next-val iter)
               a  (.getInt vb 0)]
           (cond
@@ -1006,7 +1010,7 @@
                       (recur (and (< (inc ai) na)
                                   (lmdb/has-next-val iter))
                              (u/long-inc ai) vi)
-                      (do (aset ^objects res (+ base vi) v)
+                      (do (aset res (+ base vi) v)
                           ;; Stop moving the cursor after the final match.
                           (recur (and (< (inc ai) na)
                                       (lmdb/has-next-val iter))
@@ -1016,22 +1020,22 @@
             (recur (lmdb/has-next-val iter) ai vi)
             ;; Past a required attribute: it is missing, so stop walking.
             :else nil))
-        (when (== ^long ai ^long na)
-          (if (zero? ^long nvs) :skip res))))))
+        (when (== ai na)
+          (if (zero? nvs) :skip res))))))
 
 (defn read-entity-many-values
   "Read and group one entity's multi-valued attributes. Returns the many-tuples
   result or nil when a required attribute has no matching value."
-  [lmdb iter na ^objects tuple eid-idx ^ints aids ^objects preds ^objects fidxs
-   ^booleans skips ^ints gstarts ^ints gcounts]
-  (let [te ^long (aget tuple eid-idx)
-        vs (object-array na)
-        fa ^int (aget aids 0)
-        la ^int (aget aids (dec ^long na))]
+  [lmdb iter ^EavScanDimensions dimensions ^objects tuple eid ^ints aids
+   ^objects preds ^objects fidxs ^booleans skips ^ints gstarts ^ints gcounts]
+  (let [na          (.-attr-count dimensions)
+        ^objects vs (Array/newInstance Object na)
+        fa          (aget aids 0)
+        la          (aget aids (dec na))]
     (dotimes [i na] (aset vs i (FastList.)))
-    (loop [next? (lmdb/seek-key iter te :id)
+    (loop [next? (lmdb/seek-key iter eid :id)
            gi    0
-           pa    (int (aget aids 0))
+           pa    fa
            in?   false]
       (when next?
         (let [vb ^ByteBuffer (lmdb/next-val iter)
@@ -1065,16 +1069,17 @@
                        vs skips)))))
 
 (defn eav-scan-v-single*
-  [lmdb iter na nvs ^Collection out ^objects tuple eid-idx
+  [lmdb iter ^EavScanDimensions dimensions ^Collection out ^objects tuple
    ^LongObjectHashMap seen ^ints aids ^objects preds ^objects fidxs
    ^booleans skips]
-  (let [te ^long (aget tuple eid-idx)
-        ts (when seen (.get seen te))]
+  (let [eid (aget tuple (.-entity-index dimensions))
+        te  (long eid)
+        ts  (when seen (.get seen te))]
     (if ts
       (if (identical? ts :skip)
         (.add out tuple)
         (.add out (r/join-tuples tuple ts)))
-      (let [x (read-entity-values lmdb iter na nvs tuple eid-idx aids preds
+      (let [x (read-entity-values lmdb iter dimensions tuple eid aids preds
                                   fidxs skips)]
         (cond
           (identical? x :reject) nil
@@ -1087,14 +1092,15 @@
               (.add out (r/join-tuples tuple x))))))))
 
 (defn eav-scan-v-multi*
-  [lmdb iter na ^Collection out ^objects tuple eid-idx
+  [lmdb iter ^EavScanDimensions dimensions ^Collection out ^objects tuple
    ^LongObjectHashMap seen ^ints aids ^objects preds ^objects fidxs
    ^booleans skips ^ints gstarts ^ints gcounts]
-  (let [te ^long (aget tuple eid-idx)
-        ts (when seen (.get seen te))]
+  (let [eid (aget tuple (.-entity-index dimensions))
+        te  (long eid)
+        ts  (when seen (.get seen te))]
     (if ts
       (.addAll out (r/prod-tuples (r/single-tuples tuple) ts))
-      (let [vst (read-entity-many-values lmdb iter na tuple eid-idx aids preds
+      (let [vst (read-entity-many-values lmdb iter dimensions tuple eid aids preds
                                          fidxs skips gstarts gcounts)]
         (when vst
           (when seen (.put seen te vst))
@@ -1181,9 +1187,10 @@
                    attrs))))
 
 (defn eav-scan-v-list-chunk
-  [lmdb ^List in eid-idx attrs-v single? na nvs ^ints aids ^objects preds
-   ^objects fidxs ^booleans skips cache-eids? ^ints gstarts ^ints gcounts]
-  (let [nt              (.size in)
+  [lmdb ^List in ^EavScanDimensions dimensions attrs-v single? ^ints aids
+   ^objects preds ^objects fidxs ^booleans skips cache-eids? ^ints gstarts ^ints gcounts]
+  (let [eid-idx         (.-entity-index dimensions)
+        nt              (.size in)
         out             (FastList. nt)
         ;; Batch input is sorted by entity id, so equal ids are adjacent. A
         ;; one-slot cache replaces the per-batch hash map where caching is
@@ -1205,7 +1212,8 @@
           (dotimes [i nt]
             (let [^objects tuple
                   (.get in i)
-                  te      (long (aget tuple eid-idx))
+                  eid     (aget tuple eid-idx)
+                  te      (long eid)
                   hit?    (and cached?
                                (aget ^booleans cached? 0)
                                (== te (aget ^longs last-eid 0)))
@@ -1219,7 +1227,7 @@
                             hit? (aget ^objects last-val 0)
                             repeat?
                             (let [x (read-entity-values
-                                      lmdb iter na nvs tuple eid-idx aids preds
+                                      lmdb iter dimensions tuple eid aids preds
                                       fidxs skips)]
                               (when (and cached?
                                          (or constant-check?
@@ -1232,7 +1240,7 @@
                               x)
                             :else
                             (read-entity-joined
-                              lmdb iter na nvs tuple eid-idx aids preds fidxs
+                              lmdb iter dimensions tuple eid aids preds fidxs
                               skips))]
               (cond
                 (identical? x :reject) nil
@@ -1243,13 +1251,14 @@
           (dotimes [i nt]
             (let [^objects tuple
                   (.get in i)
-                  te (long (aget tuple eid-idx))
-                  x  (if (and cached?
+                  eid (aget tuple eid-idx)
+                  te  (long eid)
+                  x   (if (and cached?
                               (aget ^booleans cached? 0)
                               (== te (aget ^longs last-eid 0)))
                        (aget ^objects last-val 0)
                        (let [x (read-entity-many-values
-                                 lmdb iter na tuple eid-idx aids preds fidxs
+                                 lmdb iter dimensions tuple eid aids preds fidxs
                                  skips gstarts gcounts)]
                          (when (and cached?
                                     (some? x))

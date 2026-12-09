@@ -85,8 +85,11 @@
    "rust/fuzz/target"
    "rust/test-adapter/target"
    "datalevin/DatalevinServer.java"])
+(def ^:private raft-timer-service
+  "META-INF/services/com.alipay.sofa.jraft.util.timer.RaftTimerFactory")
 (def release-runtime-class-excludes
-  ["datalevin/ha"
+  [raft-timer-service
+   "datalevin/ha"
    "datalevin/server"
    "datalevin/test_adapter"
    "datalevin/tx_state.class"
@@ -587,6 +590,7 @@
                           java-server-source-includes)
   (copy-paths-under-root! class-dir java-server-artifact-dir
                           java-server-class-includes)
+  (copy-paths-under-root! "resources" java-server-artifact-dir [raft-timer-service])
   (write-java-server-poms!))
 
 (defn- prep-embedded-artifact! []
@@ -637,6 +641,7 @@
                           java-server-source-includes)
   (copy-paths-under-root! "src/java" java-server-source-dir
                           java-server-java-source-includes)
+  (copy-paths-under-root! "resources" java-server-source-dir [raft-timer-service])
   (b/jar {:class-dir java-server-source-dir
           :jar-file  java-server-source-jar-file})
   (println "Generated Java server sources jar at" java-server-source-jar-file)

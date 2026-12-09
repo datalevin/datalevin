@@ -2,6 +2,9 @@
 
 ## WIP
 
+### Added
+- [Federation] adapters for SQlite, DuckDB, tech.ml.dataset, CSV and JSON files.
+
 ### Fixed
 - [Server] disallow view only users to alter DB.
 - [Storge] ensure `:notls` flag for virtual thread callers.
@@ -11,11 +14,30 @@
 ### Improved
 - [Storage] gated DLMDB commit that enables more work hiding, raising
   single writer single row throughput by more than 30% in WAL mode.
-- [Planner] Jeffrey smoothing for samples, improving query robustness.
-- [Planner] earlier stopping for base and fanout sampling.
-- [Planner] provenance key to fanout ratio cache.
-- [Planner] add count plans for counting queries.
-- [Planner] reduce plan enumeration cost.
+- [Planner] improve join estimates on skewed data using Jeffreys smoothing
+  and the number of incoming references to qualifying entities.
+- [Planner] base and fanout sampling can stop early, and cached fanout ratios
+  track the source of the join keys.
+- [Planner] bound the search for wide joins and build physical steps only for
+  retained orders.
+- [Planner] extend sideways information passing (SIP) to filtered hash joins.
+  Execution uses known join keys to probe posting lists when that costs less
+  than scanning the filtered input.
+- [Planner] push shared-variable filters and numeric bounds implied by
+  correlated `or` branches into index scans.
+- [Planner] for eligible `min` and `max` queries, test existence-only branches
+  with an early semijoin, or drop unused columns and deduplicate the remaining
+  tuples before an expensive lookup. Correlated `not-join` inequalities can
+  also use one minimum or maximum per group.
+- [Planner] answer eligible scalar minima independently in AVE index order.
+- [Planner] compute grouped aggregates in one pass when a retained key proves
+  the input distinct. Repeated aggregates share an accumulator, and `:having`
+  can filter on a computed result such as `(/ (sum ?x) (sum ?y))`.
+- [Planner] speed up exact where-clause counts with `datalevin.query/count-plan`.
+  It can combine match counts from independent branches, build branch counts
+  in parallel, and use a bitmap to test attribute presence without materializing
+  the join result.
+- [HA] reduce latency by removing unneeded timer calls.
 - [Bench] add skewed and correlated variety of TPC-H (JCC-H), TPC-DS (DSB) and
   STATS-CEB benchmarks.
 - [Deps] update deps.
