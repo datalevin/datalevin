@@ -124,25 +124,19 @@
         "--editable" "./bindings/python[dev]")
     (sh python "-m" "pytest" "bindings/python/tests" "-q")))
 
-(defn- postgres-test-url! []
-  (let [url (System/getenv "POSTGRES_TEST_URL")]
-    (when (str/blank? url)
-      (throw
-        (ex-info (clojure.core/str
-                   "Set POSTGRES_TEST_URL to a disposable PostgreSQL "
-                   "database for the release tests") {})))
-    url))
+(defn- run-postgres-tests
+  "Use the suite's URL, POSTGRES_TEST_URL, or a temporary local cluster."
+  [dir url-var]
+  (sh "python3" (str repo-dir "/script/postgres-test.py") url-var :dir dir))
 
-(defn- run-benchmark-and-federation-tests [postgres-url]
+(defn- run-benchmark-and-federation-tests []
   ;; Each test alias loads its own Clojure dependencies.
   (println
     "\n\n[ Preparing Java classes for benchmark and federation tests ]\n")
   (sh "clojure" "-T:build" "compile-java")
 
   (println "\n\n[ Running TPC-C benchmark tests ]\n")
-  (binding [*env* (assoc *env* "TPCC_TEST_PG_URL"
-                         (or (System/getenv "TPCC_TEST_PG_URL") postgres-url))]
-    (sh "clojure" "-M:test" :dir "benchmarks/tpcc-bench"))
+  (run-postgres-tests "benchmarks/tpcc-bench" "TPCC_TEST_PG_URL")
 
   (println "\n\n[ Running TPC-H benchmark tests ]\n")
   (sh "clojure" "-M:test" :dir "benchmarks/tpch-bench")
@@ -163,9 +157,9 @@
   (sh "./scripts/verify-regression.sh" :dir "benchmarks/stats-ceb")
 
   (println "\n\n[ Running federation tests ]\n")
-  (sh "clojure" "-M:test" :dir federation-dir))
+  (run-postgres-tests federation-dir "POSTGRES_TEST_URL"))
 
-(defn run-tests [postgres-url]
+(defn run-tests []
   (println "\n\n[ Running lein tests ]\n")
   (sh "./lein-test" :dir "script")
 
@@ -196,7 +190,7 @@
   (println "\n\n[ Running write benchmark tests ]\n")
   (sh "clojure" "-M:test" :dir "benchmarks/write-bench")
 
-  (run-benchmark-and-federation-tests postgres-url)
+  (run-benchmark-and-federation-tests)
 
   (println "\n\n[ Testing jar ]\n")
   (sh "./jar" :dir "script")
@@ -250,7 +244,7 @@
         "https://api.github.com/repos/datalevin/datalevin/releases")))
 
 (defn -main []
-  (run-tests (postgres-test-url!))
+  (run-tests)
   (update-version)
   (cljdoc-check)
   (make-commit)
