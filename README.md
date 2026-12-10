@@ -325,8 +325,8 @@ of memory. Each benchmark includes commands for running the comparison.
 The [write benchmark](benchmarks/write-bench) compares Datalevin Datalog
 transactions with SQLite under explicitly verified durability settings.
 
-Datalevin reached **16,727 writes/s** with one synchronous caller,
-one row per transaction, and strict WAL.
+With one synchronous caller, one row per transaction, and strict WAL,
+Datalevin reached **16,727 writes/s** and SQLite reached **8,822 writes/s**.
 
 ### Read
 
@@ -335,14 +335,14 @@ Datalevin supports multiple database paradigms.
 #### Relational
 
 Datalevin completed all 113 [Join Order Benchmark](benchmarks/JOB-bench)
-queries in **13.26 seconds** including planning. The benchmark also runs on
-PostgreSQL and SQLite.
+queries in **13.26 seconds**, compared with **135.17 seconds** for PostgreSQL
+18.6. Both totals include planning.
 
 #### Graph
 
 Datalevin completed the 21 SF1 reads in the
-[LDBC SNB benchmark](benchmarks/LDBC-SNB-bench) in **2.918 seconds**. The
-benchmark also runs on Neo4j.
+[LDBC SNB benchmark](benchmarks/LDBC-SNB-bench) in **2.918 seconds**,
+compared with **27.406 seconds** for Neo4j Community Embedded.
 
 #### Document
 
@@ -351,9 +351,13 @@ documents with PostgreSQL JSONB, SQLite JSON1, and MongoDB BSON. It combines
 YCSB-style reads and writes with nested equality, range, wildcard-path, and
 array-match queries.
 
-With one caller and strict WAL, Datalevin reached **3,204 ops/s** on the
-read/update workload (A), **5,705 ops/s** on the read-only workload (C),
-and **2,611 ops/s** on the read-modify-write workload (F).
+The table shows operations per second with one caller.
+
+| Workload | Datalevin | PostgreSQL | SQLite | MongoDB |
+| --- | ---: | ---: | ---: | ---: |
+| A (read/update) | 3,204 | 2,270 | 438 | 309 |
+| C (read-only) | 5,705 | 2,039 | 437 | 2,868 |
+| F (read-modify-write) | 2,611 | 1,789 | 416 | 192 |
 
 #### Logic
 
@@ -363,13 +367,14 @@ transitive closure (TC), nonlinear recursive same-generation fixed points
 (SG), and nonrecursive Join1 rule DAGs. The benchmark compares Datalevin with 6
 alternative systems.
 
-With both query arguments free, cyclic TC 50K took **169.20 ms** and cyclic
-SG 6K took **157.55 ms** at the median.
+With both query arguments free, cyclic TC 50K took **169.20 ms** in Datalevin
+and **1,030.36 ms** in Soufflé. Cyclic SG 6K took **157.55 ms** in Datalevin
+and **865.82 ms** in Soufflé.
 
 ## :rocket: Status
 
 Datalevin is extensively tested with property-based testing. It is used
-in production at Juji (acquired by Accenture), Roam Research, Toka, among many
+in production at Accenture, Roam Research, Toka, among many
 other companies.
 
 If your project is using Datalevin in production, drop a comment in [this

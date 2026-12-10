@@ -1,7 +1,7 @@
 # Benchmarks
 
-The latest results use Datalevin 1.2.12 on a 12-core Apple M3 Pro with
-36 GB of memory.
+Datalevin 1.2.12 was measured on a 12-core Apple M3 Pro with 36 GB of memory.
+The comparisons include existing results for the other systems.
 
 The current benchmark suite includes:
 

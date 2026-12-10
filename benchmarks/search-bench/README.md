@@ -64,6 +64,10 @@ The same conditions were applied to both Datalevin and Lucene:
 
 * Concurrent searches were performed by submitting each search query to a thread pool.
 
+* Tests were conducted on an Intel Core i7-6850K CPU @ 3.60GHz with 6 cores (12
+  virtual cores), 64GB RAM, 1TB SSD, running Ubuntu 22.04 and OpenJDK 17
+  (2022-10-18), with Clojure 1.11.1, with JVM flag `-Xmx24G -Xms24G`.
+
 Once the data are prepared, to run the benchmarks, first install
 [clojure](https://clojure.org/guides/install_clojure), then run these commands:
 
@@ -72,16 +76,87 @@ clj -X:datalevin
 clj -X:lucene
 ```
 
-## Datalevin 1.2.12 results
+## Result
 
-On a sample corpus of 8,398 Wikipedia articles extracted from enwik8, bulk
-indexing took **5.83 s**. Searching used the 40,000 TREC queries above.
+### Indexing
 
-| Search pool | Total search time (s) | p99 query latency (ms) |
-| --- | ---: | ---: |
-| One thread | 3.156 | 0.422 |
-| Eight threads | 0.452 | 0.479 |
-| Work stealing | 0.385 | 0.694 |
+Indexing performance is in the following table.
+
+|Measure   | Datalevin | Lucene |
+|----|--------|--------|
+| Index time (Minutes)  | 36  | 20  |
+| Index size (GB)  | 6.7  |  14      |
+| Index Speed (GB/Hour)  | 25  |  45      |
+
+Lucene is close to twice as fast as Datalevin at bulk indexing. This is
+expected, as Datalevin transacts the indices to the database.
+
+Datalevin's index is a single database file of 6.7 GB, while Lucene produced 168
+files totaling 14 GB.
+
+If `:index-position?` option is turned on, Datalevin took 50 minutes to index the
+same data, and produced an index file of 60 GB instead.
+
+### Searching
+
+We varied the number of threads used for performing concurrent search. The
+results are the following:
+
+#### Search Latency (ms)
+
+Here's the average and percentile break-down of search latency (ms) for one
+search thread:
+
+|Percentile | Datalevin | Lucene |
+|----|--------|--------|
+|median | 0.8 | 2.7 |
+|75 |2.4 |    5.8           |
+|90 |6.7 |  10.6            |
+|95 |12.8 |  15.1      |
+|99 |49.2 |   29.0           |
+|99.9 |172.7 |  60.6            |
+|max |596.0 | 148.5 |
+|mean | 3.5 |    4.7  |
+
+Search latency are similar across the number of threads, with slightly longer
+time when more threads are used (with about 3 ms mean difference between 1 and
+12 threads).
+
+Datalevin is 75% faster on average, while more than 3 times faster at median
+than Lucene.
+
+Datalevin has much longer query time at long tails though, bringing down the
+mean considerably. For queries with huge candidate set, the fixed cost of less optimized
+code adds up to overcome the superiority in algorithm. For example, the slowest
+query is "s", there's not much room for algorithmic cleverness here, the only
+solution is brutal-force iterating the whole 3 million matching documents.
+
+
+#### Search Throughput (Query per Second)
+
+|Number of threads | Datalevin | Lucene |
+|----|--------|--------|
+|1 |287.8 | 212.9 |
+|2 |563.4 |    414.9           |
+|3 |816.3 |  608.8            |
+|4 |1081.1 |  805.3      |
+|5 |1333.3 |   995.9           |
+|6 |1509.4 |  1126.5            |
+|7 |1562.5 | 1180.9 |
+|8 |1612.9 |    1213.6           |
+|9 |1673.6 |  1233.7            |
+|10 |1731.6 |  1301.9      |
+|11 |1834.9 |   1345.1           |
+|12 |1806.7 | 1372.3       |
+|forkjoin |1839.1 | 1349.9       |
+
+Datalevin has about 75% higher search throughput.
+
+For both search engines, search throughput grows linearly with the
+number of real CPU cores, so search is a CPU bound task. Past the number of real
+cores, adding more threads improves search throughput very little. Using a work
+stealing thread pool does improve the throughput a bit than the maximum number of
+fixed thread pool.
 
 ## Remarks
 

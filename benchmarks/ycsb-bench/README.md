@@ -72,15 +72,45 @@ index the application key and leave payload fields unindexed.
 
 ## Results
 
-Datalevin 1.2.12 ran these embedded KV workloads with eight clients, strict WAL,
-and 10,000 initial records. The table reports medians across three trials of
-60,000 operations each, after 15,000 warmup operations per trial.
+KV and Datalog throughput in thousands of operations per second with strict
+durability and 10,000 initial records. Datalevin 1.2.12 used 15,000 measured
+operations per trial and an in-process server for loopback TCP. The
+eight-client embedded KV results used 60,000 measured operations per trial.
+The SQLite and PostgreSQL runs used 100,000 measured operations per trial.
 
-| Workload | Ops/s | p99 (µs) |
-| --- | ---: | ---: |
-| A | 80,477 | 344.7 |
-| B | 613,164 | 260.4 |
-| C | 3,110,581 | 4.3 |
-| D | 575,252 | 256.3 |
-| E | 122,337 | 367.2 |
-| F | 85,791 | 319.7 |
+### 1 client
+
+| Workload | API | Datalevin embedded | SQLite | Datalevin loopback TCP | PostgreSQL |
+| --- | --- | ---: | ---: | ---: | ---: |
+| A | KV | 23.9 | 24.4 | 10.4 | 15.6 |
+| A | Datalog | 26.9 | 24.6 | 11.8 | 15.5 |
+| B | KV | 199.3 | 88.4 | 28.1 | 28.6 |
+| B | Datalog | 126.1 | 93.9 | 27.3 | 28.8 |
+| C | KV | 666.8 | 120.3 | 26.4 | 32.7 |
+| C | Datalog | 229.2 | 120.3 | 24.8 | 32.2 |
+| D | KV | 176.6 | 79.6 | 28.6 | 26.9 |
+| D | Datalog | 120.3 | 71.8 | 26.5 | 27.1 |
+| E | KV | 23.2 | 4.9 | 8.3 | 6.7 |
+| E | Datalog | 8.8 | 5.0 | 5.6 | 6.9 |
+| F | KV | 30.9 | 22.5 | 9.5 | 11.6 |
+| F | Datalog | 28.3 | 21.5 | 10.7 | 12.4 |
+
+### 8 clients
+
+| Workload | API | Datalevin embedded | SQLite | Datalevin loopback TCP | PostgreSQL |
+| --- | --- | ---: | ---: | ---: | ---: |
+| A | KV | 80.5 | 27.8 | 48.4 | 71.7 |
+| A | Datalog | 103.2 | 24.2 | 40.4 | 71.6 |
+| B | KV | 613.2 | 156.5 | 107.1 | 132.0 |
+| B | Datalog | 523.5 | 138.8 | 107.2 | 134.5 |
+| C | KV | 3,110.6 | 595.4 | 119.7 | 145.2 |
+| C | Datalog | 798.1 | 577.6 | 117.8 | 140.3 |
+| D | KV | 575.3 | 125.7 | 104.6 | 125.0 |
+| D | Datalog | 438.8 | 120.2 | 99.6 | 124.6 |
+| E | KV | 122.3 | 20.9 | 40.0 | 27.0 |
+| E | Datalog | 42.4 | 20.6 | 30.7 | 26.8 |
+| F | KV | 85.8 | 24.1 | 47.3 | 59.2 |
+| F | Datalog | 108.2 | 16.5 | 40.7 | 59.4 |
+
+The eight-client embedded KV p99 latencies in µs were 344.7 (A), 260.4 (B),
+4.3 (C), 256.3 (D), 367.2 (E), and 319.7 (F).

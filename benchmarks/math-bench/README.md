@@ -127,12 +127,14 @@ gzip -d data.json.gz
 
 ## Results
 
-Median query latency in milliseconds for Datalevin 1.2.12, with
-query-result caching disabled.
+Median query latency in milliseconds on the Math Genealogy dataset. Query
+result caching was disabled for Datalevin.
 
 | System | Q1 | Q2 | Q3 | Q4 |
 | --- | ---: | ---: | ---: | ---: |
 | Datalevin 1.2.12 | 467.2 | 1,307.0 | 827.3 | 4.7 |
+| Datascript 1.7.8 | 109.7 | 707.2 | 584.7 | Out of memory |
+| Datomic 1.0.7469 | 1,275.1 | 1,296.7 | 967.2 | 41,192.9 |
 
 ## References
 

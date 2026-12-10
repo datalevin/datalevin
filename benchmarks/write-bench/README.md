@@ -270,21 +270,47 @@ lein test datalevin.async-test
 
 ## Datalevin 1.2.12 results
 
-Pure-write results are medians from three trials using fresh databases and
-25,000 to 100,000 records per trial. Batch size is records per transaction.
+Datalevin reports medians across three trials, each with a fresh database and
+25,000 to 100,000 records. Batch size is records per transaction.
 
-| API and durability | Batch | Threads | Writes/s | Completion p99 (ms) |
-| --- | ---: | ---: | ---: | ---: |
-| Datalog sync, strict WAL | 1 | 1 | 16,727 | 0.081 |
-| Datalog sync, strict WAL | 1 | 8 | 44,529 | 0.255 |
-| Datalog sync, strict WAL | 100 | 1 | 101,096 | 1.471 |
-| Datalog async, strict WAL | 1 | 1 | 243,272 | 6.977 |
-| KV sync, strict WAL | 1 | 1 | 19,725 | 0.068 |
-| KV sync, strict WAL | 1 | 8 | 83,384 | 0.214 |
-| Datalog sync, default LMDB | 100 | 1 | 24,800 | 7.102 |
-| KV sync, default LMDB | 100 | 1 | 55,605 | 2.541 |
+| Datalevin API and durability | Batch | Threads | Datalevin writes/s | SQLite writes/s | Datalevin completion p99 (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Datalog sync, strict WAL | 1 | 1 | 16,727 | 8,822 | 0.081 |
+| Datalog sync, strict WAL | 1 | 8 | 44,529 | 14,203 | 0.255 |
+| Datalog sync, strict WAL | 100 | 1 | 101,096 | 22,840 | 1.471 |
+| Datalog async, strict WAL | 1 | 1 | 243,272 | — | 6.977 |
+| KV sync, strict WAL | 1 | 1 | 19,725 | — | 0.068 |
+| KV sync, strict WAL | 1 | 8 | 83,384 | — | 0.214 |
+| Datalog sync, default LMDB | 100 | 1 | 24,800 | 14,171 | 7.102 |
+| KV sync, default LMDB | 100 | 1 | 55,605 | — | 2.541 |
+
+SQLite pairs with synchronous Datalog. It used WAL with `synchronous=FULL`
+for the strict-WAL rows and the rollback journal for the default row. The
+eight-caller case used 40,000 records in both engines. The other SQLite cases
+used one million records.
 
 The strict-WAL mixed workload started with 100,000 records and measured
 40,000 read/upsert pairs per trial. Median throughput was 7,882 pairs/s for
 synchronous Datalog, 39,696 for asynchronous Datalog, and 15,268 for
-synchronous KV.
+synchronous KV. SQLite produced 5,041 pairs/s with strict WAL in its
+one-million-record run of one million pairs.
+
+<details>
+<summary>More SQLite write and mixed-workload results</summary>
+
+These runs inserted one million records each. Rates are records per second.
+
+| Durability | Callers | Batch 1 | Batch 10 | Batch 100 | Batch 1000 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Rollback journal, FULL | 1 | 1,814 | 6,233 | 14,171 | 30,722 |
+| WAL, FULL | 1 | 8,822 | 17,609 | 22,840 | 32,105 |
+| WAL, FULL | 2 | 8,175 | 23,314 | 39,689 | 45,996 |
+| WAL, FULL | 4 | 7,557 | 25,003 | 43,305 | 50,735 |
+| WAL, NORMAL | 1 | 15,574 | 19,083 | 25,757 | 33,146 |
+| WAL, NORMAL | 2 | 22,056 | 32,160 | 39,402 | 60,981 |
+| WAL, NORMAL | 4 | 21,997 | 30,671 | 34,425 | 61,764 |
+
+SQLite mixed throughput was 1,515 pairs/s with the default rollback journal
+and 6,731 pairs/s with relaxed WAL on the one-million-pair workload.
+
+</details>

@@ -382,9 +382,42 @@ See every option with `clj -M:bench --help`.
 
 ## Datalevin 1.2.12 results
 
-Datalevin completed all 21 interactive and short reads at SF1 in **2.918 s**.
-The measured JVM ran after one complete warmup pass with the bundled query
-parameters, result verification enabled, and result caching disabled.
+| System | Total time for 21 SF1 reads |
+| --- | ---: |
+| Datalevin 1.2.12 | 2.918 s |
+| Neo4j Community Embedded 2026.06.0 | 27.406 s |
+
+Both engines used the bundled query parameters, result verification, and a
+separate warmup JVM. The Neo4j run used a 4 GiB page cache.
+
+<details>
+<summary>Per-query times in milliseconds</summary>
+
+| Query | Datalevin 1.2.12 | Neo4j Community Embedded |
+| --- | ---: | ---: |
+| IC1 | 200.421 | 1,655.097 |
+| IC2 | 142.735 | 283.436 |
+| IC3 | 433.722 | 1,413.357 |
+| IC4 | 102.775 | 911.362 |
+| IC5 | 923.599 | 1,783.555 |
+| IC6 | 2.525 | 479.204 |
+| IC7 | 53.705 | 146.672 |
+| IC8 | 9.851 | 74.907 |
+| IC9 | 124.252 | 1,113.116 |
+| IC10 | 174.201 | 193.530 |
+| IC11 | 48.804 | 75.418 |
+| IC12 | 106.231 | 171.706 |
+| IC13 | 25.295 | 46.701 |
+| IC14 | 510.436 | 18,807.205 |
+| IS1 | 4.139 | 21.141 |
+| IS2 | 37.245 | 65.003 |
+| IS3 | 4.096 | 19.710 |
+| IS4 | 2.047 | 23.608 |
+| IS5 | 1.564 | 27.784 |
+| IS6 | 2.536 | 47.595 |
+| IS7 | 7.473 | 45.600 |
+
+</details>
 
 ## References
 

@@ -10,10 +10,38 @@ DSB also publishes aggregation and multi-block workloads outside this suite.
 
 ## SF1 results
 
-Datalevin 1.2.12 completed all 480 query bindings in **12.323 s** per pass
-on average. It matched the saved SQL answers for all 32 parameter streams
-per template. The run used query seed 42 and two measured passes after one
-warmup pass.
+| System | Mean time for 480 query bindings |
+| --- | ---: |
+| Datalevin 1.2.12 | 12.32 s |
+| PostgreSQL 18.6 | 42.81 s |
+| SQLite | 65.72 s |
+
+Each system used query seed 42 and 32 parameter streams per template. Times
+average two measured passes after warmup. All Datalevin results matched the
+saved SQL answers.
+
+<details>
+<summary>Mean time in seconds for each template’s 32 bindings</summary>
+
+| Template | Datalevin 1.2.12 | PostgreSQL 18.6 | SQLite |
+| --- | ---: | ---: | ---: |
+| Q13 | 1.949 | 3.782 | 13.223 |
+| Q18 | 0.262 | 0.617 | 1.760 |
+| Q19 | 0.189 | 0.595 | 0.715 |
+| Q25 | 2.451 | 21.657 | 5.785 |
+| Q27 | 0.210 | 1.407 | 10.961 |
+| Q40 | 0.073 | 0.144 | 0.158 |
+| Q50 | 0.373 | 0.860 | 5.066 |
+| Q72 | 2.117 | 1.814 | 2.152 |
+| Q84 | 0.039 | 0.068 | 0.014 |
+| Q85 | 0.807 | 1.322 | 4.006 |
+| Q91 | 0.253 | 0.389 | 0.505 |
+| Q99 | 1.043 | 3.342 | 3.568 |
+| Q100 | 1.017 | 1.928 | 5.426 |
+| Q101 | 0.441 | 1.384 | 10.849 |
+| Q102 | 1.098 | 3.500 | 1.531 |
+
+</details>
 
 ## Generate the workload
 

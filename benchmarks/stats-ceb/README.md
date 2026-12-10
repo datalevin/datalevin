@@ -6,9 +6,15 @@ and checks the exact join counts against the published answers.
 
 ## Performance
 
-Datalevin 1.2.12 matched all 146 published counts in an average of **6.30 s**
-per pass. The result covers planning and execution across two measured
-passes after one warmup pass.
+| System | Counts completed within 8 s each | Total time including timeouts |
+| --- | ---: | ---: |
+| Datalevin 1.2.12 | 146 / 146 | 6.30 s |
+| PostgreSQL 18.6 | 137 / 146 | 157.54 s |
+| SQLite 3.54.1 | 121 / 146 | 285.27 s |
+
+Every returned count matched the published answer. Datalevin's time is the
+mean of two passes after warmup. Each SQL timeout contributes eight seconds
+to its total.
 
 ## Run the correctness check
 

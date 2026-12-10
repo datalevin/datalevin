@@ -23,6 +23,9 @@ snap = "1.1"
 zstd = { version = "0.13", default-features = false }
 xz2 = "0.1"
 sha2 = "0.10.9"
+num-bigint = { version = "0.4", default-features = false, features = ["std"] }
+num-integer = "0.1"
+num-traits = "0.2"
 
 [dev-dependencies]
 roaring-upstream = { package = "roaring", version = "=0.11.5" }

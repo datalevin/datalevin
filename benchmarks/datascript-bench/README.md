@@ -22,23 +22,22 @@ For more comparisons with other alternatives, you may also consult [this fork](h
 
 ## Results
 
-Median latency in milliseconds for Datalevin 1.2.12 on the seeded,
-in-memory 20,000-person fixture.
+Median latency in milliseconds on the in-memory 20,000-person workload.
 
-| Task | Time (ms) |
-| --- | ---: |
-| `add-1` | 1,273.6 |
-| `add-5` | 348.2 |
-| `add-all` | 188.7 |
-| `init` | 49.5 |
-| `retract-5` | 237.4 |
-| `q1` | 0.10 |
-| `q2` | 0.86 |
-| `q2-switch` | 0.85 |
-| `q3` | 1.1 |
-| `q4` | 1.3 |
-| `qpred1` | 0.48 |
-| `qpred2` | 0.48 |
+| Task | Datalevin 1.2.12 | Datascript 1.7.4 | Datomic 1.0.7277 |
+| --- | ---: | ---: | ---: |
+| `add-1` | 1,273.6 | 500.4 | 1,187.2 |
+| `add-5` | 348.2 | 479.9 | 388.5 |
+| `add-all` | 188.7 | 469.1 | 168.2 |
+| `init` | 49.5 | 13.1 | N/A |
+| `retract-5` | 237.4 | 230.4 | 698.1 |
+| `q1` | 0.10 | 0.25 | 1.0 |
+| `q2` | 0.86 | 1.1 | 2.0 |
+| `q2-switch` | 0.85 | 2.2 | 9.6 |
+| `q3` | 1.1 | 1.7 | 2.7 |
+| `q4` | 1.3 | 2.5 | 3.7 |
+| `qpred1` | 0.48 | 3.7 | 5.4 |
+| `qpred2` | 0.48 | 6.1 | 6.6 |
 
 ## Workloads
 

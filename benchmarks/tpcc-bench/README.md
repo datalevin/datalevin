@@ -331,7 +331,12 @@ socket per terminal. Terminals otherwise have the same lifecycle and threading.
 
 ## Measured results
 
-Datalevin 1.2.12 averaged **37,800 completed New-Orders per minute**,
-including required rollbacks, across two embedded trials. Each trial used
-strict WAL with `:fsync`, one warehouse, four terminals, 1,000 warmup
-transactions per terminal, and 20,000 measured transactions.
+Embedded results are means across two trials with one warehouse, four
+terminals, 1,000 warmup transactions per terminal, and 20,000 measured
+transactions. Both engines used strict durability and passed the accounting
+checks. Throughput counts completed New-Orders including required rollbacks.
+
+| System | New-Orders/min |
+| --- | ---: |
+| Datalevin 1.2.12 | 37,800 |
+| SQLite 3.51.1 | 60,956 |

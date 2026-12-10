@@ -5,6 +5,7 @@ extern crate alloc;
 pub mod bits;
 pub mod compress;
 pub mod csv;
+pub mod edn;
 pub mod hu;
 pub mod nippy;
 pub mod roaring;

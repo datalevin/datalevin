@@ -186,15 +186,27 @@ clojure -M:bench --system all --records 10000 --ops 10000 \
 
 ## Results
 
-Datalevin 1.2.12 used one caller, strict WAL, and 10,000 documents. Each
-workload ran 10,000 measured operations after 2,000 within-pass warmup
-operations and a separate warmup JVM.
+Throughput in operations per second with one caller, 10,000 documents, and
+10,000 measured operations per workload. Datalevin used strict WAL and 2,000
+within-pass warmup operations. The other systems used 1,000 warmup operations.
 
-| Workload | Ops/s |
-| --- | ---: |
-| A | 3,204 |
-| C | 5,705 |
-| F | 2,611 |
+| Workload | Datalevin 1.2.12 | PostgreSQL 18.4 | SQLite 3.51.1 | MongoDB 7.0.35 |
+| --- | ---: | ---: | ---: | ---: |
+| A | 3,204 | 2,270 | 438 | 309 |
+| C | 5,705 | 2,039 | 437 | 2,868 |
+| F | 2,611 | 1,789 | 416 | 192 |
+
+### Workload C query latency
+
+Median latency in milliseconds by query shape.
+
+| Query shape | Datalevin 1.2.12 | PostgreSQL | SQLite | MongoDB |
+| --- | ---: | ---: | ---: | ---: |
+| Nested equality | 0.371 | 0.802 | 0.155 | 0.510 |
+| Range | 1.058 | 1.552 | 0.789 | 1.814 |
+| Wildcard, one segment | 0.337 | 0.635 | 0.501 | 0.536 |
+| Wildcard, any depth | 0.742 | 2.767 | 22.719 | 1.112 |
+| Array match | 0.935 | 3.615 | 23.924 | 1.459 |
 
 ## Tests and Smoke Checks
 

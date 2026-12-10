@@ -169,16 +169,24 @@ reported separately.
 
 ## Datalevin 1.2.12 results
 
-Median time for query evaluation and result materialization, across three
-measured passes after one warmup pass. Both query arguments are free (FF).
+Query evaluation and result materialization times in milliseconds. Datalevin
+reports the median of three passes after warmup. Other systems report one
+measured pass after warmup.
 
-| Task | Time (ms) |
-| --- | ---: |
-| TC 50K cyclic FF | 169.20 |
-| TC 50K acyclic FF | 83.11 |
-| SG 6K cyclic FF | 157.55 |
-| SG 6K acyclic FF | 40.04 |
-| Join1 50K `a` FF | 186.63 |
+| Task | Datalevin 1.2.12 | SQLite | PostgreSQL | XSB | Soufflé | Clara Rules | O'Doyle Rules |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| TC 50K cyclic FF | 169.20 | 42,093.77 | 6,518.89 | 3,607.00 | 1,030.36 | OOM | Timeout |
+| TC 50K acyclic FF | 83.11 | 8,906.87 | 2,380.37 | 961.00 | 371.93 | 51,376.65 | Timeout |
+| TC 50K cyclic BF | 4.86 | 7.04 | 7.48 | 1,699.00 | 1,046.78 | N/A | N/A |
+| SG 6K cyclic FF | 157.55 | 4,621.70 | 2,223.42 | 118,252.00 | 865.82 | 42,834.25 | Timeout |
+| SG 6K acyclic FF | 40.04 | 459.55 | 192.21 | 14,438.00 | 89.43 | 3,391.57 | Timeout |
+| SG 6K acyclic BF | 4.74 | 23.92 | 7.28 | 262.00 | 86.09 | N/A | N/A |
+| SG 6K acyclic FB | 4.48 | 20.31 | 6.81 | 5,606.00 | 121.00 | N/A | N/A |
+| Join1 50K `b1` FF | 199.6 | 20,282.64 | 10,249.66 | 1,795.00 | 2,367.18 | N/A | N/A |
+| Join1 50K `b2` FF | 198.6 | 670.34 | 835.83 | 174.00 | 174.95 | N/A | N/A |
+| Join1 50K `a` BF | 11.90 | 911.26 | 395.24 | 120.00 | 36,721.96 | N/A | N/A |
+
+Datalevin took 186.63 ms on the Join1 50K `a` FF stress task.
 
 ## Running the suite
 

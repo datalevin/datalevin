@@ -140,17 +140,46 @@ Pass `0.01` for a quick smoke run. The release check uses scale factor 1.
 - SQLite uses WAL and a 1 GiB read memory map. On macOS, the harness temporarily
   pauses the current user's media-analysis daemons during measurement.
 
-## Datalevin 1.2.12
+## SF1 results
 
-The December 9, 2026 release runs used scale factor 1 and a 6 GiB JVM heap.
-JCC-H used the skewed parameters from query seed 42. TPC-H used the checked-in
-uniform workload. A complete warmup pass and the measured pass ran in separate
-JVMs.
+| Workload (22 queries each) | Datalevin 1.2.12 | PostgreSQL 18.6 | SQLite 3.51.1 |
+| --- | ---: | ---: | ---: |
+| JCC-H skewed | 19.31 s | 16.45 s | 131.47 s |
+| TPC-H uniform | 6.71 s | 7.12 s | 20.99 s |
 
-| Workload | Queries | Total time |
-| --- | ---: | ---: |
-| JCC-H skewed | 22 | 19.31 s |
-| TPC-H | 22 | 6.71 s |
+JCC-H used skewed parameters from seed 42. TPC-H used the checked-in uniform
+parameters. Times include planning and execution after warmup. The JCC-H
+PostgreSQL total sums the median time for each query over three passes.
+
+<details>
+<summary>JCC-H skewed times by query in milliseconds</summary>
+
+| Query | Datalevin 1.2.12 | PostgreSQL 18.6 | SQLite 3.51.1 |
+| --- | ---: | ---: | ---: |
+| Q1 | 4,687.8 | 840.4 | 4,084.6 |
+| Q2 | 832.9 | 538.6 | 101,656.1 |
+| Q3 | 417.3 | 157.7 | 383.9 |
+| Q4 | 134.4 | 104.4 | 131.7 |
+| Q5 | 369.5 | 328.8 | 340.7 |
+| Q6 | 385.0 | 129.3 | 363.3 |
+| Q7 | 1,254.3 | 1,339.1 | 3,436.2 |
+| Q8 | 979.6 | 1,432.8 | 569.6 |
+| Q9 | 3,125.0 | 2,834.9 | 4,792.5 |
+| Q10 | 490.4 | 428.0 | 1,190.8 |
+| Q11 | 127.4 | 176.8 | 151.9 |
+| Q12 | 485.2 | 317.1 | 1,129.8 |
+| Q13 | 614.8 | 242.9 | 944.3 |
+| Q14 | 61.3 | 120.8 | 4,401.0 |
+| Q15 | 253.2 | 152.0 | 482.6 |
+| Q16 | 162.5 | 235.1 | 200.7 |
+| Q17 | 1,692.7 | 2,123.6 | 1,934.2 |
+| Q18 | 722.8 | 1,838.7 | 845.1 |
+| Q19 | 455.9 | 1,156.7 | 1,467.2 |
+| Q20 | 621.0 | 1,365.7 | 1,076.7 |
+| Q21 | 1,389.6 | 553.0 | 1,853.9 |
+| Q22 | 48.1 | 29.8 | 32.7 |
+
+</details>
 
 ## TPC-H control
 
@@ -158,6 +187,36 @@ Set `TPCH_WORKLOAD=tpch` for generation and execution to use the original
 uniform workload, or pass `:workload :tpch` to each Clojure command. The
 control uses `data/tbl/`, `db/`, `sqlite.db`, and the checked-in SQL queries
 with fixed TPC-H parameters.
+
+<details>
+<summary>TPC-H control times by query in milliseconds</summary>
+
+| Query | Datalevin 1.2.12 | PostgreSQL 18.6 | SQLite 3.51.1 |
+| --- | ---: | ---: | ---: |
+| Q1 | 1,048.6 | 902.5 | 3,790.7 |
+| Q2 | 119.1 | 175.1 | 141.0 |
+| Q3 | 444.4 | 204.2 | 542.6 |
+| Q4 | 127.9 | 106.9 | 135.3 |
+| Q5 | 543.8 | 325.5 | 339.7 |
+| Q6 | 453.0 | 131.2 | 338.2 |
+| Q7 | 255.7 | 366.8 | 3,991.3 |
+| Q8 | 80.5 | 142.1 | 125.2 |
+| Q9 | 703.0 | 1,070.6 | 1,465.5 |
+| Q10 | 240.5 | 188.0 | 1,006.5 |
+| Q11 | 70.8 | 75.3 | 36.7 |
+| Q12 | 341.2 | 236.0 | 857.2 |
+| Q13 | 579.4 | 299.1 | 1,022.9 |
+| Q14 | 112.0 | 128.9 | 4,558.2 |
+| Q15 | 118.1 | 176.2 | 344.5 |
+| Q16 | 163.6 | 107.7 | 105.5 |
+| Q17 | 44.0 | 482.2 | 51.0 |
+| Q18 | 553.4 | 1,504.3 | 548.7 |
+| Q19 | 55.3 | 28.1 | 28.7 |
+| Q20 | 38.5 | 169.0 | 70.2 |
+| Q21 | 535.4 | 268.4 | 1,450.9 |
+| Q22 | 86.5 | 35.0 | 38.0 |
+
+</details>
 
 ## Tests
 
