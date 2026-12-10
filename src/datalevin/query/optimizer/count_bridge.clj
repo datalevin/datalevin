@@ -58,15 +58,25 @@
                       groups       (group-by (comp first val) members)]
                   (when (and (every? #(= 1 (count %)) (vals members))
                              (= connected (set (keys groups)))
-                             ;; At most two facts per endpoint bounds its
-                             ;; intermediate count by two Java List sizes.
-                             (every? #(<= 2 (count (groups %)) 3)
+                             (every? #(<= 2 (count (groups %)))
                                      ordered-keys))
                     {:entity    e
                      :join-keys ordered-keys
                      :sides     (mapv #(mapv key (groups %))
                                       ordered-keys)})))))
           variables)))))
+
+(defn- side-count-fits?
+  [leaves endpoint accesses]
+  ;; A side weight is computed even if no bridge row reaches that key.
+  ;; Each scalar leaf contributes at most one Java List's worth of rows.
+  ;; An indexed leaf is also bounded by its exact posting population.
+  (or (<= (count leaves) 2)
+      (let [bounds (for [e leaves]
+                     (get-in accesses [[e endpoint] :rows] Integer/MAX_VALUE))]
+        ;; The bounds are positive. Divide to check their product without
+        ;; overflowing a long.
+        (pos? (long (reduce quot Long/MAX_VALUE bounds))))))
 
 (defn- price-side
   [database schema nodes bases estimates endpoint members]
@@ -83,20 +93,21 @@
                      (comp (filter #(reference-attr schema (nodes %) endpoint))
                         (map #(vector % endpoint)))
                      leaves)]
-    (->> roots
-         (keep
-           (fn [root]
-             (when-let [side (anchor/price-shape
-                               database nodes #{endpoint} bases estimates
-                               accesses
-                               {:anchor root
-                                :keys   (zipmap (remove (set root) leaves)
-                                                (repeat endpoint))})]
-               (when-some [index (cols/find-index
-                                   endpoint (:cols (peek (:steps side))))]
-                 (assoc side :key-index index)))))
-         (sort-by :cost)
-         first)))
+    (when (side-count-fits? leaves endpoint accesses)
+      (->> roots
+           (keep
+             (fn [root]
+               (when-let [side (anchor/price-shape
+                                 database nodes #{endpoint} bases estimates
+                                 accesses
+                                 {:anchor root
+                                  :keys   (zipmap (remove (set root) leaves)
+                                                  (repeat endpoint))})]
+                 (when-some [index (cols/find-index
+                                     endpoint (:cols (peek (:steps side))))]
+                   (assoc side :key-index index)))))
+           (sort-by :cost)
+           first))))
 
 (defn- price-direction
   [database schema nodes entity key other-key side]

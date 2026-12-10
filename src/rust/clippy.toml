@@ -1,0 +1,2 @@
+# Keyword caches its hash in an atomic; the hash never changes.
+ignore-interior-mutability = ["datalevin_codec::nippy::Keyword"]

@@ -8,6 +8,17 @@
    [datalevin.query.plan :as plan]
    [datalevin.query.plan.count :as count-plan]))
 
+(deftest bridge-side-weight-must-fit-before-joining
+  (let [fits?    #'bridge/side-count-fits?
+        endpoint '?key
+        leaves   '[?a ?b ?c]
+        access   (fn [rows] {['?a endpoint] {:rows rows}})]
+    ;; Without a posting count, each leaf can supply Integer/MAX_VALUE
+    ;; rows. Two such counts times two still fit, but times three do not.
+    (is (fits? (pop leaves) endpoint {}))
+    (is (fits? leaves endpoint (access 2)))
+    (is (false? (fits? leaves endpoint (access 3))))))
+
 (deftest counts-on-both-sides-of-a-two-key-relation
   (let [schema (merge (zipmap [:vote/user :link/post :history/post :history/user
                                :comment/user :comment/post]
@@ -90,6 +101,17 @@
                                            :posting-cost] Double/MAX_VALUE)
                       plan/step-execute))))
         (is (= 22 (execute/count-plan* parsed [db]) (count (d/q query db))))
+        (testing "three independent leaves can share one endpoint"
+          (let [query  (into '[:find ?l2] (next query))
+                query  (conj query '[?l2 :link/post ?p] '[?l2 :link/active 1])
+                parsed (cache/parsed-q query)
+                choice (choose parsed)]
+            (is (some? choice))
+            (when choice
+              (is (= 42 (count-plan/execute-bridge db choice
+                                                   plan/step-execute))))
+            (is (= 42 (execute/count-plan* parsed [db])
+                   (count (d/q query db))))))
         (testing
           "an equality across the two sides prevents independent counting"
           (let [query  (conj query '[?h :history/user ?u])
