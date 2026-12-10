@@ -72,11 +72,14 @@
                          (doseq [[k x] batch :when (qualified-keyword? k)]
                            (keep! (rt/charge-metadata! runtime [k x] :batch))))
               charged  (volatile! 0)
+              maximum  (:max-bytes request)
+              ;; A zero increment leaves the charge unchanged.
               observe! (fn [n]
                          (control/check-active! ctl)
-                         (limit!
-                           :batch-bytes (vswap! charged value/add-charge n)
-                           (:max-bytes request)))
+                         (when-not (zero? (long n))
+                           (limit!
+                             :batch-bytes (vswap! charged value/add-charge n)
+                             maximum)))
               bytes
               (if dependent?
                 (value/dependent-batch-charge-bytes

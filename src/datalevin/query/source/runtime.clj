@@ -269,7 +269,9 @@
 (defn chunked-charger
   "Charge many retained values with the checks of charge-copy! and
   charge-result!, reserving them as one token per chunk instead of one per
-  value. (charge! x) charges a copy, (charge! x true) a result row, and
+  value. (charge! x) charges an owned copy of x. (charge! x true) charges a
+  result row and the owned copy it holds, both from one measurement of that
+  copy: retained bytes twice, as two charges did, and result bytes once.
   (charge!) reserves what is pending. Each token goes to retain!. Each value
   is checked against the live ledger plus the pending charges before it, so
   limits and cancellation fail on the same value; the chunk's reservation is
@@ -283,9 +285,11 @@
         rows         (volatile! 0)
         result-bytes (volatile! 0)
         charges      (long-array 1)
-        maximum      (fn [category] (long (get limits category)))
+        maxima       {:retained-bytes (long (:retained-bytes limits))
+                      :result-bytes   (long (:result-bytes limits))
+                      :result-rows    (long (:result-rows limits))}
         check-limit! (fn [category charge]
-                       (let [m    (maximum category)
+                       (let [m    (long (maxima category))
                              used (long (get @usage category))]
                          (when-not (value/at-most? charge (- m used))
                            (value/fail! :query-source/limit :reserve
@@ -313,26 +317,32 @@
        (let [base     @retained
              base-out @result-bytes
              bytes    (volatile! 256)
+             ;; A result row is retained twice: as a result and as a copy.
+             held     #(if result? (value/multiply-charge 2 @bytes) @bytes)
              ;; The same live checks as charge-value!, with the pending
              ;; charges added: size hooks may reserve during the walk.
              check!   (fn []
                         (source/check-active! control)
                         (vreset! usage (control/usage control))
                         (check-limit! :retained-bytes
-                                      (value/add-charge base @bytes))
+                                      (value/add-charge base (held)))
                         (when result?
                           (check-limit! :result-bytes
                                         (value/add-charge base-out @bytes))))
+             ;; A zero increment adds no bytes. A size hook that reserves
+             ;; is charged next, and that nonzero increment rereads the
+             ;; ledger before any child is visited.
              observe! (fn [increment]
-                        (when-not (zero? (long increment))
-                          (vreset! bytes (value/add-charge (long @bytes)
-                                                           increment)))
-                        (check!))]
+                        (if (zero? (long increment))
+                          (source/check-active! control)
+                          (do (vreset! bytes (value/add-charge (long @bytes)
+                                                               increment))
+                              (check!))))]
          (check!)
          (when result?
            (check-limit! :result-rows (value/add-charge @rows 1)))
-         ((if result? value/value-charge value/copy-charge) x observe!)
-         (vreset! retained (value/add-charge @retained @bytes))
+         (value/copy-charge x observe!)
+         (vreset! retained (value/add-charge @retained (held)))
          (when result?
            (vreset! rows (value/add-charge @rows 1))
            (vreset! result-bytes (value/add-charge @result-bytes @bytes)))
