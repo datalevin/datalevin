@@ -271,8 +271,10 @@
   charge-result!, reserving them as one token per chunk instead of one per
   value. (charge! x) charges an owned copy of x. (charge! x true) charges a
   result row and the owned copy it holds, both from one measurement of that
-  copy: retained bytes twice, as two charges did, and result bytes once.
-  (charge!) reserves what is pending. Each token goes to retain!. Each value
+  copy, then returns the copy: retained bytes twice and result bytes once.
+  When owned-copy returns the row itself, the row is already owned and the
+  copy's retained charge is dropped before it is reserved. (charge!)
+  reserves what is pending. Each token goes to retain!. Each value
   is checked against the live ledger plus the pending charges before it, so
   limits and cancellation fail on the same value; the chunk's reservation is
   atomic and checks the ledger again. Reserve pending charges before values
@@ -342,16 +344,22 @@
          (when result?
            (check-limit! :result-rows (value/add-charge @rows 1)))
          (value/copy-charge x observe!)
-         (vreset! retained (value/add-charge @retained (held)))
-         (when result?
-           (vreset! rows (value/add-charge @rows 1))
-           (vreset! result-bytes (value/add-charge @result-bytes @bytes)))
-         (let [n (inc (aget charges 0))]
-           (aset charges 0 n)
-           (when (or (<= 1024 n)
-                     (not (value/at-most? @retained 1048576)))
-             (flush!))))
-       nil))))
+         (let [copy (when result?
+                      (value/owned-copy x #(source/check-active! control)))]
+           ;; Limits were checked for both charges before copying.
+           (vreset! retained (value/add-charge @retained
+                                               (if (identical? copy x)
+                                                 @bytes
+                                                 (held))))
+           (when result?
+             (vreset! rows (value/add-charge @rows 1))
+             (vreset! result-bytes (value/add-charge @result-bytes @bytes)))
+           (let [n (inc (aget charges 0))]
+             (aset charges 0 n)
+             (when (or (<= 1024 n)
+                       (not (value/at-most? @retained 1048576)))
+               (flush!)))
+           copy))))))
 
 (defn with-runtime-context
   "Bind an already owned runtime and its shared query-key budget. Nested query

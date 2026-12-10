@@ -1769,8 +1769,10 @@
         charge!  (rt/chunked-charger runtime #(retain! runtime %))
         own-row! (fn [row]
                    (check!)
-                   (charge! row (boolean public-program))
-                   (value/owned-copy row check!))]
+                   (if public-program
+                     (charge! row true)
+                     (do (charge! row)
+                         (value/owned-copy row check!))))]
     (check!)
     (let [result
           (cond
