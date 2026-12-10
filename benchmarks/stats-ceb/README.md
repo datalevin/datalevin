@@ -8,7 +8,7 @@ and checks the exact join counts against the published answers.
 
 | System | Counts completed within 8 s each | Total time including timeouts |
 | --- | ---: | ---: |
-| Datalevin 1.2.12 | 146 / 146 | 6.30 s |
+| Datalevin 1.2.12 | 146 / 146 | 4.73 s |
 | PostgreSQL 18.6 | 137 / 146 | 157.54 s |
 | SQLite 3.54.1 | 121 / 146 | 285.27 s |
 
