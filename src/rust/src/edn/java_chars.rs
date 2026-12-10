@@ -120,18 +120,33 @@ pub(super) const LETTERS: &[(u16, u16)] = &[
 
 /// Whether `c` is in one of the sorted, disjoint `ranges`.
 pub(super) fn contains(ranges: &[(u16, u16)], c: char) -> bool {
-    let Ok(c) = u16::try_from(u32::from(c)) else {
-        return false;
+    range_of(ranges, c).is_some()
+}
+
+/// `Character.digit(c, radix)`: ASCII digits and Latin letters, the other
+/// decimal digits, and the fullwidth Latin letters.
+pub(super) fn digit(c: char, radix: u32) -> Option<u32> {
+    let value = if c.is_ascii() {
+        c.to_digit(36)?
+    } else if let Some(&(zero, _)) = range_of(DIGITS, c) {
+        u32::from(c) - u32::from(zero)
+    } else {
+        match u32::from(c) {
+            n @ 0xFF21..=0xFF3A => n - 0xFF21 + 10,
+            n @ 0xFF41..=0xFF5A => n - 0xFF41 + 10,
+            _ => return None,
+        }
     };
-    ranges
-        .binary_search_by(|&(lo, hi)| {
-            if hi < c {
-                std::cmp::Ordering::Less
-            } else if lo > c {
-                std::cmp::Ordering::Greater
-            } else {
-                std::cmp::Ordering::Equal
-            }
-        })
-        .is_ok()
+    (value < radix).then_some(value)
+}
+
+/// `Character.isDigit`, ASCII included.
+pub(super) fn is_digit(c: char) -> bool {
+    c.is_ascii_digit() || contains(DIGITS, c)
+}
+
+fn range_of(ranges: &[(u16, u16)], c: char) -> Option<&(u16, u16)> {
+    let c = u16::try_from(u32::from(c)).ok()?;
+    let i = ranges.partition_point(|&(_, hi)| hi < c);
+    ranges.get(i).filter(|&&(lo, _)| lo <= c)
 }

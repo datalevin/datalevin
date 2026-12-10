@@ -352,30 +352,71 @@ impl BigInt {
     }
 }
 
+/// The Mersenne prime 2^61 - 1, prime to 10, for hashing decimals.
+const DEC_PRIME: u64 = (1 << 61) - 1;
+
+fn mul_mod(a: u64, b: u64) -> u64 {
+    ((u128::from(a) * u128::from(b)) % u128::from(DEC_PRIME)) as u64
+}
+
+fn pow_mod(mut base: u64, mut exp: u64) -> u64 {
+    let mut result = 1;
+    while exp > 0 {
+        if exp & 1 == 1 {
+            result = mul_mod(result, base);
+        }
+        base = mul_mod(base, base);
+        exp >>= 1;
+    }
+    result
+}
+
 impl BigDec {
-    /// The value without trailing zeros in the unscaled part; zero is `(0, 0)`.
-    fn normalized(&self) -> (num_bigint::BigInt, i64) {
-        let mut unscaled = self.unscaled.to_num();
-        let mut scale = i64::from(self.scale);
-        if unscaled.is_zero() {
-            return (unscaled, 0);
-        }
-        let ten = num_bigint::BigInt::from(10);
-        loop {
-            let (q, r) = num_integer::Integer::div_rem(&unscaled, &ten);
-            if !r.is_zero() {
-                return (unscaled, scale);
-            }
-            unscaled = q;
-            scale -= 1;
-        }
+    /// `unscaled * 10^-scale` modulo [`DEC_PRIME`]: equal values have equal
+    /// residues whatever their scales, and it takes time linear in the
+    /// size of the unscaled part, however many trailing zeros it has.
+    fn residue(&self) -> u64 {
+        use num_integer::Integer;
+        let unscaled = self.unscaled.to_num();
+        let prime = num_bigint::BigInt::from(DEC_PRIME);
+        let r =
+            num_traits::ToPrimitive::to_u64(&unscaled.mod_floor(&prime)).expect("below the prime");
+        let scale = i64::from(self.scale);
+        // 10^-1 is 10^(p - 2) by Fermat; 10 has order dividing p - 1.
+        let ten = if scale >= 0 {
+            pow_mod(pow_mod(10, DEC_PRIME - 2), scale.unsigned_abs())
+        } else {
+            pow_mod(10, scale.unsigned_abs())
+        };
+        mul_mod(r, ten)
     }
 }
 
 impl PartialEq for BigDec {
     fn eq(&self, other: &Self) -> bool {
-        (self.unscaled == other.unscaled && self.scale == other.scale)
-            || self.normalized() == other.normalized()
+        if self.scale == other.scale {
+            return self.unscaled == other.unscaled;
+        }
+        let (x, y) = (self.unscaled.to_num(), other.unscaled.to_num());
+        if x.is_zero() || y.is_zero() {
+            return x.is_zero() && y.is_zero();
+        }
+        if x.sign() != y.sign() || self.residue() != other.residue() {
+            return false;
+        }
+        // `small * 10^d == large`, where `small` has the smaller scale. As
+        // `|small| >= 1`, `10^d` can be no longer than `large`.
+        let (small, large, d) = if self.scale < other.scale {
+            (x, y, i64::from(other.scale) - i64::from(self.scale))
+        } else {
+            (y, x, i64::from(self.scale) - i64::from(other.scale))
+        };
+        // 10^d has more than 3.3 * d bits.
+        if d as f64 * std::f64::consts::LOG2_10 > large.bits() as f64 + 1.0 {
+            return false;
+        }
+        let power = num_bigint::BigInt::from(10).pow(d as u32);
+        small * power == large
     }
 }
 
@@ -383,9 +424,7 @@ impl Eq for BigDec {}
 
 impl Hash for BigDec {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        let (unscaled, scale) = self.normalized();
-        unscaled.to_signed_bytes_be().hash(state);
-        scale.hash(state);
+        self.residue().hash(state);
     }
 }
 
@@ -509,16 +548,33 @@ fn holds_array(value: &Value) -> bool {
     }
 }
 
-/// The first item equal by Clojure `=` to an earlier one; items holding
-/// arrays are never duplicates, as on the JVM.
+/// Whether the value holds a NaN. Every NaN Nippy thaws on the JVM is a
+/// new `Double` or `Float`, unequal by `=` to any other, so a thawed
+/// element holding one is never a duplicate; the EDN reader's `##NaN`, by
+/// contrast, is one object, a duplicate of itself.
+fn holds_nan(value: &Value) -> bool {
+    match value {
+        Value::Float(v) => v.is_nan(),
+        Value::Double(v) => v.is_nan(),
+        Value::Vector(items) | Value::List(items) | Value::Set(items) => {
+            items.iter().any(holds_nan)
+        }
+        Value::Map(entries) => entries.iter().any(|(k, v)| holds_nan(k) || holds_nan(v)),
+        Value::Datom(d) => holds_nan(&d.attribute) || holds_nan(&d.value),
+        _ => false,
+    }
+}
+
+/// The first item equal by Clojure `=` to an earlier one, as the JVM's
+/// EDN reader finds it: items holding arrays are never duplicates.
 pub(crate) fn first_duplicate<'v>(mut items: impl Iterator<Item = &'v Value>) -> Option<&'v Value> {
     let mut seen: HashSet<&Value> = HashSet::new();
     items.find(|item| !holds_array(item) && !seen.insert(item))
 }
 
 /// For each item, the index of the first item equal to it by Clojure `=`,
-/// items holding arrays being their own; `None` when there are no
-/// duplicates. Also each item's hash, computed once, so that hashing a
+/// as Nippy's thaw finds it: items holding arrays or NaNs are their own.
+/// `None` when there are no duplicates. Also each item's hash, computed once, so that hashing a
 /// nested set costs time linear in its size.
 fn hashed_first_indices<'v>(
     items: impl Iterator<Item = &'v Value>,
@@ -529,7 +585,7 @@ fn hashed_first_indices<'v>(
     let mut duplicates = false;
     let firsts = (0..items.len())
         .map(|i| {
-            if holds_array(items[i]) {
+            if holds_array(items[i]) || holds_nan(items[i]) {
                 return i;
             }
             let distinct = seen.entry(hashes[i]).or_default();
@@ -1530,6 +1586,40 @@ mod tests {
             })
             .len(),
             2
+        );
+    }
+
+    #[test]
+    fn decimals_with_many_trailing_zeros_compare_quickly() {
+        let dec = |unscaled: num_bigint::BigInt, scale| {
+            Value::BigDec(BigDec {
+                unscaled: BigInt::from_num(&unscaled),
+                scale,
+            })
+        };
+        let ten = num_bigint::BigInt::from(10);
+        let huge = dec(ten.pow(300_000), 0);
+        let set = Value::Set(vec![huge.clone(), Value::Long(2), huge.clone()]);
+        assert!(
+            matches!(distinct_set(vec![huge.clone(), huge.clone()]), Value::Set(v) if v.len() == 1)
+        );
+        assert_eq!(hash_of(&set), hash_of(&set.clone()));
+        let one = dec(num_bigint::BigInt::from(1), -300_000);
+        assert_eq!(huge, one);
+        assert_eq!(hash_of(&huge), hash_of(&one));
+        assert_ne!(huge, dec(num_bigint::BigInt::from(1), -299_999));
+        assert_ne!(dec(num_bigint::BigInt::from(-1), -300_000), one);
+        assert_eq!(
+            dec(num_bigint::BigInt::from(0), 5),
+            dec(num_bigint::BigInt::from(0), -7)
+        );
+        assert_eq!(
+            dec(num_bigint::BigInt::from(150), 2),
+            dec(num_bigint::BigInt::from(15), 1)
+        );
+        assert_ne!(
+            dec(num_bigint::BigInt::from(1), i32::MIN),
+            dec(num_bigint::BigInt::from(1), i32::MAX)
         );
     }
 

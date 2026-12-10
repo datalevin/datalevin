@@ -83,6 +83,17 @@ fn order_fixed(value: &Value) -> bool {
     }
 }
 
+/// Whether the value holds a datom whose tx the printer prints and the
+/// JVM omits.
+fn has_tx(value: &Value) -> bool {
+    match value {
+        Value::Datom(d) => d.tx != 1 || has_tx(&d.attribute) || has_tx(&d.value),
+        Value::Vector(items) | Value::List(items) | Value::Set(items) => items.iter().any(has_tx),
+        Value::Map(entries) => entries.iter().any(|(k, v)| has_tx(k) || has_tx(v)),
+        _ => false,
+    }
+}
+
 /// The printer's text reads back as the same value, and is the JVM's text
 /// where the JVM's is deterministic. The JVM omits a datom's tx.
 fn check_printer(value: &Value, jvm: &str) -> Result<(), String> {
@@ -91,7 +102,7 @@ fn check_printer(value: &Value, jvm: &str) -> Result<(), String> {
     if !same(value, &again) {
         return Err(format!("{text:?} reads back as {again:?}"));
     }
-    let datom_tx = matches!(value, Value::Datom(d) if d.tx != 1);
+    let datom_tx = has_tx(value);
     if order_fixed(value) && !datom_tx && text != jvm {
         return Err(format!("printed {text:?}, the JVM prints {jvm:?}"));
     }

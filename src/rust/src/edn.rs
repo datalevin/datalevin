@@ -415,12 +415,12 @@ impl<'a> Reader<'a> {
                 'f' => 0x0C,
                 'u' => {
                     let first = self.next();
-                    match first.and_then(|ch| ch.to_digit(16)) {
+                    match first.and_then(|ch| java_chars::digit(ch, 16)) {
                         Some(_) => self.read_code_unit(first.unwrap(), 16, 4, true, start)?,
                         None => return self.syntax(start, "Invalid unicode escape"),
                     }
                 }
-                d if d.is_ascii_digit() => {
+                d if java_chars::is_digit(d) => {
                     let unit = self.read_code_unit(d, 8, 3, false, start)?;
                     if unit > 0o377 {
                         return self
@@ -452,7 +452,7 @@ impl<'a> Reader<'a> {
         exact: bool,
         start: usize,
     ) -> Result<u32> {
-        let Some(mut unit) = init.to_digit(base) else {
+        let Some(mut unit) = java_chars::digit(init, base) else {
             return self.syntax(start, format!("Invalid digit: {init}"));
         };
         let mut count = 1;
@@ -464,7 +464,7 @@ impl<'a> Reader<'a> {
                     self.unread(c);
                     break;
                 }
-                Some(ch) => match ch.to_digit(base) {
+                Some(ch) => match java_chars::digit(ch, base) {
                     Some(d) => unit = unit * base + d,
                     None => return self.syntax(start, format!("Invalid digit: {ch}")),
                 },
@@ -500,9 +500,9 @@ impl<'a> Reader<'a> {
             return Ok(Value::Char(ch));
         }
         let digits = |base: u32| -> Option<u32> {
-            token[1..]
-                .chars()
-                .try_fold(0_u32, |acc, ch| Some(acc * base + ch.to_digit(base)?))
+            token[1..].chars().try_fold(0_u32, |acc, ch| {
+                Some(acc * base + java_chars::digit(ch, base)?)
+            })
         };
         if token.starts_with('u') {
             if units != 5 {
@@ -702,8 +702,14 @@ impl<'a> Reader<'a> {
     fn datom(&self, form: Value, start: usize) -> Result<Value> {
         let args = match form {
             Value::Vector(args) | Value::List(args) => args,
-            // The JVM applies `datom` to the set in its hash order.
-            Value::Set(items) if (3..=5).contains(&items.len()) => {
+            // The JVM applies `datom` to the set in its hash order, which
+            // fails whatever the order unless enough of its elements are
+            // numbers for the entity, and the tx of four or five.
+            Value::Set(items)
+                if (3..=5).contains(&items.len())
+                    && items.iter().filter(|v| unchecked_long(v).is_some()).count()
+                        >= if items.len() == 3 { 1 } else { 2 } =>
+            {
                 return self.refuse(
                     start,
                     ValueError::Invalid {
@@ -1001,27 +1007,38 @@ fn match_ratio(s: &str) -> Option<Value> {
     Some(Value::Ratio(BigInt::from_num(&n), BigInt::from_num(&d)))
 }
 
-/// `new java.math.BigInteger(s)` over ASCII digits.
-fn parse_java_bigint(s: &str) -> Option<Big> {
-    let digits = s.strip_prefix(['-', '+']).unwrap_or(s);
-    if !all(digits, |c| c.is_ascii_digit()) {
+/// The digits of `s` in `radix`, each read by `Character.digit` and
+/// written as ASCII, after an optional sign; `None` if there are none.
+fn java_digits(s: &str, radix: u32) -> Option<(bool, String)> {
+    let (negative, digits) = match s.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, s.strip_prefix('+').unwrap_or(s)),
+    };
+    if digits.is_empty() {
         return None;
     }
-    Big::parse_bytes(s.trim_start_matches('+').as_bytes(), 10)
-        .filter(|_| !s.starts_with("+-") && !s.starts_with("-+"))
+    let ascii = digits
+        .chars()
+        .map(|c| java_chars::digit(c, radix).and_then(|d| char::from_digit(d, radix)))
+        .collect::<Option<String>>()?;
+    Some((negative, ascii))
+}
+
+/// `new java.math.BigInteger(s)`.
+fn parse_java_bigint(s: &str) -> Option<Big> {
+    let (negative, digits) = java_digits(s, 10)?;
+    let magnitude = Big::parse_bytes(digits.as_bytes(), 10)?;
+    Some(if negative { -magnitude } else { magnitude })
 }
 
 // ---------------------------------------------------------------------------
 // #uuid: java.util.UUID/fromString
 
-/// `Long.parseLong(s, 16)` over ASCII hex digits.
+/// `Long.parseLong(s, 16)`.
 fn parse_hex_long(s: &str) -> Option<i64> {
-    let digits = s.strip_prefix(['+', '-']).unwrap_or(s);
-    if !all(digits, |c| c.is_ascii_hexdigit()) {
-        return None;
-    }
-    let magnitude = u128::from_str_radix(digits, 16).ok()?;
-    let value = if s.starts_with('-') {
+    let (negative, digits) = java_digits(s, 16)?;
+    let magnitude = u128::from_str_radix(&digits, 16).ok()?;
+    let value = if negative {
         -i128::try_from(magnitude).ok()?
     } else {
         i128::try_from(magnitude).ok()?
@@ -1763,6 +1780,7 @@ mod tests {
         assert!(read_string(&format!("{}[]", "^:a ".repeat(200_000))).is_err());
         assert!(read_string(&format!("{}1", "#_ ".repeat(200_000))).is_err());
         assert!(read_string(&format!("{}\"\"", "#inst ".repeat(200_000))).is_err());
+        assert!(read_string(&"#:".repeat(200_000)).is_err());
 
         // Leaf forms at the innermost level nest nothing.
         let deep = |open: &str, leaf: &str, close: &str| {
