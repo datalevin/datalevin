@@ -15,7 +15,8 @@
   (:import
    [java.math BigInteger]
    [java.util.concurrent CompletableFuture ScheduledThreadPoolExecutor
-    ThreadFactory TimeUnit ScheduledFuture]))
+    ThreadFactory TimeUnit ScheduledFuture]
+   [java.util.concurrent.atomic AtomicBoolean]))
 
 (def default-limits
   {:batch-rows          4096
@@ -34,7 +35,12 @@
   (disj (set (keys default-limits))
         :batch-rows :batch-bytes :binding-rows :binding-bytes))
 
-(deftype Control [limits deadline state timer parent closed children])
+;; `stopped` is shared by a control tree, like `state`, and is set once the tree
+;; is cancelled or its root closed, so an active check reads one flag. Closing
+;; a control closes its registered children, so its own `closed` flag also
+;; covers its ancestors.
+(deftype Control [limits deadline state timer parent closed children
+                  ^AtomicBoolean stopped])
 (deftype Registration [control callback])
 (deftype Reservation [control charges status])
 
@@ -104,7 +110,8 @@
              (.-state ^Control parent)
              (atom {:usage         (zipmap ledger-keys (repeat 0))
                     :registrations #{} :reservations #{}}))
-           (atom nil) parent (atom false) (atom #{}))]
+           (atom nil) parent (atom false) (atom #{})
+           (if parent (.-stopped ^Control parent) (AtomicBoolean. false)))]
      ;; Register the child and its timer atomically with parent closure. A child
      ;; that loses this race must never leave a scheduled task or reservation.
      (locking (.-state control)
@@ -152,23 +159,36 @@
                         @(.-closed control))
             (let [registrations (:registrations @state)]
               (swap! state assoc :reason reason :registrations #{})
+              (.set ^AtomicBoolean (.-stopped control) true)
               (.notifyAll ^Object state)
               registrations)))]
     (doseq [registration registrations] (dispatch! registration reason)))
   nil)
 
-(defn check-active!
+(defn- inactive!
   [^Control control]
   (let [state (.-state control)]
     (when (or (:closed? @state) (closed? control))
       (fail! :query-source/invalid :context {:state :closed}))
-    (when (.isInterrupted (Thread/currentThread))
-      (cancel! control {:error :query-source/cancelled :phase :execution}))
-    (when (and (some? (.-deadline control))
-               (value/at-most? (.-deadline control) (System/nanoTime)))
-      (cancel! control {:error :query/timeout :phase :execution}))
     (when-let [reason (:reason @state)]
-      (fail! (:error reason) (:phase reason))))
+      (fail! (:error reason) (:phase reason)))))
+
+(defn check-active!
+  [^Control control]
+  ;; Hot path: one shared flag and this control's own closed flag.
+  (when (or (.get ^AtomicBoolean (.-stopped control))
+            (.deref ^clojure.lang.Atom (.-closed control)))
+    (inactive! control))
+  (when (.isInterrupted (Thread/currentThread))
+    (cancel! control {:error :query-source/cancelled :phase :execution})
+    (inactive! control))
+  (let [deadline (.-deadline control)]
+    (when (and (some? deadline)
+               (if (instance? Long deadline)
+                 (<= (long deadline) (System/nanoTime))
+                 (value/at-most? deadline (System/nanoTime))))
+      (cancel! control {:error :query/timeout :phase :execution})
+      (inactive! control)))
   nil)
 
 (defn register-cancel!
@@ -275,7 +295,8 @@
                             (fn [^Registration r]
                               (identical? control (.-control r))))
                           %)))
-          (swap! state assoc :closed? true :registrations #{}))
+          (do (swap! state assoc :closed? true :registrations #{})
+              (.set ^AtomicBoolean (.-stopped control) true)))
         (.notifyAll ^Object state))))
   nil)
 

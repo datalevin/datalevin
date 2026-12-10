@@ -266,6 +266,83 @@
   [runtime row]
   (charge-value! runtime row value/value-charge 256 1 true))
 
+(defn chunked-charger
+  "Charge many retained values with the checks of charge-copy! and
+  charge-result!, reserving them as one token per chunk instead of one per
+  value. (charge! x) charges a copy, (charge! x true) a result row, and
+  (charge!) reserves what is pending. Each token goes to retain!. Each value
+  is checked against the live ledger plus the pending charges before it, so
+  limits and cancellation fail on the same value; the chunk's reservation is
+  atomic and checks the ledger again. Reserve pending charges before values
+  outlive the caller."
+  [runtime retain!]
+  (let [control      (:control runtime)
+        limits       (control/limits control)
+        usage        (volatile! nil)
+        retained     (volatile! 0)
+        rows         (volatile! 0)
+        result-bytes (volatile! 0)
+        charges      (long-array 1)
+        maximum      (fn [category] (long (get limits category)))
+        check-limit! (fn [category charge]
+                       (let [m    (maximum category)
+                             used (long (get @usage category))]
+                         (when-not (value/at-most? charge (- m used))
+                           (value/fail! :query-source/limit :reserve
+                                        {:category category :maximum m
+                                         :attempted (value/add-charge
+                                                      used charge)}))))
+        flush!       (fn []
+                       (let [r @retained n @rows b @result-bytes]
+                         (vreset! retained 0)
+                         (vreset! rows 0)
+                         (vreset! result-bytes 0)
+                         (aset charges 0 0)
+                         (when-not (and (= 0 r) (= 0 n))
+                           (retain! (source/reserve!
+                                      control
+                                      (cond-> {:retained-bytes r}
+                                        (pos? (long n))
+                                        (assoc :result-rows n
+                                               :result-bytes b)))))
+                         (vreset! usage (control/usage control))))]
+    (fn charge!
+      ([] (flush!) nil)
+      ([x] (charge! x false))
+      ([x result?]
+       (let [base     @retained
+             base-out @result-bytes
+             bytes    (volatile! 256)
+             ;; The same live checks as charge-value!, with the pending
+             ;; charges added: size hooks may reserve during the walk.
+             check!   (fn []
+                        (source/check-active! control)
+                        (vreset! usage (control/usage control))
+                        (check-limit! :retained-bytes
+                                      (value/add-charge base @bytes))
+                        (when result?
+                          (check-limit! :result-bytes
+                                        (value/add-charge base-out @bytes))))
+             observe! (fn [increment]
+                        (when-not (zero? (long increment))
+                          (vreset! bytes (value/add-charge (long @bytes)
+                                                           increment)))
+                        (check!))]
+         (check!)
+         (when result?
+           (check-limit! :result-rows (value/add-charge @rows 1)))
+         ((if result? value/value-charge value/copy-charge) x observe!)
+         (vreset! retained (value/add-charge @retained @bytes))
+         (when result?
+           (vreset! rows (value/add-charge @rows 1))
+           (vreset! result-bytes (value/add-charge @result-bytes @bytes)))
+         (let [n (inc (aget charges 0))]
+           (aset charges 0 n)
+           (when (or (<= 1024 n)
+                     (not (value/at-most? @retained 1048576)))
+             (flush!))))
+       nil))))
+
 (defn with-runtime-context
   "Bind an already owned runtime and its shared query-key budget. Nested query
   invocations inherit this control's limits and deadline. Restore the previous

@@ -348,7 +348,15 @@
         tokens     (volatile! [])
         success?   (volatile! false)
         own!       #(do (vswap! tokens conj %) %)
-        check!     #(control/check-active! ctl)]
+        check!     #(control/check-active! ctl)
+        ;; Owned rows are charged one by one but reserved in chunks.
+        charge!    (rt/chunked-charger runtime own!)
+        ;; Scratch for one row at a time, held for the whole access.
+        scratch    (fn [bytes]
+                     (let [held (volatile! false)]
+                       #(when-not @held
+                          (own! (control/reserve! ctl {:retained-bytes bytes}))
+                          (vreset! held true))))]
     (try
       ;; This adapter implements complete regions only. Final windows belong
       ;; downstream, and cannot authorize a prefix of a dependent access.
@@ -409,52 +417,41 @@
             _
             (ensure! (every? (comp some? second) projection) :execution)
 
+            tuple-scratch!  (scratch (+ 256 (* 64 (count projection))))
             save-tuple!
             (fn [outer row]
               (check!)
               (when (every?
                       (fn [[a b]] (QueryKey/equals (nth outer a) (nth row b)))
                       shared)
-                (let [scratch (control/reserve!
-                                ctl {:retained-bytes
-                                     (+ 256 (* 64 (count projection)))})]
-                  (try
-                    (let [values (mapv
-                                   (fn [[returned? i]]
-                                     (nth (if returned? row outer) i))
-                                   projection)]
-                      (own! (rt/charge-copy! runtime values))
-                      (.add output
-                            (object-array (value/owned-copy values check!))))
-                    (finally
-                      (control/release! scratch))))))
+                (tuple-scratch!)
+                (let [values (mapv
+                               (fn [[returned? i]]
+                                 (nth (if returned? row outer) i))
+                               projection)]
+                  (charge! values)
+                  (.add output
+                        (object-array (value/owned-copy values check!))))))
+            map-scratch!    (scratch (+ 256 (* 96 (+ (count input-cols)
+                                                     (count columns)))))
             save!
             (fn [outer row]
               (check!)
-              (let [scratch (control/reserve!
-                              ctl
-                              {:retained-bytes
-                               (+ 256 (* 96 (+ (count input-cols)
-                                               (count columns))))})]
-                (try
-                  (let [returned (zipmap (map :variable columns) row)]
-                    (when (every?
-                            (fn [[k x]]
-                              (check!)
-                              (or (not (contains? outer k))
-                                  (QueryKey/equals (get outer k) x)))
-                            returned)
-                      (let [values (mapv (merge outer returned)
-                                         output-cols)
-                            token  (rt/charge-copy! runtime values)]
-                        (own! token)
-                        ;; Includes the object array, list slot and the
-                        ;; transient owned vector in the conservative copy.
-                        (.add output
-                              (object-array
-                                (value/owned-copy values check!))))))
-                  (finally
-                    (control/release! scratch)))))]
+              (map-scratch!)
+              (let [returned (zipmap (map :variable columns) row)]
+                (when (every?
+                        (fn [[k x]]
+                          (check!)
+                          (or (not (contains? outer k))
+                              (QueryKey/equals (get outer k) x)))
+                        returned)
+                  (let [values (mapv (merge outer returned) output-cols)]
+                    ;; Includes the object array, list slot and the
+                    ;; transient owned vector in the conservative copy.
+                    (charge! values)
+                    (.add output
+                          (object-array
+                            (value/owned-copy values check!)))))))]
         (try
           (let [result
                 (cond
@@ -495,10 +492,13 @@
                           (scan-captured!
                             runtime group capture
                             (fn [row]
-                              (own! (rt/charge-copy! runtime row))
+                              (charge! row)
                               (.add right-rows
                                     (object-array
                                       (value/owned-copy row check!)))))
+                          ;; Reserve the right rows before the join retains
+                          ;; them.
+                          (charge!)
                           (let [joined
                                 (join/hash-join-bounded
                                   (relation/relation!
@@ -523,6 +523,7 @@
                             (:tuples joined)))))
                   :else (do (scan-captured! runtime group capture #(save! {} %))
                           output))]
+            (charge!)
             (check!)
             (let [held @tokens]
               ;; Shared operators may retain these tuples after cursor/session

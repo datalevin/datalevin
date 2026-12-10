@@ -1765,22 +1765,27 @@
                     :prepare-call (partial expression/prepare-call runtime)
                     :post-process post-process})
         raw      (process parsed context)
+        ;; Rows are charged one by one but reserved in chunks.
+        charge!  (rt/chunked-charger runtime #(retain! runtime %))
         own-row! (fn [row]
                    (check!)
-                   (when public-program
-                     (retain! runtime (rt/charge-result! runtime row)))
-                   (retain! runtime (rt/charge-copy! runtime row))
+                   (when public-program (charge! row true))
+                   (charge! row)
                    (value/owned-copy row check!))]
     (check!)
-    (cond
-      (instance? FindScalar find) (if @scalar-row? (first (own-row! [raw])) nil)
-      (instance? FindTuple find) (when (some? raw) (own-row! raw))
-      (instance? FindColl find) (mapv #(first (own-row! [%])) raw)
-      (set? raw) (into (spill/new-spillable-set
-                         nil {:spill-threshold Long/MAX_VALUE
-                              :initial-capacity n})
-                      (map own-row!) raw)
-      :else (mapv own-row! raw))))
+    (let [result
+          (cond
+            (instance? FindScalar find)
+            (when @scalar-row? (first (own-row! [raw])))
+            (instance? FindTuple find) (when (some? raw) (own-row! raw))
+            (instance? FindColl find) (mapv #(first (own-row! [%])) raw)
+            (set? raw) (into (spill/new-spillable-set
+                               nil {:spill-threshold Long/MAX_VALUE
+                                    :initial-capacity n})
+                             (map own-row!) raw)
+            :else (mapv own-row! raw))]
+      (charge!)
+      result)))
 
 (defn result!
   "Finish an executed query and own all public values before closing its
