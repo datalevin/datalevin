@@ -561,7 +561,7 @@ impl<'a> Reader<'a> {
             return self.syntax(start, "EOF while reading character");
         };
         match c {
-            '{' | ':' => self.read_dispatch_body(c, start),
+            '{' => self.read_dispatch_body(c, start),
             _ => self.nested(|r| &mut r.wraps, start, |r| r.read_dispatch_body(c, start)),
         }
     }

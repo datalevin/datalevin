@@ -137,11 +137,23 @@
   ^long [^long count ^long cap]
   (min count (unchecked-inc cap)))
 
+(defn truncate-estimate
+  "Truncate a floating-point estimate and cap it at Long/MAX_VALUE."
+  ^long [^double x]
+  (if (>= x (double Long/MAX_VALUE)) Long/MAX_VALUE (long x)))
+
 (defn estimate-round ^long [x]
-  (let [v (Math/ceil (double x))]
-    (if (>= v (double Long/MAX_VALUE))
-      Long/MAX_VALUE
-      (long v))))
+  (truncate-estimate (Math/ceil (double x))))
+
+(defn add-plan-cost
+  "Add integral plan costs, capping positive overflow."
+  (^long [^long x ^long y]
+   (if (and (pos? y)
+            (> x (- Long/MAX_VALUE y)))
+     Long/MAX_VALUE
+     (+ x y)))
+  (^long [^long x ^long y ^long z]
+   (add-plan-cost (add-plan-cost x y) z)))
 
 (def verified-non-empty-size
   (inc (long c/init-exec-size-threshold)))
@@ -489,10 +501,10 @@
   allocation and column copies dominate that estimate, however."
   ([^long left-size ^long right-size]
    (estimate-round (* ^double c/magic-cost-hash-join
-                      (+ left-size right-size))))
+                      (+ (double left-size) right-size))))
   ([^long left-size ^long right-size ^long result-size ^long output-width]
    (let [input-cost  (* ^double c/magic-cost-hash-join
-                        (+ left-size right-size))
+                        (+ (double left-size) right-size))
          output-cost (* result-size
                         (+ ^double c/magic-cost-hash-join-output-tuple
                            (* ^double c/magic-cost-hash-join-output-cell

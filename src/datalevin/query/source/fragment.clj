@@ -533,7 +533,7 @@
                   (diagnostics/batch!
                     runtime trace (:row-count b) (:byte-count b))
                   (finally
-                    (control/release! (:reservation b))))
+                    (some-> (:reservation b) control/release!)))
                 (when-not (:exhausted? b)
                   (recur))))
             (when (:diagnostics runtime)

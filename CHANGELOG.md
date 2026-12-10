@@ -1,5 +1,13 @@
 # Change Log
 
+## WIP
+
+### Fixed
+- [Planner] cap cost estimation overflow.
+
+### Improved
+- [Federation] reduce wasted work in core and adapters.
+
 ## 1.2.12 (2026-12-09)
 
 ### Added

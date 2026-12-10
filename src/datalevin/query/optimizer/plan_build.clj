@@ -16,7 +16,8 @@
    [datalevin.parser :as dp]
    [datalevin.query.shape :as shape]
    [datalevin.query.optimizer.estimates
-    :refer [estimate-hash-join-cost estimate-link-cost incoming-link-counts]]
+    :refer [add-plan-cost estimate-hash-join-cost estimate-link-cost
+            incoming-link-counts]]
    [datalevin.query.optimizer.existence-placement :as placement]
    [datalevin.query.optimizer.terminal-probe :as probe]
    [datalevin.query.optimizer.fanout-probe :as fanout]
@@ -177,9 +178,9 @@
                                     new-base
                                     (<= ^long c/hash-join-min-input-size
                                         ^long (:size prev-plan)))
-                           (+ (long (:cost prev-plan))
-                              (long (or (:cost new-base) 0))
-                              (hash-join-work prev-plan new-base result-size)))
+                           (add-plan-cost
+                             (:cost prev-plan) (or (:cost new-base) 0)
+                             (hash-join-work prev-plan new-base result-size)))
             hash?        (and hash-cost
                               (< (long hash-cost) (long indexed-cost)))
             semi?        (and semi-join?

@@ -15,7 +15,7 @@
    [datalevin.db :as db]
    [datalevin.query.shape :as shape]
    [datalevin.query.optimizer.estimates
-    :refer [estimate-round final-plan-size recount-node]]
+    :refer [add-plan-cost estimate-round final-plan-size recount-node]]
    [datalevin.query.optimizer.plan-build.scan :refer [aid]]
    [datalevin.query.optimizer.plan-cost
     :refer [estimate-scan-v-cost fast-clause-count final-plan-cost]]
@@ -449,7 +449,7 @@
         new-projection (estimate-round (estimate-scan-v-cost projection m))
         saving         (- old-projection new-projection)]
     (when (> (double saving)
-             (* (+ old-projection filter-cost)
+             (* (+ (double old-projection) filter-cost)
                 (double c/deferred-eav-min-cost-improvement)))
       (let [idx  (long idx)
             a    (count (:cols input))
@@ -482,8 +482,8 @@
                                                    early)
                                      :size m)
                               (update :cost
-                                      #(+ (long %)
-                                          (- filter-cost old-projection)))))
+                                      #(add-plan-cost
+                                         % (- filter-cost old-projection)))))
                         (-> current
                             (assoc :steps [fetch])
                             (update :cost #(- (long %) saving))))

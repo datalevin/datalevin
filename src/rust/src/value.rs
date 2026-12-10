@@ -502,7 +502,9 @@ fn holds_array(value: &Value) -> bool {
         Value::Map(entries) => entries
             .iter()
             .any(|(k, v)| holds_array(k) || holds_array(v)),
-        Value::Datom(d) => holds_array(&d.attribute) || holds_array(&d.value),
+        // A datom compares its value with `QueryKey/equiv`, byte arrays by
+        // content, and its attribute with `=`.
+        Value::Datom(d) => holds_array(&d.attribute),
         _ => false,
     }
 }

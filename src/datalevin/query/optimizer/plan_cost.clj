@@ -18,8 +18,9 @@
     :refer [av-size populated?]]
    [datalevin.parser :as dp]
    [datalevin.query.optimizer.estimates
-    :refer [estimate-link-cost estimate-round estimate-row-evaluation-cost
-            n-costly-preds sampled-link-ratio verified-non-empty-size]]
+    :refer [add-plan-cost estimate-link-cost estimate-round
+            estimate-row-evaluation-cost n-costly-preds sampled-link-ratio
+            truncate-estimate verified-non-empty-size]]
    [datalevin.query.optimizer.sampling
     :refer [estimated-late-input-size sampled-access-cardinality]]
    [datalevin.util
@@ -230,10 +231,11 @@
         ;; cohort can start a hash join whose downstream expansion dominates
         ;; the saving at the root.
         (if (< accepted (long c/hash-join-min-input-size))
-          (+ (long (estimate-scan-v-cost step accepted))
-             (long (estimate-scan-v-cost (- inputs accepted) 0 1 0)))
-          (long (estimate-scan-v-cost step inputs))))
-      (long (estimate-scan-v-cost step inputs)))))
+          (add-plan-cost
+            (truncate-estimate (estimate-scan-v-cost step accepted))
+            (truncate-estimate (estimate-scan-v-cost (- inputs accepted) 0 1 0)))
+          (truncate-estimate (estimate-scan-v-cost step inputs))))
+      (truncate-estimate (estimate-scan-v-cost step inputs)))))
 
 (defn estimate-base-cost
   [{:keys [mcount]} steps]
@@ -249,7 +251,7 @@
         init-cost (estimate-round (* ^double c/magic-cost-init-scan-e
                                      (double work)))]
     (if (< 1 (count steps))
-      (+ ^long init-cost (base-merge-cost init (peek steps) matches))
+      (add-plan-cost init-cost (base-merge-cost init (peek steps) matches))
       init-cost)))
 
 (defn final-plan-cost ^double

@@ -16,7 +16,8 @@
    [datalevin.lmdb :as l]
    [datalevin.pipe :as pipe]
    [datalevin.query.shape :as shape]
-   [datalevin.query.optimizer.estimates :refer [estimate-round]]
+   [datalevin.query.optimizer.estimates
+    :refer [add-plan-cost estimate-round truncate-estimate]]
    [datalevin.query.optimizer.plan-cost
     :refer [estimate-base-cost estimate-base-size estimate-scan-v-cost
             fast-clause-count point-scan-value zero-count-clause-size]]
@@ -780,5 +781,7 @@
               :else (max 1 (estimate-round
                              (* (double size) (double selectivity)))))]
         (qplan/->Plan [step]
-                   (+ ^long cost ^long (estimate-scan-v-cost step size))
+                   (add-plan-cost cost
+                                  (truncate-estimate
+                                    (estimate-scan-v-cost step size)))
                    result-size recency)))))

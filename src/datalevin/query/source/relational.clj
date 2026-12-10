@@ -699,7 +699,8 @@
                                    (value/owned-copy row check!)))))))
                 (diagnostics/batch! runtime trace (:row-count batch)
                                     (:byte-count batch))
-                (finally (control/release! (:reservation batch))))
+                ;; An empty batch charging no bytes carries no reservation.
+                (finally (some-> (:reservation batch) control/release!)))
               (cond
                 (and abandon?
                      (not (:exhausted? batch))

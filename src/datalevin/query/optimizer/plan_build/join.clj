@@ -13,10 +13,10 @@
    [datalevin.constants :as c]
    [datalevin.db :as db]
    [datalevin.query.optimizer.estimates
-    :refer [count-init-follows count-init-follows-summary-cached
+    :refer [add-plan-cost count-init-follows count-init-follows-summary-cached
             count-or-join-follows sampled-link-ratio
             estimate-hash-join-cost estimate-link-cost
-            estimate-round]]
+            estimate-round truncate-estimate]]
    [datalevin.query.optimizer.plan-build.scan
     :refer [col-var col-attr merge-cost-layout
             prepared-merge-scan-cost merge-scan-step]]
@@ -225,7 +225,7 @@
         join-cost       (estimate-hash-join-cost
                           in-size tgt-size result-size (count cols))]
     (qplan/->Plan [step]
-               (+ ^long cost ^long base-cost ^long join-cost)
+               (add-plan-cost cost base-cost join-cost)
                result-size
                (- ^long (find-index link-e (:strata last-step))))))
 
@@ -605,10 +605,11 @@
     (if (= 1 (count cur-steps))
       (case (qplan/step-type step1)
         :identity 0
-        :merge    (estimate-scan-v-cost step1 prev-size)
+        :merge    (truncate-estimate (estimate-scan-v-cost step1 prev-size))
         (estimate-link-cost prev-size e-size))
-      (+ ^long (estimate-link-cost prev-size e-size)
-         ^long (estimate-scan-v-cost (peek cur-steps) e-size)))))
+      (add-plan-cost
+        (estimate-link-cost prev-size e-size)
+        (truncate-estimate (estimate-scan-v-cost (peek cur-steps) e-size))))))
 
 (defn e-plan
   [db {:keys [steps cost size]} index link-e link new-key new-base-plan e-size
@@ -623,7 +624,8 @@
           :_ref   (rev-ref-plan db last-step index link new-key new-steps)
           :val-eq (val-eq-plan db last-step index link new-key new-steps))]
     (qplan/->Plan cur-steps
-               (+ ^long cost ^long (estimate-e-plan-cost size e-size cur-steps))
+               (add-plan-cost cost
+                              (estimate-e-plan-cost size e-size cur-steps))
                result-size
                (- ^long (find-index link-e (:strata last-step))))))
 
@@ -638,17 +640,20 @@
         work
         (if (= :ref (:type link))
           (if (seq steps)
-            (long (prepared-merge-scan-cost input-cols layout size))
+            (truncate-estimate
+              (prepared-merge-scan-cost input-cols layout size))
             0)
-          (+ (long (estimate-link-cost size e-size))
-             (if (< 1 (count steps))
-               (let [target (:tgt link)
-                     cols   (cond-> input-cols
-                              (nil? (find-index target input-cols))
-                              (conj target))]
-                 (long (prepared-merge-scan-cost cols layout e-size)))
-               0)))]
-    (+ (long (:cost prev-plan)) work)))
+          (add-plan-cost
+            (estimate-link-cost size e-size)
+            (if (< 1 (count steps))
+              (let [target (:tgt link)
+                    cols   (cond-> input-cols
+                             (nil? (find-index target input-cols))
+                             (conj target))]
+                (truncate-estimate
+                  (prepared-merge-scan-cost cols layout e-size)))
+              0)))]
+    (add-plan-cost (:cost prev-plan) work)))
 
 (defn index-semi-join-plan
   [db prev-plan link-e link new-key new-base-plan e-size result-size]
@@ -680,7 +685,7 @@
                                  new-base)
         or-cost   (estimate-e-plan-cost (:size prev-plan) or-size cur-steps)]
     (qplan/->Plan cur-steps
-               (+ ^long (:cost prev-plan) ^long or-cost)
+               (add-plan-cost (:cost prev-plan) or-cost)
                or-size
                (- ^long (find-index link-e (:strata last-step))))))
 

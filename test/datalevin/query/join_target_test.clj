@@ -23,6 +23,26 @@
              (join/indexed-join-cost {:steps [{:cols cols}] :cost 0 :size size}
                                      {:type :ref} target nil))))))
 
+(deftest join-costs-saturate-at-the-long-limit
+  (let [init   {:vars '[?target ?key] :cols '[?target #{:key ?key}]}
+        merge  {:cols '[?target #{:key ?key} #{:a ?a}]
+                :attrs-v [[:a {}]]}
+        target {:steps [init merge]}
+        prefix {:steps [{:cols '[?source]}] :size Long/MAX_VALUE :cost 0}
+        link   {:type :_ref :tgt '?target}]
+    (is (= Long/MAX_VALUE
+           (join/indexed-join-cost prefix {:type :ref} target nil)))
+    (is (= Long/MAX_VALUE
+           (join/indexed-join-cost (assoc prefix :size 1) link target
+                                   Long/MAX_VALUE)))
+    (is (= Long/MAX_VALUE
+           (join/indexed-join-cost (assoc prefix :size 1 :cost Long/MAX_VALUE)
+                                   link target 1)))
+    (is (= (dec Long/MAX_VALUE)
+           (estimates/add-plan-cost (- Long/MAX_VALUE 2) 1)))
+    (is (= Long/MAX_VALUE
+           (estimates/estimate-hash-join-cost Long/MAX_VALUE Long/MAX_VALUE)))))
+
 (deftest prepared-target-preserves-extra-equality-keys
   (with-open [conn (d/create-conn nil {:a {:db/valueType :db.type/long}}
                                   {:background-sampling? false})]
