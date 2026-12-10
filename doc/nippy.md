@@ -69,7 +69,7 @@ form without imposing equality rules.
 
 Roaring's library owns its container format. Integer compression follows the
 existing JavaFastPFOR `IntCompressor` default. Neither gets a new codec layout.
-The [vendored Roaring patch](../src/rust/vendor/README.md) adds bulk writes and
+The [folded Roaring patch](../src/rust/src/roaring/README.md) adds bulk writes and
 vectorizable array validation while preserving upstream's portable bytes and
 malformed-input diagnostics.
 Boolean, short, and character arrays use Nippy's Java Object Serialization
@@ -191,7 +191,7 @@ packing kernels, shared keyword names with cached hashes, and output capacity
 reservation. Keyword cache promotion now retains the allocation shared by
 subsequent references and performs one hash-table lookup. Small-vector decoding
 and remaining-budget counters reduce per-element overhead. A
-[small local Roaring patch](../src/rust/vendor/README.md) writes contiguous
+[small local Roaring patch](../src/rust/src/roaring/README.md) writes contiguous
 container words in bulk and vectorizes checked array validation, retaining
 upstream's format and error diagnostics. Keyword caching still follows
 Nippy 3.9's second-occurrence policy. String decoding now uses an ASCII fast

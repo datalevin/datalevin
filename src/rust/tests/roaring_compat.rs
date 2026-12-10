@@ -2,7 +2,7 @@ use std::io::Cursor;
 
 fn compare(members: impl IntoIterator<Item = u32>) {
     let members: Vec<_> = members.into_iter().collect();
-    let mut patched: roaring::RoaringBitmap = members.iter().copied().collect();
+    let mut patched: datalevin_codec::roaring::RoaringBitmap = members.iter().copied().collect();
     let mut upstream: roaring_upstream::RoaringBitmap = members.iter().copied().collect();
     for optimize in [false, true] {
         if optimize {
@@ -14,7 +14,9 @@ fn compare(members: impl IntoIterator<Item = u32>) {
         patched.serialize_into(&mut actual).unwrap();
         upstream.serialize_into(&mut expected).unwrap();
         assert_eq!(actual, expected);
-        let decoded = roaring::RoaringBitmap::deserialize_from(Cursor::new(&expected)).unwrap();
+        let decoded =
+            datalevin_codec::roaring::RoaringBitmap::deserialize_from(Cursor::new(&expected))
+                .unwrap();
         let oracle =
             roaring_upstream::RoaringBitmap::deserialize_from(Cursor::new(&actual)).unwrap();
         assert!(decoded.iter().eq(oracle.iter()));
@@ -53,7 +55,8 @@ fn malformed_arrays_retain_upstream_validation_and_first_error() {
                 let bad = if duplicate { previous } else { previous - 1 };
                 bytes[offset..offset + 2].copy_from_slice(&bad.to_le_bytes());
                 let actual =
-                    roaring::RoaringBitmap::deserialize_from(Cursor::new(&bytes)).unwrap_err();
+                    datalevin_codec::roaring::RoaringBitmap::deserialize_from(Cursor::new(&bytes))
+                        .unwrap_err();
                 let expected =
                     roaring_upstream::RoaringBitmap::deserialize_from(Cursor::new(&bytes))
                         .unwrap_err();
@@ -62,7 +65,10 @@ fn malformed_arrays_retain_upstream_validation_and_first_error() {
             }
         }
         for length in [0, 1, 7, 8, 15, valid.len() - 1] {
-            assert!(roaring::RoaringBitmap::deserialize_from(&valid[..length]).is_err());
+            assert!(
+                datalevin_codec::roaring::RoaringBitmap::deserialize_from(&valid[..length])
+                    .is_err()
+            );
             assert!(roaring_upstream::RoaringBitmap::deserialize_from(&valid[..length]).is_err());
         }
     }

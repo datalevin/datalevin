@@ -300,7 +300,7 @@ impl<W: Write> Encoder<W> {
         }
         Ok(())
     }
-    fn bitmap(&mut self, bitmap: &roaring::RoaringBitmap) -> Result<()> {
+    fn bitmap(&mut self, bitmap: &crate::roaring::RoaringBitmap) -> Result<()> {
         self.collection(bitmap.len() as usize)?;
         self.custom(BITMAP)?;
         let size = bitmap.serialized_size();

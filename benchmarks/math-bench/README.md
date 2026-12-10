@@ -127,33 +127,12 @@ gzip -d data.json.gz
 
 ## Results
 
-Tests were conducted on a Macbook Pro M3 2023 with 36GB RAM,
-using OpenJDK version "21.0.9" 2025-10-21 and Clojure 1.12.3.
+Median query latency in milliseconds for Datalevin 1.2.12, with
+query-result caching disabled.
 
-The table below lists the query latency results in milliseconds.
-
-| System    | Q1 | Q2 | Q3 | Q4
-| -------- | ------- | -------- | -------- | -------- |
-| Datomic 1.0.7469   | 1275.1 | 1296.7 | 967.2 | 41192.9 |
-| Datascript 1.7.8  | 109.7 | 707.2 | 584.7 | Out of Memory |
-| Datalevin latest | 14.4 | 330.9 | 269.6 | 2.9 |
-
-Notice that Q4 is particularly challenging. It has a recursive rule that
-computes exponentially larger transitive closures. Datomic took 40 seconds to
-finish, whereas Datalevin took less than 40 milliseconds (more than 1000X
-faster), and Datascript ran out of memory for this one.
-
-For reference, as described in the book chapter [1], the best results after
-manually tweaking queries and adding indices for XSB and LogicBlox, using a
-smaller data set (202505 dissertations, 198962 people, and 211107 advising
-facts), but on a slower machine (Intel Core i5 2.8 GHz with 8GB RAM) are the
-following:
-
-| System    | Q1 | Q2 | Q3 | Q4
-| -------- | ------- | -------- | -------- | -------- |
-| XSB  | 238 | 511 | 325 | 181 |
-| LogicBlox | 944 | 2140 | 1740 | 1140 |
-
+| System | Q1 | Q2 | Q3 | Q4 |
+| --- | ---: | ---: | ---: | ---: |
+| Datalevin 1.2.12 | 467.2 | 1,307.0 | 827.3 | 4.7 |
 
 ## References
 

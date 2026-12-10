@@ -102,9 +102,16 @@ pub fn read_record(input: &[u16], eof: bool, separator: u16, quote: u16, skip_lf
 
 /// Return whether to quote a cell and its escaped UTF-16 body. Host callbacks
 /// may override the default quoting predicate without performing the escaping.
-pub fn write_cell(input: &[u16], separator: u16, quote: u16, quote_override: Option<bool>) -> (bool, Vec<u16>) {
+pub fn write_cell(
+    input: &[u16],
+    separator: u16,
+    quote: u16,
+    quote_override: Option<bool>,
+) -> (bool, Vec<u16>) {
     let quoted = quote_override.unwrap_or_else(|| {
-        input.iter().any(|&unit| unit == separator || unit == quote || unit == 10 || unit == 13)
+        input
+            .iter()
+            .any(|&unit| unit == separator || unit == quote || unit == 10 || unit == 13)
     });
     let mut output = Vec::with_capacity(input.len());
     for &unit in input {

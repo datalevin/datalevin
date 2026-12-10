@@ -10,43 +10,10 @@ DSB also publishes aggregation and multi-block workloads outside this suite.
 
 ## SF1 results
 
-Datalevin averaged **15.70 s** for all 480 query bindings, compared with
-**42.81 s** for PostgreSQL 18.6 (2.73× speedup). Datalevin was faster on
-338 of 480 bindings and 11 of 15 template totals. Q25 accounts for most of
-the time difference. Across the other 14 templates, Datalevin took 13.60 s
-and PostgreSQL took 21.15 s (1.56×). PostgreSQL's largest time advantage
-was on Q72, where it finished the 32 bindings about 0.55 s sooner.
-
-Each row shows the mean time in seconds to run all 32 bindings of a template
-after warmup. The total covers one pass over the full workload.
-
-| Template | Datalevin (s) | PostgreSQL (s) |
-|---|---:|---:|
-| Q13 | 2.737 | 3.782 |
-| Q18 | 0.391 | 0.617 |
-| Q19 | 0.261 | 0.595 |
-| Q25 | 2.101 | 21.657 |
-| Q27 | 0.333 | 1.407 |
-| Q40 | 0.179 | 0.144 |
-| Q50 | 0.597 | 0.860 |
-| Q72 | 2.365 | 1.814 |
-| Q84 | 0.083 | 0.068 |
-| Q85 | 1.326 | 1.322 |
-| Q91 | 0.326 | 0.389 |
-| Q99 | 1.479 | 3.342 |
-| Q100 | 1.693 | 1.928 |
-| Q101 | 0.615 | 1.384 |
-| Q102 | 1.215 | 3.500 |
-| **Total** | **15.702** | **42.809** |
-
-Both engines used SF1 data and the same 32 parameter streams from query seed
-42. Datalevin ran two trials, each with one warmup and two measured passes,
-a 6 GiB JVM heap, planner sampling seed 396, and result caching disabled.
-Every Datalevin result matched the saved SQL answer. The PostgreSQL figures
-come from two measured passes in an earlier run of the original SQL, with up
-to two parallel workers per gather.
-[Datalevin timings](../../doc/measurements/dsb-postgres-gaps/q72-18-timings.csv) ·
-[PostgreSQL timings](../../doc/measurements/dsb-postgres-sf1.csv)
+Datalevin 1.2.12 completed all 480 query bindings in **12.323 s** per pass
+on average. It matched the saved SQL answers for all 32 parameter streams
+per template. The run used query seed 42 and two measured passes after one
+warmup pass.
 
 ## Generate the workload
 
@@ -61,9 +28,9 @@ scripts/generate.sh 1 42 1
 
 The arguments are scale factor, query seed, and number of parameter streams per
 template. They default to the values shown. Use `scripts/generate.sh 1 42 32`
-to generate the 480 bindings in the results table. The script builds a pinned upstream
-generator and generates all tables together to preserve cross-table
-correlations. It uses DSB's default parameter distribution. The bundle in
+to generate the 480 bindings reported above. The script builds a pinned upstream
+generator and generates all tables together to preserve cross-table correlations.
+It uses DSB's default parameter distribution. The bundle in
 `data/sf1` contains the DSB revision and parameters, table files, and SQL for
 each query instance. Set `DSB_DATA_DIR` to write to a different fresh directory,
 then use `:data-dir` with the Clojure commands. At SF1, reserve several GiB for

@@ -44,32 +44,22 @@ the Datalog query pipeline.
 The reported candidate window is query-level work, not internal HNSW
 candidates.
 
-## Reference result
+<a id="reference-result"></a>
 
-One default-configuration run on 2026-08-05 produced the following result.
-The host was an Intel Core i7-6850K (6 cores/12 threads), Linux amd64, and
-OpenJDK 21.0.10. Absolute latency and speedup are machine-dependent.
+## Datalevin 1.2.12 results
 
-| Workload | Conventional median | Access median | Ratio | Conventional p95 | Access p95 | Source checks |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| AVE | 191.874 ms | 34.828 ms | 5.51x | 233.027 ms | 40.178 ms | — |
-| Control | 31.048 ms | 30.603 ms | 1.01x | 33.825 ms | 33.150 ms | — |
-| Fulltext | 94.647 ms | 2.682 ms | 35.30x | 150.425 ms | 3.540 ms | 10,000 -> 65 |
-| Idoc | 68.618 ms | 4.199 ms | 16.34x | 75.498 ms | 4.762 ms | — |
-| Vector | 102.201 ms | 11.706 ms | 8.73x | 108.840 ms | 12.752 ms | 10,000 -> 10,000 |
+Median query latency over twenty measurements per mode, after eight
+warmup runs, with 20,000 entities.
 
-AVE, fulltext, and vector used `:adaptive-top-k`; idoc used `:adaptive-limit`.
-Their maximum candidate budgets were 2, 100, 100, and 200 respectively, versus
-20,000-row AVE/idoc and 10,000-row fulltext/vector source windows. Fulltext's
-lazy source also reduced document-filter checks. Vector's unchanged source
-check count confirms that this benchmark leaves the existing eager approximate
-HNSW search alone; its speedup comes from avoiding downstream Datalog expansion
-and materialization. The control selected no access path and stayed within
-measurement noise of disabled access discovery.
+| Workload | Conventional (ms) | Optimized (ms) |
+| --- | ---: | ---: |
+| AVE | 57.72 | 25.91 |
+| Control | 41.88 | 0.88 |
+| Full-text | 56.84 | 1.82 |
+| Indexed document | 66.77 | 2.54 |
+| Vector | 62.01 | 7.74 |
 
-The [raw result](results/linux-i7-6850k-2026-08-05.edn) includes all twenty
-latency samples for each workload and mode, configuration, load time, and JVM
-metadata.
+The optimized control query used limit pushdown.
 
 ## Run
 

@@ -140,104 +140,24 @@ Pass `0.01` for a quick smoke run. The release check uses scale factor 1.
 - SQLite uses WAL and a 1 GiB read memory map. On macOS, the harness temporarily
   pauses the current user's media-analysis daemons during measurement.
 
-## JCC-H SF1 results
+## Datalevin 1.2.12
 
-Datalevin took 17.18 s across both parameter streams, compared with 21.90 s for
-PostgreSQL, a 22% reduction. Datalevin had the lower median on 12 of 22 normal
-bindings and 14 of 22 skewed bindings. Q6 had the largest relative gap at
-2.21× the PostgreSQL time on both streams. Skewed Q21 had the largest absolute
-gap at 369 ms.
+The December 9, 2026 release runs used scale factor 1 and a 6 GiB JVM heap.
+JCC-H used the skewed parameters from query seed 42. TPC-H used the checked-in
+uniform workload. A complete warmup pass and the measured pass ran in separate
+JVMs.
 
-Measured on 2026-12-04 on a 12-core Apple M3 Pro with 36 GiB RAM and macOS
-26.6.2. Both streams used the same skewed SF1 tables and qgen seed 42. The
-Datalevin development checkout ran on Java 21.0.13.0.3 with a 10 GiB heap,
-fresh plan caches for each query, and result caching and background sampling
-disabled. PostgreSQL 18.6 used 128 MiB shared buffers, 4 MiB work memory, and up
-to two parallel workers per gather.
-
-Times in milliseconds are medians from three complete measured passes after
-one warmup pass. The totals sum those per-query medians. Datalevin times include
-result collection. PostgreSQL times include planning and server execution.
-All 44 Datalevin results matched the SQLite reference on every pass.
-
-| Query | Normal Datalevin | Normal PostgreSQL | Skewed Datalevin | Skewed PostgreSQL |
-|---|---:|---:|---:|---:|
-| Q1 | 895.3 | 836.5 | 849.2 | 840.4 |
-| Q2 | 19.3 | 148.1 | 360.3 | 538.6 |
-| Q3 | 330.8 | 197.9 | 270.6 | 157.7 |
-| Q4 | 27.2 | 58.5 | 80.1 | 104.4 |
-| Q5 | 218.0 | 315.3 | 190.0 | 328.8 |
-| Q6 | 262.0 | 118.7 | 285.4 | 129.3 |
-| Q7 | 25.0 | 49.6 | 1,039.9 | 1,339.1 |
-| Q8 | 28.1 | 160.4 | 1,284.9 | 1,432.8 |
-| Q9 | 333.5 | 583.6 | 2,780.4 | 2,834.9 |
-| Q10 | 37.8 | 96.9 | 469.0 | 428.0 |
-| Q11 | 8.4 | 6.7 | 72.4 | 176.8 |
-| Q12 | 242.2 | 216.1 | 398.5 | 317.1 |
-| Q13 | 474.7 | 407.8 | 465.7 | 242.9 |
-| Q14 | 198.3 | 132.5 | 53.4 | 120.8 |
-| Q15 | 107.2 | 136.4 | 200.2 | 152.0 |
-| Q16 | 94.8 | 88.0 | 128.5 | 235.1 |
-| Q17 | 23.6 | 279.4 | 1,544.3 | 2,123.6 |
-| Q18 | 630.0 | 1,263.8 | 722.6 | 1,838.7 |
-| Q19 | 36.9 | 32.2 | 360.4 | 1,156.7 |
-| Q20 | 16.6 | 116.1 | 498.3 | 1,365.7 |
-| Q21 | 99.1 | 180.7 | 922.5 | 553.0 |
-| Q22 | 62.4 | 32.4 | 27.9 | 29.8 |
-| **Total** | **4,171.2** | **5,457.6** | **13,004.5** | **16,446.2** |
+| Workload | Queries | Total time |
+| --- | ---: | ---: |
+| JCC-H skewed | 22 | 19.31 s |
+| TPC-H | 22 | 6.71 s |
 
 ## TPC-H control
 
 Set `TPCH_WORKLOAD=tpch` for generation and execution to use the original
 uniform workload, or pass `:workload :tpch` to each Clojure command. The
 control uses `data/tbl/`, `db/`, `sqlite.db`, and the checked-in SQL queries
-with fixed TPC-H parameters. The timings below are from that control.
-
-Scale factor 1 (6,001,215 lineitems), measured on a 12-core Apple M3 Pro with
-36 GiB RAM and macOS 26.6.2. All three engines were measured on 2026-11-05.
-Versions: Datalevin 1.2.10
-development checkout on Clojure 1.12.6 and Java 21.0.13.0.3 (8 GiB heap),
-SQLite 3.51.1, and PostgreSQL 18.6.
-PostgreSQL used 128 MiB shared buffers, 4 MiB work memory, and up to two parallel
-workers per gather. Datalevin's parallel aggregate scans and grouped witness
-checks use up to four participants, including the calling thread; existing join
-execution uses its normal worker budget.
-
-Times below are from the second complete pass, with warmup and measurement in
-separate JVMs. The existing SF1 databases were reused, with matching row counts
-for all eight tables. PostgreSQL stayed running before and between its passes;
-neither its shared buffers nor the OS filesystem cache was reset for this run.
-
-Units are milliseconds; lower is better. PostgreSQL times include planning and
-execution; Datalevin and SQLite also include consuming results. All 22
-Datalevin queries passed the SQLite correctness check.
-
-| Query | Datalevin (ms) | SQLite (ms) | PostgreSQL (ms) |
-|---|---:|---:|---:|
-| Q1 | 1,115.9 | 3,790.7 | 902.5 |
-| Q2 | 130.7 | 141.0 | 175.1 |
-| Q3 | 451.9 | 542.6 | 204.2 |
-| Q4 | 158.3 | 135.3 | 106.9 |
-| Q5 | 354.4 | 339.7 | 325.5 |
-| Q6 | 369.6 | 338.2 | 131.2 |
-| Q7 | 271.4 | 3,991.3 | 366.8 |
-| Q8 | 91.6 | 125.2 | 142.1 |
-| Q9 | 1,136.8 | 1,465.5 | 1,070.6 |
-| Q10 | 269.0 | 1,006.5 | 188.0 |
-| Q11 | 74.2 | 36.7 | 75.3 |
-| Q12 | 412.5 | 857.2 | 236.0 |
-| Q13 | 718.8 | 1,022.9 | 299.1 |
-| Q14 | 144.4 | 4,558.2 | 128.9 |
-| Q15 | 151.0 | 344.5 | 176.2 |
-| Q16 | 156.1 | 105.5 | 107.7 |
-| Q17 | 48.4 | 51.0 | 482.2 |
-| Q18 | 571.8 | 548.7 | 1,504.3 |
-| Q19 | 54.5 | 28.7 | 28.1 |
-| Q20 | 46.4 | 70.2 | 169.0 |
-| Q21 | 516.1 | 1,450.9 | 268.4 |
-| Q22 | 82.3 | 38.0 | 35.0 |
-| **Total** | **7,326.1** | **20,988.5** | **7,123.2** |
-
+with fixed TPC-H parameters.
 
 ## Tests
 

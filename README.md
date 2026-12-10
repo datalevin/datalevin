@@ -317,23 +317,16 @@ for EDN data.
 This repository contains several [benchmarks](benchmarks) that compare
 performance of Datalevin with other systems.
 
-The snapshots summarized below were conducted on a 2023 MacBook Pro, Apple M3
-Pro chip with 12 cores, 36 GB memory and 1TB SSD drive.
+The results below use Datalevin 1.2.12 on a 12-core Apple M3 Pro with 36 GB
+of memory. Each benchmark includes commands for running the comparison.
 
 ### Write
 
 The [write benchmark](benchmarks/write-bench) compares Datalevin Datalog
 transactions with SQLite under explicitly verified durability settings.
 
-In pure write, the one-million-person-record matrix covers batches 1, 10, 100,
-and 1000. Datalevin led at default sync mode in batches 1 and 1000, and default
-WAL mode in batches 10, 100 and 1000; SQLite led the other rows. Datalevin's
-async write modes are much faster, as expected.
-
-For concurrent writes in default WAL mode, Datalevin led in all batches in both
-2 and 4 concurrent threads.
-
-For 50/50 mixed read/write, Datalevin held slight lead.
+Datalevin reached **16,727 writes/s** with one synchronous caller,
+one row per transaction, and strict WAL.
 
 ### Read
 
@@ -341,29 +334,15 @@ Datalevin supports multiple database paradigms.
 
 #### Relational
 
-Across the 113 IMDb queries in the Join Order Benchmark, Datalevin averaged
-**14.44 seconds** including planning, compared with **135.17 seconds** for
-PostgreSQL 18.6 on the same machine. Datalevin was **9.36× faster** over the
-full suite and faster on **109 of 113 queries**. The median per-query speedup
-was **4.40×**.
-
-<p align="center">
-<img src="benchmarks/JOB-bench/job_benchmark_log_bars.svg" alt="Datalevin and PostgreSQL total query times for each of the 33 JOB query families, on a logarithmic scale" width="100%">
-</p>
-
-The December 2026 comparison used two warm Datalevin passes with a fresh plan
-cache for every query and a separately measured warm PostgreSQL pass.
-The benchmark README includes per-query timings and the earlier SQLite results.
-[JOB benchmark and data](benchmarks/JOB-bench/README.md#results)
+Datalevin completed all 113 [Join Order Benchmark](benchmarks/JOB-bench)
+queries in **13.26 seconds** including planning. The benchmark also runs on
+PostgreSQL and SQLite.
 
 #### Graph
 
-We compare Datalevin with Neo4j Community Embedded using the 21 read queries in
-the [LDBC SNB benchmark](benchmarks/LDBC-SNB-bench), an unofficial,
-single-execution local scale factor 1 snapshot. Datalevin's summed measured
-query time was 3.890 seconds versus 27.406 seconds for Neo4j. Neo4j's sum was
-7.046X Datalevin's, the equal-query Neo4j/Datalevin geometric-mean ratio was
-4.996X, and Datalevin had the lower time on 20 of 21 queries.
+Datalevin completed the 21 SF1 reads in the
+[LDBC SNB benchmark](benchmarks/LDBC-SNB-bench) in **2.918 seconds**. The
+benchmark also runs on Neo4j.
 
 #### Document
 
@@ -372,15 +351,9 @@ documents with PostgreSQL JSONB, SQLite JSON1, and MongoDB BSON. It combines
 YCSB-style reads and writes with nested equality, range, wildcard-path, and
 array-match queries.
 
-At one caller, Datalevin had the highest throughput in all three workloads.
-Workload A mixes reads and updates, C is read-only, and F uses
-read-modify-write.
-
-| Workload | Datalevin | PostgreSQL | SQLite | MongoDB |
-|---|---:|---:|---:|---:|
-| A | 3,358/s | 2,270/s | 438/s | 309/s |
-| C | 11,454/s | 2,039/s | 437/s | 2,868/s  |
-| F | 2,680/s | 1,789/s | 416/s | 192/s |
+With one caller and strict WAL, Datalevin reached **3,204 ops/s** on the
+read/update workload (A), **5,705 ops/s** on the read-only workload (C),
+and **2,611 ops/s** on the read-modify-write workload (F).
 
 #### Logic
 
@@ -390,23 +363,8 @@ transitive closure (TC), nonlinear recursive same-generation fixed points
 (SG), and nonrecursive Join1 rule DAGs. The benchmark compares Datalevin with 6
 alternative systems.
 
-In the current representative comparison, Datalevin had the lowest latency in
-all ten selected cells. `FF` means both query arguments are free, `BF` fixes the
-first argument, and `FB` fixes the second. The last column divides the fastest
-alternative's latency by Datalevin's latency.
-
-| Task | Result rows | Datalevin (ms) | Fastest alternative (ms) | Alternative / Datalevin |
-|---|---:|---:|---:|---:|
-| TC 50K cyclic FF | 1,000,000 | 67.88 | Soufflé 1,030.36 | 15.18X |
-| TC 50K acyclic FF | 473,807 | 45.20 | Soufflé 371.93 | 8.23X |
-| TC 50K cyclic BF | 1,000 | 4.71 | SQLite 7.04 | 1.49X |
-| SG 6K cyclic FF | 869,923 | 70.23 | Soufflé 865.82 | 12.33X |
-| SG 6K acyclic FF | 215,263 | 18.91 | Soufflé 89.43 | 4.73X |
-| SG 6K acyclic BF | 533 | 6.09 | PostgreSQL 7.28 | 1.20X |
-| SG 6K acyclic FB | 541 | 4.66 | PostgreSQL 6.81 | 1.46X |
-| Join1 50K b1 FF | 1,000,000 | 86.65 | XSB 1,795.00 | 20.72X |
-| Join1 50K b2 FF | 917,680 | 124.85 | XSB 174.00 | 1.39X |
-| Join1 50K a BF | 1,000 | 12.01 | XSB 120.00 | 9.99X |
+With both query arguments free, cyclic TC 50K took **169.20 ms** and cyclic
+SG 6K took **157.55 ms** at the median.
 
 ## :rocket: Status
 

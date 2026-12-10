@@ -175,6 +175,25 @@ fn integer_operation(operation: &str, arguments: &[Value]) -> Value {
     }
 }
 
+/// Database operations the Rust engine will serve (plan section 2: the
+/// pilot's `empty-db`, `db-with`, `q`, `close-db`). Returns `Some` for a
+/// known database operation; milestones R2–R5 replace the explicit
+/// `unsupported` refusal with the real Rust engine behind the public
+/// `datalevin` API. Unknown operations fall through to the generic
+/// unsupported refusal in the dispatcher.
+fn database_operation(operation: &str) -> Option<Value> {
+    match operation {
+        "empty-db" | "db-with" | "q" | "close-db" => Some(unsupported(
+            operation,
+            &format!(
+                "Rust database engine is not implemented yet: {operation} \
+                 (arrives with the embedded engine, R2–R5)"
+            ),
+        )),
+        _ => None,
+    }
+}
+
 fn dispatch_with_dictionaries(request: &Value, dictionaries: &mut Vec<Dictionary>) -> Value {
     let Some(Value::Keyword(operation)) = field(request, "op") else {
         return protocol_error("Request requires a keyword :op");
@@ -292,10 +311,12 @@ fn dispatch_with_dictionaries(request: &Value, dictionaries: &mut Vec<Dictionary
                 _ => unreachable!(),
             }
         }
-        _ => unsupported(
-            operation,
-            &format!("Rust operation is not implemented: {operation}"),
-        ),
+        _ => database_operation(operation).unwrap_or_else(|| {
+            unsupported(
+                operation,
+                &format!("Rust operation is not implemented: {operation}"),
+            )
+        }),
     }
 }
 
@@ -1276,14 +1297,14 @@ fn bitmap_operation(operation: &str, arguments: &[Value]) -> Value {
                 ),
             ),
             Err(bits::BitmapError::Count(count)) => {
-                if count < 0 {
-                    java_error("java.lang.NegativeArraySizeException", &count.to_string())
-                } else {
-                    java_error(
-                        "java.io.IOException",
-                        "org.roaringbitmap.InvalidRoaringFormat: Size too large",
-                    )
-                }
+                // JVM RoaringBitmap.deserialize rejects both signs with
+                // "Size too large" (verified against 1.6.31 on JDK 17/21);
+                // do not infer NegativeArraySizeException from the sign.
+                let _ = count;
+                java_error(
+                    "java.io.IOException",
+                    "org.roaringbitmap.InvalidRoaringFormat: Size too large",
+                )
             }
             Err(bits::BitmapError::Limit) => unsupported(
                 operation,
@@ -1979,6 +2000,19 @@ mod tests {
             ]));
             assert_eq!(field(&response, "status"), Some(&keyword("unsupported")));
             assert_eq!(field(&response, "operation"), Some(&keyword(operation)));
+        }
+        // Pilot operations refuse as database-engine work, by name, never
+        // by falling back to the reference engine.
+        let response = dispatch(&map(vec![
+            ("op", keyword("empty-db")),
+            ("args", Value::Vector(vec![])),
+        ]));
+        match field(&response, "message") {
+            Some(Value::Text(message)) => {
+                assert!(message.contains("empty-db"), "{message}");
+                assert!(message.contains("not implemented"), "{message}");
+            }
+            other => panic!("expected refusal message, got {other:?}"),
         }
     }
 

@@ -198,11 +198,11 @@ pub enum Value {
     },
     Entity(Box<Value>),
     InterpretedFunction(Box<Value>),
-    Bitmap(roaring::RoaringBitmap),
+    Bitmap(crate::roaring::RoaringBitmap),
     GrowingIntArray(Vec<i32>),
     SparseIntArray {
         items: Vec<i32>,
-        indices: roaring::RoaringBitmap,
+        indices: crate::roaring::RoaringBitmap,
     },
     SpillableVector(Vec<Value>),
     SpillableMap(Box<Value>),

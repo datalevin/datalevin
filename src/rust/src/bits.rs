@@ -860,32 +860,35 @@ pub fn decode_ints(
     crate::nippy::integers::decompress_storage(&words, sorted).map_err(IntArrayError::Compressed)
 }
 
-pub fn bitmap(values: &[i32]) -> roaring::RoaringBitmap {
-    let mut bitmap: roaring::RoaringBitmap = values.iter().map(|&value| value as u32).collect();
+pub fn bitmap(values: &[i32]) -> crate::roaring::RoaringBitmap {
+    let mut bitmap: crate::roaring::RoaringBitmap =
+        values.iter().map(|&value| value as u32).collect();
     bitmap.optimize();
     bitmap
 }
 
 /// Treat JVM longs as unsigned 64-bit bitmap members, preserving their bit patterns.
-pub fn bitmap64(values: &[i64]) -> roaring::RoaringTreemap {
+pub fn bitmap64(values: &[i64]) -> crate::roaring::RoaringTreemap {
     values.iter().map(|&value| value as u64).collect()
 }
 
 pub fn bitmap_and(
-    left: &roaring::RoaringBitmap,
-    right: &roaring::RoaringBitmap,
-) -> roaring::RoaringBitmap {
+    left: &crate::roaring::RoaringBitmap,
+    right: &crate::roaring::RoaringBitmap,
+) -> crate::roaring::RoaringBitmap {
     left & right
 }
 
 pub fn bitmap_or(
-    left: &roaring::RoaringBitmap,
-    right: &roaring::RoaringBitmap,
-) -> roaring::RoaringBitmap {
+    left: &crate::roaring::RoaringBitmap,
+    right: &crate::roaring::RoaringBitmap,
+) -> crate::roaring::RoaringBitmap {
     left | right
 }
 
-pub fn bitmaps_and(bitmaps: &[&roaring::RoaringBitmap]) -> Option<roaring::RoaringBitmap> {
+pub fn bitmaps_and(
+    bitmaps: &[&crate::roaring::RoaringBitmap],
+) -> Option<crate::roaring::RoaringBitmap> {
     let (first, rest) = bitmaps.split_first()?;
     Some(
         rest.iter()
@@ -893,7 +896,9 @@ pub fn bitmaps_and(bitmaps: &[&roaring::RoaringBitmap]) -> Option<roaring::Roari
     )
 }
 
-pub fn bitmaps_or(bitmaps: &[&roaring::RoaringBitmap]) -> Option<roaring::RoaringBitmap> {
+pub fn bitmaps_or(
+    bitmaps: &[&crate::roaring::RoaringBitmap],
+) -> Option<crate::roaring::RoaringBitmap> {
     let (first, rest) = bitmaps.split_first()?;
     Some(
         rest.iter()
@@ -914,7 +919,7 @@ fn bitmap_field(bytes: &[u8], position: &mut usize, width: usize) -> Vec<u8> {
 
 /// Portable Roaring bytes, split at the JVM writer's atomic buffer operations.
 /// Container views commit their positions only after the whole container.
-pub fn encode_bitmap(bitmap: &roaring::RoaringBitmap) -> BitmapWrites {
+pub fn encode_bitmap(bitmap: &crate::roaring::RoaringBitmap) -> BitmapWrites {
     let mut bytes = Vec::with_capacity(bitmap.serialized_size());
     bitmap
         .serialize_into(&mut bytes)
@@ -1012,7 +1017,7 @@ pub fn decode_bitmap(
         } else {
             i32::from_le_bytes(cursor.read(4)?.try_into().unwrap())
         };
-        if !(0..=65536).contains(&count) {
+        if count < 0 || count > 65536 {
             return Err(BitmapError::Count(count));
         }
         let count = count as usize;
@@ -1045,7 +1050,7 @@ pub fn decode_bitmap(
         if members > max_members {
             return Err(BitmapError::Limit);
         }
-        let bitmap = roaring::RoaringBitmap::deserialize_from(&bytes[..cursor.position])
+        let bitmap = crate::roaring::RoaringBitmap::deserialize_from(&bytes[..cursor.position])
             .map_err(|_| BitmapError::Invalid)?;
         if bitmap.len() as usize != members {
             return Err(BitmapError::Invalid);
@@ -1053,6 +1058,30 @@ pub fn decode_bitmap(
         Ok(Value::Bitmap(bitmap))
     })();
     (cursor.reads, result)
+}
+
+#[cfg(test)]
+mod bitmap_count_tests {
+    use super::{BitmapError, decode_bitmap};
+
+    #[test]
+    fn negative_container_count_is_rejected_before_any_read() {
+        // Cookie 12346 (0x303A) followed by count -1: the JVM decoder
+        // rejects this with "Size too large" before reading descriptions,
+        // regardless of sign.
+        let bytes = [58, 48, 0, 0, 255, 255, 255, 255];
+        let (_, result) = decode_bitmap(&bytes, 1_000_000);
+        assert!(
+            matches!(result, Err(BitmapError::Count(-1))),
+            "negative count must be a Count error, got {result:?}"
+        );
+        let bytes = [58, 48, 0, 0, 1, 0, 1, 0];
+        let (_, result) = decode_bitmap(&bytes, 1_000_000);
+        assert!(
+            matches!(result, Err(BitmapError::Count(65537))),
+            "oversized count must be a Count error, got {result:?}"
+        );
+    }
 }
 
 /// Match Java's replacement decoder. In particular, a three-byte surrogate

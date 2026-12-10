@@ -5,7 +5,11 @@ pub const SYMBOL_COUNT: usize = 65_793;
 #[derive(Debug)]
 pub enum DictionaryError {
     Size(usize, usize),
-    Code { symbol: usize, length: u8, code: u32 },
+    Code {
+        symbol: usize,
+        length: u8,
+        code: u32,
+    },
     Overlap(usize),
     Incomplete,
     NotAlphabetic,
@@ -29,7 +33,10 @@ struct Node {
 
 impl Node {
     fn branch() -> Self {
-        Self { children: [None; 2], symbol: None }
+        Self {
+            children: [None; 2],
+            symbol: None,
+        }
     }
 }
 
@@ -61,7 +68,11 @@ impl Dictionary {
         let mut nodes = vec![Node::branch()];
         for (symbol, (&length, &code)) in lengths.iter().zip(&codes).enumerate() {
             if !(1..=32).contains(&length) || u64::from(code) >= (1_u64 << length) {
-                return Err(DictionaryError::Code { symbol, length, code });
+                return Err(DictionaryError::Code {
+                    symbol,
+                    length,
+                    code,
+                });
             }
             let mut node = 0;
             for bit in (0..length).rev() {
@@ -97,11 +108,19 @@ impl Dictionary {
                 stack.push(left);
             }
         }
-        Ok(Self { lengths, codes, nodes })
+        Ok(Self {
+            lengths,
+            codes,
+            nodes,
+        })
     }
 
     pub fn load(input: &[u8]) -> Result<Self, DictionaryError> {
-        let magic: [u8; 4] = input.get(..4).ok_or(DictionaryError::Truncated)?.try_into().unwrap();
+        let magic: [u8; 4] = input
+            .get(..4)
+            .ok_or(DictionaryError::Truncated)?
+            .try_into()
+            .unwrap();
         if &magic != b"HUTU" {
             return Err(DictionaryError::Magic(magic));
         }
@@ -120,12 +139,16 @@ impl Dictionary {
         if lengths != SYMBOL_COUNT as i32 || codes != SYMBOL_COUNT as i32 {
             return Err(DictionaryError::HeaderSize(version, lengths, codes));
         }
-        let payload = input.get(16..16 + 5 * SYMBOL_COUNT).ok_or(DictionaryError::Truncated)?;
+        let payload = input
+            .get(16..16 + 5 * SYMBOL_COUNT)
+            .ok_or(DictionaryError::Truncated)?;
         let lengths = payload[..SYMBOL_COUNT].to_vec();
         // The existing dictionary format stores its code words little-endian,
         // independently of the byte-oriented key encoding and buffer order.
-        let codes = payload[SYMBOL_COUNT..].chunks_exact(4)
-            .map(|word| u32::from_le_bytes(word.try_into().unwrap())).collect();
+        let codes = payload[SYMBOL_COUNT..]
+            .chunks_exact(4)
+            .map(|word| u32::from_le_bytes(word.try_into().unwrap()))
+            .collect();
         Self::new(lengths, codes)
     }
 
@@ -142,19 +165,30 @@ impl Dictionary {
     }
 
     pub fn encode(&self, input: &[u8]) -> Output {
-        let mut output = Output { writes: Vec::new(), consumed: 0, padded: false, error: None };
+        let mut output = Output {
+            writes: Vec::new(),
+            consumed: 0,
+            padded: false,
+            error: None,
+        };
         let mut byte = 0_u8;
         let mut remaining = 8;
         loop {
             let available = input.len() - output.consumed;
             let symbol = if available >= 2 {
-                let pair = usize::from(u16::from_be_bytes(input[output.consumed..output.consumed + 2].try_into().unwrap()));
+                let pair = usize::from(u16::from_be_bytes(
+                    input[output.consumed..output.consumed + 2]
+                        .try_into()
+                        .unwrap(),
+                ));
                 output.consumed += 2;
                 2 + pair + (pair >> 8)
             } else if available == 1 {
                 output.consumed += 1;
                 1 + 257 * usize::from(input[output.consumed - 1])
-            } else { 0 };
+            } else {
+                0
+            };
             let mut bytes = Vec::new();
             for bit in (0..self.lengths[symbol]).rev() {
                 remaining -= 1;
@@ -167,17 +201,29 @@ impl Dictionary {
             }
             if available < 2 {
                 output.padded = remaining < 8;
-                if output.padded { bytes.push(byte); }
+                if output.padded {
+                    bytes.push(byte);
+                }
             }
             if !bytes.is_empty() {
-                output.writes.push(Write { consumed: output.consumed, bytes });
+                output.writes.push(Write {
+                    consumed: output.consumed,
+                    bytes,
+                });
             }
-            if available < 2 { return output; }
+            if available < 2 {
+                return output;
+            }
         }
     }
 
     pub fn decode(&self, input: &[u8]) -> Output {
-        let mut output = Output { writes: Vec::new(), consumed: 0, padded: false, error: None };
+        let mut output = Output {
+            writes: Vec::new(),
+            consumed: 0,
+            padded: false,
+            error: None,
+        };
         let mut node = 0;
         for (index, &byte) in input.iter().enumerate() {
             output.consumed = index + 1;
@@ -193,7 +239,9 @@ impl Dictionary {
                         node = 0;
                         terminal = symbol == 0 || (symbol - 1) % 257 == 0;
                         if terminal {
-                            if symbol != 0 { bytes.push(((symbol - 1) / 257) as u8); }
+                            if symbol != 0 {
+                                bytes.push(((symbol - 1) / 257) as u8);
+                            }
                             if index + 1 != input.len() || byte & ((1_u16 << bit) - 1) as u8 != 0 {
                                 output.error = Some(KeyError::TrailingData);
                             }
@@ -203,8 +251,15 @@ impl Dictionary {
                         bytes.extend([(pair / 257) as u8, (pair % 257) as u8]);
                     }
                 }
-                if !bytes.is_empty() { output.writes.push(Write { consumed: index + 1, bytes }); }
-                if terminal { return output; }
+                if !bytes.is_empty() {
+                    output.writes.push(Write {
+                        consumed: index + 1,
+                        bytes,
+                    });
+                }
+                if terminal {
+                    return output;
+                }
             }
         }
         output.error = Some(KeyError::MissingTerminator);

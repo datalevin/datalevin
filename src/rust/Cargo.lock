@@ -91,15 +91,23 @@ dependencies = [
 name = "datalevin-codec"
 version = "0.1.0"
 dependencies = [
+ "bytemuck",
+ "byteorder",
  "hashbrown",
  "lz4_flex",
  "proptest",
- "roaring 0.11.5",
- "roaring 0.11.5 (registry+https://github.com/rust-lang/crates.io-index)",
+ "roaring",
  "sha2",
  "snap",
  "xz2",
  "zstd",
+]
+
+[[package]]
+name = "datalevin-test-adapter"
+version = "0.1.0"
+dependencies = [
+ "datalevin-codec",
 ]
 
 [[package]]
@@ -346,14 +354,6 @@ name = "regex-syntax"
 version = "0.8.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
-
-[[package]]
-name = "roaring"
-version = "0.11.5"
-dependencies = [
- "bytemuck",
- "byteorder",
-]
 
 [[package]]
 name = "roaring"

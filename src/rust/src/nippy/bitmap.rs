@@ -5,7 +5,7 @@ pub(super) fn read(
     bytes: &[u8],
     max_members: usize,
     allocation_budget: usize,
-) -> std::result::Result<(roaring::RoaringBitmap, usize, usize), ErrorKind> {
+) -> std::result::Result<(crate::roaring::RoaringBitmap, usize, usize), ErrorKind> {
     let u16_at = |i: usize| -> std::result::Result<usize, ErrorKind> {
         Ok(u16::from_le_bytes(
             bytes
@@ -73,7 +73,7 @@ pub(super) fn read(
         return Err(ErrorKind::LimitExceeded);
     }
     let mut input = &bytes[..position];
-    let bitmap = roaring::RoaringBitmap::deserialize_from(&mut input)
+    let bitmap = crate::roaring::RoaringBitmap::deserialize_from(&mut input)
         .map_err(|_| ErrorKind::InvalidValue)?;
     if !input.is_empty() || bitmap.len() as usize != cardinality {
         return Err(ErrorKind::InvalidValue);

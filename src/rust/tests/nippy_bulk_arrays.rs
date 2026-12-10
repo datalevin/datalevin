@@ -216,7 +216,7 @@ fn bulk_decoding_checks_the_entire_span_and_allocation_budget() {
 #[test]
 fn large_bitmaps_keep_portable_bytes_and_stream_contracts() {
     for mut bitmap in [
-        (0..100000).collect::<roaring::RoaringBitmap>(),
+        (0..100000).collect::<datalevin_codec::roaring::RoaringBitmap>(),
         (0..4096).map(|i| i * 1009).collect(),
     ] {
         for optimize in [false, true] {

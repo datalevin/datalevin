@@ -378,109 +378,13 @@ clj -M:bench \
 
 See every option with `clj -M:bench --help`.
 
-## Current local Datalevin/Neo4j comparison
+<a id="current-local-datalevinneo4j-comparison"></a>
 
-The following same-harness snapshot was captured sequentially on 2026-08-23
-PDT. For each system, the warmup and measurement passes were separate
-runner/JVM processes, and each process opened the database through its embedded
-API. No server, network transport, or driver round trip was involved. Only the
-single execution of each query in the second process is reported. This is not
-an official LDBC result or a portable cross-machine baseline.
+## Datalevin 1.2.12 results
 
-- SF1, using the same raw Spark Datagen dataset and one bundled validated
-  parameter for each query
-- one complete warmup pass in one process, followed by one complete measured
-  pass in a new process; no same-process warmups and no repeated measurements
-- query-result cache disabled, fresh parse and planning for each query, and
-  result verification enabled
-- identical parameter schedule SHA-256:
-  `4d65cafce1512af2db43b6cd28b50fcf5de67a1e3bce88f4d9bb74f46c509d2d`
-- Datalevin 1.0.2; Neo4j Community Embedded 2026.06.0 with Cypher 25 and a
-  4 GiB page cache
-- Clojure 1.12.5 and OpenJDK 21.0.11 with a 9 GiB runner maximum heap
-- Clojure direct linking enabled for both benchmark runners
-- Apple M3 Pro (12 cores, 36 GB), macOS 26.5.1, AArch64
-- Neo4j import: 3,650,498 nodes and 20,630,969 relationships
-- Neo4j schema: eight ID uniqueness constraints and its two automatic token
-  lookup indexes; no workload-specific secondary indexes; schema SHA-256
-  `ed0bb7c9957fd88cf72d0bd18413a424371e122d2f25bc9e6351d020d57db9e5`
-- Datalevin measurement database manifest: 4,247,601,157 bytes, metadata
-  SHA-256
-  `56d0541dcf7b85cc86b671feaae8053aad3f6ddf202179d6c84885623715f5db`
-- Neo4j measurement database manifest: 1,911,201,183 bytes, metadata SHA-256
-  `c6355f5c3bc56c3cc1ef8f38c60d954893f4e495237a08b34fae3b5e9924cfcc`
-
-All 21 queries passed their SF1 result-count oracle. The independent-process
-validator matched all 21 exact result digests from warmup to measurement for
-each system. Seventeen queries also produced byte-identical canonical results
-across systems. The remaining four have known output-representation
-differences: IC1 uses a Datalevin pull map versus flattened Cypher fields and
-collection ordering; IC5 projects an extra forum ID in Datalevin; IC12's
-tag-name collection order differs; and IC14 uses flat path IDs plus interaction
-count and half-weight in Datalevin, versus a path vector and actual weight in
-Neo4j (`actual = 2 * half-weight`).
-
-`Neo4j / Datalevin` below is the ratio of the two single measured executions.
-A value below 1 means Neo4j was lower in this pass; a value above 1 means
-Datalevin was lower. These are observations, not latency-distribution estimates.
-
-| Query | Datalevin measured (ms) | Neo4j Community Embedded measured (ms) | Neo4j Community Embedded / Datalevin | Lower time |
-|---|---:|---:|---:|---|
-| IC1 | 230.210 | 1,655.097 | 7.190x | Datalevin 7.190x |
-| IC2 | 134.797 | 283.436 | 2.103x | Datalevin 2.103x |
-| IC3 | 501.752 | 1,413.357 | 2.817x | Datalevin 2.817x |
-| IC4 | 129.552 | 911.362 | 7.035x | Datalevin 7.035x |
-| IC5 | 1,572.195 | 1,783.555 | 1.134x | Datalevin 1.134x |
-| IC6 | 2.567 | 479.204 | 186.682x | Datalevin 186.682x |
-| IC7 | 41.720 | 146.672 | 3.516x | Datalevin 3.516x |
-| IC8 | 25.345 | 74.907 | 2.956x | Datalevin 2.956x |
-| IC9 | 116.791 | 1,113.116 | 9.531x | Datalevin 9.531x |
-| IC10 | 224.493 | 193.530 | 0.862x | Neo4j Community Embedded 1.160x |
-| IC11 | 60.759 | 75.418 | 1.241x | Datalevin 1.241x |
-| IC12 | 112.504 | 171.706 | 1.526x | Datalevin 1.526x |
-| IC13 | 26.513 | 46.701 | 1.761x | Datalevin 1.761x |
-| IC14 | 635.653 | 18,807.205 | 29.587x | Datalevin 29.587x |
-| IS1 | 2.928 | 21.141 | 7.221x | Datalevin 7.221x |
-| IS2 | 49.338 | 65.003 | 1.317x | Datalevin 1.317x |
-| IS3 | 5.727 | 19.710 | 3.442x | Datalevin 3.442x |
-| IS4 | 1.549 | 23.608 | 15.237x | Datalevin 15.237x |
-| IS5 | 1.140 | 27.784 | 24.374x | Datalevin 24.374x |
-| IS6 | 2.600 | 47.595 | 18.304x | Datalevin 18.304x |
-| IS7 | 11.564 | 45.600 | 3.943x | Datalevin 3.943x |
-
-| Query set | Datalevin sum of measured times (ms) | Neo4j Community Embedded sum of measured times (ms) | Neo4j Community Embedded / Datalevin sum | Geomean per-query ratio |
-|---|---:|---:|---:|---:|
-| All | 3,889.698 | 27,405.707 | 7.046x | 4.996x |
-| IC1-IC14 | 3,814.851 | 27,155.265 | 7.118x | 4.202x |
-| IS1-IS7 | 74.847 | 250.442 | 3.346x | 7.064x |
-
-Datalevin was lower on 20 query types and Neo4j Community Embedded on one. The
-summed all-query time was 7.046x higher for Neo4j, largely because of IC14; the
-equal-query geometric mean favored Datalevin by 4.996x. Within the complex
-reads, the sum and geometric mean favored Datalevin by 7.118x and 4.202x,
-respectively. All seven short reads were lower for Datalevin; their sum and
-geometric mean favored it by 3.346x and 7.064x. None of these aggregates is an
-official throughput metric.
-
-IC6 illustrates the indexing-policy difference directly: its tag-name input is
-an automatic AVE lookup in Datalevin, while the untuned Neo4j schema must find
-the matching tag without a user-created `Tag.name` index.
-
-The four raw pass reports and generated comparison for this snapshot are:
-
-```text
-/private/tmp/ldbc-embedded-datalevin-warmup-20260823.edn
-/private/tmp/ldbc-embedded-datalevin-20260823.edn
-/private/tmp/ldbc-embedded-neo4j-warmup-20260823.edn
-/private/tmp/ldbc-embedded-neo4j-20260823.edn
-/private/tmp/ldbc-embedded-comparison-20260823.edn
-/private/tmp/ldbc-embedded-comparison-20260823.csv
-```
-
-Rerun both independent-process pairs and retain all four EDN reports before
-using a timing change for another optimization decision. With one measured
-observation per query, large per-query ratios are profiling leads, not general
-claims about either engine.
+Datalevin completed all 21 interactive and short reads at SF1 in **2.918 s**.
+The measured JVM ran after one complete warmup pass with the bundled query
+parameters, result verification enabled, and result caching disabled.
 
 ## References
 

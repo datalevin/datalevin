@@ -272,9 +272,8 @@ clj -J-Xmx8g -X:datalevin-bench '{:uri "dtlv://datalevin:datalevin@127.0.0.1:188
 
 The Datalevin server example uses the default credentials for an isolated local
 benchmark. Start a separate server process with a populated database and a 60 s
-transaction lock timeout. The [reproduction scripts](../../doc/measurements/tpcc-stock-query-2026-11-04/README.md)
-show how to clone a closed embedded seed into a fresh server root, start the
-server, run the client, and stop the server.
+transaction lock timeout. Copy a closed embedded seed into a fresh server
+root before starting the server for a measured run.
 
 Run `:verify` on a fresh Datalevin seed before warmup. It checks reference
 targets and the pending-order queue index, reconstructs all nine tables, and
@@ -332,37 +331,7 @@ socket per terminal. Terminals otherwise have the same lifecycle and threading.
 
 ## Measured results
 
-The current Datalevin reference model was measured November 6, 2026 on an Apple
-M3 Pro (36 GiB RAM), with 8 GiB client/server heaps. Both fresh one- and
-two-warehouse seeds passed complete row-count and SHA-256 fingerprint checks
-against the shared generator, reconstructed through references.
-
-The table below compares the previous scalar model with the current reference
-model under strict WAL/fsync. Each entry is one sequential run from a fresh seed
-copy: 1,000 warmup transactions per terminal and **10,000 measured transactions**.
-Throughput is completed New-Orders per minute, including required rollbacks;
-higher is better. These short runs are controls for the model change, not repeated
-estimates of steady-state capacity.
-
-| Mode | Warehouses | Terminals | Scalar model tpmC | Reference model tpmC | Change |
-|---|---:|---:|---:|---:|---:|
-| embedded | 1 | 1 | 34,791.3 | 29,193.0 | -16.1% |
-| remote | 1 | 1 | 11,325.6 | 10,490.0 | -7.4% |
-| embedded | 2 | 4 | 37,300.2 | 33,826.7 | -9.3% |
-| remote | 2 | 4 | 12,616.2 | 11,784.4 | -6.6% |
-
-Overall throughput is lower in these controls. Embedded W1/T1 New-Order mean
-latency is nearly unchanged (1.034 → 1.045 ms); the larger latency increases
-occur in Payment, Order-Status, Delivery, and Stock-Level.
-
-All runs passed New-Order and Payment accounting, with identical transaction
-counts in each paired configuration. The final runs also passed post-workload
-reference-target and pending-order queue checks. Full PostgreSQL, SQLite,
-embedded Datalevin, and remote Datalevin tests passed: 65 tests and 12,140
-assertions.
-
-See the [reference-model measurement report](../../doc/measurements/tpcc-references-2026-11-05/README.md)
-for per-transaction latencies, raw results, seed verification, and reproduction.
-The [earlier SQL comparison](../../doc/measurements/tpcc-stock-query-2026-11-04/README.md)
-used the scalar Datalevin model and 100,000 measured transactions; its throughput
-figures are historical and should not be combined with these shorter runs.
+Datalevin 1.2.12 averaged **37,800 completed New-Orders per minute**,
+including required rollbacks, across two embedded trials. Each trial used
+strict WAL with `:fsync`, one warehouse, four terminals, 1,000 warmup
+transactions per terminal, and 20,000 measured transactions.
