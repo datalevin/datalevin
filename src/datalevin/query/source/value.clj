@@ -1,4 +1,4 @@
-(ns datalevin.query.source.value
+(ns ^:no-doc datalevin.query.source.value
   "Owned logical values and explicit custom-value validation/accounting hooks."
   (:require [datalevin.inline :as inl])
   (:import

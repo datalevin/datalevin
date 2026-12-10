@@ -1,4 +1,4 @@
-(ns datalevin.query.source.mapped-conformance
+(ns ^:no-doc datalevin.query.source.mapped-conformance
   "Shared v2 checks through public q/explain and the real compiler.
   Constructors receive a v2 EAV descriptor, facts and explicit fixture options."
   (:require

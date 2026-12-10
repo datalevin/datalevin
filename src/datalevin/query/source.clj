@@ -7,7 +7,7 @@
 ;; the terms of this license.
 ;; You must not remove this notice, or any other, from this software.
 ;;
-(ns datalevin.query.source
+(ns ^:no-doc datalevin.query.source
   "Embedded query-source SPI.
 
   Sources are caller-owned. Sessions and owned-batch cursors belong to one

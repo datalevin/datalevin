@@ -1,4 +1,4 @@
-(ns datalevin.query.source.fake
+(ns ^:no-doc datalevin.query.source.fake
   "Deterministic, v2-only mapped EAV provider for shared conformance checks.
   Eager test infrastructure, never a production adapter."
   (:require

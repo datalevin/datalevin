@@ -1,4 +1,4 @@
-(ns datalevin.migration-kv-codec
+(ns ^:no-doc datalevin.migration-kv-codec
   (:require
    [datalevin.bits :as b])
   (:import

@@ -1,4 +1,4 @@
-(ns datalevin.query.source.conformance
+(ns ^:no-doc datalevin.query.source.conformance
   "Reusable embedded execution checks. Adapters supply constructors, never
   engine dependencies or an alternate evaluator. Not part of the runtime SPI."
   (:require

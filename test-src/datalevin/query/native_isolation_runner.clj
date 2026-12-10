@@ -1,4 +1,4 @@
-(ns datalevin.query.native-isolation-runner
+(ns ^:no-doc datalevin.query.native-isolation-runner
   "Run in a fresh JVM: ordinary queries must leave source execution unloaded.
   Load the public SPI before this namespace to also exercise the opposite load
   order. Protocol extensions below belong only to this isolated process."

@@ -1,4 +1,4 @@
-(ns datalevin.query.source.transport-conformance
+(ns ^:no-doc datalevin.query.source.transport-conformance
   "Deterministic transport fixtures. SQL, exported files and paged HTTP are
   explicitly materialized under the query ledger during session acquisition;
   the supplied adapter then owns and executes that complete observation."
