@@ -1,6 +1,6 @@
 # Change Log
 
-## WIP
+## 1.2.12 (2026-12-09)
 
 ### Added
 - [Federation] adapters for SQlite, DuckDB, tech.ml.dataset, CSV and JSON files.

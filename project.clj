@@ -1,4 +1,4 @@
-(def version "1.2.11")
+(def version "1.2.12")
 
 (def common-uberjar-exclusions
   [#"datalevin/tx_state([$_.]|$)"
