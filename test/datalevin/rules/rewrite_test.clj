@@ -2,7 +2,8 @@
   (:require
    [clojure.test :refer [deftest is]]
    [datalevin.core :as d]
-   [datalevin.rules :as rules]))
+   [datalevin.rules :as rules]
+   [datalevin.util :as u]))
 
 (deftest expansion-reuses-call-local-stratification-state
   (doseq [[program where]
@@ -40,3 +41,51 @@
     (is (= #{[999 5 6]}
            (d/q '[:find ?local ?a ?b :in % ?local
                   :where (g 1 ?a) (g 2 ?b)] program 999)))))
+
+(defn- rule-heads-in
+  [clauses]
+  (into #{}
+        (keep #(when (and (seq? %) (symbol? (first %))) (first %)))
+        (tree-seq coll? seq clauses)))
+
+(defn- rewritten-where
+  [program where]
+  (let [grouped (rules/parse-rules program)]
+    (get-in (rules/rewrite {:rules grouped :parsed-q {:qorig-where where}})
+            [:parsed-q :qorig-where])))
+
+(deftest projecting-rule-over-inlinable-rule-is-inlined
+  (let [program '[[(author ?d ?c) [?d :cid ?c]]
+                  [(adv ?x ?y) [?x :advised ?d] (author ?d ?y)]]
+        where   (rewritten-where program '[(adv ?x ?y)])]
+    (is (= 2 (count where)))
+    (is (every? vector? where))
+    (is (empty? (rule-heads-in where)))))
+
+(deftest projecting-rule-over-set-valued-rule-keeps-boundary
+  (let [program '[[(author ?d ?c) [?d :cid ?c]]
+                  [(author ?d ?c) [?d :coauthor ?c]]
+                  [(adv ?x ?y) [?x :advised ?d] (author ?d ?y)]]
+        heads   (rule-heads-in (rewritten-where program '[(adv ?x ?y)]))]
+    (is (contains? heads 'adv))))
+
+(deftest inlined-projecting-rule-keeps-set-answers
+  (let [dir  (str "/tmp/datalevin-rewrite-test-" (random-uuid))
+        conn (d/create-conn dir {:advised {:db/valueType   :db.type/ref
+                                           :db/cardinality
+                                           :db.cardinality/many}
+                                 :cid     {:db/valueType :db.type/ref}})]
+    (try
+      (d/transact! conn [{:db/id 1 :name "a"}
+                         {:db/id 2 :name "b"}
+                         {:db/id 10 :cid 2}
+                         {:db/id 11 :cid 2}
+                         {:db/id 1 :advised [10 11]}])
+      (is (= #{[1 2]}
+             (d/q '[:find ?x ?y :in $ % :where (adv ?x ?y)]
+                  (d/db conn)
+                  '[[(author ?d ?c) [?d :cid ?c]]
+                    [(adv ?x ?y) [?x :advised ?d] (author ?d ?y)]])))
+      (finally
+        (d/close conn)
+        (u/delete-files dir)))))

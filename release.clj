@@ -129,6 +129,16 @@
   [dir url-var]
   (sh "python3" (str repo-dir "/script/postgres-test.py") url-var :dir dir))
 
+(defn- previous-release []
+  (let [version-key #(mapv parse-long (str/split % #"\."))
+        tags        (str/split-lines
+                      (sh "git" "tag" "--merged" "HEAD" "--sort=-v:refname"))]
+    (or (first (filter #(and (re-matches #"\d+\.\d+\.\d+" %)
+                             (neg? (compare (version-key %) (version-key new-v))))
+                       tags))
+        (throw (ex-info "No previous release tag for benchmark comparison"
+                        {:version new-v})))))
+
 (defn- run-benchmark-and-federation-tests []
   ;; Each test alias loads its own Clojure dependencies.
   (println
@@ -141,20 +151,25 @@
   (println "\n\n[ Running TPC-H benchmark tests ]\n")
   (sh "clojure" "-M:test" :dir "benchmarks/tpch-bench")
 
+  (let [baseline (previous-release)]
+    (doseq [suite ["math" "job" "ldbc" "openrulebench" "idoc" "write"
+                   "ycsb" "tpcc" "tpch"]]
+      (sh "python3" "script/release-perf.py" baseline suite))
+
   (println "\n\n[ Verifying all JCC-H queries against SQLite ]\n")
-  (sh "./scripts/verify-regression.sh" :dir "benchmarks/tpch-bench")
+  (sh "./scripts/verify-regression.sh" "1" baseline :dir "benchmarks/tpch-bench")
 
   (println "\n\n[ Running DSB query tests ]\n")
   (sh "clojure" "-M:dev:test" :dir "benchmarks/tpcds-bench")
 
   (println "\n\n[ Checking all 480 DSB SPJ bindings against SQL answers ]\n")
-  (sh "./scripts/verify-regression.sh" :dir "benchmarks/tpcds-bench")
+  (sh "./scripts/verify-regression.sh" baseline :dir "benchmarks/tpcds-bench")
 
   (println
     (clojure.core/str
       "\n\n[ Checking all 146 STATS-CEB bindings against published SQL "
       "counts ]\n"))
-  (sh "./scripts/verify-regression.sh" :dir "benchmarks/stats-ceb")
+  (sh "./scripts/verify-regression.sh" baseline :dir "benchmarks/stats-ceb"))
 
   (println "\n\n[ Running federation tests ]\n")
   (run-postgres-tests federation-dir "POSTGRES_TEST_URL"))

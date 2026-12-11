@@ -17,6 +17,7 @@
    [datalevin.interface :refer [av-size]]
    [datalevin.join :as j]
    [datalevin.parser :as dp]
+   [datalevin.query.execute.late :as late]
    [datalevin.query.shape :as shape]
    [datalevin.query-util :as qu]
    [datalevin.query.optimizer.estimates
@@ -519,6 +520,16 @@
     (vswap! qplan/*explain* update :input-bound-eav-groups
             (fnil conj []) stage)))
 
+(defn- prefer-range-anchor?
+  [context {:keys [clause-idx value-bound?]}]
+  (when value-bound?
+    (let [where   (get-in context [:parsed-q :qorig-where])
+          clauses (into [(nth where clause-idx)]
+                        (u/remove-idxs #{clause-idx} where))]
+      (= :indexed-range-first
+         (get-in (late/cheaper-late-producer context clauses #{:indexed-range})
+                 [:decision :strategy])))))
+
 (defn materialize-input-bound-patterns
   "Materialize patterns constrained by small input-bound relations before
    planning, extending their tuples with shared EAV and reverse-ref AVE scans
@@ -530,25 +541,29 @@
     (let [candidates (vec (materializable-bound-patterns
                             context small-bound-relation?))
           group      (input-bound-scan-group context candidates)
-          anchor     (or (first group) (first candidates))
-          choice     (bound-target-choice context candidates anchor)]
-      (if-let [{:keys [context stage]}
-               (if choice
-                 (materialize-bound-target context choice)
-                 (when group (materialize-input-bound-scan-group
-                               context group)))]
-        (do (record-input-bound-eav-group! stage) (recur context))
-        (if-let [{:keys [^long clause-idx source pattern]} anchor]
-          (let [rel (qresolve/lookup-pattern
-                      (assoc context :rels-bound-cache (volatile! {}))
-                      source pattern)]
-            (recur (-> context
-                       (update :rels qresolve/collapse-rels rel)
-                       (update-in [:parsed-q :qwhere]
-                                  #(u/remove-idxs #{clause-idx} %))
-                       (update-in [:parsed-q :qorig-where]
-                                  #(u/remove-idxs #{clause-idx} %)))))
-          context)))))
+          anchor     (or (first group) (first candidates))]
+      ;; Leave the entity unbound so the graph planner can use the range
+      ;; as an indexed root and the bound pattern as a follow-up lookup.
+      (if (prefer-range-anchor? context anchor)
+        context
+        (let [choice (bound-target-choice context candidates anchor)]
+          (if-let [{:keys [context stage]}
+                   (if choice
+                     (materialize-bound-target context choice)
+                     (when group (materialize-input-bound-scan-group
+                                   context group)))]
+            (do (record-input-bound-eav-group! stage) (recur context))
+            (if-let [{:keys [^long clause-idx source pattern]} anchor]
+              (let [rel (qresolve/lookup-pattern
+                          (assoc context :rels-bound-cache (volatile! {}))
+                          source pattern)]
+                (recur (-> context
+                           (update :rels qresolve/collapse-rels rel)
+                           (update-in [:parsed-q :qwhere]
+                                      #(u/remove-idxs #{clause-idx} %))
+                           (update-in [:parsed-q :qorig-where]
+                                      #(u/remove-idxs #{clause-idx} %)))))
+              context)))))))
 
 (defn- bound-pattern-probe-count
   ^long [context pattern]

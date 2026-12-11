@@ -41,14 +41,9 @@ pub(super) fn read(
     if position > bytes.len() {
         return Err(ErrorKind::Truncated);
     }
-    let mut cardinality = 0usize;
     let descriptions = bytes[keys..offsets].as_chunks::<4>().0;
     for (i, description) in descriptions.iter().enumerate() {
         let cardinal = u16::from_le_bytes([description[2], description[3]]) as usize + 1;
-        cardinality += cardinal;
-        if cardinality > max_members {
-            return Err(ErrorKind::LimitExceeded);
-        }
         // The checked library reader validates key ordering and container data.
         // Offsets are ignored by that reader, so validate them here.
         if has_offsets && u32_at(offsets + i * 4)? != position {
@@ -66,16 +61,55 @@ pub(super) fn read(
             return Err(ErrorKind::Truncated);
         }
     }
-    // Account for the library's container table, descriptions, and temporary
-    // run/array storage before it allocates anything from the wire's lengths.
+    // Account for the container table and temporary storage before it
+    // allocates anything from the wire's lengths.
     let allocation = position * 2 + count * 128;
     if allocation > allocation_budget {
         return Err(ErrorKind::LimitExceeded);
     }
-    let mut input = &bytes[..position];
-    let bitmap = crate::roaring::RoaringBitmap::deserialize_from(&mut input)
-        .map_err(|_| ErrorKind::InvalidValue)?;
-    if !input.is_empty() || bitmap.len() as usize != cardinality {
+    // Parse members tolerantly, as the Java reader does: normalize
+    // duplicate/unsorted array members, overlapping or zero runs, and
+    // header cardinalities that disagree with contents into canonical
+    // stores, instead of rejecting what Java accepts (see bits.rs
+    // `decode_bitmap`). The structural walk above already bounds every
+    // read; this pass only materializes membership.
+    let mut bitmap = crate::roaring::RoaringBitmap::new();
+    let mut data = offsets + if has_offsets { count * 4 } else { 0 };
+    for (i, description) in descriptions.iter().enumerate() {
+        let key = u16::from_le_bytes([description[0], description[1]]) as u32;
+        let cardinal = u16::from_le_bytes([description[2], description[3]]) as usize + 1;
+        let base = key << 16;
+        let run = runs && bytes[flags + i / 8] & (1 << (i % 8)) != 0;
+        if run {
+            let run_count = u16_at(data)?;
+            data += 2;
+            for _ in 0..run_count {
+                let start = u16_at(data)? as u32;
+                let length = u16_at(data + 2)? as u32;
+                data += 4;
+                let lo = base + start;
+                let hi = (base + start + length).min(base | 0xFFFF);
+                if lo <= hi {
+                    bitmap.insert_range(lo..=hi);
+                }
+            }
+        } else if cardinal <= 4096 {
+            for j in 0..cardinal {
+                bitmap.insert(base + u16_at(data + j * 2)? as u32);
+            }
+            data += cardinal * 2;
+        } else {
+            for (word_index, chunk) in bytes[data..data + 8192].chunks_exact(8).enumerate() {
+                let mut word = u64::from_le_bytes(chunk.try_into().unwrap());
+                while word != 0 {
+                    bitmap.insert(base + (word_index as u32) * 64 + word.trailing_zeros());
+                    word &= word - 1;
+                }
+            }
+            data += 8192;
+        }
+    }
+    if data != position || bitmap.len() as usize > max_members {
         return Err(ErrorKind::InvalidValue);
     }
     Ok((bitmap, position, allocation))

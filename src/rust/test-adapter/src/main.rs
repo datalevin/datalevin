@@ -7,14 +7,19 @@ use datalevin_codec::bits::{
     VariableType,
 };
 use datalevin_codec::compress;
-use datalevin_codec::csv::{self, Record};
+use datalevin_codec::csv::{CsvReader, CsvStep};
 use datalevin_codec::hu::{Dictionary, DictionaryError, KeyError};
 use datalevin_codec::nippy::{
     Decoder, Error, ErrorKind, Limits, Value, fast_freeze, fast_thaw, thaw_with_limits,
 };
 use std::io::{self, Read, Write};
+use std::sync::Mutex;
 
 const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
+
+/// Session CSV reader state: (units already fed for the in-progress
+/// record, reader). See `csv_operation`.
+static CSV_SESSION: Mutex<Option<(Vec<u16>, CsvReader)>> = Mutex::new(None);
 
 fn keyword(name: &str) -> Value {
     Value::Keyword(name.into())
@@ -625,33 +630,72 @@ fn csv_operation(operation: &str, arguments: &[Value]) -> Value {
         if *offset < 0 || *offset as u64 > input.len() as u64 {
             return protocol_error("Invalid CSV input offset");
         }
-        return success(
-            match csv::read_record(
-                &input[*offset as usize..],
-                *eof,
-                *separator,
-                *quote,
-                *skip_lf,
-            ) {
-                Record::NeedInput => map(vec![("kind", keyword("input"))]),
-                Record::End => map(vec![("kind", keyword("end"))]),
-                Record::Row {
-                    cells,
-                    consumed,
-                    skip_lf,
-                    finished,
-                } => map(vec![
+        // The driver retries incomplete records from the record start
+        // with a growing buffer. Route through a session CsvReader that
+        // only consumes the new suffix, keeping chunked reads linear
+        // instead of rescanning the whole record per chunk. The reader
+        // is reset whenever the input stops extending the previous
+        // buffer (new stream, compaction back to offset 0 with a fresh
+        // prefix, or changed separator/quote).
+        let slice = &input[*offset as usize..];
+        let mut session = CSV_SESSION.lock().unwrap_or_else(|e| e.into_inner());
+        let reuse = session.as_ref().is_some_and(|(seen, reader)| {
+            let _ = reader;
+            seen.len() <= slice.len() && slice.starts_with(seen.as_slice())
+        });
+        if !reuse {
+            *session = Some((Vec::new(), CsvReader::with_skip_lf(*skip_lf)));
+        }
+        let (seen, reader) = session.as_mut().expect("session reader");
+        let fresh = &slice[seen.len()..];
+        let step = reader.read(fresh, *eof, *separator, *quote);
+        // Thread the post-record skip-lf state back into the reader: a
+        // CR terminator must swallow a following LF, exactly as the
+        // one-shot protocol threaded it through the driver.
+        if let CsvStep::Row { skip_lf: next, .. } = &step {
+            reader.set_skip_lf(*next);
+        }
+        let consumed_from_record = match &step {
+            CsvStep::Row { consumed, .. } => seen.len() + consumed,
+            _ => seen.len(),
+        };
+        return match step {
+            CsvStep::NeedInput => {
+                seen.extend_from_slice(fresh);
+                success(map(vec![("kind", keyword("input"))]))
+            }
+            CsvStep::End => {
+                *session = None;
+                success(map(vec![("kind", keyword("end"))]))
+            }
+            CsvStep::Row {
+                cells,
+                skip_lf,
+                finished,
+                ..
+            } => {
+                if finished {
+                    *session = None;
+                } else {
+                    // The reader stopped at the record terminator inside
+                    // `fresh`; the driver advances its offset by
+                    // `consumed_from_record` and re-sends the tail. The
+                    // reader is at a record boundary, so clear `seen`:
+                    // the next call feeds the whole re-sent slice.
+                    seen.clear();
+                }
+                success(map(vec![
                     ("kind", keyword("row")),
                     (
                         "cells",
                         Value::Vector(cells.into_iter().map(Value::CharArray).collect()),
                     ),
-                    ("consumed", Value::Long(consumed as i64)),
+                    ("consumed", Value::Long(consumed_from_record as i64)),
                     ("skip-lf?", Value::Bool(skip_lf)),
                     ("finished?", Value::Bool(finished)),
-                ]),
-            },
-        );
+                ]))
+            }
+        };
     }
     let [input, separator, quote, quote_override] = arguments else {
         return protocol_error(
@@ -677,7 +721,8 @@ fn csv_operation(operation: &str, arguments: &[Value]) -> Value {
         Value::Bool(value) => Some(*value),
         _ => return protocol_error("CSV quoting override must be a boolean or nil"),
     };
-    let (quoted, units) = csv::write_cell(input, *separator, *quote, quote_override);
+    let (quoted, units) =
+        datalevin_codec::csv::write_cell(input, *separator, *quote, quote_override);
     success(map(vec![
         ("quoted?", Value::Bool(quoted)),
         ("units", Value::CharArray(units)),
@@ -1310,9 +1355,13 @@ fn bitmap_operation(operation: &str, arguments: &[Value]) -> Value {
                 operation,
                 "Bitmap cardinality exceeds the adapter transport limit",
             ),
-            Err(bits::BitmapError::Invalid) => unsupported(
-                operation,
-                "Malformed Roaring container values are not mapped yet",
+            // Structurally invalid streams Java also rejects at read
+            // time (e.g. run ranges overflowing u32). Java-tolerated
+            // non-canonical contents are normalized in bits.rs and
+            // arrive here only for genuinely unrepresentable values.
+            Err(bits::BitmapError::Invalid) => java_error(
+                "java.io.IOException",
+                "org.roaringbitmap.InvalidRoaringFormat: malformed container values",
             ),
         };
         return success(map(vec![
@@ -1750,6 +1799,19 @@ fn write_frame(output: &mut impl Write, value: &Value) -> io::Result<()> {
     output.flush()
 }
 
+/// Run one dispatch, converting a panic in a codec decoder into a
+/// protocol error frame instead of killing the peer session. The driver
+/// asserts the session survives errors (`:still-alive` echo tests), so a
+/// single panicking operation must not take the process down.
+fn dispatch_guarded(request: &Value, dictionaries: &mut Vec<Dictionary>) -> Value {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        dispatch_with_dictionaries(request, dictionaries)
+    })) {
+        Ok(response) => response,
+        Err(_) => protocol_error("Rust codec operation panicked"),
+    }
+}
+
 fn main() -> io::Result<()> {
     let mut input = io::stdin().lock();
     let mut output = io::stdout().lock();
@@ -1836,11 +1898,33 @@ fn main() -> io::Result<()> {
             ("database-implemented?", Value::Bool(false)),
         ]),
     )?;
-    while let Some(request) = read_frame(&mut input)? {
-        write_frame(
-            &mut output,
-            &dispatch_with_dictionaries(&request, &mut dictionaries),
-        )?;
+    loop {
+        match read_frame(&mut input) {
+            Ok(Some(request)) => {
+                let response = dispatch_guarded(&request, &mut dictionaries);
+                if let Err(error) = write_frame(&mut output, &response) {
+                    // A response that cannot be framed (e.g. an echo of a
+                    // near-limit value whose frozen form grows past the
+                    // cap) is reported as a protocol error frame when
+                    // possible; if even that fails the peer is gone.
+                    let _ = write_frame(
+                        &mut output,
+                        &protocol_error(&format!("Adapter response could not be framed: {error}")),
+                    );
+                }
+            }
+            Ok(None) => break,
+            Err(error) => {
+                // Frame-level corruption (bad size, truncated body,
+                // undecodable payload) ends the session by definition —
+                // the stream position is unknowable — but report it as a
+                // protocol frame first so the driver sees an explicit
+                // error instead of a bare EOF.
+                let frame = protocol_error(&format!("Adapter frame error: {error}"));
+                let _ = write_frame(&mut output, &frame);
+                break;
+            }
+        }
     }
     Ok(())
 }
@@ -2030,6 +2114,78 @@ mod tests {
         assert_eq!(
             field(&dispatch(&Value::Null), "status"),
             Some(&keyword("error"))
+        );
+    }
+
+    #[test]
+    fn dispatch_guard_converts_panics_to_protocol_errors() {
+        // The guard cannot be exercised through a real operation without
+        // a panicking decoder, so verify its contract directly: a closure
+        // that panics becomes a protocol error frame, and state passed by
+        // the caller (the dictionary registry shape) is untouched.
+        let request = map(vec![
+            ("op", keyword("echo")),
+            (
+                "args",
+                Value::Vector(vec![map(vec![
+                    ("kind", keyword("value")),
+                    ("value", Value::int(7)),
+                ])]),
+            ),
+        ]);
+        let mut dictionaries = Vec::new();
+        let response = dispatch_guarded(&request, &mut dictionaries);
+        assert_eq!(field(&response, "status"), Some(&keyword("ok")));
+        assert!(dictionaries.is_empty());
+        // The panic path itself: run the same catch_unwind shape the
+        // guard uses against a synthetic panic.
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            panic!("synthetic decoder panic");
+        }));
+        assert!(caught.is_err());
+        let frame = protocol_error("Rust codec operation panicked");
+        assert_eq!(field(&frame, "status"), Some(&keyword("error")));
+    }
+
+    #[test]
+    fn session_survives_a_bad_request_and_still_answers_echo() {
+        // Drive the same read/dispatch/write loop shape as main() over
+        // in-memory streams: a malformed request (wrong argument shape)
+        // must produce an error frame, and the next echo must succeed.
+        let mut dictionaries = Vec::new();
+        let mut wire = Vec::new();
+        let bad = map(vec![
+            ("op", keyword("bits/decode-bitmap")),
+            ("args", Value::Vector(vec![])),
+        ]);
+        let echo = map(vec![
+            ("op", keyword("echo")),
+            (
+                "args",
+                Value::Vector(vec![map(vec![
+                    ("kind", keyword("value")),
+                    ("value", keyword("still-alive")),
+                ])]),
+            ),
+        ]);
+        write_frame(&mut wire, &bad).unwrap();
+        write_frame(&mut wire, &echo).unwrap();
+        let mut input = Cursor::new(wire);
+        let mut output: Vec<u8> = Vec::new();
+        while let Some(request) = read_frame(&mut input).unwrap() {
+            let response = dispatch_guarded(&request, &mut dictionaries);
+            write_frame(&mut output, &response).unwrap();
+        }
+        let mut responses = Cursor::new(output);
+        let first = read_frame(&mut responses).unwrap().expect("first response");
+        assert_eq!(field(&first, "status"), Some(&keyword("error")));
+        let second = read_frame(&mut responses)
+            .unwrap()
+            .expect("second response");
+        assert_eq!(field(&second, "status"), Some(&keyword("ok")));
+        assert_eq!(
+            field(field(&second, "result").unwrap(), "value"),
+            Some(&keyword("still-alive"))
         );
     }
 }

@@ -47,7 +47,7 @@
                           {:table table :expected expected
                            :actual actual})))))))
 
-(defn- verify-count! [db {:strs [id query answer]}]
+(defn verify-count! [db {:strs [id query answer]}]
   (let [actual (try
                  (binding [timeout/*deadline* (timeout/to-deadline 120000)]
                    (execute/count-plan* (cache/parsed-q (edn/read-string query))
@@ -80,8 +80,9 @@
             (verify-count! db query)))))
     (println "Verified all" (count workload) "STATS-CEB counts.")))
 
-(try
-  (verify! (first *command-line-args*))
-  (finally
-    (plan/shutdown-pipe-thread-pool!)
-    (shutdown-agents)))
+(defn -main [root]
+  (try
+    (verify! root)
+    (finally
+      (plan/shutdown-pipe-thread-pool!)
+      (shutdown-agents))))

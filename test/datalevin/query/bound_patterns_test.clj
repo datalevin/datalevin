@@ -1,5 +1,6 @@
 (ns datalevin.query.bound-patterns-test
   (:require
+   [clojure.string :as str]
    [clojure.test :refer [deftest is testing use-fixtures]]
    [datalevin.core :as d]
    [datalevin.parser :as parser]
@@ -108,6 +109,36 @@
       (is (= #{} (d/q '[:find ?source ?target :in $ [?target ...]
                          :where [?source :edge/to ?target]]
                        @conn [10N]))))))
+
+(deftest selective-range-precedes-bound-posting-expansion
+  (with-open [conn (d/create-conn
+                    nil {:event/group {:db/valueType :db.type/ref}
+                         :event/time  {:db/valueType :db.type/long}}
+                    {:background-sampling? false})]
+    (d/transact!
+      conn
+      (into [{:db/id 10 :event/group 1 :event/time 20}
+             {:db/id 11 :event/group 2 :event/time 21}
+             {:db/id 12 :event/group 1 :event/time 22}
+             {:db/id 13 :event/group 3 :event/time 21}]
+            (for [id (range 100 200)]
+              {:db/id id :event/group 1 :event/time id})))
+    (let [query '[:find ?label ?event
+                  :in $ [[?label ?group]] ?start ?end
+                  :where
+                  [?event :event/group ?group]
+                  [?event :event/time ?time]
+                  [(<= ?start ?time)]
+                  [(< ?time ?end)]]
+          input [[:a 1] [:b 2] [:c 1]]
+          plan  (d/explain {:run? true} query @conn input 20 22)]
+      (is (= #{[:a 10] [:b 11] [:c 10]} (:result plan)))
+      (is (empty? (:input-bound-eav-groups plan)))
+      (is (some #(str/includes? % " by range ")
+                (get-in plan [:plan '$ 0 0 :steps])))
+      (let [plan (d/explain {:run? true} query @conn input 20 200)]
+        (is (= :bound-ave (get-in plan [:input-bound-eav-groups 0
+                                       :strategy])))))))
 
 (deftest correlated-bound-postings-use-the-cheaper-key
   (with-open [conn (d/create-conn nil {:stock/item {:db/valueType :db.type/ref}

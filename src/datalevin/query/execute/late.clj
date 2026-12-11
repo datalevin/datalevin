@@ -545,16 +545,14 @@
   (when-let [{:keys [source entity value] :as producer}
              (shape/variable-eav-pattern-parts clause '$)]
     (let [bound  (qresolve/bound-vars context)
-          source (get (:sources context) source)
-          values (context-bound-values context value)]
+          source (get (:sources context) source)]
       (when (and source
                  (db/-searchable? source)
                  (not (get-in (db/-schema source)
                               [(:attr producer) :db/noindex]))
                  (not (contains? bound entity))
-                 (contains? bound value)
-                 (some? values))
-        (assoc producer :source-db source :values values)))))
+                 (contains? bound value))
+        (assoc producer :source-db source)))))
 
 (defn- union-producer-estimate
   [context {:keys [source attr producers] :as union}]
@@ -648,7 +646,7 @@
    (cheaper-late-producer context pending #{:indexed-union :indexed-range}))
   ([context pending kinds]
    (let [clause (first pending)]
-     (when-let [{:keys [entity attr source-db values]}
+     (when-let [{:keys [entity attr source-db value]}
                 (bound-pattern-producer context clause)]
        (let [alternatives
              (concat
@@ -660,18 +658,19 @@
          ;; producer is waiting. Ordinary JOB late clauses therefore pay no
          ;; scheduling overhead merely because their value is already bound.
          (when (seq alternatives)
-           (let [pattern-fanout (indexed-fanout source-db attr values)
-                 pattern-cost   (indexed-producer-cost (count values)
-                                                       pattern-fanout)
-                 best           (apply min-key :switch-cost alternatives)
-                 decision       (late-producer-decision
-                                  clause entity values pattern-fanout
-                                  pattern-cost best)
-                 switch?        (not= :bound-pattern-first
-                                      (:strategy decision))]
-             {:idxs     (if switch? (:selected-idxs best) [0])
-              :producer best
-              :decision decision})))))))
+           (when-some [values (context-bound-values context value)]
+             (let [pattern-fanout (indexed-fanout source-db attr values)
+                   pattern-cost   (indexed-producer-cost (count values)
+                                                         pattern-fanout)
+                   best           (apply min-key :switch-cost alternatives)
+                   decision       (late-producer-decision
+                                    clause entity values pattern-fanout
+                                    pattern-cost best)
+                   switch?        (not= :bound-pattern-first
+                                        (:strategy decision))]
+               {:idxs     (if switch? (:selected-idxs best) [0])
+                :producer best
+                :decision decision}))))))))
 
 (defn isolated-union-context
   [context clause]

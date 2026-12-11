@@ -34,9 +34,13 @@
         buf))))
 
 (defn- enqueue
-  [^LinkedBlockingQueue queue o]
+  [^LinkedBlockingQueue queue o deadline]
   (try
-    (.put queue o) ;; block when full
+    (if-let [remaining (timeout/time-left deadline)]
+      (when-not (and (pos? (long remaining))
+                     (.offer queue o (long remaining) TimeUnit/MILLISECONDS))
+        (timeout/raise-timeout deadline))
+      (.put queue o))
     true
     (catch InterruptedException e
       (.interrupt (Thread/currentThread))
@@ -45,23 +49,30 @@
 (deftype TupleBatch [^List tuples ^long start ^long end])
 
 (defn- acquire-permits
-  [^Semaphore permits ^long n]
+  [^Semaphore permits ^long n deadline]
   (try
-    (.acquire permits (int n))
+    (if-let [remaining (timeout/time-left deadline)]
+      (when-not (and (pos? (long remaining))
+                     (.tryAcquire permits (int n) (long remaining)
+                                  TimeUnit/MILLISECONDS))
+        (timeout/raise-timeout deadline))
+      (.acquire permits (int n)))
     (catch InterruptedException e
       (.interrupt (Thread/currentThread))
       (raise "Interrupted while enqueuing to pipe" e {:tuple-count n}))))
 
 (defn- enqueue-batches
-  [^LinkedBlockingQueue queue ^Semaphore permits ^List tuples ^long batch-size]
-  (let [n (.size tuples)]
+  [^LinkedBlockingQueue queue ^Semaphore permits ^List tuples batch-size
+   deadline]
+  (let [n          (.size tuples)
+        batch-size (long batch-size)]
     (loop [start 0]
       (when (< start n)
         (let [end (min n (+ start batch-size))
               cnt (- end start)]
-          (acquire-permits permits cnt)
+          (acquire-permits permits cnt deadline)
           (try
-            (enqueue queue (TupleBatch. tuples start end))
+            (enqueue queue (TupleBatch. tuples start end) deadline)
             (catch Throwable e
               (.release permits (int cnt))
               (throw e)))
@@ -92,7 +103,7 @@
   (-flush [_]
     (timeout/assert-time-left deadline)
     (when (pos? (.size producer))
-      (enqueue-batches queue permits producer batch-size)
+      (enqueue-batches queue permits producer batch-size deadline)
       (set! producer (FastList. (int batch-size)))))
   (-add [this tuple]
     (.add producer tuple)
@@ -102,11 +113,11 @@
   (-add-all [this tuples]
     (-flush this)
     (when (pos? (.size ^List tuples))
-      (enqueue-batches queue permits tuples batch-size))
+      (enqueue-batches queue permits tuples batch-size deadline))
     true)
   (-finish [this]
     (-flush this)
-    (enqueue queue :datalevin/end-scan))
+    (enqueue queue :datalevin/end-scan deadline))
   (-produce [_]
     (timeout/assert-time-left deadline)
     (loop []

@@ -1329,12 +1329,42 @@
               (not (set/subset? body-vars head-vars))))
           branches))))
 
+(defn- required-heads-rule?
+  [rules head]
+  (and (::clause/required-heads? (meta rules))
+       (pos? (clause/required-count (get rules head)))))
+
+(defn- nested-inlinable-rule?
+  "True when a call to `head` from inside another rule expands entirely
+   into base clauses: the rule is non-recursive, has one branch that
+   projects nothing away, keeps no input contract, and every rule it calls
+   is likewise inlinable. Such a call is not a derived relation."
+  [context rules deps head]
+  (and (not (recursive? deps head))
+       (not (required-heads-rule? rules head))
+       (not (rule-needs-set-boundary? rules head))
+       (every?
+         (fn [branch]
+           (every?
+             (fn [clause]
+               (or (not (rule-call? context clause))
+                   (nested-inlinable-rule? context rules deps
+                                           (shape/clause-head clause))))
+             (rest branch)))
+         (get rules head))))
+
 (defn- rule-depends-on-derived-relation?
-  [context rules head]
+  "True when a branch of `head` calls a rule that keeps its own set boundary
+   after expansion. Calls that expand entirely into base clauses do not
+   count."
+  [context rules deps head]
   (boolean
     (some
       (fn [branch]
-        (some #(rule-call? context %) (rest branch)))
+        (some #(and (rule-call? context %)
+                    (not (nested-inlinable-rule?
+                           context rules deps (shape/clause-head %))))
+              (rest branch)))
       (get rules head))))
 
 (defn- expand-rule
@@ -1409,12 +1439,11 @@
                ;; Keep the input contract until the call is evaluated. Its
                ;; body may produce a required variable, which cannot satisfy
                ;; the caller's obligation to supply that argument.
-               (not (and (::clause/required-heads? (meta rules))
-                         (pos? (clause/required-count (get rules head)))))
+               (not (required-heads-rule? rules head))
                (not (and (rule-needs-set-boundary? rules head)
                          (or nested-rule?
                              (rule-depends-on-derived-relation?
-                               context rules head)))))
+                               context rules deps head)))))
           (expand-rule context rules deps src head args)
 
           ;; (or ...)

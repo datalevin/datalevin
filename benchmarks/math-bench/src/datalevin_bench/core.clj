@@ -1,11 +1,14 @@
 (ns datalevin-bench.core
   (:require
+   [clojure.java.io :as io]
    [math-bench.core :as core]
    [datalevin.core :as d]
    [datalevin.query :as q]
+   [datalevin.util :as u]
    [jsonista.core :as json])
   (:import
-   [java.util UUID]))
+   [java.util UUID]
+   [java.util.zip GZIPInputStream]))
 
 (def schema
   {:dissertation/cid     {:db/valueType :db.type/ref}
@@ -18,9 +21,14 @@
    :person/advised       {:db/valueType   :db.type/ref
                           :db/cardinality :db.cardinality/many}})
 
+(defn- read-nodes []
+  (with-open [input (if (.isFile (io/file "data.json"))
+                      (io/input-stream "data.json")
+                      (GZIPInputStream. (io/input-stream "data.json.gz")))]
+    (:nodes (json/read-value input json/keyword-keys-object-mapper))))
+
 (def datoms
-  (let [nodes    (:nodes (json/read-value (slurp "data.json")
-                                          json/keyword-keys-object-mapper))
+  (let [nodes    (read-nodes)
         dcounter (volatile! 1000000)
         cids     (into #{} (map :id) nodes)
         clean    #(remove (complement cids) %)]
@@ -45,10 +53,12 @@
   [dir]
   (d/conn-from-datoms datoms dir schema {:kv-opts {:mapsize 300}}))
 
-(def q1-conn (load-data (str "/tmp/math-q1-" (UUID/randomUUID))))
-(def q2-conn (load-data (str "/tmp/math-q2-" (UUID/randomUUID))))
-(def q3-conn (load-data (str "/tmp/math-q3-" (UUID/randomUUID))))
-(def q4-conn (load-data (str "/tmp/math-q4-" (UUID/randomUUID))))
+(defn- bench-query [run-query]
+  (let [dir (u/tmp-dir (str "math-query-" (UUID/randomUUID)))]
+    (try
+      (with-open [conn (load-data dir)]
+        (core/bench (run-query (d/db conn))))
+      (finally (u/delete-files dir)))))
 
 (defn run-q1 [db]
   (d/q '[:find [?n ...]
@@ -60,7 +70,7 @@
          [?y :person/name ?n]]
        db core/rule-q1))
 
-(defn q1 [] (core/bench (run-q1 (d/db q1-conn))))
+(defn q1 [] (bench-query run-q1))
 
 (defn run-q2 [db]
   (d/q '[:find [?n ...]
@@ -72,7 +82,7 @@
          [?y :person/name ?n]]
        db core/rule-q2))
 
-(defn q2 [] (core/bench (run-q2 (d/db q2-conn))))
+(defn q2 [] (bench-query run-q2))
 
 (defn run-q3 [db]
   (d/q '[:find [?n ...]
@@ -85,7 +95,7 @@
          [?y :person/name ?n]]
        db core/rule-q3))
 
-(defn q3 [] (core/bench (run-q3 (d/db q3-conn))))
+(defn q3 [] (bench-query run-q3))
 
 (defn run-q4 [db]
   (d/q '[:find [?n ...]
@@ -96,7 +106,7 @@
          [?y :person/name ?n]]
        db core/rule-q4))
 
-(defn q4 [] (core/bench (run-q4 (d/db q4-conn))))
+(defn q4 [] (bench-query run-q4))
 
 (defn ^:export -main [& names]
   (doseq [n names]
@@ -110,6 +120,7 @@
   (println))
 
 (comment
+  (def db (d/db (load-data (u/tmp-dir "math-explain"))))
 
   (d/explain {:run? false}
              '[:find [?n ...]
@@ -119,7 +130,7 @@
                (univ ?x ?u)
                (univ ?y ?u)
                [?y :person/name ?n]]
-             (d/db q2-conn) core/rule-q2)
+             db core/rule-q2)
 ;; => {:opt-clauses [[?x :person/advised ?d34025] [?d34025 :dissertation/cid ?y]
 ;; [?d34026 :dissertation/cid ?x] [?d34026 :dissertation/univ ?u] [?d34027
 ;; :dissertation/cid ?y] [?d34027 :dissertation/univ ?u] [?y :person/name ?n]],
@@ -164,7 +175,7 @@
                (?c :dissertation/cid ?y)
                (?c :dissertation/univ ?u)
                [?y :person/name ?n]]
-             (d/db q2-conn))
+             db)
 ;; => {:opt-clauses [(?x :person/advised ?a) (?a :dissertation/cid ?y) (?b
 ;; :dissertation/cid ?x) (?b :dissertation/univ ?u) (?c :dissertation/cid ?y)
 ;; (?c :dissertation/univ ?u) [?y :person/name ?n]], :prepare-time "36.341",

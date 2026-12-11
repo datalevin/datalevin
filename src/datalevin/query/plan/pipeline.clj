@@ -19,7 +19,8 @@
    [datalevin.util :as u :refer [raise]])
   (:import
    [java.util Collection List]
-   [java.util.concurrent Callable ExecutorService Executors Future TimeUnit]
+   [java.util.concurrent Callable ExecutionException ExecutorService Executors
+    Future TimeUnit]
    [datalevin.db DB]
    [datalevin.storage Store]
    [org.eclipse.collections.impl.list.mutable FastList]))
@@ -64,6 +65,14 @@
   [db]
   (l/writing? (.-lmdb ^Store (.-store ^DB db))))
 
+(defn- worker-result
+  [^Future worker]
+  (try
+    (.get worker)
+    (catch ExecutionException e
+      (let [cause (.getCause e)]
+        (throw (if (= :query/timeout (:type (ex-data cause))) cause e))))))
+
 (defn run-pipeline-into
   "Stream two or more steps between an optional input pipe and a sink."
   ^objects [db steps n input sink counting? step-execute-pipe]
@@ -97,9 +106,9 @@
                                   (finally
                                     (finish i)))))
                            steps (range))]
-        (doseq [^Future f (.invokeAll ^ExecutorService
-                                      (get-pipe-thread-pool) tasks)]
-          (.get f))))
+        (doseq [worker (.invokeAll ^ExecutorService
+                                   (get-pipe-thread-pool) tasks)]
+          (worker-result worker))))
     pipes))
 
 (defn save-intermediate-counts
@@ -175,9 +184,9 @@
       (raise "Cannot count an empty query plan" {}))
     (when (writing? db)
       (raise "Exact plan counting requires a read-only database" {}))
-    (doseq [^Future f (.invokeAll ^ExecutorService (get-pipe-thread-pool)
-                                  (conj workers drain))]
-      (.get f))
+    (doseq [worker (.invokeAll ^ExecutorService (get-pipe-thread-pool)
+                               (conj workers drain))]
+      (worker-result worker))
     (p/total output)))
 
 (defn reduce-step-batches
@@ -227,6 +236,6 @@
     (let [^java.util.List futures
           (.invokeAll ^ExecutorService (get-pipe-thread-pool)
                       (conj workers drain))]
-      (doseq [^Future f (butlast futures)]
-        (.get f))
-      (.get ^Future (.get futures (unchecked-dec-int (.size futures)))))))
+      (doseq [worker (butlast futures)]
+        (worker-result worker))
+      (worker-result (.get futures (unchecked-dec-int (.size futures)))))))

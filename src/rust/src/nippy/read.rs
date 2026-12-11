@@ -4,8 +4,62 @@ use std::mem::MaybeUninit;
 struct Cached {
     value: Value,
     nodes: usize,
-    bytes: usize,
+    /// Bytes charged when this entry is cloned by a later cache hit.
+    /// Equals the definition diff minus keyword payloads (shared Arcs).
+    clone_bytes: usize,
     height: usize,
+}
+
+/// Total keyword-name bytes charged while defining `value`.
+///
+/// Keyword names are allocated once and shared by Arc, so cache hits do
+/// not replay this portion of the definition charge.
+fn keyword_payload_bytes(value: &Value) -> usize {
+    match value {
+        Value::Keyword(keyword) => keyword.len(),
+        Value::Vector(values)
+        | Value::List(values)
+        | Value::Seq(values)
+        | Value::Set(values)
+        | Value::SortedSet(values)
+        | Value::Queue(values)
+        | Value::StringArray(values)
+        | Value::ObjectArray(values)
+        | Value::SpillableVector(values) => values
+            .iter()
+            .map(keyword_payload_bytes)
+            .fold(0usize, usize::saturating_add),
+        Value::Deftype { fields, .. } => fields
+            .iter()
+            .map(keyword_payload_bytes)
+            .fold(0usize, usize::saturating_add),
+        Value::Map(values) | Value::SortedMap(values) => values
+            .iter()
+            .map(|(key, value)| {
+                keyword_payload_bytes(key).saturating_add(keyword_payload_bytes(value))
+            })
+            .fold(0usize, usize::saturating_add),
+        Value::MapEntry(entry) => {
+            keyword_payload_bytes(&entry.0).saturating_add(keyword_payload_bytes(&entry.1))
+        }
+        Value::Meta {
+            metadata, value, ..
+        } => keyword_payload_bytes(metadata).saturating_add(keyword_payload_bytes(value)),
+        Value::Datom {
+            attribute,
+            value,
+            tx,
+            ..
+        } => keyword_payload_bytes(attribute)
+            .saturating_add(keyword_payload_bytes(value))
+            .saturating_add(keyword_payload_bytes(tx)),
+        Value::Entity(value)
+        | Value::InterpretedFunction(value)
+        | Value::Record { fields: value, .. }
+        | Value::SpillableMap(value)
+        | Value::SpillableSet(value) => keyword_payload_bytes(value),
+        _ => 0,
+    }
 }
 
 /// A bounded reader over a borrowed slice. Success advances by one value.
@@ -196,11 +250,16 @@ impl<'a> Decoder<'a> {
     }
     #[inline(never)]
     fn many_values(&mut self, n: usize, depth: usize) -> Result<Vec<Value>> {
-        // Reserve medium collections once, bounded by both the remaining
-        // decoder budget and a 64 KiB initial allocation cap.
+        // Bound the physical reserve by the remaining allocation budget,
+        // the remaining node budget, and the wire bytes still available.
+        // The per-element node charge in `value_into` continues to account
+        // each decoded slot; any capacity beyond the budget-bounded reserve
+        // is grown one slot at a time in `append_value`, so Vec doubling
+        // cannot silently allocate beyond `bytes_remaining`.
         let capacity = n
             .min(self.nodes_remaining)
-            .min(self.bytes_remaining.min(64 * 1024) / std::mem::size_of::<Value>());
+            .min(self.bytes_remaining / std::mem::size_of::<Value>())
+            .min(self.input.len().saturating_sub(self.pos));
         let mut result = Vec::with_capacity(capacity);
         for _ in 0..n {
             self.append_value(&mut result, depth)?;
@@ -209,7 +268,11 @@ impl<'a> Decoder<'a> {
     }
     fn pairs(&mut self, n: usize, depth: usize) -> Result<Vec<(Value, Value)>> {
         self.collection(n, 2)?;
-        let mut result = Vec::with_capacity(n.min(128));
+        let capacity = n
+            .min(self.nodes_remaining)
+            .min(self.bytes_remaining / std::mem::size_of::<(Value, Value)>())
+            .min(self.input.len().saturating_sub(self.pos));
+        let mut result = Vec::with_capacity(capacity);
         for _ in 0..n {
             result.push((self.value(depth)?, self.value(depth)?));
         }
@@ -218,12 +281,15 @@ impl<'a> Decoder<'a> {
     fn cached(&mut self, index: usize, depth: usize) -> Result<Value> {
         if index < self.dict_count {
             let entry = &self.dictionary.unwrap().entries[index];
-            let len = match entry {
+            // A dictionary keyword hit only increments the shared Arc;
+            // charge just the Value slot. Dictionary strings still own a
+            // fresh String on clone, so charge their payload bytes.
+            let payload = match entry {
                 Value::Text(s) => s.len(),
-                Value::Keyword(s) => s.len(),
+                Value::Keyword(_) => 0,
                 _ => unreachable!(),
             };
-            self.charge(1, std::mem::size_of::<Value>() + len)?;
+            self.charge(1, std::mem::size_of::<Value>() + payload)?;
             return Ok(self.dictionary.unwrap().entries[index].clone());
         }
         let index = index - self.dict_count;
@@ -231,7 +297,7 @@ impl<'a> Decoder<'a> {
             let c = self.cache[index]
                 .as_ref()
                 .ok_or_else(|| self.err(ErrorKind::InvalidCache))?;
-            let (nodes, bytes, height) = (c.nodes, c.bytes, c.height);
+            let (nodes, bytes, height) = (c.nodes, c.clone_bytes, c.height);
             if depth + height > self.limits.max_depth {
                 return Err(self.err(ErrorKind::LimitExceeded));
             }
@@ -251,10 +317,16 @@ impl<'a> Decoder<'a> {
         self.height = self.height.max(previous_height);
         let (nodes, bytes) = (nodes - self.nodes_remaining, bytes - self.bytes_remaining);
         self.charge(nodes, bytes)?;
+        // The definition diff above is charged for the value returned to
+        // the caller. Later hits clone any Keywords inside the cached
+        // value, and those clones only bump shared Arcs. Remove every
+        // keyword payload charged during definition from the stored hit
+        // cost; non-keyword payloads still own cloned storage.
+        let clone_bytes = bytes.saturating_sub(keyword_payload_bytes(&value));
         self.cache[index] = Some(Cached {
             value: value.clone(),
             nodes,
-            bytes,
+            clone_bytes,
             height,
         });
         Ok(value)
@@ -328,7 +400,10 @@ impl<'a> Decoder<'a> {
     #[inline(always)]
     fn append_value(&mut self, result: &mut Vec<Value>, depth: usize) -> Result<()> {
         if result.len() == result.capacity() {
-            result.reserve(1);
+            // Grow by exactly one slot. `reserve(1)` may double the
+            // allocation; exact growth keeps physical capacity inside the
+            // already-charged node/allocation model.
+            result.reserve_exact(1);
         }
         self.value_into(depth, &mut result.spare_capacity_mut()[0])?;
         // SAFETY: value_into initializes the spare slot only on success. Until

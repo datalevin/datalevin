@@ -43,11 +43,16 @@
    (when deadline
      (max 0 (- (long deadline) (System/currentTimeMillis))))))
 
+(defn raise-timeout
+  "Throw the query timeout for the supplied deadline."
+  [deadline]
+  (raise "Query and/or pull expression took too long to run."
+         {:type :query/timeout :deadline deadline}))
+
 (defn assert-time-left
   "Throw when the active or supplied deadline has passed."
   ([] (assert-time-left *deadline*))
   ([deadline]
    (when (and deadline
               (<= (long deadline) (System/currentTimeMillis)))
-     (raise "Query and/or pull expression took too long to run."
-            {:type :query/timeout :deadline deadline}))))
+     (raise-timeout deadline))))

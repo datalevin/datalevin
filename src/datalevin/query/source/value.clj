@@ -411,6 +411,31 @@
       (fail! :query-source/invalid :batch)))
   rows)
 
+(defn- flat-charger
+  "The charge of a flat value of a column's type, or nil for a value it does
+  not recognize, which then takes the general walk and type check. A
+  recognized value has no children and already matches the column type."
+  [{:keys [type]}]
+  (if (map? type)
+    (when (= :custom (:kind type))
+      ;; Values of one type usually share its descriptor. Remember the last
+      ;; descriptor found equal, so the rest of the batch compares identity.
+      (let [equal (volatile! nil)]
+        (fn [x]
+          (when (and (custom-value? x)
+                     (let [t (-logical-type x)]
+                       (or (identical? t @equal)
+                           (when (= type t) (vreset! equal t) true))))
+            (let [n (-retained-bytes x)]
+              (when (and (integer? n) (<= 64 n Long/MAX_VALUE)) n))))))
+    (case type
+      :long    (fn [x] (when (instance? Long x) 32))
+      :double  (fn [x] (when (instance? Double x) 32))
+      :boolean (fn [x] (when (boolean? x) 32))
+      :uuid    (fn [x] (when (instance? UUID x) 48))
+      :string  (fn [x] (when (string? x) (+ 64 (* 2 (.length ^String x)))))
+      nil)))
+
 (defn batch-charge-bytes
   ([columns rows] (batch-charge-bytes columns rows nil))
   ([columns rows observe!] (batch-charge-bytes columns rows observe! nil))
@@ -421,34 +446,41 @@
    (if (and (empty? rows)
             (nil? (meta rows))
             (not (instance? APersistentVector$SubVector rows))) 0
-       (add-charges
-         (charge-part 64 observe!)
-         (if (some? admitted-column-bytes)
-           (charge-part admitted-column-bytes observe!)
-           (value-charge columns observe!))
-         (collection-overhead rows observe! true nil 0)
-         (reduce
-           (fn [n row]
-             (when-not (and (vector? row)
-                            (= (count columns) (count row)))
-               (fail! :query-source/invalid :batch))
-             (let [width (count row)
-                   row-bytes
-                   (loop [i    0
-                          size (collection-overhead row observe! true nil
-                                                    0)]
-                     (if (= i width)
-                       size
-                       (let [x      (nth row i)
-                             bytes  (value-charge x observe!)
-                             column (nth columns i)]
-                         ;; The value walk already validated nested :data.
-                         (when-not (if (nil? x) (:nullable? column)
-                                     (matches-type*? (:type column) x true nil))
-                           (fail! :query-source/invalid :batch))
-                         (recur (inc i) (add-charges size bytes)))))]
-               (add-charges n row-bytes)))
-           0 rows)))))
+       (let [flat (mapv flat-charger columns)]
+         (add-charges
+           (charge-part 64 observe!)
+           (if (some? admitted-column-bytes)
+             (charge-part admitted-column-bytes observe!)
+             (value-charge columns observe!))
+           (collection-overhead rows observe! true nil 0)
+           (reduce
+             (fn [n row]
+               (when-not (and (vector? row)
+                              (= (count columns) (count row)))
+                 (fail! :query-source/invalid :batch))
+               (let [width (count row)
+                     row-bytes
+                     (loop [i    0
+                            size (collection-overhead row observe! true nil
+                                                      0)]
+                       (if (= i width)
+                         size
+                         (let [x     (nth row i)
+                               f     (nth flat i)
+                               fast  (when f (f x))
+                               bytes (if fast
+                                       (charge-part fast observe!)
+                                       (value-charge x observe!))]
+                           ;; The value walk already validated nested :data.
+                           (when-not (or fast
+                                         (let [column (nth columns i)]
+                                           (if (nil? x) (:nullable? column)
+                                             (matches-type*? (:type column) x
+                                                             true nil))))
+                             (fail! :query-source/invalid :batch))
+                           (recur (inc i) (add-charges size bytes)))))]
+                 (add-charges n row-bytes)))
+             0 rows))))))
 
 (defn- binding-id? [x]
   (and (integer? x)

@@ -774,7 +774,7 @@
                              (ensure! (set/subset? (:after operator) required)))
 
              seeded        (set (map :variable input-columns))
-             early?
+             independent?
              (fn [operator]
                (let [keys    (:binding-inputs (:step operator))
                      outputs (set (map :variable (:columns operator)))]
@@ -791,6 +791,43 @@
                                          #(contains? outputs (:variable %))
                                          (:requires (options plan))))
                                      candidates)))))))
+             ;; Native reads normally wait for provider keys. A read that
+             ;; joins bound native variables to an independent provider
+             ;; access, which otherwise shares none of them, runs first
+             ;; instead: deferring it would make that access a cross product.
+             ;; Promoted reads follow the reads that bind their inputs.
+             loose-columns
+             (into []
+                   (comp (filter #(empty? (:requires (options %))))
+                         (map #(set (map :variable (:columns (options %))))))
+                   candidates)
+             [early-ids promoted]
+             (loop [ids      (into #{} (comp (filter independent?) (map :id))
+                                   operators)
+                    promoted []]
+               (check!)
+               (let [bound (into seeded
+                                 (comp (filter #(contains? ids (:id %)))
+                                       (mapcat #(map :variable (:columns %))))
+                                 operators)
+                     loose (filterv #(empty? (set/intersection bound %))
+                                    loose-columns)
+                     more  (if (or (empty? bound) (empty? loose))
+                             []
+                             (filterv
+                               (fn [operator]
+                                 (let [keys (set (:binding-inputs
+                                                   (:step operator)))]
+                                   (and (not (contains? ids (:id operator)))
+                                        (seq (set/intersection keys bound))
+                                        (some #(seq (set/intersection keys %))
+                                              loose))))
+                               (sort-by :id operators)))]
+                 (if (empty? more)
+                   [ids promoted]
+                   (recur (into ids (map :id) more) (into promoted more)))))
+             promoted-ids  (set (map :id promoted))
+             early?        #(contains? early-ids (:id %))
              ;; Optional native keys only affect preference. Propagate the
              ;; preference through native producers, so a reference read can
              ;; bind a later payload read. The typed scheduler still proves
@@ -845,7 +882,13 @@
              ordinary      (remove alternatives ordered-core)
              choices
              (into
-               (mapv core-choice (remove deferred? ordinary))
+               (into (mapv core-choice
+                           (remove #(or (deferred? %)
+                                        (contains? promoted-ids (:id %)))
+                                   ordinary))
+                     (comp (filter #(not (alternatives %)))
+                           (map core-choice))
+                     promoted)
                (concat
                  (mapcat
                    #(map core-choice

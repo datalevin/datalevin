@@ -995,6 +995,19 @@ impl From<TupleError> for BitmapError {
 
 /// The JVM reader uses a private little-endian slice and ignores offsets.
 /// Return read/seek operations for bounds errors without advancing its owner.
+///
+/// Java's `RoaringBitmap.deserialize` is structurally tolerant: it trusts
+/// header cardinalities, tolerates duplicate/unsorted array members,
+/// overlapping runs, and zero run counts, and reports the *header* total.
+/// The checked Rust parser rejects all of those. Because downstream set
+/// operations assume canonical stores (sorted arrays, disjoint intervals),
+/// `decode_bitmap` normalizes Java-tolerated inputs into canonical stores
+/// with identical membership semantics instead of rejecting them; the one
+/// unrepresentable difference is cardinality reporting — a header claiming
+/// 4097 zero-members becomes a true cardinality of 0, since the folded
+/// stores compute cardinality from contents. Streams whose *structure*
+/// is invalid (truncated, bad cookie/count, overflow) still error exactly
+/// as before.
 pub fn decode_bitmap(
     bytes: &[u8],
     max_members: usize,
@@ -1026,33 +1039,78 @@ pub fn decode_bitmap(
         } else {
             Vec::new()
         };
-        let mut cardinalities = Vec::with_capacity(count);
-        let mut members = 0;
+        let mut descriptions = Vec::with_capacity(count);
         for _ in 0..count {
-            cursor.read(2)?;
-            let cardinal = usize::from(u16::from_le_bytes(cursor.read(2)?.try_into().unwrap())) + 1;
-            cardinalities.push(cardinal);
-            members += cardinal;
+            let key = u16::from_le_bytes(cursor.read(2)?.try_into().unwrap());
+            let cardinal =
+                usize::from(u16::from_le_bytes(cursor.read(2)?.try_into().unwrap())) + 1;
+            descriptions.push((key, cardinal));
         }
         if !runs || count >= 4 {
             cursor.seek((cursor.position + count * 4) as i64)?;
         }
-        for (index, cardinal) in cardinalities.into_iter().enumerate() {
-            let size = if runs && flags[index / 8] & (1 << (index % 8)) != 0 {
-                usize::from(u16::from_le_bytes(cursor.read(2)?.try_into().unwrap())) * 4
+        // Materialize members the way the Java reader would, normalizing
+        // each container. The slice walked here is exactly the slice the
+        // Java reader consumes, so structural truncations still surface
+        // as buffer errors before any membership is built.
+        let mut bitmap = crate::roaring::RoaringBitmap::new();
+        let mut actual_members = 0u64;
+        for (index, (key, cardinal)) in descriptions.into_iter().enumerate() {
+            let base = u32::from(key) << 16;
+            if runs && flags[index / 8] & (1 << (index % 8)) != 0 {
+                let run_count =
+                    usize::from(u16::from_le_bytes(cursor.read(2)?.try_into().unwrap()));
+                for _ in 0..run_count {
+                    let start =
+                        u32::from(u16::from_le_bytes(cursor.read(2)?.try_into().unwrap()));
+                    let length =
+                        u32::from(u16::from_le_bytes(cursor.read(2)?.try_into().unwrap()));
+                    // Java runs are (start, length) covering
+                    // start..=start+length, unioned without merging, and
+                    // overflowing into the next container. Normalized
+                    // form unions and clips at the container edge — set
+                    // membership agrees except for overflow spill, which
+                    // a canonical store cannot represent.
+                    let end = base
+                        .checked_add(start)
+                        .and_then(|first| first.checked_add(length))
+                        .ok_or(BitmapError::Invalid)?;
+                    let lo = base + start;
+                    let hi = end.min(base | 0xFFFF);
+                    if lo <= hi {
+                        let built = bitmap.len();
+                        bitmap.insert_range(lo..=hi);
+                        actual_members += bitmap.len() - built;
+                    }
+                }
             } else if cardinal > 4096 {
-                8192
+                let words = cursor.read(8192)?.to_vec();
+                for (word_index, chunk) in words.chunks_exact(8).enumerate() {
+                    let mut word = u64::from_le_bytes(chunk.try_into().unwrap());
+                    while word != 0 {
+                        let bit = base
+                            + (word_index as u32) * 64
+                            + word.trailing_zeros();
+                        if bitmap.insert(bit) {
+                            actual_members += 1;
+                        }
+                        word &= word - 1;
+                    }
+                }
             } else {
-                cardinal * 2
-            };
-            cursor.read(size as i64)?;
+                for _ in 0..cardinal {
+                    let member =
+                        base + u32::from(u16::from_le_bytes(cursor.read(2)?.try_into().unwrap()));
+                    if bitmap.insert(member) {
+                        actual_members += 1;
+                    }
+                }
+            }
+            if actual_members > max_members as u64 {
+                return Err(BitmapError::Limit);
+            }
         }
-        if members > max_members {
-            return Err(BitmapError::Limit);
-        }
-        let bitmap = crate::roaring::RoaringBitmap::deserialize_from(&bytes[..cursor.position])
-            .map_err(|_| BitmapError::Invalid)?;
-        if bitmap.len() as usize != members {
+        if bitmap.len() != actual_members {
             return Err(BitmapError::Invalid);
         }
         Ok(Value::Bitmap(bitmap))
@@ -1081,6 +1139,115 @@ mod bitmap_count_tests {
             matches!(result, Err(BitmapError::Count(65537))),
             "oversized count must be a Count error, got {result:?}"
         );
+    }
+
+    fn members(result: &Result<crate::nippy::Value, BitmapError>) -> Vec<i64> {
+        match result {
+            Ok(crate::nippy::Value::Bitmap(bitmap)) => {
+                bitmap.iter().map(|m| m as i64).collect()
+            }
+            other => panic!("expected bitmap, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn java_tolerated_noncanonical_bitmaps_are_normalized() {
+        // Old format, one array container (key 3) claiming 3 members but
+        // storing duplicates in reverse order [5,5,1]. Java accepts it
+        // (contains(1)=false, re-serializes verbatim); normalized Rust
+        // keeps membership {1,5} as a canonical store.
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&12346u32.to_le_bytes());
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        bytes.extend_from_slice(&3u16.to_le_bytes());
+        bytes.extend_from_slice(&2u16.to_le_bytes());
+        bytes.extend_from_slice(&16u32.to_le_bytes());
+        // offset table is present in old format when count >= 1? Java
+        // reads offsets only for size>=4 in new format; in old format
+        // the offset table is always present. Data follows.
+        bytes.extend_from_slice(&5u16.to_le_bytes());
+        bytes.extend_from_slice(&5u16.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        let (_, result) = decode_bitmap(&bytes, 1_000_000);
+        assert_eq!(members(&result), vec![3 * 65536 + 1, 3 * 65536 + 5]);
+    }
+
+    #[test]
+    fn bitmap_container_with_zero_data_is_accepted() {
+        // Bitmap container claiming 4097 members, all-zero data: Java
+        // reports cardinal 4097 by trusting the header; normalized
+        // membership is empty.
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&12346u32.to_le_bytes());
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        bytes.extend_from_slice(&7u16.to_le_bytes());
+        bytes.extend_from_slice(&4096u16.to_le_bytes());
+        bytes.extend_from_slice(&16u32.to_le_bytes());
+        bytes.extend(std::iter::repeat_n(0u8, 8192));
+        let (_, result) = decode_bitmap(&bytes, 1_000_000);
+        assert_eq!(members(&result), Vec::<i64>::new());
+    }
+
+    #[test]
+    fn overlapping_and_zero_runs_are_normalized() {
+        // New format, one run container: runs [0..2] and [1..10].
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&12347u32.to_le_bytes());
+        bytes.push(1); // run flags: container 0 is a run
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+        bytes.extend_from_slice(&12u16.to_le_bytes()); // cardinal-1 claims 13
+        bytes.extend_from_slice(&2u16.to_le_bytes()); // run count
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+        bytes.extend_from_slice(&2u16.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&9u16.to_le_bytes());
+        let (_, result) = decode_bitmap(&bytes, 1_000_000);
+        assert_eq!(members(&result), (0..=10).collect::<Vec<_>>());
+
+        // Zero run count: empty bitmap, like Java.
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&12347u32.to_le_bytes());
+        bytes.push(1);
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+        let (_, result) = decode_bitmap(&bytes, 1_000_000);
+        assert_eq!(members(&result), Vec::<i64>::new());
+    }
+
+    #[test]
+    fn bytes_indexable_keeps_497_but_cuts_longer_to_496() {
+        use super::{IndexInput, indexable};
+        use crate::nippy::Keyword;
+        let kind = Keyword::from("db.type/bytes");
+        let ty = crate::nippy::Value::Keyword(kind);
+        for (len, expect_cut, expect_keep) in [(496usize, false, 496usize), (497, false, 497), (498, true, 496), (1_000_000, true, 496)] {
+            let payload: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+            let input = IndexInput::Value(crate::nippy::Value::Bytes(payload.clone()));
+            let indexed = indexable(&ty, &input).expect("indexable");
+            assert_eq!(indexed.cut, expect_cut, "len {len}");
+            let bytes = indexed.bytes.expect("bytes");
+            assert_eq!(bytes.len(), expect_keep, "len {len}");
+            assert_eq!(&bytes[..], &payload[..expect_keep]);
+        }
+        // Non-bytes variable kinds still go through component writes.
+        let text_ty = crate::nippy::Value::Keyword(Keyword::from("db.type/string"));
+        let input = IndexInput::Value(crate::nippy::Value::CharArray(vec![b'a' as u16; 3]));
+        let indexed = indexable(&text_ty, &input).expect("string indexable");
+        // Variable strings encode as UTF-8 (encode_utf16), no header byte
+        // in the payload — the header rides separately in Indexable.
+        assert_eq!(indexed.bytes.unwrap(), b"aaa");
+    }
+
+    #[test]
+    fn parses_real_serialized_bitmaps_unchanged() {
+        let bitmap: crate::roaring::RoaringBitmap = [0, 1, 2, 5, 70000, u32::MAX]
+            .into_iter()
+            .collect();
+        let mut bytes = Vec::new();
+        bitmap.serialize_into(&mut bytes).unwrap();
+        let (_, result) = decode_bitmap(&bytes, 1_000_000);
+        assert_eq!(members(&result), vec![0, 1, 2, 5, 70000, u32::MAX as i64]);
     }
 }
 
@@ -1785,7 +1952,20 @@ pub fn indexable(value_type: &Value, input: &IndexInput) -> Result<Indexable, In
     } else if kind == "db.type/ref" {
         0xf8
     } else if fixed || variable {
-        component_header(raw_index_type(kind), &TupleElement::Value(value.clone()))?
+        // component_header only depends on the kind, plus the sign when
+        // kind is "long" — never clone the payload just for a header byte.
+        let raw = raw_index_type(kind);
+        if raw == "long" {
+            let negative = match value {
+                Value::Long(v) => *v < 0,
+                other => tuple_extreme(other)
+                    .map(|maximum| !maximum)
+                    .ok_or(TupleError::WrongValue)?,
+            };
+            ScalarType::Long.header(negative)
+        } else {
+            component_header(raw, &TupleElement::Value(Value::Null))?
+        }
     } else {
         0
     };
@@ -1813,15 +1993,29 @@ pub fn indexable(value_type: &Value, input: &IndexInput) -> Result<Indexable, In
         }
         Some(bytes)
     } else if variable {
-        Some(
-            component_writes(
-                raw_index_type(kind),
-                header,
-                &TupleElement::Value(value.clone()),
-                false,
-            )?
-            .concat(),
-        )
+        // Byte payloads need only their first 496 bytes after the cut
+        // below; copy just that prefix instead of cloning a potentially
+        // giant value (the JVM aliases the input array here).
+        if kind == "db.type/bytes" {
+            if let Value::Bytes(payload) = value {
+                // cut/truncate mirror the tail below: payloads up to 497
+                // bytes stay whole; longer ones keep a 496-byte prefix.
+                let cut = payload.len() > 497;
+                let keep = if cut { 496 } else { payload.len() };
+                return Ok(Indexable {
+                    header,
+                    cut,
+                    bytes: Some(payload[..keep].to_vec()),
+                });
+            }
+        }
+        let element = TupleElement::Value(value.clone());
+        let mut writes = component_writes(raw_index_type(kind), header, &element, false)?;
+        Some(if writes.len() == 1 {
+            writes.pop().unwrap()
+        } else {
+            writes.concat()
+        })
     } else {
         Some(crate::nippy::fast_freeze(value).map_err(IndexError::Nippy)?)
     };

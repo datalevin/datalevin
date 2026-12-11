@@ -3,7 +3,9 @@
    [clojure.test :refer [deftest is]]
    [datalevin.constants :as c]
    [datalevin.pipe :as pipe]
-   [datalevin.timeout :as timeout]))
+   [datalevin.timeout :as timeout])
+  (:import
+   [java.util Collection]))
 
 (deftest batched-pipes-keep-their-query-deadline
   (let [deadline (timeout/to-deadline 500)
@@ -24,3 +26,22 @@
                     (catch clojure.lang.ExceptionInfo e
                       (select-keys (ex-data e) [:type :deadline]))))))
       (is (= 1 (pipe/total buffered))))))
+
+(deftest full-pipes-keep-their-producer-deadline
+  (binding [c/query-pipe-capacity 1
+            c/query-pipe-batch-size 1]
+    (doseq [produce [(fn [^Collection pipe] (.add pipe :second))
+                     pipe/finish]]
+      (let [deadline (timeout/to-deadline 500)
+            pipe     (pipe/tuple-pipe deadline)
+            _        (.add ^Collection pipe :first)
+            producer (future
+                       (try
+                         (produce pipe)
+                         (catch clojure.lang.ExceptionInfo e
+                           (ex-data e))))]
+        (try
+          (is (= {:type :query/timeout :deadline deadline}
+                 (deref producer 2500 ::blocked)))
+          (finally
+            (future-cancel producer)))))))

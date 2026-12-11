@@ -22,4 +22,10 @@ for stream in normal skew; do
     :dir "\"$root/datalevin\"" :sqlite "\"$root/reference.sqlite\"" \
     :queries :all ':dump?' true :timeout-ms 120000 || status=1
 done
+if [[ $status == 0 && -n ${2:-} ]]; then
+  for stream in normal skew; do
+    python3 ../../script/release-perf.py "$2" jcch "$root/datalevin" \
+      "$root/$stream" || status=1
+  done
+fi
 exit "$status"
