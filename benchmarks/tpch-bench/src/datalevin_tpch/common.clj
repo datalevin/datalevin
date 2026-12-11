@@ -9,7 +9,7 @@
    [datalevin.core :as d]
    [datalevin-tpch.jcch :as jcch])
   (:import
-   [java.io File]))
+   [java.io File Writer]))
 
 ;; ---------------------------------------------------------------------------
 ;; Paths
@@ -44,6 +44,21 @@
 
 (defn timing-file [{:keys [workload]} engine]
   (str (when (= workload :jcch) "jcch_") engine "_pass.csv"))
+
+(defn benchmark-timeout-ms
+  "Shared per-query deadline for benchmark passes. :timeout is in seconds."
+  ^long [{:keys [timeout] :or {timeout 120}}]
+  (when-not (and (pos-int? timeout)
+                 (<= timeout (quot Integer/MAX_VALUE 1000)))
+    (throw (ex-info "Expected a positive :timeout in seconds"
+                    {:timeout timeout})))
+  (* 1000 (long timeout)))
+
+(defn write-timing-row!
+  "Keep completed timing rows visible while later queries run."
+  [^Writer writer row]
+  (d/write-csv writer [row])
+  (.flush writer))
 
 (defn tbl-dir ^File [] (io/file (data-dir) "tbl"))
 

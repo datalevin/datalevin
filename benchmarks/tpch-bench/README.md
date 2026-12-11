@@ -131,6 +131,10 @@ Pass `0.01` for a quick smoke run. The release check uses scale factor 1.
 - Use the same data, query order, machine, and database settings. Run without
   competing builds, tests, or benchmarks.
 - Loading, indexing, verification, and warmup are excluded from reported times.
+- All three timing runners accept `:timeout` in seconds and default to 120.
+  They record `timeout` in the CSV and continue with the next query.
+  Completed rows are flushed during the pass. PostgreSQL uses a session
+  statement timeout and Datalevin uses its cooperative query deadline.
 - Datalevin disables query-result caching. Each process starts with fresh plan
   caches; normal plan caching remains enabled within the pass.
 - Datalevin and SQLite timings include consuming results. PostgreSQL reports

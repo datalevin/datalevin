@@ -7,12 +7,11 @@
   (:require
    [clojure.java.io :as io]
    [clojure.string :as s]
-   [datalevin.core :as d]
    [datalevin-tpch.common :as c]
    [datalevin-bench.host :as host])
   (:import
    [java.io File PipedReader PipedWriter]
-   [java.sql Connection DriverManager]
+   [java.sql Connection DriverManager SQLException]
    [org.postgresql PGConnection]
    [org.postgresql.copy CopyManager]))
 
@@ -110,6 +109,23 @@
     (sequential? queries) (map long queries)
     :else (throw (ex-info "Unsupported :queries value" {:queries queries}))))
 
+(defn- run-one [^Connection conn sql]
+  (try
+    (with-open [stmt (.createStatement conn)
+                rs   (.executeQuery stmt sql)]
+      (when-not (.next rs)
+        (throw (ex-info "EXPLAIN returned no plan" {})))
+      (let [json      (.getString rs 1)
+            plan-time (second (re-find #"\"Planning Time\": ([0-9.]+)" json))
+            exec-time (second (re-find #"\"Execution Time\": ([0-9.]+)" json))]
+        (println (str plan-time " + " exec-time " ms"))
+        [plan-time exec-time]))
+    (catch Exception e
+      (if (and (instance? SQLException e)
+               (= "57014" (.getSQLState ^SQLException e)))
+        (do (println "TIMEOUT") ["timeout" ""])
+        (do (println "ERROR:" (.getMessage e)) ["error" ""])))))
+
 (defn bench
   "Run the selected PostgreSQL workload using EXPLAIN (ANALYZE, FORMAT JSON).
 
@@ -120,37 +136,25 @@
     :user     PostgreSQL user
     :pass     PostgreSQL password
     :queries  vector of query numbers, or :all
+    :timeout  per-query timeout in seconds (default 120)
     :out      CSV output path (default \"jcch_postgres_pass.csv\" for JCC-H)"
   [{:keys [out queries] :as opts}]
-  (let [config (c/workload opts)
-        out    (or out (c/timing-file config "postgres"))
-        c-opts (conn-opts opts config)]
+  (let [config     (c/workload opts)
+        out        (or out (c/timing-file config "postgres"))
+        c-opts     (conn-opts opts config)
+        timeout-ms (c/benchmark-timeout-ms opts)]
     (host/with-paused-media
       (with-open [conn (get-connection c-opts)
                   w    (io/writer (c/project-file out))]
-      (d/write-csv w [["Query" "Planning (ms)" "Execution (ms)"]])
-      (doseq [n (query-numbers queries)]
-        (let [sql  (str "EXPLAIN (ANALYZE, FORMAT JSON) "
-                        (s/replace (s/trim (c/query-sql config :postgres n))
-                                   #";\s*$" ""))
-              stmt (.createStatement conn)]
-          (print (format "  q%-2d ... " n)) (flush)
-          (try
-            (let [rs (.executeQuery stmt sql)]
-              (when (.next rs)
-                (let [json      (.getString rs 1)
-                      plan-time (second (re-find #"\"Planning Time\": ([0-9.]+)"
-                                                 json))
-                      exec-time
-                      (second (re-find #"\"Execution Time\": ([0-9.]+)" json))]
-                  (println (str plan-time " + " exec-time " ms"))
-                  (d/write-csv w [[n plan-time exec-time]])))
-              (.close rs))
-            (catch Exception e
-              (println "ERROR:" (.getMessage e))
-              (d/write-csv w [[n "error" ""]]))
-            (finally
-              (.close stmt)))))))
+        (with-open [stmt (.createStatement conn)]
+          (.execute stmt (str "SET statement_timeout = " timeout-ms)))
+        (c/write-timing-row! w ["Query" "Planning (ms)" "Execution (ms)"])
+        (doseq [n (query-numbers queries)]
+          (let [sql (str "EXPLAIN (ANALYZE, FORMAT JSON) "
+                         (s/replace (s/trim (c/query-sql config :postgres n))
+                                    #";\s*$" ""))]
+            (print (format "  q%-2d ... " n)) (flush)
+            (c/write-timing-row! w (into [n] (run-one conn sql)))))))
     (println "Results written to" out))
   (shutdown-agents)
   (System/exit 0))

@@ -6,6 +6,7 @@
    [datalevin.query :as query]
    [datalevin.query.cache :as cache]
    [datalevin.query.plan :as plan]
+   [datalevin.timeout :as timeout]
    [datalevin.util :as u]
    [datalevin-bench.host :as host]
    [datalevin-tpch.common :as c]
@@ -251,36 +252,49 @@
     :dir      database directory (default \"db-jcch\" for JCC-H)
     :queries  vector of query numbers, or :all (default :all)
     :out      CSV output path (default \"jcch_datalevin_pass.csv\" for JCC-H)
+    :timeout  per-query timeout in seconds (default 120)
     :explain? report preparation and remaining wall time (default true)"
   [{:keys [dir queries out explain?]
     :or   {explain? true} :as opts}]
-  (let [config (c/workload opts)
-        forms  (q/workload-queries config)
-        ids    (selected-ids queries)
-        out    (or out (c/timing-file config "datalevin"))
-        db-dir (c/project-file (or dir (c/datalevin-dir config)))
-        _      (when-not (.isFile (io/file db-dir "data.mdb"))
-                 (throw
-                   (ex-info "Benchmark database missing. Run :datalevin-db."
-                            {:dir (.getPath db-dir)
-                             :workload (:workload config)})))
-        conn   (d/get-conn (.getPath db-dir))]
+  (let [config     (c/workload opts)
+        forms      (q/workload-queries config)
+        ids        (selected-ids queries)
+        out        (or out (c/timing-file config "datalevin"))
+        timeout-ms (c/benchmark-timeout-ms opts)
+        db-dir     (c/project-file (or dir (c/datalevin-dir config)))
+        _          (when-not (.isFile (io/file db-dir "data.mdb"))
+                     (throw (ex-info
+                              "Benchmark database missing. Run :datalevin-db."
+                              {:dir (.getPath db-dir)
+                               :workload (:workload config)})))
+        conn       (d/get-conn (.getPath db-dir))]
     (try
       (require-reference-schema! conn)
       (host/with-paused-media
         (with-open [w (io/writer (c/project-file out))]
-          (d/write-csv w [["Query" "Rows" "Prepare (ms)" "Execution (ms)"
-                           "Wall (ms)"]])
+          (c/write-timing-row!
+            w ["Query" "Rows" "Prepare (ms)" "Execution (ms)" "Wall (ms)"])
           (doseq [n ids]
             (print (format "  q%-2d ... " n)) (flush)
-            (let [{:keys [rows prepare-ms exec-ms wall-ms]}
-                  (run-one (d/db conn) n explain?
-                           (or (get forms n) (q/datalog n)))]
-              (println (format "%,.1f ms" (double wall-ms)))
-              (d/write-csv w [[n rows
-                               (or prepare-ms "")
-                               (or exec-ms "")
-                               (format "%.3f" (double wall-ms))]])))))
+            (let [result
+                  (try
+                    (binding [timeout/*deadline*
+                              (timeout/effective-deadline timeout-ms)]
+                      (let [result (run-one (d/db conn) n explain?
+                                            (or (get forms n) (q/datalog n)))]
+                        (timeout/assert-time-left)
+                        result))
+                    (catch Exception e
+                      (when-not (some #(= :query/timeout (:type (ex-data %)))
+                                      (take-while some? (iterate ex-cause e)))
+                        (throw e))))]
+              (if-let [{:keys [rows prepare-ms exec-ms wall-ms]} result]
+                (do (println (format "%,.1f ms" (double wall-ms)))
+                    (c/write-timing-row!
+                      w [n rows (or prepare-ms "") (or exec-ms "")
+                         (format "%.3f" (double wall-ms))]))
+                (do (println "TIMEOUT")
+                    (c/write-timing-row! w [n "timeout" "" "" ""])))))))
       (finally
         (d/close conn)))
     (println "Results written to" out))

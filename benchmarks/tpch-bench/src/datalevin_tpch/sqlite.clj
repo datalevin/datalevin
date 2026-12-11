@@ -7,7 +7,6 @@
   (:require
    [clojure.java.io :as io]
    [clojure.string :as s]
-   [datalevin.core :as d]
    [datalevin-tpch.common :as c]
    [datalevin-bench.host :as host])
   (:import
@@ -114,11 +113,11 @@
     :queries  vector of query numbers, or :all
     :out      CSV output path (default \"jcch_sqlite_pass.csv\" for JCC-H)
     :timeout  per-query timeout in seconds (default 120)"
-  [{:keys [path queries out timeout]
-    :or   {timeout 120} :as opts}]
-  (let [config (c/workload opts)
-        out    (or out (c/timing-file config "sqlite"))
-        f      (c/project-file (or path (c/sqlite-name config)))]
+  [{:keys [path queries out] :as opts}]
+  (let [config     (c/workload opts)
+        out        (or out (c/timing-file config "sqlite"))
+        timeout-ms (c/benchmark-timeout-ms opts)
+        f          (c/project-file (or path (c/sqlite-name config)))]
     (when-not (.isFile f)
       (throw (ex-info "Benchmark database missing. Run :sqlite-db."
                       {:path (.getPath f) :workload (:workload config)})))
@@ -134,7 +133,7 @@
         (.execute stmt "PRAGMA case_sensitive_like=ON"))
       (let [pool (Executors/newSingleThreadExecutor)]
         (try
-          (d/write-csv w [["Query" "Rows" "Wall (ms)"]])
+          (c/write-timing-row! w ["Query" "Rows" "Wall (ms)"])
           (doseq [n (query-numbers queries)]
             (let [sql  (c/query-sql config :sqlite n)
                   stmt (.createStatement conn)
@@ -149,20 +148,22 @@
                                     [rows (/ (- (System/nanoTime) t0)
                                              1.0e6)])))]
               (print (format "  q%-2d ... " n)) (flush)
-              (try
-                (let [[rows ms] (.get fut timeout TimeUnit/SECONDS)]
-                  (println (format "%,.1f ms (%d rows)" (double ms) rows))
-                  (d/write-csv w [[n rows (format "%.3f" (double ms))]]))
-                (catch TimeoutException _
-                  (.cancel fut true)
-                  (try (.cancel stmt) (catch Exception _))
-                  (println "TIMEOUT")
-                  (d/write-csv w [[n "timeout" ""]]))
-                (catch Exception e
-                  (println "ERROR:" (.getMessage e))
-                  (d/write-csv w [[n "error" ""]]))
-                (finally
-                  (.close stmt)))))
+              (let [row
+                    (try
+                      (let [[rows ms] (.get fut timeout-ms
+                                            TimeUnit/MILLISECONDS)]
+                        (println (format "%,.1f ms (%d rows)" (double ms) rows))
+                        [n rows (format "%.3f" (double ms))])
+                      (catch TimeoutException _
+                        (.cancel fut true)
+                        (try (.cancel stmt) (catch Exception _))
+                        (println "TIMEOUT")
+                        [n "timeout" ""])
+                      (catch Exception e
+                        (println "ERROR:" (.getMessage e))
+                        [n "error" ""])
+                      (finally (.close stmt)))]
+                (c/write-timing-row! w row))))
           (finally
             (.shutdown pool))))))
     (println "Results written to" out))
