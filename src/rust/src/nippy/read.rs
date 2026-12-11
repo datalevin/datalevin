@@ -71,6 +71,13 @@ pub struct Decoder<'a> {
     limits: Limits,
     nodes_remaining: usize,
     bytes_remaining: usize,
+    /// Physical (first-materialization) cost counters, in the same units
+    /// as `charge`. Cache-definition re-charges are suppressed here so an
+    /// outer definition snapshots true physical size instead of
+    /// compounding inner copies exponentially with nesting depth.
+    physical_nodes: usize,
+    physical_bytes: usize,
+    suppress_physical: usize,
     cache: Vec<Option<Cached>>,
     dictionary: Option<&'a SharedDictionary>,
     dict_count: usize,
@@ -79,16 +86,20 @@ pub struct Decoder<'a> {
 }
 
 impl<'a> Decoder<'a> {
-    pub fn new(input: &'a [u8], limits: Limits) -> Result<Self> {
+    pub fn new(input: &'a [u8], mut limits: Limits) -> Result<Self> {
         if input.len() > limits.max_bytes {
             return Err(Error::new(ErrorKind::LimitExceeded, 0));
         }
+        limits.max_depth = limits.max_depth.min(MAX_DEPTH_CEILING);
         Ok(Self {
             input,
             pos: 0,
             limits,
             nodes_remaining: limits.max_values,
             bytes_remaining: limits.max_allocation_bytes,
+            physical_nodes: 0,
+            physical_bytes: 0,
+            suppress_physical: 0,
             cache: Vec::new(),
             dictionary: None,
             dict_count: 0,
@@ -124,6 +135,10 @@ impl<'a> Decoder<'a> {
             .bytes_remaining
             .checked_sub(bytes)
             .ok_or_else(|| self.err(ErrorKind::LimitExceeded))?;
+        if self.suppress_physical == 0 {
+            self.physical_nodes = self.physical_nodes.saturating_add(nodes);
+            self.physical_bytes = self.physical_bytes.saturating_add(bytes);
+        }
         Ok(())
     }
     fn take(&mut self, n: usize) -> Result<&'a [u8]> {
@@ -308,20 +323,35 @@ impl<'a> Decoder<'a> {
         if index != self.cache.len() || index > 32767 {
             return Err(self.err(ErrorKind::InvalidCache));
         }
+        // Charge the cache slot's own metadata (Option<Cached> storage)
+        // and grow exactly by one, so retained capacity never exceeds
+        // charged entries. Definition charges below are unchanged.
+        self.charge(0, std::mem::size_of::<Option<Cached>>())?;
+        self.cache.reserve_exact(1);
         self.cache.push(None); // Reserve before nested definitions; cycles fail.
-        let (nodes, bytes, previous_height) =
-            (self.nodes_remaining, self.bytes_remaining, self.height);
+        let (physical_nodes, physical_bytes, previous_height) =
+            (self.physical_nodes, self.physical_bytes, self.height);
         self.height = depth;
         let value = self.value(depth)?;
         let height = self.height - depth;
         self.height = self.height.max(previous_height);
-        let (nodes, bytes) = (nodes - self.nodes_remaining, bytes - self.bytes_remaining);
-        self.charge(nodes, bytes)?;
-        // The definition diff above is charged for the value returned to
-        // the caller. Later hits clone any Keywords inside the cached
-        // value, and those clones only bump shared Arcs. Remove every
-        // keyword payload charged during definition from the stored hit
-        // cost; non-keyword payloads still own cloned storage.
+        // Physical cost of this definition (first materialization only;
+        // nested cache copies inside were suppressed during their own
+        // re-charges, so this diff is one physical copy of the value).
+        let (nodes, bytes) = (
+            self.physical_nodes - physical_nodes,
+            self.physical_bytes - physical_bytes,
+        );
+        // Charge the budget for the retained cache copy, without letting
+        // that charge inflate any enclosing definition's physical diff.
+        self.suppress_physical += 1;
+        let charged = self.charge(nodes, bytes);
+        self.suppress_physical -= 1;
+        charged?;
+        // Later hits clone any Keywords inside the cached value, and
+        // those clones only bump shared Arcs. Remove every keyword
+        // payload from the stored hit cost; non-keyword payloads still
+        // own cloned storage.
         let clone_bytes = bytes.saturating_sub(keyword_payload_bytes(&value));
         self.cache[index] = Some(Cached {
             value: value.clone(),
@@ -374,7 +404,7 @@ impl<'a> Decoder<'a> {
                         return Err(self.err(ErrorKind::LimitExceeded));
                     }
                     self.charge(0, count as usize * 4)?;
-                    words = integers::decompress(&words).map_err(|kind| self.err(kind))?;
+                    words = integers::decompress(&words, self.limits.max_collection_len).map_err(|kind| self.err(kind))?;
                 }
                 Value::GrowingIntArray(words)
             }
@@ -651,6 +681,16 @@ impl<'a> Decoder<'a> {
             108 | 109 | 116 | 117 => {
                 let n = self.count(4)?;
                 let v = self.values(n, d)?;
+                // The converted primitive buffer coexists with `v` during
+                // conversion; charge its size so the transient peak is
+                // inside the allocation budget.
+                let elem = match tag {
+                    108 | 119 => 8,
+                    109 | 118 => 4,
+                    116 => 8,
+                    _ => 4,
+                };
+                self.charge(0, n.saturating_mul(elem))?;
                 macro_rules! array {
                     ($variant:ident, $pattern:pat => $expr:expr) => {{
                         let mut result = Vec::with_capacity(n);

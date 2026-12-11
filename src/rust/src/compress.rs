@@ -24,11 +24,67 @@ pub enum Error {
 /// created per call (setup is cheap, and this bounds cache memory for
 /// one-shot test dictionaries).
 const CACHE_MIN_DICTIONARY_BYTES: usize = 1024;
+/// Dictionaries larger than this are never retained process-wide; they
+/// are built per call instead of pinning unbounded bytes.
+const CACHE_MAX_DICTIONARY_BYTES: usize = 16 * 1024 * 1024;
 const CACHE_MAX_ENTRIES: usize = 8;
+const CACHE_MAX_TOTAL_BYTES: usize = 64 * 1024 * 1024;
+const CONTEXT_POOL_MAX: usize = 8;
 
 struct CachedContexts {
     compress: CDict<'static>,
     decompress: DDict<'static>,
+    compress_contexts: Mutex<Vec<CCtx<'static>>>,
+    decompress_contexts: Mutex<Vec<DCtx<'static>>>,
+}
+
+impl CachedContexts {
+    fn new(dictionary: &[u8]) -> Option<Self> {
+        Some(Self {
+            compress: CDict::try_create(dictionary, 3)?,
+            decompress: DDict::try_create(dictionary)?,
+            compress_contexts: Mutex::new(Vec::new()),
+            decompress_contexts: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn compress_with(&self, input: &[u8], output: &mut [u8]) -> Result<usize, Error> {
+        let mut context = self
+            .compress_contexts
+            .lock()
+            .ok()
+            .and_then(|mut pool| pool.pop())
+            .map(Ok)
+            .unwrap_or_else(|| CCtx::try_create().ok_or(Error::Setup))?;
+        let result = context
+            .compress_using_cdict(output, input, &self.compress)
+            .map_err(Error::Codec);
+        if let Ok(mut pool) = self.compress_contexts.lock() {
+            if pool.len() < CONTEXT_POOL_MAX {
+                pool.push(context);
+            }
+        }
+        result
+    }
+
+    fn decompress_with(&self, input: &[u8], output: &mut [u8]) -> Result<usize, Error> {
+        let mut context = self
+            .decompress_contexts
+            .lock()
+            .ok()
+            .and_then(|mut pool| pool.pop())
+            .map(Ok)
+            .unwrap_or_else(|| DCtx::try_create().ok_or(Error::Setup))?;
+        let result = context
+            .decompress_using_ddict(output, input, &self.decompress)
+            .map_err(Error::Codec);
+        if let Ok(mut pool) = self.decompress_contexts.lock() {
+            if pool.len() < CONTEXT_POOL_MAX {
+                pool.push(context);
+            }
+        }
+        result
+    }
 }
 
 fn cache() -> &'static Mutex<Vec<(Vec<u8>, Arc<CachedContexts>)>> {
@@ -37,21 +93,41 @@ fn cache() -> &'static Mutex<Vec<(Vec<u8>, Arc<CachedContexts>)>> {
 }
 
 fn cached_contexts(dictionary: &[u8]) -> Option<Arc<CachedContexts>> {
-    if dictionary.len() < CACHE_MIN_DICTIONARY_BYTES {
+    if dictionary.len() < CACHE_MIN_DICTIONARY_BYTES
+        || dictionary.len() > CACHE_MAX_DICTIONARY_BYTES
+    {
         return None;
     }
-    let mut entries = cache().lock().ok()?;
-    if let Some((_, contexts)) = entries.iter().find(|(bytes, _)| bytes == dictionary) {
-        return Some(contexts.clone());
+    // Fast path under the lock: snapshot the matching Arc, compare after
+    // releasing so the memcmp does not block other threads.
+    let candidate = {
+        let entries = cache().lock().ok()?;
+        entries
+            .iter()
+            .find(|(bytes, _)| bytes.len() == dictionary.len())
+            .map(|(bytes, contexts)| (bytes.clone(), contexts.clone()))
+    };
+    if let Some((bytes, contexts)) = candidate {
+        if bytes == dictionary {
+            return Some(contexts);
+        }
     }
-    let contexts = Arc::new(CachedContexts {
-        compress: CDict::try_create(dictionary, 3)?,
-        decompress: DDict::try_create(dictionary)?,
-    });
-    if entries.len() >= CACHE_MAX_ENTRIES {
+    // Build outside the lock, then insert if still absent and within caps.
+    let contexts = Arc::new(CachedContexts::new(dictionary)?);
+    let mut entries = cache().lock().ok()?;
+    if let Some((_, existing)) = entries.iter().find(|(bytes, _)| bytes == dictionary) {
+        return Some(existing.clone());
+    }
+    let total: usize = entries.iter().map(|(bytes, _)| bytes.len()).sum();
+    while !entries.is_empty()
+        && (entries.len() >= CACHE_MAX_ENTRIES
+            || total + dictionary.len() > CACHE_MAX_TOTAL_BYTES)
+    {
         entries.remove(0);
     }
-    entries.push((dictionary.to_vec(), contexts.clone()));
+    if total + dictionary.len() <= CACHE_MAX_TOTAL_BYTES {
+        entries.push((dictionary.to_vec(), contexts.clone()));
+    }
     Some(contexts)
 }
 
@@ -64,8 +140,6 @@ pub fn valid_dictionary(dictionary: &[u8]) -> bool {
 /// once; contexts are pooled so `&self` methods can run concurrently.
 pub struct Compressor {
     contexts: CachedContexts,
-    compress_contexts: Mutex<Vec<CCtx<'static>>>,
-    decompress_contexts: Mutex<Vec<DCtx<'static>>>,
 }
 
 impl Compressor {
@@ -73,67 +147,18 @@ impl Compressor {
     /// dictionary is invalid.
     pub fn new(dictionary: &[u8]) -> Result<Self, Error> {
         Ok(Self {
-            contexts: CachedContexts {
-                compress: CDict::try_create(dictionary, 3).ok_or(Error::Setup)?,
-                decompress: DDict::try_create(dictionary).ok_or(Error::Setup)?,
-            },
-            compress_contexts: Mutex::new(Vec::new()),
-            decompress_contexts: Mutex::new(Vec::new()),
+            contexts: CachedContexts::new(dictionary).ok_or(Error::Setup)?,
         })
-    }
-
-    fn take_compress_context(&self) -> Result<CCtx<'static>, Error> {
-        self.compress_contexts
-            .lock()
-            .ok()
-            .and_then(|mut pool| pool.pop())
-            .map(Ok)
-            .unwrap_or_else(|| CCtx::try_create().ok_or(Error::Setup))
-    }
-
-    fn return_compress_context(&self, context: CCtx<'static>) {
-        if let Ok(mut pool) = self.compress_contexts.lock() {
-            if pool.len() < 8 {
-                pool.push(context);
-            }
-        }
-    }
-
-    fn take_decompress_context(&self) -> Result<DCtx<'static>, Error> {
-        self.decompress_contexts
-            .lock()
-            .ok()
-            .and_then(|mut pool| pool.pop())
-            .map(Ok)
-            .unwrap_or_else(|| DCtx::try_create().ok_or(Error::Setup))
-    }
-
-    fn return_decompress_context(&self, context: DCtx<'static>) {
-        if let Ok(mut pool) = self.decompress_contexts.lock() {
-            if pool.len() < 8 {
-                pool.push(context);
-            }
-        }
     }
 
     /// Compress into caller-provided storage, retaining writes even on
     /// codec errors.
     pub fn compress(&self, input: &[u8], output: &mut [u8]) -> Result<usize, Error> {
-        let mut context = self.take_compress_context()?;
-        let result = context
-            .compress_using_cdict(output, input, &self.contexts.compress)
-            .map_err(Error::Codec);
-        self.return_compress_context(context);
-        result
+        self.contexts.compress_with(input, output)
     }
 
     pub fn decompress(&self, input: &[u8], output: &mut [u8]) -> Result<usize, Error> {
-        let mut context = self.take_decompress_context()?;
-        let result = context
-            .decompress_using_ddict(output, input, &self.contexts.decompress)
-            .map_err(Error::Codec);
-        self.return_decompress_context(context);
-        result
+        self.contexts.decompress_with(input, output)
     }
 }
 
@@ -142,12 +167,7 @@ impl Compressor {
 /// at least [`CACHE_MIN_DICTIONARY_BYTES`] bytes.
 pub fn compress(dictionary: &[u8], input: &[u8], output: &mut [u8]) -> Result<usize, Error> {
     match cached_contexts(dictionary) {
-        Some(contexts) => {
-            let mut context = CCtx::try_create().ok_or(Error::Setup)?;
-            context
-                .compress_using_cdict(output, input, &contexts.compress)
-                .map_err(Error::Codec)
-        }
+        Some(contexts) => contexts.compress_with(input, output),
         None => {
             let dictionary = CDict::try_create(dictionary, 3).ok_or(Error::Setup)?;
             let mut context = CCtx::try_create().ok_or(Error::Setup)?;
@@ -160,12 +180,7 @@ pub fn compress(dictionary: &[u8], input: &[u8], output: &mut [u8]) -> Result<us
 
 pub fn decompress(dictionary: &[u8], input: &[u8], output: &mut [u8]) -> Result<usize, Error> {
     match cached_contexts(dictionary) {
-        Some(contexts) => {
-            let mut context = DCtx::try_create().ok_or(Error::Setup)?;
-            context
-                .decompress_using_ddict(output, input, &contexts.decompress)
-                .map_err(Error::Codec)
-        }
+        Some(contexts) => contexts.decompress_with(input, output),
         None => {
             let dictionary = DDict::try_create(dictionary).ok_or(Error::Setup)?;
             let mut context = DCtx::try_create().ok_or(Error::Setup)?;

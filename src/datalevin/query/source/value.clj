@@ -3,11 +3,12 @@
   (:require [datalevin.inline :as inl])
   (:import
    [clojure.lang APersistentVector$SubVector BigInt Ratio RT Sorted]
-   [datalevin.utl QueryKey]
+   [datalevin.utl QueryKey QueryKey$KeySet]
    [java.math BigDecimal BigInteger]
    [java.time Duration Instant LocalDate LocalDateTime LocalTime
     OffsetTime Period]
-   [java.util Date UUID]))
+   [java.util Date UUID]
+   [org.eclipse.collections.impl.set.mutable.primitive LongHashSet]))
 
 (def scalar-types
   #{:boolean :long :bigint :double :float :bigdec :string :keyword :symbol
@@ -518,9 +519,16 @@
                   (vector? bindings)
                   (seq bindings))
      (fail! :query-source/invalid :batch))
-   (let [bytes (add-charges (charge-part 64 observe!)
-                            (value-charge requires observe!)
-                            (value-charge bindings observe!))]
+   (let [bytes  (add-charges (charge-part 64 observe!)
+                             (value-charge requires observe!)
+                             (value-charge bindings observe!))
+         ;; Batches are already capped before execution. Small batches check
+         ;; uniqueness pairwise without a secondary index. Larger ones, which
+         ;; one statement can carry, would make that quadratic: index them
+         ;; instead, in transient sets smaller than the batch charged above.
+         index? (< 256 (count bindings))
+         ids    (when index? (LongHashSet.))
+         seen   (when index? (QueryKey$KeySet.))]
      (dotimes [i (count bindings)]
        (when observe! (observe! 0))
        (let [{:keys [binding-id values] :as binding} (nth bindings i)]
@@ -537,14 +545,16 @@
            (when-not (if (nil? x) (:nullable? column)
                        (matches-type*? (:type column) x true nil))
              (fail! :query-source/invalid :batch)))
-         ;; Batches are already capped before execution. Pairwise validation
-         ;; avoids allocating an uncharged secondary dedup index while sizing.
-         (dotimes [j i]
-           (when observe! (observe! 0))
-           (let [previous (nth bindings j)]
-             (when (or (= binding-id (:binding-id previous))
-                       (QueryKey/equals values (:values previous)))
-               (fail! :query-source/invalid :batch))))))
+         (if index?
+           (when-not (and (.add ^LongHashSet ids (long binding-id))
+                          (.add ^QueryKey$KeySet seen values))
+             (fail! :query-source/invalid :batch))
+           (dotimes [j i]
+             (when observe! (observe! 0))
+             (let [previous (nth bindings j)]
+               (when (or (= binding-id (:binding-id previous))
+                         (QueryKey/equals values (:values previous)))
+                 (fail! :query-source/invalid :batch)))))))
      bytes)))
 
 (defn ^:no-doc owned-bindings-header-charge

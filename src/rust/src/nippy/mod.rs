@@ -224,6 +224,10 @@ impl Value {
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
     pub max_bytes: usize,
+    /// Recursion depth bound. Extremely large values are clamped by the
+    /// decoder/encoder constructors: decode/encode recurse per level, so
+    /// an unbounded caller-supplied depth would overflow the stack
+    /// instead of failing with `LimitExceeded`.
     pub max_depth: usize,
     pub max_collection_len: usize,
     /// Total materialized nodes, including copies of cached values.
@@ -231,6 +235,9 @@ pub struct Limits {
     /// Budget for owned value storage and cache copies, separate from input size.
     pub max_allocation_bytes: usize,
 }
+
+/// Hard ceiling applied to caller-supplied `max_depth` (see `Limits`).
+pub(crate) const MAX_DEPTH_CEILING: usize = 1024;
 
 impl Default for Limits {
     fn default() -> Self {

@@ -101,10 +101,10 @@ fn mode(options: &Value, option: &str, supported: &str) -> Result<Value, Error> 
 
 fn valid_descriptor(descriptor: &Value, supported: &str) -> bool {
     let method = get(descriptor, "method");
-    if method == kw("none") {
+    if bare(&method) == &kw("none") {
         return true;
     }
-    method == kw(supported)
+    bare(&method) == &kw(supported)
         && matches!(bare(&get(descriptor, "sha256")), Value::Text(hash)
         if hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)))
 }
@@ -125,7 +125,7 @@ fn load_dictionary(
     stream: &str,
     descriptor: Value,
 ) -> Result<(Value, Option<Vec<u8>>), Error> {
-    if get(&descriptor, "method") == kw("none") {
+    if bare(&get(&descriptor, "method")) == &kw("none") {
         return Ok((descriptor, None));
     }
     let file = dir.join(if stream == "key" {
@@ -146,7 +146,7 @@ fn load_dictionary(
     let bytes = fs::read(file).map_err(Error::Io)?;
     let actual = Value::Text(format!("{:x}", Sha256::digest(&bytes)));
     let expected = get(&descriptor, "sha256");
-    if truthy(&expected) && expected != actual {
+    if truthy(&expected) && bare(&expected) != &actual {
         return Err(error(
             "compression/dictionary-mismatch",
             "Compression dictionary checksum does not match the stored generation",
@@ -190,7 +190,7 @@ pub fn open(
         }
     }
     let manifest = if truthy(&stored) {
-        if !matches!(bare(&get(&stored, "generation")), Value::Text(generation) if !generation.is_empty())
+        if !matches!(bare(&get(&stored, "generation")), Value::Text(stored_generation) if !stored_generation.is_empty())
             || !valid_descriptor(&get(&stored, "key"), "hu")
             || !valid_descriptor(&get(&stored, "value"), "zstd")
         {
@@ -205,7 +205,7 @@ pub fn open(
             ("val-compress", "value", val_mode.clone()),
         ] {
             let method = get(&get(&stored, stream), "method");
-            if contains(options, option) && requested != method {
+            if contains(options, option) && bare(&requested) != bare(&method) {
                 return Err(error(
                     "compression/mode-conflict",
                     "Compression option conflicts with the stored generation; rebuild required",
@@ -219,13 +219,20 @@ pub fn open(
         }
         stored
     } else {
+        if generation.is_empty() {
+            return Err(error(
+                "compression/invalid-manifest",
+                "Invalid or unsupported compression manifest",
+                vec![],
+            ));
+        }
         map(vec![
             ("generation", Value::Text(generation)),
             ("key", map(vec![("method", key_mode)])),
             ("value", map(vec![("method", val_mode)])),
         ])
     };
-    if get(&get(&manifest, "value"), "method") == kw("zstd") {
+    if bare(&get(&get(&manifest, "value"), "method")) == &kw("zstd") {
         for (dbi, options) in entries(&get(loaded_info, "dbis")) {
             let flags = get(options, "flags");
             if has_flag(&flags, "dupsort") && !has_flag(&flags, "dupfixed") {

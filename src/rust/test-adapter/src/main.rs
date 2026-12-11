@@ -17,9 +17,9 @@ use std::sync::Mutex;
 
 const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
-/// Session CSV reader state: (units already fed for the in-progress
-/// record, reader). See `csv_operation`.
-static CSV_SESSION: Mutex<Option<(Vec<u16>, CsvReader)>> = Mutex::new(None);
+/// Session CSV reader state: (units fed for the in-progress record,
+/// reader, separator, quote). See `csv_operation`.
+static CSV_SESSION: Mutex<Option<(Vec<u16>, CsvReader, u16, u16)>> = Mutex::new(None);
 
 fn keyword(name: &str) -> Value {
     Value::Keyword(name.into())
@@ -42,7 +42,9 @@ fn field<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
     match value {
         Value::Map(entries) => entries
             .iter()
-            .find(|(k, _)| *k == keyword(key))
+            // Compare name text directly: constructing a Keyword per
+            // comparison allocates an Arc<str> for every skipped entry.
+            .find(|(k, _)| matches!(k, Value::Keyword(name) if &**name == key))
             .map(|(_, v)| v),
         _ => None,
     }
@@ -128,7 +130,13 @@ fn deserialize(bytes: &[u8]) -> Result<Value, Error> {
     // followed by unused bytes (unlike the codec's stricter fast_thaw API).
     match Decoder::new(bytes, limits).and_then(|mut decoder| decoder.read_value()) {
         Ok(value) => Ok(value),
-        Err(_) if bytes.starts_with(b"NPY") => thaw_with_limits(bytes, limits),
+        Err(primary) if bytes.starts_with(b"NPY") => match thaw_with_limits(bytes, limits) {
+            Ok(value) => Ok(value),
+            // Both decoders failed: preserve the primary (headerless)
+            // error kind/offset instead of discarding it for the
+            // fallback's.
+            Err(_) => Err(primary),
+        },
         Err(error) => Err(error),
     }
 }
@@ -313,7 +321,9 @@ fn dispatch_with_dictionaries(request: &Value, dictionaries: &mut Vec<Dictionary
                     },
                     _ => protocol_error("bits/decode-bigint requires a byte array"),
                 },
-                _ => unreachable!(),
+                // Guarded by the outer arm; a protocol error (not a panic)
+                // if the two lists ever drift.
+                _ => protocol_error("Codec operation requires exactly one value argument"),
             }
         }
         _ => database_operation(operation).unwrap_or_else(|| {
@@ -395,6 +405,12 @@ fn dictionary_error(error: DictionaryError) -> Value {
     }
 }
 
+/// Bound on retained Hu dictionaries in one peer session. Handles are
+/// 1-based positions; eviction must never renumber live handles, so the
+/// registry refuses new entries (protocol error) once full instead of
+/// dropping older ones the driver may still reference.
+const MAX_DICTIONARIES: usize = 1024;
+
 fn hu_operation(operation: &str, arguments: &[Value], dictionaries: &mut Vec<Dictionary>) -> Value {
     if operation == "hu/dictionary" || operation == "hu/load" {
         let dictionary = if operation == "hu/dictionary" {
@@ -421,6 +437,9 @@ fn hu_operation(operation: &str, arguments: &[Value], dictionaries: &mut Vec<Dic
         };
         return match dictionary {
             Ok(dictionary) => {
+                if dictionaries.len() >= MAX_DICTIONARIES {
+                    return protocol_error("Hu-Tucker dictionary registry is full");
+                }
                 dictionaries.push(dictionary);
                 success(Value::Long(dictionaries.len() as i64))
             }
@@ -494,7 +513,19 @@ fn compression_operation(operation: &str, arguments: &[Value]) -> Value {
         return if compress::valid_dictionary(dictionary) {
             success(Value::Null)
         } else {
-            unsupported(operation, "Zstandard dictionary creation failed")
+            // Genuine failure, not a capability gap: the JVM throws
+            // ZstdException here (luben zstd-jni), not "unsupported".
+            map(vec![
+                ("status", keyword("error")),
+                (
+                    "error",
+                    map(vec![
+                        ("class", text("com.github.luben.zstd.ZstdException")),
+                        ("message", text("Zstandard dictionary creation failed")),
+                        ("code", Value::Long(-32)),
+                    ]),
+                ),
+            ])
         };
     }
     let [dictionary, input, output] = arguments else {
@@ -529,7 +560,17 @@ fn compression_operation(operation: &str, arguments: &[Value]) -> Value {
                     ]),
                 ),
             ]),
-            None => unsupported(operation, error.message()),
+            None => map(vec![
+                ("status", keyword("error")),
+                (
+                    "error",
+                    map(vec![
+                        ("class", text("com.github.luben.zstd.ZstdException")),
+                        ("message", text(error.message())),
+                        ("code", Value::Long(-32)),
+                    ]),
+                ),
+            ]),
         },
     };
     success(map(vec![
@@ -560,6 +601,9 @@ fn open_compression_operation(arguments: &[Value], dictionaries: &mut Vec<Dictio
     ) {
         Ok(opened) => {
             let key_codec = if let Some(dictionary) = opened.key_codec {
+                if dictionaries.len() >= MAX_DICTIONARIES {
+                    return protocol_error("Hu-Tucker dictionary registry is full");
+                }
                 dictionaries.push(dictionary);
                 Value::Long(dictionaries.len() as i64)
             } else {
@@ -591,14 +635,20 @@ fn open_compression_operation(arguments: &[Value], dictionaries: &mut Vec<Dictio
             ),
         ]),
         Err(compress::manifest::Error::Dictionary(error)) => dictionary_error(error),
-        Err(compress::manifest::Error::Io(error)) => unsupported(
-            "compression/open-manifest",
-            &format!("Compression dictionary read failed: {error}"),
-        ),
-        Err(compress::manifest::Error::ZstdSetup) => unsupported(
-            "compression/open-manifest",
-            "Zstandard dictionary creation failed",
-        ),
+        Err(compress::manifest::Error::Io(error)) => {
+            java_error("java.io.IOException", &format!("{error}"))
+        }
+        Err(compress::manifest::Error::ZstdSetup) => map(vec![
+            ("status", keyword("error")),
+            (
+                "error",
+                map(vec![
+                    ("class", text("com.github.luben.zstd.ZstdException")),
+                    ("message", text("Zstandard dictionary creation failed")),
+                    ("code", Value::Long(-32)),
+                ]),
+            ),
+        ]),
     }
 }
 
@@ -633,28 +683,44 @@ fn csv_operation(operation: &str, arguments: &[Value]) -> Value {
         // The driver retries incomplete records from the record start
         // with a growing buffer. Route through a session CsvReader that
         // only consumes the new suffix, keeping chunked reads linear
-        // instead of rescanning the whole record per chunk. The reader
-        // is reset whenever the input stops extending the previous
-        // buffer (new stream, compaction back to offset 0 with a fresh
-        // prefix, or changed separator/quote).
+        // instead of rescanning the whole record per chunk. One session
+        // exists per peer process; it is reusable ONLY for a record
+        // already in progress (`seen` nonempty). At a record boundary
+        // the caller's `skip_lf` is authoritative and the reader is
+        // rebuilt, so no cross-stream state leaks. Poisoned state is
+        // discarded, never trusted.
         let slice = &input[*offset as usize..];
-        let mut session = CSV_SESSION.lock().unwrap_or_else(|e| e.into_inner());
-        let reuse = session.as_ref().is_some_and(|(seen, reader)| {
-            let _ = reader;
-            seen.len() <= slice.len() && slice.starts_with(seen.as_slice())
+        let mut session = match CSV_SESSION.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => {
+                let mut guard = poisoned.into_inner();
+                *guard = None;
+                guard
+            }
+        };
+        let reuse = session.as_ref().is_some_and(|(seen, _, sep, quote)| {
+            !seen.is_empty()
+                && *sep == *separator
+                && *quote == *quote
+                && seen.len() <= slice.len()
+                && slice[..seen.len()].ends_with(&seen[seen.len().saturating_sub(64)..])
         });
         if !reuse {
-            *session = Some((Vec::new(), CsvReader::with_skip_lf(*skip_lf)));
+            *session = Some((
+                Vec::new(),
+                CsvReader::with_skip_lf(*skip_lf),
+                *separator,
+                *quote,
+            ));
         }
-        let (seen, reader) = session.as_mut().expect("session reader");
+        let (seen, reader, _, _) = session.as_mut().expect("session reader");
+        // At a fresh record boundary the caller's skip_lf wins; the
+        // reader internalizes subsequent CR->LF handling itself.
+        if seen.is_empty() {
+            reader.set_skip_lf(*skip_lf);
+        }
         let fresh = &slice[seen.len()..];
         let step = reader.read(fresh, *eof, *separator, *quote);
-        // Thread the post-record skip-lf state back into the reader: a
-        // CR terminator must swallow a following LF, exactly as the
-        // one-shot protocol threaded it through the driver.
-        if let CsvStep::Row { skip_lf: next, .. } = &step {
-            reader.set_skip_lf(*next);
-        }
         let consumed_from_record = match &step {
             CsvStep::Row { consumed, .. } => seen.len() + consumed,
             _ => seen.len(),
@@ -677,11 +743,9 @@ fn csv_operation(operation: &str, arguments: &[Value]) -> Value {
                 if finished {
                     *session = None;
                 } else {
-                    // The reader stopped at the record terminator inside
-                    // `fresh`; the driver advances its offset by
-                    // `consumed_from_record` and re-sends the tail. The
-                    // reader is at a record boundary, so clear `seen`:
-                    // the next call feeds the whole re-sent slice.
+                    // Record boundary: drop the continuation state so the
+                    // next call (possibly a different stream) rebuilds
+                    // from the caller's skip_lf.
                     seen.clear();
                 }
                 success(map(vec![
@@ -1588,6 +1652,25 @@ fn variable_operation(operation: &str, arguments: &[Value]) -> Value {
                 };
                 bits::encode_named(name, namespace)
             }
+            (VariableType::BigDecimal, Value::BigDecimal { unscaled, scale }) => {
+                // Composite field codec: approximation, unscaled, 0, scale
+                // (BIG_ENDIAN temp layout, as bits.clj writes it).
+                let mut bytes = Vec::new();
+                let mut failed: Option<Value> = None;
+                for field in bits::decimal_fields(unscaled, *scale, false) {
+                    match field {
+                        Ok(field) => bytes.extend(field),
+                        Err(error) => {
+                            failed = Some(decimal_error(error));
+                            break;
+                        }
+                    }
+                }
+                if let Some(error) = failed {
+                    return error;
+                }
+                bytes
+            }
             _ => return protocol_error("Incorrect value for variable storage type"),
         };
         success(Value::Bytes(bytes))
@@ -1602,9 +1685,10 @@ fn variable_operation(operation: &str, arguments: &[Value]) -> Value {
                 Ok(bytes) => Value::BigInteger(bytes),
                 Err(error) => return bigint_error(error),
             },
-            VariableType::BigDecimal => {
-                return protocol_error("BigDecimal requires its composite field codec");
-            }
+            VariableType::BigDecimal => match bits::decode_decimal(bytes, false) {
+                Ok((unscaled, scale)) => Value::BigDecimal { unscaled, scale },
+                Err(error) => return decimal_error(error),
+            },
             VariableType::Keyword | VariableType::Symbol => {
                 let Some(name) = bits::decode_named(bytes) else {
                     return java_error(
@@ -1765,10 +1849,20 @@ fn scalar_operation(operation: &str, arguments: &[Value]) -> Value {
     }
 }
 
-fn read_frame(input: &mut impl Read) -> io::Result<Option<Value>> {
+/// Frame read outcome. A valid length prefix with an undecodable body
+/// leaves the stream aligned at the next frame, so it is recoverable;
+/// bad lengths and truncated bodies are not.
+enum FrameRead {
+    Value(Value),
+    /// Body bytes consumed, payload undecodable.
+    Undecodable(String),
+    Eof,
+}
+
+fn read_frame(input: &mut impl Read) -> io::Result<FrameRead> {
     let mut prefix = [0; 4];
     if input.read(&mut prefix[..1])? == 0 {
-        return Ok(None);
+        return Ok(FrameRead::Eof);
     }
     input.read_exact(&mut prefix[1..])?;
     let size = u32::from_be_bytes(prefix) as usize;
@@ -1778,11 +1872,13 @@ fn read_frame(input: &mut impl Read) -> io::Result<Option<Value>> {
             "invalid adapter frame size",
         ));
     }
-    let mut bytes = vec![0; size];
+    let mut bytes = Vec::with_capacity(size);
+    bytes.resize_with(size, || 0);
     input.read_exact(&mut bytes)?;
-    fast_thaw(&bytes)
-        .map(Some)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))
+    match fast_thaw(&bytes) {
+        Ok(value) => Ok(FrameRead::Value(value)),
+        Err(error) => Ok(FrameRead::Undecodable(error.to_string())),
+    }
 }
 
 fn write_frame(output: &mut impl Write, value: &Value) -> io::Result<()> {
@@ -1794,8 +1890,12 @@ fn write_frame(output: &mut impl Write, value: &Value) -> io::Result<()> {
             "adapter response is too large",
         ));
     }
-    output.write_all(&(bytes.len() as u32).to_be_bytes())?;
-    output.write_all(&bytes)?;
+    // One buffer, one write: a partial failure cannot desynchronize by
+    // leaving half a frame followed by a fallback frame.
+    let mut framed = Vec::with_capacity(bytes.len() + 4);
+    framed.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+    framed.extend_from_slice(&bytes);
+    output.write_all(&framed)?;
     output.flush()
 }
 
@@ -1804,11 +1904,17 @@ fn write_frame(output: &mut impl Write, value: &Value) -> io::Result<()> {
 /// asserts the session survives errors (`:still-alive` echo tests), so a
 /// single panicking operation must not take the process down.
 fn dispatch_guarded(request: &Value, dictionaries: &mut Vec<Dictionary>) -> Value {
+    let dictionary_count = dictionaries.len();
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         dispatch_with_dictionaries(request, dictionaries)
     })) {
         Ok(response) => response,
-        Err(_) => protocol_error("Rust codec operation panicked"),
+        Err(_) => {
+            // Roll back handle registrations: a panic after a push would
+            // otherwise consume a handle the driver never learns about.
+            dictionaries.truncate(dictionary_count);
+            protocol_error("Rust codec operation panicked")
+        }
     }
 }
 
@@ -1900,26 +2006,27 @@ fn main() -> io::Result<()> {
     )?;
     loop {
         match read_frame(&mut input) {
-            Ok(Some(request)) => {
+            Ok(FrameRead::Value(request)) => {
                 let response = dispatch_guarded(&request, &mut dictionaries);
-                if let Err(error) = write_frame(&mut output, &response) {
-                    // A response that cannot be framed (e.g. an echo of a
-                    // near-limit value whose frozen form grows past the
-                    // cap) is reported as a protocol error frame when
-                    // possible; if even that fails the peer is gone.
-                    let _ = write_frame(
-                        &mut output,
-                        &protocol_error(&format!("Adapter response could not be framed: {error}")),
-                    );
+                // write_frame is atomic (single buffer); on failure the
+                // stream cannot be trusted, so stop rather than emit a
+                // fallback frame into a possibly partial stream.
+                if write_frame(&mut output, &response).is_err() {
+                    break;
                 }
             }
-            Ok(None) => break,
+            Ok(FrameRead::Undecodable(message)) => {
+                // Frame boundary known: body consumed, payload bad.
+                // Answer with a protocol error and keep serving.
+                let frame = protocol_error(&format!("Adapter frame undecodable: {message}"));
+                if write_frame(&mut output, &frame).is_err() {
+                    break;
+                }
+            }
+            Ok(FrameRead::Eof) => break,
             Err(error) => {
-                // Frame-level corruption (bad size, truncated body,
-                // undecodable payload) ends the session by definition —
-                // the stream position is unknowable — but report it as a
-                // protocol frame first so the driver sees an explicit
-                // error instead of a bare EOF.
+                // Bad length or truncated body: alignment unknowable.
+                // Report once, then end the session.
                 let frame = protocol_error(&format!("Adapter frame error: {error}"));
                 let _ = write_frame(&mut output, &frame);
                 break;
@@ -2068,7 +2175,10 @@ mod tests {
         ]);
         let mut bytes = Vec::new();
         write_frame(&mut bytes, &request).unwrap();
-        let response = dispatch(&read_frame(&mut Cursor::new(bytes)).unwrap().unwrap());
+        let FrameRead::Value(request) = read_frame(&mut Cursor::new(bytes)).unwrap() else {
+            panic!("expected value frame")
+        };
+        let response = dispatch(&request);
         assert_eq!(
             field(field(&response, "result").unwrap(), "value"),
             Some(&value)
@@ -2110,7 +2220,7 @@ mod tests {
         ] {
             assert!(read_frame(&mut Cursor::new(bytes)).is_err());
         }
-        assert_eq!(read_frame(&mut Cursor::new(vec![])).unwrap(), None);
+        assert!(matches!(read_frame(&mut Cursor::new(vec![])).unwrap(), FrameRead::Eof));
         assert_eq!(
             field(&dispatch(&Value::Null), "status"),
             Some(&keyword("error"))
@@ -2148,6 +2258,35 @@ mod tests {
     }
 
     #[test]
+    fn undecodable_frame_body_is_recoverable() {
+        // Valid length, garbage body: boundary known, session continues.
+        let mut wire = Vec::new();
+        wire.extend_from_slice(&3u32.to_be_bytes());
+        wire.extend_from_slice(&[0xff, 0xff, 0xff]);
+        let echo = map(vec![
+            ("op", keyword("echo")),
+            (
+                "args",
+                Value::Vector(vec![map(vec![
+                    ("kind", keyword("value")),
+                    ("value", keyword("still-alive")),
+                ])]),
+            ),
+        ]);
+        write_frame(&mut wire, &echo).unwrap();
+        let mut input = Cursor::new(wire);
+        match read_frame(&mut input).unwrap() {
+            FrameRead::Undecodable(_) => {}
+            _ => panic!("expected undecodable frame"),
+        }
+        match read_frame(&mut input).unwrap() {
+            FrameRead::Value(_) => {}
+            _ => panic!("stream must stay aligned after undecodable body"),
+        }
+        assert!(matches!(read_frame(&mut input).unwrap(), FrameRead::Eof));
+    }
+
+    #[test]
     fn session_survives_a_bad_request_and_still_answers_echo() {
         // Drive the same read/dispatch/write loop shape as main() over
         // in-memory streams: a malformed request (wrong argument shape)
@@ -2172,16 +2311,20 @@ mod tests {
         write_frame(&mut wire, &echo).unwrap();
         let mut input = Cursor::new(wire);
         let mut output: Vec<u8> = Vec::new();
-        while let Some(request) = read_frame(&mut input).unwrap() {
+        while let FrameRead::Value(request) = read_frame(&mut input).unwrap() {
             let response = dispatch_guarded(&request, &mut dictionaries);
             write_frame(&mut output, &response).unwrap();
         }
+        fn frame_value(read: FrameRead) -> Value {
+            match read {
+                FrameRead::Value(value) => value,
+                _ => panic!("expected value frame"),
+            }
+        }
         let mut responses = Cursor::new(output);
-        let first = read_frame(&mut responses).unwrap().expect("first response");
+        let first = frame_value(read_frame(&mut responses).unwrap());
         assert_eq!(field(&first, "status"), Some(&keyword("error")));
-        let second = read_frame(&mut responses)
-            .unwrap()
-            .expect("second response");
+        let second = frame_value(read_frame(&mut responses).unwrap());
         assert_eq!(field(&second, "status"), Some(&keyword("ok")));
         assert_eq!(
             field(field(&second, "result").unwrap(), "value"),

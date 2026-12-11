@@ -2,13 +2,29 @@
 members = ["test-adapter"]
 resolver = "3"
 
+[workspace.package]
+edition = "2024"
+rust-version = "1.90.0"
+license = "EPL-2.0 AND (MIT OR Apache-2.0)"
+
 [package]
 name = "datalevin-codec"
 version = "0.1.0"
-edition = "2024"
-rust-version = "1.90.0"
-description = "Platform-neutral codecs shared by Datalevin runtimes"
-license = "EPL-2.0 AND (MIT OR Apache-2.0)"
+edition.workspace = true
+rust-version.workspace = true
+description = "Portable Datalevin value/storage codecs (Nippy, bits, compression). Requires a C toolchain for the bundled zstd/xz native code."
+license.workspace = true
+# The published tarball ships only library sources: tests/examples read
+# JVM golden fixtures from the repository's resources/ tree, which is
+# outside the crate and cannot be packaged by path.
+include = [
+    "src/**/*.rs",
+    "src/**/*.patch",
+    "README.md",
+    "LICENSE-MIT",
+    "LICENSE-APACHE",
+    "Cargo.toml",
+]
 
 [lib]
 name = "datalevin_codec"

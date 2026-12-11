@@ -87,10 +87,17 @@ pub(super) fn read(
                 let start = u16_at(data)? as u32;
                 let length = u16_at(data + 2)? as u32;
                 data += 4;
+                // Clip at the container edge with u64 arithmetic so
+                // key/start/length sums near u16::MAX cannot wrap or
+                // panic (mirrors bits.rs decode_bitmap).
+                let end = u64::from(base) + u64::from(start) + u64::from(length);
                 let lo = base + start;
-                let hi = (base + start + length).min(base | 0xFFFF);
+                let hi = end.min(u64::from(base | 0xFFFF)) as u32;
                 if lo <= hi {
                     bitmap.insert_range(lo..=hi);
+                }
+                if bitmap.len() as usize > max_members {
+                    return Err(ErrorKind::LimitExceeded);
                 }
             }
         } else if cardinal <= 4096 {
@@ -109,8 +116,52 @@ pub(super) fn read(
             data += 8192;
         }
     }
-    if data != position || bitmap.len() as usize > max_members {
+    if data != position {
         return Err(ErrorKind::InvalidValue);
     }
+    if bitmap.len() as usize > max_members {
+        return Err(ErrorKind::LimitExceeded);
+    }
     Ok((bitmap, position, allocation))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{ErrorKind, Limits, Value, fast_thaw_with_limits};
+
+    #[test]
+    fn run_end_overflow_clips_instead_of_panicking() {
+        // Custom BITMAP type (82, 25371), runs cookie, count=1, key and
+        // run start/length all at u16::MAX. u32 addition wrapped here
+        // (panic in debug, silent data loss in release).
+        let wire: [u8; 18] = [
+            82, 0x63, 0x1b, // custom type tag + id 25371 (0x631B)
+            59, 48, 0, 0, // runs cookie 12347, size-1 = 0
+            1,             // run flags: container 0 is a run
+            255, 255,      // key 0xFFFF
+            0, 0,          // cardinality-1
+            1, 0,          // run count 1
+            255, 255,      // start 0xFFFF
+            255, 255,      // length 0xFFFF
+        ];
+        let value = fast_thaw_with_limits(&wire, Limits::default())
+            .expect("overflow run clips to the container edge");
+        match value {
+            Value::Bitmap(bitmap) => {
+                assert_eq!(bitmap.len(), 1);
+                assert!(bitmap.contains(u32::MAX));
+            }
+            other => panic!("expected bitmap, got {other:?}"),
+        }
+        // Same wire under a tiny member limit reports the limit, not a
+        // format error, and errors before any overflow arithmetic.
+        let limits = Limits {
+            max_collection_len: 0,
+            ..Limits::default()
+        };
+        assert_eq!(
+            fast_thaw_with_limits(&wire, limits).unwrap_err().kind,
+            ErrorKind::LimitExceeded
+        );
+    }
 }

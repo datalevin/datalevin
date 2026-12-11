@@ -774,6 +774,17 @@
                              (ensure! (set/subset? (:after operator) required)))
 
              seeded        (set (map :variable input-columns))
+             ;; An input-free access with a fresh count within one key batch
+             ;; is a cheaper seed than any native enumeration: native reads
+             ;; then wait for its keys instead of running first.
+             small-seed?
+             (let [limit (long (:binding-rows (control/limits ctl)))]
+               (some (fn [plan]
+                       (let [[unknown rows] (count-key plan)]
+                         (and (empty? (:requires (options plan)))
+                              (zero? (long unknown))
+                              (<= (double rows) limit))))
+                     candidates))
              independent?
              (fn [operator]
                (let [keys    (:binding-inputs (:step operator))
@@ -781,6 +792,7 @@
                  (or (empty? keys)
                      (seq (set/intersection keys seeded))
                      (and (nil? driver)
+                          (not small-seed?)
                           (or (:binding-bound? (:step operator))
                               ;; A native producer can enable a dependent
                               ;; provider access.

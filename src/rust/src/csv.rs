@@ -52,6 +52,11 @@ pub enum CsvStep {
 /// Stateful CSV record reader. Feed chunks with [`CsvReader::read`]; each
 /// call consumes only the new units, so total work is linear in input size
 /// regardless of chunking. Field buffers keep their capacity across cells.
+///
+/// Separator and quote are fixed at construction (like Java's `final`
+/// fields): the first `read` call binds them, and later calls with
+/// different values reset the reader (defensive; the adapter relies on
+/// this instead of trusting callers to keep them constant).
 pub struct CsvReader {
     cells: Vec<Vec<u16>>,
     field: Vec<u16>,
@@ -60,6 +65,8 @@ pub struct CsvReader {
     started: bool,
     skip_lf: bool,
     finished: bool,
+    separator: Option<u16>,
+    quote: Option<u16>,
 }
 
 impl CsvReader {
@@ -82,6 +89,8 @@ impl CsvReader {
             started: false,
             skip_lf,
             finished: false,
+            separator: None,
+            quote: None,
         }
     }
 
@@ -89,6 +98,23 @@ impl CsvReader {
     pub fn read(&mut self, input: &[u16], eof: bool, separator: u16, quote: u16) -> CsvStep {
         if self.finished {
             return CsvStep::End;
+        }
+        match (self.separator, self.quote) {
+            (None, None) => {
+                self.separator = Some(separator);
+                self.quote = Some(quote);
+            }
+            (Some(expected_separator), Some(expected_quote))
+                if expected_separator == separator && expected_quote == quote => {}
+            _ => {
+                // Separator/quote changed mid-stream: reset record state
+                // and rebind, so a suffix is never parsed with a mix of
+                // old and new delimiters spliced together.
+                let skip_lf = self.skip_lf;
+                *self = Self::with_skip_lf(skip_lf);
+                self.separator = Some(separator);
+                self.quote = Some(quote);
+            }
         }
         for (position, &unit) in input.iter().enumerate() {
             if self.skip_lf {
@@ -134,6 +160,10 @@ impl CsvReader {
                 } else {
                     self.cells.push(std::mem::take(&mut self.field));
                     self.reset_record();
+                    // Internalize CR->LF skipping (Java CSVReader sets
+                    // its flag here); the returned field mirrors it for
+                    // protocol compatibility.
+                    self.skip_lf = unit == 13;
                     return CsvStep::Row {
                         cells: std::mem::take(&mut self.cells),
                         consumed: position + 1,
@@ -210,4 +240,77 @@ pub fn write_cell(
         output.push(unit);
     }
     (quoted, output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn units(text: &str) -> Vec<u16> {
+        text.encode_utf16().collect()
+    }
+
+    fn cells_text(cells: &[Vec<u16>]) -> Vec<String> {
+        cells
+            .iter()
+            .map(|cell| String::from_utf16(cell).expect("valid utf16"))
+            .collect()
+    }
+
+    #[test]
+    fn crlf_skip_is_internal_to_the_reader() {
+        let mut reader = CsvReader::new();
+        match reader.read(&units("a\r\n"), false, 44, 34) {
+            CsvStep::Row { cells, skip_lf, .. } => {
+                assert_eq!(cells_text(&cells), ["a"]);
+                assert!(skip_lf);
+            }
+            _ => panic!("expected row"),
+        }
+        // No set_skip_lf call: the LF must be swallowed internally.
+        match reader.read(&units("\nb"), false, 44, 34) {
+            CsvStep::Row { cells, .. } => assert_eq!(cells_text(&cells), ["b"]),
+            CsvStep::NeedInput => match reader.read(&units(""), true, 44, 34) {
+                CsvStep::Row { cells, .. } => assert_eq!(cells_text(&cells), ["b"]),
+                other => panic!("expected final row, got another variant"),
+            },
+            other => panic!("expected row or need-input, got another variant"),
+        }
+        // Multi-record single chunk with CRLF endings.
+        let mut reader = CsvReader::new();
+        let mut rows = Vec::new();
+        let mut rest = units("a\r\nb\r\nc");
+        loop {
+            match reader.read(&rest, true, 44, 34) {
+                CsvStep::Row {
+                    cells,
+                    consumed,
+                    finished,
+                    ..
+                } => {
+                    rows.push(cells_text(&cells));
+                    rest = rest[consumed..].to_vec();
+                    if finished {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+        assert_eq!(rows, vec![vec!["a"], vec!["b"], vec!["c"]]);
+    }
+
+    #[test]
+    fn separator_change_resets_mid_record_state() {
+        let mut reader = CsvReader::new();
+        assert!(matches!(
+            reader.read(&units("a\"b"), false, 44, 34),
+            CsvStep::NeedInput
+        ));
+        // Different separator/quote: prior partial record must not leak.
+        match reader.read(&units("c,d"), true, 59, 39) {
+            CsvStep::Row { cells, .. } => assert_eq!(cells_text(&cells), ["c,d"]),
+            _ => panic!("expected row after reset"),
+        }
+    }
 }

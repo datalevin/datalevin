@@ -414,9 +414,10 @@
   [shape groups]
   (let [request (:request shape)
         columns (:inputs request)
+        ;; One statement carries the whole batch, so the provider's declared
+        ;; maximum, not a fixed lookup batch size, bounds it with the limit.
         cap
-        (min 256
-             (long (get-in request [:limits :binding-rows]))
+        (min (long (get-in request [:limits :binding-rows]))
              (long (get-in shape [:response :constraints :max-binding-rows])))
         byte-cap
         (min (long (get-in request [:limits :binding-bytes]))

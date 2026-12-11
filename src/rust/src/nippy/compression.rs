@@ -114,28 +114,25 @@ pub fn thaw_with_limits(bytes: &[u8], limits: Limits) -> Result<Value> {
             if zstd::zstd_safe::find_frame_compressed_size(data).map_err(|_| bad())? != data.len() {
                 return Err(bad());
             }
-            match zstd::zstd_safe::get_frame_content_size(data).map_err(|_| bad())? {
-                Some(n) => {
-                    let n = bound(usize::try_from(n).map_err(|_| bad())?)?;
-                    zstd::bulk::decompress(data, n).map_err(|_| bad())?
-                }
-                None => {
-                    // Unknown content size: stream with a small initial
-                    // buffer like the XZ branch instead of preallocating
-                    // the full limit. `take(n+1)` bounds total output.
-                    let max = limits.max_bytes.min(limits.max_allocation_bytes);
-                    let mut decoder = zstd::stream::read::Decoder::new(data).map_err(|_| bad())?;
-                    let mut out = Vec::with_capacity(max.min(65536));
-                    (&mut decoder)
-                        .take(max as u64 + 1)
-                        .read_to_end(&mut out)
-                        .map_err(|_| bad())?;
-                    if out.len() > max {
-                        return Err(Error::new(ErrorKind::LimitExceeded, 4));
-                    }
-                    out
-                }
+            // Both known and unknown content sizes stream with a small
+            // initial buffer like the XZ branch; `take(bound+1)` caps
+            // total output so a lying header cannot force allocation of
+            // the declared size before payload validation.
+            let declared = zstd::zstd_safe::get_frame_content_size(data).map_err(|_| bad())?;
+            let max = match declared {
+                Some(n) => bound(usize::try_from(n).map_err(|_| bad())?)?,
+                None => limits.max_bytes.min(limits.max_allocation_bytes),
+            };
+            let mut decoder = zstd::stream::read::Decoder::new(data).map_err(|_| bad())?;
+            let mut out = Vec::with_capacity(max.min(65536));
+            (&mut decoder)
+                .take(max as u64 + 1)
+                .read_to_end(&mut out)
+                .map_err(|_| bad())?;
+            if out.len() > max {
+                return Err(Error::new(ErrorKind::LimitExceeded, 4));
             }
+            out
         }
         11 => {
             let n = prefixed_size()?;

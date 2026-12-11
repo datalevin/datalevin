@@ -54,7 +54,8 @@ pub struct Encoder<W> {
 }
 
 impl<W: Write> Encoder<W> {
-    pub fn new(output: W, limits: Limits) -> Self {
+    pub fn new(output: W, mut limits: Limits) -> Self {
+        limits.max_depth = limits.max_depth.min(MAX_DEPTH_CEILING);
         Self {
             output,
             reserve: None,

@@ -911,7 +911,13 @@ impl TryFrom<nippy::Value> for Value {
             N::Ratio {
                 numerator,
                 denominator,
-            } => Value::Ratio(big(numerator)?, big(denominator)?),
+            } => {
+                // Inert preservation, as on the JVM: Nippy thaws crafted
+                // bytes into a Ratio object verbatim (even 1/0), and the
+                // model keeps the form. `Value::ratio` remains the
+                // checked construction path for programmatic values.
+                Value::Ratio(big(numerator)?, big(denominator)?)
+            }
             N::Text(s) => Value::String(s),
             N::Keyword(k) => Value::Keyword(k),
             N::Symbol(s) => Value::Symbol(Symbol(s)),
@@ -1063,8 +1069,84 @@ impl TryFrom<&Value> for nippy::Value {
 impl TryFrom<Value> for nippy::Value {
     type Error = ValueError;
 
+    /// Consuming conversion: payloads move instead of cloning the whole
+    /// subtree (the reference impl above remains for borrowed use).
     fn try_from(value: Value) -> Result<Self, Self::Error> {
-        nippy::Value::try_from(&value)
+        use nippy::Value as N;
+        Ok(match value {
+            Value::Nil => N::Null,
+            Value::Bool(v) => N::Bool(v),
+            Value::Char(c) => {
+                let mut units = [0_u16; 2];
+                match c.encode_utf16(&mut units) {
+                    [unit] => N::Char(*unit),
+                    _ => {
+                        return Err(ValueError::Invalid {
+                            reason: "char outside the Basic Multilingual Plane",
+                        });
+                    }
+                }
+            }
+            Value::Long(v) => N::Long(v),
+            Value::Float(v) => N::Float(v.to_bits()),
+            Value::Double(v) => N::Double(v.to_bits()),
+            Value::BigInt(v) => N::BigInteger(v.0),
+            Value::BigDec(v) => N::BigDecimal {
+                unscaled: v.unscaled.0,
+                scale: v.scale,
+            },
+            Value::Ratio(n, d) => N::Ratio {
+                numerator: n.0,
+                denominator: d.0,
+            },
+            Value::String(s) => N::Text(s),
+            Value::Keyword(k) => N::Keyword(k),
+            Value::Symbol(s) => N::Symbol(s.0),
+            Value::Uuid(u) => N::Uuid(u),
+            Value::Instant(ms) => N::Date(ms),
+            Value::Bytes(b) => N::Bytes(b),
+            Value::Floats(f) => N::FloatArray(f.into_iter().map(|v| v.to_bits()).collect()),
+            Value::Vector(items) => {
+                N::Vector(items.into_iter().map(N::try_from).collect::<Result<_, _>>()?)
+            }
+            Value::List(items) => {
+                N::List(items.into_iter().map(N::try_from).collect::<Result<_, _>>()?)
+            }
+            Value::Set(items) => N::Set(
+                set_owned(items)
+                    .into_iter()
+                    .map(N::try_from)
+                    .collect::<Result<_, ValueError>>()?,
+            ),
+            Value::Map(items) => N::Map(
+                map_owned(items)
+                    .into_iter()
+                    .map(|(k, v)| Ok((N::try_from(k)?, N::try_from(v)?)))
+                    .collect::<Result<_, ValueError>>()?,
+            ),
+            Value::Datom(d) => N::Datom {
+                entity: d.entity,
+                attribute: Box::new(N::try_from(d.attribute)?),
+                value: Box::new(N::try_from(d.value)?),
+                tx: Box::new(N::Long(d.tx)),
+            },
+        })
+    }
+}
+
+/// Owned set dedup via the shared `first_indices` view (see `set_view`).
+fn set_owned(items: Vec<Value>) -> Vec<Value> {
+    match distinct_set(items) {
+        Value::Set(items) => items,
+        _ => unreachable!("distinct_set preserves the Set variant"),
+    }
+}
+
+/// Owned map dedup via the shared `first_indices` view (see `map_view`).
+fn map_owned(items: Vec<(Value, Value)>) -> Vec<(Value, Value)> {
+    match distinct_map(items) {
+        Value::Map(items) => items,
+        _ => unreachable!("distinct_map preserves the Map variant"),
     }
 }
 
@@ -1223,14 +1305,101 @@ try_from_value!(char, "char", Value::Char(v) => *v);
 try_from_value!(i64, "long", Value::Long(v) => *v);
 try_from_value!(f32, "float", Value::Float(v) => *v);
 try_from_value!(f64, "double", Value::Double(v) => *v);
-try_from_value!(BigInt, "bigint", Value::BigInt(v) => v.clone());
-try_from_value!(BigDec, "bigdec", Value::BigDec(v) => v.clone());
-try_from_value!(String, "string", Value::String(v) => v.clone());
 try_from_value!(Keyword, "keyword", Value::Keyword(v) => v.clone());
 try_from_value!(Symbol, "symbol", Value::Symbol(v) => v.clone());
 try_from_value!([u8; 16], "uuid", Value::Uuid(v) => *v);
-try_from_value!(Vec<u8>, "bytes", Value::Bytes(v) => v.clone());
-try_from_value!(Datom, "datom", Value::Datom(v) => (**v).clone());
+
+// Payload-carrying extractions move instead of clone-then-drop.
+impl TryFrom<&Value> for BigInt {
+    type Error = ConvertError;
+    fn try_from(value: &Value) -> Result<Self, Self::Error> {
+        match value {
+            Value::BigInt(v) => Ok(v.clone()),
+            other => Err(convert_error("bigint", other)),
+        }
+    }
+}
+impl TryFrom<Value> for BigInt {
+    type Error = ConvertError;
+    fn try_from(value: Value) -> Result<Self, Self::Error> {
+        match value {
+            Value::BigInt(v) => Ok(v),
+            other => Err(convert_error("bigint", &other)),
+        }
+    }
+}
+impl TryFrom<&Value> for BigDec {
+    type Error = ConvertError;
+    fn try_from(value: &Value) -> Result<Self, Self::Error> {
+        match value {
+            Value::BigDec(v) => Ok((*v).clone()),
+            other => Err(convert_error("bigdec", other)),
+        }
+    }
+}
+impl TryFrom<Value> for BigDec {
+    type Error = ConvertError;
+    fn try_from(value: Value) -> Result<Self, Self::Error> {
+        match value {
+            Value::BigDec(v) => Ok(v),
+            other => Err(convert_error("bigdec", &other)),
+        }
+    }
+}
+impl TryFrom<&Value> for String {
+    type Error = ConvertError;
+    fn try_from(value: &Value) -> Result<Self, Self::Error> {
+        match value {
+            Value::String(v) => Ok(v.clone()),
+            other => Err(convert_error("string", other)),
+        }
+    }
+}
+impl TryFrom<Value> for String {
+    type Error = ConvertError;
+    fn try_from(value: Value) -> Result<Self, Self::Error> {
+        match value {
+            Value::String(v) => Ok(v),
+            other => Err(convert_error("string", &other)),
+        }
+    }
+}
+impl TryFrom<&Value> for Vec<u8> {
+    type Error = ConvertError;
+    fn try_from(value: &Value) -> Result<Self, Self::Error> {
+        match value {
+            Value::Bytes(v) => Ok(v.clone()),
+            other => Err(convert_error("bytes", other)),
+        }
+    }
+}
+impl TryFrom<Value> for Vec<u8> {
+    type Error = ConvertError;
+    fn try_from(value: Value) -> Result<Self, Self::Error> {
+        match value {
+            Value::Bytes(v) => Ok(v),
+            other => Err(convert_error("bytes", &other)),
+        }
+    }
+}
+impl TryFrom<&Value> for Datom {
+    type Error = ConvertError;
+    fn try_from(value: &Value) -> Result<Self, Self::Error> {
+        match value {
+            Value::Datom(d) => Ok((**d).clone()),
+            other => Err(convert_error("datom", other)),
+        }
+    }
+}
+impl TryFrom<Value> for Datom {
+    type Error = ConvertError;
+    fn try_from(value: Value) -> Result<Self, Self::Error> {
+        match value {
+            Value::Datom(d) => Ok(*d),
+            other => Err(convert_error("datom", &other)),
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {

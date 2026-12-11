@@ -187,9 +187,14 @@ fn compress_words(input: &[i32], absolute: Option<&[i32]>) -> Vec<i32> {
     out
 }
 
-/// Caller checks the output length and allocation budget before entry.
-pub(crate) fn decompress(input: &[i32]) -> std::result::Result<Vec<i32>, ErrorKind> {
-    decompress_words(input, false, true)
+/// `max_output` is enforced before allocating the declared length, so a
+/// hostile first word cannot force a huge allocation. Callers pass their
+/// collection/allocation limits here.
+pub(crate) fn decompress(
+    input: &[i32],
+    max_output: usize,
+) -> std::result::Result<Vec<i32>, ErrorKind> {
+    decompress_words(input, false, true, max_output)
 }
 
 /// Storage readers retain JavaFastPFOR's permissive marker and unused tail
@@ -197,17 +202,22 @@ pub(crate) fn decompress(input: &[i32]) -> std::result::Result<Vec<i32>, ErrorKi
 pub(crate) fn decompress_storage(
     input: &[i32],
     sorted: bool,
+    max_output: usize,
 ) -> std::result::Result<Vec<i32>, ErrorKind> {
-    decompress_words(input, sorted, false)
+    decompress_words(input, sorted, false, max_output)
 }
 
 fn decompress_words(
     input: &[i32],
     integrated: bool,
     strict: bool,
+    max_output: usize,
 ) -> std::result::Result<Vec<i32>, ErrorKind> {
     let n = *input.first().ok_or(ErrorKind::Truncated)?;
     let n = usize::try_from(n).map_err(|_| ErrorKind::InvalidLength)?;
+    if n > max_output {
+        return Err(ErrorKind::LimitExceeded);
+    }
     if n == 0 && !strict {
         return Ok(Vec::new());
     }
@@ -319,7 +329,7 @@ mod tests {
             by_width!(width, unpack, &expected, &mut decoded);
             assert_eq!(decoded, values, "width {width}");
         }
-        assert_eq!(decompress(&[32, 33]), Err(ErrorKind::InvalidValue));
-        assert_eq!(decompress(&[32, 32, 0]), Err(ErrorKind::Truncated));
+        assert_eq!(decompress(&[32, 33], usize::MAX), Err(ErrorKind::InvalidValue));
+        assert_eq!(decompress(&[32, 32, 0], usize::MAX), Err(ErrorKind::Truncated));
     }
 }
