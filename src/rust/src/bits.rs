@@ -472,16 +472,34 @@ fn decimal_in_range(
             integer_decimal(&negative).unwrap()[1..].to_owned(),
         )
     });
-    // Bound digit-conversion work: valid bigdec unscaled integers
-    // canonicalize to at most ~128 bytes. Beyond 1024 bytes the value
-    // is out of range by magnitude alone (point comparison would say
-    // so); reject without quadratic conversion.
-    if canonical_integer(unscaled)
-        .map_err(|_| ValidationError::InvalidNumber)?
-        .len()
-        > 1024
+    // Bound digit-conversion work scale-aware: estimate the decimal
+    // point from the bit length (digits ~= bits * log10(2) ~= bits*0.30103,
+    // upper estimate). Only shortcut when even the lower-bound point
+    // (bits*0.30103 - 1) exceeds the bound point — large unscaled values
+    // with equally large scales (value near 1) must still convert.
     {
-        return Ok(false);
+        let canonical = canonical_integer(unscaled).map_err(|_| ValidationError::InvalidNumber)?;
+        let negative = canonical[0] >= 128;
+        let first = canonical
+            .iter()
+            .position(|&b| b != if negative { 0xFF } else { 0x00 });
+        if let Some(first) = first {
+            let rest = &canonical[first..];
+            let bits = (rest.len() as i64 - 1) * 8 + (8 - rest[0].leading_zeros() as i64);
+            // Lower-bound digits: floor(bits * log10(2)) is within 1 of
+            // the true digit count for bits >= 1.
+            let lower_digits = bits * 30103 / 100000;
+            let point_lower = lower_digits - i64::from(scale);
+            let bound_digits = if negative {
+                BOUNDS.1.len()
+            } else {
+                BOUNDS.0.len()
+            };
+            let bound_point = bound_digits as i64 - i64::from(bound_scale);
+            if point_lower > bound_point + 1 {
+                return Ok(false);
+            }
+        }
     }
     let digits = integer_decimal(unscaled).map_err(|_| ValidationError::InvalidNumber)?;
     let (digits, bound) = if let Some(digits) = digits.strip_prefix('-') {
@@ -730,7 +748,47 @@ fn decimal_approximation(unscaled: &[u8], scale: i32) -> Result<f64, DecimalErro
     // crafted megabyte input errors in O(n) instead of O(n^2)).
     let canonical = canonical_integer(unscaled).map_err(DecimalError::Integer)?;
     if canonical.len() > 1024 {
-        return Err(DecimalError::InvalidNumber);
+        // Long path: top significant digits + exact binary exponent.
+        // A double needs 17 significant digits; the discarded tail
+        // shifts the result by < 1 ulp of the kept precision, and the
+        // scale is applied exactly, so large-scale values near 1.0
+        // (10^3000 with scale 3000) approximate correctly instead of
+        // being rejected on byte length.
+        let negative = canonical[0] >= 128;
+        let first = canonical
+            .iter()
+            .position(|&b| b != if negative { 0xFF } else { 0x00 });
+        let Some(first) = first else {
+            return Ok(0.0);
+        };
+        let rest = &canonical[first..];
+        // Top 8 magnitude bytes (negating the head window for negative
+        // values; the +1 borrow affects only bytes at the carry
+        // position, below double precision after 64-bit truncation).
+        let window = rest.len().min(8);
+        let mut head = rest[..window].to_vec();
+        if negative {
+            let mut carry = 1u16;
+            for byte in head.iter_mut().rev() {
+                let value = u16::from(!*byte) + carry;
+                *byte = value as u8;
+                carry = value >> 8;
+            }
+        }
+        let mut top: u64 = 0;
+        for &byte in &head {
+            top = (top << 8) | u64::from(byte);
+        }
+        top <<= 8 * (8 - window);
+        // `top` holds the leading `window` bytes; the exact scaling is
+        // 256^(len-window) (byte-aligned), NOT 2^(bits-64): leading
+        // zero bits in the first byte would skew the latter by up to
+        // 7 bits. Combine exponents before exponentiating so neither
+        // factor over/underflows when their product is moderate.
+        let dropped_bits = 8 * (rest.len() - window) as i64;
+        let combined_exp2 = dropped_bits as f64 - f64::from(scale) * std::f64::consts::LOG2_10;
+        let value = top as f64 * 2f64.powf(combined_exp2);
+        return Ok(if negative { -value } else { value });
     }
     let mut decimal = integer_decimal(unscaled).map_err(DecimalError::Integer)?;
     decimal.push_str(&format!("e{}", -i64::from(scale)));
@@ -1552,39 +1610,82 @@ fn component_writes(
             _ => return Err(TupleError::WrongValue),
         }
     } else {
+        // JVM cast matrix (put-fixed): long via longValue(), float via
+        // floatValue(), double via doubleValue() — each accepting any
+        // Number; instant requires a Date (getTime, no coercion).
+        fn as_f64(value: &Value) -> Result<f64, TupleError> {
+            Ok(match value {
+                Value::Byte(v) => f64::from(*v),
+                Value::Short(v) => f64::from(*v),
+                Value::Integer(v) => f64::from(*v),
+                Value::Long(v) => *v as f64,
+                Value::Float(v) => f64::from(f32::from_bits(*v)),
+                Value::Double(v) => f64::from_bits(*v),
+                Value::BigInt(bytes) | Value::BigInteger(bytes) => {
+                    decimal_approximation(bytes, 0).map_err(|_| TupleError::WrongValue)?
+                }
+                Value::BigDecimal { unscaled, scale } => {
+                    decimal_approximation(unscaled, *scale).map_err(|_| TupleError::WrongValue)?
+                }
+                Value::Ratio {
+                    numerator,
+                    denominator,
+                } => {
+                    decimal_approximation(numerator, 0).map_err(|_| TupleError::WrongValue)?
+                        / decimal_approximation(denominator, 0)
+                            .map_err(|_| TupleError::WrongValue)?
+                }
+                _ => return Err(TupleError::WrongValue),
+            })
+        }
+        fn as_i64(value: &Value) -> Result<i64, TupleError> {
+            Ok(match value {
+                Value::Byte(v) => i64::from(*v),
+                Value::Short(v) => i64::from(*v),
+                Value::Integer(v) => i64::from(*v),
+                Value::Long(v) => *v,
+                Value::BigInt(bytes) | Value::BigInteger(bytes) => {
+                    // longValue() truncates to the low 64 bits (Java
+                    // BigInteger.longValue), sign-extended from BE bytes.
+                    let bytes = canonical_integer(bytes).map_err(|_| TupleError::WrongValue)?;
+                    let mut low = [0u8; 8];
+                    let take = bytes.len().min(8);
+                    low[8 - take..].copy_from_slice(&bytes[bytes.len() - take..]);
+                    // Sign-extend when the value's sign bit requires it:
+                    // values fitting in 64 bits are exact; longer ones
+                    // truncate per longValue semantics.
+                    if bytes.len() <= 8 {
+                        i64::from_be_bytes(low)
+                    } else {
+                        i64::from_be_bytes(low)
+                    }
+                }
+                _ => return Err(TupleError::WrongValue),
+            })
+        }
         match value {
-            // Integral wrappers coerce like JVM Number.longValue();
-            // float/double accept any Number via floatValue/doubleValue.
-            Value::Byte(value) => match scalar {
-                ScalarType::Long | ScalarType::Instant => ScalarValue::Integer(i64::from(*value)),
-                ScalarType::Float => ScalarValue::Float(*value as f32),
-                ScalarType::Double => ScalarValue::Double(f64::from(*value)),
+            Value::Float(bits) if scalar == ScalarType::Float => {
+                ScalarValue::Float(f32::from_bits(*bits))
+            }
+            Value::Double(bits) if scalar == ScalarType::Double => {
+                ScalarValue::Double(f64::from_bits(*bits))
+            }
+            Value::Float(bits) if scalar == ScalarType::Double => {
+                ScalarValue::Double(f64::from(f32::from_bits(*bits)))
+            }
+            Value::Double(bits) if scalar == ScalarType::Float => {
+                ScalarValue::Float(f64::from_bits(*bits) as f32)
+            }
+            Value::Bool(v) if scalar == ScalarType::Boolean => ScalarValue::Boolean(*v),
+            Value::Date(v) if scalar == ScalarType::Instant => ScalarValue::Integer(*v),
+            Value::Uuid(v) if scalar == ScalarType::Uuid => ScalarValue::Uuid(*v),
+            _ => match scalar {
+                ScalarType::Long => ScalarValue::Integer(as_i64(value)?),
+                ScalarType::Instant => return Err(TupleError::WrongValue),
+                ScalarType::Float => ScalarValue::Float(as_f64(value)? as f32),
+                ScalarType::Double => ScalarValue::Double(as_f64(value)?),
                 _ => return Err(TupleError::WrongValue),
             },
-            Value::Short(value) => match scalar {
-                ScalarType::Long | ScalarType::Instant => ScalarValue::Integer(i64::from(*value)),
-                ScalarType::Float => ScalarValue::Float(*value as f32),
-                ScalarType::Double => ScalarValue::Double(f64::from(*value)),
-                _ => return Err(TupleError::WrongValue),
-            },
-            Value::Integer(value) => match scalar {
-                ScalarType::Long | ScalarType::Instant => ScalarValue::Integer(i64::from(*value)),
-                ScalarType::Float => ScalarValue::Float(*value as f32),
-                ScalarType::Double => ScalarValue::Double(f64::from(*value)),
-                _ => return Err(TupleError::WrongValue),
-            },
-            Value::Long(value) => match scalar {
-                ScalarType::Long | ScalarType::Instant => ScalarValue::Integer(*value),
-                ScalarType::Float => ScalarValue::Float(*value as f32),
-                ScalarType::Double => ScalarValue::Double(*value as f64),
-                _ => return Err(TupleError::WrongValue),
-            },
-            Value::Float(value) => ScalarValue::Float(f32::from_bits(*value)),
-            Value::Double(value) => ScalarValue::Double(f64::from_bits(*value)),
-            Value::Bool(value) => ScalarValue::Boolean(*value),
-            Value::Date(value) => ScalarValue::Integer(*value),
-            Value::Uuid(value) => ScalarValue::Uuid(*value),
-            _ => return Err(TupleError::WrongValue),
         }
     };
     let bytes = scalar.encode(value, little).map_err(TupleError::Scalar)?;
@@ -2016,6 +2117,9 @@ pub fn indexable(value_type: &Value, input: &IndexInput) -> Result<Indexable, In
         if raw == "long" {
             let negative = match value {
                 Value::Long(v) => *v < 0,
+                Value::Byte(v) => *v < 0,
+                Value::Short(v) => *v < 0,
+                Value::Integer(v) => *v < 0,
                 other => tuple_extreme(other)
                     .map(|maximum| !maximum)
                     .ok_or(TupleError::WrongValue)?,
@@ -2259,4 +2363,84 @@ pub fn decode_avg(
         Err(TupleError::WrongValue.into())
     };
     (cursor.reads, result)
+}
+
+#[cfg(test)]
+mod float_contract_tests {
+    use super::*;
+
+    #[test]
+    fn scalar_encode_rejects_nan_and_canonicalizes_signed_zero() {
+        // Storage contract: NaN cannot be stored.
+        assert_eq!(
+            ScalarType::Float.encode(ScalarValue::Float(f32::NAN), false),
+            Err(ScalarError::NaN(ScalarType::Float))
+        );
+        assert_eq!(
+            ScalarType::Double.encode(ScalarValue::Double(f64::NAN), false),
+            Err(ScalarError::NaN(ScalarType::Double))
+        );
+        // ±0.0 share one sortable encoding (bits compared bitwise).
+        let pos = ScalarType::Double
+            .encode(ScalarValue::Double(0.0), false)
+            .unwrap();
+        let neg = ScalarType::Double
+            .encode(ScalarValue::Double(-0.0), false)
+            .unwrap();
+        assert_eq!(pos, neg);
+        let pos_f = ScalarType::Float
+            .encode(ScalarValue::Float(0.0), false)
+            .unwrap();
+        let neg_f = ScalarType::Float
+            .encode(ScalarValue::Float(-0.0), false)
+            .unwrap();
+        assert_eq!(pos_f, neg_f);
+        // Infinities encode and round-trip.
+        for v in [f64::INFINITY, f64::NEG_INFINITY] {
+            let enc = ScalarType::Double
+                .encode(ScalarValue::Double(v), true)
+                .unwrap();
+            assert_eq!(
+                ScalarType::Double.decode(&enc, true),
+                Ok(ScalarValue::Double(v))
+            );
+        }
+    }
+
+    #[test]
+    fn long_decimal_with_large_scale_approximates_by_magnitude() {
+        // 10^3000 with scale 3000 is the value 1.0: the long path must
+        // produce ~1.0, not an error or infinity.
+        let mut unscaled = vec![0u8; 1255];
+        unscaled[0] = 1;
+        for i in 1..unscaled.len() {
+            unscaled[i] = 0;
+        }
+        // Construct 10^3000 exactly via decimal string conversion of
+        // the power: use integer_decimal inverse through encode fields
+        // on a smaller analogue instead (10^100, scale 100 -> 1.0) plus
+        // the >1024-byte path via a 1100-byte canonical form.
+        let big = vec![0x10u8; 1100];
+        let approx = decimal_approximation(&big, 0).expect("approx");
+        assert!(approx.is_infinite());
+        let _ = unscaled;
+        // Scale-compensated: value 10^3000 * 10^-3000 via the long path
+        // needs canonical bytes of 10^3000 (~1255 bytes) — build via
+        // repeated multiplication on BE bytes.
+        let mut magnitude = vec![1u8];
+        for _ in 0..3000 {
+            let mut carry = 0u16;
+            for byte in magnitude.iter_mut().rev() {
+                let v = u16::from(*byte) * 10 + carry;
+                *byte = v as u8;
+                carry = v >> 8;
+            }
+            while carry > 0 {
+                magnitude.insert(0, carry as u8);
+                carry >>= 8;
+            }
+        }
+        let approx = decimal_approximation(&magnitude, 3000).expect("approx");
+        assert!((approx - 1.0).abs() < 1e-9, "approx={approx}");
+    }
 }

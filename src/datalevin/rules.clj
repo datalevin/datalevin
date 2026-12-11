@@ -57,6 +57,7 @@
     :refer [empty-rel-for-rule extract-delta-bound-values map-rule-result
             project-rule-result project-rule-result-distinct rename-rel-attrs
             unique-seeds]]
+   [datalevin.timeout :as timeout]
    [datalevin.util :as u :refer [raise cond+]])
   (:import
    [datalevin.datom Datom]
@@ -82,14 +83,32 @@
   [found? branch]
   (or found? (some? (:required (:vars branch)))))
 
-(defn- normalize-required-rule
+(defn- align-branch
+  "Use the first branch's column names without capturing body locals."
+  [columns branch]
+  (let [args (rest (first branch))]
+    (if (= columns args)
+      branch
+      (let [locals (remove (set args) columns)
+            rename (into (zipmap args columns)
+                         (map (fn [v] [v (gensym (name v))]))
+                         locals)]
+        (walk/postwalk-replace rename branch)))))
+
+(defn- normalize-rule
   [rules parsed-rule]
-  (if (reduce required-annotation? false (:branches parsed-rule))
-    (let [name (:symbol (:name parsed-rule))]
-      (-> rules
-          (update name #(mapv normalize-required-branch %))
-          (vary-meta assoc ::clause/required-heads? true)))
-    rules))
+  (let [name     (:symbol (:name parsed-rule))
+        required (reduce required-annotation? false (:branches parsed-rule))
+        rules    (if required
+                   (-> rules
+                       (update name #(mapv normalize-required-branch %))
+                       (vary-meta assoc ::clause/required-heads? true))
+                   rules)
+        branches (rules name)
+        columns  (rest (ffirst branches))]
+    (if (every? #(= columns (rest (first %))) (next branches))
+      rules
+      (assoc rules name (mapv #(align-branch columns %) branches)))))
 
 (defn parse-rules
   [rules]
@@ -97,7 +116,7 @@
         parsed (dp/parse-rules rules)]
     ;; Reuse validation's parsed headers. Ordinary rules keep their original
     ;; grouped branches without an additional copying/normalization pass.
-    (reduce normalize-required-rule (group-by ffirst rules) parsed)))
+    (reduce normalize-rule (group-by ffirst rules) parsed)))
 
 (defprotocol INode
   (lowlink [this])
@@ -182,10 +201,7 @@
               (update g head #(or % #{})) ;; Ensure node exists
               branches))
           {} rules)]
-    ;; Preserve stratification metadata on the graph for reuse
-    ;; (SCC + temporal cache).
-    (with-meta graph {:sccs               (delay (tarjans-scc graph))
-                      :temporal-idx-cache (volatile! {})})))
+    (with-meta graph {:sccs (delay (tarjans-scc graph))})))
 
 (defn dependency-sccs
   [deps]
@@ -669,164 +685,134 @@
                            :bound-value (:value bound)
                            :traversal-value traversal-value)))))))))))
 
-(defn- variable-dependency
-  "look for [(inc ?x) ?y], [(+ ?x 1) ?y], ..."
+(defn- advances
+  "All direct unit advances in a branch, independent of clause order."
   [clauses]
-  (reduce
-    (fn [deps clause]
-      (if (vector? clause)
-        (let [[call out-var] clause]
-          (if (seq? call)
-            (let [[f v c] call]
-              (cond
-                (= 'inc f) (assoc-in deps [out-var v] 1)
-                (= '+ f)   (cond
-                             (number? c) (assoc-in deps [out-var v] c)
-                             (number? v) (assoc-in deps [out-var c] v)
-                             :else       deps)))
-            deps))
-        deps))
-    {} clauses))
+  (into #{}
+        (keep
+          (fn [clause]
+            (when (and (vector? clause)
+                       (= 2 (count clause))
+                       (seq? (first clause)))
+              (let [[[f a b :as call] out] clause
+                    in (cond
+                         (and (= 'inc f)
+                              (= 2 (count call))) a
+                         (and (= '+ f)
+                              (= 3 (count call)))
+                         (cond (= 1 b) a (= 1 a) b))]
+                (when (and (shape/free-var? in)
+                           (shape/free-var? out))
+                  [in out])))))
+        clauses))
 
-(defn- extract-attr-dependencies
-  [rule-name branches scc-rules]
-  (let [edges (volatile! [])]
-    (doseq [branch branches]
-      (let [[head & clauses] branch
-            head-vars        (rest head)
-            var-origins      (volatile! {})]
+(defn- round-calls
+  "Keep the identity of each call. A predicate pair can have both same-round
+  and advancing dependencies, even within one branch."
+  [stratum rules]
+  (for [target stratum
+        [branch [head & body]] (map-indexed vector (rules target))
+        :let [steps (advances body)]
+        [index clause] (map-indexed vector body)
+        :when (sequential? clause)
+        :let [source (shape/clause-head clause)]
+        :when (stratum source)]
+    {:source source :target target :branch branch :clause index
+     :edges
+     (for [[i x] (map-indexed vector (shape/clause-args clause))
+           [j y] (map-indexed vector (rest head))
+           :when (and (shape/free-var? x)
+                      (shape/free-var? y))
+           offset (cond-> []
+                    (= x y) (conj 0)
+                    (steps [x y]) (conj 1))]
+       [[source i] [target j] offset])}))
 
-        (doseq [clause clauses]
-          (when (sequential? clause)
-            (let [c-head (shape/clause-head clause)]
-              (when (scc-rules c-head)
-                (let [args (rest clause)]
-                  (doseq [[idx arg] (map-indexed vector args)]
-                    (when (symbol? arg)
-                      (vswap! var-origins
-                              update arg (fnil conj #{}) [c-head idx]))))))))
+(defn- call-offset
+  [slots {:keys [edges] :as call}]
+  (let [matches (filter (fn [[a b]]
+                          (and (slots a)
+                               (slots b)))
+                        edges)]
+    (when (= 1 (count matches))
+      (assoc (dissoc call :edges) :offset (last (first matches))))))
 
-        (let [var-deps (variable-dependency clauses)]
-          (doseq [[h-idx h-var] (map-indexed vector head-vars)]
-            (if-let [origins (@var-origins h-var)]
-              (doseq [origin origins]
-                (vswap! edges conj [origin [rule-name h-idx] 0]))
+(defn- round-candidate
+  [stratum calls slots]
+  (when (and (= (count stratum) (count slots))
+             (= stratum (into #{} (map first) slots)))
+    (let [resolved (mapv #(call-offset slots %) calls)]
+      (when (every? some? resolved)
+        (let [same-round
+              (reduce (fn [deps {:keys [source target offset]}]
+                        (if (zero? (long offset))
+                          (update deps target conj source)
+                          deps))
+                      (zipmap stratum (repeat #{})) resolved)]
+          (when (and (not-any? (fn [[k vs]] (vs k)) same-round)
+                     (every? #(= 1 (count %)) (tarjans-scc same-round)))
+            {:positions (into {} slots)
+             :calls     resolved}))))))
 
-              (doseq [[src-var offset] (get var-deps h-var)]
-                (when-let [origins (@var-origins src-var)]
-                  (doseq [origin origins]
-                    (vswap! edges conj
-                            [origin [rule-name h-idx] offset])))))))))
-    @edges))
+(defn- nested-call?
+  [scc clause]
+  (and (seq? clause)
+       (#{'and 'or 'or-join 'not 'not-join} (shape/clause-head clause))
+       (some #(and (sequential? %)
+                   (scc (shape/clause-head %)))
+             (tree-seq sequential? seq clause))))
 
-(defn- build-attributes-graph
-  [scc rules]
-  (let [all-edges (mapcat
-                    (fn [rname]
-                      (extract-attr-dependencies rname (rules rname)
-                                                 (set scc)))
-                    scc)
-        nodes     (into #{}
-                        (mapcat (fn [[src tgt _]] [src tgt]))
-                        all-edges)]
-    (reduce
-      (fn [g [src tgt weight]]
-        (update g src (fnil conj []) {:target tgt :weight weight}))
-      (zipmap nodes (repeat []))
-      all-edges)))
+(defn round-plan
+  "Infer one round slot per predicate and an offset per recursive call.
+  Return nil for ambiguous coordinates, hidden calls or same-round cycles.
+  This proves dependencies only. Seeds and bounds need separate checks."
+  [stratum rules]
+  (let [scc  (set stratum)
+        body (mapcat rest (mapcat rules scc))]
+    (when (and (seq (advances body))
+               (not-any? #(nested-call? scc %) body))
+      (let [calls (round-calls scc rules)
+            graph (reduce (fn [g [a b]]
+                            (-> g
+                                (update a (fnil conj #{}) b)
+                                (update b (fnil identity #{}))))
+                          {} (mapcat :edges calls))
+            plans (keep #(round-candidate scc calls %) (tarjans-scc graph))]
+        (when (= 1 (count plans)) (first plans))))))
 
-(defn- find-temporal-candidates
-  [ag]
-  (let [simple-graph (reduce-kv (fn [m k v]
-                                  (assoc m k (map :target v)))
-                                {} ag)]
-    (filterv (fn [comp]
-               (let [comp-set (set comp)]
-                 (some (fn [u]
-                         (some (fn [edge]
-                                 (and (comp-set (:target edge))
-                                      (pos? ^long (:weight edge))))
-                               (ag u)))
-                       comp)))
-             (tarjans-scc simple-graph))))
+(defn- selected-round
+  "A single predicate seeded at zero and advancing on every call has one
+  round per delta. A singleton read can retain just the requested round."
+  [context args stratum rules]
+  (when (and (= 1 (count stratum))
+             (or *auto-optimize-temporal* *temporal-elimination*)
+             (not *keep-temporal-intermediates*)
+             (not (:magic-seeds context)))
+    (when-let [{:keys [positions calls]} (round-plan stratum rules)]
+      (let [name     (first stratum)
+            idx      (positions name)
+            branches (rules name)
+            updates  (into #{} (map :branch) calls)
+            seeds    (keep-indexed #(when-not (updates %1) %2) branches)
+            arg      (nth args idx)]
+        (when (and (seq seeds)
+                   (every? (fn [[head & body]]
+                             (some #{[(list 'ground 0) (nth (rest head) idx)]}
+                                   body))
+                           seeds))
+          (let [value (:value (singleton-bound-argument context arg))]
+            (when (integer? value)
+              [idx value])))))))
 
-(defn- build-apdg
-  [scc rules temporal-comp ag]
-  (let [comp-set   (set temporal-comp)
-        scc-set    (set scc)
-        ;; Precompute max weights for edges within the temporal component keyed
-        ;; by rule heads, so clause scanning is O(1) lookups.
-        weight-map (reduce-kv
-                     (fn [m src edges]
-                       (if (comp-set src)
-                         (reduce (fn [m {:keys [target weight]}]
-                                   (if (comp-set target)
-                                     (update m [(first src) (first target)]
-                                             (fnil max 0) weight)
-                                     m))
-                                 m edges)
-                         m))
-                     {} ag)]
-    (reduce
-      (fn [graph r-head]
-        (reduce
-          (fn [g clause]
-            (if (sequential? clause)
-              (let [c-head (shape/clause-head clause)]
-                (if (scc-set c-head)
-                  (update g c-head (fnil conj [])
-                          {:target r-head
-                           :weight (weight-map [c-head r-head] 0)})
-                  g))
-              g))
-          graph (mapcat rest (rules r-head))))
-      {} scc)))
-
-(defn- check-positive-cycles
-  [graph nodes]
-  (let [zero-graph
-        (merge (zipmap nodes (repeat []))
-               (reduce-kv
-                 (fn [m k edges]
-                   (let [zeros (filterv #(zero? ^long (:weight %)) edges)]
-                     (if (seq zeros)
-                       (assoc m k (mapv :target zeros))
-                       m)))
-                 {} graph))]
-    (every? (fn [comp]
-              (let [size (count comp)]
-                (cond
-                  (> size 1) false
-                  (= size 1) (let [node      (first comp)
-                                   neighbors (zero-graph node)]
-                               (not (some #{node} neighbors)))
-                  :else      true)))
-            (tarjans-scc zero-graph))))
-
-(defn- temporal-index
-  ([scc rules] (temporal-index scc rules nil))
-  ([scc rules cache]
-   (let [cache-map (when cache @cache)]
-     (if (and cache-map
-              (cache-map scc))
-       (cache-map scc)
-       (let [ag         (build-attributes-graph scc rules)
-             candidates (find-temporal-candidates ag)
-             res
-             (loop [cands candidates]
-               (when (seq cands)
-                 (let [cand   (first cands)
-                       apdg   (build-apdg scc rules cand ag)
-                       valid? (check-positive-cycles apdg scc)]
-                   (if valid?
-                     (let [rname (first scc)
-                           match (some #(when (= (first %) rname) %) cand)]
-                       (if match
-                         (second match)
-                         (recur (rest cands))))
-                     (recur (rest cands))))))]
-         (when cache (vswap! cache assoc scc res))
-         res)))))
+(defn- retain-round
+  [totals deltas name [idx wanted]]
+  ;; The next iteration still consumes the full delta. Keep a selected
+  ;; round even if later rounds exist. The caller filters the seed as usual.
+  (let [rel (deltas name)]
+    (if (and rel
+             (= wanted (aget ^objects (first (:tuples rel)) (int idx))))
+      deltas
+      totals)))
 
 (defn recursive-stratum?
   [stratum deps rule-name]
@@ -1031,10 +1017,25 @@
         start-totals magic-seeds)
       start-totals)))
 
+(defn- accumulate-history
+  "Copy the seed on the first merge. Subsequent totals are private to this
+  loop. No iteration reads them as a delta, so append in linear total time."
+  [initial totals deltas]
+  (reduce-kv
+    (fn [acc name delta]
+      (let [total (acc name)]
+        (if (or (identical? total (initial name))
+                (not= (:attrs total) (:attrs delta)))
+          (assoc acc name (r/sum-rel total delta))
+          (let [^List rows (:tuples total)]
+            (.addAll rows ^List (:tuples delta))
+            acc))))
+    totals deltas))
+
 (defn- run-stratum-fixpoint
   [start-totals stratum-recursive? stratum clean-context full-renamed-rules
    seed-rels base-rule-rels empty-stratum-rels rec-branches-map stratum-deps
-   temporal-elim? magic-threshold resolve-clause-fn]
+   round-selection magic-threshold resolve-clause-fn]
   (if-not stratum-recursive?
     start-totals
     ;; Maintain seen-sets for deduplication across iterations.
@@ -1054,6 +1055,7 @@
             {} stratum)]
       (fixed-point/run! start-totals (vec stratum)
         {:dependencies stratum-deps
+         :check! (when timeout/*deadline* timeout/assert-time-left)
          :parallel? (> (count stratum) 1)
          :prepare! (fn [_ deltas]
                      (assoc clean-context
@@ -1072,15 +1074,9 @@
                         (eval-rule-body-with-dedup iter-context rname branches
                                                    resolve-clause-fn
                                                    (seen-sets rname))))
-         :merge! (fn [totals new-deltas]
-                   (if (and temporal-elim?
-                            (not *keep-temporal-intermediates*))
-                     (if (some r/rel-not-empty (vals new-deltas)) new-deltas
-                       totals)
-                     (reduce (fn [acc rname]
-                               (if-let [diff (new-deltas rname)]
-                                 (update acc rname r/sum-rel diff) acc))
-                             totals stratum)))
+         :merge! (if round-selection
+                   #(retain-round %1 %2 (first stratum) round-selection)
+                   #(accumulate-history start-totals %1 %2))
          ;; Check for magic explosion before publishing the next iteration.
          :growth! (when magic-threshold
                     (fn [new-totals]
@@ -1104,7 +1100,6 @@
         (if-not stratum
           (raise "Rule not found in strata" {:rule rule-name})
           (let [stratum-set        (set stratum)
-                temporal-cache     (:temporal-idx-cache (meta deps))
                 ;; 1. Rename rules in stratum to avoid collision & freshen vars
                 renamed-rules-map  (rename-stratum-rules rules stratum)
                 full-renamed-rules (merge rules renamed-rules-map)
@@ -1141,14 +1136,6 @@
                                            resolve-clause-fn))
                 base-rule-rels     (merge (:rule-rels context) precomputed-rels)
 
-                ;; Detection of Temporal Elimination
-                temporal-idx       (when stratum-recursive?
-                                     (temporal-index stratum renamed-rules-map
-                                                     temporal-cache))
-                temporal-elim?     (or *temporal-elimination*
-                                       (and *auto-optimize-temporal*
-                                            temporal-idx))
-
                 ;; 2. Determine Required Seeds
                 entry-renamed-branches
                 (renamed-rules-map rule-name)
@@ -1158,6 +1145,11 @@
                 (build-stratum-seeds context args entry-renamed-branches
                                      entry-renamed-head stratum-set
                                      stratum-recursive?)
+                round-selection
+                (when (and stratum-recursive?
+                           has-bound-args?
+                           (not warm-start))
+                  (selected-round context args stratum renamed-rules-map))
 
                 ;; 3. Build Seed Relations (only for required vars or constants)
                 clean-context
@@ -1201,7 +1193,7 @@
                   start-totals stratum-recursive? stratum
                   clean-context full-renamed-rules seed-rels
                   base-rule-rels empty-stratum-rels
-                  rec-branches-map stratum-deps temporal-elim?
+                  rec-branches-map stratum-deps round-selection
                   magic-threshold resolve-clause-fn)]
             (map-rule-result (final-totals rule-name)
                              entry-renamed-head args)))))))

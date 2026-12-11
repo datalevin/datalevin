@@ -143,7 +143,35 @@ fn load_dictionary(
     }
     // Digest and construct from one owned read, so replacing the path cannot
     // cause a different dictionary to be used after generation validation.
-    let bytes = fs::read(file).map_err(Error::Io)?;
+    // Bounded read: dictionaries are at most a few hundred KiB in valid
+    // stores; cap at 64 MiB so a hostile/corrupt file cannot force an
+    // unbounded allocation. A delete race maps to missing-dictionary.
+    use std::io::Read as _;
+    let bytes = match fs::File::open(&file) {
+        Ok(mut f) => {
+            let mut buf = Vec::new();
+            f.by_ref()
+                .take(64 * 1024 * 1024 + 1)
+                .read_to_end(&mut buf)
+                .map_err(Error::Io)?;
+            if buf.len() > 64 * 1024 * 1024 {
+                return Err(error(
+                    "compression/missing-dictionary",
+                    "Required compression dictionary is missing",
+                    vec![("stream", kw(stream)), ("file", file_name)],
+                ));
+            }
+            buf
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Err(error(
+                "compression/missing-dictionary",
+                "Required compression dictionary is missing",
+                vec![("stream", kw(stream)), ("file", file_name)],
+            ));
+        }
+        Err(e) => return Err(Error::Io(e)),
+    };
     let actual = Value::Text(format!("{:x}", Sha256::digest(&bytes)));
     let expected = get(&descriptor, "sha256");
     if truthy(&expected) && bare(&expected) != &actual {
@@ -268,12 +296,12 @@ pub fn open(
         ),
         key_codec,
         value_dictionary,
-        key_compress: if key_method == kw("none") {
+        key_compress: if bare(&key_method) == &kw("none") {
             Value::Null
         } else {
             key_method
         },
-        val_compress: if val_method == kw("none") {
+        val_compress: if bare(&val_method) == &kw("none") {
             Value::Null
         } else {
             val_method

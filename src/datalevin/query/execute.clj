@@ -56,6 +56,7 @@
    [datalevin.query.optimizer.count-anchor :as count-anchor]
    [datalevin.query.optimizer.count-bitmap :as count-bitmap]
    [datalevin.query.optimizer.count-bridge :as count-bridge]
+   [datalevin.query.optimizer.grouped-reference :as grouped-reference]
    [datalevin.query.optimizer.terminal-probe :as probe]
    [datalevin.query.optimizer.live-projection :as live-projection]
    [datalevin.query.optimizer.ordered-minimum :as minimum-plan]
@@ -64,6 +65,7 @@
    [datalevin.query.plan :as qplan]
    [datalevin.query.plan.count :as plan-count]
    [datalevin.query.plan.count-bitmap :as plan-count-bitmap]
+   [datalevin.query.plan.grouped-reference :as plan-grouped-reference]
    [datalevin.query.resolve :as qresolve]
    [datalevin.query.resolve.witness :as witness]
    [datalevin.relation :as r]
@@ -397,8 +399,19 @@
 
 (defn execute-plan
   [context]
-  (if-let [plan (::fused/plan context)]
-    (let [executed (fused/execute context plan)]
+  (cond
+    (::plan-grouped-reference/plan context)
+    (let [plan (::plan-grouped-reference/plan context)]
+      (or (plan-grouped-reference/execute context plan)
+          (binding [grouped-reference/*enabled?* false]
+            (execute-plan
+              (assoc (prepare-context (:parsed-q context) [(:database plan)]
+                                      [] false)
+                     :run? true)))))
+
+    (::fused/plan context)
+    (let [plan (::fused/plan context)
+          executed (fused/execute context plan)]
       (if (and executed
                (nil? (:fallback executed))) executed
           ;; A schema commit after admission invalidates both the fusion proof
@@ -415,7 +428,7 @@
                              :run? true))
               (:fallback executed)
               (assoc :fused-aggregation-fallback (:fallback executed))))))
-    (execute-materialized-plan context)))
+    :else (execute-materialized-plan context)))
 
 (defn- resolve-late-clause
   [context clause]
@@ -520,10 +533,15 @@
           ordinary?  (and (not= result-set #{})
                           (nil? (::result-policy context))
                           (= *access-methods* default-access-methods))
-          fused-plan (when (and ordinary?
-                                qagg/*unique-group-aggregation?*)
-                       (fused/plan context))
+          aggregate? (and ordinary? qagg/*unique-group-aggregation?*)
+          fused-plan (when aggregate? (fused/plan context))
+          grouped-plan (when (and aggregate? (nil? fused-plan))
+                         (grouped-reference/plan context))
           context    (cond
+                       grouped-plan
+                       (assoc context ::plan-grouped-reference/plan grouped-plan
+                              :fused-aggregation-plan (:summary grouped-plan))
+
                        fused-plan
                        (assoc context ::fused/plan fused-plan
                               :fused-aggregation-plan (:summary fused-plan))

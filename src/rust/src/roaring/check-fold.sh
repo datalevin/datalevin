@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Verify src/roaring equals upstream roaring 0.11.5 + roaring.patch +
 # the documented fold transforms (see README.md in this directory).
-# Comparison is token-multiset based: formatting and import order are
-# erased, any real token drift fails the check.
+# Comparison is an ordered, punctuation-inclusive token stream
+# (comments stripped): formatting-only differences cancel, while
+# operator/order/literal drift fails the check.
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 EXPECTED_SHA256=18bd8a37d17a58532776dcdf6041ce64929adca78e8489d5cacbafe99229d3e1
@@ -10,7 +11,8 @@ WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 
 CRATE="$WORK/roaring-0.11.5.crate"
-curl -fsSL -o "$CRATE" "https://crates.io/api/v1/crates/roaring/0.11.5/download"
+curl -fsSL --retry 3 --connect-timeout 10 --max-time 180 \
+  -o "$CRATE" "https://static.crates.io/crates/roaring/roaring-0.11.5.crate"
 echo "$EXPECTED_SHA256  $CRATE" | shasum -a 256 -c - >/dev/null
 tar -xzf "$CRATE" -C "$WORK"
 (
@@ -98,6 +100,20 @@ def transform_named(text, rel):
 
 
 def tokens(text):
+    # Canonicalize with rustfmt (identical settings both sides) so
+    # import order and line splits cancel, then compare ordered
+    # punctuation-inclusive token streams.
+    import shutil as _sh, subprocess as _sp, tempfile as _tf
+    rustfmt = _sh.which("rustfmt")
+    if rustfmt:
+        with _tf.NamedTemporaryFile("w", suffix=".rs", delete=False) as fh:
+            fh.write(text)
+            name = fh.name
+        r = _sp.run([rustfmt, "--edition", "2024", name],
+                    capture_output=True, text=True)
+        if r.returncode == 0:
+            text = pathlib.Path(name).read_text()
+        pathlib.Path(name).unlink(missing_ok=True)
     # Strip comments (doc rewrites are formatting) then tokenize.
     # Normalize the roaring path prefix on BOTH sides (crate::,
     # crate::roaring::, datalevin_codec::roaring::) to one form.
@@ -113,8 +129,97 @@ def tokens(text):
     text = re.sub(r"\belse\s*\{", "else", text)
     # ...and the matching close of a let-else block, handled by
     # dropping a `}` that follows a diverging statement after `else`.
-    # Identifier/literal multiset: punctuation is formatting here.
-    return Counter(re.findall(r"[A-Za-z_][A-Za-z0-9_]*|\d+", text))
+    # Ordered token stream (identifiers, literals, punctuation):
+    # operator flips, argument swaps, and statement moves all change
+    # the sequence, while rustfmt brace/comma expansion is erased by
+    # the subs above. Consecutive `use ...;` statements are sorted as
+    # a block (import order is formatting; the transforms moved lines
+    # between use groups at two sites).
+    toks = re.findall(r"[A-Za-z_][A-Za-z0-9_]*|\d+|[^\sA-Za-z0-9_]", text)
+    # Drop braces of match-arm blocks (=> { ... } == => ...): remove
+    # the `{` after `=>` and its matching `}` (stack scan).
+    filtered = []
+    arm_stack = []  # depths at which an arm-block brace is open
+    depth = 0
+    skip_close_at = set()
+    for idx, tok in enumerate(toks):
+        if tok == "{":
+            depth += 1
+            if idx >= 2 and toks[idx - 2] == "=" and toks[idx - 1] == ">":
+                arm_stack.append(depth)
+                continue
+        elif tok == "}":
+            if arm_stack and depth == arm_stack[-1]:
+                arm_stack.pop()
+                depth -= 1
+                continue
+            depth -= 1
+        filtered.append(tok)
+    toks = filtered
+    # Arm separators (`,` after expression arms, `;` after block arms)
+    # before a following `Ident::Variant =>` pattern are formatting.
+    sep_filtered = []
+    for idx, tok in enumerate(toks):
+        if tok in (",", ";") and idx + 5 < len(toks) + 1:
+            window = toks[idx + 1:idx + 6]
+            if (len(window) >= 5 and window[1] == ":" and window[2] == ":"
+                    and window[4] == "="):
+                continue
+        sep_filtered.append(tok)
+    toks = sep_filtered
+    out, i = [], 0
+    while i < len(toks):
+        # Sort members inside use::{a, b, c} groups.
+        if toks[i] == "{" and i > 1 and toks[i - 1] == ":" and toks[i - 2] == ":":
+            j = i + 1
+            members = []
+            while j < len(toks) and toks[j] != "}":
+                if toks[j] not in (",",):
+                    members.append(toks[j])
+                j += 1
+            if j < len(toks) and toks[j] == "}":
+                seg = ["{"]
+                for m in sorted(set(members)):
+                    seg += [m, ","]
+                seg.append("}")
+                out.extend(seg)
+                i = j + 1
+                continue
+        if toks[i] == "pub" and i + 1 < len(toks) and toks[i + 1] == "use" or toks[i] == "use":
+            j = i
+            stmts = []
+            while j < len(toks):
+                start = j
+                if toks[j] == "pub":
+                    j += 1
+                if j >= len(toks) or toks[j] != "use":
+                    break
+                while j < len(toks) and toks[j] != ";":
+                    j += 1
+                j += 1
+                stmts.append(tuple(toks[start:j]))
+            if stmts:
+                # Canonicalize each statement's ::{...} member order.
+                canon = []
+                for stmt in stmts:
+                    stmt = list(stmt)
+                    if "{" in stmt and "}" in stmt:
+                        a = stmt.index("{")
+                        b = stmt.index("}", a)
+                        members = sorted({t for t in stmt[a + 1:b] if t != ","})
+                        seg = ["{"]
+                        for m in members:
+                            seg += [m, ","]
+                        seg.append("}")
+                        stmt = stmt[:a] + seg + stmt[b + 1:]
+                    canon.append(tuple(stmt))
+                for stmt in sorted(canon):
+                    out.extend(stmt)
+                i = j
+                continue
+        out.append(toks[i])
+        i += 1
+    return out
 
 
 removed = {
@@ -140,5 +245,5 @@ for src in sorted(folded.rglob("*.rs")):
 if bad:
     print("\n".join(bad))
     sys.exit("fold drift detected (upstream 0.11.5 + patch + documented transforms)")
-print("fold matches upstream 0.11.5 + patch + documented transforms (token multiset)")
+print("fold matches upstream 0.11.5 + patch + documented transforms (ordered tokens)")
 PYEOF

@@ -87,8 +87,8 @@ impl CachedContexts {
     }
 }
 
-fn cache() -> &'static Mutex<Vec<(Vec<u8>, Arc<CachedContexts>)>> {
-    static CACHE: OnceLock<Mutex<Vec<(Vec<u8>, Arc<CachedContexts>)>>> = OnceLock::new();
+fn cache() -> &'static Mutex<Vec<(Arc<Vec<u8>>, Arc<CachedContexts>)>> {
+    static CACHE: OnceLock<Mutex<Vec<(Arc<Vec<u8>>, Arc<CachedContexts>)>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(Vec::new()))
 }
 
@@ -98,34 +98,41 @@ fn cached_contexts(dictionary: &[u8]) -> Option<Arc<CachedContexts>> {
     {
         return None;
     }
-    // Fast path under the lock: snapshot the matching Arc, compare after
-    // releasing so the memcmp does not block other threads.
-    let candidate = {
-        let entries = cache().lock().ok()?;
+    // Fast path: snapshot same-length candidates' Arcs under the lock,
+    // compare outside it (no whole-dictionary clone under lock).
+    let candidates: Vec<(Arc<Vec<u8>>, Arc<CachedContexts>)> = {
+        let Ok(entries) = cache().lock() else {
+            return None;
+        };
         entries
             .iter()
-            .find(|(bytes, _)| bytes.len() == dictionary.len())
+            .filter(|(bytes, _)| bytes.len() == dictionary.len())
             .map(|(bytes, contexts)| (bytes.clone(), contexts.clone()))
+            .collect()
     };
-    if let Some((bytes, contexts)) = candidate {
-        if bytes == dictionary {
+    for (bytes, contexts) in candidates {
+        if bytes.as_slice() == dictionary {
             return Some(contexts);
         }
     }
     // Build outside the lock, then insert if still absent and within caps.
     let contexts = Arc::new(CachedContexts::new(dictionary)?);
     let mut entries = cache().lock().ok()?;
-    if let Some((_, existing)) = entries.iter().find(|(bytes, _)| bytes == dictionary) {
+    if let Some((_, existing)) = entries
+        .iter()
+        .find(|(bytes, _)| bytes.as_slice() == dictionary)
+    {
         return Some(existing.clone());
     }
-    let total: usize = entries.iter().map(|(bytes, _)| bytes.len()).sum();
+    // Evict FIFO until both caps hold; `total` tracks removals.
+    let mut total: usize = entries.iter().map(|(bytes, _)| bytes.len()).sum();
     while !entries.is_empty()
         && (entries.len() >= CACHE_MAX_ENTRIES || total + dictionary.len() > CACHE_MAX_TOTAL_BYTES)
     {
-        entries.remove(0);
+        total -= entries.remove(0).0.len();
     }
     if total + dictionary.len() <= CACHE_MAX_TOTAL_BYTES {
-        entries.push((dictionary.to_vec(), contexts.clone()));
+        entries.push((Arc::new(dictionary.to_vec()), contexts.clone()));
     }
     Some(contexts)
 }

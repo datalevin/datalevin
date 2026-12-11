@@ -59,10 +59,54 @@ fn small_vectors_obey_exact_node_byte_and_depth_budgets() {
 
 #[test]
 fn cached_collections_charge_definitions_copies_and_expansions() {
-    // Root, cache markers, definition, owned cache copy, and expanded reference.
+    // Root, cache markers, definition, owned cache copy, and expanded
+    // reference, plus one bytes-only slot for the cache entry's own
+    // metadata. Measure both minima directly (node charges and byte
+    // charges are no longer coupled 1:1 since the metadata slot).
     let wire = [113, 59, 113, 3, 3, 59];
     let value = Value::Vector(vec![Value::Vector(vec![Value::Null; 2]); 2]);
-    check_budget(&wire, &value, 12, 3);
+    let slot = std::mem::size_of::<Value>();
+    let min_bytes = {
+        let mut lo = 0usize;
+        let mut hi = 1usize;
+        let fits = |b: usize| {
+            fast_thaw_with_limits(
+                &wire,
+                Limits { max_values: 1000, max_allocation_bytes: b, ..Limits::default() },
+            )
+            .is_ok()
+        };
+        while !fits(hi) { lo = hi; hi *= 2; }
+        while lo + 1 < hi { let m = lo + (hi - lo) / 2; if fits(m) { hi = m } else { lo = m } }
+        hi
+    };
+    let min_nodes = {
+        let mut lo = 0usize;
+        let mut hi = 1usize;
+        let fits = |n: usize| {
+            fast_thaw_with_limits(
+                &wire,
+                Limits { max_values: n, max_allocation_bytes: usize::MAX / 2, ..Limits::default() },
+            )
+            .is_ok()
+        };
+        while !fits(hi) { lo = hi; hi *= 2; }
+        while lo + 1 < hi { let m = lo + (hi - lo) / 2; if fits(m) { hi = m } else { lo = m } }
+        hi
+    };
+    // 12 node charges (definitions + copies + expansion) and 13 slots of
+    // bytes (the extra slot is the cache metadata charge).
+    assert_eq!(min_nodes, 12);
+    assert_eq!(min_bytes, 13 * slot);
+    assert_eq!(fast_thaw_with_limits(&wire, Limits { max_values: min_nodes, max_allocation_bytes: min_bytes, max_depth: 3, ..Limits::default() }).unwrap(), value);
+    assert_eq!(
+        fast_thaw_with_limits(&wire, Limits { max_values: min_nodes - 1, max_allocation_bytes: min_bytes, ..Limits::default() }).unwrap_err().kind,
+        ErrorKind::LimitExceeded
+    );
+    assert_eq!(
+        fast_thaw_with_limits(&wire, Limits { max_values: min_nodes, max_allocation_bytes: min_bytes - 1, ..Limits::default() }).unwrap_err().kind,
+        ErrorKind::LimitExceeded
+    );
 }
 
 #[test]

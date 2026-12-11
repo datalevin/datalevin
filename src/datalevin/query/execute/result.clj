@@ -252,8 +252,9 @@
      (let [{:keys [^long planning-time ^long parsing-time ^long building-time]}
            @qplan/*explain*
            memo-summary     (some-> property-memo qo/property-memo-summary)
+           aggregation-kind (:operator fused-aggregation-plan)
            selected-summary (if fused-aggregation-plan
-                              {:kind :fused-aggregate}
+                              {:kind aggregation-kind}
                               (:selected memo-summary))
            runtime-post-top-k
            (:post-top-k-enrichment @qplan/*explain*)
@@ -282,7 +283,7 @@
            executed-summary
            (cond
              (not run?)             {:kind :not-run}
-             fused-aggregation-plan {:kind :fused-aggregate}
+             fused-aggregation-plan {:kind aggregation-kind}
              access-path-execution
              (cond-> selected-summary
                (:fallback access-path-execution)

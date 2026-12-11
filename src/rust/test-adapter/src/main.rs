@@ -19,7 +19,20 @@ const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
 /// Session CSV reader state: (units fed for the in-progress record,
 /// reader, separator, quote). See `csv_operation`.
-static CSV_SESSION: Mutex<Option<(Vec<u16>, CsvReader, u16, u16)>> = Mutex::new(None);
+static CSV_SESSION: Mutex<Option<(Vec<u16>, CsvReader, u16, u16, u64)>> = Mutex::new(None);
+
+/// FNV-1a over UTF-16 units (little-endian bytes), for session identity.
+fn csv_hash(units: &[u16]) -> u64 {
+    const OFFSET: u64 = 0xcbf29ce484222325;
+    const PRIME: u64 = 0x100000001b3;
+    let mut h = OFFSET;
+    for &unit in units {
+        for byte in unit.to_le_bytes() {
+            h = (h ^ u64::from(byte)).wrapping_mul(PRIME);
+        }
+    }
+    h
+}
 
 fn keyword(name: &str) -> Value {
     Value::Keyword(name.into())
@@ -701,17 +714,23 @@ fn csv_operation(operation: &str, arguments: &[Value]) -> Value {
         let mut session = match CSV_SESSION.lock() {
             Ok(guard) => guard,
             Err(poisoned) => {
+                // Discard corrupt state AND heal the mutex, so later
+                // calls are not permanently degraded to full rebuilds.
                 let mut guard = poisoned.into_inner();
                 *guard = None;
+                CSV_SESSION.clear_poison();
                 guard
             }
         };
-        let reuse = session.as_ref().is_some_and(|(seen, _, sep, quote)| {
+        // Identity: separator/quote + length + full-content hash of
+        // `seen`. A tail-only check can merge distinct streams sharing
+        // a suffix; the hash covers every unit fed so far.
+        let reuse = session.as_ref().is_some_and(|(seen, _, sep, quote, hash)| {
             !seen.is_empty()
                 && *sep == *separator
                 && *quote == *quote
                 && seen.len() <= slice.len()
-                && slice[..seen.len()].ends_with(&seen[seen.len().saturating_sub(64)..])
+                && csv_hash(&slice[..seen.len()]) == *hash
         });
         if !reuse {
             *session = Some((
@@ -719,9 +738,10 @@ fn csv_operation(operation: &str, arguments: &[Value]) -> Value {
                 CsvReader::with_skip_lf(*skip_lf),
                 *separator,
                 *quote,
+                csv_hash(&[]),
             ));
         }
-        let (seen, reader, _, _) = session.as_mut().expect("session reader");
+        let (seen, reader, _, _, hash) = session.as_mut().expect("session reader");
         // At a fresh record boundary the caller's skip_lf wins; the
         // reader internalizes subsequent CR->LF handling itself.
         if seen.is_empty() {
@@ -736,6 +756,7 @@ fn csv_operation(operation: &str, arguments: &[Value]) -> Value {
         return match step {
             CsvStep::NeedInput => {
                 seen.extend_from_slice(fresh);
+                *hash = csv_hash(seen);
                 success(map(vec![("kind", keyword("input"))]))
             }
             CsvStep::End => {
@@ -755,6 +776,7 @@ fn csv_operation(operation: &str, arguments: &[Value]) -> Value {
                     // next call (possibly a different stream) rebuilds
                     // from the caller's skip_lf.
                     seen.clear();
+                    *hash = csv_hash(seen);
                 }
                 success(map(vec![
                     ("kind", keyword("row")),
@@ -1880,22 +1902,51 @@ fn read_frame(input: &mut impl Read) -> io::Result<FrameRead> {
             "invalid adapter frame size",
         ));
     }
+    // Fill spare capacity directly; no zero-fill pass before read_exact.
     let mut bytes = Vec::with_capacity(size);
-    bytes.resize_with(size, || 0);
+    // SAFETY: read_exact writes every byte of the slice before returning
+    // Ok, or the error path discards the buffer unobserved.
+    unsafe { bytes.set_len(size) };
     input.read_exact(&mut bytes)?;
-    match fast_thaw(&bytes) {
-        Ok(value) => Ok(FrameRead::Value(value)),
-        Err(error) => Ok(FrameRead::Undecodable(error.to_string())),
+    // Thaw under the same panic guard as dispatch: a decoder panic must
+    // surface as a recoverable undecodable frame, not kill the peer.
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fast_thaw(&bytes))) {
+        Ok(Ok(value)) => Ok(FrameRead::Value(value)),
+        Ok(Err(error)) => Ok(FrameRead::Undecodable(error.to_string())),
+        Err(_) => Ok(FrameRead::Undecodable(
+            "Rust codec panicked during frame thaw".to_string(),
+        )),
     }
 }
 
-fn write_frame(output: &mut impl Write, value: &Value) -> io::Result<()> {
-    let bytes = fast_freeze(value)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
+/// Frame-write failure kinds. `Unframable` means nothing was written
+/// (freeze failure or oversize), so the stream is still aligned and a
+/// small error frame can be sent instead; `Io` means bytes may have
+/// been partially written and the session must end.
+#[derive(Debug)]
+enum FrameWriteError {
+    Unframable(String),
+    Io(io::Error),
+}
+
+fn write_frame(output: &mut impl Write, value: &Value) -> Result<(), FrameWriteError> {
+    // Freeze under the panic guard too: an encoder panic must not kill
+    // the peer when nothing has been written yet.
+    let frozen = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fast_freeze(value)));
+    let bytes = match frozen {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(error)) => {
+            return Err(FrameWriteError::Unframable(error.to_string()));
+        }
+        Err(_) => {
+            return Err(FrameWriteError::Unframable(
+                "Rust codec panicked during frame freeze".to_string(),
+            ));
+        }
+    };
     if bytes.len() > MAX_FRAME_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "adapter response is too large",
+        return Err(FrameWriteError::Unframable(
+            "adapter response is too large".to_string(),
         ));
     }
     // One buffer, one write: a partial failure cannot desynchronize by
@@ -1903,8 +1954,8 @@ fn write_frame(output: &mut impl Write, value: &Value) -> io::Result<()> {
     let mut framed = Vec::with_capacity(bytes.len() + 4);
     framed.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
     framed.extend_from_slice(&bytes);
-    output.write_all(&framed)?;
-    output.flush()
+    output.write_all(&framed).map_err(FrameWriteError::Io)?;
+    output.flush().map_err(FrameWriteError::Io)
 }
 
 /// Run one dispatch, converting a panic in a codec decoder into a
@@ -2011,16 +2062,29 @@ fn main() -> io::Result<()> {
             ),
             ("database-implemented?", Value::Bool(false)),
         ]),
-    )?;
+    )
+    .map_err(|e| match e {
+        FrameWriteError::Unframable(m) => io::Error::new(io::ErrorKind::InvalidData, m),
+        FrameWriteError::Io(e) => e,
+    })?;
     loop {
         match read_frame(&mut input) {
             Ok(FrameRead::Value(request)) => {
                 let response = dispatch_guarded(&request, &mut dictionaries);
-                // write_frame is atomic (single buffer); on failure the
-                // stream cannot be trusted, so stop rather than emit a
-                // fallback frame into a possibly partial stream.
-                if write_frame(&mut output, &response).is_err() {
-                    break;
+                match write_frame(&mut output, &response) {
+                    Ok(()) => {}
+                    Err(FrameWriteError::Unframable(message)) => {
+                        // Nothing was written (oversize/freeze failure):
+                        // the stream is aligned, answer with a small
+                        // error frame and keep serving.
+                        let frame = protocol_error(&format!(
+                            "Adapter response could not be framed: {message}"
+                        ));
+                        if write_frame(&mut output, &frame).is_err() {
+                            break;
+                        }
+                    }
+                    Err(FrameWriteError::Io(_)) => break,
                 }
             }
             Ok(FrameRead::Undecodable(message)) => {

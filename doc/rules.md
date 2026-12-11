@@ -141,12 +141,34 @@ scheduler starts with the rule call having the most bound arguments, preserving
 source order for ties. This lets bound-first and bound-last forms enter the same
 rule DAG from its more selective side.
 
-### Temporal elimination
+### Selecting recursive rounds
 
-For certain applicable recursive rules that meet the criteria of
-T-stratification [3], we implements temporal elimination, an optimization that
-saves only the results of the last iteration of recursion, so that the recursive
-process can be optimized to avoid storing intermediate results.
+Leave the round variable free to read the complete history. Bind it to
+select one round. For example, this rule doubles its value at each step.
+
+```clojure
+(def steps
+  '[[(step ?t ?v) [(ground 0) ?t] [(ground 1) ?v]]
+    [(step ?next ?value)
+     (step ?t ?v)
+     [(< ?t 3)]
+     [(inc ?t) ?next]
+     [(* ?v 2) ?value]]])
+
+(d/q '[:find ?t ?v :in % :where (step ?t ?v)] steps)
+;; => #{[0 1] [1 2] [2 4] [3 8]}
+
+(d/q '[:find ?v :in % :where (step 3 ?v)] steps)
+;; => #{[8]}
+```
+
+Earlier versions could automatically return only the last round for a free
+variable. To request the final state, pass the iteration bound as above.
+Round zero selects the seed. A round beyond the bound has no rows.
+
+The engine can discard unrequested history when it proves that each
+iteration produces one round of a single predicate [3]. It still evaluates
+the intervening rounds needed to derive the requested result.
 
 ### Linear recursive EAV fast path
 

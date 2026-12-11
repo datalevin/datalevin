@@ -13,6 +13,8 @@ version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 description = "Portable Datalevin value/storage codecs (Nippy, bits, compression). Requires a C toolchain for the bundled zstd/xz native code."
+repository = "https://github.com/datalevin/datalevin"
+documentation = "https://github.com/datalevin/datalevin/blob/master/doc/nippy.md"
 license.workspace = true
 # The published tarball ships only library sources: tests/examples read
 # JVM golden fixtures from the repository's resources/ tree, which is
@@ -20,6 +22,7 @@ license.workspace = true
 include = [
     "src/**/*.rs",
     "src/**/*.patch",
+    "src/roaring/check-fold.sh",
     "README.md",
     "LICENSE-MIT",
     "LICENSE-APACHE",

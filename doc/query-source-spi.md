@@ -1516,6 +1516,34 @@ groups. Do not replace these rules with SQL's default numeric scale, collation,
 null, empty-aggregate, or arithmetic behavior unless equivalence is established.
 Input conversion and row-size failures must remain enforced during aggregation.
 
+The [numeric aggregate contract](query.md#numeric-aggregate-contract)
+applies to complete fragments and partial results. Prove equivalence for
+each provider, operation and input type before delegation. Otherwise decline
+the aggregate and let the core reduce the original typed contributions.
+Run the [shared vectors](../test/data/numeric-aggregates.edn) against the
+local and provider paths. Check the plan as well as the result so a local
+fallback cannot be mistaken for a successful pushdown.
+
+- Keep floating `min` and `max` local until the provider reproduces native
+  comparison and tie selection for NaNs and both zero signs in both orders.
+  An unordered SQL scan gives no common order for a hidden aggregate.
+  Either enforce the same order for every aggregate and the local fold,
+  or prove order independence for the admitted inputs.
+- Check distinctness before reduction, including floating keys and `:with`.
+  For floating sums, verify NaN propagation, opposite infinities, overflow
+  and signed zero through the actual transport. A tolerance in a numerical
+  test cannot establish safe pushdown.
+- Decline ordinary PostgreSQL floating `sum` at planning time. Two maximum
+  finite doubles raise `22003` where the native sum returns positive infinity.
+  Retrying after an error would require a second read. Casting inputs to
+  `numeric` also changes the arithmetic. For `[1e16 1.0 -1e16]` in that
+  order the native sum is zero and the decimal sum is one.
+- Keep `variance`, `stddev` and `median` local. The current projection grammar
+  does not request these aggregates.
+- For integer sums, verify exact accumulation, intermediate overflow and the
+  decoded result type. A wider exact accumulator needs a proof that any
+  native overflow remains observable. For example, with nonnegative inputs
+  the final range check detects every overflowing prefix.
 
 ### Streaming reductions
 
@@ -1640,6 +1668,8 @@ inputs to source predicates, and that aggregates are `count`, `sum`, `min` or
 variables determine every boundary variable through `:cardinality :one`
 attributes, so no source tuple contributes to two keys of a native group. A
 provider without whole-query relational planning keeps keyed batches.
+Disjoint inputs alone do not prove that partial sums or extrema can merge
+under the [numeric aggregate contract](query.md#numeric-aggregate-contract).
 
 All fragment opens use one authorized session group/snapshot. Native and external
 stores still have independent snapshots. Empty prefixes produce no groups; they

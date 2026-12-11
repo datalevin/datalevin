@@ -1,0 +1,82 @@
+(ns datalevin.query.grouped-reference-test
+  (:require
+   [clojure.test :refer [deftest is testing]]
+   [datalevin.core :as d]
+   [datalevin.query :as q]
+   [datalevin.query.cache :as cache]
+   [datalevin.query.execute :as execute]
+   [datalevin.query.optimizer.grouped-reference :as grouped]
+   [datalevin.query.optimizer.parallel :as parallel]
+   [datalevin.query.plan.grouped-reference :as plan]))
+
+(def ^:private schema
+  {:record/day     {:db/valueType :db.type/long}
+   :record/root    {:db/valueType :db.type/ref}
+   :record/owner   {:db/valueType :db.type/ref}
+   :record/editors {:db/valueType :db.type/ref
+                    :db/cardinality :db.cardinality/many}})
+
+(def ^:private query
+  '[:find ?owner (count-distinct ?root) (count ?fact)
+    :in $ ?start ?end
+    :where
+    [?fact :record/root ?root]
+    [?fact :record/day ?fact-day]
+    [(<= ?start ?fact-day)] [(<= ?fact-day ?end)]
+    [?root :record/day ?root-day]
+    [(<= ?start ?root-day)] [(<= ?root-day ?end)]
+    [?root :record/owner ?owner]])
+
+(defn- entries []
+  (concat
+    (for [i (range 3000)]
+      (cond-> {:db/id (+ 10 i) :record/day (if (< i 60) 20 50)}
+        (pos? i) (assoc :record/owner (if (even? i) 1 2))
+        (= i 1)  (assoc :record/root 11 :record/editors [1 2])))
+    (for [i (range 900)]
+      {:db/id (+ 10000 i) :record/day 20 :record/root (+ 10 (mod i 60))})
+    (for [i (range 6000)]
+      {:db/id (+ 20000 i) :record/day 50 :record/root (+ 10 (mod i 3000))})
+    [{:db/id 3800 :record/day 65 :record/owner 1}
+     {:db/id 3900 :record/day 20 :record/root 3800}
+     {:db/id 3901 :record/day 65 :record/root 11}]))
+
+(deftest grouped-reference-access-preserves-the-join-and-aggregates
+  (with-open [^java.lang.AutoCloseable conn
+              (d/create-conn nil schema {:background-sampling? false})]
+    (d/transact! conn (entries))
+    (binding [q/*cache?* false
+              parallel/*max-workers* 2
+              parallel/*witness-keys-per-worker* 64]
+      (let [wide     #{[1 1499 3433] [2 1500 3451]}
+            narrow   #{[1 29 435] [2 30 451]}
+            explain  (d/explain {:run? true} query @conn 19 50)
+            context  (execute/plan-context* (cache/parsed-q query)
+                                            [@conn 19 50])
+            candidate (::plan/plan context)]
+        (is (= wide (set (:result explain))))
+        (is (= wide (set (binding [grouped/*enabled?* false]
+                             (d/q query @conn 19 50)))))
+        (is (= :grouped-reference
+               (get-in explain [:executed-plan-alternative :kind])))
+        (is (= :scan (get-in explain [:fused-aggregation :access])))
+        (is (= narrow (set (d/q query @conn 19 21))))
+        (when (is (some? candidate))
+          (testing "the materialized date domain can favor batched lookups"
+            (let [window [[:closed 19] [:closed 21]]
+                  result (plan/execute context
+                                       (assoc candidate :window window))]
+              (is (= narrow (set (get-in result [:fused-aggregation :rows]))))
+              (is (= :lookup
+                     (get-in result [:fused-aggregation-plan :access])))))
+          (testing "a stale schema proof is declined"
+            (let [stale (update candidate :schema-revision inc)]
+              (is (nil? (plan/execute context stale)))))))
+      (testing "a many-valued owner and WITH use ordinary aggregation"
+        (doseq [form [(update query (dec (count query)) assoc 1 :record/editors)
+                      (into query '[:with ?fact-day])]]
+          (let [explain (d/explain {:run? true} form @conn 19 50)]
+            (is (nil? (:fused-aggregation explain)))
+            (is (= (:result explain)
+                   (binding [grouped/*enabled?* false]
+                     (d/q form @conn 19 50))))))))))

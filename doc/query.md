@@ -172,6 +172,7 @@ rows or columns does the final result actually need?
 | Why a hash join reads only part of its target | [Batched hash-target lookups](#batched-hash-target-lookups) |
 | How the engine can compute a minimum or count without producing every joined tuple | [Ordered minima](#ordered-minima) and [exact plan counts](#exact-plan-counts) |
 | How grouped results preserve `:with` and evaluate arithmetic over aggregates | [Direct grouped reduction](#direct-grouped-reduction) |
+| How sums, averages and extrema handle overflow, NaN and signed zero | [Numeric aggregate contract](#numeric-aggregate-contract) |
 
 Use `(d/explain {} query db)` to inspect a plan. Use
 `(d/explain {:run? true} query db)` when you also want the result, actual
@@ -738,6 +739,109 @@ available to `:having` in their original output positions.
 Large distinct inputs with one group key and a single count can use a primitive
 long-to-int map. If the reducer sees a key of another type, it carries the
 existing counts into the general group map and resumes at that row.
+
+### Numeric aggregate contract
+
+This contract covers native JVM execution, federated queries and the planned
+Rust query engine. The reference is the
+[native batch reducer](../src/datalevin/built_ins.clj#L1229) on the
+**ordered contributions to one group**. These rules also apply when
+an aggregate feeds a rule, a join or a `:having` predicate.
+
+First deduplicate the complete `:find` and `:with` projection, then drop
+`:with` and reduce each group. Empty input produces no groups. Query keys
+distinguish `-0.0` from `+0.0` and equate NaNs of the same floating type.
+Predicates and `count-distinct` retain their own equivalence rules. For
+example, given just the two double zeros, `(count ?x)` sees two distinct
+input tuples and `(count-distinct ?x)` returns one. No tolerance applies to
+these decisions or to comparisons of aggregate outputs inside a query.
+
+**Encounter order.** Use the sequence of surviving tuples as they reach
+the local group reducer, after joins, filters and deduplication. For a
+direct source scan this follows cursor delivery wherever those operations
+preserve order. All aggregates in a group see the same tuple sequence.
+The result's `:order-by` cannot establish that sequence. Unordered scans
+may deliver different sequences on different executions.
+
+To delegate an order-sensitive operation, establish a common input order
+for local and delegated reduction or prove the same outcome for every
+admissible order. Finding a permutation that explains a returned value
+after the fact is insufficient. For example, over `[1.0 ##NaN 0.5]` no
+single order yields both `min = 0.5` and `max = NaN`. A leading NaN wins
+both extrema and a later NaN wins neither.
+
+**Sums and averages.** Fold from integer zero with native `+`. For `avg`,
+divide the resulting sum by the contribution count and return a double.
+
+- For `:long` inputs, use checked signed 64-bit addition. The sum is a
+  `:long`. Adding `1` to `9007199254740992` must give `9007199254740993`.
+  Overflow at any step is an arithmetic error, including in `avg`, even if a
+  later term would bring the total back into range. A final cast such as
+  `::int8` cannot restore lost precision or detect every intermediate overflow.
+- For `avg` over longs, divide the checked sum by the count exactly before
+  converting the quotient to a double. Convert an integral quotient directly.
+  For a ratio, match JVM `Ratio.doubleValue` by rounding to 16 significant
+  decimal digits with ties to even (`DECIMAL64`), then converting to binary64.
+  Thus `[9007199254740992 1 0]` averages to `3002399751580331.0`. Converting
+  the sum first gives `3002399751580330.5`. The average of `[2 -1 1]` is
+  `0.6666666666666667`.
+- For `:float` or `:double` inputs, both results are `:double`. A NaN
+  contribution or adding opposite infinities yields NaN. An infinity plus
+  finite values preserves its sign. Finite additions can overflow to the
+  corresponding infinity. Because the fold starts at zero, a single
+  `-0.0` gives `+0.0` for both operations.
+- Preserve native promotion, precision, result type and errors for other
+  numeric domains. An engine must never route an integer or decimal sum
+  through a double merely to implement aggregation.
+
+**Scalar min and max.** Keep the first value and replace it only on a
+strictly smaller or larger native `compare` result, respectively. Return
+the selected input with its original type and zero sign. Both zero signs
+tie. A floating NaN compares as a tie with a number in this reducer.
+
+| Ordered double inputs | `sum` | `avg` | `min` | `max` |
+| --- | --- | --- | --- | --- |
+| `[##NaN 1.0]` | NaN | NaN | NaN | NaN |
+| `[1.0 ##NaN]` | NaN | NaN | 1.0 | 1.0 |
+| `[##Inf ##-Inf]` | NaN | NaN | −∞ | +∞ |
+| `[-0.0 0.0]` | +0.0 | +0.0 | −0.0 | −0.0 |
+| `[0.0 -0.0]` | +0.0 | +0.0 | +0.0 | +0.0 |
+
+**Variance, standard deviation and median.** These are local batch
+operations. The Rust core must match the JVM reference before claiming
+support. Keep them out of delegated fragments and partial aggregation.
+
+- `variance` returns the population variance as a double. Compute `avg`
+  first, then revisit the same contributions in encounter order. Sum the
+  squared deviations from that mean and divide by the count, including
+  for a singleton. `stddev` takes the square root of that result. Preserve
+  both passes, including overflow in the mean and NaN propagation.
+- `median` sorts with native `compare`. Return the middle value for odd
+  counts. For even counts add the two middle values with native `+` and
+  divide by two, preserving the result type and any arithmetic errors.
+  For example, `[1 2]` yields the ratio `3/2`.
+
+**Conformance.** For the same ordered fold, require the same type and
+value or the same error. Compare floating results by bits after
+canonicalizing NaNs. NaN payloads are immaterial. Infinity signs and zero
+signs must match. When comparing different reduction orders, a workload
+may declare a tolerance only for `sum` and `avg` over floating inputs and
+only when both results are finite and nonzero. There is no universal error
+bound. Counts, extrema and reductions over exact inputs stay exact.
+
+Tolerance is for comparing independent numerical runs. It never authorizes
+a rewrite, a partial merge or delegation. Each must preserve the reference
+result for the established order or prove order independence.
+For example, let `M` be the largest finite double. The left fold of
+`[M -M -M]` gives `-M`, while summing the last two values first produces
+negative infinity. This change fails conformance. Use the reference fold
+when a plan cannot preserve the required behavior. The JVM parallel grouped
+reducer currently merges rounded subtotals and can fail this overflow case.
+
+The [shared test vectors](../test/data/numeric-aggregates.edn) specify
+ordered inputs and typed results for all three implementations. The
+[JVM tests](../test/datalevin/query/numeric_aggregate_test.clj) use query
+inputs so they can cover NaNs despite the [storage limits](limits.md).
 
 ### Native EAV materialization
 

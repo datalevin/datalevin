@@ -478,7 +478,16 @@ impl PartialEq for Value {
             return eq;
         }
         if let (Some(x), Some(y)) = (floating(self), floating(other)) {
-            return x == y || (x.is_nan() && y.is_nan());
+            // Shared numeric contract: numeric equality promotes across
+            // float/double, signed zeros compare equal, and NaNs equate
+            // only within the same floating type (query-key semantics).
+            return x == y
+                || (x.is_nan()
+                    && y.is_nan()
+                    && matches!(
+                        (self, other),
+                        (Value::Float(_), Value::Float(_)) | (Value::Double(_), Value::Double(_))
+                    ));
         }
         if let (Some(x), Some(y)) = (sequential(self), sequential(other)) {
             return x == y;
@@ -729,14 +738,20 @@ impl Hash for Value {
             },
             Value::Float(_) | Value::Double(_) => {
                 let x = floating(self).expect("floating");
-                let bits = if x == 0.0 {
-                    0
-                } else if x.is_nan() {
-                    f64::NAN.to_bits()
+                // NaN payloads are immaterial (contract); signed zero
+                // hashes as +0. NaN hashes by type so Float-NaN and
+                // Double-NaN stay in distinct buckets, matching eq.
+                let (tag, bits) = if x.is_nan() {
+                    match self {
+                        Value::Float(_) => (21_u8, f64::NAN.to_bits()),
+                        _ => (22_u8, f64::NAN.to_bits()),
+                    }
+                } else if x == 0.0 {
+                    (5_u8, 0)
                 } else {
-                    x.to_bits()
+                    (5_u8, x.to_bits())
                 };
-                (5_u8, bits).hash(state);
+                (tag, bits).hash(state);
             }
             Value::BigDec(v) => (6_u8, v).hash(state),
             Value::Ratio(n, d) => (7_u8, n, d).hash(state),
@@ -1163,6 +1178,12 @@ pub fn fast_thaw(bytes: &[u8]) -> Result<Value, ValueError> {
 
 /// Encode a value as headerless Nippy bytes.
 pub fn fast_freeze(value: &Value) -> Result<Vec<u8>, ValueError> {
+    Ok(nippy::fast_freeze(&nippy::Value::try_from(value)?)?)
+}
+
+/// Consuming variant: payloads move into the Nippy tree instead of
+/// deep-cloning the whole value first.
+pub fn fast_freeze_owned(value: Value) -> Result<Vec<u8>, ValueError> {
     Ok(nippy::fast_freeze(&nippy::Value::try_from(value)?)?)
 }
 
@@ -1829,7 +1850,9 @@ mod tests {
             (Value::Long(1), Value::BigInt(BigInt::from(1))),
             (Value::Float(1.5), Value::Double(1.5)),
             (Value::Double(0.0), Value::Double(-0.0)),
-            (Value::Double(f64::NAN), Value::Float(f32::NAN)),
+            // NaNs equate within the same floating type (query-key
+            // semantics, doc/query.md numeric aggregate contract).
+            (Value::Double(f64::NAN), Value::Double(f64::NAN)),
             (dec(10, 1), dec(100, 2)),
             (dec(0, 3), dec(0, -2)),
             (Value::Vector(vec![Value::Long(1)]), long_list.clone()),
@@ -1857,6 +1880,8 @@ mod tests {
             assert_eq!(hash_of(a), hash_of(b), "{a:?} {b:?}");
         }
         let unequal = [
+            // Cross-type NaNs never equate (same-type rule above).
+            (Value::Double(f64::NAN), Value::Float(f32::NAN)),
             (Value::Long(1), Value::Double(1.0)),
             (Value::Long(1), dec(1, 0)),
             (Value::Float(0.1), Value::Double(0.1)),
@@ -1962,5 +1987,40 @@ mod tests {
         assert!(ratio(1, 0).is_err());
         let whole = Value::ratio(BigInt::from(i64::MIN), BigInt::from(-1)).unwrap();
         assert!(matches!(whole, Value::BigInt(_)));
+    }
+}
+
+#[cfg(test)]
+mod float_contract_tests {
+    use super::*;
+
+    #[test]
+    fn numeric_equality_matches_shared_contract() {
+        // Cross-type promotion equates numerically equal values.
+        assert_eq!(Value::Float(1.5), Value::Double(1.5));
+        assert_eq!(Value::from(1.5_f32), Value::from(1.5_f64));
+        // Signed zeros compare equal (JVM `=` and hash both say 0).
+        assert_eq!(Value::Double(0.0), Value::Double(-0.0));
+        assert_eq!(Value::Float(0.0), Value::Float(-0.0));
+        assert_eq!(hash_of(&Value::Double(-0.0)), hash_of(&Value::Double(0.0)));
+        // NaNs equate only within the same floating type (query keys).
+        assert_eq!(Value::Double(f64::NAN), Value::Double(f64::NAN));
+        assert_eq!(Value::Float(f32::NAN), Value::Float(f32::NAN));
+        assert_ne!(Value::Float(f32::NAN), Value::Double(f64::NAN));
+        assert_ne!(Value::Double(f64::NAN), Value::Double(1.0));
+        // NaN payloads are immaterial for eq/hash within a type.
+        let nan_a = f64::from_bits(0x7ff8_0000_0000_0001);
+        let nan_b = f64::from_bits(0xfff8_0000_0000_0000);
+        assert_eq!(Value::Double(nan_a), Value::Double(nan_b));
+        assert_eq!(
+            hash_of(&Value::Double(nan_a)),
+            hash_of(&Value::Double(nan_b))
+        );
+        // Hash consistency: equal values hash equally.
+        assert_eq!(hash_of(&Value::Float(1.5)), hash_of(&Value::Double(1.5)));
+        assert_eq!(
+            hash_of(&Value::Float(f32::NAN)),
+            hash_of(&Value::Float(f32::NAN))
+        );
     }
 }

@@ -10,57 +10,11 @@ struct Cached {
     height: usize,
 }
 
-/// Total keyword-name bytes charged while defining `value`.
-///
-/// Keyword names are allocated once and shared by Arc, so cache hits do
-/// not replay this portion of the definition charge.
-fn keyword_payload_bytes(value: &Value) -> usize {
-    match value {
-        Value::Keyword(keyword) => keyword.len(),
-        Value::Vector(values)
-        | Value::List(values)
-        | Value::Seq(values)
-        | Value::Set(values)
-        | Value::SortedSet(values)
-        | Value::Queue(values)
-        | Value::StringArray(values)
-        | Value::ObjectArray(values)
-        | Value::SpillableVector(values) => values
-            .iter()
-            .map(keyword_payload_bytes)
-            .fold(0usize, usize::saturating_add),
-        Value::Deftype { fields, .. } => fields
-            .iter()
-            .map(keyword_payload_bytes)
-            .fold(0usize, usize::saturating_add),
-        Value::Map(values) | Value::SortedMap(values) => values
-            .iter()
-            .map(|(key, value)| {
-                keyword_payload_bytes(key).saturating_add(keyword_payload_bytes(value))
-            })
-            .fold(0usize, usize::saturating_add),
-        Value::MapEntry(entry) => {
-            keyword_payload_bytes(&entry.0).saturating_add(keyword_payload_bytes(&entry.1))
-        }
-        Value::Meta {
-            metadata, value, ..
-        } => keyword_payload_bytes(metadata).saturating_add(keyword_payload_bytes(value)),
-        Value::Datom {
-            attribute,
-            value,
-            tx,
-            ..
-        } => keyword_payload_bytes(attribute)
-            .saturating_add(keyword_payload_bytes(value))
-            .saturating_add(keyword_payload_bytes(tx)),
-        Value::Entity(value)
-        | Value::InterpretedFunction(value)
-        | Value::Record { fields: value, .. }
-        | Value::SpillableMap(value)
-        | Value::SpillableSet(value) => keyword_payload_bytes(value),
-        _ => 0,
-    }
-}
+// Keyword payload bytes actually charged during a definition interval
+// are tracked by the decoder (see `keyword_charged`) rather than
+// recomputed from the materialized value: a keyword obtained via a
+// cache/dictionary hit inside a definition was charged zero payload,
+// so recomputation would over-subtract and undercharge later hits.
 
 /// A bounded reader over a borrowed slice. Success advances by one value.
 /// Reusing it retains Nippy's cache session for freeze-to-out!/with-cache streams.
@@ -78,6 +32,10 @@ pub struct Decoder<'a> {
     physical_nodes: usize,
     physical_bytes: usize,
     suppress_physical: usize,
+    /// Keyword payload bytes charged by `keyword()` so far. Cache
+    /// definitions snapshot the delta over their read interval to
+    /// compute `clone_bytes` (hits replay no keyword payload).
+    keyword_charged: usize,
     cache: Vec<Option<Cached>>,
     dictionary: Option<&'a SharedDictionary>,
     dict_count: usize,
@@ -100,6 +58,7 @@ impl<'a> Decoder<'a> {
             physical_nodes: 0,
             physical_bytes: 0,
             suppress_physical: 0,
+            keyword_charged: 0,
             cache: Vec::new(),
             dictionary: None,
             dict_count: 0,
@@ -226,7 +185,9 @@ impl<'a> Decoder<'a> {
     }
     fn keyword(&mut self, width: u8) -> Result<Keyword> {
         let n = self.count(width)?;
-        self.charge(0, n.saturating_add(2 * std::mem::size_of::<usize>()))?;
+        let charged = n.saturating_add(2 * std::mem::size_of::<usize>());
+        self.charge(0, charged)?;
+        self.keyword_charged = self.keyword_charged.saturating_add(charged);
         let s = std::str::from_utf8(self.take(n)?).map_err(|_| self.err(ErrorKind::InvalidUtf8))?;
         Ok(s.into())
     }
@@ -323,14 +284,20 @@ impl<'a> Decoder<'a> {
         if index != self.cache.len() || index > 32767 {
             return Err(self.err(ErrorKind::InvalidCache));
         }
-        // Charge the cache slot's own metadata (Option<Cached> storage)
-        // and grow exactly by one, so retained capacity never exceeds
+        // Charge the cache slot's own metadata (Option<Cached> storage,
+        // ~80 bytes) as one Value-slot-equivalent so exact-budget
+        // accounting (`nodes × size_of::<Value>()`) stays coherent, and
+        // grow exactly by one so retained capacity never exceeds
         // charged entries. Definition charges below are unchanged.
-        self.charge(0, std::mem::size_of::<Option<Cached>>())?;
+        self.charge(0, std::mem::size_of::<Value>())?;
         self.cache.reserve_exact(1);
         self.cache.push(None); // Reserve before nested definitions; cycles fail.
-        let (physical_nodes, physical_bytes, previous_height) =
-            (self.physical_nodes, self.physical_bytes, self.height);
+        let (physical_nodes, physical_bytes, keyword_charged, previous_height) = (
+            self.physical_nodes,
+            self.physical_bytes,
+            self.keyword_charged,
+            self.height,
+        );
         self.height = depth;
         let value = self.value(depth)?;
         let height = self.height - depth;
@@ -349,10 +316,11 @@ impl<'a> Decoder<'a> {
         self.suppress_physical -= 1;
         charged?;
         // Later hits clone any Keywords inside the cached value, and
-        // those clones only bump shared Arcs. Remove every keyword
-        // payload from the stored hit cost; non-keyword payloads still
-        // own cloned storage.
-        let clone_bytes = bytes.saturating_sub(keyword_payload_bytes(&value));
+        // those clones only bump shared Arcs. Subtract the keyword bytes
+        // actually charged during this definition (hits inside it charged
+        // none, so occurrence-counting would over-subtract); non-keyword
+        // payloads still own cloned storage.
+        let clone_bytes = bytes.saturating_sub(self.keyword_charged - keyword_charged);
         self.cache[index] = Some(Cached {
             value: value.clone(),
             nodes,

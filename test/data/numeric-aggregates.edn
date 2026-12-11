@@ -1,0 +1,30 @@
+;; Each pair is [ordered-inputs [sum avg min max]]. Run :floating at
+;; both widths. The extrema keep their input width. Sum and avg are doubles.
+{:floating
+ [[[##NaN 1.0]      [##NaN ##NaN ##NaN ##NaN]]
+  [[1.0 ##NaN]      [##NaN ##NaN 1.0 1.0]]
+  [[1.0 ##NaN 0.5]  [##NaN ##NaN 0.5 1.0]]
+  [[##Inf ##-Inf]   [##NaN ##NaN ##-Inf ##Inf]]
+  [[##-Inf ##Inf]   [##NaN ##NaN ##-Inf ##Inf]]
+  [[1.0 ##Inf]      [##Inf ##Inf 1.0 ##Inf]]
+  [[1.0 ##-Inf]     [##-Inf ##-Inf ##-Inf 1.0]]
+  [[-0.0]           [0.0 0.0 -0.0 -0.0]]
+  [[-0.0 0.0]       [0.0 0.0 -0.0 -0.0]]
+  [[0.0 -0.0]       [0.0 0.0 0.0 0.0]]
+  [[1.0 2.0]        [3.0 1.5 1.0 2.0]]]
+ :long
+ [[[9007199254740992 1]
+   [9007199254740993 4503599627370496.0 1 9007199254740992]]
+  [[9007199254740992 1 0]
+   [9007199254740993 3002399751580331.0 0 9007199254740992]]
+  [[2 -1 1] [2 0.6666666666666667 -1 2]]]
+ ;; Local batch only. Each pair is [inputs [variance stddev median]].
+ :statistics
+ [[[1.0]       [0.0 0.0 1.0]]
+  [[1 2]       [0.25 0.5 3/2]]
+  [[1 2 3]     [0.6666666666666666 0.816496580927726 2]]
+  [[##Inf 1.0] [##NaN ##NaN ##Inf]]]
+ ;; Both sum and avg fail before the last contribution.
+ :long-overflow
+ [[9223372036854775807 1 -1]
+  [-9223372036854775808 -1 1]]}

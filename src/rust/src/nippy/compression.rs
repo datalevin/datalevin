@@ -12,20 +12,23 @@ pub enum Compression {
 
 /// Uses Nippy's standard NPY header and compressor framing, without encryption.
 pub fn freeze(value: &Value, compression: Compression) -> Result<Vec<u8>> {
-    let raw = fast_freeze(value)?;
     let err = |_| Error::new(ErrorKind::Compression, 4);
     let mut out = b"NPY".to_vec();
     match compression {
         Compression::None => {
+            // Freeze directly into the output buffer: no raw copy.
             out.push(0);
-            out.extend_from_slice(&raw);
+            fast_freeze_into(&mut out, value)?;
+            return Ok(out);
         }
         Compression::Lz4 => {
+            let raw = fast_freeze(value)?;
             out.push(8);
             out.extend_from_slice(&(raw.len() as u32).to_be_bytes());
             out.extend(lz4_flex::block::compress(&raw));
         }
         Compression::Snappy => {
+            let raw = fast_freeze(value)?;
             out.push(1);
             out.extend(
                 snap::raw::Encoder::new()
@@ -34,15 +37,18 @@ pub fn freeze(value: &Value, compression: Compression) -> Result<Vec<u8>> {
             );
         }
         Compression::Zstd => {
+            let raw = fast_freeze(value)?;
             out.push(20);
             out.extend(zstd::bulk::compress(&raw, 3).map_err(err)?);
         }
         Compression::Lzma2 => {
+            let raw = fast_freeze(value)?;
             out.push(11);
             out.extend_from_slice(&(raw.len() as u32).to_be_bytes());
-            let mut encoder = xz2::write::XzEncoder::new(Vec::new(), 0);
+            // Stream into the output tail instead of a temp Vec + copy.
+            let mut encoder = xz2::write::XzEncoder::new(&mut out, 0);
             encoder.write_all(&raw).map_err(err)?;
-            out.extend(encoder.finish().map_err(err)?);
+            encoder.finish().map_err(err)?;
         }
     }
     Ok(out)

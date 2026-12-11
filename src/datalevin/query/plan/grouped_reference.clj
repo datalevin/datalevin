@@ -1,0 +1,286 @@
+;;
+;; Copyright (c) Huahai Yang. All rights reserved.
+;; The use and distribution terms for this software are covered by the
+;; Eclipse Public License 2.0 (https://opensource.org/license/epl-2.0)
+;; which can be found in the file LICENSE at the root of this distribution.
+;; By using this software in any fashion, you are agreeing to be bound by
+;; the terms of this license.
+;; You must not remove this notice, or any other, from this software.
+;;
+(ns ^:no-doc datalevin.query.plan.grouped-reference
+  "Reduce references on a shared scalar range before owner enrichment."
+  (:require
+   [datalevin.bits :as bits]
+   [datalevin.constants :as c]
+   [datalevin.db :as db]
+   [datalevin.interface :as i]
+   [datalevin.lmdb :as lmdb]
+   [datalevin.query.optimizer.grouped-reference :as optimizer]
+   [datalevin.query.parallel :as parallel]
+   [datalevin.scan :as scan]
+   [datalevin.storage :as storage]
+   [datalevin.storage.metadata :as metadata]
+   [datalevin.storage.scan :as index-scan])
+  (:import
+   [datalevin.db DB]
+   [java.lang AutoCloseable]
+   [java.nio ByteBuffer]
+   [java.util Date Iterator List]
+   [org.eclipse.collections.api.block.procedure.primitive LongLongProcedure]
+   [org.eclipse.collections.impl.list.mutable FastList]
+   [org.eclipse.collections.impl.map.mutable.primitive LongLongHashMap]
+   [org.roaringbitmap.longlong Roaring64Bitmap]))
+
+(def ^:private batch-size 16384)
+(def ^:private sample-size 128)
+(def ^:private all-values [[:closed c/v0] [:closed c/vmax]])
+
+(defn- date-ids ^Roaring64Bitmap [lmdb {:keys [db/aid db/valueType]} window]
+  (let [ids     (Roaring64Bitmap.)
+        visited (long-array 1)]
+    (index-scan/ave-tuples-scan*
+      lmdb aid valueType [window] nil
+      (fn [entry]
+        (let [pos (aget visited 0)]
+          (when (zero? (bit-and pos 4095)) (parallel/check!))
+          (.addLong ids (.getLong ^ByteBuffer (lmdb/v entry) 0))
+          (aset-long visited 0 (inc pos)))))
+    ids))
+
+(defn- half-open-ranges [[[_ start] _ :as window] cuts]
+  (let [cuts (distinct cuts)]
+    (mapv (fn [lo high] [[:closed lo] high])
+          (cons start cuts)
+          (concat (map #(vector :open %) cuts) [(peek window)]))))
+
+(defn- date-ranges [window ^long workers]
+  (let [[[_ start] [_ end]] window
+        instant? (instance? Date start)
+        lo       (if instant? (.getTime ^Date start) (long start))
+        hi       (if instant? (.getTime ^Date end) (long end))
+        cuts     (into []
+                       (comp (map #(+' lo (quot (*' % (-' hi lo)) workers)))
+                             (filter #(< lo % hi))
+                             (map #(if instant? (Date. (long %)) (long %))))
+                       (range 1 workers))]
+    (half-open-ranges window cuts)))
+
+(defn- scan-parts [lmdb snapshot f ranges full-range]
+  (if (next ranges)
+    (let [parts (parallel/map-read lmdb snapshot f ranges)]
+      (if (every? some? parts) parts [(f full-range)]))
+    [(f full-range)]))
+
+(defn- window-ids
+  ^Roaring64Bitmap [{:keys [lmdb date window date-workers]} snapshot]
+  (let [[^Roaring64Bitmap ids & more]
+        (scan-parts lmdb snapshot #(date-ids lmdb date %)
+                    (date-ranges window date-workers) window)]
+    (doseq [^Roaring64Bitmap part more] (.or ids part))
+    ids))
+
+(defn- sample-refs [lmdb {:keys [db/aid]} ranks]
+  (let [keys (FastList.)]
+    (index-scan/ave-tuples-scan*
+      lmdb aid :db.type/ref [all-values] ranks
+      (fn [entry] (.add keys (bits/avg->inline-value (lmdb/k entry)))))
+    keys))
+
+(defn- posting-work
+  [{:keys [database lmdb reference reference-rows ref-attr root-keys]}
+   ^Roaring64Bitmap ids]
+  (let [rows  (long reference-rows)
+        n     (min rows (long sample-size))
+        ranks (long-array (map #(quot (*' (inc (* 2 %)) rows) (* 2 n))
+                               (range n)))
+        keys  (sample-refs lmdb reference ranks)
+        store (.-store ^DB database)
+        sizes (into {} (map #(vector % (max 1 (i/av-size store ref-attr %))))
+                    (distinct keys))
+        [live total-weight live-weight]
+        (reduce (fn [[live total-weight live-weight] root]
+                  (let [weight (/ 1.0 (double (sizes root)))
+                        hit?   (.contains ids (long root))]
+                    [(if hit? (inc (long live)) live)
+                     (+ (double total-weight) weight)
+                     (if hit? (+ (double live-weight) weight) live-weight)]))
+                [0 0.0 0.0] keys)]
+    ;; Ranks sample postings. Inverse list length weights each observation
+    ;; for the distinct-key estimate. Use plain weights for posting work.
+    (if (pos? (count keys))
+      [(* root-keys (/ (double live-weight) (double total-weight)))
+       (* rows (/ (double live) (count keys)))]
+      [0.0 0.0])))
+
+(defn- choose-access [plan ^Roaring64Bitmap ids]
+  (let [n           (.getLongCardinality ids)
+        optimistic (optimizer/access-costs plan n 0.0 0.0)]
+    (if (or (zero? n) (zero? (:reference-rows plan))
+            (<= (:lookup-upper-bound optimistic) (:scan optimistic)))
+      (assoc optimistic :access :lookup :scan-lower-bound? true)
+      (let [[keys postings] (posting-work plan ids)
+            costs           (optimizer/access-costs plan n keys postings)]
+        (assoc costs :estimated-live-keys keys :estimated-postings postings
+               :access (if (< (:scan costs) (:lookup costs)) :scan :lookup))))))
+
+(defn- read-batches [database schema attr more? next-id consume!]
+  (let [attrs  [[attr {:skip? false :cache-eids? false}]]
+        reader (storage/prepare-eav-scan-v-list schema attrs)]
+    (while (more?)
+      (parallel/check!)
+      (let [batch (FastList. (int batch-size))]
+        (loop [n 0]
+          (when (and (< n batch-size) (more?))
+            (.add batch (object-array [(next-id)]))
+            (recur (inc n))))
+        (let [^List rows (db/-eav-scan-v-list database batch 0 attrs reader)]
+          (dotimes [n (.size rows)]
+            (let [^objects row (.get rows n)]
+              (consume! (aget row 0) (aget row 1)))))))))
+
+(defn- lookup-part
+  ^LongLongHashMap [{:keys [database schema ref-attr]} ^Roaring64Bitmap ids
+                    [lower upper]]
+  (let [counts (LongLongHashMap.)
+        input  (if lower (.getLongIteratorFrom ids (long lower))
+                         (.getLongIterator ids))
+        more?  (if upper
+                 #(and (.hasNext input) (< (.peekNext input) (long upper)))
+                 #(.hasNext input))]
+    (read-batches database schema ref-attr more? #(.next input)
+                  (fn [_ root]
+                    (let [id (long root)]
+                      (when (.contains ids id) (.addToValue counts id 1)))))
+    counts))
+
+(defn- merge-counts ^LongLongHashMap [[^LongLongHashMap counts & more]]
+  (let [seen (long-array 1)]
+    (doseq [^LongLongHashMap part more]
+      (.forEachKeyValue part
+        (reify LongLongProcedure
+          (value [_ key n]
+            (let [pos (aget seen 0)]
+              (when (zero? (bit-and pos 4095)) (parallel/check!))
+              (.addToValue counts key n)
+              (aset-long seen 0 (inc pos))))))))
+  counts)
+
+(defn- lookup-counts [plan snapshot ^Roaring64Bitmap ids workers]
+  (let [n    (.getLongCardinality ids)
+        cuts (into [nil]
+                   (map #(.select ids (long (quot (*' % n) workers))))
+                   (range 1 workers))
+        parts
+        (scan-parts (:lmdb plan) snapshot #(lookup-part plan ids %)
+                    (partition 2 1 (conj cuts nil)) [nil nil])]
+    ;; A root can receive facts from several entity partitions. Merge it
+    ;; exactly once before counting that root toward its owner's threads.
+    [(merge-counts parts) (count parts)]))
+
+(defn- count-posting ^long [postings ^ByteBuffer key ^Roaring64Bitmap ids]
+  (.position key 0)
+  (loop [found? (lmdb/seek-key postings key :raw)
+         seen   0
+         hits   0]
+    (if found?
+      (let [^ByteBuffer value (lmdb/next-val postings)
+            eid               (.getLong value 0)]
+        (when (zero? (bit-and seen 4095)) (parallel/check!))
+        (recur (lmdb/has-next-val postings) (inc seen)
+               (if (.contains ids eid) (inc hits) hits)))
+      hits)))
+
+(defn- scan-counts
+  [lmdb {:keys [db/aid]} ^Roaring64Bitmap ids window]
+  (let [counts (LongLongHashMap.)
+        bounds (index-scan/ave-key-range aid :db.type/ref window)]
+    (scan/scan lmdb c/ave
+      (let [post-cursor (lmdb/get-cursor dbi rtx)]
+        (try
+          (with-open [^AutoCloseable keys
+                      (.iterator ^Iterable
+                                 (lmdb/iterate-key dbi rtx cur bounds :avg))
+                      ^AutoCloseable postings
+                      (lmdb/val-iterator
+                        (lmdb/iterate-list-val-full dbi rtx post-cursor))]
+            (loop [n 0]
+              (when (.hasNext ^Iterator keys)
+                (when (zero? (bit-and n 4095)) (parallel/check!))
+                (let [^ByteBuffer key (lmdb/k (.next ^Iterator keys))
+                      root            (long (bits/avg->inline-value key))]
+                  (when (.contains ids root)
+                    (let [hits (count-posting postings key ids)]
+                      (when (pos? hits) (.put counts root hits)))))
+                (recur (inc n)))))
+          (finally (lmdb/return-cursor dbi post-cursor))))
+      (throw e))
+    counts))
+
+(defn- count-owners
+  [{:keys [database schema owner-attr]} ^LongLongHashMap counts]
+  (let [keys     (.longIterator (.keySet counts))
+        threads  (LongLongHashMap.)
+        messages (LongLongHashMap.)]
+    (read-batches database schema owner-attr #(.hasNext keys) #(.next keys)
+                  (fn [root owner]
+                    (let [owner (long owner)]
+                      (.addToValue threads owner 1)
+                      (.addToValue messages owner (.get counts (long root))))))
+    {:threads threads :messages messages}))
+
+(defn- owner-result [parts]
+  (let [threads  (merge-counts (map :threads parts))
+        messages (merge-counts (map :messages parts))
+        keys     (.longIterator (.keySet threads))]
+    (loop [out (transient []) root-count 0 input-tuples 0]
+      (if (.hasNext keys)
+        (let [owner   (.next keys)
+              roots   (.get threads owner)
+              facts   (.get messages owner)]
+          (when (zero? (bit-and (count out) 4095)) (parallel/check!))
+          (recur (conj! out [owner roots facts])
+                 (+ root-count roots) (+ input-tuples facts)))
+        {:rows (persistent! out) :root-count root-count
+         :input-tuples input-tuples :group-count (.size threads)}))))
+
+(defn- execute-grouping
+  [{:keys [lmdb reference reference-rows summary] :as plan} snapshot]
+  (let [ids      (window-ids plan snapshot)
+        choice   (choose-access plan ids)
+        workers  (:scan-workers choice)
+        [parts readers]
+        (if (= :scan (:access choice))
+          (let [cuts  (sample-refs lmdb reference
+                                   (long-array
+                                     (map #(quot (*' % reference-rows) workers)
+                                          (range 1 workers))))
+                ;; Root partitions are disjoint through owner enrichment.
+                parts (scan-parts lmdb snapshot
+                                  #(count-owners
+                                     plan (scan-counts lmdb reference ids %))
+                                  (half-open-ranges all-values cuts)
+                                  all-values)]
+            [parts (count parts)])
+          (let [[counts readers]
+                (lookup-counts plan snapshot ids (:lookup-workers choice))]
+            [[(count-owners plan counts)] readers]))
+        grouped (owner-result parts)]
+    {:grouped grouped
+     :summary (merge summary choice (dissoc grouped :rows)
+                     {:window-size (.getLongCardinality ids)
+                      :readers readers})}))
+
+(defn execute
+  "Aggregate within the caller's read snapshot. A schema change invalidates
+   the cardinality proof and requests the conventional replan."
+  [context {:keys [lmdb schema-revision] :as plan}]
+  (let [rtx (i/get-rtx lmdb)]
+    (try
+      (when (= (long schema-revision) (metadata/schema-revision lmdb))
+        (let [{:keys [grouped summary]}
+              (binding [storage/*parallel-list-scan?* false]
+                (execute-grouping plan (parallel/snapshot-id rtx)))]
+          (assoc context :rels [] :late-clauses []
+                 :fused-aggregation grouped
+                 :fused-aggregation-plan summary)))
+      (finally (i/return-rtx lmdb rtx)))))
