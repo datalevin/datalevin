@@ -578,6 +578,9 @@
         ctx        (sci/init (update i/sci-opts :namespaces
                                      merge {'clojure.core {'*e last-error}}))]
     (sci/with-bindings {sci/ns     @sci/ns
+                        sci/in     *in*
+                        sci/out    *out*
+                        sci/err    *err*
                         last-error @last-error}
       (loop []
         (prompt ctx)

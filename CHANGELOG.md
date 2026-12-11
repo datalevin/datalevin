@@ -6,6 +6,7 @@
 - [Federation] `q-reducible` for streaming results.
 
 ### Fixed
+- [dtlv] missing *out* and *in* bound for `exec`.
 - [Planner] cap cost estimation overflow.
 - [Planner] remove accidental clause order dependencies.
 

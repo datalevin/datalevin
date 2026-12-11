@@ -63,3 +63,12 @@
       (is (nil? (evaluate "(Thread/sleep 0)")))
       (doseq [value [nil true false 42 "text"]]
         (is (= value (evaluate (pr-str value))))))))
+
+(deftest exec-code-prints-to-host-streams
+  (is (= "42\nnil\n" (with-out-str (i/exec-code "(println 42)"))))
+  (let [err (java.io.StringWriter.)]
+    (binding [*err* err]
+      (is (= "nil\n"
+             (with-out-str
+               (i/exec-code "(binding [*out* *err*] (println :x))")))))
+    (is (= ":x\n" (str err)))))

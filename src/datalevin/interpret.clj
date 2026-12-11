@@ -131,6 +131,8 @@
   (let [f (io/file f)
         s (slurp f)]
     (sci/with-bindings {sci/ns   @sci/ns
+                        sci/out  *out*
+                        sci/err  *err*
                         sci/file (.getAbsolutePath f)}
       (sci/eval-string* ctx s))))
 
@@ -139,7 +141,9 @@
   Datalevin functions and some Clojure core functions."
   [code]
   (let [reader (sci/reader code)]
-    (sci/with-bindings {sci/ns @sci/ns}
+    (sci/with-bindings {sci/ns  @sci/ns
+                        sci/out *out*
+                        sci/err *err*}
       (loop []
         (let [next-form (sci/parse-next ctx reader)]
           (when-not (= ::sci/eof next-form)
