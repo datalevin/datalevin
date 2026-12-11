@@ -655,8 +655,11 @@
             (emit-synchronized-bitset-relation rows values head-vars)
             head-vars args))))))
 
-(defn eval-full-synchronized-eav
-  [{:keys [^DB db base links head-vars]} args]
+(defn- full-synchronized-rows
+  "Run the dense synchronized fixed point over the whole domain. Returns
+   `[results values ordinals]`, or nil when the domain is too large for
+   dense rows. Row x of `results` holds the y values derived for x."
+  [^DB db base links]
   (let [tuple-cache        (HashMap.)
         tuples-for         (fn [attr]
                              (or (.get tuple-cache attr)
@@ -684,9 +687,40 @@
                         right-tuples ordinals (:bound-side (nth links 1))
                         domain-size)]
           (synchronized-bitset-fixed-point! results left right domain-size)
-          (map-rule-result
-            (emit-synchronized-bitset-relation results values head-vars)
-            head-vars args))))))
+          [results values ordinals])))))
+
+(defn eval-full-synchronized-eav
+  [{:keys [^DB db base links head-vars]} args]
+  (when-let [[results values] (full-synchronized-rows db base links)]
+    (map-rule-result
+      (emit-synchronized-bitset-relation results values head-vars)
+      head-vars args)))
+
+(def ^:private ^:const ^long bound-synchronized-full-scan-min-demand 128)
+
+(def ^:private ^:const ^double bound-synchronized-full-scan-demand-ratio
+  0.5)
+
+(defn- full-synchronized-answers
+  "Answers for one bound argument read from the full dense fixed point, or
+   nil when the domain is too large for dense rows."
+  [^DB db base links bound-idx traversal-value]
+  (when-let [[^objects results ^FastList values ^HashMap ordinals]
+             (full-synchronized-rows db base links)]
+    (let [answers (FastList.)]
+      (when-let [^Number ordinal (.get ordinals traversal-value)]
+        (let [b (.intValue ordinal)]
+          (if (zero? (long bound-idx))
+            (when-let [^BitSet row (aget results b)]
+              (loop [y (.nextSetBit row 0)]
+                (when-not (neg? y)
+                  (.add answers (.get values y))
+                  (recur (.nextSetBit row (unchecked-inc-int y))))))
+            (dotimes [x (alength results)]
+              (when-let [^BitSet row (aget results x)]
+                (when (.get row b)
+                  (.add answers (.get values x))))))))
+      answers)))
 
 (defn- opposite-eav-side
   [side]
@@ -751,53 +785,74 @@
               (when (.add demanded successor)
                 (.addLast discover successor)))))))
 
-    ;; Seed every demanded subproblem with its base facts. Thereafter each new
-    ;; result is propagated exactly once to the callers that depend on it.
-    (let [results (HashMap.)
-          pending (HashMap.)
-          queued  (HashSet.)
-          queue   (ArrayDeque.)]
-      (doseq [node demanded]
-        (when-let [values ^List (.get base-index node)]
-          (let [seen (HashSet.)]
-            (.put results node seen)
-            (add-pending-values! pending queued queue node values seen))))
-      (while (not (.isEmpty queue))
-        (let [node    (.removeFirst queue)
-              _       (.remove queued node)
-              delta   ^List (.remove pending node)
-              callers ^List (.get dependents node)]
-          (when (and delta
-                     callers)
-            (dotimes [i (.size callers)]
-              (let [caller     (.get callers i)
-                    seen       (or (.get results caller)
-                                   (let [seen (HashSet.)]
-                                     (.put results caller seen)
-                                     seen))
-                    existing   ^FastList (.get pending caller)
-                    next-delta (or existing (FastList.))
-                    before     (.size next-delta)]
-                (dotimes [j (.size delta)]
-                  (let [outputs ^List (.get output-index (.get delta j))]
-                    (when outputs
-                      (dotimes [k (.size outputs)]
-                        (let [output (.get outputs k)]
-                          (when (.add ^HashSet seen output)
-                            (.add next-delta output)))))))
-                (when (< before (.size next-delta))
-                  (when-not existing
-                    (.put pending caller next-delta))
-                  (when (.add queued caller)
-                    (.addLast queue caller))))))))
-      (let [answers ^HashSet (.get results traversal-value)
-            tuples  (FastList. (int (if answers (.size answers) 0)))]
-        (when answers
-          (doseq [answer answers]
+    ;; When demand reaches most of the domain, the demand-driven evaluation
+    ;; computes nearly the full relation with per-value hashing. The dense
+    ;; full fixed point then costs less; read the bound row from it.
+    (if-let [^List full-answers
+             (when (and (>= (.size demanded)
+                            bound-synchronized-full-scan-min-demand)
+                        (>= (double (.size demanded))
+                            (* bound-synchronized-full-scan-demand-ratio
+                               (double (.size base-index)))))
+               (full-synchronized-answers
+                 db base links bound-idx traversal-value))]
+      (let [tuples (FastList. (int (.size full-answers)))]
+        (dotimes [i (.size full-answers)]
+          (let [answer (.get full-answers i)]
             (.add tuples
                   (if (zero? bound-idx)
                     (object-array [bound-value answer])
                     (object-array [answer bound-value])))))
         (map-rule-result
           (r/relation! (zipmap head-vars (range)) tuples)
-          head-vars args)))))
+          head-vars args))
+      ;; Seed every demanded subproblem with its base facts. Thereafter each new
+      ;; result is propagated exactly once to the callers that depend on it.
+      (let [results (HashMap.)
+            pending (HashMap.)
+            queued  (HashSet.)
+            queue   (ArrayDeque.)]
+        (doseq [node demanded]
+          (when-let [values ^List (.get base-index node)]
+            (let [seen (HashSet.)]
+              (.put results node seen)
+              (add-pending-values! pending queued queue node values seen))))
+        (while (not (.isEmpty queue))
+          (let [node    (.removeFirst queue)
+                _       (.remove queued node)
+                delta   ^List (.remove pending node)
+                callers ^List (.get dependents node)]
+            (when (and delta
+                       callers)
+              (dotimes [i (.size callers)]
+                (let [caller     (.get callers i)
+                      seen       (or (.get results caller)
+                                     (let [seen (HashSet.)]
+                                       (.put results caller seen)
+                                       seen))
+                      existing   ^FastList (.get pending caller)
+                      next-delta (or existing (FastList.))
+                      before     (.size next-delta)]
+                  (dotimes [j (.size delta)]
+                    (let [outputs ^List (.get output-index (.get delta j))]
+                      (when outputs
+                        (dotimes [k (.size outputs)]
+                          (let [output (.get outputs k)]
+                            (when (.add ^HashSet seen output)
+                              (.add next-delta output)))))))
+                  (when (< before (.size next-delta))
+                    (when-not existing
+                      (.put pending caller next-delta))
+                    (when (.add queued caller)
+                      (.addLast queue caller))))))))
+        (let [answers ^HashSet (.get results traversal-value)
+              tuples  (FastList. (int (if answers (.size answers) 0)))]
+          (when answers
+            (doseq [answer answers]
+              (.add tuples
+                    (if (zero? bound-idx)
+                      (object-array [bound-value answer])
+                      (object-array [answer bound-value])))))
+          (map-rule-result
+            (r/relation! (zipmap head-vars (range)) tuples)
+            head-vars args))))))

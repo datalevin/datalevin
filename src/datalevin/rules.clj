@@ -91,13 +91,24 @@
           (vary-meta assoc ::clause/required-heads? true)))
     rules))
 
+(defn- canonical-branches
+  "Branches and body clauses in canonical content order. Neither branch nor
+   clause position may influence a planning decision."
+  [branches]
+  (vec (sort-by dp/canonical-clause-key
+                (map (fn [[head & body]]
+                       (into [head] (sort-by dp/canonical-clause-key body)))
+                     branches))))
+
 (defn parse-rules
   [rules]
   (let [rules  (if (string? rules) (edn/read-string rules) rules)
         parsed (dp/parse-rules rules)]
-    ;; Reuse validation's parsed headers. Ordinary rules keep their original
-    ;; grouped branches without an additional copying/normalization pass.
-    (reduce normalize-required-rule (group-by ffirst rules) parsed)))
+    ;; Reuse validation's parsed headers; only branch and clause order are
+    ;; normalized before required-input handling.
+    (reduce normalize-required-rule
+            (update-vals (group-by ffirst rules) canonical-branches)
+            parsed)))
 
 (defprotocol INode
   (lowlink [this])

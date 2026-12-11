@@ -17,6 +17,7 @@
    [datalevin.interface :as i]
    [datalevin.lmdb :as l]
    [datalevin.query.optimizer.ordered-minimum :as planner]
+   [datalevin.storage.scan :as scan]
    [datalevin.timeout :as timeout])
   (:import
    [datalevin.db DB]
@@ -147,6 +148,23 @@
     (let [kv (.-lmdb ^Store (.-store ^DB database))]
       (when-not (l/writing? kv) kv))))
 
+(defn- constant-selectivity
+  "Exact share of an attribute's AVE entries that equal a constant, read
+  from the counted index on the caller's snapshot."
+  [kv]
+  (fn [{:keys [aid type v]}]
+    (let [population (long (i/list-range-count
+                             kv c/ave
+                             (scan/ave-key-range
+                               aid type [[:closed c/v0] [:closed c/vmax]])
+                             :avg))]
+      (when (pos? population)
+        (/ (double (i/list-range-count
+                     kv c/ave
+                     (scan/ave-key-range aid type [[:closed v] [:closed v]])
+                     :avg))
+           (double population))))))
+
 (defn- plan-at
   [kv rtx shape attributes]
   (let [schema (into {}
@@ -156,7 +174,7 @@
                           (custom/metadata-value-at kv rtx c/schema attr
                                                     :attr)]))
                      attributes)]
-    (planner/plan shape schema)))
+    (planner/plan shape schema (constant-selectivity kv))))
 
 (defn probe
   "Inspect the referenced schema and run all witnesses on the same snapshot.

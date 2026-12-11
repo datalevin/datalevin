@@ -419,6 +419,39 @@ separate warmup JVM. The Neo4j run used a 4 GiB page cache.
 
 </details>
 
+## LDBC SNB BI SF1
+
+The Business Intelligence task covers 15 read-query variants with five
+published SF1 parameter bindings each. The queries include friend triangles,
+message and tag joins, negation, and ranked aggregates. Each pass reports
+query latency in EDN and checks all 75 ordered answers against the reference
+SQL. A failed binding makes the command exit nonzero.
+
+Use the SF1 composite-merged-fk graph and SF1 parameters from the
+[LDBC SNB BI data downloads][bi-data]. Check out the [BI reference][bi-ref].
+Set `BI_GRAPH` to the extracted `graphs/csv/bi/composite-merged-fk` directory,
+`BI_REFERENCE` to the reference checkout, and `BI_SF1_PARAMETERS` to the
+extracted `parameters-sf1` directory. Install `duckdb==1.4.4` and `pytz` in the
+Python environment. The preparation step applies the 2012-11-29 update batch
+to reproduce the snapshot used by the BI queries.
+
+Run from `benchmarks/LDBC-SNB-bench`:
+
+```bash
+work=$(mktemp -d /tmp/datalevin-bi-sf1.XXXXXXXX)
+python scripts/prepare-bi.py "$BI_GRAPH" "$BI_REFERENCE/umbra" "$work/snapshot"
+clojure -M:bi-load "$work/snapshot" "$work/db"
+python scripts/bi-sf1-oracle.py "$work/snapshot/snapshot.duckdb" \
+  "$BI_REFERENCE" "$BI_SF1_PARAMETERS" "$work/oracle.txt"
+clojure -M:bi-bench "$work/db" "$work/oracle.txt" > "$work/results.edn"
+```
+
+For latency comparisons, run the benchmark command once for warmup, then
+collect results from a second invocation on the same store.
+
+[bi-data]: https://github.com/ldbc/ldbc_snb_bi/blob/47dd38b40844ecdb0e42e5a610c369535304786d/snb-bi-pre-generated-data-sets.md
+[bi-ref]: https://github.com/ldbc/ldbc_snb_bi/tree/47dd38b40844ecdb0e42e5a610c369535304786d
+
 ## References
 
 1. [LDBC SNB benchmark and specifications](https://ldbcouncil.org/benchmarks/snb/)

@@ -28,7 +28,7 @@
    [datalevin.query.source.value :as value :refer [fail!]]
    [datalevin.spill :as spill])
   (:import
-   [datalevin.parser Constant Pattern Predicate Variable]
+   [datalevin.parser Constant FindRel FindTuple Pattern Predicate Variable]
    [datalevin.utl QueryKey$KeyMap QueryKey$KeySet]
    [java.io Closeable]))
 
@@ -50,6 +50,24 @@
 (defn- fresh
   [taken stem]
   (first (remove taken (map #(symbol (str "?fragment_" stem "_" %)) (range)))))
+
+(defn- determined
+  "Variables whose value one binding of seed fixes: values of cardinality-one
+  attributes of determined entities, transitively."
+  [descriptors patterns seed]
+  (loop [out seed]
+    (let [more (reduce
+                 (fn [out {:keys [source-symbol terms]}]
+                   (let [[[ek e] [_ a] [vk v]] terms]
+                     (if (and (= :var ek vk)
+                              (contains? out e)
+                              (= :one (get-in (descriptors source-symbol)
+                                              [:logical-schema :attributes a
+                                               :cardinality])))
+                       (conj out v)
+                       out)))
+                 out patterns)]
+      (if (= more out) out (recur more)))))
 
 (defn- fragment-shape
   [compilation input external elements]
@@ -190,20 +208,43 @@
                     (conj {:variable  witness-var
                            :type      :long
                            :nullable? false})))
-            columns
-            (mapv
-              (fn [i element]
-                {:variable (fresh taken (str "column_" i))
-                 :type     (if (= :variable (:kind element))
-                             (if (= group-var (:variable element))
-                               :long
-                               (types (:variable element)))
-                             (if (#{:count :count-distinct} (:operator element))
-                               :long
-                               :data))
-                 :nullable?
-                 (boolean (#{:min :max} (:operator element)))})
-              (range) remote-find)]
+            column      (fn [prefix i element]
+                          {:variable (fresh taken (str prefix i))
+                           :type     (if (= :variable (:kind element))
+                                       (if (= group-var (:variable element))
+                                         :long
+                                         (types (:variable element)))
+                                       (if (#{:count :count-distinct}
+                                             (:operator element))
+                                         :long
+                                         :data))
+                           :nullable?
+                           (boolean (#{:min :max} (:operator element)))})
+            columns     (mapv #(column "column_" %1 %2) (range) remote-find)
+            partials    (into [] (comp (filter #(= :aggregate (:kind %)))
+                                       (distinct))
+                              elements)
+            grouped
+            (when (and aggregate?
+                       (empty? native-with)
+                       (seq native-find)
+                       (every? #(if (= :variable (:kind %))
+                                  (native-vars (:variable %))
+                                  (#{:count :sum :min :max} (:operator %)))
+                               elements)
+                       (empty? (set/difference parameters bound))
+                       (or (every? #(#{:min :max} (:operator %)) partials)
+                           (set/subset?
+                             anchors
+                             (determined descriptors (:remote clauses)
+                                         (into (set with)
+                                               (map :variable) partials)))))
+              (let [find (into (mapv #(hash-map :kind :variable :variable %)
+                                     boundary)
+                               partials)]
+                {:find    find
+                 :with    with
+                 :columns (mapv #(column "grouped_" %1 %2) (range) find)}))]
         {:native-entries native
          :prefix-vars    prefix-vars
          :native-find    native-find
@@ -213,6 +254,26 @@
          :aggregate?     aggregate?
          :group-var      group-var
          :witness-var    witness-var
+         ;; With many keys, one statement grouped by the boundary replaces
+         ;; keyed statements; the native side joins its partial aggregates.
+         :grouped
+         (when grouped
+           (assoc grouped
+                  :boundary boundary
+                  :request
+                  (merge
+                    (:request (first (:groups prepared)))
+                    {:mode              :relational
+                     :semantics-version 1
+                     :sources           (mapv #(select-keys % [:symbol
+                                                               :descriptor])
+                                              external)
+                     :clauses           (:remote clauses)
+                     :bindings          (select-keys (:bindings input)
+                                                     remote-vars)
+                     :find              (:find grouped)
+                     :with              (:with grouped)
+                     :columns           (:columns grouped)})))
          :prefix-query   (parser/map->Query
                            {:qfind  (parser/->FindRel
                                       (mapv parser/->Variable prefix-vars))
@@ -301,7 +362,19 @@
                       (vals (:constraints response)))))
                 (retain! runtime response)
                 (rt/own! runtime #(control/release! token))
-                (assoc shape :response (value/owned-copy response)))
+                (let [grouped (:grouped shape)
+                      plan    (when grouped
+                                (relational/local-plan!
+                                  runtime nil (:provider shape)
+                                  (:request grouped)
+                                  (parser/map->Query
+                                    {:qfind (parser/->FindRel
+                                              (mapv #(parser/->Variable
+                                                       (:variable %))
+                                                    (:columns grouped)))})))]
+                  (assoc shape
+                         :response (value/owned-copy response)
+                         :grouped (when plan (assoc grouped :plan plan)))))
               (do (control/release! token) nil))
             (catch Throwable e (control/release! token) (throw e)))))
       (finally (control/release! workspace)))))
@@ -582,6 +655,70 @@
     (when-let [e @error]
       (throw e))))
 
+(defn- grouped-query
+  "The original query over partial rows: each aggregate combines its
+  partials, and the boundary keeps the partials of distinct keys apart."
+  [parsed grouped]
+  (let [n       (count (:boundary grouped))
+        partial (zipmap (subvec (:find grouped) n)
+                        (map :variable (subvec (:columns grouped) n)))
+        combine {:count 'sum :sum 'sum :min 'min :max 'max}
+        element (fn [e]
+                  (if-let [p (when (parser/aggregate? e)
+                               (relational/projection e))]
+                    (assoc e
+                           :fn (parser/->PlainSymbol (combine (:operator p)))
+                           :args [(parser/->Variable (partial p))])
+                    e))
+        find    (:qfind parsed)
+        find    (if (or (instance? FindRel find) (instance? FindTuple find))
+                  (update find :elements #(mapv element %))
+                  (update find :element element))
+        found   (set (parser/find-vars find))]
+    (assoc parsed :qfind find
+           :qwith (mapv parser/->Variable
+                        (remove found (:boundary grouped))))))
+
+(defn- grouped-rows!
+  "Join one statement's partial rows, one per boundary key, to the native
+  prefix groups. Keys without a native group are dropped."
+  [runtime shape session groups query]
+  (let [{:keys [boundary plan]} (:grouped shape)
+        n        (count boundary)
+        check!   #(control/check-active! (:control runtime))
+        partials (QueryKey$KeyMap.)
+        _        (doseq [row (relational/rows!
+                                runtime (assoc plan :group session))]
+                   (check!)
+                   ;; A returned group has facts, so even min and max are set.
+                   (ensure! (and (every? some? (subvec row n))
+                                 (nil? (.put partials (subvec row 0 n)
+                                             (subvec row n))))))
+        found    (zipmap (map :variable (drop n (:columns (:grouped shape))))
+                         (range))
+        place    (zipmap boundary (range))
+        vars     (into (vec (parser/find-vars (:qfind query)))
+                       (map :symbol) (:qwith query))
+        out      (spill/new-spillable-set nil {:spill-threshold
+                                               Long/MAX_VALUE})]
+    (doseq [group groups
+            values @(:bindings group)
+            :let [key (subvec values 0 n)
+                  partial (.get partials key)]
+            :when partial]
+      (check!)
+      ;; The host is one native row of the group: only find values are
+      ;; shared by all its rows, so boundary values come from the key.
+      (let [row (mapv #(cond (place %)  (nth key (place %))
+                             (found %)  (nth partial (found %))
+                             :else      (get (:host group) %))
+                      vars)]
+        (retain! runtime row)
+        (reserve! runtime 192)
+        (.cons ^clojure.lang.IPersistentCollection out
+               (value/owned-copy row))))
+    out))
+
 (defn try!
   "Compile the native prefix through the shared compiler. Return nil before
   acquisition on decline or an oversized complete aggregate group; never split
@@ -603,16 +740,32 @@
                 groups  (when execute?
                           (prepare-groups! prefix-runtime shape relation))
                 batches (when execute?
-                          (batches shape groups))]
-            (when (or (not execute?) (some? batches))
+                          (batches shape groups))
+                ;; Keys that do not fit one keyed statement go to the grouped
+                ;; statement, whose cost does not grow with the key count.
+                grouped? (and execute?
+                              (:grouped shape)
+                              (or (nil? batches) (next batches)))]
+            (when (or (not execute?) (some? batches) grouped?)
               (let [sessions (session/acquire! runtime (:prepared compilation))
                     session  (first sessions)]
                 (ensure!
                   (inl/implements-protocol? source/IRelationalFragmentSession
                               (:session session)))
                 (describe! runtime compilation shape sessions)
-                (if-not execute?
+                (cond
+                  (not execute?)
                   {:result nil :fragment? true}
+                  grouped?
+                  (let [parsed (get-in compilation [:compiled :parsed])
+                        query  (grouped-query parsed (:grouped shape))]
+                    {:fragment? true
+                     :result
+                     (relational/finish!
+                       runtime query nil
+                       (grouped-rows! runtime shape session groups query)
+                       false)})
+                  :else
                   (let [bounded
                         (window/collector!
                           runtime (get-in compilation [:compiled :parsed]))

@@ -1603,10 +1603,23 @@ Core uses opaque native group/witness IDs to preserve native find grouping,
 `:with` multiplicity, and query-key distinctness before aggregation. A native
 aggregate group is indivisible. Complete groups may share an input batch; if
 any group cannot fit a binding batch, core falls back before source acquisition.
-It never merges partial sums/counts or assumes unique customer names. Source-only
-`:with` variables remain in the delegated projection; native-only witnesses are
-represented by an opaque ID in `:with`. Non-aggregate fragments correlate rows
-back to their native witnesses before shared final result processing.
+It does not assume unique customer names. Source-only `:with` variables remain
+in the delegated projection; native-only witnesses are represented by an opaque
+ID in `:with`. Non-aggregate fragments correlate rows back to their native
+witnesses before shared final result processing.
+
+When the keys do not fit one binding batch, an aggregate fragment may instead
+run one input-free whole-query relational request (`-plan-relational`,
+negotiated with the fragment plan) that groups partial aggregates by the
+boundary variables. Core joins its rows, one per boundary key, to the native
+groups and combines the partials with the shared result processor: counts and
+sums add, minima and maxima reduce. This requires that every non-aggregate find
+variable is native, that there are no native `:with` variables or native
+inputs to source predicates, and that aggregates are `count`, `sum`, `min` or
+`max`. Counts and sums combine only when the source's `:with` and aggregate
+variables determine every boundary variable through `:cardinality :one`
+attributes, so no source tuple contributes to two keys of a native group. A
+provider without whole-query relational planning keeps keyed batches.
 
 All fragment opens use one authorized session group/snapshot. Native and external
 stores still have independent snapshots. Empty prefixes produce no groups; they

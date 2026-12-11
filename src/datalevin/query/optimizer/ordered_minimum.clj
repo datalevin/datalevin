@@ -91,41 +91,100 @@
                 (reduced nil)))
             {} bindings)))
 
+(def ^:private ^:const unknown-selectivity 0.5)
+
+(defn- content-key
+  "Order-independent tie-break: attribute and constant first, variable
+  names last. Clause position never decides a step."
+  [{:keys [attr v e]}]
+  [(str attr) (if (symbol? v) "" (pr-str v)) (str e) (str v)])
+
+(defn- pattern-selectivity
+  [selectivity {:keys [v] :as pattern}]
+  (if (symbol? v)
+    unknown-selectivity
+    (double (or (selectivity pattern) 1.0))))
+
+(defn- reachable-selectivity
+  "Smallest selectivity of a constant check reachable from `var` through
+  patterns not yet placed, without passing through bound variables. A step
+  that leads to a selective check lets the witness fail early."
+  [selectivity remaining bound var]
+  (loop [frontier [var]
+         seen     (conj (set bound) var)
+         best     1.0]
+    (if-let [x (first frontier)]
+      (let [[best next]
+            (reduce
+              (fn [[best next] {:keys [e v] :as p}]
+                (cond
+                  (and (= e x) (not (symbol? v)))
+                  [(min best (pattern-selectivity selectivity p)) next]
+
+                  (and (= e x) (symbol? v) (not (seen v)))
+                  [best (conj next v)]
+
+                  (and (= v x) (not (seen e)))
+                  [best (conj next e)]
+
+                  :else [best next]))
+              [best []] remaining)]
+        (recur (into (vec (rest frontier)) next)
+               (into seen next)
+               best))
+      best)))
+
 (defn- next-pattern
-  [bound remaining]
-  ;; Prefer scalar checks to opening another posting list. Preserve clause
-  ;; order among equally priced steps.
-  (or (some #(when (bound (:e %)) %) remaining)
-      (some #(when (and (= :db.type/ref (:type %))
-                        (:indexed? %)
-                        (bound (:v %)))
-               %)
-            remaining)))
+  "Choose the next witness step by cost, independent of clause order:
+  checks that can fail come first, most selective first; then scalar
+  steps that bind a value; then posting lists. Within a class, a step that
+  reaches a more selective check goes first."
+  [selectivity bound remaining]
+  (let [check?   #(and (bound (:e %))
+                       (or (not (symbol? (:v %))) (bound (:v %))))
+        binder?  #(and (bound (:e %)) (symbol? (:v %)) (not (bound (:v %))))
+        reverse? #(and (= :db.type/ref (:type %))
+                       (:indexed? %)
+                       (bound (:v %))
+                       (not (bound (:e %))))
+        best     (fn [score ps]
+                   (when (seq ps)
+                     (first (sort-by (juxt score content-key) ps))))]
+    (or (best #(pattern-selectivity selectivity %)
+              (filter check? remaining))
+        (best #(reachable-selectivity selectivity remaining bound (:v %))
+              (filter binder? remaining))
+        (best #(reachable-selectivity selectivity remaining bound (:e %))
+              (filter reverse? remaining)))))
 
 (defn- witness-plan
-  [patterns target]
+  [selectivity patterns target]
   (when-let [{:keys [e v] :as root}
-             (some
-               #(when (and (= target (:v %))
-                           (:indexed? %)
-                           (#{:db.type/string :db.type/long} (:type %)))
-                  %)
-               patterns)]
+             (first
+               (sort-by content-key
+                        (filter #(and (= target (:v %))
+                                      (:indexed? %)
+                                      (#{:db.type/string :db.type/long}
+                                       (:type %)))
+                                patterns)))]
     (loop [remaining (remove #{root} patterns)
            bound     #{e v}
            steps     []]
       (if (empty? remaining)
         ;; Leave single-entity aggregations to the ordinary aggregate planner.
         (when (some #(= :ave (:op %)) steps) (assoc root :steps steps))
-        (when-let [{:keys [e v] :as pattern} (next-pattern bound remaining)]
+        (when-let [{:keys [e v] :as pattern}
+                   (next-pattern selectivity bound remaining)]
           (recur (remove #(identical? pattern %) remaining)
                  (cond-> (conj bound e) (symbol? v) (conj v))
                  (conj steps (assoc pattern :op (if (bound e) :eav :ave)))))))))
 
 (defn plan
-  [{:keys [patterns targets]} schema]
+  "Witness plans for each target. `selectivity` returns the fraction of an
+  attribute's entries that equal a pattern's constant value."
+  [{:keys [patterns targets]} schema selectivity]
   (let [patterns (mapv #(typed-pattern schema %) patterns)]
     (when (and (every? some? patterns)
                (consistent-types? patterns))
-      (let [roots (mapv #(witness-plan patterns %) targets)]
+      (let [roots (mapv #(witness-plan selectivity patterns %) targets)]
         (when (every? some? roots) roots)))))

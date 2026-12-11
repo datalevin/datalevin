@@ -26,6 +26,8 @@ The current benchmark suite includes:
 * [LDBC-SNB Benchmark](LDBC-SNB-bench) compares Datalevin and Neo4j on an
   industry-standard graph workload containing interactive short reads and
   complex graph queries over a synthetic social-network data set.
+* [LDBC SNB BI](LDBC-SNB-bench#ldbc-snb-bi-sf1) runs 75 analytical query
+  bindings at SF1 and checks the answers against the reference SQL.
 * [OpenRuleBench](openrulebench) compares Datalevin with six alternative
   rule/SQL engines on portable transitive closure, same generation, and Join1
   tasks, important for recursive rule resolutions.

@@ -8,6 +8,12 @@
   :bench {:jvm-opts ["-Xms2g"
                      "-Dclojure.compiler.direct-linking=true"]
           :main-opts ["-m" "ldbc-snb-bench.core" "bench"]}
+  :bi-load {:jvm-opts ["-Xmx8g"
+                       "-Dclojure.compiler.direct-linking=true"]
+            :main-opts ["-m" "ldbc-snb-bench.bi.loader"]}
+  :bi-bench {:jvm-opts ["-Xmx8g"
+                        "-Dclojure.compiler.direct-linking=true"]
+             :main-opts ["-m" "ldbc-snb-bench.bi.runner" "sf1"]}
   :neo4j-bench {:extra-deps {org.neo4j/neo4j {:mvn/version "2026.06.0"}}
                 :jvm-opts ["-Xms2g"
                            "-Dclojure.compiler.direct-linking=true"]
