@@ -158,7 +158,10 @@
     (into #{} (mapcat filter-variables) (:clauses clause))
     (contract/variables clause)))
 
-(defn- absence-clause [compiled sources root-entity? site]
+(defn absence-clause
+  "The :absence clause for a negation site whose body is one fact on an
+  entity the root region reads from the same source, or nil."
+  [compiled sources root-entity? site]
   (let [child  (get-in compiled [:regions (first (:branches site))])
         [pattern :as patterns]
         (:patterns child)

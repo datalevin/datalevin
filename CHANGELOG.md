@@ -3,14 +3,17 @@
 ## WIP
 
 ## Added
+- [Rule] aggregation in rule head, with `:with` for identity. Now Datalevin
+  can run nested recursive algorithms, e.g. gradient descent, PageRank, etc.
 - [Federation] `q-reducible` for streaming results.
 
 ### Fixed
-- [dtlv] missing *out* and *in* bound for `exec`.
+- [CLI] missing *out* and *in* regression for `exec`.
 - [Planner] cap cost estimation overflow.
 - [Planner] remove accidental clause order dependencies.
 
 ### Improved
+- [Planner] costed choice between scan or lookup of index.
 - [Federation] reduce wasted work in core and adapters.
 - [Bench] add LDBC-SNB-BI benchmark.
 

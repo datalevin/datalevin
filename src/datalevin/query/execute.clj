@@ -52,6 +52,7 @@
             #_{:clj-kondo/ignore [:unused-referred-var]}
             tuple->persistent-vector]]
    [datalevin.query.execute.rewrite :as rewrite]
+   [datalevin.query.execute.shared-neighbor :as shared-neighbor]
    [datalevin.query.optimizer.aggregate :as aggregate-plan]
    [datalevin.query.optimizer.count-anchor :as count-anchor]
    [datalevin.query.optimizer.count-bitmap :as count-bitmap]
@@ -400,6 +401,14 @@
 (defn execute-plan
   [context]
   (cond
+    (::shared-neighbor/plan context)
+    (or (shared-neighbor/execute context (::shared-neighbor/plan context))
+        (-> context
+            (dissoc ::shared-neighbor/plan :fused-aggregation-plan)
+            live-projection/plan
+            aggregate-plan/plan-local-minima
+            execute-materialized-plan))
+
     (::plan-grouped-reference/plan context)
     (let [plan (::plan-grouped-reference/plan context)]
       (or (plan-grouped-reference/execute context plan)
@@ -537,7 +546,15 @@
           fused-plan (when aggregate? (fused/plan context))
           grouped-plan (when (and aggregate? (nil? fused-plan))
                          (grouped-reference/plan context))
+          shared-plan (when (and aggregate?
+                                 (nil? fused-plan)
+                                 (nil? grouped-plan))
+                        (shared-neighbor/plan context))
           context    (cond
+                       shared-plan
+                       (assoc context ::shared-neighbor/plan shared-plan
+                              :fused-aggregation-plan (:summary shared-plan))
+
                        grouped-plan
                        (assoc context ::plan-grouped-reference/plan grouped-plan
                               :fused-aggregation-plan (:summary grouped-plan))

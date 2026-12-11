@@ -181,6 +181,13 @@
               true)))
         branches))))
 
+(defn- adornable-call?
+  [context clause]
+  (when (rule-call? context clause)
+    (let [branches (get (:rules context) (shape/clause-head clause))]
+      (not (or (::clause/rounds (meta branches))
+               (clause/aggregate-plan branches))))))
+
 (defn magic-rewrite-program
   [rules goal-name goal-pattern stratum-set]
   (let [rules-context {:rules rules}
@@ -247,9 +254,7 @@
                                                           [magic-call])
                                                         out)))))
                         (let [clause (first clauses)]
-                          (if (and (rule-call? rules-context clause)
-                                   (not (clause/aggregate-plan
-                                          (rules (shape/clause-head clause)))))
+                          (if (adornable-call? rules-context clause)
                             (let [args        (shape/clause-args clause)
                                   call-head   (shape/clause-head clause)
                                   raw-pattern (binding-pattern args bound)

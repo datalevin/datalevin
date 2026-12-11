@@ -28,7 +28,8 @@
    [datalevin.query.source.value :as value :refer [fail!]]
    [datalevin.spill :as spill])
   (:import
-   [datalevin.parser Constant FindRel FindTuple Pattern Predicate Variable]
+   [datalevin.parser Constant FindRel FindTuple Not Pattern Predicate
+    Variable]
    [datalevin.utl QueryKey$KeyMap QueryKey$KeySet]
    [java.io Closeable]))
 
@@ -133,6 +134,20 @@
                         (into #{} (mapcat contract/variables) (vals exported))
                         remote-vars)
         base          (inc (long (reduce max -1 (map :id patterns))))
+        ;; A negated fact on an entity the fragment reads from the same
+        ;; source is a column absence in the remote statement.
+        root-entity?  (fn [source entity]
+                        (some #(and (= source (:source-symbol %))
+                                    (= entity (first (:terms %))))
+                              patterns))
+        absences      (mapv (fn [i site]
+                              (some-> (relational/absence-clause
+                                        compiled descriptors root-entity? site)
+                                      (assoc :id (+ base
+                                                    (count (:core-clauses root))
+                                                    (long i)))))
+                            (range)
+                            (:sites compiled))
         clauses
         (reduce
           (fn [out [i {:keys [node]}]]
@@ -150,8 +165,12 @@
                      #(or (instance? Variable %) (instance? Constant %))
                      (:args node)))
               (update out :native conj node)
+              ;; A negation over native data stays in the native prefix.
+              (and (instance? Not node)
+                   (set/subset? (vars node) native-vars))
+              (update out :native conj node)
               :else                    nil))
-          {:native [] :remote patterns}
+          {:native [] :remote (into patterns absences)}
           (map-indexed vector (:core-clauses root)))
         aggregate?    (boolean (some #(= :aggregate (:kind %)) elements))
         with          (mapv :symbol (:qwith parsed))
@@ -165,6 +184,7 @@
                         (every? #(= (input-types %) (types %)) shared)))
                (or (empty? parameters) (seq anchors))
                clauses
+               (every? some? absences)
                (seq boundary-vars)
                (every? taken (concat (map :variable elements) with))
                (every? #(or (not= :aggregate (:kind %))
@@ -385,8 +405,13 @@
         regions (:regions compiled)
         parsed  (:parsed compiled)]
     (when (and (= 1 (count groups))
-               (= 1 (count regions))
-               (empty? (:sites compiled))
+               ;; Each external negation is a site with one body region; the
+               ;; shape turns it into an :absence clause or declines.
+               (every? #(and (= :negation (:kind %))
+                             (= (:region-id (first regions))
+                                (:parent-region %)))
+                       (:sites compiled))
+               (= (inc (count (:sites compiled))) (count regions))
                (empty? (:rules compiled))
                (empty? (:qhaving parsed))
                (empty? (:qorder parsed))
@@ -401,7 +426,8 @@
                                                 (:source %))
                      external)
                    (every?
-                     #(or (instance? Pattern %) (instance? Predicate %))
+                     #(or (instance? Pattern %) (instance? Predicate %)
+                          (instance? Not %))
                      (:qwhere parsed)))
           (request-plan! runtime compilation input external))))))
 

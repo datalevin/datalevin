@@ -1,5 +1,5 @@
 (ns ^:no-doc datalevin.rules.aggregate
-  "Normalize and evaluate completed, nonrecursive aggregate rule heads."
+  "Normalize and reduce completed groups in batch queries and rule rounds."
   (:require
    [datalevin.built-ins :as built-ins]
    [datalevin.parser :as dp]

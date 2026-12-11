@@ -58,6 +58,7 @@
     :refer [empty-rel-for-rule extract-delta-bound-values map-rule-result
             project-rule-result project-rule-result-distinct rename-rel-attrs
             unique-seeds]]
+   [datalevin.rules.round :as round]
    [datalevin.timeout :as timeout]
    [datalevin.util :as u :refer [raise cond+]])
   (:import
@@ -113,13 +114,16 @@
           rules
           (assoc rules name (mapv #(align-branch columns %) branches)))))))
 
+(declare schedule-rounds)
+
 (defn parse-rules
   [rules]
-  (let [rules  (if (string? rules) (edn/read-string rules) rules)
-        parsed (dp/parse-rules rules)]
-    ;; Reuse validation's parsed headers. Ordinary rules keep their original
-    ;; grouped branches without an additional copying/normalization pass.
-    (reduce normalize-rule (group-by ffirst rules) parsed)))
+  (let [rules   (if (string? rules) (edn/read-string rules) rules)
+        parsed  (dp/parse-rules rules)
+        program (reduce normalize-rule (group-by ffirst rules) parsed)]
+    (if (some dp/aggregate-rule? parsed)
+      (schedule-rounds program (dp/rule-dependencies parsed))
+      program)))
 
 (defprotocol INode
   (lowlink [this])
@@ -714,8 +718,9 @@
   and advancing dependencies, even within one branch."
   [stratum rules]
   (for [target stratum
-        [branch [head & body]] (map-indexed vector (rules target))
-        :let [steps (advances body)]
+        [branch [_ & body]] (map-indexed vector (rules target))
+        :let [steps (advances body)
+              slots (round/head-inputs (rules target) branch)]
         [index clause] (map-indexed vector body)
         :when (sequential? clause)
         :let [source (shape/clause-head clause)]
@@ -723,7 +728,7 @@
     {:source source :target target :branch branch :clause index
      :edges
      (for [[i x] (map-indexed vector (shape/clause-args clause))
-           [j y] (map-indexed vector (rest head))
+           [j y] (map-indexed vector slots)
            :when (and (shape/free-var? x)
                       (shape/free-var? y))
            offset (cond-> []
@@ -751,10 +756,13 @@
                         (if (zero? (long offset))
                           (update deps target conj source)
                           deps))
-                      (zipmap stratum (repeat #{})) resolved)]
+                      (zipmap stratum (repeat #{})) resolved)
+              components (tarjans-scc same-round)]
           (when (and (not-any? (fn [[k vs]] (vs k)) same-round)
-                     (every? #(= 1 (count %)) (tarjans-scc same-round)))
+                     (every? #(= 1 (count %)) components))
             {:positions (into {} slots)
+             :order     (mapv first (reverse components))
+             :same      same-round
              :calls     resolved}))))))
 
 (defn- nested-call?
@@ -821,6 +829,18 @@
   [stratum deps rule-name]
   (or (< 1 (count stratum))
       ((deps rule-name) rule-name)))
+
+(defn- schedule-rounds
+  [rules deps]
+  (reduce
+    (fn [program scc]
+      (if (and (recursive-stratum? scc deps (first scc))
+               (some #(clause/aggregate-plan (rules %)) scc))
+        (let [plan (round/schedule rules scc (round-plan scc rules))]
+          (reduce #(update %1 %2 vary-meta assoc ::clause/rounds plan)
+                  program scc))
+        program))
+    rules (tarjans-scc deps)))
 
 (defn- context-stratum
   "Return the rules, dependency graph, containing SCC (stratum), and whether
@@ -1241,13 +1261,21 @@
                    {:error :query/where :form (cons rule-name args)
                     :vars missing}))))))
   (let [branches (get (:rules context) rule-name)
+        cached   (get (:rule-rels context) rule-name)
         specialized
-        (if (clause/aggregate-plan branches)
-          (if-let [cached (get-in context [:rule-rels rule-name])]
-            (map-rule-result cached (rest (ffirst branches)) args)
-            (aggregate/evaluate context branches args eval-rule-branch
-                                resolve-clause-fn))
-          (specialized-rule-result context rule-name args))]
+        (cond
+          cached
+          (map-rule-result cached (rest (ffirst branches)) args)
+
+          (::clause/rounds (meta branches))
+          (round/evaluate context rule-name args eval-rule-body
+                          eval-rule-branch resolve-clause-fn)
+
+          (clause/aggregate-plan branches)
+          (aggregate/evaluate context branches args eval-rule-branch
+                              resolve-clause-fn)
+
+          :else (specialized-rule-result context rule-name args))]
     (if-not (identical? specialized no-specialized-rule-result)
       specialized
         (let [{:keys [rules stratum recursive?]}

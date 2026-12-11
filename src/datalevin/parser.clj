@@ -904,34 +904,23 @@
   [rule]
   (instance? AggregateRuleVars (:vars (first (:branches rule)))))
 
-(defn- reject-recursive-aggregates
+(defn rule-dependencies
+  "Include calls under logical clauses when validating aggregate cycles."
   [rules]
-  (let [deps (into {}
-                   (map (fn [{:keys [name branches]}]
-                          [name (mapv :name (collect #(instance? RuleExpr %)
-                                                    branches))]))
-                   rules)]
-    (doseq [{:keys [name]} (filter aggregate-rule? rules)]
-      (loop [todo (deps name)
-             seen #{}]
-        (when-let [node (first todo)]
-          (when (= node name)
-            (raise "Recursive aggregate rules require bounded rounds: "
-                   (:symbol name) {:error :parser/rule-head :rule name}))
-          (recur (if (seen node) (next todo) (concat (deps node) (next todo)))
-                 (conj seen node)))))))
+  (let [names (into #{} (map #(get-in % [:name :symbol])) rules)]
+    (into {}
+          (for [{:keys [name branches]} rules]
+            [(:symbol name)
+             (into #{} (keep #(names (get-in % [:name :symbol])))
+                   (collect #(instance? RuleExpr %) branches))]))))
 
 (defn parse-rules
   [form]
-  (let [rules
-        (vec
-          (for [[name raw] (group-by :name (parse-seq parse-rule form))
-                :let [branches (mapv #(RuleBranch. (:vars %) (:clauses %))
-                                     raw)]]
-            (do (validate-arity name branches)
-                (Rule. name branches))))]
-    (when (some aggregate-rule? rules) (reject-recursive-aggregates rules))
-    rules))
+  (vec
+    (for [[name raw] (group-by :name (parse-seq parse-rule form))
+          :let [branches (mapv #(RuleBranch. (:vars %) (:clauses %)) raw)]]
+      (do (validate-arity name branches)
+          (Rule. name branches)))))
 
 
 ;; query

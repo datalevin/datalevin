@@ -66,9 +66,68 @@ contributions together. Empty input produces no rows, even for `count`.
 The [numeric aggregate contract](query.md#numeric-aggregate-contract)
 also applies inside rules.
 
-An aggregate may consume the completed result of a recursive rule. A
-dependency cycle through an aggregate is currently rejected. Federated
+An aggregate may consume the completed result of a recursive rule. If the
+result feeds back into the same computation, use bounded rounds. Federated
 query sources do not yet support aggregate rule heads.
+
+### Bounded recursive aggregation
+
+Use an integer round variable to run a fixed number of updates. This
+example fits a line through the origin by gradient descent. In each round,
+`gradient` averages the contributions of all samples before `model` updates
+the slope. The sample ID keeps equal gradients from distinct samples.
+
+```clojure
+(def samples
+  [[1 :time 5]  [1 :mass 40]
+   [2 :time 7]  [2 :mass 120]
+   [3 :time 12] [3 :mass 180]
+   [4 :time 16] [4 :mass 210]
+   [5 :time 20] [5 :mass 240]])
+
+(def fit
+  '[[(model ?t ?p)
+     [(ground 0) ?t]
+     [(ground 0.01) ?p]]
+    [(gradient ?t (avg ?g) :with ?id)
+     (model ?t ?p)
+     [?id :time ?x]
+     [?id :mass ?y]
+     [(* ?x ?p) ?prediction]
+     [(- ?prediction ?y) ?error]
+     [(* 2.0 ?error ?x) ?g]]
+    [(model ?next ?updated)
+     (model ?t ?p)
+     (gradient ?t ?g)
+     [(< ?t 100)]
+     [(inc ?t) ?next]
+     [(* 0.001 ?g) ?step]
+     [(- ?p ?step) ?updated]]])
+
+(d/q '[:find ?p . :in $ % :where (model 100 ?p)] samples fit)
+;; => approximately 12.99771167048
+
+(count (d/q '[:find ?t ?p :in $ % :where (model ?t ?p)] samples fit))
+;; => 101
+```
+
+- Seed round zero with `[(ground 0) ?t]`. Each advance needs a guard
+  `[(< ?t N)]` and a step `[(inc ?t) ?next]` or `[(+ ?t 1) ?next]`.
+  All advances in a cycle must use the same nonnegative integer bound.
+- To supply the bound at query time, put `[?n]` first in both heads,
+  pass `?n` first in each recursive call and use `[(< ?t ?n)]`. Supply
+  one fixed value per required input. Keep the same required inputs in
+  the same positions throughout the cycle.
+- The engine infers one round position per predicate. Within a round,
+  producers must finish before consumers read them. Every cycle must
+  advance. Write recursive calls directly in the rule body. Calls inside
+  logical clauses and source-qualified calls within the cycle are
+  unsupported.
+- A free round returns the history. Bind the round to select the seed,
+  an intermediate result or the final state. A round past the bound
+  yields no rows. Equal successive values still advance the round.
+  The current evaluator retains the requested predicate's history even
+  for a final-state lookup.
 
 ## Rule Evaluation Algorithm
 
