@@ -188,8 +188,8 @@
       (reduce rf init result)
       (if (nil? result) init (unreduced (rf init result))))))
 
-(defn q-reduce
-  [rf init query & inputs]
+(defn- reduce-query
+  [rf init query inputs]
   (if (source-inputs? inputs)
     (let [error    (volatile! nil)
           streamed (volatile! false)
@@ -203,6 +203,19 @@
                      (catch Throwable e (throw (or @error e))))]
       (if @streamed result (reduce-result query rf init result)))
     (reduce-result query rf init (apply q query inputs))))
+
+(defn q-reducible
+  [query & inputs]
+  ;; Each reduction runs the query once; nothing runs until then.
+  (reify
+    clojure.lang.IReduceInit
+    (reduce [_ rf init] (reduce-query rf init query inputs))
+    clojure.lang.IReduce
+    (reduce [_ rf]
+      (let [result (reduce-query
+                     (fn [acc x] (if (identical? acc ::none) x (rf acc x)))
+                     ::none query inputs)]
+        (if (identical? result ::none) (rf) result)))))
 
 (defn- prepared-query
   [query]

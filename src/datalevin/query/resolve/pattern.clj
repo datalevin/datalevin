@@ -49,6 +49,11 @@
             pattern-el))
         pattern))
 
+(defn- check-domain-deadline!
+  [^long i]
+  (when (zero? (bit-and i 255))
+    (timeout/assert-time-left)))
+
 (defn- compute-rels-bound-values
   "Compute bound values for a variable from context relations."
   [context var]
@@ -59,6 +64,7 @@
         (let [idx ((:attrs rel) var)
               res (QueryKey$KeySet.)]
           (dotimes [i n]
+            (check-domain-deadline! i)
             (.add res (aget ^objects (.get tuples i) idx)))
           res)))))
 
@@ -96,19 +102,21 @@
 
 (defn resolve-entity-pairs
   [db entity-values]
-  (keep (fn [e]
-          (cond
-            (integer? e)
-            (when-not (neg? (long e))
-              [e e])
+  (keep-indexed
+    (fn [i e]
+      (check-domain-deadline! i)
+      (cond
+        (integer? e)
+        (when-not (neg? (long e))
+          [e e])
 
-            (or (shape/lookup-ref? e) (keyword? e))
-            (when-let [eid (db/entid db e)]
-              [e eid])
+        (or (shape/lookup-ref? e) (keyword? e))
+        (when-let [eid (db/entid db e)]
+          [e eid])
 
-            :else
-            nil))
-        entity-values))
+        :else
+        nil))
+    entity-values))
 
 ;; Guardrail against pathological per-key work. Within this limit, the cost
 ;; comparison below chooses between indexed probes and a full scan.
@@ -280,15 +288,17 @@
   [db attr values]
   (let [ref-attr? (and (keyword? attr)
                        (db/ref? db attr))]
-    (keep (fn [value]
-            (if ref-attr?
-              (when-some [resolved (if (or (shape/lookup-ref? value)
-                                           (keyword? value))
-                                     (db/entid db value)
-                                     value)]
-                [value resolved])
-              [value value]))
-          values)))
+    (keep-indexed
+      (fn [i value]
+        (check-domain-deadline! i)
+        (if ref-attr?
+          (when-some [resolved (if (or (shape/lookup-ref? value)
+                                       (keyword? value))
+                                 (db/entid db value)
+                                 value)]
+            [value resolved])
+          [value value]))
+      values)))
 
 (defn- pairs-by-resolved
   [pairs]
@@ -296,8 +306,11 @@
   ;; Clojure map conflates decimal scales and other distinct numeric keys.
   ;; Build once, then publish read-only to the domain-filtered scan workers.
   (let [buckets (QueryKey$KeyMap.)]
-    (doseq [[original resolved] pairs]
-      (.put buckets resolved (conj (or (.get buckets resolved) []) original)))
+    (dotimes [i (count pairs)]
+      (check-domain-deadline! i)
+      (let [[original resolved] (nth pairs i)]
+        (.put buckets resolved
+              (conj (or (.get buckets resolved) []) original))))
     buckets))
 
 (defn- bounded-side-cost
@@ -401,9 +414,9 @@
   (let [[_ attr _]   pattern
         entity-pairs (vec (resolve-entity-pairs db entity-values))
         value-pairs  (vec (resolve-value-pairs db attr value-values))
+        strategy     (bounded-both-strategy db attr entity-pairs value-pairs)
         entities     (pairs-by-resolved entity-pairs)
         values       (pairs-by-resolved value-pairs)
-        strategy     (bounded-both-strategy db attr entity-pairs value-pairs)
         acc          (FastList.)]
     (case strategy
       :entity

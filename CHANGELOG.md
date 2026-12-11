@@ -2,6 +2,9 @@
 
 ## WIP
 
+## Added
+- [Federation] `q-reducible` for streaming results.
+
 ### Fixed
 - [Planner] cap cost estimation overflow.
 - [Planner] remove accidental clause order dependencies.

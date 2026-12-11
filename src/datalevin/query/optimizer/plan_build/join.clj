@@ -325,32 +325,30 @@
            append-key-sources
            (key-sources previous) (:steps candidate))))
 
-(defrecord ^:private RatioEvidence [source ratio guarded previous])
+(defrecord ^:private RatioEvidence [exact guarded])
 
 (defn- record-ratio!
-  "Keep observed fanouts for displaced producers of the same directional edge.
-  The latest observation still supplies the fallback for unfamiliar sources."
+  "Keep the observed fanout of a directional edge for each producer. A
+  producer without its own observation falls back to the most conservative
+  one recorded, so the estimate does not depend on the order in which
+  prefixes were costed."
   [^ConcurrentHashMap ratios k plan index ratio guarded]
   (let [source (get (key-sources plan) index)
         old    (.get ratios k)
-        prior  (when (instance? RatioEvidence old)
-                 (if (and (:source old)
-                          (not= source (:source old)))
-                   (assoc (:previous old) (:source old) (:ratio old))
-                   (:previous old)))]
-    (.put ratios k (->RatioEvidence source ratio guarded prior))))
+        old    (when (instance? RatioEvidence old) old)]
+    (.put ratios k
+          (->RatioEvidence (assoc (:exact old) source ratio)
+                           (assoc (:guarded old) source
+                                  (or guarded ratio))))))
 
 (defn- reusable-link-ratio
   [entry plan index]
   (if (instance? RatioEvidence entry)
-    (let [{:keys [source ratio guarded previous]} entry]
-      (if (or guarded previous)
-        (let [producer (get (key-sources plan) index)]
-          (if (and producer
-                   (= source producer))
-            ratio
-            (get previous producer (or guarded ratio))))
-        ratio))
+    (let [producer                (get (key-sources plan) index)
+          {:keys [exact guarded]} entry]
+      (if (contains? exact producer)
+        (get exact producer)
+        (apply max (vals guarded))))
     entry))
 
 (defn- link-ratio-key

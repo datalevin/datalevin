@@ -1517,6 +1517,26 @@ null, empty-aggregate, or arithmetic behavior unless equivalence is established.
 Input conversion and row-size failures must remain enforced during aggregation.
 
 
+### Streaming reductions
+
+`(d/q-reducible query & inputs)` returns a reducible over a query's result,
+for `reduce`, `transduce` or `into`; each reduction runs the query once. When
+the whole query is delegated as above, in `:relational` mode, and the cursor's
+rows are already the distinct result rows (a relation or collection find
+without `:with` outside aggregates, `:order-by`, `:limit`, `:offset`,
+`:having` or a return map), core hands each validated row to the reducing
+function as its batch arrives. It relies on the provider's distinct find and
+`:with` tuples instead of keeping a result set. Only the batch in flight is
+reserved; rows are not charged to `:retained-bytes`, `:result-rows` or
+`:result-bytes`. A reduction asks for whole-query delegation even of a
+one-entity query, which fact access would otherwise read. The reducing
+function runs inside the invocation: the session, its snapshot, the deadline
+and the ledger stay open until the reduction completes, and nested queries are
+children of the invocation. A `reduced` value stops fetching and closes the
+cursor. Each fetched page is still an external request, so bulk reductions
+usually raise `:external-requests`. Any other plan reduces the ordinary,
+retained result.
+
 ## Bounded relational results
 
 Finite relational and fragment results now use a budgeted distinct top-k
