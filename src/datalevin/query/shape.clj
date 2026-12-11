@@ -217,19 +217,56 @@
   (cond-> (collect-fn-arg-vars args)
     (binding-var? f) (conj f)))
 
+(declare clause-deps)
+
+(defn- branch-inputs
+  "Variables a disjunct cannot bind before a clause of its own needs them.
+  Found by fixpoint over the clause set, so the order the branch lists its
+  clauses in does not matter."
+  [branch]
+  (loop [bound     #{}
+         remaining (mapv clause-deps (branch-clauses branch))]
+    (let [ready? (fn [{:keys [requires requires-any]}]
+                   (and (every? bound requires)
+                        (or (empty? requires-any)
+                            (some bound requires-any))))
+          ready  (filter ready? remaining)]
+      (if (seq ready)
+        (recur (into bound (mapcat :provides) ready)
+               (into [] (remove ready?) remaining))
+        (into #{}
+              (comp (mapcat #(concat (:requires %) (:requires-any %)))
+                    (remove bound))
+              remaining)))))
+
+(defn- disjunction-deps
+  "An or/or-join needs a joined variable as input when some branch cannot
+  bind it; it provides the rest."
+  [declared-required visible branches]
+  (let [needed   (into (set declared-required)
+                       (comp (mapcat branch-inputs)
+                             (filter visible))
+                       branches)]
+    {:requires needed
+     :provides (into #{} (remove needed) visible)}))
+
 (defn logical-clause-deps
-  "Binding dependencies of a source-stripped not, not-join, or or-join clause."
+  "Binding dependencies of a source-stripped not, not-join, or, or or-join
+  clause."
   [clause]
   (when (sequential? clause)
     (case (first clause)
       not      {:requires-any (collect-vars (next clause))}
       not-join {:requires (collect-vars (second clause))}
+      or       (disjunction-deps nil (collect-vars (next clause))
+                                 (next clause))
       or-join  (let [vars-form (second clause)
                      required  (when (and (sequential? vars-form)
                                           (sequential? (first vars-form)))
                                  (first vars-form))]
-                 {:requires (collect-vars required)
-                  :provides (collect-vars vars-form)})
+                 (disjunction-deps (collect-vars required)
+                                   (collect-vars vars-form)
+                                   (nnext clause)))
       nil)))
 
 (defn clause-deps

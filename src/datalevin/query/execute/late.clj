@@ -52,25 +52,27 @@
       (shape/clause-args clause))))
 
 (defn- best-ready-late-clause
-  "Retain dependency order generally. If the first ready clause is a rule,
-   prefer another ready rule with more bound arguments so predicate evaluation
-   starts from the more selective side of a rule DAG."
+  "Choose among ready clauses by what they do, never by where the query
+   wrote them: predicate filters first, since they only shrink the relation
+   and need no index work; then other filters such as not and or; then
+   function and other bindings; then rule calls, those with more bound
+   arguments first, so evaluation starts from the more selective side of a
+   rule DAG."
   [bound rules todo ready]
-  (let [first-ready (first ready)
-        first-entry (nth todo first-ready)]
-    (if (late-rule-call? rules (:clause first-entry))
-      (reduce
-        (fn [best idx]
-          (let [entry (nth todo idx)]
-            (if (and (late-rule-call? rules (:clause entry))
-                     (> (long (bound-rule-arg-count bound (:clause entry)))
-                        (long
-                          (bound-rule-arg-count
-                            bound (:clause (nth todo best))))))
-              idx
-              best)))
-        first-ready (next ready))
-      first-ready)))
+  (first
+    (sort-by
+      (fn [idx]
+        (let [{:keys [clause provides]} (nth todo idx)
+              rule?                     (late-rule-call? rules clause)]
+          [(cond
+             (and (every? bound provides)
+                  (shape/predicate-clause?
+                    (shape/strip-clause-source clause))) 0
+             (every? bound provides)                    1
+             (not rule?)                                2
+             :else                                      3)
+           (if rule? (- (long (bound-rule-arg-count bound clause))) 0)]))
+      ready)))
 
 (defn- bound-field-deps
   [sources clause]

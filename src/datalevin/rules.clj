@@ -57,7 +57,7 @@
     :refer [empty-rel-for-rule extract-delta-bound-values map-rule-result
             project-rule-result project-rule-result-distinct rename-rel-attrs
             unique-seeds]]
-   [datalevin.util :as u :refer [raise concatv cond+]])
+   [datalevin.util :as u :refer [raise cond+]])
   (:import
    [datalevin.datom Datom]
    [datalevin.db DB]
@@ -91,24 +91,13 @@
           (vary-meta assoc ::clause/required-heads? true)))
     rules))
 
-(defn- canonical-branches
-  "Branches and body clauses in canonical content order. Neither branch nor
-   clause position may influence a planning decision."
-  [branches]
-  (vec (sort-by dp/canonical-clause-key
-                (map (fn [[head & body]]
-                       (into [head] (sort-by dp/canonical-clause-key body)))
-                     branches))))
-
 (defn parse-rules
   [rules]
   (let [rules  (if (string? rules) (edn/read-string rules) rules)
         parsed (dp/parse-rules rules)]
-    ;; Reuse validation's parsed headers; only branch and clause order are
-    ;; normalized before required-input handling.
-    (reduce normalize-required-rule
-            (update-vals (group-by ffirst rules) canonical-branches)
-            parsed)))
+    ;; Reuse validation's parsed headers. Ordinary rules keep their original
+    ;; grouped branches without an additional copying/normalization pass.
+    (reduce normalize-required-rule (group-by ffirst rules) parsed)))
 
 (defprotocol INode
   (lowlink [this])
@@ -319,27 +308,38 @@
       (empty-rel-for-rule rule-name (:rules context))
       rule-branches)))
 
+(defn- flatten-and
+  [clauses]
+  (mapcat (fn [clause]
+            (if (and (seq? clause) (= 'and (first clause)))
+              (flatten-and (rest clause))
+              [clause]))
+          clauses))
+
 (defn- branch-requires?
+  "True when `var` must come from outside the branch: no order of the
+   branch's clauses binds it before a clause that needs it. Decided on the
+   clause set by fixpoint, never on the written clause order."
   [branch var context]
-  (loop [clauses (rest branch)
-         bound   #{}]
-    (if (empty? clauses)
-      false
-      (let [clause       (first clauses)
-            required     (clause-required-vars clause context)
-            next-clauses (rest clauses)]
-        (cond
-          (and (seq? clause)
-               (= 'and (first clause)))
-          (recur (concatv (rest clause) next-clauses) bound)
-
-          (and (some #{var} required)
-               (not (bound var)))
-          true
-
-          :else
-          (recur next-clauses
-                 (into bound (clause-bound-vars clause context))))))))
+  (let [clauses (flatten-and (rest branch))]
+    (loop [bound     #{}
+           remaining clauses]
+      (let [ready (filter #(and (set/subset?
+                                  (disj (set (clause-required-vars % context))
+                                        var)
+                                  bound)
+                                (not (some #{var}
+                                           (clause-required-vars % context))))
+                          remaining)]
+        (if (seq ready)
+          (let [bound' (into bound
+                             (mapcat #(clause-bound-vars % context))
+                             ready)]
+            (if (bound' var)
+              false
+              (recur bound' (remove (set ready) remaining))))
+          (boolean (some #(some #{var} (clause-required-vars % context))
+                         remaining)))))))
 
 (defn- required-seeds
   [branches head-vars context]

@@ -360,7 +360,9 @@
                (every? variables (concat (map :variable elements)
                                          (map :symbol (:qwith parsed))))
                (not-any? #{::mixed} (vals types))
-               (or (seq absences) (seq optionals)
+               ;; A reduction streams a delegated cursor, even over one
+               ;; entity, which fact access would otherwise read as well.
+               (or (:reduce? input) (seq absences) (seq optionals)
                    (some #(= :aggregate (:kind %)) elements)
                    (let [{:keys [source-symbol terms]} (first patterns)]
                      (some #(or (not= source-symbol (:source-symbol %))
@@ -605,9 +607,10 @@
 
 (defn- consume!
   "Consume an exact relational cursor, enforce batch/result quotas, and use
-  the shared result processor for public shapes, maps, and result windows."
+  the shared result processor for public shapes, maps, and result windows.
+  With a reduction, hand each row to it instead and retain no row."
   [runtime {:keys [group response request parsed retain-row? abandon?
-                   row-releases]} internal?]
+                   row-releases]} internal? reduction]
   (let [ctl         (:control runtime)
         check!      #(control/check-active! ctl)
         columns     (:columns response)
@@ -682,7 +685,9 @@
                             (.cons ^clojure.lang.IPersistentCollection collected
                                    (value/owned-copy row check!)))))
                       (finally (control/release! scratch))))
-                  (doseq [row (:rows batch)]
+                  (doseq [row (:rows batch)
+                          :while (not (and reduction
+                                           (reduced? @(:acc reduction))))]
                     (check!)
                     (when (= :relational-window (:mode request))
                       (let [n (inc (long @seen))]
@@ -691,7 +696,11 @@
                           (fail! :query-source/invalid :fetch))))
                     (when (and (or (nil? retain-row?) (retain-row? row))
                                (or (nil? keep-group?) (keep-group? row)))
-                      (if bounded ((:add! bounded) row)
+                      (cond
+                        reduction ((:step reduction)
+                                   (value/owned-copy row check!))
+                        bounded ((:add! bounded) row)
+                        :else
                         (do (retain! runtime (rt/charge-copy! runtime row))
                             (retain! runtime (control/reserve!
                                                ctl {:retained-bytes 128}))
@@ -705,6 +714,8 @@
                 (and abandon?
                      (not (:exhausted? batch))
                      (abandon? (count collected))) (vreset! abandoned true)
+                ;; A reduced reduction stops fetching; close abandons the rest.
+                (and reduction (reduced? @(:acc reduction))) nil
                 (not (:exhausted? batch)) (recur))))
           (when (:diagnostics runtime)
             (diagnostics/metrics! runtime trace
@@ -718,8 +729,10 @@
               ;; Exact final windows have already applied find distinctness.
               ;; Duplicate keys cannot certify that a source domain exhausted.
               (fail! :query-source/invalid :fetch))
-            (if internal? (when-not @abandoned collected)
-              (shape-result! runtime query vars collected)))))
+            (cond
+              reduction (unreduced @(:acc reduction))
+              internal? (when-not @abandoned collected)
+              :else     (shape-result! runtime query vars collected)))))
       (catch Throwable e (vreset! primary e) (throw e))
       (finally
         (try
@@ -731,7 +744,7 @@
 (defn run!
   "Finish a delegated query through ordinary public result shaping."
   [runtime delegation]
-  (consume! runtime delegation false))
+  (consume! runtime delegation false nil))
 
 (defn rows!
   "Borrow validated internal rows until their workspace closes. Intermediate
@@ -739,7 +752,37 @@
   An optional :abandon? on an unwindowed speculative read discards its entire
   result and returns nil. Cursor close still runs on the original session."
   [runtime delegation]
-  (consume! runtime delegation true))
+  (consume! runtime delegation true nil))
+
+(defn stream?
+  "Whether a delegated cursor's rows are already the final result rows: the
+  provider establishes distinct find and :with tuples and computes groups,
+  so without :with, ordering, window, HAVING or return maps, each row is one
+  distinct result row of a relation or collection."
+  [{:keys [request parsed]}]
+  (let [find (:qfind parsed)]
+    (boolean
+      (and (= :relational (:mode request))
+           (or (instance? FindRel find) (instance? FindColl find))
+           (nil? (:qreturn-map parsed))
+           (empty? (:qhaving parsed))
+           (empty? (:qorder parsed))
+           (nil? (:qlimit parsed))
+           (contains? #{nil 0} (:qoffset parsed))
+           (or (empty? (:qwith parsed))
+               (some parser/aggregate? (parser/find-elements find)))))))
+
+(defn reduce!
+  "Reduce the rows of a delegated cursor, as stream? admits, batch by batch.
+  Only the batch in flight is charged; rows are owned copies handed to rf,
+  a collection's as single values. Honors reduced."
+  [runtime delegation rf init]
+  (let [acc  (volatile! init)
+        coll (instance? FindColl (get-in delegation [:parsed :qfind]))]
+    (consume! runtime delegation false
+              {:acc  acc
+               :step (fn [row]
+                       (vswap! acc rf (if coll (first row) row)))})))
 
 (defn- scoped-plan!
   [runtime group request parsed negotiate]

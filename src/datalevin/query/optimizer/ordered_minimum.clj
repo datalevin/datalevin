@@ -93,12 +93,6 @@
 
 (def ^:private ^:const unknown-selectivity 0.5)
 
-(defn- content-key
-  "Order-independent tie-break: attribute and constant first, variable
-  names last. Clause position never decides a step."
-  [{:keys [attr v e]}]
-  [(str attr) (if (symbol? v) "" (pr-str v)) (str e) (str v)])
-
 (defn- pattern-selectivity
   [selectivity {:keys [v] :as pattern}]
   (if (symbol? v)
@@ -149,7 +143,7 @@
                        (not (bound (:e %))))
         best     (fn [score ps]
                    (when (seq ps)
-                     (first (sort-by (juxt score content-key) ps))))]
+                     (first (sort-by score ps))))]
     (or (best #(pattern-selectivity selectivity %)
               (filter check? remaining))
         (best #(reachable-selectivity selectivity remaining bound (:v %))
@@ -160,13 +154,12 @@
 (defn- witness-plan
   [selectivity patterns target]
   (when-let [{:keys [e v] :as root}
-             (first
-               (sort-by content-key
-                        (filter #(and (= target (:v %))
-                                      (:indexed? %)
-                                      (#{:db.type/string :db.type/long}
-                                       (:type %)))
-                                patterns)))]
+             (some
+               #(when (and (= target (:v %))
+                           (:indexed? %)
+                           (#{:db.type/string :db.type/long} (:type %)))
+                  %)
+               patterns)]
     (loop [remaining (remove #{root} patterns)
            bound     #{e v}
            steps     []]

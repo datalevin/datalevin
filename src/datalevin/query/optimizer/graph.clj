@@ -519,8 +519,21 @@
       (vswap! pairs conj [e (:tgt link)]))
     @pairs))
 
+(defn- undirected-neighbors
+  "Neighbors along links in either direction. Or-join links point one way,
+  so a component found from a link's target must still reach its source."
+  [graph]
+  (reduce-kv
+    (fn [m v {:keys [links]}]
+      (reduce (fn [m {:keys [tgt]}]
+                (-> m
+                    (update v (fnil conj #{}) tgt)
+                    (update tgt (fnil conj #{}) v)))
+              m links))
+    {} graph))
+
 (defn- dfs
-  [graph start]
+  [neighbors start]
   (loop [stack   [start]
          visited #{}]
     (if (empty? stack)
@@ -529,19 +542,20 @@
             stack (pop stack)]
         (if (visited v)
           (recur stack visited)
-          (let [links     (:links (graph v))
-                neighbors (map :tgt links)]
-            (recur (into stack neighbors) (conj visited v))))))))
+          (recur (into stack (neighbors v)) (conj visited v)))))))
 
 (defn connected-components
+  "Components of the graph with links taken as undirected, so the result
+  does not depend on which vertex the search starts from."
   [graph]
-  (loop [vertices   (keys graph)
-         components []]
-    (if (empty? vertices)
-      components
-      (let [component (dfs graph (first vertices))]
-        (recur (remove component vertices)
-               (conj components component))))))
+  (let [neighbors (undirected-neighbors graph)]
+    (loop [vertices   (keys graph)
+           components []]
+      (if (empty? vertices)
+        components
+        (let [component (dfs neighbors (first vertices))]
+          (recur (remove component vertices)
+                 (conj components component)))))))
 
 (defn- link-or-joins
   [deps graph will-be-bound or-join-clauses source]

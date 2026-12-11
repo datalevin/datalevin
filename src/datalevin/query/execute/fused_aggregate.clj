@@ -21,6 +21,7 @@
    [datalevin.query.optimizer.parallel :as parallel-plan]
    [datalevin.query.parallel :as parallel]
    [datalevin.query.resolve :as resolve]
+   [datalevin.query.shape :as shape]
    [datalevin.relation :as relation]
    [datalevin.storage.metadata :as metadata]
    [datalevin.storage.scan :as scan])
@@ -91,42 +92,56 @@
                                 (expression-arguments %)))
             clauses)))
 
+(defn- clause-output
+  [clause]
+  (when (instance? Function clause)
+    (when (and (instance? BindScalar (:binding clause))
+               (instance? Variable (get-in clause [:binding :variable])))
+      (get-in clause [:binding :variable :symbol]))))
+
+(defn- schedule-row-clauses
+  "Order row clauses by dataflow, as native planning evaluates them: each
+  ready predicate before any ready arithmetic, so a filter runs before a
+  call that could fail on the rows it removes. Ready clauses of one kind
+  commute, so their relative order is immaterial. Clauses that never become
+  ready stay last, and the caller then declines the program."
+  [clauses base-vars]
+  (loop [available (set base-vars)
+         todo      (vec clauses)
+         ordered   []]
+    (let [ready (filter #(every? available
+                                 (shape/collect-vars (expression-arguments %)))
+                        todo)]
+      (if (seq ready)
+        (let [clause (or (first (filter #(instance? Predicate %) ready))
+                         (first ready))]
+          (recur (cond-> available
+                   (clause-output clause) (conj (clause-output clause)))
+                 (into [] (remove #(identical? clause %)) todo)
+                 (conj ordered clause)))
+        (into ordered todo)))))
+
 (defn- row-program
   [clauses columns context]
-  (let [base-vars (set (keys columns))]
-    (loop [clauses    (seq clauses)
-           columns    columns
-           operations []]
-      (if-let [clause (first clauses)]
-        (let [f    (get-in clause [:fn :symbol])
-              args (expression-arguments clause)
-              output
-              (when (instance? Function clause)
-                (when (and (instance? BindScalar (:binding clause))
-                           (instance? Variable
-                                      (get-in clause [:binding :variable])))
-                  (get-in clause [:binding :variable :symbol])))]
-          (when (and (or (instance? Predicate clause) output)
-                     (contains? pure-functions f)
-                     (every? #(pure-expression? (set (keys columns)) %) args)
-                     ;; Native planning pushes base predicates ahead of scalar
-                     ;; arithmetic. Keep that error/filter ordering, falling
-                     ;; back
-                     ;; when the source clause order would require reordering.
-                     (or output
-                         (and (not-any? list? args)
-                              (or (not-any? first operations)
-                                  (some #(and (symbol? %) (not (base-vars %)))
-                                        args))))
-                     (or (nil? output) (not (contains? columns output))))
-            (let [call  (resolve/-call-fn
-                          context
-                          (relation/relation! columns (FastList.)) f args)
-                  index (when output (count columns))]
-              (recur (next clauses)
-                     (if output (assoc columns output index) columns)
-                     (conj operations [index call])))))
-        {:columns columns :operations operations}))))
+  (loop [clauses    (seq (schedule-row-clauses clauses (keys columns)))
+         columns    columns
+         operations []]
+    (if-let [clause (first clauses)]
+      (let [f      (get-in clause [:fn :symbol])
+            args   (expression-arguments clause)
+            output (clause-output clause)]
+        (when (and (or (instance? Predicate clause) output)
+                   (contains? pure-functions f)
+                   (every? #(pure-expression? (set (keys columns)) %) args)
+                   (or (nil? output) (not (contains? columns output))))
+          (let [call  (resolve/-call-fn
+                        context
+                        (relation/relation! columns (FastList.)) f args)
+                index (when output (count columns))]
+            (recur (next clauses)
+                   (if output (assoc columns output index) columns)
+                   (conj operations [index call])))))
+      {:columns columns :operations operations})))
 
 (defn- aggregate-plan
   [parsed columns entity]

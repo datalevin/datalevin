@@ -2,13 +2,57 @@
   (:require
    [clojure.string :as str]
    [clojure.test :refer [deftest is testing use-fixtures]]
+   [datalevin.constants :as c]
    [datalevin.core :as d]
+   [datalevin.db :as db]
    [datalevin.parser :as parser]
    [datalevin.query :as query]
    [datalevin.query.execute.point-lookup :as point]
-   [datalevin.test.core :refer [db-fixture]]))
+   [datalevin.query.resolve.pattern :as pattern]
+   [datalevin.test.core :refer [db-fixture]]
+   [datalevin.timeout :as timeout]))
 
 (use-fixtures :each db-fixture)
+
+(deftest fanout-count-stops-when-lookup-cost-exceeds-the-alternative
+  (let [probed  (atom [])
+        counts  {[:e :a nil] 10 [nil :a :v] 30 [nil :a :w] 4}
+        cases   [[:e :a nil] [nil :a :v] [nil :a :w]]
+        source  (reify db/ISearch
+                  (-count [_ clause]
+                    (swap! probed conj clause)
+                    (counts clause)))
+        cost    (fn [ceiling]
+                  (#'pattern/bounded-side-cost source cases 3 ceiling))]
+    (binding [c/magic-cost-link-probe     1.0
+              c/magic-cost-link-retrieval 1.0
+              c/magic-cost-hash-join      0.0]
+      (is (= 3.0 (cost 2.0)))
+      (is (empty? @probed))
+      (is (= 13.0 (cost 12.0)))
+      (is (= (subvec cases 0 1) @probed))
+      (reset! probed [])
+      (is (= 43.0 (cost 13.0)))
+      (is (= (subvec cases 0 2) @probed))
+      (reset! probed [])
+      (is (= 47.0 (cost 100.0)))
+      (is (= cases @probed)))))
+
+(deftest fanout-count-checks-the-deadline-between-probes
+  (let [probed (atom [])
+        source (reify db/ISearch
+                 (-count [_ clause]
+                   (swap! probed conj clause)
+                   ;; The first index read consumes the remaining time.
+                   (set! timeout/*deadline* 0)
+                   1))
+        cases  [[nil :a :v] [nil :a :w]]]
+    (binding [timeout/*deadline* Long/MAX_VALUE]
+      (is (= :query/timeout
+             (try
+               (#'pattern/bounded-side-cost source cases 2 ##Inf)
+               (catch clojure.lang.ExceptionInfo ex (:type (ex-data ex)))))))
+    (is (= (subvec cases 0 1) @probed))))
 
 (deftest point-projection-accounts-for-every-pattern
   (let [query {:find '[[?b ?a]] :in '[$ ?id]

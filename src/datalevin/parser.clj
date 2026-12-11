@@ -1046,11 +1046,6 @@
            (filter qualified-symbol?))
         qwhere))
 
-(defn canonical-clause-key
-  "Content key that gives :where clauses and rule bodies a canonical order."
-  [clause]
-  (pr-str clause))
-
 (defn parse-query
   [q]
   (let [qm     (cond
@@ -1059,10 +1054,7 @@
                  :else           (raise "Query should be a vector or a map"
                                         {:error :parser/query, :form q}))
         find   (:find qm)
-        ;; A conjunction has no clause order. Canonical order keeps every
-        ;; later decision a function of the clause set, never of position.
-        where  (vec (sort-by canonical-clause-key
-                             (distinct (:where qm []))))
+        where  (vec (distinct (:where qm [])))
         qwhere (parse-where where)
         res    (map->Query
                  {:qfind                (parse-find find)

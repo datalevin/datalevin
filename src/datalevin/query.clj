@@ -10,7 +10,9 @@
 (ns ^:no-doc datalevin.query
   "Datalog query entry points."
   (:require
+   [clojure.edn :as edn]
    [datalevin.db :as db]
+   [datalevin.parser :as dp]
    [datalevin.prepared :as prepared]
    [datalevin.query.cache :as qcache]
    [datalevin.query.execute :as qexec]
@@ -24,7 +26,7 @@
   (:import
    [datalevin.utl QuerySourceDispatch]
    [datalevin.db DB]
-   [datalevin.parser BindScalar SrcVar]))
+   [datalevin.parser BindScalar FindColl FindRel SrcVar]))
 
 (def ^:dynamic *cache?*
   "Whether query result caching is enabled.
@@ -62,14 +64,15 @@
   (delay (requiring-resolve 'datalevin.query.source.driver/run)))
 
 (defn- run-source
-  [query inputs options]
-  ;; Source execution is JVM-only. Reject before lazy resolution, since a
-  ;; native image need not contain the optional executor's compiled classes.
-  (when (u/graal?)
-    (raise "Query-source execution is unsupported in native images"
-           {:error    :query-source/unsupported :phase :execution-mode
-            :query-id (str (random-uuid))}))
-  (@source-executor query inputs options))
+  ([query inputs options] (run-source query inputs options nil))
+  ([query inputs options reduction]
+   ;; Source execution is JVM-only. Reject before lazy resolution, since a
+   ;; native image need not contain the optional executor's compiled classes.
+   (when (u/graal?)
+     (raise "Query-source execution is unsupported in native images"
+            {:error    :query-source/unsupported :phase :execution-mode
+             :query-id (str (random-uuid))}))
+   (@source-executor query inputs options reduction)))
 
 (defn- run-native-query
   [parsed-q inputs execute]
@@ -169,6 +172,37 @@
     (if-let [[store inputs'] (only-remote-db inputs)]
       (remote-query-result store query inputs' #(i/q store query inputs'))
       (apply perform query inputs))))
+
+(defn- find-form
+  [query]
+  (cond
+    (map? query)        (:find query)
+    (sequential? query) (:find (dp/query->map query))
+    (string? query)     (find-form (edn/read-string query))))
+
+(defn- reduce-result
+  "Reduce a materialized result by the shape of its :find."
+  [query rf init result]
+  (let [find (dp/parse-find (find-form query))]
+    (if (or (instance? FindRel find) (instance? FindColl find))
+      (reduce rf init result)
+      (if (nil? result) init (unreduced (rf init result))))))
+
+(defn q-reduce
+  [rf init query & inputs]
+  (if (source-inputs? inputs)
+    (let [error    (volatile! nil)
+          streamed (volatile! false)
+          step     (fn [acc row]
+                     (try (rf acc row)
+                          (catch Throwable e (vreset! error e) (throw e))))
+          ;; The executor redacts errors; rethrow the reducing function's own.
+          result   (try
+                     (run-source query inputs nil
+                                 {:rf step :init init :streamed streamed})
+                     (catch Throwable e (throw (or @error e))))]
+      (if @streamed result (reduce-result query rf init result)))
+    (reduce-result query rf init (apply q query inputs))))
 
 (defn- prepared-query
   [query]

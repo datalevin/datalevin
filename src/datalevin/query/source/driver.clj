@@ -20,18 +20,20 @@
   normal query, argument collection and optional explain map. Embedded context
   options, query timeouts and inherited limits are enforced before callbacks.
   Fresh invocations may adjust defaults; nested invocations retain parent caps."
-  [query arguments explain-options]
-  ;; Discover local options under bounded admission before constructing the
-  ;; actual root control. Its defaults are configurable, not a hidden parent
-  ;; cap. A real caller runtime remains the parent of both phases.
-  (let [{:keys [options timeout-ms deadline]}
-        (rt/with-runtime
-          {:timeout-ms (timeout/time-left)}
-          #(context/read! % query nil))]
-    (binding [timeout/*deadline* deadline]
-      (rt/with-runtime {:limits (:limits options) :timeout-ms timeout-ms}
-        (fn [runtime]
-          (if (nil? explain-options)
-            (program/query! runtime query arguments options)
-            (program/explain!
-              runtime query arguments explain-options options)))))))
+  ([query arguments explain-options]
+   (run query arguments explain-options nil))
+  ([query arguments explain-options reduction]
+   ;; Discover local options under bounded admission before constructing the
+   ;; actual root control. Its defaults are configurable, not a hidden parent
+   ;; cap. A real caller runtime remains the parent of both phases.
+   (let [{:keys [options timeout-ms deadline]}
+         (rt/with-runtime
+           {:timeout-ms (timeout/time-left)}
+           #(context/read! % query nil))]
+     (binding [timeout/*deadline* deadline]
+       (rt/with-runtime {:limits (:limits options) :timeout-ms timeout-ms}
+         (fn [runtime]
+           (if (nil? explain-options)
+             (program/query! runtime query arguments options reduction)
+             (program/explain!
+               runtime query arguments explain-options options))))))))

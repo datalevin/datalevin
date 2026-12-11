@@ -629,6 +629,32 @@ Only usable for debug output.
           ```"}
   q dq/q)
 
+(def ^{:arglists '([rf init query & inputs])
+       :doc      "Reduce the result of a Datalog query with `rf`, starting from
+  `init`, as `reduce` would. `query` and `inputs` are the same as that of [[q]].
+  The reducing function receives each result tuple of a relation, each value
+  of a collection, or the single tuple or scalar of the other find shapes, in
+  unspecified order, and may stop with `reduced`.
+
+  For bulk reads through query sources: when the whole query is delegated to
+  one relational source and its rows are already distinct result rows (no
+  `:with` outside aggregates, `:order-by`, `:limit`, `:offset`, `:having` or
+  return maps), the rows go to `rf` batch by batch as the source's cursor
+  returns them. Only the batch in flight is retained, so the result is not
+  limited by `:retained-bytes`. The source's snapshot is held, and the query's
+  timeout and limits apply, until the reduction completes, including time spent
+  in `rf` and queries `rf` runs. Every other query reduces its ordinary result.
+
+          Usage:
+
+          ```
+          (q-reduce (fn [n [_ amount]] (+ n amount)) 0
+                    '[:find ?t ?amount :in $txn
+                      :where [$txn ?t :txn/amount ?amount]]
+                    txn-source)
+          ```"}
+  q-reduce dq/q-reduce)
+
 (def ^{:arglists '([opts query & inputs])
        :doc      "Explain the query plan for a Datalog query.
 

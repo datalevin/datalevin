@@ -162,9 +162,7 @@
                     [idx
                      [(- (count (set/intersection
                                   (clause-free-vars clause) @bound)))
-                      (estimate-clause-size clause context @bound)
-                      ;; Ties fall to clause content, never position.
-                      (dp/canonical-clause-key clause)]]))
+                      (estimate-clause-size clause context @bound)]]))
                 candidates-indices)
 
               ^long best-idx (ffirst (sort-by second scored-candidates))

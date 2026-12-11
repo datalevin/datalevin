@@ -48,6 +48,23 @@
 
 (defn- attr-var [{:keys [var]}] (or var '_))
 
+(defn- filtering-clause?
+  "Whether scanning this clause tests its values: a constant, a range or a
+  predicate."
+  [{:keys [pred range val]}]
+  (boolean (or pred range (some? val))))
+
+(defn- better-init?
+  "Whether a clause counting `c` should replace the current initial scan.
+  Lower counts win. Between equal counts, a clause that filters during the
+  scan wins. Nodes list clauses in canonical content order, so any further
+  tie never depends on where the query wrote a clause."
+  [node ^long c ^long mcount clause]
+  (or (< c mcount)
+      (and (= c mcount)
+           (filtering-clause? clause)
+           (not (filtering-clause? (get-in node (:mpath node)))))))
+
 (defn- count-node-datoms
   [^DB db {:keys [free bound] :as node}]
   (reduce
@@ -55,11 +72,16 @@
       (let [c (fast-clause-count db nil clause (long mcount))
             c (if (zero? c) (zero-count-clause-size db nil clause) c)]
         (cond
-          (zero? c)          (reduced (assoc node :mcount 0))
-          (< c ^long mcount) (-> node
-                                 (assoc-in [k i :count] c)
-                                 (assoc :mcount c :mpath [k i]))
-          :else              (assoc-in node [k i :count] c))))
+          (zero? c)
+          (reduced (assoc node :mcount 0))
+
+          (better-init? node c mcount clause)
+          (-> node
+              (assoc-in [k i :count] c)
+              (assoc :mcount c :mpath [k i]))
+
+          :else
+          (assoc-in node [k i :count] c))))
     (assoc node :mcount Long/MAX_VALUE)
     (let [flat (fn [k m] (map-indexed (fn [i clause] [k i clause]) m))]
       (concat (flat :bound bound) (flat :free free)))))
@@ -71,11 +93,16 @@
       (let [c (fast-clause-count db e clause (long mcount))
             c (if (zero? c) (zero-count-clause-size db e clause) c)]
         (cond
-          (zero? c)          (reduced (assoc node :mcount 0))
-          (< c ^long mcount) (-> node
-                                 (assoc-in [k i :count] c)
-                                 (assoc :mcount c :mpath [k i]))
-          :else              (assoc-in node [k i :count] c))))
+          (zero? c)
+          (reduced (assoc node :mcount 0))
+
+          (better-init? node c mcount clause)
+          (-> node
+              (assoc-in [k i :count] c)
+              (assoc :mcount c :mpath [k i]))
+
+          :else
+          (assoc-in node [k i :count] c))))
     (assoc node :mcount Long/MAX_VALUE)
     (let [flat (fn [k clauses]
                  (map-indexed (fn [i clause] [k i clause]) clauses))]

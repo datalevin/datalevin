@@ -158,6 +158,14 @@
                   qins)
         rm-idxs (into #{} (map first) to-rm)
         smap    (reduce (fn [m [i s]] (assoc m s (nth inputs i))) {} to-rm)]
+    ;; A scalar input cannot be rebound by a function output. Reject such a
+    ;; query here, before execution order could decide whether the invalid
+    ;; binding is ever reached.
+    (doseq [clause owheres
+            :when  (shape/function-clause? clause)
+            :let   [binding (second (shape/strip-clause-source clause))]
+            :when  (some smap (shape/collect-vars binding))]
+      (dp/parse-binding (w/postwalk-replace smap binding)))
     [(assoc parsed-q
             :qwhere (reduce-kv
                       (fn [ws s v]

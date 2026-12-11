@@ -4,9 +4,11 @@
 
 ### Fixed
 - [Planner] cap cost estimation overflow.
+- [Planner] remove accidental clause order dependencies.
 
 ### Improved
 - [Federation] reduce wasted work in core and adapters.
+- [Bench] add LDBC-SNB-BI benchmark.
 
 ## 1.2.12 (2026-12-09)
 

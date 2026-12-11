@@ -1878,7 +1878,7 @@
                :rules [])))))
 
 (defn- invoke-query!
-  [runtime query arguments options explain-options]
+  [runtime query arguments options explain-options reduction]
   (let [child   (assoc runtime :cleanup (atom []))
         primary (volatile! nil)
         active  (volatile! child)
@@ -1950,10 +1950,20 @@
                                              (map :variable
                                                   (:columns input)))
                                            session-options)]
-                    (if-let [delegation (relational/plan! child compilation
-                                                          input)]
-                      (let [result (when execute?
-                                     (relational/run! child delegation))]
+                    (if-let [delegation (relational/plan!
+                                          child compilation
+                                          (cond-> input
+                                            reduction (assoc :reduce? true)))]
+                      (let [result
+                            (when execute?
+                              (if (and reduction
+                                       (relational/stream? delegation))
+                                (let [{:keys [rf init streamed]} reduction
+                                      acc (relational/reduce!
+                                            child delegation rf init)]
+                                  (vreset! streamed true)
+                                  acc)
+                                (relational/run! child delegation)))]
                         (if (nil? explain-options) result
                             (diagnostics/finish! child execute?
                                                  (:result-rows
@@ -2056,8 +2066,13 @@
   compilation and session resources close before the owned result returns.
   The public driver supplies invocation options and deadlines."
   ([runtime query arguments] (query! runtime query arguments nil))
-  ([runtime query arguments options] (invoke-query! runtime query arguments
-                                                    options nil)))
+  ([runtime query arguments options]
+   (query! runtime query arguments options nil))
+  ([runtime query arguments options reduction]
+   ;; A reduction {:rf :init :streamed} is applied to a streamable delegated
+   ;; cursor, which then sets :streamed and returns the reduced value; any
+   ;; other plan returns its ordinary result for the caller to reduce.
+   (invoke-query! runtime query arguments options nil reduction)))
 
 (defn explain!
   "Compile a v2 query and return an owned, redacted explanation after cleanup.
@@ -2068,4 +2083,4 @@
                                                        explain-options nil))
   ([runtime query arguments explain-options options]
    (invoke-query! runtime query arguments options (if (nil? explain-options) {}
-                                                    explain-options))))
+                                                    explain-options) nil)))

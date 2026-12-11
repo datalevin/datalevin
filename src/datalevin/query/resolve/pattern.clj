@@ -22,6 +22,7 @@
    [datalevin.query.resolve.context :refer [rel-with-attr]]
    [datalevin.relation :as r]
    [datalevin.storage.scan :as scan]
+   [datalevin.timeout :as timeout]
    [datalevin.util :as u]
    [datalevin.validate :as vld])
   (:import
@@ -299,50 +300,50 @@
       (.put buckets resolved (conj (or (.get buckets resolved) []) original)))
     buckets))
 
-(defn- bounded-side-fanout
-  ^long [db patterns]
-  (reduce
-    (fn [^long total pattern]
-      (let [n (long (db/-count db pattern))]
-        (if (> n (- Long/MAX_VALUE total))
-          (reduced Long/MAX_VALUE)
-          (+ total n))))
-    0
-    patterns))
+(defn- bounded-side-cost
+  "The lookup cost, or a lower bound already above the competing cost."
+  ^double [db patterns ^long probes ^double competing-cost]
+  (loop [remaining (seq patterns)
+         total     (long 0)]
+    (timeout/assert-time-left)
+    (let [cost (estimate-multi-lookup-cost probes total)]
+      (if (and remaining
+               (< total Long/MAX_VALUE)
+               (<= cost competing-cost))
+        (let [n (long (db/-count db (first remaining)))]
+          (recur (next remaining) (+ total (min n (- Long/MAX_VALUE total)))))
+        cost))))
 
 (defn- bounded-both-strategy
   [db attr entity-pairs value-pairs]
+  (timeout/assert-time-left)
   (let [entity-count  (long (count entity-pairs))
         value-count   (long (count value-pairs))
-        cardinality-many?
-        (identical? :db.cardinality/many
-                    (get-in (db/-schema db) [attr :db/cardinality]))
-        ;; A cardinality-one EAV lookup emits at most one value per entity, so
-        ;; counting every entity first would merely duplicate the actual scan.
-        entity-fanout (if cardinality-many?
-                        (bounded-side-fanout
-                          db (map (fn [[_ e]] [e attr nil]) entity-pairs))
-                        entity-count)
-        value-fanout  (bounded-side-fanout
-                        db (map (fn [[_ v]] [nil attr v]) value-pairs))
         scan-count    (long (db/-count db [nil attr nil]))
-        alternatives
-        (cond-> [{:kind       :full
-                  :candidates scan-count
-                  :cost       (estimate-full-lookup-cost
-                                (+ entity-count value-count) scan-count)}]
-          (<= entity-count multi-lookup-safety-limit)
-          (conj {:kind       :entity
-                 :candidates entity-fanout
-                 :cost       (estimate-multi-lookup-cost
-                               entity-count entity-fanout)})
-
-          (<= value-count multi-lookup-safety-limit)
-          (conj {:kind       :value
-                 :candidates value-fanout
-                 :cost       (estimate-multi-lookup-cost
-                               value-count value-fanout)}))]
-    (:kind (apply min-key :cost alternatives))))
+        scan-cost     (estimate-full-lookup-cost
+                        (+ entity-count value-count) scan-count)
+        entity-cost
+        (when (<= entity-count multi-lookup-safety-limit)
+          (if (identical? :db.cardinality/many
+                          (get-in (db/-schema db) [attr :db/cardinality]))
+            (bounded-side-cost db
+                               (map (fn [[_ e]] [e attr nil]) entity-pairs)
+                               entity-count scan-cost)
+            ;; Cardinality-one EAV lookups emit at most one value per entity.
+            (estimate-multi-lookup-cost entity-count entity-count)))
+        entity-wins?  (and entity-cost (<= (double entity-cost) scan-cost))
+        best-cost     (if entity-wins? (double entity-cost) scan-cost)
+        value-cost
+        (when (<= value-count multi-lookup-safety-limit)
+          (bounded-side-cost db
+                             (map (fn [[_ v]] [nil attr v]) value-pairs)
+                             value-count best-cost))]
+    (timeout/assert-time-left)
+    ;; Keep the existing tie preference for value, then entity, then scan.
+    (cond
+      (and value-cost (<= (double value-cost) best-cost)) :value
+      entity-wins? :entity
+      :else :full)))
 
 (defn- pair-input-list
   [pairs]

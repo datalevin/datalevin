@@ -83,26 +83,39 @@
                (:args parsed))
        (some #(= output (:symbol %)) (:args parsed))))
 
+(defn- form-index
+  "Index of a form satisfying `pred`, wherever the query wrote it. The forms
+  matched are identified by their dataflow; a position only names one."
+  [forms pred]
+  (first (keep-indexed (fn [i form] (when (pred form) i)) forms)))
+
 (defn- guarded-extremum
-  [relation-var [_ guard extreme expansion equality]]
-  (when (and (= guard [(list 'not-empty relation-var)])
-             (shape/looks-like?
-               [(list 'apply '#{min max} (list 'map '#{first second last}
-                                               relation-var))
-                shape/binding-var?]
-               extreme)
-             (shape/looks-like? [(list 'identity relation-var) '[[*]]]
-                                expansion))
-    (let [[[_ operator [_ selector]] extreme-var] extreme
-          bindings                                (first (second expansion))]
-      (when (and (vector? bindings)
-                 (every? shape/binding-var? bindings)
-                 (apply distinct? relation-var extreme-var bindings))
-        {:operator    operator
-         :selector    selector
-         :extreme-var extreme-var
-         :bindings    bindings
-         :equality    equality}))))
+  "Find, anywhere in the where forms, the guard, extreme, expansion and
+  equality clauses of a guarded min/max over `relation-var`."
+  [relation-var forms]
+  (let [guard     (form-index forms #(= % [(list 'not-empty relation-var)]))
+        extreme   (form-index
+                    forms
+                    #(shape/looks-like?
+                       [(list 'apply '#{min max}
+                              (list 'map '#{first second last} relation-var))
+                        shape/binding-var?]
+                       %))
+        expansion (form-index
+                    forms
+                    #(shape/looks-like? [(list 'identity relation-var) '[[*]]]
+                                        %))]
+    (when (and guard extreme expansion)
+      (let [[[_ operator [_ selector]] extreme-var] (nth forms extreme)
+            bindings (first (second (nth forms expansion)))]
+        (when (and (vector? bindings)
+                   (every? shape/binding-var? bindings)
+                   (apply distinct? relation-var extreme-var bindings))
+          {:operator    operator
+           :selector    selector
+           :extreme-var extreme-var
+           :bindings    bindings
+           :idxs        [guard extreme expansion]})))))
 
 (defn- private-extremum-vars?
   [{:keys [parsed-q] :as context} idxs relation-var extreme-var]
@@ -119,36 +132,39 @@
   "Recognize a guarded min/max over a grouped aggregate relation. The block
   retains every tie before running the enclosing query's indexed lookups."
   [context idx parsed query relation-var]
-  (let [forms (get-in context [:parsed-q :qorig-where])
-        end   (+ (long idx) 5)]
-    (when (<= end (count forms))
-      (let [clauses (subvec (vec forms) idx end)]
-        (when-let [{:keys [operator selector extreme-var bindings equality]}
-                   (guarded-extremum relation-var clauses)]
-          (let [idxs (set (range idx end))]
-            (when (private-extremum-vars? context idxs relation-var extreme-var)
-              (let [inner     (dp/parse-query query)
-                    elements  (vec (dp/find-elements (:qfind inner)))
-                    position  (case selector
-                                first  0
-                                second 1
-                                last   (dec (count elements)))
-                    aggregate (get elements position)
-                    value-var (get bindings position)]
-                (when (and (instance? FindRel (:qfind inner))
-                           (= (count elements) (count bindings))
-                           (dp/aggregate? aggregate)
-                           (#{'sum 'avg 'count 'count-distinct}
-                             (get-in aggregate [:fn :symbol]))
-                           (or (= equality [(list '= value-var extreme-var)])
-                               (= equality [(list '= extreme-var value-var)]))
-                           (indexed-group-output? context elements bindings))
-                  {:idxs         idxs
-                   :clauses      clauses
-                   :parsed       parsed
-                   :bindings     bindings
-                   :relation-var relation-var
-                   :extremum     operator})))))))))
+  (let [forms (vec (get-in context [:parsed-q :qorig-where]))]
+    (when-let [{:keys [operator selector extreme-var bindings]
+                :as   found}
+               (guarded-extremum relation-var forms)]
+      (let [inner     (dp/parse-query query)
+            elements  (vec (dp/find-elements (:qfind inner)))
+            position  (case selector
+                        first  0
+                        second 1
+                        last   (dec (count elements)))
+            aggregate (get elements position)
+            value-var (get bindings position)
+            equality  (form-index
+                        forms
+                        #(or (= % [(list '= value-var extreme-var)])
+                             (= % [(list '= extreme-var value-var)])))
+            idxs      (into [idx] (conj (:idxs found) equality))]
+        (when (and equality
+                   (apply distinct? idxs)
+                   (private-extremum-vars? context (set idxs) relation-var
+                                           extreme-var)
+                   (instance? FindRel (:qfind inner))
+                   (= (count elements) (count bindings))
+                   (dp/aggregate? aggregate)
+                   (#{'sum 'avg 'count 'count-distinct}
+                     (get-in aggregate [:fn :symbol]))
+                   (indexed-group-output? context elements bindings))
+          {:idxs         (set idxs)
+           :clauses      (mapv forms idxs)
+           :parsed       parsed
+           :bindings     bindings
+           :relation-var relation-var
+           :extremum     operator})))))
 
 (defn- scalar-subquery?
   [context parsed query output]
@@ -195,6 +211,9 @@
                                            output)))))))
 
 (defn- first-independent-subquery
+  "An independent subquery to materialize next. Each is resolved on its own
+  and they are all materialized before planning, so which goes first does
+  not change the result or the plan."
   [{:keys [parsed-q] :as context}]
   (let [{:keys [qwhere qorig-where]} parsed-q]
     (reduce-kv
