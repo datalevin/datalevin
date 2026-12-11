@@ -423,20 +423,35 @@
              (long (get-in shape [:response :constraints :max-binding-bytes])))
         pack
         #(mapv (fn [i values] {:binding-id (long i) :values values}) (range) %)
-        fits?
-        #(and (<= (count %) cap)
-              (value/at-most?
-                (source/binding-charge-bytes columns (pack %)) byte-cap))]
-    (loop [groups  groups
+        ;; Generated binding vectors carry no metadata or backing, and the
+        ;; group id input makes them unique, so a batch's exact charge is its
+        ;; header plus a charge per binding: size each binding once.
+        header (value/owned-bindings-header-charge columns nil)
+        add    #(if (value/at-most? %1 byte-cap) (value/add-charge %1 %2) %1)
+        sized
+        (mapv
+          (fn [group]
+            (let [rows @(:bindings group)]
+              [rows
+               (reduce
+                 (fn [n values]
+                   (control/check-active! (:control request))
+                   (add n (value/owned-binding-element-charge
+                            {:binding-id 0 :values values} nil)))
+                 header rows)]))
+          groups)
+        fits? #(and (<= (long %1) cap) (value/at-most? %2 byte-cap))]
+    (loop [sized   sized
            pending []
+           bytes   header
            out     []]
       (control/check-active! (:control request))
-      (if-let [group (first groups)]
-        (let [rows     @(:bindings group)
-              combined (into pending rows)]
-          (cond (not (fits? rows)) nil
-                (fits? combined)   (recur (next groups) combined out)
-                :else              (recur groups [] (conj out (pack pending)))))
+      (if-let [[rows own] (first sized)]
+        (when (fits? (count rows) own)
+          (let [total (add bytes (- (long own) (long header)))]
+            (if (fits? (+ (count pending) (count rows)) total)
+              (recur (next sized) (into pending rows) total out)
+              (recur sized [] header (conj out (pack pending))))))
         (cond-> out (seq pending) (conj (pack pending)))))))
 
 (defn- describe!

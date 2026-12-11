@@ -1086,7 +1086,7 @@
             (.close conn)
             (throw t)))))))
 
-(defn mixed
+(defn run-mixed-pass
   "Run a mixed workload against a database produced by `write`. Each request
   performs an indexed read followed by an upsert submission. Sync tasks complete
   each write before continuing; async tasks keep a bounded write pipeline."
@@ -1126,25 +1126,27 @@
                        :tx-fn (:tx-fn context)
                        :add-fn (:add-fn context)})]
         ((:verify! context))
-        (h/print-result!
-          :measurement
-          (assoc metrics
-                 :started-at started-at
-                 :finished-at (str (Instant/now))
-                 :target dir
-                 :task (:name info)
-                 :batch 1
-                 :threads 1
-                 :async? (:async? info)
-                 :closed-loop? (not (:async? info))
-                 :in-flight (when (:async? info) in-flight)
-                 :durability-profile effective-profile
-                 :seed seed
-                 :workload workload-description
-                 :storage (:storage context))))
+        (assoc metrics
+               :started-at started-at
+               :finished-at (str (Instant/now))
+               :target dir
+               :task (:name info)
+               :batch 1
+               :threads 1
+               :async? (:async? info)
+               :closed-loop? (not (:async? info))
+               :in-flight (when (:async? info) in-flight)
+               :durability-profile effective-profile
+               :seed seed
+               :workload workload-description
+               :storage (:storage context)))
       (finally
-        ((:close! context))))
-    nil))
+        ((:close! context))))))
+
+(defn mixed
+  "Run one measured mixed pass and print its CSV report."
+  [opts]
+  (h/print-result! :measurement (run-mixed-pass opts)))
 
 (defn dl-init
   [{:keys [dir total seed]

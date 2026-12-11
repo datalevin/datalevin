@@ -21,9 +21,10 @@ tar -xzf "$archive" --strip-components=1 -C "$root/artifact" \
   "$prefix/workloads/stats_CEB/stats_CEB.sql"
 
 STATS_OUT="$root" python3 benchmarks/stats-ceb/scripts/prepare.py
-stats_deps='{:aliases {:stats {:extra-paths ["benchmarks/stats-ceb/src"]}}}'
-clojure -J-Xmx5g -Sdeps "$stats_deps" -M:dev:stats \
-  -m datalevin-stats-ceb.verify "$root"
-if [[ -n ${1:-} ]]; then
+clojure -J-Xmx5g -M:dev benchmarks/stats-ceb/src/datalevin_stats_ceb/verify.clj "$root"
+if [[ ${1:-} == 1.2.11 ]]; then
+  # STATS-CEB was introduced after 1.2.11 and that baseline timed out.
+  echo "STATS-CEB counts verified. Timing comparisons start with 1.2.12."
+elif [[ -n ${1:-} ]]; then
   python3 script/release-perf.py "$1" stats "$root/db" "$root"
 fi

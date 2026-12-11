@@ -1,7 +1,13 @@
-"""Compare Datalevin benchmark cases in separate JVMs on the release host."""
+"""Compare each Datalevin case with the previous release on the same host.
+
+Run e.g. python3 script/release-perf.py 1.2.11 math from the checkout.
+Latency is candidate/baseline. Rates are baseline/candidate.
+"""
 import argparse
+from decimal import Decimal
 import json
 import math
+import os
 from pathlib import Path
 import re
 import shutil
@@ -11,22 +17,22 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 DRIVER = ROOT / "script" / "release_bench.clj"
-# The verification scripts supply their generated SF1 stores to the last three.
+# Benchmark project and minimum number of per-case measurements.
 SUITES = {
-    "math": "math-bench",
-    "job": "JOB-bench",
-    "ldbc": "LDBC-SNB-bench",
-    "openrulebench": "openrulebench",
-    "idoc": "idoc-bench",
-    "write": "write-bench",
-    "ycsb": "ycsb-bench",
-    "tpcc": "tpcc-bench",
-    "tpch": "tpch-bench",
-    "jcch": "tpch-bench",
-    "dsb": "tpcds-bench",
-    "stats": "tpcds-bench",
+    "math": ("math-bench", 4),
+    "job": ("JOB-bench", 113),
+    "ldbc": ("LDBC-SNB-bench", 21),
+    "openrulebench": ("openrulebench", 5),
+    "idoc": ("idoc-bench", 20),
+    "write": ("write-bench", 22),
+    "ycsb": ("ycsb-bench", 96),
+    "tpcc": ("tpcc-bench", 6),
+    "tpch": ("tpch-bench", 22),
+    "jcch": ("tpch-bench", 22),
+    "dsb": ("tpcds-bench", 480),
+    "stats": ("tpcds-bench", 146),
 }
-THRESHOLD = 1.25
+THRESHOLD = Decimal("1.25")
 
 
 def compare(baseline, candidate):
@@ -36,55 +42,82 @@ def compare(baseline, candidate):
     failures = []
     for case in sorted(baseline):
         before, after = baseline[case], candidate[case]
-        if any(not math.isfinite(v) or v <= 0 for v in (before, after)):
+        if any(type(v) not in (int, float) or not math.isfinite(v) or v <= 0
+               for v in (before, after)):
             raise ValueError(f"{case}: invalid measurements {before}, {after}")
+        before, after = Decimal(str(before)), Decimal(str(after))
         unit = case.rsplit("/", 1)[-1]
         if unit == "ms":
-            ratio = after / before
+            numerator, denominator = after, before
         elif unit in ("ops-per-sec", "tpmC"):
-            ratio = before / after
+            numerator, denominator = before, after
         else:
             raise ValueError(f"{case}: unknown measurement unit")
-        if ratio >= THRESHOLD:
+        if numerator >= THRESHOLD * denominator:
+            ratio = numerator / denominator
             failures.append(f"{case}: {before:g} -> {after:g} ({ratio:.3f}x)")
     return failures
 
 
+def copy_store(source, destination):
+    if not (source / "data.mdb").is_file():
+        raise ValueError(f"missing benchmark database {source}")
+    if sys.platform == "darwin":
+        subprocess.run(["cp", "-Rc", source, destination], check=True)
+    else:
+        shutil.copytree(source, destination)
+    # Each copy has its own process locks and LMDB reader table.
+    (destination / "lock.mdb").unlink(missing_ok=True)
+    (destination / "write-protocol.lock").unlink(missing_ok=True)
+
+
 def measure(suite, version, scratch, inputs):
-    cwd = ROOT / "benchmarks" / SUITES[suite]
+    cwd = ROOT / "benchmarks" / SUITES[suite][0]
     coord = (f'{{:mvn/version "{version}"}}' if version
              else '{:local/root "../.."}')
     # The candidate's suite and fixture are identical in both JVMs. In
     # particular, never put the candidate's engine source on the baseline path.
-    paths = ' :extra-paths ["../stats-ceb/src"]' if suite == "stats" else ""
-    deps = ('{:aliases {:release-perf {:extra-deps {datalevin/datalevin '
-            + coord + '} :override-deps {datalevin/datalevin ' + coord + '}'
-            + paths + '}}}')
+    dep_map = '{datalevin/datalevin ' + coord + '}'
+    deps = ('{:aliases {:release-perf {:extra-deps ' + dep_map
+            + ' :override-deps ' + dep_map + '}}}')
     cmd = ["clojure", "-J-Xmx8g", "-J-Dclojure.compiler.direct-linking=true",
            "-J--add-opens=java.base/java.nio=ALL-UNNAMED",
            "-J--add-opens=java.base/sun.nio.ch=ALL-UNNAMED",
            "-J--add-opens=java.base/java.lang=ALL-UNNAMED",
            "-J--add-opens=java.base/java.util=ALL-UNNAMED",
            "-J--enable-native-access=ALL-UNNAMED", "-Sdeps", deps]
-    scratch.mkdir()
-    if inputs:
-        source, *rest = inputs
-        if not (source / "data.mdb").is_file():
-            raise ValueError(f"{suite}: missing benchmark database {source}")
-        # Each engine opens its own copy. LMDB can write metadata on open.
-        destination = scratch / "store"
-        if sys.platform == "darwin":
-            subprocess.run(["cp", "-Rc", source, destination], check=True)
-        else:
-            shutil.copytree(source, destination)
-        inputs = [destination, *rest]
+    if version:
+        cmd.insert(1, f"-J-Ddatalevin.release.baseline={version}")
     if suite == "tpcc":
         opts = json.dumps(str(scratch / "db"))
         subprocess.run(cmd + ["-X:datalevin-db:release-perf", ":dir", opts,
-                              ":mapsize", "10000"], cwd=cwd, check=True)
-    subprocess.run(cmd + ["-M:release-perf", str(DRIVER), suite, str(scratch),
-                          *map(str, inputs)], cwd=cwd, check=True)
-    return json.loads((scratch / "metrics.json").read_text())
+                              ":mapsize", "10000"], cwd=cwd, check=True,
+                       timeout=7200)
+    print(f"Measuring {suite} ({version or 'checkout'})", flush=True)
+    driver = scratch.parent / DRIVER.name
+    subprocess.run(cmd + ["-M:release-perf", str(driver), suite, str(scratch),
+                          *map(str, inputs)], cwd=cwd, check=True, timeout=7200)
+    metrics = json.loads((scratch / "metrics.json").read_text())
+    if len(metrics) < SUITES[suite][1]:
+        raise ValueError(f"{suite}: incomplete report ({len(metrics)} metrics)")
+    return metrics
+
+
+def uniform_tpch_store(root, cwd):
+    store = cwd / "db"
+    if (store / "data.mdb").is_file():
+        return store
+    # JCC-H generates a skewed fixture. Uniform TPC-H uses its own SF1 data.
+    data = root / "uniform"
+    store = root / "tpch-db"
+    env = dict(os.environ, TPCH_WORKLOAD="tpch", TPCH_DATA_DIR=str(data))
+    subprocess.run(["scripts/generate-data.sh", "1"], cwd=cwd, env=env,
+                   check=True, timeout=7200)
+    subprocess.run(["clojure", "-J-Xmx8g", "-X:datalevin-db",
+                    ":workload", ":tpch", ":dir", json.dumps(str(store)),
+                    ":data-dir", json.dumps(str(data))], cwd=cwd, env=env,
+                   check=True, timeout=7200)
+    return store
 
 
 def main():
@@ -97,15 +130,31 @@ def main():
         parser.error("expected a numeric release version")
     with tempfile.TemporaryDirectory(prefix="datalevin-release-perf-") as tmp:
         root = Path(tmp)
+        shutil.copyfile(DRIVER, root / DRIVER.name)
+        generated = args.suite in ("jcch", "stats", "dsb")
+        if len(args.fixtures) != (2 if generated else 0):
+            parser.error("generated workloads need database and data paths")
         inputs = [p.resolve() for p in args.fixtures]
         if args.suite in ("job", "ldbc", "tpch"):
-            cwd = ROOT / "benchmarks" / SUITES[args.suite]
-            inputs = [cwd / ("db/ldbc-snb" if args.suite == "ldbc" else "db")]
-        elif len(inputs) != (2 if args.suite in ("jcch", "stats", "dsb") else 0):
-            parser.error("expected the suite's database and data directories")
+            cwd = ROOT / "benchmarks" / SUITES[args.suite][0]
+            if args.suite == "tpch":
+                inputs = [uniform_tpch_store(root, cwd)]
+            else:
+                store = "db/ldbc-snb" if args.suite == "ldbc" else "db"
+                inputs = [cwd / store]
         print(f"Comparing {args.suite} with {args.baseline}", flush=True)
-        baseline = measure(args.suite, args.baseline, root / "baseline", inputs)
-        candidate = measure(args.suite, None, root / "candidate", inputs)
+        base_dir, next_dir = root / "baseline", root / "candidate"
+        base_dir.mkdir()
+        next_dir.mkdir()
+        base_inputs = next_inputs = inputs
+        if inputs:
+            source, *data = inputs
+            first, second = base_dir / "store", next_dir / "store"
+            copy_store(source, first)
+            copy_store(first, second)
+            base_inputs, next_inputs = [first, *data], [second, *data]
+        baseline = measure(args.suite, args.baseline, base_dir, base_inputs)
+        candidate = measure(args.suite, None, next_dir, next_inputs)
         failures = compare(baseline, candidate)
         if failures:
             print(f"{args.suite}: release blocked at {THRESHOLD}x slowdown",

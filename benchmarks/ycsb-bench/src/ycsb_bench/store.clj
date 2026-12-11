@@ -2,7 +2,6 @@
   "KV and Datalog implementations of the same logical record operations."
   (:require
    [datalevin.core :as d]
-   [datalevin.inline :as inl]
    [datalevin.interpret :as inter]
    [datalevin.kv :as kv]
    [datalevin.server :as server]
@@ -34,7 +33,7 @@
   (worker-store [store worker] "Return the handle assigned to this worker."))
 
 (defn for-worker [store worker]
-  (if (inl/implements-protocol? WorkerStores store)
+  (if (satisfies? WorkerStores store)
     (worker-store store worker)
     store))
 

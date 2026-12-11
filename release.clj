@@ -1,6 +1,9 @@
 #!/usr/bin/env clojure
 
-"USAGE: ./release.clj <new-version>"
+"USAGE: ./release.clj <new-version>
+
+The release compares individual benchmark cases with the previous release.
+A 1.25x slowdown in latency or inverse throughput blocks publication."
 
 (def new-v (first *command-line-args*))
 
@@ -131,15 +134,20 @@
 
 (defn- previous-release []
   (let [version-key #(mapv parse-long (str/split % #"\."))
-        tags        (str/split-lines
-                      (sh "git" "tag" "--merged" "HEAD" "--sort=-v:refname"))]
-    (or (first (filter #(and (re-matches #"\d+\.\d+\.\d+" %)
-                             (neg? (compare (version-key %) (version-key new-v))))
-                       tags))
-        (throw (ex-info "No previous release tag for benchmark comparison"
-                        {:version new-v})))))
+        current     (current-version)
+        target      (version-key new-v)
+        earlier?    #(neg? (compare (version-key %) target))]
+    (if (earlier? current)
+      current
+      ;; The checkout may already carry the version being released.
+      (let [tags (sh "git" "tag" "--merged" "HEAD" "--sort=-v:refname")]
+        (or (first (filter #(and (re-matches #"\d+\.\d+\.\d+" %)
+                                 (earlier? %))
+                           (str/split-lines tags)))
+            (throw (ex-info "No previous release for benchmark comparison"
+                            {:version new-v})))))))
 
-(defn- run-benchmark-and-federation-tests []
+(defn- run-benchmark-and-federation-tests [baseline]
   ;; Each test alias loads its own Clojure dependencies.
   (println
     "\n\n[ Preparing Java classes for benchmark and federation tests ]\n")
@@ -151,28 +159,27 @@
   (println "\n\n[ Running TPC-H benchmark tests ]\n")
   (sh "clojure" "-M:test" :dir "benchmarks/tpch-bench")
 
-  (let [baseline (previous-release)]
-    (doseq [suite ["math" "job" "ldbc" "openrulebench" "idoc" "write"
-                   "ycsb" "tpcc" "tpch"]]
-      (sh "python3" "script/release-perf.py" baseline suite))
-
-  (println "\n\n[ Verifying all JCC-H queries against SQLite ]\n")
-  (sh "./scripts/verify-regression.sh" "1" baseline :dir "benchmarks/tpch-bench")
-
   (println "\n\n[ Running DSB query tests ]\n")
   (sh "clojure" "-M:dev:test" :dir "benchmarks/tpcds-bench")
+
+  (println "\n\n[ Running federation tests ]\n")
+  (run-postgres-tests federation-dir "POSTGRES_TEST_URL")
+
+  (println "\n\n[ Checking benchmark performance against" baseline "]\n")
+  (doseq [suite ["math" "job" "ldbc" "openrulebench" "idoc" "write"
+                 "ycsb" "tpcc" "tpch"]]
+    (sh "python3" "script/release-perf.py" baseline suite))
+
+  ;; These checks also time each binding using their freshly verified fixtures.
+  (println "\n\n[ Verifying all JCC-H queries against SQLite ]\n")
+  (sh "./scripts/verify-regression.sh" "1" baseline
+      :dir "benchmarks/tpch-bench")
 
   (println "\n\n[ Checking all 480 DSB SPJ bindings against SQL answers ]\n")
   (sh "./scripts/verify-regression.sh" baseline :dir "benchmarks/tpcds-bench")
 
-  (println
-    (clojure.core/str
-      "\n\n[ Checking all 146 STATS-CEB bindings against published SQL "
-      "counts ]\n"))
+  (println "\n\n[ Checking all 146 STATS-CEB bindings against SQL counts ]\n")
   (sh "./scripts/verify-regression.sh" baseline :dir "benchmarks/stats-ceb"))
-
-  (println "\n\n[ Running federation tests ]\n")
-  (run-postgres-tests federation-dir "POSTGRES_TEST_URL"))
 
 (defn run-tests []
   (println "\n\n[ Running lein tests ]\n")
@@ -205,7 +212,7 @@
   (println "\n\n[ Running write benchmark tests ]\n")
   (sh "clojure" "-M:test" :dir "benchmarks/write-bench")
 
-  (run-benchmark-and-federation-tests)
+  (run-benchmark-and-federation-tests (previous-release))
 
   (println "\n\n[ Testing jar ]\n")
   (sh "./jar" :dir "script")

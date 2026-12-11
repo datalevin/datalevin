@@ -24,6 +24,7 @@ for stream in normal skew; do
 done
 if [[ $status == 0 && -n ${2:-} ]]; then
   for stream in normal skew; do
+    echo "Comparing per-query JCC-H $stream performance"
     python3 ../../script/release-perf.py "$2" jcch "$root/datalevin" \
       "$root/$stream" || status=1
   done

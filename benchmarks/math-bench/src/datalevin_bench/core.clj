@@ -53,11 +53,14 @@
   [dir]
   (d/conn-from-datoms datoms dir schema {:kv-opts {:mapsize 300}}))
 
+(defn query-latency [run-query db]
+  (core/bench (run-query db)))
+
 (defn- bench-query [run-query]
   (let [dir (u/tmp-dir (str "math-query-" (UUID/randomUUID)))]
     (try
       (with-open [conn (load-data dir)]
-        (core/bench (run-query (d/db conn))))
+        (query-latency run-query (d/db conn)))
       (finally (u/delete-files dir)))))
 
 (defn run-q1 [db]
