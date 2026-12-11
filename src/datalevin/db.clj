@@ -449,9 +449,13 @@
 
   (-init-tuples-list
     [_ a v-ranges pred get-v?]
-    (wrap-cache
-      store [:init-tuples a v-ranges pred get-v?]
-      (ave-tuples-list store a v-ranges pred get-v?)))
+    ;; A predicate is a fresh function per query, so its key never matches
+    ;; again; caching would only copy the result.
+    (if pred
+      (ave-tuples-list store a v-ranges pred get-v?)
+      (wrap-cache
+        store [:init-tuples a v-ranges pred get-v?]
+        (ave-tuples-list store a v-ranges pred get-v?))))
 
   (-sample-init-tuples
     [_ out a mcount v-ranges pred get-v?]
@@ -459,9 +463,11 @@
 
   (-sample-init-tuples-list
     [_ a mcount v-ranges pred get-v?]
-    (wrap-cache
-      store (sample-init-cache-key a mcount v-ranges pred get-v?)
-      (sample-ave-tuples-list store a mcount v-ranges pred get-v?)))
+    (if pred
+      (sample-ave-tuples-list store a mcount v-ranges pred get-v?)
+      (wrap-cache
+        store (sample-init-cache-key a mcount v-ranges pred get-v?)
+        (sample-ave-tuples-list store a mcount v-ranges pred get-v?))))
 
   (-e-sample
     [_ a]
