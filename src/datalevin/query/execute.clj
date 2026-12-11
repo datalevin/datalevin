@@ -25,6 +25,7 @@
    [datalevin.query.access.idoc :as qidoc]
    [datalevin.query.access.vector :as qvector]
    [datalevin.query.aggregate :as qagg]
+   [datalevin.query.execute.bound-limit :as bound-limit]
    [datalevin.query.execute.fused-aggregate :as fused]
    [datalevin.query.execute.enrichment :as enrichment
     :refer [plan-post-top-k-enrichment]]
@@ -1399,6 +1400,72 @@
                                    selected :result result))))
             (if run? result trial)))))))
 
+(defn- try-bound-limit [parsed inputs run?]
+  (when (and (:qlimit parsed)
+             (= default-access-methods *access-methods*))
+    (let [explain  qplan/*explain*
+          planned! (when explain #(do (vswap! explain assoc :building-time 0)
+                                      (plan-explain)))]
+      (when-let [{:keys [result] :as trial}
+                 (bound-limit/attempt parsed inputs run? planned!)]
+        (when explain (vswap! explain assoc :bound-limit (dissoc trial :result)))
+        (when (or result (not run?))
+          (when explain
+            (let [selected {:kind :bound-limit :mode :adaptive-limit}]
+              (result-explain {:run? run? :graph {}
+                               :explain-actual-result-size (count result)})
+              (vswap! explain assoc :plan (dissoc trial :result)
+                      :selected-plan-alternative selected
+                      :recommended-plan-alternative selected)
+              (when run?
+                (vswap! explain assoc :executed-plan-alternative selected
+                        :result result))))
+          (if run? result trial))))))
+
+(defn- execute-with-access-plans
+  [parsed-q inputs]
+  (let [plans (discover-access-plans parsed-q inputs)]
+    (if (seq plans)
+      (let [planned-context (access-query-plan parsed-q inputs plans)
+            alternative     (qo/selected-alternative planned-context)]
+        (if qplan/*explain*
+          (if (= :access (:kind alternative))
+            (let [execution   (volatile! {:batches [] :subqueries []})
+                  result
+                  (binding [qplan/*explain*    nil
+                            *access-execution* execution]
+                    (execute-alternative
+                      parsed-q inputs (:access-plans planned-context)
+                      alternative))
+                  actual-size (query-result-size parsed-q result)
+                  explained-context
+                  (assoc planned-context
+                         :run? true
+                         :explain-actual-result-size actual-size
+                         :access-path-execution
+                         (access-execution-plan
+                           planned-context alternative @execution
+                           actual-size))]
+              (result-explain explained-context result)
+              result)
+            (let [deferred         (volatile! nil)
+                  result
+                  (binding [*deferred-result-explain* deferred]
+                    (execute-alternative
+                      parsed-q inputs (:access-plans planned-context)
+                      alternative))
+                  executed-context (:context @deferred)]
+              (result-explain
+                (assoc executed-context
+                       :property-memo (:property-memo planned-context))
+                result)
+              result))
+          (execute-alternative
+            parsed-q inputs (:access-plans planned-context)
+            alternative)))
+      (or (try-ordered-minimum parsed-q inputs true)
+          (execute-query parsed-q inputs plans)))))
+
 (defn q*
   ([parsed-q inputs] (q* parsed-q inputs nil))
   ([parsed-q inputs point-reader]
@@ -1418,47 +1485,9 @@
                  point-lookup/unsupported)))]
        (if-not (identical? point-lookup/unsupported point-result)
          point-result
-         (let [plans (discover-access-plans parsed-q inputs)]
-           (if (seq plans)
-             (let [planned-context (access-query-plan parsed-q inputs plans)
-                   alternative     (qo/selected-alternative planned-context)]
-               (if qplan/*explain*
-                 (if (= :access (:kind alternative))
-                   (let [execution   (volatile! {:batches [] :subqueries []})
-                         result
-                         (binding [qplan/*explain*    nil
-                                   *access-execution* execution]
-                           (execute-alternative
-                             parsed-q inputs (:access-plans planned-context)
-                             alternative))
-                         actual-size (query-result-size parsed-q result)
-                         explained-context
-                         (assoc planned-context
-                                :run? true
-                                :explain-actual-result-size actual-size
-                                :access-path-execution
-                                (access-execution-plan
-                                  planned-context alternative @execution
-                                  actual-size))]
-                     (result-explain explained-context result)
-                     result)
-                   (let [deferred         (volatile! nil)
-                         result
-                         (binding [*deferred-result-explain* deferred]
-                           (execute-alternative
-                             parsed-q inputs (:access-plans planned-context)
-                             alternative))
-                         executed-context (:context @deferred)]
-                     (result-explain
-                       (assoc executed-context
-                              :property-memo (:property-memo planned-context))
-                       result)
-                     result))
-                 (execute-alternative
-                   parsed-q inputs (:access-plans planned-context)
-                   alternative)))
-             (or (try-ordered-minimum parsed-q inputs true)
-                 (execute-query parsed-q inputs plans)))))))))
+         (or (when (:qlimit parsed-q)
+               (try-bound-limit parsed-q inputs true))
+             (execute-with-access-plans parsed-q inputs)))))))
 
 (defn query-runner
   "Retain result processing, point projections and simple ordered range plans.
@@ -1506,8 +1535,10 @@
       (explain-point-lookup-projection-plan! shape)
       (binding [timeout/*deadline* (timeout/effective-deadline
                                      (:qtimeout parsed-q))]
-        (or (try-ordered-minimum parsed-q inputs false)
-            (result-explain (plan-context* parsed-q inputs)))))))
+        (let [parsed-q (resolve-window parsed-q inputs)]
+          (or (try-bound-limit parsed-q inputs false)
+              (try-ordered-minimum parsed-q inputs false)
+              (result-explain (plan-context* parsed-q inputs))))))))
 
 (defn- relation-product-count
   [rels]

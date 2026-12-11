@@ -712,6 +712,15 @@
     (raise "Fail to visit list range: " e
            {:dbi dbi-name :key-range k-range :val-range v-range})))
 
+(defn visit-list-range-at
+  "Visit raw entries on a caller-owned read snapshot."
+  [dbi rtx visitor k-range k-type v-range v-type]
+  (let [cursor (l/get-cursor dbi rtx)]
+    (try
+      (visit* (l/iterate-list dbi rtx cursor k-range k-type v-range v-type)
+              visitor true k-type v-type)
+      (finally (l/return-cursor dbi cursor)))))
+
 (defn visit-list-key-range
   [lmdb dbi-name visitor k-range k-type v-type raw-pred?]
   (scan lmdb dbi-name
