@@ -8,7 +8,7 @@
 ;; You must not remove this notice, or any other, from this software.
 ;;
 (ns ^:no-doc datalevin.query.optimizer.bound-limit
-  "Choose an indexed join order for small unordered windows."
+  "Plan bound index joins and price unordered windows from observed yield."
   (:require
    [datalevin.parser :as dp]
    [datalevin.query.access :as access]
@@ -16,8 +16,35 @@
   (:import
    [datalevin.parser BindScalar Constant Pattern SrcVar Variable]))
 
-(def ^:private max-window 64)
 (def ^:private max-patterns 16)
+(def ^:const probe-work 128)
+(def ^:const max-work 4096)
+(def ^:private ^:const max-probe-extension 512)
+(def ^:private ^:const max-retained-cells 65536)
+
+(defn- window-end ^long [^long offset ^long limit]
+  (+ offset (min limit (- Long/MAX_VALUE offset))))
+
+(defn probe-decision
+  "Use the latest tranche's cost per distinct row to extend a live walk."
+  [target work distinct previous]
+  (let [sample-work     (- (long work) (long (:work previous)))
+        sample-rows     (- (long distinct) (long (:distinct previous)))
+        remaining-rows  (- (long target) (long distinct))
+        remaining-work  (when (pos? sample-rows)
+                          (* (double remaining-rows)
+                             (/ (double sample-work) sample-rows)))
+        estimate        (when remaining-work (+ (double work) remaining-work))]
+    (merge
+      {:work work :distinct distinct :estimated-work estimate}
+      (cond
+        (> (long work) (- max-work 2)) {:reason :work-ceiling}
+        (nil? estimate)              {:reason :no-distinct-rows}
+        (> (double estimate) max-work) {:reason :estimated-work}
+        :else
+        (let [extension (-> (Math/ceil (double remaining-work))
+                            long (max probe-work) (min max-probe-extension))]
+          {:work-limit (min max-work (+ (long work) extension))})))))
 
 (defn- entity-id? [x]
   (and (int? x)
@@ -75,9 +102,9 @@
   (let [{:keys [qlimit qoffset qorder qwhere qin]} parsed
         offset (or qoffset 0)]
     (when (and (int? qlimit)
-               (<= 1 (long qlimit) max-window)
+               (pos? (long qlimit))
                (int? offset)
-               (<= 0 (long offset) (- max-window (long qlimit)))
+               (not (neg? (long offset)))
                (empty? qorder)
                (<= 2 (count qwhere) max-patterns)
                (result/adaptive-limit-query? parsed)
@@ -93,17 +120,14 @@
                    (every? entity-id? (vals bindings))
                    (every? some? patterns))
           (when-let [steps (order-joins patterns bindings find)]
-            (let [target (+ (long offset) (long qlimit))
-                  ;; Allow several unsuccessful branches at each depth.
-                  budget (min 4096 (max 128 (* 16 target (count steps))))]
-              {:db       (values '$)
-               :bindings bindings
-               :find     find
-               :steps    steps
-               :limit    qlimit
-               :offset   offset
-               :target   target
-               :budget   budget})))))))
+            {:db        (values '$)
+             :bindings  bindings
+             :find      find
+             :steps     steps
+             :limit     qlimit
+             :offset    offset
+             :target    (window-end offset qlimit)
+             :max-rows  (quot max-retained-cells (max 1 (count find)))}))))))
 
 (defn plan
   "Assign index attributes from the schema on the execution snapshot."

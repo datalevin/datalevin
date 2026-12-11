@@ -73,4 +73,72 @@
           db    (d/db conn)
           plan  (d/explain {:run? true} query db 1)]
       (is (= :work-budget (get-in plan [:bound-limit :status])))
+      (is (= :no-distinct-rows (get-in plan [:bound-limit :reason])))
       (is (= [[402]] (d/q query db 1))))))
+
+(deftest productive-bound-probe-extends-past-the-initial-budget
+  (with-open [conn (d/create-conn nil schema)]
+    (d/transact! conn [{:db/id 1 :edge 2}
+                       {:db/id 2 :edge (vec (range 3 603))}])
+    (let [db    (d/db conn)
+          form  '{:find [?b] :in [$ ?id]
+                  :where [[?id :edge ?a] [?a :edge ?b]]}
+          query (assoc form :limit 256 :offset 50)
+          plan  (d/explain {:run? true} query db 1)
+          info  (:bound-limit plan)
+          rows  (:result plan)]
+      (is (= :window-full (:status info)))
+      (is (= 306 (:distinct info)))
+      (is (pos? (get-in info [:probe :distinct])))
+      (is (< (:probe-work info) (:work info) (:budget info)))
+      (is (= 256 (count rows) (count (set rows))))
+      (is (every? (fn [[id]] (<= 3 id 602)) rows))
+      (testing "a wide projection runs out of retained cells before work"
+        (let [query (assoc form :find (vec (repeat 512 '?b)) :limit 160)
+              proof (d/explain {:run? true} query db 1)
+              info  (:bound-limit proof)]
+          (is (= :retention-budget (:status info)))
+          (is (= (:max-rows info) (:distinct info)))
+          (is (< (:work info) (:budget info)))
+          (is (= 160 (count (d/q query db 1))))))
+      (testing "very large windows exhaust small inputs on the same plan"
+        (let [query (assoc form :limit Long/MAX_VALUE :offset Long/MAX_VALUE)
+              proof (d/explain {:run? true} query db 602)]
+          (is (= Long/MAX_VALUE (get-in proof [:bound-limit :target])))
+          (is (= :exhausted (get-in proof [:bound-limit :status])))
+          (is (= [] (:result proof))))))))
+
+(deftest positive-but-low-distinct-yield-falls-back
+  (with-open [conn (d/create-conn nil schema)]
+    (d/transact! conn
+      (into [{:db/id 1 :edge (vec (range 2 402))}]
+            (map (fn [id] {:db/id id :edge (if (= id 401) 1001 1000)}))
+            (range 2 402)))
+    (let [query '[:find ?b :in $ ?id
+                  :where [?id :edge ?a] [?a :edge ?b] :limit 128]
+          db    (d/db conn)
+          plan  (d/explain {:run? true} query db 1)
+          info  (:bound-limit plan)]
+      (is (= :work-budget (:status info)))
+      (is (= :estimated-work (:reason info)))
+      (is (= 1 (get-in info [:probe :distinct])))
+      (is (< (:budget info) (get-in info [:probe :estimated-work])))
+      (is (= #{[1000] [1001]} (set (d/q query db 1)))))))
+
+(deftest bound-probe-reassesses-after-an-optimistic-prefix
+  (with-open [conn (d/create-conn nil schema)]
+    (d/transact! conn
+      (into [{:db/id 1 :edge (vec (range 2 501))}
+             {:db/id 2 :edge (vec (range 1000 1201))}]
+            (map (fn [id] {:db/id id :edge (if (= id 500) 1201 1000)}))
+            (range 3 501)))
+    (let [query '[:find ?b :in $ ?id
+                  :where [?id :edge ?a] [?a :edge ?b] :limit 256]
+          db    (d/db conn)
+          plan  (d/explain {:run? true} query db 1)
+          info  (:bound-limit plan)]
+      (is (= :work-budget (:status info)))
+      (is (= :no-distinct-rows (:reason info)))
+      (is (= 201 (:distinct info)))
+      (is (< (:probe-work info) (:work info) (:budget info)))
+      (is (= (set (map vector (range 1000 1202))) (set (d/q query db 1)))))))

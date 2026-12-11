@@ -60,27 +60,40 @@
   (if (symbol? term) (bindings term) term))
 
 (defn- run-plan
-  [kv rtx {:keys [steps bindings find target limit offset budget]}]
+  [kv rtx {:keys [steps bindings find target limit offset max-rows]}]
   (let [dbis      {:eav (i/get-dbi kv c/eav false)
                    :ave (i/get-dbi kv c/ave false)}
         seen      (HashSet.)
-        rows      (ArrayList. (int target))
-        remaining (long-array [budget])
-        page-size (min 8 target)]
-    (letfn [(walk [steps bindings]
+        page-size (min 8 (long target))
+        rows      (ArrayList. (int page-size))
+        work      (long-array 1)
+        probe     (volatile! {:work 0 :distinct 0
+                              :work-limit planner/probe-work})]
+    (letfn [(admit-page [requested]
+              (let [spent (aget work 0)
+                    left  (- (long (:work-limit @probe)) spent)]
+                (if (< 1 left)
+                  (min (long requested) (dec left))
+                  ;; Extend the same walk with the rows it already produced.
+                  (let [decision (planner/probe-decision target spent
+                                                        (.size rows) @probe)]
+                    (vreset! probe decision)
+                    (if-let [granted (:work-limit decision)]
+                      (min (long requested) (- (long granted) spent 1))
+                      0)))))
+            (walk [steps bindings]
               (if-let [{:keys [index aid e v bind check?]} (first steps)]
                 (let [e    (bound-value bindings e)
                       v    (bound-value bindings v)
                       more (next steps)]
                   (loop [after nil]
                     (timeout/assert-time-left)
-                    (let [size (min (if check? 1 page-size)
-                                    (dec (aget remaining 0)))]
+                    (let [size (admit-page (if check? 1 page-size))]
                       (if (pos? size)
                         (let [^List ids (page dbis rtx index aid e v after
                                               check? size)
                               n         (.size ids)]
-                          (aset-long remaining 0 (- (aget remaining 0) 1 n))
+                          (aset-long work 0 (+ (aget work 0) 1 n))
                           (or (some #(walk more (if check? bindings
                                                    (assoc bindings bind %)))
                                     ids)
@@ -88,14 +101,18 @@
                                 (recur (.get ids (dec n))))))
                         :work-budget))))
                 (let [row (mapv bindings find)]
-                  (when (.add seen row)
-                    (.add rows row)
-                    (when (= target (.size rows)) :window-full)))))]
+                  (if (< (.size rows) (long max-rows))
+                    (when (.add seen row)
+                      (.add rows row)
+                      (when (= target (.size rows)) :window-full))
+                    (when-not (.contains seen row) :retention-budget)))))]
       (let [status (or (walk steps bindings) :exhausted)]
         (timeout/assert-time-left)
-        (cond-> {:status status :work (- budget (aget remaining 0))
+        (cond-> {:status status :work (aget work 0)
                  :distinct (.size rows)}
-          (not= :work-budget status)
+          (pos? (long (:work @probe))) (assoc :probe @probe)
+          (= :work-budget status) (assoc :reason (:reason @probe))
+          (#{:exhausted :window-full} status)
           (assoc :result (result-window rows limit offset)))))))
 
 (defn attempt
@@ -118,7 +135,10 @@
                                    (distinct (map :attr steps)))]
                   (when-let [plan (planner/plan shape schema)]
                     (when planned! (planned!))
-                    (let [summary (select-keys plan [:steps :target :budget])]
+                    (let [summary (assoc (select-keys plan
+                                                     [:steps :target :max-rows])
+                                         :budget planner/max-work
+                                         :probe-work planner/probe-work)]
                       (if run?
                         (merge summary (run-plan kv rtx plan))
                         summary))))
