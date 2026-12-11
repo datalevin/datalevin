@@ -12,6 +12,7 @@
   (:require
    [datalevin.built-ins :as built-ins]
    [datalevin.parser :as dp]
+   [datalevin.query.group :as group]
    [datalevin.query.resolve :as qresolve]
    [datalevin.relation :as r]
    [datalevin.timeout :as timeout]
@@ -546,41 +547,6 @@
                        :group-count  (.groupCount result)}
                 witness (assoc :verified-witness witness)))))))))
 
-(defn- checked-map
-  "Keep checks between individual operations, including over chunked inputs."
-  [f check! coll]
-  (lazy-seq
-    (when-let [items (seq coll)]
-      (check!)
-      (cons (f (first items)) (checked-map f check! (rest items))))))
-
-(deftype ^:private ProjectedAggregateColumn [tuples ^long idx]
-  clojure.lang.IReduceInit
-  (reduce [_ rf init]
-    (reduce
-      (fn [acc tuple] (rf acc (nth tuple idx)))
-      init tuples))
-  clojure.lang.Counted
-  (count [_] (count tuples)))
-
-(defn- compute-aggregate
-  "Compute an aggregate over tuples at the given tuple index."
-  [element aggregate-plans tuples tuple-idx]
-  (let [[f args check!] (aggregate-plans element)
-        project         #(nth % tuple-idx)]
-    (if (and (nil? check!)
-             (empty? args)
-             (or (identical? f (built-ins/aggregates 'sum))
-                 (identical? f (built-ins/aggregates 'avg))
-                 (identical? f (built-ins/aggregates 'count))))
-      ;; Keep the exact built-in arithmetic (including decimal/rational avg),
-      ;; while reducing and counting a projection without a lazy value sequence.
-      ;; Custom/wrapped functions keep their collection contract below.
-      (f (ProjectedAggregateColumn. tuples tuple-idx))
-      (let [vals (if check! (checked-map project check! tuples)
-                     (map project tuples))]
-        (apply f (conj args vals))))))
-
 (defn- build-var->idx
   "Build a mapping from variable symbols to tuple indices."
   [find-elements]
@@ -622,15 +588,15 @@
                                    (fn [arg]
                                      (let [idx (var->idx
                                                  (-> arg :args last :symbol))]
-                                       (compute-aggregate arg aggregate-plans
-                                                          tuples idx))))))
+                                       (group/compute-aggregate
+                                         (aggregate-plans arg) tuples idx))))))
 
              (dp/aggregate? elem)
              (recur (rest elements)
                     (inc tuple-idx)
                     (conj result
-                          (compute-aggregate
-                            elem aggregate-plans tuples tuple-idx)))
+                          (group/compute-aggregate (aggregate-plans elem)
+                                                   tuples tuple-idx)))
 
              :else
              (recur (rest elements)
@@ -642,38 +608,6 @@
   (not an aggregate or find-expr)."
   [elem]
   (not (or (dp/aggregate? elem) (dp/find-expr? elem))))
-
-(defn- group-tuples
-  [resultset ^ints group-idxs]
-  (let [n (alength group-idxs)]
-    (cond
-      (zero? n)
-      (when (seq resultset)
-        (list resultset))
-
-      (= 1 n)
-      (let [^Map groups (QueryKey$KeyMap.)
-            idx         (aget group-idxs 0)]
-        (doseq [tuple resultset]
-          (let [key (nth tuple idx)]
-            (if-let [^FastList bucket (.get groups key)]
-              (.add bucket tuple)
-              (.put groups key (doto (FastList.) (.add tuple))))))
-        (.values groups))
-
-      :else
-      (let [^Map groups      (QueryKey$KeyMap.)
-            ^objects scratch (object-array n)
-            lookup           (r/array-lookup)]
-        (doseq [tuple resultset]
-          (dotimes [i n]
-            (aset scratch i (nth tuple (aget group-idxs i))))
-          (if-let [^FastList bucket
-                   (.get groups (r/reset-array-lookup! lookup scratch))]
-            (.add bucket tuple)
-            (.put groups (r/wrap-array (aclone scratch))
-                  (doto (FastList.) (.add tuple)))))
-        (.values groups)))))
 
 (defn aggregate
   "Group and reduce results using native aggregate semantics. An optional
@@ -700,14 +634,9 @@
          aggregate-plans  (if check!
                             (update-vals aggregate-plans #(conj % check!))
                             aggregate-plans)
-         resultset        (if check!
-                            (checked-map identity check! resultset)
-                            resultset)
-         groups           (group-tuples resultset group-idxs)
          reduce-group
          #(-aggregate find-elements context % var->idx aggregate-plans)]
-     (if check! (checked-map reduce-group check! groups)
-         (map reduce-group groups)))))
+     (group/reduce-groups resultset group-idxs check! reduce-group))))
 
 (defn- find-aggregate-idx
   "Find the index of an aggregate in find-elements by matching structure."

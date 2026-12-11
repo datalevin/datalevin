@@ -23,6 +23,53 @@ deficiency, we developed a new rules evaluation engine using the latest research
 advances in bottom-up Datalog evaluation strategy, with some innovation of our
 own.
 
+## Aggregates in rule heads
+
+In a local query a rule head can contain `sum`, `count` or `avg` of a
+single variable. Each aggregate supplies one output to the caller. Ordinary
+head variables define the groups. For example, to total the hours worked
+by each team, keep the entry ID as a private contributor with `:with`.
+
+```clojure
+(def hours
+  '[[(hours ?team (sum ?h) (count ?h) (avg ?h) :with ?entry)
+     [?entry :team ?team]
+     [?entry :hours ?h]]])
+
+(def entries
+  [[1 :team :red] [1 :hours 4]
+   [2 :team :red] [2 :hours 4]
+   [3 :team :blue] [3 :hours 5]])
+
+(d/q '[:find ?team ?total ?n ?mean
+       :in $ %
+       :where (hours ?team ?total ?n ?mean)]
+     entries hours)
+;; => #{[:red 8 2 4.0] [:blue 5 1 5.0]}
+
+(d/q '[:find ?team :in $ % :where (hours ?team 8 _ _)] entries hours)
+;; => #{[:red]}
+```
+
+Without `:with ?entry` the two identical red contributions collapse into
+one, giving a total of 4. With several branches, Datalevin unions the
+contributions and removes duplicates across all branches before reducing.
+Distinctness covers the group keys, all aggregate inputs together and all
+`:with` variables. Multiple derivations of the same entry still count once.
+
+Every branch must bind these variables and agree on the grouping positions,
+aggregate operators, required inputs and number of `:with` variables.
+Required inputs such as `[?scale]` come first and are also group keys.
+Constants and repeated variables in aggregate output positions filter
+the completed results. A head such as `(size (count ?id))` groups all
+contributions together. Empty input produces no rows, even for `count`.
+The [numeric aggregate contract](query.md#numeric-aggregate-contract)
+also applies inside rules.
+
+An aggregate may consume the completed result of a recursive rule. A
+dependency cycle through an aggregate is currently rejected. Federated
+query sources do not yet support aggregate rule heads.
+
 ## Rule Evaluation Algorithm
 
 The new rule engine uses a bottom-up Datalog evaluation strategy. It handles

@@ -20,7 +20,7 @@
     :query-source/unauthorized :query-source/stale-definition
     :query-source/snapshot-lost
     :query-source/limit :query-source/cancelled :query-source/provider
-    :query-source/incomplete :query/timeout})
+    :query-source/incomplete :query-source/arithmetic :query/timeout})
 
 (def ^:private phases
   #{:descriptor :inputs :clauses :projection :window :execution-mode :context
@@ -39,6 +39,11 @@
           (ex-info "Query-source operation failed"
              (merge {:error (cond (instance? InterruptedException error)
                               :query-source/cancelled
+                                  ;; Native arithmetic, such as a checked
+                                  ;; aggregate overflow, is not a provider
+                                  ;; failure.
+                                  (instance? ArithmeticException error)
+                                  :query-source/arithmetic
                                   (categories (:error data)) (:error data)
                                   :else :query-source/provider)
                      :phase (if (phases phase) phase :execution)

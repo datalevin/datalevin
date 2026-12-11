@@ -21,6 +21,7 @@
    [datalevin.query.shape :as shape]
    [datalevin.query-util :as qu]
    [datalevin.relation :as r]
+   [datalevin.rules.aggregate :as aggregate]
    [datalevin.rules.clause
     :as clause
     :refer [bound-arg-indices clause-bound-vars clause-required-vars
@@ -99,16 +100,18 @@
   [rules parsed-rule]
   (let [name     (:symbol (:name parsed-rule))
         required (reduce required-annotation? false (:branches parsed-rule))
-        rules    (if required
-                   (-> rules
-                       (update name #(mapv normalize-required-branch %))
-                       (vary-meta assoc ::clause/required-heads? true))
-                   rules)
-        branches (rules name)
-        columns  (rest (ffirst branches))]
-    (if (every? #(= columns (rest (first %))) (next branches))
-      rules
-      (assoc rules name (mapv #(align-branch columns %) branches)))))
+        rules    (cond-> rules
+                   required (vary-meta assoc ::clause/required-heads? true))]
+    (if (dp/aggregate-rule? parsed-rule)
+      (update rules name aggregate/normalize (:branches parsed-rule))
+      (let [rules    (if required
+                       (update rules name #(mapv normalize-required-branch %))
+                       rules)
+            branches (rules name)
+            columns  (rest (ffirst branches))]
+        (if (every? #(= columns (rest (first %))) (next branches))
+          rules
+          (assoc rules name (mapv #(align-branch columns %) branches)))))))
 
 (defn parse-rules
   [rules]
@@ -857,10 +860,13 @@
           :else
           (let [head-vars (rest (ffirst branches))]
             (assoc m rname
-                   (solve-stratified* precompute-context
-                                      rname
-                                      head-vars
-                                      resolve-clause-fn))))))
+                   (if (clause/aggregate-plan branches)
+                     (aggregate/evaluate precompute-context branches head-vars
+                                         eval-rule-branch resolve-clause-fn)
+                     (solve-stratified* precompute-context
+                                        rname
+                                        head-vars
+                                        resolve-clause-fn)))))))
     {} external-heads))
 
 (defn- build-stratum-seeds
@@ -1234,7 +1240,14 @@
                    (cons rule-name args)
                    {:error :query/where :form (cons rule-name args)
                     :vars missing}))))))
-  (let [specialized (specialized-rule-result context rule-name args)]
+  (let [branches (get (:rules context) rule-name)
+        specialized
+        (if (clause/aggregate-plan branches)
+          (if-let [cached (get-in context [:rule-rels rule-name])]
+            (map-rule-result cached (rest (ffirst branches)) args)
+            (aggregate/evaluate context branches args eval-rule-branch
+                                resolve-clause-fn))
+          (specialized-rule-result context rule-name args))]
     (if-not (identical? specialized no-specialized-rule-result)
       specialized
         (let [{:keys [rules stratum recursive?]}
@@ -1344,6 +1357,7 @@
    is likewise inlinable. Such a call is not a derived relation."
   [context rules deps head]
   (and (not (recursive? deps head))
+       (not (clause/aggregate-plan (rules head)))
        (not (required-heads-rule? rules head))
        (not (rule-needs-set-boundary? rules head))
        (every?
@@ -1420,7 +1434,8 @@
           src  (shape/clause-source clause)
           head (shape/clause-head clause)
           args (shape/clause-args clause)]
-      (when-not (recursive? deps head)
+      (when-not (or (recursive? deps head)
+                    (clause/aggregate-plan (rules head)))
         (expand-rule context rules deps src head args)))))
 
 (defn- expand-clauses
@@ -1439,6 +1454,7 @@
           ;; Non-recursive rule call
           (and (rule-call? context clause)
                (not (recursive? deps head))
+               (not (clause/aggregate-plan (rules head)))
                ;; Keep the input contract until the call is evaluated. Its
                ;; body may produce a required variable, which cannot satisfy
                ;; the caller's obligation to supply that argument.

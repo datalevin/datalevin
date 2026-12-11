@@ -79,7 +79,7 @@
   (let [checks (into []
                      (keep-indexed
                        (fn [idx arg]
-                         (when-not (shape/free-var? arg)
+                         (when-not (or (shape/free-var? arg) (= '_ arg))
                            [(aget head-idxs idx) arg])))
                      call-args)
         n      (count checks)

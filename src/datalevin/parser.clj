@@ -791,6 +791,67 @@
 
 (deftrecord RuleBranch [vars clauses])
 (deftrecord Rule [name branches])
+(deftrecord AggregateRuleVars [required free with])
+
+(defn- parse-head-element
+  [form]
+  (or (parse-variable form)
+      (when (and (seq? form)
+                 (= 2 (count form))
+                 (#{'sum 'count 'avg} (first form))
+                 (shape/free-var? (second form)))
+        (parse-aggregate form))
+      (raise "Expected a variable or unary sum, count or avg in rule head: "
+             form {:error :parser/rule-head :form form})))
+
+(defn- parse-head-vars
+  [vars]
+  ;; Both lists and vectors of variables were accepted as required inputs.
+  ;; Only rule heads, never or-join bindings, admit aggregate expressions.
+  (let [prefix (first vars)
+        inputs (when (and (sequential? prefix)
+                          (every? shape/free-var? prefix))
+                 prefix)
+        tail   (if inputs (next vars) vars)]
+    (if-not (some seq? tail)
+      (parse-rule-vars vars)
+      (let [[outputs suffix] (split-with #(not= :with %) tail)
+            required         (parse-seq parse-var-required inputs)
+            free             (mapv parse-head-element outputs)
+            with             (mapv parse-var-required (rest suffix))
+            groups           (concat required (remove aggregate? free))
+            projected        (into (set required) (collect-vars free))]
+        (when-not (and (some aggregate? free)
+                       (or (empty? suffix) (seq with))
+                       (distinct? groups)
+                       (distinct? with)
+                       (not-any? projected with))
+          (raise "Invalid aggregate rule head: " vars
+                 {:error :parser/rule-head :form vars}))
+        (AggregateRuleVars. required free with)))))
+
+(defn- positive-bindings
+  [clause]
+  (cond
+    (instance? Function clause) (set (collect-vars (:binding clause)))
+    (instance? And clause)      (into #{} (mapcat positive-bindings)
+                                      (:clauses clause))
+    (instance? Or clause)
+    (apply set/intersection (set (:free (:rule-vars clause)))
+           (map positive-bindings (:clauses clause)))
+    (or (instance? Pattern clause) (instance? RuleExpr clause))
+    (set (collect-vars clause))
+    :else #{}))
+
+(defn- validate-head-inputs
+  [head vars clauses]
+  (let [bound   (into (set (:required vars)) (mapcat positive-bindings)
+                      clauses)
+        need    (into (set (:with vars)) (collect-vars (:free vars)))
+        missing (set/difference need bound)]
+    (when (seq missing)
+      (raise "Unbound aggregate rule variables: " (mapv :symbol missing)
+             {:error :parser/rule-head :form head :vars missing}))))
 
 (defn parse-rule
   [form]
@@ -804,10 +865,12 @@
                            (raise
                              "Cannot parse rule name, expected plain-symbol"
                              {:error :parser/rule, :form form}))
-              vars*    (parse-rule-vars vars)
+              vars*    (parse-head-vars vars)
               clauses* (or (not-empty (parse-clauses clauses))
                            (raise "Rule branch should have clauses"
                                   {:error :parser/rule, :form form}))]
+          (when (instance? AggregateRuleVars vars*)
+            (validate-head-inputs head vars* clauses*))
           {:name    name*
            :vars    vars*
            :clauses clauses*})
@@ -817,27 +880,58 @@
     (raise "Cannot parse rule, expected [rule-head clause+]"
            {:error :parser/rule, :form form})))
 
+(defn- head-signature
+  [vars]
+  (when (instance? AggregateRuleVars vars)
+    [(mapv #(get-in % [:fn :symbol]) (:free vars)) (count (:with vars))]))
+
 (defn validate-arity
   [name branches]
   (let [vars0  (:vars (first branches))
         arity0 (rule-vars-arity vars0)]
     (doseq [b    (next branches)
             :let [vars (:vars b)]]
+      (when-not (= (head-signature vars0) (head-signature vars))
+        (raise "Aggregate rule branches must have matching heads: "
+               (:symbol name) {:error :parser/rule-head :rule name}))
       (when (not= arity0 (rule-vars-arity vars))
         (raise
           "Arity mismatch for rule '" (:symbol name) "': "
           (flatten-rule-vars vars0) " vs. " (flatten-rule-vars vars)
           {:error :parser/rule, :rule name})))))
 
+(defn aggregate-rule?
+  [rule]
+  (instance? AggregateRuleVars (:vars (first (:branches rule)))))
+
+(defn- reject-recursive-aggregates
+  [rules]
+  (let [deps (into {}
+                   (map (fn [{:keys [name branches]}]
+                          [name (mapv :name (collect #(instance? RuleExpr %)
+                                                    branches))]))
+                   rules)]
+    (doseq [{:keys [name]} (filter aggregate-rule? rules)]
+      (loop [todo (deps name)
+             seen #{}]
+        (when-let [node (first todo)]
+          (when (= node name)
+            (raise "Recursive aggregate rules require bounded rounds: "
+                   (:symbol name) {:error :parser/rule-head :rule name}))
+          (recur (if (seen node) (next todo) (concat (deps node) (next todo)))
+                 (conj seen node)))))))
+
 (defn parse-rules
   [form]
-  (vec
-    ;; group rule branches by name
-    (for [[name branches] (group-by :name (parse-seq parse-rule form))
-          :let            [branches (mapv #(RuleBranch. (:vars %) (:clauses %))
-                                          branches)]]
-      (do (validate-arity name branches)
-          (Rule. name branches)))))
+  (let [rules
+        (vec
+          (for [[name raw] (group-by :name (parse-seq parse-rule form))
+                :let [branches (mapv #(RuleBranch. (:vars %) (:clauses %))
+                                     raw)]]
+            (do (validate-arity name branches)
+                (Rule. name branches))))]
+    (when (some aggregate-rule? rules) (reject-recursive-aggregates rules))
+    rules))
 
 
 ;; query

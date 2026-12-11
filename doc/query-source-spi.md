@@ -1331,6 +1331,7 @@ redacts provider failures. Cleanup errors remain secondary.
 | `:query-source/stale-definition` | Captured definition no longer matches. |
 | `:query-source/snapshot-lost` | Required pinned view lost. |
 | `:query-source/incomplete` | Access cannot return all promised matches. |
+| `:query-source/arithmetic` | Arithmetic error, such as an aggregate overflow under the [numeric aggregate contract](query.md#numeric-aggregate-contract). Core raises it for native arithmetic; a provider raises it for the same failure in delegated work. |
 | `:query-source/limit` | Resource quota exceeded. |
 | `:query-source/cancelled` | Invocation cancelled. |
 | `:query-source/provider` | Other backend/provider failure. |

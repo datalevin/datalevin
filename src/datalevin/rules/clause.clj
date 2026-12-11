@@ -70,6 +70,11 @@
   ^long [branches]
   (long (or (::required-count (meta (ffirst branches))) 0)))
 
+(defn aggregate-plan
+  "The contribution and output columns of a normalized aggregate rule."
+  [branches]
+  (::aggregate (meta branches)))
+
 (defn required-rule-vars
   "Required call arguments that must be supplied by the surrounding context."
   [context clause]

@@ -40,6 +40,15 @@
     (is (= 2 (count (filter #{:plan} (events s)))))
     (is (= [:close-cursor :close-session] (take-last 2 (events s))))))
 
+(deftest aggregate-rule-heads-reject-before-acquisition
+  (let [s     (pair-source row-info [[1 "a"]])
+        rules '[[(size (count ?id)) [?id :row/value _]]]]
+    (is (= :query-source/unsupported
+           (try (d/q '[:find ?n :in $s % :where ($s size ?n)] s rules)
+                nil
+                (catch clojure.lang.ExceptionInfo e (:error (ex-data e))))))
+    (is (not-any? #{:acquire} (events s)))))
+
 (deftest obsolete-positional-descriptors-reject-before-acquisition
   (let [events   (atom [])
         provider (reify source/IQuerySource
@@ -196,7 +205,7 @@
         (binding [*math-context* nil]
           (is (nil? (get-in (d/explain {:run? false} q parts lines)
                             [:regions 0 :grouped-selection])))
-          (is (= :query-source/provider
+          (is (= :query-source/arithmetic
                  (try (d/q q parts lines) nil
                       (catch clojure.lang.ExceptionInfo e
                         (:error (ex-data e)))))))))))

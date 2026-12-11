@@ -1,0 +1,5 @@
+{:paths ["src"]
+ :deps {datalevin/datalevin {:local/root "../.."}}
+ :aliases
+ {:bench {:jvm-opts ["-Xmx8g" "-Dclojure.compiler.direct-linking=true"]
+          :main-opts ["-m" "pokec-bench.core"]}}}

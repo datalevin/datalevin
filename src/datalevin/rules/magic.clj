@@ -15,6 +15,7 @@
    [datalevin.query.shape :as shape]
    [datalevin.relation :as r]
    [datalevin.rules.clause
+    :as clause
     :refer [clause-free-vars rule-call? stable-head-idxs
             values-for-var]]
    [datalevin.util :refer [concatv]])
@@ -246,7 +247,9 @@
                                                           [magic-call])
                                                         out)))))
                         (let [clause (first clauses)]
-                          (if (rule-call? rules-context clause)
+                          (if (and (rule-call? rules-context clause)
+                                   (not (clause/aggregate-plan
+                                          (rules (shape/clause-head clause)))))
                             (let [args        (shape/clause-args clause)
                                   call-head   (shape/clause-head clause)
                                   raw-pattern (binding-pattern args bound)

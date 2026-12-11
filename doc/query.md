@@ -822,7 +822,9 @@ support. Keep them out of delegated fragments and partial aggregation.
   For example, `[1 2]` yields the ratio `3/2`.
 
 **Conformance.** For the same ordered fold, require the same type and
-value or the same error. Compare floating results by bits after
+value or the same error. A query that uses an external source reports an
+arithmetic error as `:query-source/arithmetic`, whether core or the
+provider computed the aggregate. Compare floating results by bits after
 canonicalizing NaNs. NaN payloads are immaterial. Infinity signs and zero
 signs must match. When comparing different reduction orders, a workload
 may declare a tolerance only for `sum` and `avg` over floating inputs and
