@@ -404,7 +404,8 @@ impl<'a> Decoder<'a> {
                         return Err(self.err(ErrorKind::LimitExceeded));
                     }
                     self.charge(0, count as usize * 4)?;
-                    words = integers::decompress(&words, self.limits.max_collection_len).map_err(|kind| self.err(kind))?;
+                    words = integers::decompress(&words, self.limits.max_collection_len)
+                        .map_err(|kind| self.err(kind))?;
                 }
                 Value::GrowingIntArray(words)
             }

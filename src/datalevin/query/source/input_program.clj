@@ -215,10 +215,12 @@
                     (retain! runtime (rt/charge-copy! runtime input))
                     (when-not (or (nil? input) (sequential? input))
                       (fail! :query-source/unsupported :inputs))
-                    (assoc result :rules
-                           (parse!
-                             parser/parse-rules
-                             (value/owned-copy input check!))))
+                    (let [owned (value/owned-copy input check!)]
+                      ;; The raw rules let the compiler inline non-recursive
+                      ;; calls, as native planning does.
+                      (assoc result
+                             :rules (parse! parser/parse-rules owned)
+                             :raw-rules owned)))
                   (let [rel          (binding! runtime check! join! layout
                                                input)
                         ^List tuples (:tuples rel)

@@ -329,7 +329,13 @@ mod tests {
             by_width!(width, unpack, &expected, &mut decoded);
             assert_eq!(decoded, values, "width {width}");
         }
-        assert_eq!(decompress(&[32, 33], usize::MAX), Err(ErrorKind::InvalidValue));
-        assert_eq!(decompress(&[32, 32, 0], usize::MAX), Err(ErrorKind::Truncated));
+        assert_eq!(
+            decompress(&[32, 33], usize::MAX),
+            Err(ErrorKind::InvalidValue)
+        );
+        assert_eq!(
+            decompress(&[32, 32, 0], usize::MAX),
+            Err(ErrorKind::Truncated)
+        );
     }
 }

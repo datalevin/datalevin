@@ -132,9 +132,17 @@ fn deserialize(bytes: &[u8]) -> Result<Value, Error> {
         Ok(value) => Ok(value),
         Err(primary) if bytes.starts_with(b"NPY") => match thaw_with_limits(bytes, limits) {
             Ok(value) => Ok(value),
-            // Both decoders failed: preserve the primary (headerless)
-            // error kind/offset instead of discarding it for the
-            // fallback's.
+            // Both failed. An unsupported-type/header from either decoder
+            // is the explicit capability signal and wins; otherwise the
+            // primary (headerless) error is preserved.
+            Err(fallback)
+                if matches!(
+                    fallback.kind,
+                    ErrorKind::UnsupportedType(_) | ErrorKind::UnsupportedHeader(_)
+                ) =>
+            {
+                Err(fallback)
+            }
             Err(_) => Err(primary),
         },
         Err(error) => Err(error),
@@ -2220,7 +2228,10 @@ mod tests {
         ] {
             assert!(read_frame(&mut Cursor::new(bytes)).is_err());
         }
-        assert!(matches!(read_frame(&mut Cursor::new(vec![])).unwrap(), FrameRead::Eof));
+        assert!(matches!(
+            read_frame(&mut Cursor::new(vec![])).unwrap(),
+            FrameRead::Eof
+        ));
         assert_eq!(
             field(&dispatch(&Value::Null), "status"),
             Some(&keyword("error"))

@@ -120,8 +120,7 @@ fn cached_contexts(dictionary: &[u8]) -> Option<Arc<CachedContexts>> {
     }
     let total: usize = entries.iter().map(|(bytes, _)| bytes.len()).sum();
     while !entries.is_empty()
-        && (entries.len() >= CACHE_MAX_ENTRIES
-            || total + dictionary.len() > CACHE_MAX_TOTAL_BYTES)
+        && (entries.len() >= CACHE_MAX_ENTRIES || total + dictionary.len() > CACHE_MAX_TOTAL_BYTES)
     {
         entries.remove(0);
     }

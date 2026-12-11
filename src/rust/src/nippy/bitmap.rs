@@ -137,12 +137,12 @@ mod tests {
         let wire: [u8; 18] = [
             82, 0x63, 0x1b, // custom type tag + id 25371 (0x631B)
             59, 48, 0, 0, // runs cookie 12347, size-1 = 0
-            1,             // run flags: container 0 is a run
-            255, 255,      // key 0xFFFF
-            0, 0,          // cardinality-1
-            1, 0,          // run count 1
-            255, 255,      // start 0xFFFF
-            255, 255,      // length 0xFFFF
+            1, // run flags: container 0 is a run
+            255, 255, // key 0xFFFF
+            0, 0, // cardinality-1
+            1, 0, // run count 1
+            255, 255, // start 0xFFFF
+            255, 255, // length 0xFFFF
         ];
         let value = fast_thaw_with_limits(&wire, Limits::default())
             .expect("overflow run clips to the container edge");

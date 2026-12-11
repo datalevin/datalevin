@@ -774,17 +774,16 @@
                              (ensure! (set/subset? (:after operator) required)))
 
              seeded        (set (map :variable input-columns))
-             ;; An input-free access with a fresh count within one key batch
-             ;; is a cheaper seed than any native enumeration: native reads
-             ;; then wait for its keys instead of running first.
+             ;; An input-free access with a fresh count within one lookup
+             ;; batch is a cheaper seed than a native enumeration: native
+             ;; reads then wait for its keys instead of running first.
              small-seed?
-             (let [limit (long (:binding-rows (control/limits ctl)))]
-               (some (fn [plan]
-                       (let [[unknown rows] (count-key plan)]
-                         (and (empty? (:requires (options plan)))
-                              (zero? (long unknown))
-                              (<= (double rows) limit))))
-                     candidates))
+             (some (fn [plan]
+                     (let [[unknown rows] (count-key plan)]
+                       (and (empty? (:requires (options plan)))
+                            (zero? (long unknown))
+                            (<= (double rows) 256.0))))
+                   candidates)
              independent?
              (fn [operator]
                (let [keys    (:binding-inputs (:step operator))

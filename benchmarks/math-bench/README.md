@@ -132,8 +132,8 @@ result caching was disabled for Datalevin.
 
 | System | Q1 | Q2 | Q3 | Q4 |
 | --- | ---: | ---: | ---: | ---: |
-| Datalevin 1.2.12 | 467.2 | 1,307.0 | 827.3 | 4.7 |
-| Datascript 1.7.8 | 109.7 | 707.2 | 584.7 | Out of memory |
+| Datalevin (unreleased, after 1.2.12) | 4.9 | 103.5 | 103.6 | 4.5 |
+| Datascript 1.7.8 | 126.8 | 739.6 | 617.8 | Out of memory |
 | Datomic 1.0.7469 | 1,275.1 | 1,296.7 | 967.2 | 41,192.9 |
 
 ## References

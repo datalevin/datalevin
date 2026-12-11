@@ -1106,12 +1106,18 @@ impl TryFrom<Value> for nippy::Value {
             Value::Instant(ms) => N::Date(ms),
             Value::Bytes(b) => N::Bytes(b),
             Value::Floats(f) => N::FloatArray(f.into_iter().map(|v| v.to_bits()).collect()),
-            Value::Vector(items) => {
-                N::Vector(items.into_iter().map(N::try_from).collect::<Result<_, _>>()?)
-            }
-            Value::List(items) => {
-                N::List(items.into_iter().map(N::try_from).collect::<Result<_, _>>()?)
-            }
+            Value::Vector(items) => N::Vector(
+                items
+                    .into_iter()
+                    .map(N::try_from)
+                    .collect::<Result<_, _>>()?,
+            ),
+            Value::List(items) => N::List(
+                items
+                    .into_iter()
+                    .map(N::try_from)
+                    .collect::<Result<_, _>>()?,
+            ),
             Value::Set(items) => N::Set(
                 set_owned(items)
                     .into_iter()

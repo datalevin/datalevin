@@ -472,13 +472,14 @@ fn decimal_in_range(
             integer_decimal(&negative).unwrap()[1..].to_owned(),
         )
     });
-    // Length guard before the quadratic conversion: canonical unscaled
-    // integers beyond the JVM bound (127 bytes) are out of range by
-    // magnitude alone, without converting their digits.
+    // Bound digit-conversion work: valid bigdec unscaled integers
+    // canonicalize to at most ~128 bytes. Beyond 1024 bytes the value
+    // is out of range by magnitude alone (point comparison would say
+    // so); reject without quadratic conversion.
     if canonical_integer(unscaled)
         .map_err(|_| ValidationError::InvalidNumber)?
         .len()
-        > 127
+        > 1024
     {
         return Ok(false);
     }
@@ -532,14 +533,15 @@ fn numeric_validation(value: &ValidationValue<'_>, kind: &str) -> Result<bool, V
     }
     if matches!(value, Value::Float(_) | Value::Double(_)) {
         let floating = floating.map_err(ValidationError::Host)?;
-        if kind == "bigint" {
-            // JVM: (<= min-bigint x max-bigint) with max = 2^1015 - 1.
-            // For doubles that is x < 2^1015 (and x > -(2^1015) on the
-            // negative side is x >= -2^1015 since min = -2^1015).
-            let bound = 2f64.powi(1015);
-            return Ok(floating >= -bound && floating < bound);
-        }
-        return Ok(true);
+        // The JVM compares in the double domain: max-bigint (2^1015-1)
+        // rounds to 2^1015 as a double, so the inclusive bound accepts
+        // the double nearest 2^1015. NaN fails every comparison.
+        let bound = if kind == "bigint" {
+            2f64.powi(1015)
+        } else {
+            f64::INFINITY
+        };
+        return Ok(floating >= -bound && floating <= bound);
     }
     if kind == "bigdec" {
         let value = if matches!(value, Value::Ratio { .. }) {
@@ -720,13 +722,14 @@ fn integer_decimal(unscaled: &[u8]) -> Result<String, BigIntegerError> {
 }
 
 fn decimal_approximation(unscaled: &[u8], scale: i32) -> Result<f64, DecimalError> {
-    // Stored BigDecimals are bounded to a 127-byte canonical unscaled
-    // integer (the JVM range check). Reject anything longer BEFORE the
-    // quadratic limb conversion, so a crafted 100 KB unscaled value
-    // errors in O(n) instead of O(n²) digit work. Valid inputs keep the
-    // exact conversion, bit-identical to the previous implementation.
+    // The exact limb conversion is quadratic in the unscaled length.
+    // JVM-valid stored values canonicalize to at most 128 bytes, so
+    // converting those is cheap and bit-identical. Bound the work:
+    // inputs beyond 1024 canonical bytes are rejected before
+    // conversion (no valid stored BigDecimal reaches them, and a
+    // crafted megabyte input errors in O(n) instead of O(n^2)).
     let canonical = canonical_integer(unscaled).map_err(DecimalError::Integer)?;
-    if canonical.len() > 127 {
+    if canonical.len() > 1024 {
         return Err(DecimalError::InvalidNumber);
     }
     let mut decimal = integer_decimal(unscaled).map_err(DecimalError::Integer)?;
@@ -881,7 +884,8 @@ pub fn decode_ints(
     if sorted && count == 0 && words.len() > 1 {
         return Err(IntArrayError::EmptySortedBlock);
     }
-    crate::nippy::integers::decompress_storage(&words, sorted, max_values).map_err(IntArrayError::Compressed)
+    crate::nippy::integers::decompress_storage(&words, sorted, max_values)
+        .map_err(IntArrayError::Compressed)
 }
 
 pub fn bitmap(values: &[i32]) -> crate::roaring::RoaringBitmap {
@@ -1066,8 +1070,7 @@ pub fn decode_bitmap(
         let mut descriptions = Vec::with_capacity(count);
         for _ in 0..count {
             let key = u16::from_le_bytes(cursor.read(2)?.try_into().unwrap());
-            let cardinal =
-                usize::from(u16::from_le_bytes(cursor.read(2)?.try_into().unwrap())) + 1;
+            let cardinal = usize::from(u16::from_le_bytes(cursor.read(2)?.try_into().unwrap())) + 1;
             descriptions.push((key, cardinal));
         }
         if !runs || count >= 4 {
@@ -1085,10 +1088,8 @@ pub fn decode_bitmap(
                 let run_count =
                     usize::from(u16::from_le_bytes(cursor.read(2)?.try_into().unwrap()));
                 for _ in 0..run_count {
-                    let start =
-                        u32::from(u16::from_le_bytes(cursor.read(2)?.try_into().unwrap()));
-                    let length =
-                        u32::from(u16::from_le_bytes(cursor.read(2)?.try_into().unwrap()));
+                    let start = u32::from(u16::from_le_bytes(cursor.read(2)?.try_into().unwrap()));
+                    let length = u32::from(u16::from_le_bytes(cursor.read(2)?.try_into().unwrap()));
                     // Java runs are (start, length) covering
                     // start..=start+length, unioned without merging, and
                     // overflowing into the next container. Normalized
@@ -1097,9 +1098,7 @@ pub fn decode_bitmap(
                     // a canonical store cannot represent. u64 arithmetic
                     // keeps key/start/length sums from rejecting runs
                     // Java accepts (matching nippy/bitmap.rs).
-                    let end = u64::from(base)
-                        + u64::from(start)
-                        + u64::from(length);
+                    let end = u64::from(base) + u64::from(start) + u64::from(length);
                     let lo = base + start;
                     let hi = end.min(u64::from(base | 0xFFFF)) as u32;
                     if lo <= hi {
@@ -1114,9 +1113,7 @@ pub fn decode_bitmap(
                 for (word_index, chunk) in words.chunks_exact(8).enumerate() {
                     let mut word = u64::from_le_bytes(chunk.try_into().unwrap());
                     while word != 0 {
-                        let bit = base
-                            + (word_index as u32) * 64
-                            + word.trailing_zeros();
+                        let bit = base + (word_index as u32) * 64 + word.trailing_zeros();
                         if bitmap.insert(bit) {
                             actual_members += 1;
                         }
@@ -1169,9 +1166,7 @@ mod bitmap_count_tests {
 
     fn members(result: &Result<crate::nippy::Value, BitmapError>) -> Vec<i64> {
         match result {
-            Ok(crate::nippy::Value::Bitmap(bitmap)) => {
-                bitmap.iter().map(|m| m as i64).collect()
-            }
+            Ok(crate::nippy::Value::Bitmap(bitmap)) => bitmap.iter().map(|m| m as i64).collect(),
             other => panic!("expected bitmap, got {other:?}"),
         }
     }
@@ -1247,7 +1242,12 @@ mod bitmap_count_tests {
         use crate::nippy::Keyword;
         let kind = Keyword::from("db.type/bytes");
         let ty = crate::nippy::Value::Keyword(kind);
-        for (len, expect_cut, expect_keep) in [(496usize, false, 496usize), (497, false, 497), (498, true, 496), (1_000_000, true, 496)] {
+        for (len, expect_cut, expect_keep) in [
+            (496usize, false, 496usize),
+            (497, false, 497),
+            (498, true, 496),
+            (1_000_000, true, 496),
+        ] {
             let payload: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
             let input = IndexInput::Value(crate::nippy::Value::Bytes(payload.clone()));
             let indexed = indexable(&ty, &input).expect("indexable");
@@ -1267,9 +1267,8 @@ mod bitmap_count_tests {
 
     #[test]
     fn parses_real_serialized_bitmaps_unchanged() {
-        let bitmap: crate::roaring::RoaringBitmap = [0, 1, 2, 5, 70000, u32::MAX]
-            .into_iter()
-            .collect();
+        let bitmap: crate::roaring::RoaringBitmap =
+            [0, 1, 2, 5, 70000, u32::MAX].into_iter().collect();
         let mut bytes = Vec::new();
         bitmap.serialize_into(&mut bytes).unwrap();
         let (_, result) = decode_bitmap(&bytes, 1_000_000);
@@ -1424,15 +1423,9 @@ fn component_header(kind: &str, value: &TupleElement) -> Result<u8, TupleError> 
             // JVM put-long uses RT.longCast: any integral Number coerces
             // via longValue; the header only depends on the sign.
             TupleElement::Value(Value::Long(value)) => Ok(ScalarType::Long.header(*value < 0)),
-            TupleElement::Value(Value::Byte(value)) => {
-                Ok(ScalarType::Long.header(*value < 0))
-            }
-            TupleElement::Value(Value::Short(value)) => {
-                Ok(ScalarType::Long.header(*value < 0))
-            }
-            TupleElement::Value(Value::Integer(value)) => {
-                Ok(ScalarType::Long.header(*value < 0))
-            }
+            TupleElement::Value(Value::Byte(value)) => Ok(ScalarType::Long.header(*value < 0)),
+            TupleElement::Value(Value::Short(value)) => Ok(ScalarType::Long.header(*value < 0)),
+            TupleElement::Value(Value::Integer(value)) => Ok(ScalarType::Long.header(*value < 0)),
             TupleElement::Value(value) => tuple_extreme(value)
                 .map(|maximum| ScalarType::Long.header(!maximum))
                 .ok_or(TupleError::WrongValue),
@@ -1563,25 +1556,19 @@ fn component_writes(
             // Integral wrappers coerce like JVM Number.longValue();
             // float/double accept any Number via floatValue/doubleValue.
             Value::Byte(value) => match scalar {
-                ScalarType::Long | ScalarType::Instant => {
-                    ScalarValue::Integer(i64::from(*value))
-                }
+                ScalarType::Long | ScalarType::Instant => ScalarValue::Integer(i64::from(*value)),
                 ScalarType::Float => ScalarValue::Float(*value as f32),
                 ScalarType::Double => ScalarValue::Double(f64::from(*value)),
                 _ => return Err(TupleError::WrongValue),
             },
             Value::Short(value) => match scalar {
-                ScalarType::Long | ScalarType::Instant => {
-                    ScalarValue::Integer(i64::from(*value))
-                }
+                ScalarType::Long | ScalarType::Instant => ScalarValue::Integer(i64::from(*value)),
                 ScalarType::Float => ScalarValue::Float(*value as f32),
                 ScalarType::Double => ScalarValue::Double(f64::from(*value)),
                 _ => return Err(TupleError::WrongValue),
             },
             Value::Integer(value) => match scalar {
-                ScalarType::Long | ScalarType::Instant => {
-                    ScalarValue::Integer(i64::from(*value))
-                }
+                ScalarType::Long | ScalarType::Instant => ScalarValue::Integer(i64::from(*value)),
                 ScalarType::Float => ScalarValue::Float(*value as f32),
                 ScalarType::Double => ScalarValue::Double(f64::from(*value)),
                 _ => return Err(TupleError::WrongValue),

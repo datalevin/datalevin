@@ -272,9 +272,9 @@ mod tests {
             CsvStep::Row { cells, .. } => assert_eq!(cells_text(&cells), ["b"]),
             CsvStep::NeedInput => match reader.read(&units(""), true, 44, 34) {
                 CsvStep::Row { cells, .. } => assert_eq!(cells_text(&cells), ["b"]),
-                other => panic!("expected final row, got another variant"),
+                _other => panic!("expected final row, got another variant"),
             },
-            other => panic!("expected row or need-input, got another variant"),
+            _other => panic!("expected row or need-input, got another variant"),
         }
         // Multi-record single chunk with CRLF endings.
         let mut reader = CsvReader::new();

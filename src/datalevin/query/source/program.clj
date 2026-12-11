@@ -53,6 +53,7 @@
    [datalevin.query.source.site-join :as site-join]
    [datalevin.query.source.value :as value :refer [fail!]]
    [datalevin.relation :as relation]
+   [datalevin.rules :as rules]
    [datalevin.spill :as spill]
    [datalevin.timeout :as timeout])
   (:import
@@ -1852,6 +1853,30 @@
                                         input [:columns :relation]))]
                 (when run? (execute! prefix-runtime program)))))))))
 
+;; A non-recursive rule call kept as its own scope is planned apart from its
+;; caller: its sources serve dependent lookups for the caller's bindings
+;; instead of joining the caller's fragments. When native planning's
+;; expansion removes every call, plan the rule-free query it yields instead,
+;; so relational delegation and fragments apply. Queries that keep any call
+;; keep their rule scopes unchanged.
+(defn- inline-rules!
+  [runtime check! prepared]
+  (let [input   (dissoc prepared :raw-rules)
+        parsed  (:parsed input)
+        where   (:qorig-where parsed)
+        raw     (:raw-rules prepared)
+        inlined (when (seq raw) (rules/inline-calls raw where))]
+    (if (or (nil? inlined) (= inlined where))
+      input
+      (let [_     (retain! runtime (rt/charge-copy! runtime inlined))
+            where (:where (normalize/normalize runtime {:where inlined}
+                                               check!))]
+        (assoc input
+               :parsed (assoc parsed :qorig-where where
+                              :qwhere (input-program/parse!
+                                        parser/parse-where where))
+               :rules [])))))
+
 (defn- invoke-query!
   [runtime query arguments options explain-options]
   (let [child   (assoc runtime :cleanup (atom []))
@@ -1911,9 +1936,11 @@
                 ;; Nested native and source queries see this invocation's
                 ;; control, including the diagnostic owner, during callbacks.
                 (binding [rt/*runtime* child]
-                  (let [input (input-program/prepare! child parsed arguments
-                                                      #(joined! child check! %1
-                                                                %2))
+                  (let [input (inline-rules!
+                                child check!
+                                (input-program/prepare! child parsed arguments
+                                                        #(joined! child check!
+                                                                  %1 %2)))
                         compilation
                         (planning/capture! child (:entries input)
                                            (:parsed input)

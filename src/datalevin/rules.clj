@@ -1526,6 +1526,49 @@
           :else [clause])))
     clauses))
 
+(defn- positive-clause?
+  "A data pattern, a predicate binding nothing, or a rule call."
+  [context clause]
+  (or (rule-call? context clause)
+      (and (vector? clause)
+           (let [x (first clause)
+                 c (if (and (symbol? x) (.startsWith (name x) "$"))
+                     (rest clause)
+                     clause)]
+             (or (not (sequential? (first c)))
+                 (nil? (next c)))))))
+
+(defn inline-calls
+  "Expand rule calls in raw `where` clauses as `rewrite` does before native
+   planning, and return the result only when it calls no rule, else nil.
+   Only positive single-branch rules are expanded: their bodies hold data
+   patterns, predicates and calls of such rules, so no function, negation or
+   union can bind a value a rule boundary would treat differently. Calls
+   must pass variables: a constant would replace a variable the body binds."
+  [rules where]
+  (let [parsed  (parse-rules rules)
+        context {:rules parsed}
+        calls   #(filter (fn [x] (rule-call? context x))
+                         (tree-seq sequential? seq %))
+        heads   (loop [heads #{} pending (map shape/clause-head (calls where))]
+                  (if-let [[head & more] (seq pending)]
+                    (if (contains? heads head)
+                      (recur heads more)
+                      (recur (conj heads head)
+                             (into more (map shape/clause-head)
+                                   (mapcat #(calls (rest %))
+                                           (parsed head)))))
+                    heads))
+        bodies  (mapcat #(map rest (parsed %)) heads)]
+    (when (and (every? #(= 1 (count (parsed %))) heads)
+               (every? #(every? (partial positive-clause? context) %) bodies)
+               (every? #(every? shape/free-var? (shape/clause-args %))
+                       (concat (calls where) (mapcat calls bodies))))
+      (let [out (expand-clauses context parsed (dependency-graph parsed)
+                                where false)]
+        (when (empty? (calls out))
+          out)))))
+
 (defn rewrite
   "optimization that pulls out non-recursive rules"
   [{:keys [rules rules-deps] :as context}]

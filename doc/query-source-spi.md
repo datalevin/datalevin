@@ -1261,7 +1261,7 @@ map supplied to provider callbacks.
 
 ```edn
 {:batch-rows 4096 :batch-bytes 1048576
- :binding-rows 256 :binding-bytes 2097152
+ :binding-rows 8192 :binding-bytes 16777216
  :in-flight-batches 2
  :retained-bytes 1073741824 :spill-bytes 1073741824
  :result-rows 1000000 :result-bytes 67108864
