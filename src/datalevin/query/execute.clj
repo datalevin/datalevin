@@ -1215,6 +1215,7 @@
             (reduce qresolve/resolve-clause context clauses)
             context)))
       (-> context
+          (rewrite/share-independent-relations)
           (rewrite/materialize-independent-subqueries)
           (materialize-input-bound-patterns)
           (resolve-redudants)

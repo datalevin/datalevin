@@ -22,6 +22,7 @@
    [datalevin.relation :as r]
    [datalevin.util :as u])
   (:import
+   [datalevin.storage Store]
    [java.util List]
    [datalevin.parser BindColl BindScalar BindTuple Constant FindRel
     FindScalar Function Pattern Predicate Variable]
@@ -283,6 +284,71 @@
               (update :rels #(filterv (fn [r] (not (identical? r rel))) %))))
           context))
       context)))
+
+(def ^:dynamic *share-independent-relations?* true)
+
+(defn- shared-relation-call
+  [context idx clause]
+  (when (and (vector? clause) (= 2 (count clause))
+             (seq? (first clause)) (vector? (second clause)))
+    (let [[[f query source & args :as call] output] clause
+          columns (first output)]
+      (when (and (= 'q f) (or (vector? query) (map? query))
+                 (shape/source? source)
+                 (instance? Store (:store (get (:sources context) source)))
+                 (every? #(and (not (symbol? %)) (not (coll? %))) args)
+                 (= 1 (count output)) (vector? columns)
+                 (seq columns) (apply distinct? columns)
+                 (every? shape/binding-var? columns))
+        {:index idx :call call :columns columns :clause clause}))))
+
+(defn- simple-native-relation?
+  [query width]
+  (let [{:keys [qfind qwhere qwith qorder qoffset qlimit qhaving qreturn-map]}
+        (dp/parse-query query)
+        elements (dp/find-elements qfind)]
+    (and (instance? FindRel qfind)
+         (= width (count elements))
+         (every? #(instance? Variable %) elements)
+         (not-any? seq [qwith qorder qhaving])
+         (nil? qoffset) (nil? qlimit) (nil? qreturn-map)
+         (every? (fn [clause]
+                   (or (instance? Pattern clause)
+                       (and (instance? Predicate clause)
+                            (#{'= 'not= '< '<= '> '>=}
+                              (get-in clause [:fn :symbol])))))
+                 qwhere))))
+
+(defn share-independent-relations
+  "Evaluate repeated independent native selections once per query. Use the
+  resulting relation as a source so consumers retain ordinary join ordering."
+  [{:keys [parsed-q] :as context}]
+  (if (and *share-independent-relations?* (:run? context))
+    (let [forms (:qorig-where parsed-q)
+          calls (keep-indexed (partial shared-relation-call context) forms)
+          groups (filter #(<= 2 (count %)) (vals (group-by :call calls)))]
+      (reduce
+        (fn [ctx group]
+          (let [{:keys [call columns clause]} (first group)]
+            (if (simple-native-relation? (second call) (count columns))
+              (let [source (gensym "$shared")
+                    result (qresolve/resolve-clause
+                             (assoc ctx :rels []) clause)
+                    rows   (:tuples (first (:rels result)))
+                    where  (reduce (fn [forms {:keys [index columns]}]
+                                     (assoc forms index (into [source] columns)))
+                                   (get-in ctx [:parsed-q :qorig-where]) group)]
+                (when qplan/*explain*
+                  (vswap! qplan/*explain* update :shared-independent-relations
+                          (fnil conj []) {:rows (count rows)
+                                          :consumers (count group)}))
+                (-> ctx
+                    (assoc-in [:sources source] (or rows []))
+                    (assoc-in [:parsed-q :qorig-where] where)
+                    (assoc-in [:parsed-q :qwhere] (dp/parse-where where))))
+              ctx)))
+        context groups))
+    context))
 
 (defn materialize-independent-subqueries
   "Resolve independent aggregates before native planning. Grouped relations

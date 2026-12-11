@@ -34,6 +34,7 @@
 
 (def ^:dynamic *enabled?* true)
 (def ^:dynamic *explain* nil)
+(def ^:dynamic *cost-pair-anchors?* true)
 (def ^:private ^:const ^long batch-size 256)
 
 (defn- native-read?
@@ -348,9 +349,41 @@
     (mapv #(r/relation! (:attrs outer-keys) %)
           (remove #(.isEmpty ^FastList %) parts))))
 
+(defn- witness-anchor-cost
+  [store outer-keys [_ attr var]]
+  (let [keys (qu/relation-distinct-values outer-keys var)]
+    (when (and (seq keys) (every? int? keys))
+      (let [sample (take 16 keys)
+            fanout (reduce (fn [total key]
+                             (timeout/assert-time-left)
+                             (+ (double total)
+                                (double (i/av-size store attr key))))
+                           0.0 sample)]
+        (* (count keys) (+ 1.0 (/ fanout (count sample))))))))
+
+(defn- choose-pair-anchor
+  [database outer-keys vars {:keys [anchor patterns predicates schema] :as shape}]
+  (if (and *cost-pair-anchors?* (= 2 (count vars) (count patterns))
+           (empty? predicates) (> (count (:tuples outer-keys)) 1))
+    (let [[_ attr var :as other] (first (remove #{anchor} patterns))
+          props (get schema attr)]
+      (if (and (some #{var} vars)
+               (not= var (nth anchor 2))
+               (not (:db/noindex props))
+               (#{:db.type/long :db.type/ref} (:db/valueType props)))
+        (let [store (:store database)
+              a     (witness-anchor-cost store outer-keys anchor)
+              b     (witness-anchor-cost store outer-keys other)]
+          (if (and a b (< (double b) (* 0.85 (double a))))
+            (assoc shape :anchor other)
+            shape))
+        shape))
+    shape))
+
 (defn- execute
   [database outer vars shape compile-predicate context]
   (let [outer-keys   (r/project-distinct outer vars)
+        shape        (choose-pair-anchor database outer-keys vars shape)
         anchor-var   (nth (:anchor shape) 2)
         participants (parallel-plan/participants
                        (.size ^List (:tuples outer-keys))

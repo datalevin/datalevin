@@ -183,12 +183,6 @@
                              (hash-join-work prev-plan new-base result-size)))
             hash?        (and hash-cost
                               (< (long hash-cost) (long indexed-cost)))
-            _ (when (System/getenv "DLV_JOIN_TRACE")
-                (println (str "TRACE\t" link-type "\t" (or (:attr link) (:attrs link))
-                              "\tprev " (:size prev-plan) "\tprevcost " (:cost prev-plan)
-                              "\tbase " (:size new-base) "\tbasecost " (:cost new-base)
-                              "\te " e-size "\tres " result-size
-                              "\tidx " indexed-cost "\thash " hash-cost)))
             semi?        (and semi-join?
                               (< (long (:size prev-plan)) (long result-size)))]
         ;; Equal-cost regular joins keep the indexed path. An eligible semi

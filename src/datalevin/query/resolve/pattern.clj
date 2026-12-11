@@ -128,6 +128,10 @@
 
 (def ^:const ^long merged-eav-lookup-threshold 256)
 
+(def ^:dynamic *range-first-domain-filter?*
+  "Apply the bound value filter during a scan driven by an indexed range."
+  true)
+
 (defn- estimate-multi-lookup-output
   ^long [^long bound-count ^long scan-count]
   (long
@@ -565,6 +569,13 @@
 
         use-bounded-both? (and entity-values
                                value-values)
+        range-first       (:range-first-bound-pattern context)
+        range-domain?     (and *range-first-domain-filter?*
+                               use-bounded-both?
+                               (identical? db (:source range-first))
+                               (= pattern (:pattern range-first))
+                               (<= merged-eav-lookup-threshold
+                                   (.size ^Set entity-values)))
         use-entity-multi? (and (not use-bounded-both?)
                                entity-values
                                (or unindexed?
@@ -587,7 +598,7 @@
 
       use-bounded-both?
       (r/relation! {e 0, v 1}
-                   ((if unindexed?
+                   ((if (or unindexed? range-domain?)
                       lookup-pattern-domain-filtered-entity
                       lookup-pattern-bounded-both)
                     db pattern entity-values value-values))

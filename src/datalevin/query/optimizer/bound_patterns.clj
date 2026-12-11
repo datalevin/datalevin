@@ -545,7 +545,12 @@
       ;; Leave the entity unbound so the graph planner can use the range
       ;; as an indexed root and the bound pattern as a follow-up lookup.
       (if (prefer-range-anchor? context anchor)
-        context
+        (do
+          (when qplan/*explain*
+            (vswap! qplan/*explain* assoc :range-first-bound-lookup
+                    (:pattern anchor)))
+          (assoc context :range-first-bound-pattern
+                 (select-keys anchor [:source :pattern])))
         (let [choice (bound-target-choice context candidates anchor)]
           (if-let [{:keys [context stage]}
                    (if choice
