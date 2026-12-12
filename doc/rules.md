@@ -314,7 +314,25 @@ incoming and outgoing values. The compiler checks that each branch has
 the same guard and reads the same attributes at the same offsets. If
 the two rules could stop at different positions, they run separately.
 For a dense sequence over one attribute, the loop can read the attribute
-in bulk. Sparse sequences and pending transaction changes use point reads.
+in bulk. Otherwise it can use point reads.
+
+If the query also scans that attribute, the loop can reuse the scan
+and emit the input value alongside both results. A filter on the output
+positions still allows earlier values to contribute to the recurrence.
+For example, a 30-element moving window needs positions 1 through 29
+even when the first requested result is at position 30. A gap still ends
+the sequence. A seed at zero joins only if the scan contains position zero.
+With `{:run? true}`, `d/explain` reports this choice as
+`:recursive-input-projection` under `:late-clause-decisions`.
+
+A final scalar binding can share a pass with result collection when
+`:find` retains the unique position and the new scalar. Datalevin waits
+for the checked recurrence to finish before calling the function. This
+prevents a retry after an overflow or type mismatch from repeating calls.
+A `nil` return drops the row and `false` remains a value. When `:with` is
+present, the unique position makes a separate distinct index unnecessary.
+The runtime explanation reports `:recursive-scalar` as the `:mode` under
+`:terminal-result-collection`.
 
 ### Linear recursive EAV fast path
 

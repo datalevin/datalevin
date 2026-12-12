@@ -25,6 +25,7 @@
 
 (def ^:dynamic *enabled?* true)
 (def ^:dynamic *range-pruning?* true)
+(def ^:dynamic *ordered-owner-lookup?* true)
 
 (defn- scalar-indexed? [props type?]
   (and (integer? (:db/aid props))

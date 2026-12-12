@@ -61,6 +61,10 @@
                (get-in explain [:executed-plan-alternative :kind])))
         (is (= :scan (get-in explain [:fused-aggregation :access])))
         (is (= narrow (set (d/q query @conn 19 21))))
+        (is (true? (get-in explain [:fused-aggregation
+                                   :ordered-owner-lookup?])))
+        (is (= wide (set (binding [grouped/*ordered-owner-lookup?* false]
+                             (d/q query @conn 19 50)))))
         (when (is (some? candidate))
           (testing "the materialized date domain can favor batched lookups"
             (let [window [[:closed 19] [:closed 21]]

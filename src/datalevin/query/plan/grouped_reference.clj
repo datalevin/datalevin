@@ -28,6 +28,7 @@
    [java.util Date Iterator List]
    [org.eclipse.collections.api.block.procedure.primitive LongLongProcedure]
    [org.eclipse.collections.impl.list.mutable FastList]
+   [org.eclipse.collections.impl.list.mutable.primitive LongArrayList]
    [org.eclipse.collections.impl.map.mutable.primitive LongLongHashMap]
    [org.roaringbitmap.longlong Roaring64Bitmap]))
 
@@ -140,7 +141,7 @@
         (assoc costs :estimated-live-keys keys :estimated-postings postings
                :access (if (< (:scan costs) (:lookup costs)) :scan :lookup))))))
 
-(defn- read-batches [database schema attr more? next-id consume!]
+(defn- read-batches [database schema attr more? next-row consume!]
   (let [attrs  [[attr {:skip? false :cache-eids? false}]]
         reader (storage/prepare-eav-scan-v-list schema attrs)]
     (while (more?)
@@ -148,12 +149,11 @@
       (let [batch (FastList. (int batch-size))]
         (loop [n 0]
           (when (and (< n batch-size) (more?))
-            (.add batch (object-array [(next-id)]))
+            (.add batch (next-row))
             (recur (inc n))))
         (let [^List rows (db/-eav-scan-v-list database batch 0 attrs reader)]
           (dotimes [n (.size rows)]
-            (let [^objects row (.get rows n)]
-              (consume! (aget row 0) (aget row 1)))))))))
+            (consume! (.get rows n))))))))
 
 (defn- lookup-part
   ^LongLongHashMap [{:keys [database schema ref-attr]} ^Roaring64Bitmap ids
@@ -164,9 +164,10 @@
         more?  (if upper
                  #(and (.hasNext input) (< (.peekNext input) (long upper)))
                  #(.hasNext input))]
-    (read-batches database schema ref-attr more? #(.next input)
-                  (fn [_ root]
-                    (let [id (long root)]
+    (read-batches database schema ref-attr more?
+                  #(object-array [(.next input)])
+                  (fn [^objects row]
+                    (let [id (long (aget row 1))]
                       (when (.contains ids id) (.addToValue counts id 1)))))
     counts))
 
@@ -207,10 +208,9 @@
                (if (.contains ids eid) (inc hits) hits)))
       hits)))
 
-(defn- scan-counts
-  [lmdb {:keys [db/aid]} ^Roaring64Bitmap ids window]
-  (let [counts (LongLongHashMap.)
-        bounds (index-scan/ave-key-range aid :db.type/ref window)]
+(defn- visit-root-counts
+  [lmdb {:keys [db/aid]} ^Roaring64Bitmap ids window ^LongLongProcedure emit!]
+  (let [bounds (index-scan/ave-key-range aid :db.type/ref window)]
     (scan/scan lmdb c/ave
       (let [post-cursor (lmdb/get-cursor dbi rtx)]
         (try
@@ -227,23 +227,50 @@
                       root            (long (bits/avg->inline-value key))]
                   (when (.contains ids root)
                     (let [hits (count-posting postings key ids)]
-                      (when (pos? hits) (.put counts root hits)))))
+                      (when (pos? hits) (.value emit! root hits)))))
                 (recur (inc n)))))
           (finally (lmdb/return-cursor dbi post-cursor))))
-      (throw e))
+      (throw e))))
+
+(defn- scan-counts [lmdb reference ids window]
+  (let [counts (LongLongHashMap.)]
+    (visit-root-counts lmdb reference ids window
+      (reify LongLongProcedure
+        (value [_ root hits] (.put counts root hits))))
     counts))
 
-(defn- count-owners
-  [{:keys [database schema owner-attr]} ^LongLongHashMap counts]
-  (let [keys     (.longIterator (.keySet counts))
+(defn- aggregate-owners
+  [{:keys [database schema owner-attr]} more? next-row owner-idx facts]
+  (let [owner-idx (int owner-idx)
         threads  (LongLongHashMap.)
         messages (LongLongHashMap.)]
-    (read-batches database schema owner-attr #(.hasNext keys) #(.next keys)
-                  (fn [root owner]
-                    (let [owner (long owner)]
+    (read-batches database schema owner-attr more? next-row
+                  (fn [^objects row]
+                    (let [owner (long (aget row owner-idx))]
                       (.addToValue threads owner 1)
-                      (.addToValue messages owner (.get counts (long root))))))
+                      (.addToValue messages owner (long (facts row))))))
     {:threads threads :messages messages}))
+
+(defn- count-owners [plan ^LongLongHashMap counts]
+  (let [keys (.longIterator (.keySet counts))]
+    (aggregate-owners plan #(.hasNext keys) #(object-array [(.next keys)]) 1
+                      (fn [^objects row] (.get counts (long (aget row 0)))))))
+
+(defn- scan-ordered-owners [{:keys [lmdb reference] :as plan} ids window]
+  (let [pairs (LongArrayList.)
+        pos   (long-array 1)]
+    ;; Every root's posting list belongs to one partition. Keep the counts
+    ;; in index order and carry them into the existing EAV owner lookup.
+    (visit-root-counts lmdb reference ids window
+      (reify LongLongProcedure
+        (value [_ root hits]
+          (.add pairs root)
+          (.add pairs hits))))
+    (aggregate-owners plan #(< (aget pos 0) (.size pairs))
+                      #(let [i (int (aget pos 0))]
+                         (aset-long pos 0 (+ i 2))
+                         (object-array [(.get pairs i) (.get pairs (inc i))]))
+                      2 (fn [^objects row] (aget row 1)))))
 
 (defn- owner-result [parts]
   (let [threads  (merge-counts (map :threads parts))
@@ -265,6 +292,8 @@
   (let [ids      (window-ids plan snapshot)
         choice   (choose-access plan ids)
         workers  (:scan-workers choice)
+        ordered? (and (= :scan (:access choice))
+                      optimizer/*ordered-owner-lookup?*)
         [parts readers]
         (if (= :scan (:access choice))
           (let [{:keys [window reference-rows]} (:scan-range choice)
@@ -273,9 +302,11 @@
                              (range 1 workers)))
                 cuts  (sample-refs lmdb reference window ranks)
                 ;; Root partitions are disjoint through owner enrichment.
-                parts (scan-parts lmdb snapshot
-                                  #(count-owners
-                                     plan (scan-counts lmdb reference ids %))
+                read-part (if ordered?
+                            #(scan-ordered-owners plan ids %)
+                            #(count-owners
+                               plan (scan-counts lmdb reference ids %)))
+                parts (scan-parts lmdb snapshot read-part
                                   (half-open-ranges window cuts) window)]
             [parts (count parts)])
           (let [[counts readers]
@@ -285,6 +316,7 @@
     {:grouped grouped
      :summary (merge summary choice (dissoc grouped :rows)
                      {:window-size (.getLongCardinality ids)
+                      :ordered-owner-lookup? ordered?
                       :readers readers})}))
 
 (defn execute

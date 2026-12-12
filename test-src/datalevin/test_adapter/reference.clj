@@ -6,6 +6,7 @@
    [datalevin.hu :as hu]
    [datalevin.core :as d]
    [datalevin.csv :as csv]
+   [datalevin.protocol :as p]
    [datalevin.test-adapter :as adapter]))
 
 (defrecord ReferenceBackend []
@@ -75,6 +76,8 @@
       :db-with (apply d/db-with arguments)
       :q (apply d/q arguments)
       :close-db (apply d/close-db arguments)
+      :protocol/negotiate-wire-opts
+      (apply p/negotiate-wire-opts arguments)
       (adapter/unsupported! :adapter operation
                             (clojure.core/str
                               "Operation is not exposed by the reference "

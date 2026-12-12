@@ -26,6 +26,7 @@
    [datalevin.query.access.vector :as qvector]
    [datalevin.query.aggregate :as qagg]
    [datalevin.query.execute.bound-limit :as bound-limit]
+   [datalevin.query.execute.bound-top-k :as bound-top-k]
    [datalevin.query.execute.fused-aggregate :as fused]
    [datalevin.query.execute.enrichment :as enrichment
     :refer [plan-post-top-k-enrichment]]
@@ -350,12 +351,12 @@
                  (qo/build-property-memo)))
            context)))))
 
-(defn- recursive-input
-  "Reuse an unrestricted attribute scan for two consecutive rule calls.
-   Preserve the complete scan while the planned predicates select output."
+(defn- recursive-input-plan
+  "Only a complete scan followed by row filters can supply both the
+   recurrence and the original set of matching positions."
   [{:keys [late-clauses] :as context} db steps]
-  (when (and rules/*compile-recursive-loops?*
-             (seq (:rules context))
+  (when (and (seq (:rules context))
+             rules/*compile-recursive-loops?*
              (shape/list-clause? (first late-clauses))
              (shape/list-clause? (second late-clauses))
              (empty? (:rels context))
@@ -372,21 +373,97 @@
                          [:know-e? :pred :val :range :result])
                  (every? #(= :tuple-predicate (qplan/step-type %))
                          (next steps)))
-        (when-let [plan (scalar/input-plan context db attr vars)]
-          (let [input    (qplan/step-execute init db nil)
-                prepared (assoc steps 0 (assoc init :result input))
-                selected (qplan/execute-steps context db prepared)]
-            (if-let [rows (when (r/rel-not-empty selected)
-                            (scalar/project-input plan input (:tuples selected)))]
-              (do
-                (when qplan/*explain*
-                  (vswap! qplan/*explain* update :late-clause-decisions
-                          (fnil conj []) {:strategy :recursive-input-projection
-                                          :attribute attr
-                                          :clauses (vec (take 2 late-clauses))}))
-                (assoc context :rels [rows]
-                       :late-clauses (vec (drop 2 late-clauses))))
-              (assoc context :rels [selected]))))))))
+        (scalar/input-plan context db attr vars)))))
+
+(defn- recursive-terminal-plan
+  "The position is unique. A fresh scalar binding can only remove rows,
+   so projecting it with the position preserves that proof."
+  [{:keys [parsed-q late-clauses] :as context} rel]
+  (let [{:keys [qfind qwith qhaving qreturn-map]} parsed-q
+        clause (nth late-clauses 2 nil)]
+    (when (and *terminal-result-collection?*
+               (r/rel-not-empty rel)
+               (= 3 (count late-clauses))
+               (shape/function-clause? clause)
+               (= 2 (count clause))
+               (instance? FindRel qfind)
+               (every? #(instance? Variable %) (:elements qfind))
+               (empty? qhaving)
+               (nil? qreturn-map))
+      (let [[[f & args] out] clause
+            attrs            (:attrs rel)
+            inputs           (shape/collect-fn-arg-vars args)
+            find             (vec (dp/find-vars qfind))
+            syms             (into find (map :symbol) qwith)
+            cols             (assoc attrs out (count attrs))]
+        (when (and (or (fn? f)
+                       (and (symbol? f)
+                            (not (shape/free-var? f))))
+                   (shape/binding-var? out)
+                   (not (contains? attrs out))
+                   (seq inputs)
+                   (every? attrs inputs)
+                   (every? cols syms)
+                   (some #{out} find)
+                   (apply distinct? syms)
+                   (r/unique-on? rel find))
+          {:call    (qresolve/-call-fn context rel f args)
+           :indexes (int-array (map cols syms))
+           :symbols syms
+           :with?   (some? qwith)})))))
+
+(defn- bind-recursive-result
+  "Wait for the checked loop to succeed before invoking user code.
+   A type miss or overflow must never cause callbacks to run twice."
+  [context rel {:keys [call ^ints indexes symbols with?]}]
+  (let [^List tuples (:tuples rel)
+        width        (alength indexes)
+        bound        (count (:attrs rel))
+        rows         (FastList. (.size tuples))]
+    (dotimes [i (.size tuples)]
+      (when (zero? (bit-and i 255)) (timeout/assert-time-left))
+      (let [^objects tuple (.get tuples i)
+            value          (call tuple)]
+        (when (some? value)
+          (let [row (object-array width)]
+            (dotimes [j width]
+              (let [k (aget indexes j)]
+                (aset row j (if (= k bound) value (aget tuple k)))))
+            ;; For :with the result processor takes a subvector of each
+            ;; distinct row and never needs a set index.
+            (.add rows (if with? (tuple->persistent-vector row) row))))))
+    (assoc context
+           :rels [] :late-clauses []
+           :terminal-collected-symbols symbols
+           :terminal-result-collection
+           {:mode          :recursive-scalar
+            :symbols       symbols
+            :input-tuples  (.size tuples)
+            :result-tuples (.size rows)}
+           :result-set (if with? rows (indexed-unique-result-set rows)))))
+
+(defn- execute-recursive-input
+  [{:keys [late-clauses] :as context} db steps plan]
+  (let [init     (first steps)
+        input    (qplan/step-execute init db nil)
+        ;; Retain the unfiltered input. The ordinary plan still executes
+        ;; all predicates, and its result is the fallback on a type miss.
+        prepared (assoc steps 0 (assoc init :result input))
+        selected (qplan/execute-steps context db prepared)
+        rows     (when (r/rel-not-empty selected)
+                   (scalar/project-input plan input (:tuples selected)))]
+    (if rows
+      (do
+        (when qplan/*explain*
+          (vswap! qplan/*explain* update :late-clause-decisions
+                  (fnil conj []) {:strategy :recursive-input-projection
+                                  :attribute (:attr init)
+                                  :clauses (vec (take 2 late-clauses))}))
+        (if-let [terminal (recursive-terminal-plan context rows)]
+          (bind-recursive-result context rows terminal)
+          (assoc context :rels [rows]
+                 :late-clauses (vec (drop 2 late-clauses)))))
+      (assoc context :rels [selected]))))
 
 (defn- execute-materialized-plan
   [{:keys [plan sources] :as context}]
@@ -394,10 +471,11 @@
     (let [[src components] (first plan)
           db               (sources src)
           all-steps        (vec (mapcat :steps (first components)))
-          execute-rel      #(or (recursive-input context db all-steps)
-                                (update context :rels qresolve/collapse-rels
-                                        (qplan/execute-steps
-                                          context db all-steps)))]
+          execute-rel
+          #(if-let [pair (recursive-input-plan context db all-steps)]
+             (execute-recursive-input context db all-steps pair)
+             (update context :rels qresolve/collapse-rels
+                     (qplan/execute-steps context db all-steps)))]
       (if-let [symbols (terminal-collection-symbols context)]
         (let [attrs (qplan/step-attrs all-steps)]
           (if (every? #(contains? attrs %) symbols)
@@ -1513,6 +1591,36 @@
                         :result result))))
           (if run? result trial))))))
 
+(defn- try-bound-top-k [parsed inputs run?]
+  (when (and (:qlimit parsed)
+             (seq (:qorder parsed))
+             (= default-access-methods *access-methods*))
+    (let [explain  qplan/*explain*
+          planned! (when explain #(do (vswap! explain assoc :building-time 0)
+                                   (plan-explain)))
+          finish!  (fn [query db rows]
+                     (binding [qplan/*explain* nil
+                               *deferred-result-explain* nil]
+                       (finish-query query
+                         (assoc (qplan/make-context query true)
+                                :sources {'$ db} :rels [rows]))))]
+      (when-let [{:keys [result] :as trial}
+                 (bound-top-k/attempt parsed inputs run? finish! planned!)]
+        (let [summary (dissoc trial :result)]
+          (when explain (vswap! explain assoc :bound-top-k summary))
+          (when (or result (not run?))
+            (when explain
+              (let [selected {:kind :bound-top-k}]
+                (result-explain {:run? run? :graph {}
+                                 :explain-actual-result-size (count result)})
+                (vswap! explain assoc :plan summary
+                        :selected-plan-alternative selected
+                        :recommended-plan-alternative selected)
+                (when run?
+                  (vswap! explain assoc :executed-plan-alternative selected
+                          :result result))))
+            (if run? result trial)))))))
+
 (defn- execute-with-access-plans
   [parsed-q inputs]
   (let [plans (discover-access-plans parsed-q inputs)]
@@ -1577,7 +1685,8 @@
        (if-not (identical? point-lookup/unsupported point-result)
          point-result
          (or (when (:qlimit parsed-q)
-               (try-bound-limit parsed-q inputs true))
+               (or (try-bound-top-k parsed-q inputs true)
+                   (try-bound-limit parsed-q inputs true)))
              (execute-with-access-plans parsed-q inputs)))))))
 
 (defn query-runner
@@ -1627,7 +1736,8 @@
       (binding [timeout/*deadline* (timeout/effective-deadline
                                      (:qtimeout parsed-q))]
         (let [parsed-q (resolve-window parsed-q inputs)]
-          (or (try-bound-limit parsed-q inputs false)
+          (or (try-bound-top-k parsed-q inputs false)
+              (try-bound-limit parsed-q inputs false)
               (try-ordered-minimum parsed-q inputs false)
               (result-explain (plan-context* parsed-q inputs))))))))
 

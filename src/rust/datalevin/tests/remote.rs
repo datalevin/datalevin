@@ -1,20 +1,28 @@
-//! Facade integration test against a live JVM Datalevin server.
-//! Runs only when DATALEVIN_TEST_SERVER is set (host:port of a JVM
-//! server with the default datalevin/datalevin user).
+#![cfg(feature = "client")]
+//! Facade integration tests against a live JVM Datalevin server.
+//! Marked `#[ignore]` so a plain `cargo test` reports them as
+//! ignored (never silently passed); run explicitly with `--ignored`
+//! and DATALEVIN_TEST_SERVER set to a running JVM server's
+//! host:port (default datalevin/datalevin user).
 
 use datalevin::{Connection, Keyword, Value};
 use std::time::Duration;
+
+fn live_addr() -> String {
+    std::env::var("DATALEVIN_TEST_SERVER").expect(
+        "DATALEVIN_TEST_SERVER must be set when running live tests \
+         with --ignored (start a JVM server first)",
+    )
+}
 
 fn kw(s: &str) -> Value {
     Value::Keyword(Keyword::from(s))
 }
 
 #[test]
+#[ignore = "live JVM server required: DATALEVIN_TEST_SERVER"]
 fn remote_facade_end_to_end() {
-    let Some(addr) = std::env::var("DATALEVIN_TEST_SERVER").ok() else {
-        eprintln!("skipping: DATALEVIN_TEST_SERVER unset");
-        return;
-    };
+    let addr = live_addr();
     let conn = Connection::connect_remote_with(
         &addr,
         Some("datalevin"),
@@ -198,16 +206,14 @@ fn remote_facade_end_to_end() {
 /// retrying with that id must return the recorded outcome exactly
 /// once.
 #[test]
+#[ignore = "live JVM server required: DATALEVIN_TEST_SERVER"]
 fn lost_tx_reply_preserves_write_uncertainty() {
     use std::io::{Read as _, Write as _};
     use std::net::TcpListener;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-    let Some(addr) = std::env::var("DATALEVIN_TEST_SERVER").ok() else {
-        eprintln!("skipping: DATALEVIN_TEST_SERVER unset");
-        return;
-    };
+    let addr = live_addr();
 
     let drop_armed = Arc::new(AtomicBool::new(false));
     let refuse_next = Arc::new(AtomicUsize::new(0));
@@ -340,11 +346,9 @@ fn lost_tx_reply_preserves_write_uncertainty() {
 /// authentication error, mirroring the JVM client — never loop on
 /// `:reconnect` until the request timeout.
 #[test]
+#[ignore = "live JVM server required: DATALEVIN_TEST_SERVER"]
 fn anonymous_connect_remote_fails_fast() {
-    let Some(addr) = std::env::var("DATALEVIN_TEST_SERVER").ok() else {
-        eprintln!("skipping: DATALEVIN_TEST_SERVER unset");
-        return;
-    };
+    let addr = live_addr();
     let started = std::time::Instant::now();
     let err = Connection::connect_remote_with(&addr, None, None, Duration::from_secs(10))
         .expect_err("anonymous connect must be rejected");

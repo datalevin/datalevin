@@ -1,7 +1,8 @@
-//! Integration tests against a live JVM Datalevin server.
-//! Ignored unless DATALEVIN_TEST_SERVER is set (host:port of a running
-//! JVM server with the default datalevin/datalevin user), mirroring how
-//! the shared suites gate on a started server.
+//! Integration tests against a live JVM Datalevin server. Marked
+//! `#[ignore]` so a plain `cargo test` reports them as ignored
+//! (never silently passed); run explicitly with
+//! `--ignored` and DATALEVIN_TEST_SERVER set to a running JVM
+//! server's host:port (default datalevin/datalevin user).
 
 use datalevin_client::connection::Connection;
 use datalevin_client::frame::WireOpts;
@@ -20,16 +21,16 @@ fn txt(s: &str) -> N {
     N::Text(s.into())
 }
 
-fn server_addr() -> Option<String> {
-    std::env::var("DATALEVIN_TEST_SERVER").ok()
+fn server_addr() -> String {
+    std::env::var("DATALEVIN_TEST_SERVER").expect(
+        "DATALEVIN_TEST_SERVER must be set when running live tests          with --ignored (start a JVM server first)",
+    )
 }
 
 #[test]
+#[ignore = "live JVM server required: DATALEVIN_TEST_SERVER"]
 fn handshake_transact_query_against_jvm_server() {
-    let Some(addr) = server_addr() else {
-        eprintln!("skipping: DATALEVIN_TEST_SERVER unset");
-        return;
-    };
+    let addr = server_addr();
     let opts = WireOpts {
         compression: true,
         ..WireOpts::default()
@@ -145,11 +146,9 @@ fn client_config(addr: &str) -> datalevin_client::ClientConfig {
 }
 
 #[test]
+#[ignore = "live JVM server required: DATALEVIN_TEST_SERVER"]
 fn anonymous_connect_fails_fast_like_jvm() {
-    let Some(addr) = server_addr() else {
-        eprintln!("skipping: DATALEVIN_TEST_SERVER unset");
-        return;
-    };
+    let addr = server_addr();
     let config = datalevin_client::ClientConfig {
         addr,
         timeout: Duration::from_secs(10),
@@ -171,11 +170,9 @@ fn anonymous_connect_fails_fast_like_jvm() {
 }
 
 #[test]
+#[ignore = "live JVM server required: DATALEVIN_TEST_SERVER"]
 fn session_renewal_after_server_invalidation() {
-    let Some(addr) = server_addr() else {
-        eprintln!("skipping: DATALEVIN_TEST_SERVER unset");
-        return;
-    };
+    let addr = server_addr();
     let victim = datalevin_client::Client::connect(client_config(&addr)).expect("victim connect");
     let victim_id1 = victim.client_id().expect("initial session id");
 
@@ -269,11 +266,9 @@ fn session_renewal_after_server_invalidation() {
 }
 
 #[test]
+#[ignore = "live JVM server required: DATALEVIN_TEST_SERVER"]
 fn checkout_never_returns_connection_after_deadline() {
-    let Some(addr) = server_addr() else {
-        eprintln!("skipping: DATALEVIN_TEST_SERVER unset");
-        return;
-    };
+    let addr = server_addr();
     let config = datalevin_client::ClientConfig {
         addr,
         username: Some("datalevin".into()),
@@ -322,11 +317,9 @@ fn checkout_never_returns_connection_after_deadline() {
 }
 
 #[test]
+#[ignore = "live JVM server required: DATALEVIN_TEST_SERVER"]
 fn exchange_with_expired_deadline_fails_without_sending() {
-    let Some(addr) = server_addr() else {
-        eprintln!("skipping: DATALEVIN_TEST_SERVER unset");
-        return;
-    };
+    let addr = server_addr();
     let conn = Connection::connect(
         &addr,
         Some("datalevin"),
@@ -381,4 +374,38 @@ fn connect_establishment_is_bounded_by_timeout() {
         "connect took {:?}",
         started.elapsed()
     );
+}
+
+#[test]
+#[ignore = "live JVM server required: DATALEVIN_TEST_SERVER"]
+fn compression_threshold_zero_registers_uncompressed_then_compresses() {
+    let addr = server_addr();
+    // With threshold 0 the configured opts would compress even the
+    // registration frame; the server must still accept registration
+    // (sent plain), negotiate, and then round-trip compressed frames.
+    let opts = WireOpts {
+        compression: true,
+        compression_threshold: 0,
+        ..WireOpts::default()
+    };
+    let conn = Connection::connect(
+        &addr,
+        Some("datalevin"),
+        Some("datalevin"),
+        opts,
+        Duration::from_secs(30),
+    )
+    .expect("connect with compression threshold 0");
+    assert!(conn.wire_opts.compression, "compression negotiated on");
+    assert!(conn.capabilities.supports_zstd());
+
+    let req = Request::new("list-databases");
+    let response = conn
+        .exchange(&req, deadline())
+        .expect("compressed request after negotiation");
+    assert!(
+        matches!(response, datalevin_client::message::Response::Complete(_)),
+        "{response:?}"
+    );
+    conn.close();
 }

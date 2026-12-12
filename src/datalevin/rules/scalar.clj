@@ -211,18 +211,17 @@
 (def ^:private ^:const projection-limit 16384)
 
 (defn- pack-values
-  "An out-of-range ID invalidates the proposed layout, not the query."
+  "Pack just the prefix. A recurrence that reads every position cannot
+   reach an ID greater than the number of rows in the entire attribute."
   [^List tuples ^long n]
   (let [values (object-array (inc n))]
-    (loop [i 0]
-      (if (= i (.size tuples))
-        values
-        (let [^objects tuple (.get tuples i)
-              id             (long (aget tuple 0))]
-          (when (zero? (bit-and i 255)) (timeout/assert-time-left))
-          (when (<= 0 id n)
-            (aset values (int id) (aget tuple 1))
-            (recur (inc i))))))))
+    (dotimes [i (.size tuples)]
+      (when (zero? (bit-and i 255)) (timeout/assert-time-left))
+      (let [^objects tuple (.get tuples i)
+            id             (long (aget tuple 0))]
+        (when (<= 0 id n)
+          (aset values (int id) (aget tuple 1)))))
+    values))
 
 (defn- dense-input
   "Pack a bounded, dense attribute by entity ID. The count is only a cost
@@ -334,34 +333,41 @@
              *bulk-read?*
              (identical? source qu/*implicit-source*)
              (supported? source [attr])
-             (not (db/pending-tx-cache? source))
-             (<= 1 (.-max-eid ^DB source) projection-limit))
+             (not (db/pending-tx-cache? source)))
     (let [[a b] (:late-clauses context)]
       (when-let [{:keys [attrs outputs] :as p} (pair-plan context a b)]
         (when (and (= attrs [attr])
                    (= (first outputs) position)
                    (shape/binding-var? value)
                    (not-any? #{value} outputs))
-          (assoc p :value value :limit (.-max-eid ^DB source)))))))
+          (assoc p :value value))))))
 
 (defn project-input
   "Advance over all scanned values, even those rejected by an outer
    predicate. Only survivors of the original scan may contribute output,
    including position zero if the database actually contains that ID."
-  [{:keys [limit outputs value] :as plan} tuples ^List selected]
-  (when-let [^objects values (pack-values tuples limit)]
-    (let [accepted (BitSet.)
-          rows     (FastList. (.size selected))
-          lookup   (fn [^long _ ^long id]
-                     (when (< id (alength values))
-                       (aget values (int id))))
-          emit     (fn [^long i ^long s ^long t]
-                     (timeout/assert-time-left)
-                     (when (.get accepted (int i))
-                       (.add rows (object-array [i s t (aget values (int i))]))))]
+  [{:keys [outputs value] :as plan} ^List tuples ^List selected]
+  (when (<= (.size tuples) projection-limit)
+    (let [n               (.size tuples)
+          ^objects values (pack-values tuples n)
+          accepted        (BitSet. (inc n))
+          rows            (FastList. (.size selected))
+          lookup          (fn [^long _ ^long id]
+                            (when (<= id n) (aget values (int id))))
+          emit
+          (fn [^long i ^long s ^long t]
+            (timeout/assert-time-left)
+            (when (.get accepted (int i))
+              (let [row (object-array 4)]
+                (aset row 0 (Long/valueOf i))
+                (aset row 1 (Long/valueOf s))
+                (aset row 2 (Long/valueOf t))
+                (aset row 3 (aget values (int i)))
+                (.add rows row))))]
       (dotimes [i (.size selected)]
         (when (zero? (bit-and i 255)) (timeout/assert-time-left))
-        (.set accepted (int (aget ^objects (.get selected i) 0))))
+        (let [id (long (aget ^objects (.get selected i) 0))]
+          (when (<= 0 id n) (.set accepted (int id)))))
       (when (completed? (@compiler plan) lookup emit)
         (r/with-unique-key
           (r/relation! (zipmap (conj outputs value) [0 1 2 3]) rows)

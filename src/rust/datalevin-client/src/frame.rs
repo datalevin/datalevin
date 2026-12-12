@@ -241,21 +241,37 @@ pub fn read_frame<R: Read>(reader: &mut R, opts: &WireOpts) -> Result<Option<Fra
     Ok(Some(Frame { value }))
 }
 
+/// Wire zstd payloads are `4-byte BE uncompressed length ++ zstd
+/// frame` (Java `WireCompression.compress`); validate the declared
+/// length before allocating the output.
 fn decompress_zstd(bytes: &[u8], opts: &WireOpts) -> Result<Vec<u8>> {
     use std::io::Read as _;
-    let mut decoder = zstd::stream::read::Decoder::new(bytes).map_err(Error::from)?;
-    let mut out = Vec::new();
-    (&mut decoder)
-        .take(opts.max_message_size as u64 + 1)
-        .read_to_end(&mut out)?;
-    if out.len() > opts.max_message_size {
+    let protocol = |m: String| Error::new(ErrorKind::Protocol(m.clone()), m);
+    if bytes.len() < 4 {
+        return Err(protocol("Wire message missing uncompressed length".into()));
+    }
+    let expected = u32::from_be_bytes(bytes[..4].try_into().unwrap()) as usize;
+    if expected > opts.max_message_size {
         return Err(Error::new(
             ErrorKind::MessageTooLarge {
-                size: out.len(),
+                size: expected,
                 max: opts.max_message_size,
             },
             "Wire message exceeds receive size limit",
         ));
+    }
+    let mut decoder = zstd::stream::read::Decoder::new(&bytes[4..])
+        .map_err(|e| protocol(format!("Invalid zstd wire frame: {e}")))?;
+    let mut out = Vec::new();
+    (&mut decoder)
+        .take(expected as u64 + 1)
+        .read_to_end(&mut out)
+        .map_err(|e| protocol(format!("Invalid zstd wire frame: {e}")))?;
+    if out.len() != expected {
+        return Err(protocol(format!(
+            "Zstd wire frame length mismatch: declared {expected}, decoded {}",
+            out.len()
+        )));
     }
     Ok(out)
 }
@@ -266,7 +282,14 @@ pub fn write_frame<W: Write>(writer: &mut W, value: &NippyValue, opts: &WireOpts
         .map_err(|e| Error::new(ErrorKind::Protocol(e.to_string()), e.to_string()))?;
     let (fmt, payload) = if opts.compression && raw.len() >= opts.compression_threshold {
         match zstd::bulk::compress(&raw, opts.compression_level) {
-            Ok(packed) if packed.len() < raw.len() => (FORMAT_NIPPY | FLAG_ZSTD, packed),
+            // +4 for the BE uncompressed-length prefix the JVM
+            // decompressor expects (and checks before decoding).
+            Ok(packed) if packed.len() + 4 < raw.len() => {
+                let mut framed = Vec::with_capacity(packed.len() + 4);
+                framed.extend_from_slice(&(raw.len() as u32).to_be_bytes());
+                framed.extend_from_slice(&packed);
+                (FORMAT_NIPPY | FLAG_ZSTD, framed)
+            }
             _ => (FORMAT_NIPPY, raw),
         }
     } else {
@@ -318,6 +341,50 @@ mod tests {
         };
         let big = NippyValue::Bytes(vec![7u8; 100_000]);
         roundtrip(big, opts);
+    }
+
+    #[test]
+    fn zstd_payload_carries_be_length_prefix_and_frame_magic() {
+        // JVM WireCompression format: 4-byte BE uncompressed length
+        // followed by a standard zstd frame.
+        let opts = WireOpts {
+            compression: true,
+            compression_threshold: 0,
+            ..WireOpts::default()
+        };
+        let value = NippyValue::Bytes(vec![7u8; 100_000]);
+        let mut buf = Vec::new();
+        write_frame(&mut buf, &value, &opts).unwrap();
+        assert_eq!(buf[0] & FLAG_ZSTD, FLAG_ZSTD);
+        let raw_len = {
+            let mut probe = Vec::new();
+            write_frame(
+                &mut probe,
+                &value,
+                &WireOpts {
+                    compression: false,
+                    ..WireOpts::default()
+                },
+            )
+            .unwrap();
+            probe.len() - HEADER_SIZE
+        };
+        assert_eq!(
+            u32::from_be_bytes(buf[HEADER_SIZE..HEADER_SIZE + 4].try_into().unwrap()),
+            raw_len as u32
+        );
+        assert_eq!(
+            &buf[HEADER_SIZE + 4..HEADER_SIZE + 8],
+            &[0x28, 0xb5, 0x2f, 0xfd],
+            "standard zstd frame magic"
+        );
+        // A payload without the prefix is refused, not misdecoded.
+        let packed_only = zstd::bulk::compress(b"hello world hello world", 3).unwrap();
+        let total = (HEADER_SIZE + packed_only.len()) as u32;
+        let mut bad = vec![FORMAT_NIPPY | FLAG_ZSTD];
+        bad.extend_from_slice(&total.to_be_bytes());
+        bad.extend_from_slice(&packed_only);
+        assert!(read_frame(&mut Cursor::new(bad), &opts).is_err());
     }
 
     #[test]

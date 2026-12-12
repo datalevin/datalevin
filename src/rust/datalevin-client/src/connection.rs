@@ -227,14 +227,25 @@ impl Connection {
         let req = Request::new("set-client-id")
             .with("client-id", self.client_id.clone().unwrap_or(N::Null))
             .with("wire-capabilities", caps);
+        // Registration itself is NEVER compressed: compression is
+        // only enabled after the peer's capabilities arrive and
+        // negotiate() applies them to self.wire_opts. With a zero
+        // threshold the configured opts would compress even this
+        // first frame, and the server (still on default wire opts)
+        // rightly rejects it. The reply is likewise sent by the
+        // server before negotiation takes effect, so read it plain.
+        let plain = WireOpts {
+            compression: false,
+            ..self.wire_opts
+        };
         let mut stream = self
             .stream
             .lock()
             .map_err(|_| Error::transport("connection mutex poisoned"))?;
         refresh_timeouts(&stream, deadline, "registration")?;
-        frame::write_frame(&mut *stream, &req.to_nippy(), &self.wire_opts)?;
+        frame::write_frame(&mut *stream, &req.to_nippy(), &plain)?;
         refresh_timeouts(&stream, deadline, "registration")?;
-        let frame = match frame::read_frame(&mut *stream, &self.wire_opts)? {
+        let frame = match frame::read_frame(&mut *stream, &plain)? {
             Some(frame) => frame,
             None => {
                 return Err(Error::new(

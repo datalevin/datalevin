@@ -8,14 +8,17 @@
 //! ```no_run
 //! use datalevin::Connection;
 //!
-//! let conn = Connection::connect_remote_with(
-//!     "127.0.0.1:8898",
-//!     Some("datalevin"),
-//!     Some("datalevin"),
-//!     std::time::Duration::from_secs(30),
-//! )?;
-//! let db = conn.database("example")?;
-//! let _ = db;
+//! #[cfg(feature = "client")]
+//! {
+//!     let conn = Connection::connect_remote_with(
+//!         "127.0.0.1:8898",
+//!         Some("datalevin"),
+//!         Some("datalevin"),
+//!         std::time::Duration::from_secs(30),
+//!     )?;
+//!     let db = conn.database("example")?;
+//!     let _ = db;
+//! }
 //! # Ok::<(), datalevin::Error>(())
 //! ```
 

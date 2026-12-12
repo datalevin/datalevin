@@ -3,6 +3,7 @@
    [clojure.test :refer [deftest is testing]]
    [datalevin.core :as d]
    [datalevin.query :as q]
+   [datalevin.query.execute :as execute]
    [datalevin.query-util :as qu]
    [datalevin.rules :as rules]
    [datalevin.rules.jvm :as jvm]
@@ -40,6 +41,16 @@
 
 (def ^:private pair-query
   '[:find ?i ?s ?sq :in $ % :where (sum ?i ?s) (fold ?i ?sq)])
+
+(def ^:private projection-query
+  '[:find ?i ?x ?s ?sq :in $ % ?start
+    :where [?i :amount ?x] [(>= ?i ?start)]
+    (sum ?i ?s) (fold ?i ?sq)])
+
+(defn- projected? [db program query & inputs]
+  (some #(= :recursive-input-projection (:strategy %))
+        (:late-clause-decisions
+          (apply d/explain {:run? true} query db program inputs))))
 
 (defn- fused? [db query program]
   (let [report (d/explain {:run? true} query db program)]
@@ -135,6 +146,125 @@
         (is (not (fused? @conn pair-query (into sums branches)))))
       (is (= #{[0 0 5] [1 2 9] [2 -1 18]}
              (d/q pair-query @conn (into sums other)))))))
+
+(deftest project-original-input
+  (with-open [conn (d/create-conn nil {} {:background-sampling? false})]
+    (d/transact! conn [{:db/id 1 :amount 2 :other 9}
+                       {:db/id 2 :amount -3 :other 8}
+                       {:db/id 3 :amount 2 :other 7}
+                       ;; This unreachable ID aliases 1 if narrowed first.
+                       {:db/id 4294967297 :amount 100 :other 6}])
+    (let [program  (into sums window)
+          expected #{[1 2 2 9] [2 -3 -1 18] [3 2 -1 18]}
+          other    '[:find ?i ?x ?s ?sq :in $ %
+                     :where [?i :other ?x] (sum ?i ?s) (fold ?i ?sq)]
+          same     '[:find ?i ?s ?sq :in $ %
+                     :where [?i :amount ?s] (sum ?i ?s) (fold ?i ?sq)]]
+      (binding [q/*cache?* false]
+        (is (projected? @conn program projection-query 2))
+        (testing "an unfiltered scan has no row for the seed"
+          (let [query '[:find ?i ?x ?s ?sq :in $ %
+                        :where [?i :amount ?x] (fold ?i ?sq) (sum ?i ?s)]]
+            (is (projected? @conn program query))
+            (is (= expected (d/q query @conn program)))))
+        (testing "the filter controls emission, never the running state"
+          (doseq [start [0 1 2 3 4 6]
+                  project? [true false]]
+            (binding [scalar/*project-input?* project?]
+              (is (= (set (filter #(>= (first %) start) expected))
+                     (d/q projection-query @conn program start))))))
+        (testing "the scan must supply exactly the input being read"
+          (is (not (projected? @conn program other)))
+          (is (= #{[1 9 2 9] [2 8 -1 18] [3 7 -1 18]}
+                 (d/q other @conn program)))
+          (is (not (projected? @conn program same)))
+          (is (= #{[1 2 9]} (d/q same @conn program))))
+        (testing "a constrained attribute scan cannot replace the input"
+          (let [query '[:find ?i ?x ?s ?sq :in $ %
+                        :where [?i :amount ?x] [(pos? ?x)]
+                        (fold ?i ?sq) (sum ?i ?s)]]
+            (is (= #{[1 2 2 9] [3 2 -1 18]} (d/q query @conn program)))))
+        (testing "simulated changes remain visible"
+          (let [tx      [[:db/retract 3 :amount 2]]
+                pending (:db-after (d/with @conn tx nil true))]
+            (is (= #{[2 -3 -1 18]}
+                   (d/q projection-query pending program 2)))))))))
+
+(def ^:private score-query
+  '[:find ?i ?z :with ?x :in $ % ?start ?score
+    :where [?i :amount ?x] [(>= ?i ?start)]
+    (sum ?i ?s) (fold ?i ?sq)
+    [(?score ?x ?s ?sq ?start) ?z]])
+
+(deftest recursive-terminal-binding
+  (with-open [conn (d/create-conn nil {} {:background-sampling? false})]
+    (d/transact! conn [{:db/id 1 :amount 2} {:db/id 2 :amount -3}
+                       {:db/id 3 :amount 2} {:db/id 5 :amount 7}])
+    (let [program (into sums window)
+          score   (fn [x s sq w] (+ x s sq w))
+          ordered (into score-query '[:order-by [?i :desc] :limit 1])
+          plain   '[:find ?z ?i :in $ %
+                    :where [?i :amount ?x] (sum ?i ?s) (fold ?i ?sq)
+                    [(+ ?x ?s ?sq) ?z]]
+          hidden  '[:find ?z :with ?x :in $ %
+                    :where [?i :amount ?x] (sum ?i ?s) (fold ?i ?sq)
+                    [(+ ?s ?sq) ?z]]]
+      (binding [q/*cache?* false]
+        (let [explain (fn [query & inputs]
+                        (:terminal-result-collection
+                          (apply d/explain {:run? true} query @conn
+                                 program inputs)))]
+          (is (= {:mode :recursive-scalar :symbols '[?i ?z ?x]
+                  :input-tuples 2 :result-tuples 2}
+                 (explain score-query 2 score)))
+          (is (= :recursive-scalar (:mode (explain plain))))
+          (is (nil? (explain hidden))))
+        (doseq [enabled? [true false]]
+          (binding [execute/*terminal-result-collection?* enabled?]
+            (is (= #{[2 16] [3 21]}
+                   (set (d/q score-query @conn program 2 score))))
+            (is (= [[3 21]] (d/q ordered @conn program 2 score)))
+            (is (= #{[13 1] [14 2] [19 3]} (d/q plain @conn program)))
+            (is (= [[11] [17] [17]] (sort (d/q hidden @conn program))))
+            (is (= [] (d/q score-query @conn program 2 (constantly nil))))
+            (is (= [[3 false]]
+                   (d/q score-query @conn program 2
+                        (fn [x & _] (when (pos? x) false)))))))))))
+
+(deftest recursive-callback-errors
+  (with-open [conn (d/create-conn nil {} {:background-sampling? false})]
+    (d/transact! conn [{:db/id 1 :amount 1} {:db/id 2 :amount 2}])
+    (let [program (into sums window)
+          calls   (atom [])
+          score   (fn [x & _]
+                    (swap! calls conj x)
+                    (when (= x 2) (throw (ArithmeticException. "score")))
+                    x)]
+      (binding [q/*cache?* false]
+        (is (thrown-with-msg? ArithmeticException #"score"
+                              (d/q score-query @conn program 1 score)))
+        (is (= [1 2] @calls))
+        (reset! calls [])
+        (d/transact! conn [[:db/add 2 :amount 1.5]])
+        (is (= #{[1 1] [2 1.5]} (set (d/q score-query @conn program 1 score))))
+        (is (= [1 1.5] (sort @calls)))
+        (reset! calls [])
+        (d/transact! conn [[:db/add 2 :amount Long/MAX_VALUE]])
+        (is (thrown? ArithmeticException
+                     (d/q score-query @conn program 1 score)))
+        (is (empty? @calls))))))
+
+(deftest projection-fallback
+  (with-open [conn (d/create-conn nil {} {:background-sampling? false})]
+    (let [program (into sums window)]
+      (binding [q/*cache?* false]
+        (d/transact! conn [{:db/id 1 :amount 0} {:db/id 2 :amount 1.5}])
+        (is (not (projected? @conn program projection-query 2)))
+        (is (= #{[2 1.5 1.5 7.25]} (d/q projection-query @conn program 2)))
+        (d/transact! conn [[:db/add 2 :amount Long/MAX_VALUE]])
+        (is (empty? (d/q projection-query @conn program 3)))
+        (is (thrown? ArithmeticException
+                     (d/q projection-query @conn program 2)))))))
 
 (deftest dense-reads
   (with-open [conn (d/create-conn nil {} {:background-sampling? false})]
