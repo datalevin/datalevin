@@ -1819,7 +1819,8 @@
                                    input-tuples snapshots))))
     (catch Throwable e (fail-program! (:runtime compilation) compilation e))))
 
-(defn- placed-relation! [runtime compilation input snapshots execute? check!]
+(defn- placed-relation!
+  [runtime compilation input snapshots execute? check! reduction]
   (let [join!   #(joined! runtime check! %1 %2)
         finish! (fn
                   ([q r] (finish-relation! runtime q r {}))
@@ -1858,7 +1859,7 @@
                   #(planning/capture! runtime (:entries input) % []
                                       (:bindings input) input-vars nil))
                 (fragment/try! runtime compilation input snapshots execute?
-                               compile-prefix)))))))
+                               compile-prefix reduction)))))))
 
 ;; A non-recursive rule call kept as its own scope is planned apart from its
 ;; caller: its sources serve dependent lookups for the caller's bindings
@@ -1986,10 +1987,16 @@
                     (native/with-views
                       (filter db/db? (keep :native (:entries compilation)))
                       (fn [snapshots]
-                        (let [delegated   (placed-relation! child compilation
-                                                            input snapshots
-                                                            execute? check!)
+                        (let [delegated   (placed-relation!
+                                            child compilation input snapshots
+                                            execute? check!
+                                            (when (nil? explain-options)
+                                              reduction))
                               independent (:independent-driver delegated)]
+                          ;; A fragment of distinct result rows streams them
+                          ;; into the reduction and returns its value.
+                          (when (:streamed delegated)
+                            (vreset! (:streamed reduction) true))
                           (if (and delegated
                                    (not independent))
                             (if (nil? explain-options) (:result delegated)

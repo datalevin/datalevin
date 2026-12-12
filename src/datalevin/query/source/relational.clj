@@ -757,16 +757,14 @@
   [runtime delegation]
   (consume! runtime delegation true nil))
 
-(defn stream?
-  "Whether a delegated cursor's rows are already the final result rows: the
-  provider establishes distinct find and :with tuples and computes groups,
-  so without :with, ordering, window, HAVING or return maps, each row is one
-  distinct result row of a relation or collection."
-  [{:keys [request parsed]}]
+(defn streamable-find?
+  "Whether distinct find and :with tuples are distinct result rows: a
+  relation or collection without :with outside aggregates, ordering,
+  window, HAVING or return maps."
+  [parsed]
   (let [find (:qfind parsed)]
     (boolean
-      (and (= :relational (:mode request))
-           (or (instance? FindRel find) (instance? FindColl find))
+      (and (or (instance? FindRel find) (instance? FindColl find))
            (nil? (:qreturn-map parsed))
            (empty? (:qhaving parsed))
            (empty? (:qorder parsed))
@@ -774,6 +772,13 @@
            (contains? #{nil 0} (:qoffset parsed))
            (or (empty? (:qwith parsed))
                (some parser/aggregate? (parser/find-elements find)))))))
+
+(defn stream?
+  "Whether a delegated cursor's rows are already the final result rows: the
+  provider establishes distinct find and :with tuples and computes groups."
+  [{:keys [request parsed]}]
+  (and (= :relational (:mode request))
+       (streamable-find? parsed)))
 
 (defn reduce!
   "Reduce the rows of a delegated cursor, as stream? admits, batch by batch.

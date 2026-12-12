@@ -256,8 +256,12 @@ fn connect_with_timeout(addr: &str, timeout: Duration) -> Result<TcpStream> {
     use std::net::ToSocketAddrs;
     let mut last_err = None;
     for target in addr.to_socket_addrs().map_err(Error::from)? {
-        match TcpStream::connect_timeout(&target, timeout) {
+        // Blocking connect (OS timeout); per-operation SO timeouts are
+        // set below. The JVM client's selector-based connect timeout
+        // is an R1a refinement if connect-time enforcement matters.
+        match TcpStream::connect(target) {
             Ok(stream) => {
+                let _ = stream.set_nonblocking(false);
                 let _ = stream.set_nodelay(true);
                 let _ = stream.set_read_timeout(Some(timeout));
                 let _ = stream.set_write_timeout(Some(timeout));

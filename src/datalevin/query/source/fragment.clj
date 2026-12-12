@@ -29,8 +29,8 @@
    [datalevin.query.source.value :as value :refer [fail!]]
    [datalevin.spill :as spill])
   (:import
-   [datalevin.parser Constant FindRel FindTuple Not Pattern Predicate
-    Variable]
+   [datalevin.parser Constant FindColl FindRel FindTuple Not Pattern
+    Predicate Variable]
    [datalevin.utl QueryKey$KeyMap QueryKey$KeySet]
    [java.io Closeable]))
 
@@ -273,6 +273,18 @@
          :native-vars    native-vars
          :elements       elements
          :aggregate?     aggregate?
+         ;; A native group sits in one statement, whose rows the provider
+         ;; makes distinct over its find and :with columns. Output rows are
+         ;; then distinct when they tell their group apart: the native find
+         ;; keys an aggregate's groups; otherwise the output variables, and
+         ;; what they fix through cardinality-one attributes, cover the
+         ;; prefix tuple that keys a group.
+         :distinct-rows?
+         (or aggregate?
+             (and (empty? with)
+                  (set/subset? (set prefix-vars)
+                               (determined descriptors (:remote clauses)
+                                           (set (map :variable elements))))))
          :group-var      group-var
          :witness-var    witness-var
          ;; With many keys, one statement grouped by the boundary replaces
@@ -596,7 +608,9 @@
         (throw e)))))
 
 (defn- consume!
-  [runtime shape group bindings emit!]
+  "Fetch one keyed statement's rows into emit! until it is exhausted or
+  done? holds."
+  [runtime shape group bindings emit! done?]
   (let [request          (:request shape)
         response         (:response shape)
         descriptor       (get-in request [:sources 0 :descriptor])
@@ -642,7 +656,8 @@
                           runtime :fetch #(source/-next-batch! cursor fetch))
                         identity)]
                 (try
-                  (doseq [row (:rows b)]
+                  (doseq [row (:rows b)
+                          :while (not (done?))]
                     (control/check-active! (:control runtime))
                     (ensure! (contains? allowed (first row)))
                     (emit! row))
@@ -650,7 +665,7 @@
                     runtime trace (:row-count b) (:byte-count b))
                   (finally
                     (some-> (:reservation b) control/release!)))
-                (when-not (:exhausted? b)
+                (when-not (or (:exhausted? b) (done?))
                   (recur))))
             (when (:diagnostics runtime)
               (diagnostics/metrics!
@@ -783,9 +798,11 @@
 
 (defn- run-prepared!
   "Run a prepared fragment on acquired sessions, the first of which serves
-  its source."
+  its source. A reduction {:rf :init} receives each result row as it arrives
+  when the rows are distinct result rows; the result is then the reduced
+  value, marked :streamed."
   [runtime compilation {:keys [shape groups batches grouped?]} sessions
-   execute?]
+   execute? reduction]
   (let [session (first sessions)]
     (ensure!
       (inl/implements-protocol? source/IRelationalFragmentSession
@@ -804,11 +821,18 @@
            (grouped-rows! runtime shape session groups query)
            false)})
       :else
-      (let [bounded
-            (window/collector!
-              runtime (get-in compilation [:compiled :parsed]))
+      (let [parsed  (get-in compilation [:compiled :parsed])
+            ;; Streamed rows are owned copies charged to no result quota.
+            stream  (when (and reduction
+                               (:distinct-rows? shape)
+                               (relational/streamable-find? parsed))
+                      (volatile! (:init reduction)))
+            coll?   (instance? FindColl (:qfind parsed))
+            done?   #(boolean (and stream (reduced? @stream)))
+            bounded (when-not stream
+                      (window/collector! runtime parsed))
             collected
-            (when-not bounded
+            (when-not (or stream bounded)
               (spill/new-spillable-set
                 nil {:spill-threshold Long/MAX_VALUE}))
             elements (:elements shape)
@@ -854,8 +878,14 @@
                              (get host %)
                              (nth row (remote-positions %)))
                           all-vars))]
-                  (if bounded
+                  (cond
+                    stream
+                    (let [row (value/owned-copy output)]
+                      (vswap! stream (:rf reduction)
+                              (if coll? (first row) row)))
+                    bounded
                     ((:add! bounded) output)
+                    :else
                     (do
                       (retain! runtime output)
                       (reserve! runtime 192)
@@ -863,26 +893,29 @@
                         ^clojure.lang.IPersistentCollection
                         collected
                         (value/owned-copy output)))))))]
-        (doseq [bindings batches]
-          (consume! runtime shape session bindings emit!))
-        {:fragment? true
-         :result
-         (relational/finish!
-           runtime (get-in compilation [:compiled :parsed])
-           (mapv
-             #(hash-map :variable
-                        (symbol (str "?fragment_final_" %)))
-             (range (count elements)))
-           (if bounded
-             ((:rows bounded))
-             collected)
-           (:aggregate? shape))}))))
+        (doseq [bindings batches
+                :while    (not (done?))]
+          (consume! runtime shape session bindings emit! done?))
+        (if stream
+          {:fragment? true :streamed true :result (unreduced @stream)}
+          {:fragment? true
+           :result
+           (relational/finish!
+             runtime parsed
+             (mapv
+               #(hash-map :variable
+                          (symbol (str "?fragment_final_" %)))
+               (range (count elements)))
+             (if bounded
+               ((:rows bounded))
+               collected)
+             (:aggregate? shape))})))))
 
 (defn try!
   "Compile the native prefix through the shared compiler. Return nil before
   acquisition on decline or an oversized complete aggregate group; never split
   such groups or merge partial aggregates. Pins are owned by the caller."
-  [runtime compilation input snapshots execute? compile-prefix]
+  [runtime compilation input snapshots execute? compile-prefix reduction]
   (when-let [shape (plan! runtime compilation input)]
     (or
       (when-let [driver (independent-driver runtime shape input snapshots)]
@@ -893,7 +926,7 @@
           (try
             (run-prepared! runtime compilation ready
                            (session/acquire! runtime (:prepared compilation))
-                           execute?)
+                           execute? reduction)
             (catch Throwable e
               (vreset! primary e)
               (throw e))
@@ -1032,7 +1065,7 @@
                     shapes)
               (let [groups  (session/acquire! runtime (:prepared compilation))
                     results (mapv #(:result (run-prepared! runtime %1 %2 groups
-                                                           execute?))
+                                                           execute? nil))
                                   compilations @readies)]
                 (if-not execute?
                   {:result nil :fragment? true}

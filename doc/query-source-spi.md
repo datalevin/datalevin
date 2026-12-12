@@ -1555,7 +1555,12 @@ rows are already the distinct result rows (a relation or collection find
 without `:with` outside aggregates, `:order-by`, `:limit`, `:offset`,
 `:having` or a return map), core hands each validated row to the reducing
 function as its batch arrives. It relies on the provider's distinct find and
-`:with` tuples instead of keeping a result set. Only the batch in flight is
+`:with` tuples instead of keeping a result set. A keyed relational fragment
+with the same find shape streams too, when its rows name their native group:
+an aggregate's native find keys its groups, and otherwise the find
+variables, with what they fix through `:cardinality :one` attributes, must
+cover the native prefix tuple that keys a group. Each group is in one open,
+so its rows cannot repeat in another. Only the batch in flight is
 reserved; rows are not charged to `:retained-bytes`, `:result-rows` or
 `:result-bytes`. A reduction asks for whole-query delegation even of a
 one-entity query, which fact access would otherwise read. The reducing
@@ -1641,7 +1646,8 @@ validate the plan against every acquired scope and own retained parameters,
 including byte arrays, before returning from open.
 
 The cursor returns **input-free ordinary owned batches** validated against result
-columns. There are no batch-level binding IDs: an aggregate can combine several
+columns. As in `:relational` mode, one open's rows are distinct over its find
+and `:with` columns, group IDs included. There are no batch-level binding IDs: an aggregate can combine several
 input keys into one result. Correlation/group IDs are explicit compiler-generated
 long input/output columns. Every returned ID must belong to the current open;
 core rejects IDs from other batches or unknown groups. Input IDs and source data
