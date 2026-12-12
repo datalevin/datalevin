@@ -28,6 +28,9 @@ The current benchmark suite includes:
   complex graph queries over a synthetic social-network data set.
 * [LDBC SNB BI](LDBC-SNB-bench#ldbc-snb-bi-sf1) runs 75 analytical query
   bindings at SF1 and checks the answers against the reference SQL.
+* [Pokec](Pokec-bench) compares Datalevin and Cozo on social graph reads
+  and exercises Datalevin rules for friends of friends, aggregation and
+  PageRank.
 * [OpenRuleBench](openrulebench) compares Datalevin with six alternative
   rule/SQL engines on portable transitive closure, same generation, and Join1
   tasks, important for recursive rule resolutions.

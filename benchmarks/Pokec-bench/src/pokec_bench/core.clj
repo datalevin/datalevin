@@ -30,7 +30,7 @@
   (let [[start end] (str/split line #"\t" -1)]
     (d/datom (parse-long start) :person/friend (parse-long end))))
 
-(defn- prepare-store [dataset store]
+(defn prepare-store [dataset store]
   (let [marker (io/file store "POKEC-READY")]
     (when-not (.isFile marker)
       (when (.exists (io/file store))
@@ -150,7 +150,7 @@
                 (.digest sha (.getBytes ^String content
                                         StandardCharsets/UTF_8)))))
 
-(defn- matches? [{:keys [name count allowed] :as case} rows]
+(defn matches? [{:keys [name count allowed] :as case} rows]
   (and (= count (clojure.core/count rows))
        (if allowed
          (every? (set allowed) (map first rows))
@@ -159,7 +159,7 @@
 (defn- elapsed [start]
   (- (System/nanoTime) (long start)))
 
-(defn- trial [db case]
+(defn trial [db case]
   (let [start  (System/nanoTime)
         result (try (query-rows db case) (catch Exception error error))
         nanos  (elapsed start)]

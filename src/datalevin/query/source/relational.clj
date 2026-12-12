@@ -574,13 +574,16 @@
 
 (defn- shape-result!
   "Process collected rows and charge and detach each public result. Staging
-  reservations belong to the caller that collected the rows."
-  [runtime query vars collected]
+  reservations belong to the caller that collected the rows. Internal rows
+  are retained but charge no result quota."
+  [runtime query vars collected internal?]
   (let [check! #(control/check-active! (:control runtime))
         raw    ((execute/result-processor query {:check! check!})
                  query {:result-set collected :terminal-collected-symbols vars})
         own!   (fn [row]
-                 (check!) (retain! runtime (rt/charge-result! runtime row))
+                 (check!)
+                 (when-not internal?
+                   (retain! runtime (rt/charge-result! runtime row)))
                  (retain! runtime (rt/charge-copy! runtime row))
                  (value/owned-copy row check!))
         find   (:qfind query)]
@@ -595,18 +598,22 @@
 
 (defn finish!
   "Shape already collected relational rows. Aggregated rows use synthetic find
-  variables; non-aggregate fragments retain the original find/with projection."
-  [runtime parsed columns collected aggregated?]
-  (retain! runtime (control/reserve! (:control runtime)
-                     {:retained-bytes (+ 8192 (* 512 (count columns))
-                                         (* (count collected)
-                                            (+ 4096
-                                               (* 128 (count columns)))))}))
-  (let [query (if aggregated? (result-query parsed columns) parsed)
-        vars  (if aggregated? (mapv :variable columns)
-                  (into (vec (parser/find-vars (:qfind parsed))) (map :symbol)
-                        (:qwith parsed)))]
-    (shape-result! runtime query vars collected)))
+  variables; non-aggregate fragments retain the original find/with projection.
+  Internal rows, which feed another result, charge no result quota."
+  ([runtime parsed columns collected aggregated?]
+   (finish! runtime parsed columns collected aggregated? false))
+  ([runtime parsed columns collected aggregated? internal?]
+   (retain! runtime (control/reserve! (:control runtime)
+                      {:retained-bytes (+ 8192 (* 512 (count columns))
+                                          (* (count collected)
+                                             (+ 4096
+                                                (* 128 (count columns)))))}))
+   (let [query (if aggregated? (result-query parsed columns) parsed)
+         vars  (if aggregated? (mapv :variable columns)
+                   (into (vec (parser/find-vars (:qfind parsed)))
+                         (map :symbol)
+                         (:qwith parsed)))]
+     (shape-result! runtime query vars collected internal?))))
 
 (defn- consume!
   "Consume an exact relational cursor, enforce batch/result quotas, and use
@@ -735,7 +742,8 @@
             (cond
               reduction (unreduced @(:acc reduction))
               internal? (when-not @abandoned collected)
-              :else     (shape-result! runtime query vars collected)))))
+              :else     (shape-result! runtime query vars collected
+                                        false)))))
       (catch Throwable e (vreset! primary e) (throw e))
       (finally
         (try

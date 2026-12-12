@@ -229,6 +229,13 @@ impl Pool {
                     self.release(conn);
                     return Ok(response);
                 }
+                Err(e) if !is_transport_failure(&e) => {
+                    // Decode/protocol failures: the frame was consumed
+                    // (the stream stays aligned) or the peer violated
+                    // the protocol. Never replay these.
+                    self.release(conn);
+                    return Err(e);
+                }
                 Err(e) => {
                     // Transport failure: reads may replay on a fresh
                     // connection; writes without client-op metadata are
@@ -257,6 +264,13 @@ fn is_retryable_busy(error: &Error) -> bool {
         && error.data.iter().any(|(k, v)| {
             k.as_ref() == "retryable?" && *v == datalevin_codec::value::Value::Bool(true)
         })
+}
+
+fn is_transport_failure(error: &Error) -> bool {
+    matches!(
+        error.kind,
+        ErrorKind::Transport(_) | ErrorKind::Timeout { .. } | ErrorKind::Closed
+    )
 }
 
 fn is_replay_safe(req: &Request) -> bool {

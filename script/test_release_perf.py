@@ -3,12 +3,18 @@ from pathlib import Path
 import runpy
 import unittest
 
-compare = runpy.run_path(str(Path(__file__).with_name("release-perf.py")))[
-    "compare"
-]
+driver = runpy.run_path(str(Path(__file__).with_name("release-perf.py")))
+compare = driver["compare"]
 
 
 class ReleasePerformanceTest(unittest.TestCase):
+    def test_pokec_baselines(self):
+        mode = driver["pokec_mode"]
+        self.assertEqual(mode("1.2.9"), "ordinary")
+        self.assertEqual(mode("1.2.12"), "ordinary")
+        self.assertEqual(mode("1.2.13"), "heads")
+        self.assertEqual(mode("1.3.0"), "heads")
+
     def test_inclusive_cutoff_per_case(self):
         baseline = {"q1/ms": 100, "q2/ms": 100, "kv/ops-per-sec": 100}
         candidate = {"q1/ms": 125, "q2/ms": 1, "kv/ops-per-sec": 80}

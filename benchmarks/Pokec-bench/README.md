@@ -52,6 +52,36 @@ done
 The object names `small` and `medium` correspond to Cozo's source code.
 They are called `tiny` and `small` in Cozo's [published performance writeup].
 
+## Datalevin rules
+
+Use the same prepared datasets to compare direct queries and rules for
+friends of friends and aggregation. The optional trailing numbers select
+PageRank update counts. Each count compares full history, the optimized
+rule evaluator and a client loop around `d/q`.
+
+```sh
+clojure -M:rules "$work/small" "$work/small-lmdb" 5 20
+clojure -M:rules "$work/medium" "$work/medium-lmdb" 5
+```
+
+The runner creates the store if needed and writes one EDN map per sample.
+Omit the update counts to run only the traversal and aggregation queries.
+
+## Oracle tests and release checks
+
+Run `clojure -M:test` here. Python 3 downloads and verifies the 10,000-user
+snapshot. To reuse a local copy, set `POKEC_SMALL_CYPHER` to the absolute
+path of `pokec_small_import.cypher`. The tests need no Cozo installation.
+They check the 196 direct reads, 28 rule calls and every vertex's score
+after five PageRank updates against answers computed from the input graph.
+
+From the repository root, run
+`python3 script/release-perf.py <previous-version> pokec`. The release
+guard compares median latency for each query shape and PageRank mode
+supported by both versions. A slowdown of 1.25× or more blocks release.
+Baselines through 1.2.12 support 24 comparisons. Aggregate rule heads
+add three more reads and rule-based PageRank once both versions support them.
+
 [cozo-source]: https://github.com/cozodb/cozo/blob/v0.7.6/cozo-core/benches/pokec.rs
 [snap]: https://snap.stanford.edu/data/soc-pokec.html
 [published performance writeup]: https://github.com/cozodb/cozo/wiki/Cozo-is-an-extremely-performant-graph-database-that-runs-everywhere/12bc6c9cac950d88fd0c8166f20d96c422ccd368

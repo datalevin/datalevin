@@ -7,7 +7,6 @@ description = "Datalevin server client: wire framing, negotiation, sessions, pre
 repository = "https://github.com/datalevin/datalevin"
 documentation = "https://github.com/datalevin/datalevin/blob/master/doc/format/wire.md"
 license.workspace = true
-publish = false
 
 [lib]
 name = "datalevin_client"
@@ -20,5 +19,5 @@ default = []
 sha2 = "0.10.9"
 
 [dependencies]
-datalevin-codec = { path = ".." }
+datalevin-codec = { path = "..", version = "0.1.0" }
 zstd = { version = "0.13", default-features = false, features = ["zdict_builder"] }

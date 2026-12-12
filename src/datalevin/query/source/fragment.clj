@@ -800,9 +800,10 @@
   "Run a prepared fragment on acquired sessions, the first of which serves
   its source. A reduction {:rf :init} receives each result row as it arrives
   when the rows are distinct result rows; the result is then the reduced
-  value, marked :streamed."
+  value, marked :streamed. An internal result feeds another result and
+  charges no result quota."
   [runtime compilation {:keys [shape groups batches grouped?]} sessions
-   execute? reduction]
+   execute? reduction internal?]
   (let [session (first sessions)]
     (ensure!
       (inl/implements-protocol? source/IRelationalFragmentSession
@@ -819,7 +820,7 @@
          (relational/finish!
            runtime query nil
            (grouped-rows! runtime shape session groups query)
-           false)})
+           false internal?)})
       :else
       (let [parsed  (get-in compilation [:compiled :parsed])
             ;; Streamed rows are owned copies charged to no result quota.
@@ -909,7 +910,8 @@
              (if bounded
                ((:rows bounded))
                collected)
-             (:aggregate? shape))})))))
+             (:aggregate? shape)
+             internal?)})))))
 
 (defn try!
   "Compile the native prefix through the shared compiler. Return nil before
@@ -926,7 +928,7 @@
           (try
             (run-prepared! runtime compilation ready
                            (session/acquire! runtime (:prepared compilation))
-                           execute? reduction)
+                           execute? reduction false)
             (catch Throwable e
               (vreset! primary e)
               (throw e))
@@ -1064,8 +1066,10 @@
                         (vswap! readies conj ready)))
                     shapes)
               (let [groups  (session/acquire! runtime (:prepared compilation))
+                    ;; Branch rows feed the merged result, the only one
+                    ;; charged as a result.
                     results (mapv #(:result (run-prepared! runtime %1 %2 groups
-                                                           execute? nil))
+                                                           execute? nil true))
                                   compilations @readies)]
                 (if-not execute?
                   {:result nil :fragment? true}

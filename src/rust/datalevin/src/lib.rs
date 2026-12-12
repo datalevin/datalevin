@@ -379,6 +379,30 @@ impl Database {
         }
     }
 
+    /// Server-side `explain`: `:args [db-name opts query inputs]`
+    /// with the db input replaced by `:remote-db-placeholder`.
+    /// The server answers with a JVM plan object, which is outside
+    /// the public data model: this currently fails with a named
+    /// `UnsupportedValue` refusal until a plan value shape lands.
+    pub fn explain(&self, query: &str, opts: &Value) -> Result<Value> {
+        #[cfg(feature = "client")]
+        {
+            let parsed = datalevin_codec::edn::read_string(query)
+                .map_err(|e| Error::new(ErrorKind::Protocol(e.to_string()), e.to_string()))?;
+            let inputs = NippyValue::Vector(vec![NippyValue::Keyword(Keyword::from(
+                "remote-db-placeholder",
+            ))]);
+            let args = NippyValue::Vector(vec![to_nippy(opts)?, to_nippy(&parsed)?, inputs]);
+            let req = client_request("explain", &self.name, Some(args));
+            self.conn.client()?.call(&req).map_err(Error::from)
+        }
+        #[cfg(not(feature = "client"))]
+        {
+            let _ = (query, opts);
+            Err(Error::unsupported_feature("client feature disabled"))
+        }
+    }
+
     /// Server-side pull of one entity.
     pub fn pull(&self, pattern: &Value, entity: i64) -> Result<Value> {
         #[cfg(feature = "client")]

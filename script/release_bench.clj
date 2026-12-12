@@ -90,6 +90,15 @@
                      (throw (ex-info "OpenRuleBench failed" {:case benchmark})))
                    [(str benchmark "/ms") (median samples-ms)])))))
 
+(defn pokec [scratch dataset mode]
+  (let [run     (requiring-resolve 'pokec-bench.release/samples)
+        heads?  (case mode "ordinary" false "heads" true)
+        store   (str (io/file scratch "db"))
+        samples (run dataset store heads?)]
+    (when-not (= (if heads? 28 24) (count samples))
+      (throw (ex-info "Incomplete Pokec coverage" {:keys (keys samples)})))
+    (into {} (for [[task times] samples] [task (median times)]))))
+
 (defn transaction-metrics [prefix rate operations]
   (into {(str prefix "/ops-per-sec") rate}
         (for [[op stats] operations]
@@ -220,6 +229,7 @@
           "job" (job db-dir)
           "ldbc" (ldbc scratch db-dir)
           "openrulebench" (openrules)
+          "pokec" (pokec scratch db-dir data-dir)
           "idoc" (idoc)
           "ycsb" (ycsb)
           "write" (writes scratch)

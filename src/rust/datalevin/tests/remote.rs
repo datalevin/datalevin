@@ -80,6 +80,16 @@ fn remote_facade_end_to_end() {
         assert!(text.contains("alice"), "{text}");
     }
 
+    // explain returns a JVM Plan object, outside the public model:
+    // refused by name (plan section 6), never silently dropped.
+    match db.explain("[:find ?n :where [_ :user/name ?n]]", &Value::Map(vec![])) {
+        Err(e) => {
+            let text = format!("{e:?}");
+            assert!(text.contains("Plan"), "{text}");
+        }
+        Ok(plan) => panic!("expected named Plan refusal, got {plan:?}"),
+    }
+
     let info = db.info().expect("db-info");
     assert!(matches!(info, Value::Map(_)), "{info:?}");
 

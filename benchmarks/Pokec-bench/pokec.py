@@ -6,11 +6,14 @@ import csv
 import hashlib
 from itertools import islice
 import json
+import os
 from pathlib import Path
 import random
 import re
 import statistics
+import tempfile
 import time
+from urllib.request import urlopen
 
 
 VERTEX = re.compile(
@@ -34,6 +37,10 @@ POINT = (
     "pattern_cycle", "pattern_long", "pattern_short",
 )
 LIMITED = {"pattern_long", "pattern_short"}
+SMALL_URL = ("https://s3.eu-west-1.amazonaws.com/deps.memgraph.io/"
+             "dataset/pokec/benchmark/pokec_small_import.cypher")
+SMALL_SHA256 = ("3e64bffd118c18a23342233f30fc710b"
+                "753f4ea173a2d166351a28b44976c308")
 
 
 def source_queries(source):
@@ -130,9 +137,25 @@ def check_spec(name, rows):
     return {"count": len(rows), "digest": digest(rows, name)}
 
 
-def prepare(args):
-    args.output.mkdir(parents=True, exist_ok=False)
-    users, friends, edges = parse_graph(args.input, args.output)
+def pagerank(users, friends, updates):
+    """Power iteration over the snapshot, independent of both engines."""
+    n = len(users)
+    scores = dict.fromkeys(users, 1.0 / n)
+    for _ in range(updates):
+        dangling = sum(scores[v] for v in users if not friends.get(v))
+        result = dict.fromkeys(users, (0.15 + 0.85 * dangling) / n)
+        for v, peers in friends.items():
+            if peers:
+                share = 0.85 * scores[v] / len(peers)
+                for w in peers:
+                    result[w] += share
+        scores = result
+    return sorted(scores.items())
+
+
+def prepare_data(source, output, seed_count, cozo_source=None):
+    output.mkdir(parents=True, exist_ok=False)
+    users, friends, edges = parse_graph(source, output)
     age_counts = Counter(age for _, _, age in users.values())
     aggregates = {
         "aggregation_group": list(age_counts.items()),
@@ -143,7 +166,7 @@ def prepare(args):
     }
     cases = [{"name": name, **check_spec(name, rows)}
              for name, rows in aggregates.items()]
-    seeds = random.Random(396).sample(sorted(users), args.seeds)
+    seeds = random.Random(396).sample(sorted(users), seed_count)
     for uid in seeds:
         for name, rows in expected_reads(users, friends, uid).items():
             cases.append({"name": name, "id": uid, **check_spec(name, rows)})
@@ -153,9 +176,32 @@ def prepare(args):
         random.Random(seed).shuffle(indices)
         order.append(indices)
     manifest = {"vertices": len(users), "edges": edges, "cases": cases,
-                "order": order, "queries": source_queries(args.source)}
-    (args.output / "cases.json").write_text(json.dumps(manifest))
+                "order": order}
+    if cozo_source:
+        manifest["queries"] = source_queries(cozo_source)
+    else:
+        manifest["pagerank"] = pagerank(users, friends, 5)
+    (output / "cases.json").write_text(json.dumps(manifest))
     print(f"Prepared {len(users)} vertices, {edges} edges, {len(cases)} cases.")
+
+
+def fixture(args):
+    """Prepare the same 10k graph for oracle tests and both release JVMs."""
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.environ.get("POKEC_SMALL_CYPHER")
+        if path:
+            source = Path(path)
+        else:
+            source = Path(tmp) / "pokec_small_import.cypher"
+            with urlopen(SMALL_URL, timeout=120) as response:
+                source.write_bytes(response.read())
+        if hashlib.sha256(source.read_bytes()).hexdigest() != SMALL_SHA256:
+            raise ValueError("Unexpected Pokec small snapshot checksum")
+        prepare_data(source, args.output, 12)
+
+
+def prepare(args):
+    prepare_data(args.input, args.output, args.seeds, args.source)
 
 
 def import_tsv(db, dataset):
@@ -264,6 +310,8 @@ def main():
     prep.add_argument("source", type=Path, help="Upstream pokec.rs at v0.7.6")
     prep.add_argument("output", type=Path)
     prep.add_argument("--seeds", type=int, default=12)
+    test = sub.add_parser("fixture")
+    test.add_argument("output", type=Path)
     run = sub.add_parser("cozo")
     run.add_argument("dataset", type=Path)
     run.add_argument("store", type=Path)
@@ -271,7 +319,9 @@ def main():
     report.add_argument("cozo", type=Path)
     report.add_argument("datalevin", type=Path)
     args = parser.parse_args()
-    return {"prepare": prepare, "cozo": cozo, "compare": compare}[args.command](args)
+    commands = {"prepare": prepare, "fixture": fixture, "cozo": cozo,
+                "compare": compare}
+    return commands[args.command](args)
 
 
 if __name__ == "__main__":

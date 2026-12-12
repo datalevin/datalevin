@@ -22,6 +22,11 @@ pub struct WireOpts {
     pub compression_threshold: usize,
     pub compression_level: i32,
     pub max_message_size: usize,
+    /// Advertise storage-read replies (`read-encode` `::stored-data`
+    /// custom-type frames). Off until the Rust Nippy decoder knows
+    /// that custom type; the server then answers with ordinary
+    /// logical values on the same operations.
+    pub storage_read: bool,
 }
 
 impl Default for WireOpts {
@@ -31,6 +36,7 @@ impl Default for WireOpts {
             compression_threshold: DEFAULT_COMPRESSION_THRESHOLD,
             compression_level: DEFAULT_COMPRESSION_LEVEL,
             max_message_size: DEFAULT_MAX_MESSAGE_SIZE,
+            storage_read: false,
         }
     }
 }
@@ -82,7 +88,7 @@ pub fn local_capabilities(opts: &WireOpts) -> datalevin_codec::nippy::Value {
             },
         ),
         (kw("compression-settings?"), N::Bool(true)),
-        (kw("storage-read?"), N::Bool(true)),
+        (kw("storage-read?"), N::Bool(opts.storage_read)),
         (kw("prepared-read?"), N::Bool(true)),
         (kw("prepared-update?"), N::Bool(true)),
         (kw("prepared-write?"), N::Bool(true)),
@@ -195,7 +201,7 @@ pub fn read_frame<R: Read>(reader: &mut R, opts: &WireOpts) -> Result<Option<Fra
     let fmt = prefix[0];
     let format = fmt & FORMAT_MASK;
     let total = u32::from_be_bytes(prefix[1..].try_into().unwrap()) as usize;
-    check_frame_size(total, &opts)?;
+    check_frame_size(total, opts)?;
     if fmt & FLAG_ZSTD != 0 && !opts.compression {
         return Err(Error::new(
             ErrorKind::UnsupportedFeature {
@@ -219,9 +225,7 @@ pub fn read_frame<R: Read>(reader: &mut R, opts: &WireOpts) -> Result<Option<Fra
         });
     }
     let payload_len = total - HEADER_SIZE;
-    let mut bytes = Vec::with_capacity(payload_len);
-    // SAFETY: read_exact fills every byte before we read them.
-    unsafe { bytes.set_len(payload_len) };
+    let mut bytes = vec![0u8; payload_len];
     reader.read_exact(&mut bytes)?;
     let raw = if fmt & FLAG_ZSTD != 0 {
         decompress_zstd(&bytes, opts)?

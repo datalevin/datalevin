@@ -15,7 +15,7 @@
 ### Improved
 - [Planner] costed choice between scan or lookup of index.
 - [Federation] reduce wasted work in core and adapters.
-- [Bench] add LDBC-SNB-BI benchmark.
+- [Bench] add LDBC-SNB-BI and Pokec benchmarks.
 
 ## 1.2.12 (2026-12-09)
 
