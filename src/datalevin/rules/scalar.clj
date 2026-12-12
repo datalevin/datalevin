@@ -11,18 +11,22 @@
   "Lower deterministic integer recurrences to a typed loop. Each branch
    consumes one row and must read the next entity before producing a row."
   (:require
+   [datalevin.constants :as c]
+   [datalevin.custom-data :as custom]
    [datalevin.db :as db]
+   [datalevin.interface :as i]
    [datalevin.query.shape :as shape]
    [datalevin.query-util :as qu]
    [datalevin.relation :as r]
    [datalevin.rules.clause :as clause]
    [datalevin.rules.relation :as rel]
+   [datalevin.storage :as storage]
    [datalevin.timeout :as timeout]
    [datalevin.util :as u])
   (:import
    [datalevin.db DB]
    [datalevin.storage Store]
-   [java.util BitSet List]
+   [java.util Arrays BitSet List]
    [java.util.function BiPredicate]
    [org.eclipse.collections.impl.list.mutable FastList]))
 
@@ -166,6 +170,10 @@
 
 (def ^:dynamic *fuse?* true)
 (def ^:dynamic *bulk-read?* true)
+(def ^:dynamic *batch-read?* true)
+(def ^:dynamic *batch-observer*
+  "Optional callback receiving the first entity ID and probe count."
+  nil)
 (def ^:dynamic *project-input?* true)
 
 (defn- fuse-step
@@ -250,13 +258,82 @@
   (try (.test run lookup emit)
        (catch ArithmeticException _ false)))
 
+(def ^:private ^:const batch-size 512)
+(def ^:private ^:const point-prefix 64)
+
+(defn- batch-source
+  [^DB source {:keys [attrs second]}]
+  (when (and *bulk-read?*
+             *batch-read?*
+             (= 1 (count attrs))
+             (> (.-max-eid source) projection-limit)
+             (every? (fn [[_ lag]] (<= (long lag) batch-size))
+                     (vals (:reads second)))
+             (not (.isVirtual (Thread/currentThread)))
+             (not (db/pending-tx-cache? source))
+             (contains? #{nil :db.type/long :db.type/ref}
+                        (get-in (db/-schema source)
+                                [(first attrs) :db/valueType])))
+    (db/standalone-local-kv source)))
+
+(defn- batch-reader
+  "Grow from 64 probes to a full batch as the contiguous prefix grows.
+   Keep the newest ID at the end of the buffer and retain enough previous
+   slots for every admitted lag. Missing values must stay nil."
+  [source attr schema]
+  (let [attrs    [[attr {:skip? false :cache-eids? false}]]
+        prepared (storage/prepare-eav-scan-v-list schema attrs)
+        values   (object-array (* 2 batch-size))
+        high     (long-array [point-prefix])
+        ids      (FastList. (int batch-size))]
+    (fn [^long _ ^long id]
+      (let [end (aget high 0)]
+        (when (> id end)
+          (timeout/assert-time-left)
+          (let [size (min batch-size end)
+                base (- (alength values) size)]
+            (System/arraycopy values size values 0 base)
+            (Arrays/fill values (int base) (alength values) nil)
+            (.clear ids)
+            (dotimes [i size]
+              (let [key (object-array 1)]
+                (aset key 0 (Long/valueOf (+ id i)))
+                (.add ids key)))
+            (when *batch-observer* (*batch-observer* id size))
+            (let [^List rows (db/-eav-scan-v-list source ids 0 attrs prepared)]
+              (dotimes [i (.size rows)]
+                (let [^objects row (.get rows i)
+                      offset       (- (long (aget row 0)) id)]
+                  (aset values (+ base offset) (aget row 1)))))
+            (aset-long high 0 (+ end size))))
+        (aget values (- (dec (alength values)) (- (aget high 0) id)))))))
+
+(defn- run-batches
+  "Pin one read snapshot for the schema and every batch of this loop."
+  [run source lmdb attr emit]
+  (let [rtx (i/get-rtx lmdb)]
+    (try
+      (let [schema (db/-schema source)
+            spec   (custom/metadata-value-at lmdb rtx c/schema attr :attr)]
+        (when (and (:db/aid spec)
+                   (= spec (schema attr))
+                   (single-valued? schema attr))
+          (binding [storage/*parallel-list-scan?* false]
+            (let [batch (delay (batch-reader source attr schema))
+                  store (:store source)
+                  read  (fn [^long slot ^long id]
+                          (if (<= id point-prefix)
+                            (i/ea-first-v store id attr)
+                            (@batch slot id)))]
+              (completed? run read emit)))))
+      (finally (i/return-rtx lmdb rtx)))))
+
 (defn execute
   "Run a compiled plan on this source. On a type miss or overflow, let the
    general evaluator decide the result, including any arithmetic error."
-  [^BiPredicate run {:keys [attrs outputs]} source args]
+  [^BiPredicate run {:keys [attrs outputs] :as plan} source args]
   (timeout/assert-time-left)
   (let [rows   (FastList.)
-        lookup (reader source attrs)
         fused? (= 3 (count outputs))
         emit   (if fused?
                  (fn [^long i ^long s ^long t]
@@ -265,7 +342,9 @@
                  (fn [^long i ^long s]
                    (timeout/assert-time-left)
                    (.add rows (object-array [i s]))))]
-    (when (completed? run lookup emit)
+    (when (if-let [lmdb (batch-source source plan)]
+            (run-batches run source lmdb (first attrs) emit)
+            (completed? run (reader source attrs) emit))
       (let [result (r/relation! (zipmap outputs [0 1 2]) rows)]
         (if fused?
           (r/with-unique-key result [(first outputs)])

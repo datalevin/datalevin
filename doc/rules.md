@@ -313,8 +313,12 @@ For example, a moving sum and a moving sum of squares can share both the
 incoming and outgoing values. The compiler checks that each branch has
 the same guard and reads the same attributes at the same offsets. If
 the two rules could stop at different positions, they run separately.
-For a dense sequence over one attribute, the loop can read the attribute
-in bulk. Otherwise it can use point reads.
+For a short dense sequence over one attribute, the loop can read the
+attribute in bulk. In larger stores it can instead probe the first 64
+positions individually, then fetch up to 512 positions at a time from
+the EAV index. All batches use one read snapshot. A missing position
+still ends the sequence, even if later values were fetched in the same
+batch. Longer lookbacks and pending changes use point reads.
 
 If the query also scans that attribute, the loop can reuse the scan
 and emit the input value alongside both results. A filter on the output

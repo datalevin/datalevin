@@ -1,6 +1,7 @@
 (ns datalevin.rules.scalar-test
   (:require
    [clojure.test :refer [deftest is testing]]
+   [clojure.walk :as walk]
    [datalevin.core :as d]
    [datalevin.query :as q]
    [datalevin.query.execute :as execute]
@@ -287,6 +288,71 @@
         (d/transact! conn [[:db/retract 65 :amount 65]])
         (is (= (set (filter #(< (first %) 65) expected))
                (d/q pair-query @conn program)))))))
+
+(deftest bounded-recursive-reads
+  (with-open [conn (d/create-conn nil {} {:background-sampling? false})]
+    (d/transact! conn (conj (mapv (fn [i] {:db/id i :amount i})
+                                  (range 1 1030))
+                            {:db/id 4294967297 :amount -1}))
+    (let [batches (atom [])
+          rolling (fn [width]
+                    (walk/postwalk-replace {2 width} (into sums window)))
+          run     (fn [db width] (d/q pair-query db (rolling width)))
+          points  (fn [width]
+                    (binding [scalar/*batch-read?* false]
+                      (run @conn width)))]
+      (binding [q/*cache?* false
+                scalar/*batch-observer* #(swap! batches conj [%1 %2])]
+        (testing "both orders of incoming and lagged reads cross boundaries"
+          (doseq [width [2 512]
+                  form  [pair-query
+                         '[:find ?i ?s ?sq :in $ %
+                           :where (fold ?i ?sq) (sum ?i ?s)]]]
+            (reset! batches [])
+            (is (= (points width) (d/q form @conn (rolling width))))
+            (is (= [[65 64] [129 128] [257 256] [513 512] [1025 512]]
+                   @batches))))
+        (testing "larger lags and simulated changes use point reads"
+          (reset! batches [])
+          (is (= (points 513) (run @conn 513)))
+          (let [tx      [[:db/retract 129 :amount 129]]
+                pending (:db-after (d/with @conn tx nil true))]
+            (is (= 129 (count (run pending 2)))))
+          (is (empty? @batches)))
+        (testing "gaps stop the prefix even after slots are reused"
+          (doseq [gap [1025 1024 514 513 65 33 1]]
+            (d/transact! conn [[:db/retract gap :amount gap]])
+            (reset! batches [])
+            (let [actual (run @conn 2)]
+              (is (= gap (count actual)))
+              (is (= (points 2) actual))
+              (is (every? #(<= (first %) gap) @batches)))))))))
+
+(deftest batch-read-snapshot
+  (with-open [conn (d/create-conn nil {} {:background-sampling? false})]
+    (d/transact! conn (conj (mapv (fn [i] {:db/id i :amount 1})
+                                  (range 1 257))
+                            {:db/id 20000 :amount 0}))
+    (let [change (fn [start _]
+                   (when (= start 65)
+                     ;; Commit a change to an ID in a later batch.
+                     @(future (d/transact! conn [[:db/add 200 :amount 2]]))))]
+      (binding [scalar/*batch-observer* change]
+        (is (contains? (compiled @conn prefix) [256 261])))
+      (is (contains? (compiled @conn prefix) [256 262])))))
+
+(deftest batch-type-and-overflow-fallback
+  (with-open [conn (d/create-conn nil {} {:background-sampling? false})]
+    (d/transact! conn (conj (mapv (fn [i] {:db/id i :amount 1})
+                                  (range 1 135))
+                            {:db/id 20000 :amount 0}))
+    (binding [q/*cache?* false]
+      (d/transact! conn [[:db/add 130 :amount 1.5]])
+      (is (nil? (compiled @conn prefix)))
+      (is (contains? (d/q query @conn prefix) [134 139.5]))
+      (d/transact! conn [[:db/add 130 :amount Long/MAX_VALUE]])
+      (is (nil? (compiled @conn prefix)))
+      (is (thrown? ArithmeticException (d/q query @conn prefix))))))
 
 (deftest pair-retries-without-partial-results
   (with-open [conn (d/create-conn nil {} {:background-sampling? false})]
