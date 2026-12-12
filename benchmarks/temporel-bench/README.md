@@ -1,9 +1,33 @@
 # Temporel benchmark
 
 Datalevin, DuckDB and compiled Soufflé run on the same seeded inputs.
-The four workloads adapt sections 6.2–6.5
-of [Optimizing Nested Recursive Queries](https://doi.org/10.1145/3639271)
+The workloads come from sections 6.2–6.5 of
+[Optimizing Nested Recursive Queries](https://doi.org/10.1145/3639271)
 ([paper](https://par.nsf.gov/servlets/purl/10518784)).
+
+## Results
+
+Median milliseconds on an Apple M3 Pro with JDK 21, DuckDB 2.0.1 and
+Soufflé 2.5. Numbers in parentheses are window widths.
+
+| Workload | Inputs | Datalevin | Soufflé | DuckDB recursive | DuckDB alternative |
+|---|---:|---:|---:|---:|---:|
+| WIN-SUM (30) | 512 | 2.28 | 0.111 | 4.14 | 0.313 |
+| WIN-ZSCORE (10) | 512 | 4.22 | 0.276 | 7.90 | 0.457 |
+| WIN-ZSCORE (30) | 512 | 3.01 | 0.255 | 7.77 | 0.469 |
+| Hadamard | 512 | 3.40 | 0.472 | 0.392 | 0.440 |
+| K-means | 512 | 13.91 | — | 5.85 | 5.79 |
+| WIN-SUM (30) | 2,048 | 2.03 | 0.349 | 12.88 | 0.341 |
+| WIN-ZSCORE (10) | 2,048 | 4.40 | 0.992 | 26.48 | 0.707 |
+| WIN-ZSCORE (30) | 2,048 | 4.36 | 0.892 | 26.38 | 0.881 |
+| Hadamard | 2,048 | 8.94 | 2.00 | 0.525 | 0.723 |
+| K-means | 2,048 | 43.39 | — | 8.13 | 8.04 |
+
+DuckDB recursive uses ordinary recursive CTEs. The alternative uses SQL
+window functions for WIN-SUM and WIN-ZSCORE, and `USING KEY` to replace
+the previous vector element or centroid in Hadamard and K-means.
+Soufflé requires stable inputs for aggregation, so the recursive
+K-means update has no direct equivalent.
 
 ## Running the benchmark
 
@@ -31,15 +55,20 @@ The DuckDB command works without a Soufflé installation.
 
 ## Timing
 
-Each query gets one warmup and three timed calls. The EDN output includes
-all samples and the median in milliseconds. Seed 396 generates the input.
-The timer includes execution and materializing all output rows. Loading,
-SQL preparation, Soufflé compilation and correctness checks are excluded.
+Each query gets three timed calls with a 30-second limit per call.
+Window queries get one warmup. Hadamard and K-means get up to 128 and 32
+warmups respectively, stopping after a call takes total warmup time past
+two seconds. The EDN output includes the warmup count, timed samples and
+median in milliseconds. Seed 396 generates the input.
+
+The timer includes execution, Datalevin's JVM loop compilation and
+materializing all output rows. Loading, SQL preparation, Soufflé
+compilation and correctness checks are excluded.
 
 Datalevin runs embedded with result caching off. DuckDB uses one thread
-and returns rows through JDBC. Each Soufflé call uses a fresh single-threaded
-executable. Its timer includes copying the result into a C++ vector and
-excludes process startup and serialization.
+and returns rows through JDBC. Each Soufflé call runs the compiled program
+in a fresh process on one thread. Its timer includes copying the result
+into a C++ vector and excludes process startup and serialization.
 
 ## Workloads
 

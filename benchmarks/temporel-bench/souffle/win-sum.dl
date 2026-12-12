@@ -1,0 +1,12 @@
+.decl sample(i:number, v:number)
+.input sample
+
+.decl sums(i:number, s:number)
+sums(0, 0).
+sums(i+1, s+v) :- sums(i, s), i < WIDTH, sample(i+1, v).
+sums(i+1, s+v-old) :-
+    sums(i, s), i >= WIDTH, sample(i+1, v), sample(i+1-WIDTH, old).
+
+.decl result(i:number, s:number)
+.output result
+result(i, s) :- sums(i, s), i >= WIDTH.

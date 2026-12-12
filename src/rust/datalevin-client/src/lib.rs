@@ -57,29 +57,35 @@ pub struct Client {
 }
 
 impl Client {
-    /// Connect: authenticate once on a temporary connection (when
-    /// credentials are present) and create the pool around the shared
-    /// server client-id, mirroring the JVM client. Pooled connections
-    /// are opened lazily and register with that id.
+    /// Connect: authenticate once on a temporary connection and
+    /// create the pool around the shared server client-id,
+    /// mirroring the JVM client. Authentication always happens
+    /// (nil credentials are sent as nil and rejected fast by the
+    /// server, exactly like the JVM). Pooled connections are opened
+    /// lazily and register with that id; on `:reconnect` the pool
+    /// re-authenticates coordinately and replaces its connections.
     pub fn connect(config: ClientConfig) -> Result<Self> {
         config.wire.validate()?;
-        let client_id = match (&config.username, &config.password) {
-            (Some(user), Some(pass)) => Some(Connection::authenticate(
-                &config.addr,
-                user,
-                pass,
-                config.timeout,
-            )?),
-            _ => None,
-        };
+        let client_id = Connection::authenticate(
+            &config.addr,
+            config.username.as_deref(),
+            config.password.as_deref(),
+            Instant::now() + config.timeout,
+        )?;
         let pool = Arc::new(Pool::new(
             config.addr.clone(),
-            client_id,
+            config.username.clone(),
+            config.password.clone(),
+            Some(client_id),
             config.wire,
-            config.timeout,
             config.pool_size,
         ));
         Ok(Self { pool, config })
+    }
+
+    /// Current pool session client-id (changes after renewal).
+    pub fn client_id(&self) -> Option<datalevin_codec::nippy::Value> {
+        self.pool.client_id()
     }
 
     /// The pool this client owns.

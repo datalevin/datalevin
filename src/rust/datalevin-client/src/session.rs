@@ -14,123 +14,288 @@ use crate::error::{Error, ErrorKind, Result};
 use crate::frame::WireOpts;
 use crate::message::{Request, Response};
 use datalevin_codec::nippy::Value as N;
+use datalevin_codec::value::Keyword;
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+/// All mutable pool state under ONE mutex (idle queue, live count,
+/// waiter count, closed flag, session generation/client-id), so
+/// checkout/release/renewal observe a single consistent snapshot
+/// and wakeups cannot be lost between separate locks. The condvar
+/// guards on this same mutex. `renewal_lock` is a separate
+/// coordination lock serializing the single-flight re-authentication
+/// (it guards no state). Network I/O never runs while the state
+/// lock is held: slots are reserved under the lock, opened outside
+/// it, and re-validated under it.
+struct PoolState {
+    idle: VecDeque<Arc<Connection>>,
+    live: usize,
+    waiters: usize,
+    closed: bool,
+    client_id: Option<N>,
+    generation: u64,
+}
+
 pub struct Pool {
     addr: String,
-    client_id: Option<N>,
+    username: Option<String>,
+    password: Option<String>,
     opts: WireOpts,
-    timeout: Duration,
-    idle: Mutex<VecDeque<Arc<Connection>>>,
-    waiters: Mutex<usize>,
-    condvar: Condvar,
-    closed: Mutex<bool>,
     max_size: usize,
-    live: Mutex<usize>,
+    state: Mutex<PoolState>,
+    condvar: Condvar,
+    renewal_lock: Mutex<()>,
 }
 
 impl Pool {
     pub fn new(
         addr: impl Into<String>,
+        username: Option<String>,
+        password: Option<String>,
         client_id: Option<N>,
         opts: WireOpts,
-        timeout: Duration,
         max_size: usize,
     ) -> Self {
         Self {
             addr: addr.into(),
-            client_id,
+            username,
+            password,
             opts,
-            timeout,
-            idle: Mutex::new(VecDeque::new()),
-            waiters: Mutex::new(0),
-            condvar: Condvar::new(),
-            closed: Mutex::new(false),
             max_size: max_size.max(1),
-            live: Mutex::new(0),
+            state: Mutex::new(PoolState {
+                idle: VecDeque::new(),
+                live: 0,
+                waiters: 0,
+                closed: false,
+                client_id,
+                generation: 0,
+            }),
+            condvar: Condvar::new(),
+            renewal_lock: Mutex::new(()),
         }
     }
 
-    fn is_closed(&self) -> bool {
-        *self.closed.lock().expect("pool lock")
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, PoolState> {
+        self.state.lock().expect("pool state lock")
     }
 
-    fn open_one(&self) -> Result<Arc<Connection>> {
-        // Callers account live++ before calling; do not recount here.
-        let conn = Connection::open(&self.addr, self.opts, self.client_id.clone(), self.timeout)?;
+    fn session_snapshot(&self) -> (Option<N>, u64) {
+        let s = self.lock_state();
+        (s.client_id.clone(), s.generation)
+    }
+
+    /// Current pool session client-id (changes on renewal).
+    pub fn client_id(&self) -> Option<N> {
+        self.lock_state().client_id.clone()
+    }
+
+    /// Current session generation (increments on every renewal).
+    pub fn generation(&self) -> u64 {
+        self.lock_state().generation
+    }
+
+    fn discard_locked(state: &mut PoolState, conn: &Connection) {
+        conn.close();
+        state.live = state.live.saturating_sub(1);
+    }
+
+    /// Coordinated single-flight session renewal, mirroring
+    /// `client.session/renew!`: the first caller to observe the
+    /// expired generation re-authenticates on a temporary
+    /// connection, publishes the new client-id under a bumped
+    /// generation, and retires every idle connection of the old
+    /// session; concurrent callers wait and then reuse the new
+    /// session. Borrowed old-generation connections are discarded
+    /// on release. Returns the current generation.
+    pub fn renew_session(&self, observed_generation: u64, deadline: Instant) -> Result<u64> {
+        {
+            let s = self.lock_state();
+            if s.generation != observed_generation {
+                return Ok(s.generation);
+            }
+            if s.closed {
+                return Err(Error::new(ErrorKind::Closed, "This client is closed"));
+            }
+        }
+        let _guard = self
+            .renewal_lock
+            .lock()
+            .map_err(|_| Error::transport("renewal lock poisoned"))?;
+        {
+            let s = self.lock_state();
+            if s.generation != observed_generation {
+                return Ok(s.generation);
+            }
+            if s.closed {
+                return Err(Error::new(ErrorKind::Closed, "This client is closed"));
+            }
+        }
+        if Instant::now() >= deadline {
+            return Err(Error::new(
+                ErrorKind::Timeout { phase: "renewal" },
+                "Timeout in renewing session",
+            ));
+        }
+        let new_id = Connection::authenticate(
+            &self.addr,
+            self.username.as_deref(),
+            self.password.as_deref(),
+            deadline,
+        )?;
+        let (generation, drained) = {
+            let mut s = self.lock_state();
+            s.client_id = Some(new_id);
+            s.generation += 1;
+            let generation = s.generation;
+            let drained: Vec<Arc<Connection>> = s.idle.drain(..).collect();
+            s.live = s.live.saturating_sub(drained.len());
+            // Publish before closing sockets so waiters observe the
+            // new generation under the same lock acquisition.
+            self.condvar.notify_all();
+            (generation, drained)
+        };
+        for conn in &drained {
+            conn.close();
+        }
+        Ok(generation)
+    }
+
+    fn open_one(&self, deadline: Instant) -> Result<Arc<Connection>> {
+        let (client_id, generation) = self.session_snapshot();
+        let conn = Connection::open(&self.addr, self.opts, client_id, deadline)?;
+        conn.set_generation(generation);
         Ok(Arc::new(conn))
     }
 
-    /// Borrow a connection: prefer idle, else open under the cap, else
-    /// wait up to `timeout`.
+    /// Borrow a connection: prefer idle, else open under the cap,
+    /// else wait — all bounded by `deadline`. A connection is never
+    /// returned at or after the deadline: idle candidates are
+    /// re-validated against it, freshly opened connections are
+    /// re-checked after connect+registration, and waiters re-check
+    /// on every wakeup.
     pub fn checkout(&self, deadline: Instant) -> Result<Arc<Connection>> {
         loop {
-            if self.is_closed() {
-                return Err(Error::new(ErrorKind::Closed, "This client is closed"));
+            enum Action {
+                Open,
+                Fail(Error),
             }
-            if let Some(conn) = self.idle.lock().expect("pool lock").pop_front() {
-                if !conn.is_closed() {
-                    return Ok(conn);
-                }
-                *self.live.lock().expect("pool lock") -= 1;
-                continue;
-            }
-            {
-                let mut live = self.live.lock().expect("pool lock");
-                if *live < self.max_size {
-                    *live += 1;
-                    drop(live);
-                    match self.open_one() {
-                        Ok(conn) => return Ok(conn),
-                        Err(e) => {
-                            *self.live.lock().expect("pool lock") -= 1;
-                            return Err(e);
-                        }
+            let action = {
+                let mut st = self.lock_state();
+                if st.closed {
+                    Action::Fail(Error::new(ErrorKind::Closed, "This client is closed"))
+                } else if Instant::now() >= deadline {
+                    Action::Fail(Error::new(
+                        ErrorKind::Timeout { phase: "checkout" },
+                        "Timeout in obtaining a connection",
+                    ))
+                } else if let Some(conn) = st.idle.pop_front() {
+                    if !conn.is_closed() && conn.generation() == st.generation {
+                        return Ok(conn);
+                    }
+                    Self::discard_locked(&mut st, &conn);
+                    continue;
+                } else if st.live < self.max_size {
+                    st.live += 1;
+                    Action::Open
+                } else {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        Action::Fail(Error::new(
+                            ErrorKind::Timeout { phase: "checkout" },
+                            "Timeout in obtaining a connection",
+                        ))
+                    } else {
+                        // Wait on the SAME lock acquisition: releasing
+                        // and re-acquiring before waiting would lose
+                        // wakeups signaled in between.
+                        st.waiters += 1;
+                        let (mut guard, _) = self
+                            .condvar
+                            .wait_timeout(st, remaining)
+                            .expect("pool state lock");
+                        guard.waiters = guard.waiters.saturating_sub(1);
+                        drop(guard);
+                        continue;
                     }
                 }
+            };
+            match action {
+                Action::Fail(e) => return Err(e),
+                Action::Open => match self.open_one(deadline) {
+                    Ok(conn) => {
+                        let outcome = {
+                            let mut st = self.lock_state();
+                            if st.closed {
+                                Self::discard_locked(&mut st, &conn);
+                                CheckoutOutcome::Fail(Error::new(
+                                    ErrorKind::Closed,
+                                    "This client is closed",
+                                ))
+                            } else if Instant::now() >= deadline {
+                                Self::discard_locked(&mut st, &conn);
+                                CheckoutOutcome::Fail(Error::new(
+                                    ErrorKind::Timeout { phase: "checkout" },
+                                    "Timeout in obtaining a connection",
+                                ))
+                            } else if conn.generation() != st.generation {
+                                // Renewed while opening: registered
+                                // with the expired session.
+                                Self::discard_locked(&mut st, &conn);
+                                CheckoutOutcome::Retry
+                            } else {
+                                CheckoutOutcome::Hand(conn.clone())
+                            }
+                        };
+                        self.condvar.notify_one();
+                        match outcome {
+                            CheckoutOutcome::Hand(c) => return Ok(c),
+                            CheckoutOutcome::Retry => continue,
+                            CheckoutOutcome::Fail(e) => return Err(e),
+                        }
+                    }
+                    Err(e) => {
+                        {
+                            let mut st = self.lock_state();
+                            st.live = st.live.saturating_sub(1);
+                        }
+                        self.condvar.notify_one();
+                        return Err(e);
+                    }
+                },
             }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err(Error::new(
-                    ErrorKind::Timeout { phase: "checkout" },
-                    "Timeout in obtaining a connection",
-                ));
-            }
-            let mut waiters = self.waiters.lock().expect("pool lock");
-            *waiters += 1;
-            let (guard, _timeout) = self
-                .condvar
-                .wait_timeout(waiters, remaining)
-                .expect("pool lock");
-            let mut waiters = guard;
-            *waiters -= 1;
         }
     }
 
     pub fn release(&self, conn: Arc<Connection>) {
-        if conn.is_closed() || self.is_closed() {
-            conn.close();
-            if let Ok(mut live) = self.live.lock() {
-                *live = live.saturating_sub(1);
+        let discard = {
+            let mut st = self.lock_state();
+            if conn.is_closed() || st.closed || conn.generation() != st.generation {
+                st.live = st.live.saturating_sub(1);
+                true
+            } else {
+                st.idle.push_back(conn.clone());
+                false
             }
-        } else if let Ok(mut idle) = self.idle.lock() {
-            idle.push_back(conn);
+        };
+        if discard {
+            conn.close();
         }
         self.condvar.notify_one();
     }
 
     pub fn close(&self) {
-        let mut closed = self.closed.lock().expect("pool lock");
-        if *closed {
-            return;
-        }
-        *closed = true;
-        drop(closed);
+        let drained: Vec<Arc<Connection>> = {
+            let mut st = self.lock_state();
+            if st.closed {
+                return;
+            }
+            st.closed = true;
+            let drained: Vec<Arc<Connection>> = st.idle.drain(..).collect();
+            st.live = st.live.saturating_sub(drained.len());
+            drained
+        };
         self.condvar.notify_all();
-        let drained: Vec<Arc<Connection>> =
-            self.idle.lock().expect("pool lock").drain(..).collect();
         for conn in drained {
             conn.close();
         }
@@ -142,62 +307,134 @@ impl Pool {
     /// index/engine commands otherwise. No schema is sent on reopen;
     /// the server opens the existing store.
     pub fn open_database(&self, db_name: &str, db_type: &str, deadline: Instant) -> Result<()> {
-        let conn = self.checkout(deadline)?;
-        let result = (|| {
-            let req = match db_type {
-                "kv" => Request::new("open-kv").with("db-name", N::Text(db_name.to_string())),
-                "index" => Request::new("new-vector-index").with(
-                    "args",
-                    N::Vector(vec![N::Text(db_name.to_string()), N::Null]),
+        let req = match db_type {
+            "kv" => Request::new("open-kv").with("db-name", N::Text(db_name.to_string())),
+            "index" => Request::new("new-vector-index").with(
+                "args",
+                N::Vector(vec![N::Text(db_name.to_string()), N::Null]),
+            ),
+            "engine" => Request::new("new-search-engine").with(
+                "args",
+                N::Vector(vec![N::Text(db_name.to_string()), N::Null]),
+            ),
+            _ => Request::new("open")
+                .with("db-name", N::Text(db_name.to_string()))
+                .with(
+                    "opts",
+                    N::Map(vec![(
+                        N::Keyword("db-name".into()),
+                        N::Text(db_name.to_string()),
+                    )]),
                 ),
-                "engine" => Request::new("new-search-engine").with(
-                    "args",
-                    N::Vector(vec![N::Text(db_name.to_string()), N::Null]),
-                ),
-                _ => Request::new("open")
-                    .with("db-name", N::Text(db_name.to_string()))
-                    .with(
-                        "opts",
-                        N::Map(vec![(
-                            N::Keyword("db-name".into()),
-                            N::Text(db_name.to_string()),
-                        )]),
-                    ),
-            };
-            match conn.exchange(&req)? {
-                Response::Complete(_) => Ok(()),
-                Response::Error(e) => Err(Error::new(
-                    ErrorKind::Protocol(e.message.clone()),
-                    format!("Unable to open database: {db_name} {}", e.message),
-                )),
-                Response::Reopen { .. } | Response::Reconnect => Err(Error::new(
-                    ErrorKind::Protocol("open-database reopen/reconnect loop".into()),
-                    format!("Unable to open database: {db_name}"),
-                )),
-                other => Err(Error::new(
-                    ErrorKind::Protocol(format!("unexpected open response {other:?}")),
-                    format!("Unable to open database: {db_name}"),
-                )),
+        };
+        loop {
+            if Instant::now() >= deadline {
+                return Err(Error::new(
+                    ErrorKind::Timeout {
+                        phase: "open-database",
+                    },
+                    "Timeout in opening database",
+                ));
             }
-        })();
-        self.release(conn);
-        result
+            let conn = self.checkout(deadline)?;
+            let observed = conn.generation();
+            match conn.exchange(&req, deadline) {
+                Ok(Response::Complete(_)) => {
+                    self.release(conn);
+                    return Ok(());
+                }
+                Ok(Response::Reconnect) => {
+                    conn.close();
+                    self.release(conn);
+                    self.renew_session(observed, deadline)?;
+                    continue;
+                }
+                Ok(Response::Error(e)) => {
+                    self.release(conn);
+                    return Err(Error::new(
+                        ErrorKind::Protocol(e.message.clone()),
+                        format!("Unable to open database: {db_name} {}", e.message),
+                    ));
+                }
+                Ok(Response::Reopen { .. }) => {
+                    self.release(conn);
+                    return Err(Error::new(
+                        ErrorKind::Protocol("open-database reopen loop".into()),
+                        format!("Unable to open database: {db_name}"),
+                    ));
+                }
+                Ok(other) => {
+                    self.release(conn);
+                    return Err(Error::new(
+                        ErrorKind::Protocol(format!("unexpected open response {other:?}")),
+                        format!("Unable to open database: {db_name}"),
+                    ));
+                }
+                Err(e) if is_transport_failure(&e) => {
+                    conn.close();
+                    self.release(conn);
+                    continue;
+                }
+                Err(e) => {
+                    self.release(conn);
+                    return Err(e);
+                }
+            }
+        }
     }
 
     /// One request through the pool with the JVM retry contract:
     /// busy backoff, reopen/reconnect absorption, read replay after
     /// transport failure, write indeterminacy.
+    ///
+    /// Uncertainty follows the JVM request budget
+    /// (`client.request/failure`): once a non-read-only request has
+    /// been sent without a definitive response, any later failure —
+    /// including a checkout/connect failure on a retry attempt that
+    /// never sent — surfaces as `WriteIndeterminate` carrying the
+    /// original request's client-op metadata, never as the raw
+    /// transport error. A fresh invocation with a new operation id
+    /// is not a safe retry; reuse the preserved id.
     pub fn request(&self, req: &Request, deadline: Instant) -> Result<Response> {
         let mut busy_delay = Duration::from_millis(25);
+        // Snapshot of the original request while its outcome is
+        // unknown (sent, no definitive response yet).
+        let mut uncertain: Option<Request> = None;
         loop {
             if Instant::now() >= deadline {
+                if let Some(u) = &uncertain {
+                    return Err(indeterminate_error(
+                        u,
+                        &self.addr,
+                        "deadline-exceeded",
+                        BUDGET_INDETERMINATE_MESSAGE,
+                    ));
+                }
                 return Err(Error::new(
                     ErrorKind::Timeout { phase: "request" },
                     "Timeout in making request",
                 ));
             }
-            let conn = self.checkout(deadline)?;
-            let exchanged = conn.exchange(req);
+            let conn = match self.checkout(deadline) {
+                Ok(c) => c,
+                Err(e) => {
+                    if let Some(u) = &uncertain {
+                        let reason = if matches!(e.kind, ErrorKind::Closed) {
+                            "client-disconnected"
+                        } else {
+                            "recovery-failed"
+                        };
+                        return Err(indeterminate_error(
+                            u,
+                            &self.addr,
+                            reason,
+                            BUDGET_INDETERMINATE_MESSAGE,
+                        ));
+                    }
+                    return Err(e);
+                }
+            };
+            let exchanged = conn.exchange(req, deadline);
             match exchanged {
                 Ok(Response::Error(ref e)) if is_retryable_busy(e) => {
                     self.release(conn);
@@ -208,48 +445,140 @@ impl Pool {
                     continue;
                 }
                 Ok(Response::Reconnect) => {
-                    // Renew: drop this connection and retry on a fresh
-                    // one (the request was not executed server-side).
+                    // Session expired server-side: the request was
+                    // not executed. Renew the session coordinately
+                    // (re-authenticate, publish new client-id, retire
+                    // old-session connections) and retry on the new
+                    // session — never just reopen a socket with the
+                    // same expired client-id.
+                    let observed = conn.generation();
                     conn.close();
                     self.release(conn);
-                    continue;
+                    match self.renew_session(observed, deadline) {
+                        Ok(_) => continue,
+                        Err(e) => {
+                            if let Some(u) = &uncertain {
+                                let reason = if matches!(e.kind, ErrorKind::Closed) {
+                                    "client-disconnected"
+                                } else {
+                                    "recovery-failed"
+                                };
+                                return Err(indeterminate_error(
+                                    u,
+                                    &self.addr,
+                                    reason,
+                                    BUDGET_INDETERMINATE_MESSAGE,
+                                ));
+                            }
+                            return Err(e);
+                        }
+                    }
                 }
                 Ok(Response::Reopen { db_name, db_type }) => {
                     self.release(conn);
                     if db_name.is_empty() {
+                        if let Some(u) = &uncertain {
+                            return Err(indeterminate_error(
+                                u,
+                                &self.addr,
+                                "recovery-failed",
+                                BUDGET_INDETERMINATE_MESSAGE,
+                            ));
+                        }
                         return Err(Error::new(
                             ErrorKind::Protocol("reopen without :db-name".into()),
                             "Server requested reopen without a database",
                         ));
                     }
-                    self.open_database(&db_name, &db_type, deadline)?;
-                    continue;
+                    match self.open_database(&db_name, &db_type, deadline) {
+                        Ok(()) => continue,
+                        Err(e) => {
+                            if let Some(u) = &uncertain {
+                                return Err(indeterminate_error(
+                                    u,
+                                    &self.addr,
+                                    "recovery-failed",
+                                    BUDGET_INDETERMINATE_MESSAGE,
+                                ));
+                            }
+                            return Err(e);
+                        }
+                    }
+                }
+                Ok(Response::CopyOut(_)) | Ok(Response::CopyIn) | Ok(Response::CopyDone) => {
+                    // Defensive: exchange() assembles copy-out streams
+                    // itself, so a raw copy frame here means unread
+                    // frames remain. Discard the connection; never
+                    // pool it with a desynced stream. A write may
+                    // already have committed: preserve uncertainty.
+                    conn.close();
+                    self.release(conn);
+                    if is_read_only_type(&req.ty) {
+                        return Err(Error::new(
+                            ErrorKind::Protocol("incomplete copy response".into()),
+                            "Incomplete copy response; connection discarded",
+                        ));
+                    }
+                    let u = uncertain.take().unwrap_or_else(|| req.clone());
+                    return Err(indeterminate_error(
+                        &u,
+                        &self.addr,
+                        "recovery-failed",
+                        BUDGET_INDETERMINATE_MESSAGE,
+                    ));
                 }
                 Ok(response) => {
+                    // Definitive response: outcome known.
                     self.release(conn);
                     return Ok(response);
                 }
                 Err(e) if !is_transport_failure(&e) => {
                     // Decode/protocol failures: the frame was consumed
-                    // (the stream stays aligned) or the peer violated
-                    // the protocol. Never replay these.
+                    // (the stream stays aligned), except oversized
+                    // frames whose payload was never read — discard
+                    // those connections. Never replay these. A write
+                    // without a definitive response is outcome-unknown
+                    // (the JVM budget wraps the failure the same way).
+                    if matches!(e.kind, ErrorKind::MessageTooLarge { .. }) {
+                        conn.close();
+                    }
                     self.release(conn);
-                    return Err(e);
+                    if is_read_only_type(&req.ty) {
+                        if let Some(u) = &uncertain {
+                            return Err(indeterminate_error(
+                                u,
+                                &self.addr,
+                                "recovery-failed",
+                                BUDGET_INDETERMINATE_MESSAGE,
+                            ));
+                        }
+                        return Err(e);
+                    }
+                    let u = uncertain.take().unwrap_or_else(|| req.clone());
+                    return Err(indeterminate_error(
+                        &u,
+                        &self.addr,
+                        "recovery-failed",
+                        BUDGET_INDETERMINATE_MESSAGE,
+                    ));
                 }
                 Err(e) => {
-                    // Transport failure: reads may replay on a fresh
-                    // connection; writes without client-op metadata are
-                    // indeterminate and must not replay blindly.
+                    // Transport failure after (possibly) sending.
                     conn.close();
                     self.release(conn);
-                    if is_replay_safe(req) {
+                    if !is_read_only_type(&req.ty) && uncertain.is_none() {
+                        uncertain = Some(req.clone());
+                    }
+                    if req.transport_replay_safe() {
+                        // Same request object: same client-op id.
                         continue;
                     }
-                    if req.is_write() && !req.has_client_op() {
-                        return Err(Error::new(
-                            ErrorKind::WriteIndeterminate,
-                            "Write outcome is unknown; a fresh \
-                             invocation is not a safe retry",
+                    if let Some(u) = &uncertain {
+                        return Err(indeterminate_error(
+                            u,
+                            &self.addr,
+                            "transport-failure",
+                            UNSAFE_REPLAY_MESSAGE,
                         ));
                     }
                     return Err(e);
@@ -257,6 +586,12 @@ impl Pool {
             }
         }
     }
+}
+
+enum CheckoutOutcome {
+    Hand(Arc<Connection>),
+    Retry,
+    Fail(Error),
 }
 
 fn is_retryable_busy(error: &Error) -> bool {
@@ -273,6 +608,106 @@ fn is_transport_failure(error: &Error) -> bool {
     )
 }
 
-fn is_replay_safe(req: &Request) -> bool {
-    req.read_only() || req.has_client_op()
+fn is_read_only_type(ty: &datalevin_codec::value::Keyword) -> bool {
+    crate::message::READ_ONLY_COMMANDS.contains(&ty.as_ref())
+}
+
+const BUDGET_INDETERMINATE_MESSAGE: &str =
+    "Write outcome is unknown; a fresh invocation is not a safe retry";
+const UNSAFE_REPLAY_MESSAGE: &str =
+    "Write outcome is unknown after transport failure; request was not retried";
+
+/// Build a `WriteIndeterminate` error preserving the original
+/// request's operation metadata, mirroring `client.request/failure`
+/// (budget) and `client.ha/reject-unsafe-transport-replay!`.
+fn indeterminate_error(req: &Request, endpoint: &str, reason: &str, message: &str) -> Error {
+    use datalevin_codec::value::Value;
+    let kw = |s: &str| Keyword::from(s);
+    let mut data: Vec<(Keyword, Value)> = vec![
+        (kw("error"), Value::Keyword(kw("ha/write-indeterminate"))),
+        (kw("indeterminate?"), Value::Bool(true)),
+        (kw("outcome"), Value::Keyword(kw("unknown"))),
+        (kw("retryable?"), Value::Bool(false)),
+        (kw("reason"), Value::Keyword(kw(reason))),
+        (kw("termination-reason"), Value::Keyword(kw(reason))),
+        (kw("type"), Value::Keyword(req.ty.clone())),
+        (kw("endpoint"), Value::String(endpoint.to_string())),
+    ];
+    if let Some(db) = req.db_name() {
+        data.push((kw("db-name"), Value::String(db)));
+    }
+    for key in ["client-op-id", "client-op-hash", "client-op-response-kind"] {
+        if let Some(v) = req.field(key) {
+            if let Ok(v) = Value::try_from(v.clone()) {
+                data.push((kw(key), v));
+            }
+        }
+    }
+    let mut error = Error::new(ErrorKind::WriteIndeterminate, message);
+    error.data = data;
+    error
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::message::kw;
+    use datalevin_codec::value::Value;
+
+    fn sample_tx_request() -> Request {
+        Request::new("tx-data+db-info")
+            .with(
+                "args",
+                N::Vector(vec![
+                    N::Text("mydb".into()),
+                    N::Vector(vec![]),
+                    N::Bool(false),
+                ]),
+            )
+            .with("client-op-id", N::Uuid([7u8; 16]))
+            .with("client-op-hash", N::Text("abc123".into()))
+            .with("client-op-response-kind", kw("tx-data+db-info"))
+    }
+
+    #[test]
+    fn indeterminate_error_preserves_original_op_metadata() {
+        let err = indeterminate_error(
+            &sample_tx_request(),
+            "127.0.0.1:8898",
+            "recovery-failed",
+            BUDGET_INDETERMINATE_MESSAGE,
+        );
+        assert_eq!(err.kind, ErrorKind::WriteIndeterminate);
+        assert_eq!(err.client_op_id(), Some([7u8; 16]));
+        let find = |k: &str| {
+            err.data
+                .iter()
+                .find(|(ek, _)| ek.as_ref() == k)
+                .map(|(_, v)| v.clone())
+        };
+        assert_eq!(
+            find("error"),
+            Some(Value::Keyword(Keyword::from("ha/write-indeterminate")))
+        );
+        assert_eq!(find("indeterminate?"), Some(Value::Bool(true)));
+        assert_eq!(
+            find("outcome"),
+            Some(Value::Keyword(Keyword::from("unknown")))
+        );
+        assert_eq!(find("retryable?"), Some(Value::Bool(false)));
+        assert_eq!(find("db-name"), Some(Value::String("mydb".into())));
+        assert_eq!(
+            find("type"),
+            Some(Value::Keyword(Keyword::from("tx-data+db-info")))
+        );
+        assert_eq!(find("client-op-hash"), Some(Value::String("abc123".into())));
+        assert_eq!(
+            find("client-op-response-kind"),
+            Some(Value::Keyword(Keyword::from("tx-data+db-info")))
+        );
+        assert_eq!(
+            find("termination-reason"),
+            Some(Value::Keyword(Keyword::from("recovery-failed")))
+        );
+    }
 }

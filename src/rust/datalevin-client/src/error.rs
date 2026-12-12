@@ -146,6 +146,22 @@ impl Error {
     pub fn is_indeterminate(&self) -> bool {
         matches!(self.kind, ErrorKind::WriteIndeterminate)
     }
+
+    /// The original client-operation id preserved in an indeterminate
+    /// error's data, for a safe retry with the same operation (the
+    /// server returns its recorded outcome instead of reapplying).
+    pub fn client_op_id(&self) -> Option<[u8; 16]> {
+        self.data.iter().find_map(|(k, v)| {
+            if k.as_ref() == "client-op-id" {
+                match v {
+                    Value::Uuid(bytes) => Some(*bytes),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        })
+    }
 }
 
 impl fmt::Display for Error {

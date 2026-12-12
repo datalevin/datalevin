@@ -1,0 +1,24 @@
+.decl sample(i:number, v:number)
+.input sample
+
+.decl sums(i:number, s:number)
+sums(0, 0).
+sums(i+1, s+v) :- sums(i, s), i < WIDTH, sample(i+1, v).
+sums(i+1, s+v-old) :-
+    sums(i, s), i >= WIDTH, sample(i+1, v), sample(i+1-WIDTH, old).
+
+.decl squares(i:number, s:number)
+squares(0, 0).
+squares(i+1, s+v*v) :- squares(i, s), i < WIDTH, sample(i+1, v).
+squares(i+1, s+v*v-old*old) :-
+    squares(i, s), i >= WIDTH, sample(i+1, v), sample(i+1-WIDTH, old).
+
+.decl stats(i:number, diff:float, variance:float)
+stats(i, to_float(v)-mu, to_float(sq)/WIDTH.0-mu*mu) :-
+    sums(i, s), squares(i, sq), sample(i, v), i >= WIDTH,
+    mu = to_float(s)/WIDTH.0.
+
+.decl result(i:number, z:float)
+.output result
+result(i, diff/(variance^0.5)) :- stats(i, diff, variance), variance > 0.0.
+result(i, 0.0) :- stats(i, _, variance), variance <= 0.0.

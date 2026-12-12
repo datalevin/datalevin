@@ -96,6 +96,83 @@ fn remote_facade_end_to_end() {
     let notice = db.listen(None, 0).expect("listen");
     assert!(matches!(notice, Value::Map(_)), "{notice:?}");
 
+    // Large-result regression: >=1000 items make the server stream
+    // the response as copy-out batches ending in :copy-done. The
+    // client must assemble them (including tx tempids) and leave
+    // the pooled connection aligned for subsequent requests.
+    let bulk_tx = |prefix: &str, n: i64| {
+        Value::Vector(
+            (0..n)
+                .map(|i| {
+                    Value::Map(vec![
+                        (kw("db/id"), Value::Long(-(i + 1))),
+                        (kw("user/name"), Value::String(format!("{prefix}-{i}"))),
+                    ])
+                })
+                .collect(),
+        )
+    };
+    let row_count = |v: &Value| match v {
+        Value::Set(rows) | Value::Vector(rows) => rows.len(),
+        other => panic!("expected relation result, got {other:?}"),
+    };
+
+    let report = db.transact(&bulk_tx("bulk1050", 1050)).expect("bulk tx");
+    let (tx_len, tempid_len) = match &report {
+        Value::Map(entries) => {
+            let get = |k: &str| entries.iter().find(|(ek, _)| *ek == kw(k));
+            let tx_len = match get("tx-data") {
+                Some((_, Value::Vector(d))) => d.len(),
+                _ => panic!("tx-data missing in {report:?}"),
+            };
+            let tempid_len = match get("tempids") {
+                Some((_, Value::Map(m))) => m.len(),
+                _ => panic!("tempids missing in {report:?}"),
+            };
+            (tx_len, tempid_len)
+        }
+        other => panic!("expected tx report map, got {other:?}"),
+    };
+    // tempids also carries :db/current-tx and :max-eid entries.
+    assert_eq!((tx_len, tempid_len), (1050, 1052));
+
+    let all = db
+        .query("[:find ?e ?n :where [?e :user/name ?n]]")
+        .expect("query all");
+    assert_eq!(row_count(&all), 1052, "{all:?}");
+
+    // Subsequent requests on the pooled connection must not see
+    // shifted leftover copy-out frames as their own results.
+    let min = db
+        .query("[:find (min ?e) :where [?e :user/name ?n]]")
+        .expect(" subsequent min");
+    let min_ok = match &min {
+        Value::Long(1) => true,
+        Value::Set(v) => matches!(v.as_slice(), [Value::Long(1)]),
+        Value::List(v) => {
+            matches!(v.as_slice(), [Value::Vector(inner)] if matches!(inner.as_slice(), [Value::Long(1)]))
+        }
+        Value::Vector(v) => {
+            matches!(v.as_slice(), [Value::Long(1)])
+                || matches!(v.as_slice(), [Value::Vector(inner)] if matches!(inner.as_slice(), [Value::Long(1)]))
+        }
+        _ => false,
+    };
+    assert!(min_ok, "min query after copy-out: {min:?}");
+    let again = db
+        .query("[:find ?e ?n :where [?e :user/name ?n]]")
+        .expect("query again");
+    assert_eq!(row_count(&again), 1052, "{again:?}");
+
+    // A 600-entity tx (response also streams: 600 datoms + tempids
+    // crosses the 1000-item threshold via tempid entries).
+    let report600 = db.transact(&bulk_tx("bulk600", 600)).expect("bulk600 tx");
+    assert!(matches!(report600, Value::Map(_)), "{report600:?}");
+    let total = db
+        .query("[:find ?e ?n :where [?e :user/name ?n]]")
+        .expect("query total");
+    assert_eq!(row_count(&total), 1652, "{total:?}");
+
     // KV surface: open-kv, transact-kv put, get-value read.
     let kv_name = format!("r1a-kv-{unique}");
     let kv = conn.kv_database(&kv_name, None).expect("open-kv");
@@ -112,4 +189,169 @@ fn remote_facade_end_to_end() {
     assert_eq!(missing, None, "{missing:?}");
 
     conn.close();
+}
+
+/// Lost-reply regression: a proxy drops the transaction response
+/// after the server commits, then refuses the client's reconnect.
+/// The transact must surface `WriteIndeterminate` carrying the
+/// original client-op id (not the raw connection error), and
+/// retrying with that id must return the recorded outcome exactly
+/// once.
+#[test]
+fn lost_tx_reply_preserves_write_uncertainty() {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let Some(addr) = std::env::var("DATALEVIN_TEST_SERVER").ok() else {
+        eprintln!("skipping: DATALEVIN_TEST_SERVER unset");
+        return;
+    };
+
+    let drop_armed = Arc::new(AtomicBool::new(false));
+    let refuse_next = Arc::new(AtomicUsize::new(0));
+    let listener = TcpListener::bind("127.0.0.1:0").expect("proxy bind");
+    let proxy_addr = listener.local_addr().unwrap().to_string();
+    {
+        let drop_armed = drop_armed.clone();
+        let refuse_next = refuse_next.clone();
+        let target = addr.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut client) = stream else { continue };
+                let refused = refuse_next
+                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+                if refused.is_ok() {
+                    drop(client);
+                    continue;
+                }
+                let Ok(mut upstream) = std::net::TcpStream::connect(&target) else {
+                    continue;
+                };
+                let drop_this = Arc::new(AtomicBool::new(false));
+                let mut c2s_stream = client.try_clone().unwrap();
+                let mut s2c_up = upstream.try_clone().unwrap();
+                let (d1, a1) = (drop_this.clone(), drop_armed.clone());
+                std::thread::spawn(move || {
+                    let mut buf = [0u8; 8192];
+                    loop {
+                        match c2s_stream.read(&mut buf) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                let chunk = &buf[..n];
+                                let needle = b"tx-data+db-info";
+                                if a1.swap(false, Ordering::SeqCst)
+                                    && chunk.windows(needle.len()).any(|w| w == needle)
+                                {
+                                    d1.store(true, Ordering::SeqCst);
+                                }
+                                if s2c_up.write_all(chunk).is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let _ = s2c_up.shutdown(std::net::Shutdown::Both);
+                });
+                std::thread::spawn(move || {
+                    let mut buf = [0u8; 8192];
+                    loop {
+                        match upstream.read(&mut buf) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                if drop_this.load(Ordering::SeqCst) {
+                                    // The commit already happened
+                                    // server-side; swallow the reply.
+                                    let _ = upstream.shutdown(std::net::Shutdown::Both);
+                                    let _ = client.shutdown(std::net::Shutdown::Both);
+                                    break;
+                                }
+                                if client.write_all(&buf[..n]).is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let _ = client.shutdown(std::net::Shutdown::Both);
+                });
+            }
+        });
+    }
+
+    let conn = Connection::connect_remote_with(
+        &proxy_addr,
+        Some("datalevin"),
+        Some("datalevin"),
+        Duration::from_secs(30),
+    )
+    .expect("connect via proxy");
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let db_name = format!("r1a-lost-reply-{unique}");
+    let schema = Value::Map(vec![(
+        kw("user/name"),
+        Value::Map(vec![(kw("db/valueType"), kw("db.type/string"))]),
+    )]);
+    let db = conn
+        .database_with_schema(&db_name, Some(&schema), None)
+        .expect("open via proxy");
+
+    let tx = Value::Vector(vec![Value::Map(vec![
+        (kw("db/id"), Value::Long(-1)),
+        (kw("user/name"), Value::String("lost-alice".into())),
+    ])]);
+
+    // Arm the drop for the tx response, and refuse the pool's first
+    // reconnect attempt afterwards.
+    drop_armed.store(true, Ordering::SeqCst);
+    refuse_next.store(1, Ordering::SeqCst);
+    let err = db.transact(&tx).expect_err("lost reply must not succeed");
+    assert_eq!(
+        err.kind,
+        datalevin::ErrorKind::WriteIndeterminate,
+        "{err:?}"
+    );
+    let op_id = err
+        .client_op_id()
+        .expect("indeterminate error preserves client-op id");
+
+    // The write committed server-side. Retrying with the preserved
+    // operation id returns the recorded outcome, exactly once.
+    let report = db
+        .transact_with_op(&tx, op_id)
+        .expect("retry with preserved op id");
+    assert!(matches!(report, Value::Map(_)), "{report:?}");
+    let rows = db
+        .query("[:find ?e :where [?e :user/name \"lost-alice\"]]")
+        .expect("count lost-alice");
+    let count = match &rows {
+        Value::Set(v) | Value::Vector(v) | Value::List(v) => v.len(),
+        other => panic!("expected relation, got {other:?}"),
+    };
+    assert_eq!(count, 1, "write applied exactly once: {rows:?}");
+
+    conn.close();
+}
+
+/// Anonymous (credential-less) connect must fail fast with an
+/// authentication error, mirroring the JVM client — never loop on
+/// `:reconnect` until the request timeout.
+#[test]
+fn anonymous_connect_remote_fails_fast() {
+    let Some(addr) = std::env::var("DATALEVIN_TEST_SERVER").ok() else {
+        eprintln!("skipping: DATALEVIN_TEST_SERVER unset");
+        return;
+    };
+    let started = std::time::Instant::now();
+    let err = Connection::connect_remote_with(&addr, None, None, Duration::from_secs(10))
+        .expect_err("anonymous connect must be rejected");
+    assert!(started.elapsed() < Duration::from_secs(8), "{err:?}");
+    assert!(
+        !matches!(err.kind, datalevin::ErrorKind::Timeout { .. }),
+        "{err:?}"
+    );
+    assert!(err.message.contains("Authentication failure"), "{err:?}");
 }

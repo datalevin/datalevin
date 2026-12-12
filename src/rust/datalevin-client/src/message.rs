@@ -63,6 +63,41 @@ impl Request {
         !self.writing && READ_ONLY_COMMANDS.contains(&self.ty.as_ref())
     }
 
+    /// Mirrors `command.clj supports-client-op?`: only these write
+    /// commands are deduplicated server-side when they carry complete
+    /// client-op metadata.
+    pub fn supports_client_op(&self) -> bool {
+        CLIENT_OP_COMMANDS.contains(&self.ty.as_ref())
+    }
+
+    /// Mirror of `client.ha/transport-replay-safe?`: a failed request
+    /// may be replayed unchanged only when it is a non-writing
+    /// read-only command, or a client-op command carrying a non-blank
+    /// id and hash plus a keyword response kind. Anything else is
+    /// outcome-unknown after a transport failure.
+    pub fn transport_replay_safe(&self) -> bool {
+        self.read_only()
+            || (self.supports_client_op()
+                && non_blank_field(self, "client-op-id")
+                && non_blank_field(self, "client-op-hash")
+                && matches!(self.field("client-op-response-kind"), Some(N::Keyword(_))))
+    }
+
+    /// Database this request targets: `:db-name` field, else
+    /// `args[0]` when it is a string (the store wire shape).
+    pub fn db_name(&self) -> Option<String> {
+        match self.field("db-name") {
+            Some(N::Text(s)) => Some(s.clone()),
+            _ => match self.field("args") {
+                Some(N::Vector(items)) => match items.first() {
+                    Some(N::Text(s)) => Some(s.clone()),
+                    _ => None,
+                },
+                _ => None,
+            },
+        }
+    }
+
     pub fn has_client_op(&self) -> bool {
         self.fields
             .iter()
@@ -202,6 +237,25 @@ pub static READ_ONLY_COMMANDS: &[&str] = &[
     "search-vec",
 ];
 
+fn non_blank_field(req: &Request, key: &str) -> bool {
+    match req.field(key) {
+        Some(N::Text(s) | N::Symbol(s)) => !s.trim().is_empty(),
+        Some(N::Uuid(_)) => true,
+        _ => false,
+    }
+}
+
+/// Commands whose writes the server deduplicates when they carry
+/// client-op metadata (`command.clj` `:client-op? true`).
+pub static CLIENT_OP_COMMANDS: &[&str] = &[
+    "tx-data",
+    "tx-data+db-info",
+    "tx-data-prepared",
+    "tx-data-ack",
+    "transact-kv",
+    "update-kv",
+];
+
 /// Write commands in the R1a surface (mirrors `command.clj` db-write /
 /// client-op-write classifications).
 pub static WRITE_COMMANDS: &[&str] = &[
@@ -307,4 +361,55 @@ fn text_field(value: &N, key: &str) -> String {
 /// refuse, per `doc/rust-api.md`).
 pub fn into_value(value: N) -> Result<Value> {
     Value::try_from(value).map_err(Error::from)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tx_req(ty: &str, id: bool, hash: bool, kind: bool) -> Request {
+        let mut req = Request::new(ty);
+        if id {
+            req = req.with("client-op-id", N::Uuid([7u8; 16]));
+        }
+        if hash {
+            req = req.with("client-op-hash", N::Text("abc123".into()));
+        }
+        if kind {
+            req = req.with("client-op-response-kind", kw("tx-data+db-info"));
+        }
+        req
+    }
+
+    #[test]
+    fn replay_safety_mirrors_jvm_transport_replay_safe() {
+        // Non-writing read-only: safe.
+        assert!(Request::new("q").transport_replay_safe());
+        // Writing read-only type (inside a transaction): not safe by
+        // the read branch.
+        assert!(!Request::new("q").writing(true).transport_replay_safe());
+        // Complete client-op metadata on a supporting type: safe.
+        assert!(tx_req("tx-data+db-info", true, true, true).transport_replay_safe());
+        assert!(tx_req("transact-kv", true, true, true).transport_replay_safe());
+        // Missing hash or kind: unsafe.
+        assert!(!tx_req("tx-data+db-info", true, false, true).transport_replay_safe());
+        assert!(!tx_req("tx-data+db-info", true, true, false).transport_replay_safe());
+        assert!(!tx_req("tx-data+db-info", false, true, true).transport_replay_safe());
+        // Complete metadata on a non-supporting write: unsafe.
+        assert!(!tx_req("set-schema", true, true, true).transport_replay_safe());
+        // Blank hash: unsafe.
+        let blank =
+            tx_req("tx-data", true, false, true).with("client-op-hash", N::Text("  ".into()));
+        assert!(!blank.transport_replay_safe());
+    }
+
+    #[test]
+    fn db_name_comes_from_field_or_args_head() {
+        let by_field = Request::new("open").with("db-name", N::Text("db1".into()));
+        assert_eq!(by_field.db_name().as_deref(), Some("db1"));
+        let by_args =
+            Request::new("tx-data").with("args", N::Vector(vec![N::Text("db2".into()), N::Null]));
+        assert_eq!(by_args.db_name().as_deref(), Some("db2"));
+        assert_eq!(Request::new("q").db_name(), None);
+    }
 }

@@ -59,6 +59,7 @@
             project-rule-result project-rule-result-distinct rename-rel-attrs
             unique-seeds]]
    [datalevin.rules.round :as round]
+   [datalevin.rules.scalar :as scalar]
    [datalevin.timeout :as timeout]
    [datalevin.util :as u :refer [raise cond+]])
   (:import
@@ -396,6 +397,10 @@
 (def ^:dynamic *bound-synchronized-eav?* true)
 
 (def ^:dynamic *full-synchronized-eav?* true)
+
+(def ^:dynamic *compile-recursive-loops?*
+  "Compile eligible scalar recurrences to a JVM loop."
+  true)
 
 ;; magic set rewrite
 
@@ -1283,7 +1288,10 @@
           (aggregate/evaluate context branches args eval-rule-branch
                               resolve-clause-fn)
 
-          :else (specialized-rule-result context rule-name args))]
+          :else
+          (or (when *compile-recursive-loops?*
+                (scalar/evaluate context branches args))
+              (specialized-rule-result context rule-name args)))]
     (if-not (identical? specialized no-specialized-rule-result)
       specialized
         (let [{:keys [rules stratum recursive?]}

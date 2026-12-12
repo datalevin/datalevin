@@ -8,7 +8,12 @@
 //! ```no_run
 //! use datalevin::Connection;
 //!
-//! let conn = Connection::connect_remote("127.0.0.1:8898")?;
+//! let conn = Connection::connect_remote_with(
+//!     "127.0.0.1:8898",
+//!     Some("datalevin"),
+//!     Some("datalevin"),
+//!     std::time::Duration::from_secs(30),
+//! )?;
 //! let db = conn.database("example")?;
 //! let _ = db;
 //! # Ok::<(), datalevin::Error>(())
@@ -76,6 +81,23 @@ impl Error {
             message: message.into(),
             data: Vec::new(),
         }
+    }
+
+    /// The original client-operation id preserved in a
+    /// `WriteIndeterminate` error's data. Pass it to
+    /// `Database::transact_with_op` with the same tx data to learn
+    /// the recorded outcome without duplicating the write.
+    pub fn client_op_id(&self) -> Option<[u8; 16]> {
+        self.data.iter().find_map(|(k, v)| {
+            if k.as_ref() == "client-op-id" {
+                match v {
+                    Value::Uuid(bytes) => Some(*bytes),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        })
     }
 
     pub fn unsupported_feature(feature: impl Into<String>) -> Self {
@@ -423,11 +445,27 @@ impl Database {
         }
     }
 
-    /// Transact tx-data (server-executed). Wire shape mirrors the JVM
-    /// store: `:tx-data+db-info` with `:args [db-name txs false]`,
+    /// Transact tx-data (server-executed), with a fresh client
+    /// operation id. Wire shape mirrors the JVM store:
+    /// `:tx-data+db-info` with `:args [db-name txs false]`,
     /// `:mode :request`, and client-op id/hash/kind metadata so the
     /// server deduplicates retries atomically.
+    ///
+    /// If the reply is lost after the server commits, this returns
+    /// `WriteIndeterminate` carrying the operation metadata; a fresh
+    /// `transact` call (new operation id) could duplicate the write.
+    /// Retry with `error.client_op_id()` via `transact_with_op` and
+    /// the same tx data instead.
     pub fn transact(&self, tx_data: &Value) -> Result<Value> {
+        self.transact_with_op(tx_data, new_uuid_bytes())
+    }
+
+    /// Transact with a caller-preserved client operation id. Reusing
+    /// the id of an indeterminate attempt with the same tx data
+    /// returns the server's recorded outcome exactly once; reusing
+    /// it with different tx data is rejected by the server (hash
+    /// mismatch).
+    pub fn transact_with_op(&self, tx_data: &Value, client_op_id: [u8; 16]) -> Result<Value> {
         #[cfg(feature = "client")]
         {
             let nippy_tx = to_nippy(tx_data)?;
@@ -450,7 +488,7 @@ impl Database {
             };
             let req = client_request("tx-data+db-info", &self.name, Some(args))
                 .with("mode", NippyValue::Keyword(Keyword::from("request")))
-                .with("client-op-id", NippyValue::Uuid(new_uuid_bytes()))
+                .with("client-op-id", NippyValue::Uuid(client_op_id))
                 .with("client-op-hash", NippyValue::Text(hash))
                 .with(
                     "client-op-response-kind",
@@ -460,7 +498,7 @@ impl Database {
         }
         #[cfg(not(feature = "client"))]
         {
-            let _ = tx_data;
+            let _ = (tx_data, client_op_id);
             Err(Error::unsupported_feature("client feature disabled"))
         }
     }
@@ -549,7 +587,12 @@ impl std::fmt::Debug for ConnectionInner {
 }
 
 impl Connection {
-    /// Connect to a Datalevin server at `host:port` (anonymous auth).
+    /// Connect to a Datalevin server at `host:port` without
+    /// credentials. Like the JVM client, authentication is always
+    /// attempted (with nil credentials here) and the server rejects
+    /// it immediately, so this fails fast with an authentication
+    /// error rather than connecting anonymously. Use
+    /// `connect_remote_with` with credentials.
     #[cfg(feature = "client")]
     pub fn connect_remote(addr: &str) -> Result<Self> {
         Self::connect_remote_with(addr, None, None, Duration::from_secs(120))

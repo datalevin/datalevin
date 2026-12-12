@@ -1,0 +1,10 @@
+.decl element(i:number, x:float, factor:float)
+.input element
+
+.decl product(t:number, i:number, x:float)
+product(0, i, x) :- element(i, x, _).
+product(t+1, i, x*f) :- product(t, i, x), t < STEPS, element(i, _, f).
+
+.decl result(i:number, x:float)
+.output result
+result(i, x) :- product(STEPS, i, x).

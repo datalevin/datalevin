@@ -71,6 +71,7 @@
    [datalevin.query.resolve.witness :as witness]
    [datalevin.relation :as r]
    [datalevin.rules :as rules]
+   [datalevin.rules.scalar :as scalar]
    [datalevin.timeout :as timeout]
    [datalevin.util :as u :refer [concatv map+ raise]])
   (:import
@@ -349,14 +350,54 @@
                  (qo/build-property-memo)))
            context)))))
 
+(defn- recursive-input
+  "Reuse an unrestricted attribute scan for two consecutive rule calls.
+   Preserve the complete scan while the planned predicates select output."
+  [{:keys [late-clauses] :as context} db steps]
+  (when (and rules/*compile-recursive-loops?*
+             (seq (:rules context))
+             (shape/list-clause? (first late-clauses))
+             (shape/list-clause? (second late-clauses))
+             (empty? (:rels context))
+             (empty? (:access-plans context))
+             (nil? (:keyed-group-reduction context))
+             (nil? (:post-top-k-enrichment context))
+             (nil? (::result-policy context))
+             (seq steps))
+    (let [{:keys [vars attr] :as init} (first steps)]
+      (when (and (= :init (qplan/step-type init))
+                 (= 2 (count vars))
+                 (= (zipmap vars [0 1]) (qplan/cols->attrs (:cols init)))
+                 (every? #(nil? (get init %))
+                         [:know-e? :pred :val :range :result])
+                 (every? #(= :tuple-predicate (qplan/step-type %))
+                         (next steps)))
+        (when-let [plan (scalar/input-plan context db attr vars)]
+          (let [input    (qplan/step-execute init db nil)
+                prepared (assoc steps 0 (assoc init :result input))
+                selected (qplan/execute-steps context db prepared)]
+            (if-let [rows (when (r/rel-not-empty selected)
+                            (scalar/project-input plan input (:tuples selected)))]
+              (do
+                (when qplan/*explain*
+                  (vswap! qplan/*explain* update :late-clause-decisions
+                          (fnil conj []) {:strategy :recursive-input-projection
+                                          :attribute attr
+                                          :clauses (vec (take 2 late-clauses))}))
+                (assoc context :rels [rows]
+                       :late-clauses (vec (drop 2 late-clauses))))
+              (assoc context :rels [selected]))))))))
+
 (defn- execute-materialized-plan
   [{:keys [plan sources] :as context}]
   (if (= 1 (transduce (map (fn [[_ components]] (count components))) + plan))
     (let [[src components] (first plan)
           db               (sources src)
           all-steps        (vec (mapcat :steps (first components)))
-          execute-rel      #(update context :rels qresolve/collapse-rels
-                                    (qplan/execute-steps context db all-steps))]
+          execute-rel      #(or (recursive-input context db all-steps)
+                                (update context :rels qresolve/collapse-rels
+                                        (qplan/execute-steps
+                                          context db all-steps)))]
       (if-let [symbols (terminal-collection-symbols context)]
         (let [attrs (qplan/step-attrs all-steps)]
           (if (every? #(contains? attrs %) symbols)
@@ -453,6 +494,20 @@
     :else
     (qresolve/resolve-clause context clause)))
 
+(defn- resolve-recursive-pair [context pending]
+  (when (and rules/*compile-recursive-loops?*
+             (< 1 (count pending))
+             (shape/list-clause? (first pending))
+             (nil? (:keyed-group-reduction context)))
+    (let [[a b] pending]
+      (when-let [pair (scalar/evaluate-pair context a b)]
+        (when qplan/*explain*
+          (vswap! qplan/*explain* update :late-clause-decisions
+                  (fnil conj []) {:strategy :fused-recursive-loop
+                                  :clauses [a b]}))
+        {:idxs [0 1]
+         :context (update context :rels qresolve/collapse-rels pair)}))))
+
 (defn- resolve-late-clauses
   [context clauses]
   (loop [context           context
@@ -481,6 +536,7 @@
                        (or (nil? strategy)
                            (= :bound-pattern-first strategy)))
               (or
+                (resolve-recursive-pair context pending)
                 (qresolve/resolve-bound-value-presence-prefix context pending 0)
                 (when (seq candidate-values)
                   (qresolve/resolve-singleton-domain-scan

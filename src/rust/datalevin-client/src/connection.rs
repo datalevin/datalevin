@@ -62,6 +62,10 @@ pub struct Connection {
     pub capabilities: Capabilities,
     pub client_id: Option<N>,
     closed: std::sync::atomic::AtomicBool,
+    /// Pool session generation this connection registered with.
+    /// Connections from superseded generations are discarded, never
+    /// pooled (session renewal replaces the whole session).
+    generation: std::sync::atomic::AtomicU64,
 }
 
 impl Connection {
@@ -76,11 +80,14 @@ impl Connection {
         opts: WireOpts,
         timeout: Duration,
     ) -> Result<Self> {
-        let client_id = match (username, password) {
-            (Some(user), Some(pass)) => Some(Self::authenticate(addr, user, pass, timeout)?),
-            _ => None,
-        };
-        Self::open(addr, opts, client_id, timeout)
+        // One shared deadline bounds authentication and registration.
+        let deadline = Instant::now() + timeout;
+        // The JVM always authenticates, even with nil credentials
+        // (the server then rejects fast with "Failed to authenticate"
+        // instead of leaving an unauthenticated connection that only
+        // ever draws :reconnect replies).
+        let client_id = Some(Self::authenticate(addr, username, password, deadline)?);
+        Self::open(addr, opts, client_id, deadline)
     }
 
     /// Open one pooled connection and register it with the pool's
@@ -90,9 +97,9 @@ impl Connection {
         addr: &str,
         opts: WireOpts,
         client_id: Option<N>,
-        timeout: Duration,
+        deadline: Instant,
     ) -> Result<Self> {
-        let stream = connect_with_timeout(addr, timeout)?;
+        let stream = connect_with_timeout(addr, remaining(deadline)?)?;
         let mut conn = Self {
             stream: Mutex::new(stream),
             wire_opts: opts,
@@ -100,8 +107,9 @@ impl Connection {
             capabilities: Capabilities::default(),
             client_id: client_id.clone(),
             closed: std::sync::atomic::AtomicBool::new(false),
+            generation: std::sync::atomic::AtomicU64::new(0),
         };
-        conn.register_with_server()?;
+        conn.register_with_server(deadline)?;
         conn.client_id = client_id;
         Ok(conn)
     }
@@ -111,11 +119,10 @@ impl Connection {
     /// password-hashing-capacity busy replies, inside the deadline.
     pub fn authenticate(
         addr: &str,
-        username: &str,
-        password: &str,
-        timeout: Duration,
+        username: Option<&str>,
+        password: Option<&str>,
+        deadline: Instant,
     ) -> Result<N> {
-        let deadline = Instant::now() + timeout;
         let mut delay_ms: u64 = 25;
         loop {
             if Instant::now() >= deadline {
@@ -126,12 +133,28 @@ impl Connection {
                     "Authentication timed out",
                 ));
             }
-            let mut stream = connect_with_timeout(addr, timeout)?;
+            let mut stream = connect_with_timeout(
+                addr,
+                remaining(deadline).map_err(|_| {
+                    Error::new(
+                        ErrorKind::Timeout {
+                            phase: "authentication",
+                        },
+                        "Authentication timed out",
+                    )
+                })?,
+            )?;
             let opts = WireOpts::default();
+            let text_or_null = |s: Option<&str>| match s {
+                Some(s) => N::Text(s.to_string()),
+                None => N::Null,
+            };
             let req = Request::new("authentication")
-                .with("username", N::Text(username.to_string()))
-                .with("password", N::Text(password.to_string()));
+                .with("username", text_or_null(username))
+                .with("password", text_or_null(password));
+            refresh_timeouts(&stream, deadline, "authentication")?;
             let result = frame::write_frame(&mut stream, &req.to_nippy(), &opts).and_then(|()| {
+                refresh_timeouts(&stream, deadline, "authentication")?;
                 match frame::read_frame(&mut stream, &opts)? {
                     Some(frame) => Response::from_nippy(&frame.value),
                     None => Err(Error::new(
@@ -142,7 +165,18 @@ impl Connection {
             });
             match result? {
                 Response::AuthenticationOk { client_id } => return Ok(client_id),
-                Response::Error(ref e) if e.kind == ErrorKind::ServerBusy => {
+                Response::Error(ref e)
+                    if e.kind == ErrorKind::ServerBusy
+                        && e.data.iter().any(|(k, v)| {
+                            k.as_ref() == "reason"
+                                && *v
+                                    == datalevin_codec::value::Value::Keyword(
+                                        datalevin_codec::value::Keyword::from(
+                                            "password-hashing-capacity",
+                                        ),
+                                    )
+                        }) =>
+                {
                     std::thread::sleep(Duration::from_millis(delay_ms));
                     delay_ms = (delay_ms * 2).min(200);
                     continue;
@@ -163,6 +197,15 @@ impl Connection {
         }
     }
 
+    pub fn generation(&self) -> u64 {
+        self.generation.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub fn set_generation(&self, generation: u64) {
+        self.generation
+            .store(generation, std::sync::atomic::Ordering::SeqCst);
+    }
+
     pub fn is_closed(&self) -> bool {
         self.closed.load(std::sync::atomic::Ordering::SeqCst)
     }
@@ -178,7 +221,7 @@ impl Connection {
     /// receives the peer's, and negotiates compression/limits —
     /// mirroring `client.clj set-client-id`. Must run before any
     /// authenticated command on this connection.
-    fn register_with_server(&mut self) -> Result<()> {
+    fn register_with_server(&mut self, deadline: Instant) -> Result<()> {
         use crate::message::kw;
         let caps = frame::local_capabilities(&self.wire_opts);
         let req = Request::new("set-client-id")
@@ -188,7 +231,9 @@ impl Connection {
             .stream
             .lock()
             .map_err(|_| Error::transport("connection mutex poisoned"))?;
+        refresh_timeouts(&stream, deadline, "registration")?;
         frame::write_frame(&mut *stream, &req.to_nippy(), &self.wire_opts)?;
+        refresh_timeouts(&stream, deadline, "registration")?;
         let frame = match frame::read_frame(&mut *stream, &self.wire_opts)? {
             Some(frame) => frame,
             None => {
@@ -221,7 +266,7 @@ impl Connection {
 
     /// Send one request and read its response, with prepared-handle
     /// expansion and one re-register retry on `:prepared/missing`.
-    pub fn exchange(&self, req: &Request) -> Result<Response> {
+    pub fn exchange(&self, req: &Request, deadline: Instant) -> Result<Response> {
         if self.is_closed() {
             return Err(Error::new(ErrorKind::Closed, "Socket channel is closed."));
         }
@@ -257,7 +302,7 @@ impl Connection {
             } else {
                 req.to_nippy()
             };
-            let response = self.send_recv(&wire_msg)?;
+            let response = self.send_recv(req, &wire_msg, deadline)?;
             let missing = matches!(
                 &response,
                 Response::Error(e) if e.kind == ErrorKind::PreparedMissing
@@ -325,19 +370,34 @@ impl Connection {
         }
     }
 
-    fn send_recv(&self, msg: &N) -> Result<Response> {
+    fn send_recv(&self, req: &Request, msg: &N, deadline: Instant) -> Result<Response> {
         let mut stream = self
             .stream
             .lock()
             .map_err(|_| Error::transport("connection mutex poisoned"))?;
+        // Bounds are the *remaining* request budget, refreshed
+        // before every operation — never the full configured
+        // timeout restarted per socket call.
+        refresh_timeouts(&stream, deadline, "request")?;
         frame::write_frame(&mut *stream, msg, &self.wire_opts)?;
-        match frame::read_frame(&mut *stream, &self.wire_opts)? {
-            Some(frame) => Response::from_nippy(&frame.value),
-            None => Err(Error::new(
-                ErrorKind::Transport("connection closed by peer".into()),
-                "Socket channel is closed.",
-            )),
-        }
+        // Copy-out assembly may poison the connection (mark closed
+        // without taking the stream lock again); the pool drops
+        // closed connections instead of reusing a desynced stream.
+        let closed = &self.closed;
+        let mut poison = move || {
+            closed.store(true, std::sync::atomic::Ordering::SeqCst);
+        };
+        // Timeout refreshes act on a cloned handle to the same
+        // socket; the guarded stream itself is the reader.
+        let timeout_sock = stream.try_clone().map_err(Error::from)?;
+        let mut before_read = || refresh_timeouts(&timeout_sock, deadline, "request");
+        read_response(
+            &mut *stream,
+            &self.wire_opts,
+            is_tx_op(req.ty.as_ref()),
+            &mut poison,
+            &mut before_read,
+        )
     }
 
     /// Raw stream access for the copy transfer path (R1b).
@@ -347,14 +407,326 @@ impl Connection {
     }
 }
 
+/// Time left until `deadline`; zero is a timeout.
+fn remaining(deadline: Instant) -> Result<Duration> {
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        return Err(Error::new(
+            ErrorKind::Timeout { phase: "request" },
+            "Request deadline exceeded",
+        ));
+    }
+    Ok(left)
+}
+
+/// Set both socket timeouts to the remaining budget and fail if the
+/// deadline has already passed. Called before every socket
+/// operation so one shared deadline bounds the whole request.
+fn refresh_timeouts(stream: &TcpStream, deadline: Instant, phase: &'static str) -> Result<()> {
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        return Err(Error::new(
+            ErrorKind::Timeout { phase },
+            "Request deadline exceeded",
+        ));
+    }
+    let _ = stream.set_read_timeout(Some(left));
+    let _ = stream.set_write_timeout(Some(left));
+    Ok(())
+}
+
+/// Transaction ops whose copy-out result needs tx reconstruction
+/// (`client.response/decode-tx-response`): leading datoms are the
+/// `:tx-data`, the remaining flattened entries the `:tempids` map.
+fn is_tx_op(ty: &str) -> bool {
+    matches!(
+        ty,
+        "tx-data" | "tx-data+db-info" | "tx-data-ack" | "tx-data-prepared"
+    )
+}
+
+fn next_value<R: std::io::Read>(
+    reader: &mut R,
+    opts: &WireOpts,
+    before_read: &mut dyn FnMut() -> Result<()>,
+) -> Result<Option<N>> {
+    before_read()?;
+    Ok(frame::read_frame(reader, opts)?.map(|f| f.value))
+}
+
+fn type_name(value: &N) -> Option<String> {
+    match crate::message::field(value, "type") {
+        Some(N::Keyword(k)) => Some(k.to_string()),
+        _ => None,
+    }
+}
+
+fn keyword_field(value: &N, key: &str) -> Option<String> {
+    match crate::message::field(value, key) {
+        Some(N::Keyword(k)) => Some(k.to_string()),
+        _ => None,
+    }
+}
+
+/// Items of one copy batch frame (vector/list/seq of items).
+fn batch_items(value: &N) -> Option<Vec<N>> {
+    match value {
+        N::Vector(items) | N::List(items) | N::Seq(items) => Some(items.clone()),
+        _ => None,
+    }
+}
+
+/// One map/tempid entry as a key/value pair (map-entry or 2-seq).
+fn pair_of(item: &N) -> Option<(N, N)> {
+    match item {
+        N::MapEntry(pair) => Some((pair.0.clone(), pair.1.clone())),
+        N::Vector(items) | N::List(items) | N::Seq(items) if items.len() == 2 => {
+            Some((items[0].clone(), items[1].clone()))
+        }
+        _ => None,
+    }
+}
+
+/// Response-meta entries of a copy header/done map (everything but
+/// `:type`, and optionally `:copy-result-type`).
+fn meta_entries(value: &N, skip_result_type: bool) -> Vec<(N, N)> {
+    match value {
+        N::Map(entries) => entries
+            .iter()
+            .filter(|(k, _)| match k {
+                N::Keyword(name) => {
+                    name.as_ref() != "type"
+                        && !(skip_result_type && name.as_ref() == "copy-result-type")
+                }
+                _ => true,
+            })
+            .cloned()
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn meta_lookup<'a>(meta: &'a [(N, N)], key: &str) -> Option<&'a N> {
+    meta.iter().rev().find_map(|(k, v)| match k {
+        N::Keyword(name) if name.as_ref() == key => Some(v),
+        _ => None,
+    })
+}
+
+/// Assemble a complete copy-out payload (mirrors
+/// `client.copy/receive-result!`): items become a vector, set, or
+/// map per `:copy-result-type`; transaction results additionally
+/// split into `:tx-data`/`:tempids` plus `:db-info` /
+/// `:new-attributes` meta (`client.response/decode-tx-response`).
+fn assemble_result(
+    items: Vec<N>,
+    result_type: Option<&str>,
+    meta: &[(N, N)],
+    tx: bool,
+) -> std::result::Result<N, String> {
+    use crate::message::kw;
+    if tx {
+        let split = items
+            .iter()
+            .position(|i| !matches!(i, N::Datom { .. }))
+            .unwrap_or(items.len());
+        let (datoms, entries) = items.split_at(split);
+        let mut pairs = Vec::with_capacity(entries.len());
+        for entry in entries {
+            pairs.push(
+                pair_of(entry)
+                    .ok_or_else(|| "malformed tempid entry in transaction copy-out".to_string())?,
+            );
+        }
+        let mut result = vec![
+            (kw("tx-data"), N::Vector(datoms.to_vec())),
+            (kw("tempids"), N::Map(pairs)),
+        ];
+        for key in ["db-info", "new-attributes"] {
+            if let Some(v) = meta_lookup(meta, key) {
+                result.push((kw(key), v.clone()));
+            }
+        }
+        return Ok(N::Map(result));
+    }
+    match result_type {
+        Some("map") => {
+            let mut pairs = Vec::with_capacity(items.len());
+            for item in &items {
+                pairs.push(
+                    pair_of(item).ok_or_else(|| "malformed map entry in copy-out".to_string())?,
+                );
+            }
+            Ok(N::Map(pairs))
+        }
+        Some("set") => Ok(N::Set(items)),
+        _ => Ok(N::Vector(items)),
+    }
+}
+
+/// Drain a binary-chunks copy-out (file copy) to `:copy-done` so the
+/// connection stays aligned, then refuse it by name. Rust issues no
+/// file-copy requests in R1a; this only bounds the damage if a peer
+/// streams one anyway.
+fn drain_copy_out<R: std::io::Read>(
+    reader: &mut R,
+    opts: &WireOpts,
+    poison: &mut dyn FnMut(),
+    before_read: &mut dyn FnMut() -> Result<()>,
+) -> Result<Response> {
+    loop {
+        let value = match next_value(reader, opts, before_read) {
+            Ok(Some(v)) => v,
+            Ok(None) => {
+                poison();
+                return Err(Error::new(
+                    ErrorKind::Transport("connection closed during copy-out".into()),
+                    "Socket channel is closed.",
+                ));
+            }
+            Err(e) => {
+                poison();
+                return Err(e);
+            }
+        };
+        match type_name(&value).as_deref() {
+            Some("copy-done") => {
+                return Err(Error::unsupported_feature(
+                    "binary-chunks copy-out (file copy)",
+                ));
+            }
+            Some("error-response") => return Response::from_nippy(&value),
+            Some(other) => {
+                poison();
+                return Err(Error::new(
+                    ErrorKind::Protocol(format!("unexpected {other} during copy-out")),
+                    "Unexpected message during copy-out",
+                ));
+            }
+            None => {
+                if batch_items(&value).is_none() {
+                    poison();
+                    return Err(Error::new(
+                        ErrorKind::Protocol("non-batch frame during copy-out".into()),
+                        "Unexpected frame during copy-out",
+                    ));
+                }
+            }
+        }
+    }
+}
+
+/// Assemble a streamed `:copy-out-response` through `:copy-done`.
+/// Any failure after the header leaves unread frames on the wire, so
+/// the connection is poisoned (closed) rather than pooled.
+fn assemble_copy_out<R: std::io::Read>(
+    reader: &mut R,
+    opts: &WireOpts,
+    header: N,
+    tx: bool,
+    poison: &mut dyn FnMut(),
+    before_read: &mut dyn FnMut() -> Result<()>,
+) -> Result<Response> {
+    if keyword_field(&header, "copy-format").is_some() {
+        return drain_copy_out(reader, opts, poison, before_read);
+    }
+    let result_type = keyword_field(&header, "copy-result-type");
+    let mut meta = meta_entries(&header, true);
+    let mut items: Vec<N> = Vec::new();
+    loop {
+        let value = match next_value(reader, opts, before_read) {
+            Ok(Some(v)) => v,
+            Ok(None) => {
+                poison();
+                return Err(Error::new(
+                    ErrorKind::Transport("connection closed during copy-out".into()),
+                    "Socket channel is closed.",
+                ));
+            }
+            Err(e) => {
+                poison();
+                return Err(e);
+            }
+        };
+        match type_name(&value).as_deref() {
+            Some("copy-done") => {
+                meta.extend(meta_entries(&value, false));
+                break;
+            }
+            Some("error-response") => return Response::from_nippy(&value),
+            Some(other) => {
+                poison();
+                return Err(Error::new(
+                    ErrorKind::Protocol(format!("unexpected {other} during copy-out")),
+                    "Unexpected message during copy-out",
+                ));
+            }
+            None => match batch_items(&value) {
+                Some(mut batch) => items.append(&mut batch),
+                None => {
+                    poison();
+                    return Err(Error::new(
+                        ErrorKind::Protocol("non-batch frame during copy-out".into()),
+                        "Unexpected frame during copy-out",
+                    ));
+                }
+            },
+        }
+    }
+    match assemble_result(items, result_type.as_deref(), &meta, tx) {
+        Ok(result) => Ok(Response::Complete(result)),
+        Err(reason) => {
+            poison();
+            Err(Error::new(ErrorKind::Protocol(reason.clone()), reason))
+        }
+    }
+}
+
+/// Read one complete response: a single frame normally, or a
+/// `:copy-out-response` stream assembled through `:copy-done`.
+/// `poison` marks the owning connection discarded when a stream is
+/// left incomplete (unread frames would corrupt the next request).
+fn read_response<R: std::io::Read>(
+    reader: &mut R,
+    opts: &WireOpts,
+    tx: bool,
+    poison: &mut dyn FnMut(),
+    before_read: &mut dyn FnMut() -> Result<()>,
+) -> Result<Response> {
+    let first = match next_value(reader, opts, before_read)? {
+        Some(v) => v,
+        None => {
+            return Err(Error::new(
+                ErrorKind::Transport("connection closed by peer".into()),
+                "Socket channel is closed.",
+            ));
+        }
+    };
+    match type_name(&first).as_deref() {
+        Some("copy-out-response") => {
+            assemble_copy_out(reader, opts, first, tx, poison, before_read)
+        }
+        Some("copy-in-response") => {
+            // We never send copy-in requests; the server is waiting
+            // for batches we will not send. Discard the connection.
+            poison();
+            Err(Error::new(
+                ErrorKind::Protocol("unexpected :copy-in-response".into()),
+                "Server requested copy-in, which this client does                  not send",
+            ))
+        }
+        _ => Response::from_nippy(&first),
+    }
+}
+
 fn connect_with_timeout(addr: &str, timeout: Duration) -> Result<TcpStream> {
     use std::net::ToSocketAddrs;
     let mut last_err = None;
     for target in addr.to_socket_addrs().map_err(Error::from)? {
-        // Blocking connect (OS timeout); per-operation SO timeouts are
-        // set below. The JVM client's selector-based connect timeout
-        // is an R1a refinement if connect-time enforcement matters.
-        match TcpStream::connect(target) {
+        // Bounded connect: the caller's remaining budget, not the
+        // operating-system default. (DNS resolution itself is the
+        // resolver's blocking call and cannot be bounded here.)
+        match TcpStream::connect_timeout(&target, timeout) {
             Ok(stream) => {
                 let _ = stream.set_nonblocking(false);
                 let _ = stream.set_nodelay(true);
@@ -373,4 +745,189 @@ fn connect_with_timeout(addr: &str, timeout: Duration) -> Result<TcpStream> {
         ),
         format!("Unable to connect to server: {addr}"),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::message::kw;
+    use std::io::Cursor;
+
+    fn frames(values: &[N]) -> Vec<u8> {
+        let mut buf = Vec::new();
+        for v in values {
+            frame::write_frame(&mut buf, v, &WireOpts::default()).unwrap();
+        }
+        buf
+    }
+
+    fn read_all(values: &[N], tx: bool) -> (Result<Response>, bool, bool) {
+        let mut cursor = Cursor::new(frames(values));
+        let mut poisoned = false;
+        let result = {
+            let mut poison = || poisoned = true;
+            let mut before_read = || Ok(());
+            read_response(
+                &mut cursor,
+                &WireOpts::default(),
+                tx,
+                &mut poison,
+                &mut before_read,
+            )
+        };
+        let exhausted = next_value(&mut cursor, &WireOpts::default(), &mut || Ok(()))
+            .unwrap()
+            .is_none();
+        (result, poisoned, exhausted)
+    }
+
+    fn header(extra: Vec<(N, N)>) -> N {
+        let mut entries = vec![(kw("type"), kw("copy-out-response"))];
+        entries.extend(extra);
+        N::Map(entries)
+    }
+
+    fn done() -> N {
+        N::Map(vec![(kw("type"), kw("copy-done"))])
+    }
+
+    #[test]
+    fn copy_out_vector_batches_assemble_through_done() {
+        let (result, poisoned, exhausted) = read_all(
+            &[
+                header(vec![]),
+                N::Vector(vec![N::Long(1), N::Long(2)]),
+                N::Vector(vec![N::Long(3)]),
+                done(),
+            ],
+            false,
+        );
+        assert!(!poisoned);
+        assert!(exhausted, "stream must be fully consumed");
+        assert_eq!(
+            result.unwrap(),
+            Response::Complete(N::Vector(vec![N::Long(1), N::Long(2), N::Long(3),]))
+        );
+    }
+
+    #[test]
+    fn copy_out_set_and_map_result_types() {
+        let (result, _, _) = read_all(
+            &[
+                header(vec![(kw("copy-result-type"), kw("set"))]),
+                N::List(vec![N::Long(1)]),
+                done(),
+            ],
+            false,
+        );
+        assert_eq!(
+            result.unwrap(),
+            Response::Complete(N::Set(vec![N::Long(1)]))
+        );
+
+        let (result, _, _) = read_all(
+            &[
+                header(vec![(kw("copy-result-type"), kw("map"))]),
+                N::Vector(vec![N::MapEntry(Box::new((kw("a"), N::Long(1))))]),
+                done(),
+            ],
+            false,
+        );
+        assert_eq!(
+            result.unwrap(),
+            Response::Complete(N::Map(vec![(kw("a"), N::Long(1))]))
+        );
+    }
+
+    #[test]
+    fn copy_out_tx_response_reconstructs_datoms_and_tempids() {
+        let datom = N::Datom {
+            entity: 1,
+            attribute: Box::new(kw("user/name")),
+            value: Box::new(N::Text("alice".into())),
+            tx: Box::new(N::Long(2)),
+        };
+        let (result, poisoned, exhausted) = read_all(
+            &[
+                header(vec![
+                    (kw("db-info"), N::Map(vec![(kw("max-tx"), N::Long(2))])),
+                    (kw("copy-meta"), kw("ignored")),
+                ]),
+                N::Vector(vec![
+                    datom.clone(),
+                    N::MapEntry(Box::new((N::Long(-1), N::Long(1)))),
+                ]),
+                N::Map(vec![(kw("type"), kw("copy-done"))]),
+            ],
+            true,
+        );
+        assert!(!poisoned && exhausted);
+        assert_eq!(
+            result.unwrap(),
+            Response::Complete(N::Map(vec![
+                (kw("tx-data"), N::Vector(vec![datom])),
+                (kw("tempids"), N::Map(vec![(N::Long(-1), N::Long(1))])),
+                (kw("db-info"), N::Map(vec![(kw("max-tx"), N::Long(2))])),
+            ]))
+        );
+    }
+
+    #[test]
+    fn copy_out_error_midstream_returns_error_and_stays_aligned() {
+        let err = N::Map(vec![
+            (kw("type"), kw("error-response")),
+            (kw("message"), N::Text("boom".into())),
+            (
+                kw("err-data"),
+                N::Map(vec![(kw("error"), kw("some/error"))]),
+            ),
+        ]);
+        let (result, poisoned, exhausted) =
+            read_all(&[header(vec![]), N::Vector(vec![N::Long(1)]), err], false);
+        assert!(!poisoned);
+        assert!(exhausted);
+        match result {
+            Ok(Response::Error(e)) => assert_eq!(e.message, "boom"),
+            other => panic!("expected error response, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn copy_out_binary_chunks_drained_then_refused_by_name() {
+        let (result, poisoned, exhausted) = read_all(
+            &[
+                header(vec![(kw("copy-format"), kw("binary-chunks"))]),
+                N::Vector(vec![N::Bytes(vec![1, 2, 3])]),
+                N::Map(vec![
+                    (kw("type"), kw("copy-done")),
+                    (kw("checksum"), N::Text("deadbeef".into())),
+                ]),
+            ],
+            false,
+        );
+        assert!(!poisoned, "drained stream stays aligned");
+        assert!(exhausted);
+        match result {
+            Err(Error {
+                kind: ErrorKind::UnsupportedFeature { feature },
+                ..
+            }) => assert!(feature.contains("binary"), "{feature}"),
+            other => panic!("expected refusal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn copy_out_eof_midstream_poisons_connection() {
+        let (result, poisoned, _) = read_all(&[header(vec![]), N::Vector(vec![N::Long(1)])], false);
+        assert!(poisoned, "incomplete stream must discard connection");
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn unexpected_copy_in_first_frame_poisons_connection() {
+        let (result, poisoned, _) =
+            read_all(&[N::Map(vec![(kw("type"), kw("copy-in-response"))])], true);
+        assert!(poisoned);
+        assert!(result.is_err());
+    }
 }

@@ -98,18 +98,30 @@
         result (run)]
     [(/ (- (System/nanoTime) start) 1e6) result]))
 
+(defn- warmup [task trial]
+  ;; The batch queries used to depend on the slow window queries to warm
+  ;; shared JVM code. Give them their own warmup, capped for large inputs.
+  (let [limit (case task :hadamard 128 :k-means 32 1)
+        start (System/nanoTime)]
+    (loop [i 1]
+      (trial)
+      (if (and (< i limit)
+               (< (- (System/nanoTime) start) 2000000000))
+        (recur (inc i))
+        i))))
+
 (defn measure
-  "Run one warmup and three timed calls, checking every materialized result.
+  "Warm up and time three calls, checking every materialized result.
    A native harness can supply its own elapsed time alongside the rows."
   [n task parameter answer run]
   (let [trial   (fn []
                   (let [[ms result] (run)]
                     (check! task answer result)
                     ms))
-        _       (trial)
+        warmups (warmup task trial)
         samples (vec (repeatedly 3 trial))]
     {:task task :n n :parameter parameter :rows (count answer)
-     :median-ms (second (sort samples)) :samples-ms samples}))
+     :warmups warmups :median-ms (second (sort samples)) :samples-ms samples}))
 
 (defn- check-size [n]
   (when-not (and (pos-int? n)

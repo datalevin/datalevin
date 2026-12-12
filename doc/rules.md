@@ -280,6 +280,42 @@ The engine can discard unrequested history when it proves that each
 iteration produces one round of a single predicate [3]. It still evaluates
 the intervening rounds needed to derive the requested result.
 
+### Compiled integer recurrences
+
+On an embedded JVM database, Datalevin can compile a recursive rule
+into a loop when each row has at most one successor. For example, this
+rule sums amounts at consecutive entity IDs starting at one.
+
+```clojure
+'[[(total ?i ?sum) [(ground 0) ?i] [(ground 0) ?sum]]
+  [(total ?next ?new)
+   (total ?i ?sum)
+   [(inc ?i) ?next]
+   [?next :amount ?x]
+   [(+ ?sum ?x) ?new]]]
+```
+
+The loop starts at position zero with one signed 64-bit accumulator.
+Each step advances by one and reads a single-valued attribute at the
+new position. A missing value ends the sequence. The rule still returns
+the seed and all derived rows, subject to the caller's bindings.
+
+The compiler supports checked `inc`, `+`, `-` and `*`. Two steps can split
+at the same positive threshold using `<` and `>=` on the previous position.
+The second step can then read a fixed distance back, as in a moving sum.
+Each iteration checks the query deadline. On overflow or a value of a
+different type, Datalevin discards the partial result and evaluates the
+rule normally. Other rule shapes continue through the existing evaluator.
+
+When two adjacent calls share their position variable, Datalevin can
+compute both accumulators in one loop and emit one row per position.
+For example, a moving sum and a moving sum of squares can share both the
+incoming and outgoing values. The compiler checks that each branch has
+the same guard and reads the same attributes at the same offsets. If
+the two rules could stop at different positions, they run separately.
+For a dense sequence over one attribute, the loop can read the attribute
+in bulk. Sparse sequences and pending transaction changes use point reads.
+
 ### Linear recursive EAV fast path
 
 For linear recursive EAV branches, the rule engine streams recursive candidates

@@ -6,6 +6,7 @@
    [clojure.test :refer [deftest is testing]]
    [datalevin.core :as d]
    [datalevin.query :as q]
+   [datalevin.query.execute.late :as late]
    [datalevin.query.optimizer.ordered-minimum :as minimum]))
 
 (def ^:private where
@@ -119,6 +120,24 @@
                         :in    [$ %]
                         :where [(r ?x ?y) (or [(= ?y 1)] [(= ?y 2)])]}
                       @conn '[[(r ?x ?y) [?x :p _] [(identity ?x) ?y]]]))))))
+
+(deftest bound-rule-supplies-lookup-keys
+  (let [rules  '{anc [[(anc ?x ?y) [?x :parent ?y]]
+                      [(anc ?x ?y) [?x :parent ?z] (anc ?z ?y)]]}
+        scan   '[?person :name ?name]
+        call   '(anc ?person ?root)
+        lookup '[?person :name "Ada"]]
+    (testing "the bound rule supplies entity IDs before reading names"
+      (doseq [body [[call scan] [scan call]]]
+        (is (= [call scan] (late/sort-late-clauses #{'?root} rules body))))
+      (is (= ['(anc ?person 1) scan]
+             (late/sort-late-clauses #{} rules [scan '(anc ?person 1)]))))
+    (testing "a constrained name or a free rule keeps the pattern first"
+      (is (= [lookup call]
+             (late/sort-late-clauses #{'?root} rules [call lookup])))
+      (is (= [scan call]
+             (late/sort-late-clauses #{'?root '?name} rules [call scan])))
+      (is (= [scan call] (late/sort-late-clauses #{} rules [call scan]))))))
 
 (deftest rule-inputs-do-not-depend-on-body-order
   (with-open [conn (d/create-conn nil {:node   {:db/unique

@@ -51,28 +51,46 @@
           (not (shape/placeholder? arg))))
       (shape/clause-args clause))))
 
+(defn- rule-probe-vars
+  "A ready rule with a bound input can supply keys for a later EAV lookup."
+  [bound rules todo ready]
+  (when (seq rules)
+    (reduce
+      (fn [vars idx]
+        (let [{:keys [clause provides]} (nth todo idx)]
+          (if (and (late-rule-call? rules clause)
+                   (pos? (bound-rule-arg-count bound clause)))
+            (into vars provides)
+            vars)))
+      #{} ready)))
+
 (defn- best-ready-late-clause
   "Choose among ready clauses by what they do, never by where the query
    wrote them: predicate filters first, since they only shrink the relation
    and need no index work; then other filters such as not and or; then
    function and other bindings; then rule calls, those with more bound
-   arguments first, so evaluation starts from the more selective side of a
-   rule DAG."
+   arguments first. Defer an unbound attribute scan when a ready rule can
+   supply its lookup key."
   [bound rules todo ready]
-  (first
-    (sort-by
-      (fn [idx]
-        (let [{:keys [clause provides]} (nth todo idx)
-              rule?                     (late-rule-call? rules clause)]
-          [(cond
-             (and (every? bound provides)
-                  (shape/predicate-clause?
-                    (shape/strip-clause-source clause))) 0
-             (every? bound provides)                    1
-             (not rule?)                                2
-             :else                                      3)
-           (if rule? (- (long (bound-rule-arg-count bound clause))) 0)]))
-      ready)))
+  (let [probes (rule-probe-vars bound rules todo ready)]
+    (first
+      (sort-by
+        (fn [idx]
+          (let [{:keys [clause provides]} (nth todo idx)
+                rule?                     (late-rule-call? rules clause)
+                form                      (shape/strip-clause-source clause)]
+            [(cond
+               (and (every? bound provides)
+                    (shape/predicate-clause? form)) 0
+               (every? bound provides)             1
+               rule?                               3
+               (and (seq probes)
+                    (shape/variable-eav-pattern? form)
+                    (not-any? bound provides)
+                    (some probes provides))        4
+               :else                               2)
+             (if rule? (- (long (bound-rule-arg-count bound clause))) 0)]))
+        ready))))
 
 (defn- bound-field-deps
   [sources clause]
