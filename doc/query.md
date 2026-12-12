@@ -859,6 +859,11 @@ requires at least one computed aggregate input, double inputs for every
 sum and average, and group keys already present in the scan row. The
 function runs all filters before looking up or changing the group.
 
+For these plans, `:primitive-inputs` counts projected double columns
+decoded into reusable cells private to each worker. Group keys keep
+their ordinary representation so that later rows cannot change them.
+An unexpected encoding goes through the ordinary value decoder.
+
 This path supports binary `+`, `-` and `*` on longs and doubles, including
 nested expressions, and `<`, `<=`, `>` and `>=` on two longs, two doubles
 or two strings. Unsupported expressions keep the ordinary evaluator.

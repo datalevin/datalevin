@@ -1331,6 +1331,19 @@
   (.position bf 4)
   (get-value bf 2))
 
+(defn inline-double?
+  "Recognize an AVG with four aid bytes, a tag, a double and a trailer."
+  [^ByteBuffer bf]
+  (and (== 15 (.limit bf))
+       (== (long c/type-double) (long (.get bf 4)))
+       (== (long c/separator) (long (.get bf 13)))
+       (== (long c/false-value) (long (.get bf 14)))))
+
+(defn avg->double
+  "Read an inline-double? value without boxing or moving the buffer."
+  ^double [^ByteBuffer bf]
+  (decode-double (.getLong bf 5)))
+
 (defn- indexable->retrieved
   [^Indexable i]
   (Retrieved. (.-e i) (.-a i) (.-v i) (.-g i)))

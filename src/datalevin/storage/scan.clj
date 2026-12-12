@@ -37,7 +37,7 @@
    [org.eclipse.collections.impl.list.mutable FastList]
    [org.eclipse.collections.impl.map.mutable.primitive LongObjectHashMap]
    [datalevin.bits Indexable Retrieved]
-   [datalevin.cpp Cursor EavProjection EavStringCache]))
+   [datalevin.cpp Cursor EavProjection EavProjection$DoubleCell EavStringCache]))
 
 (defn e-aid-v->datom
   [store e-aid-v]
@@ -816,10 +816,9 @@
               (consume! row))
             (recur (inc visited))))))))
 
-(defn- fold-projected-cached-rows
+(defn- fold-projected-specialized-rows
   [^EavProjection projection lmdb ^ints columns ^objects row consume! check!
-   entity-value?
-   ^objects caches ^ints active]
+   entity-value? ^objects decoders ^ints active]
   (let [n (alength columns)]
     (loop [visited (long 0)]
       (if (zero? (aget active 0))
@@ -835,43 +834,53 @@
                   (when entity-value?
                     (aset row 0 (Long/valueOf (.entity projection))))
                   (dotimes [i n]
-                    (let [value                 (.value projection i)
-                          ^EavStringCache cache (aget caches i)]
+                    (let [value   (.value projection i)
+                          decoder (aget decoders i)]
                       (aset row (aget columns i)
-                            (if cache
-                              (or (.lookup cache value)
-                                  (let [decoded (idx/avg-buffer->v lmdb value)]
-                                    (if (.isEnabled cache)
-                                      (.remember cache decoded)
-                                      (do
-                                        (aset caches i nil)
-                                        (aset active 0 (dec (aget active 0)))
-                                        decoded))))
-                              (idx/avg-buffer->v lmdb value)))))
+                            (cond
+                              (instance? EavProjection$DoubleCell decoder)
+                              (if (b/inline-double? value)
+                                (do (set! (.-value ^EavProjection$DoubleCell
+                                                   decoder)
+                                          (b/avg->double value))
+                                    decoder)
+                                (idx/avg-buffer->v lmdb value))
+                              decoder
+                              (let [^EavStringCache cache decoder]
+                                (or (.lookup cache value)
+                                    (let [v (idx/avg-buffer->v lmdb value)]
+                                      (if (.isEnabled cache)
+                                        (.remember cache v)
+                                        (do
+                                          (aset decoders i nil)
+                                          (aset active 0 (dec (aget active 0)))
+                                          v)))))
+                              :else (idx/avg-buffer->v lmdb value)))))
                   (consume! row))
                 (recur (inc visited))))))))))
 
 (defn- fold-projected-entity-rows
   [^EavProjection projection lmdb ^ints columns ^objects row consume! check!
-   entity-value?
-   ^ints string-cache-capacities]
+   entity-value? ^ints string-cache-capacities]
   (with-open [projection projection]
-    (if (and *cache-string-values?*
-             string-cache-capacities)
-      (let [n      (alength columns)
-            caches (object-array n)
-            active (int-array 1)]
-        (dotimes [i n]
-          (let [capacity (aget string-cache-capacities i)]
-            (when (pos? capacity)
-              (aset caches i (EavStringCache. capacity c/type-string
-                                              c/false-value))
-              (aset active 0 (inc (aget active 0))))))
-        (fold-projected-cached-rows projection lmdb columns row consume! check!
-                                    entity-value?
-                                    caches active))
-      (fold-projected-uncached-rows projection lmdb columns row consume! check!
-                                    entity-value?))))
+    (let [n        (alength columns)
+          decoders (object-array n)
+          active   (int-array 1)]
+      (dotimes [i n]
+        (let [cell     (aget row (aget columns i))
+              capacity (if (and *cache-string-values?*
+                                string-cache-capacities)
+                         (aget string-cache-capacities i) 0)
+              decoder
+              (cond
+                (instance? EavProjection$DoubleCell cell) cell
+                (pos? capacity)
+                (EavStringCache. capacity c/type-string c/false-value))]
+          (when decoder
+            (aset decoders i decoder)
+            (aset active 0 (inc (aget active 0))))))
+      (fold-projected-specialized-rows projection lmdb columns row consume!
+                                       check! entity-value? decoders active))))
 
 (defn- fold-unprojected-entity-rows
   [dbi rtx cur lmdb ^ints aids ^ints columns ^objects row consume! check!
@@ -934,6 +943,9 @@
   an invocation-local cancellation check. Return true on completion, or nil
   before delivering any rows if the optional schema revision has changed.
   Set entity-value? false only when the consumer does not read column zero.
+  A compiled consumer can initialize a column with a borrowed DoubleCell.
+  Projection mutates the cell only for inline doubles. Other values and
+  ordinary scans use boxed cells, which the consumer must handle.
   Optional entity-range is [inclusive-start exclusive-end], with nil end
   meaning unbounded. Every entity belongs to exactly one adjacent range."
   ([lmdb aids columns row consume! check!]

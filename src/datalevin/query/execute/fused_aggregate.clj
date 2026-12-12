@@ -27,6 +27,7 @@
    [datalevin.storage.scan :as scan]
    [datalevin.util :as u])
   (:import
+   [datalevin.cpp EavProjection$DoubleCell]
    [datalevin.db DB]
    [datalevin.storage Store]
    [datalevin.parser Aggregate BindScalar Constant DefaultSrc FindRel
@@ -57,6 +58,10 @@
 
 (def ^:dynamic *direct-updates?*
   "Pass computed doubles directly to the grouped reducer when eligible."
+  true)
+
+(def ^:dynamic *primitive-inputs?*
+  "Decode projected non-key doubles into worker-local primitive cells."
   true)
 
 (def ^:dynamic *max-groups*
@@ -159,6 +164,20 @@
 (def ^:private row-compiler
   (delay (requiring-resolve 'datalevin.query.execute.row-jvm/compile-program)))
 
+(defn- double-inputs
+  [{:keys [scan-columns program-columns program-types aggregate-columns
+           aggregate-operations materialization]}]
+  (when (and *primitive-inputs?*
+             *direct-updates?*
+             (#{:full :selective} (:mode materialization)))
+    (let [pairs    (map vector aggregate-columns aggregate-operations)
+          group    (for [[col op] pairs :when (= op GroupedAggregate/KEY)] col)
+          eligible (apply disj (set scan-columns) group)]
+      (not-empty (into #{} (for [[v col] program-columns
+                                 :when (and (= :double (program-types v))
+                                            (eligible col))]
+                             col))))))
+
 (defn- compile-rows
   [{:keys [summary program-columns program-clauses program-types columns]
     :as plan}
@@ -179,8 +198,10 @@
       (when (or (resolve/server-safe-resolver?)
                 (not-any? #(some? (resolve/resolve-sym %))
                           (shape/collect-vars (mapv last forms))))
-        (@row-compiler program-columns program-types forms
-                       (when *direct-updates?* plan))))))
+        (let [inputs (double-inputs plan)
+              direct (when *direct-updates?* (assoc plan :double-inputs inputs))
+              prog   (@row-compiler program-columns program-types forms direct)]
+          [prog (when (instance? ToIntBiFunction prog) inputs)])))))
 
 (defn- aggregate-plan
   [parsed columns entity]
@@ -455,44 +476,46 @@
 (defn- reduce-range
   [{:keys [database aids scan-columns columns input-columns input-values
            aggregate-columns aggregate-operations operations projector
-           schema-revision entity-value? materialization
+           double-inputs schema-revision entity-value? materialization
            string-cache-capacities]}
    entity-range]
   (let [accumulator (GroupedAggregate. aggregate-columns aggregate-operations)
         row         (object-array (count columns))
-        input-count (long-array 1)
         operations  (object-array operations)
-        fallback    (fn [row]
+        fallback    (fn [^objects row]
                       (when (project-row! operations row)
-                        (.add accumulator ^objects row)
-                        true))
+                        (.add accumulator row)))
         consume!
         (cond
           (instance? ToIntBiFunction projector)
-          (fn [row]
-            (case (.applyAsInt ^ToIntBiFunction projector row accumulator)
-              1 true
-              0 false
+          (fn [^objects row]
+            (when (neg? (.applyAsInt ^ToIntBiFunction projector row
+                                     accumulator))
+              ;; Only a guard miss needs boxed cells for the evaluator.
+              (doseq [col double-inputs]
+                (let [cell (aget row (int col))]
+                  (when (instance? EavProjection$DoubleCell cell)
+                    (aset row (int col)
+                          (.-value ^EavProjection$DoubleCell cell)))))
               (fallback row)))
           projector
-          (fn [row]
+          (fn [^objects row]
             (case (.applyAsInt ^ToIntFunction projector row)
-              1 (do (.add accumulator ^objects row) true)
-              0 false
+              1 (.add accumulator row)
+              0 nil
               (fallback row)))
           :else fallback)]
+    (doseq [col double-inputs]
+      (aset row (int col) (EavProjection$DoubleCell.)))
     (dotimes [i (count input-values)]
       (aset row (aget ^ints input-columns i) (nth input-values i)))
     (when (binding [scan/*selective-materialization?*
                     (= :selective (:mode materialization))]
             (scan/fold-entity-rows
               (.-lmdb ^Store (.-store ^DB database)) aids scan-columns row
-              (fn [^objects row]
-                (when (consume! row)
-                  (aset input-count 0 (unchecked-inc (aget input-count 0)))))
-              parallel/check! schema-revision (boolean entity-value?)
+              consume! parallel/check! schema-revision (boolean entity-value?)
               string-cache-capacities entity-range))
-      {:accumulator accumulator :input-tuples (aget input-count 0)})))
+      accumulator)))
 
 (defn- reduce-ordered-range
   [{:keys [database aids scan-columns columns aggregate-columns
@@ -588,10 +611,11 @@
             :as   plan}]
   (if (:ordered-aggregation plan)
     (execute-ordered context plan)
-    (let [projector (compile-rows plan context)
-          plan      (assoc plan :projector projector)
+    (let [[projector inputs] (compile-rows plan context)
+          plan      (assoc plan :projector projector :double-inputs inputs)
           summary   (cond-> summary
                       projector (assoc :row-execution :jvm)
+                      inputs (assoc :primitive-inputs (count inputs))
                       (instance? ToIntBiFunction projector)
                       (assoc :direct-updates true))
           participants
@@ -618,14 +642,10 @@
                             (every? some? partials))
                      partials [(reduce-range plan nil)])]
       (when (every? some? partials)
-        (let [^GroupedAggregate accumulator
-              (:accumulator (first partials))
-
-              _      (doseq [part (rest partials)]
-                       (.merge accumulator (:accumulator part)))
-
+        (let [^GroupedAggregate accumulator (first partials)
+              _      (doseq [part (rest partials)] (.merge accumulator part))
               result {:rows         (mapv vec (.results accumulator))
-                      :input-tuples (reduce + (map :input-tuples partials))
+                      :input-tuples (.inputCount accumulator)
                       :group-count  (.groupCount accumulator)
                       :partitions   (count partials)}]
           (assoc context :rels [] :late-clauses []

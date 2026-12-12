@@ -12,6 +12,11 @@ import org.bytedeco.javacpp.PointerPointer;
 
 /** Borrow one entity's projected EAV values until the next cursor advance. */
 public final class EavProjection implements AutoCloseable {
+    /** Borrowed numeric input for a consumer that accepts primitive doubles. */
+    public static final class DoubleCell {
+        public double value;
+    }
+
     private static MethodHandle find(String name, Class<?> result, Class<?>... args) {
         try {
             return MethodHandles.publicLookup().findStatic(

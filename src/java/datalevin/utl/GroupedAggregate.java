@@ -11,6 +11,7 @@ package datalevin.utl;
 
 import clojure.lang.Numbers;
 import org.eclipse.collections.api.iterator.LongIterator;
+import org.eclipse.collections.impl.map.mutable.UnifiedMap;
 import org.eclipse.collections.impl.map.mutable.primitive.LongIntHashMap;
 
 import java.util.Arrays;
@@ -34,7 +35,7 @@ public final class GroupedAggregate {
     private final int[] columns;
     private final int[] operations;
     private final int[] groupColumns;
-    private final Map<Object, Object> groups = new QueryKey.KeyMap();
+    private final Map<Object, Object> groups;
     private final GroupKey lookup;
 
     public GroupedAggregate(int[] columns, int[] operations) {
@@ -42,6 +43,9 @@ public final class GroupedAggregate {
         this.operations = operations.clone();
         int n = 0;
         for (int operation : operations) if (operation == KEY) n++;
+        // GroupKey already implements query equality and the tuple hash.
+        // Only a bare key needs the map's custom hashing strategy.
+        groups = n == 1 ? new QueryKey.KeyMap() : new UnifiedMap<>();
         groupColumns = new int[n];
         for (int i = 0, j = 0; i < operations.length; i++) {
             if (operations[i] == KEY) groupColumns[j++] = columns[i];
@@ -171,6 +175,15 @@ public final class GroupedAggregate {
 
     /** Number of groups retained, without materializing the final rows. */
     public int groupCount() { return groups.size(); }
+
+    /** Count accepted inputs once after merging bounded scan groups. */
+    public long inputCount() {
+        long total = 0;
+        for (Object state : groups.values()) {
+            total = Math.addExact(total, ((Group) state).count);
+        }
+        return total;
+    }
 
     /** Combine disjoint input partitions before finalizing averages. */
     public void merge(GroupedAggregate other) {

@@ -15,6 +15,7 @@
    [clojure.asm ClassWriter Opcodes Type]
    [clojure.asm.commons GeneratorAdapter Method]
    [clojure.lang Numbers Util]
+   [datalevin.cpp EavProjection$DoubleCell]
    [datalevin.utl GroupedAggregate GroupedAggregate$Group]
    [java.util.function ToIntBiFunction ToIntFunction]))
 
@@ -139,7 +140,7 @@
       (.invokeVirtual gen group (Method. "addDouble" "(ID)V")))
     (.pop gen)))
 
-(defn- emit-program [^ClassWriter writer guards ops adds]
+(defn- emit-program [^ClassWriter writer guards ops adds inputs]
   (let [method (Method. "applyAsInt" (if adds
                                       "(Ljava/lang/Object;Ljava/lang/Object;)I"
                                       "(Ljava/lang/Object;)I"))
@@ -147,10 +148,15 @@
         miss   (.newLabel gen)
         reject (.newLabel gen)
         array  (Type/getType (class (object-array 0)))
+        cell   (Type/getType EavProjection$DoubleCell)
         locals (when adds
-                 (into {} (for [[action index expr] ops
-                                :when (= :store action)]
-                            [index (.newLocal gen (primitive (first expr)))])))]
+                 (into {}
+                       (concat
+                         (for [col inputs]
+                           [col (.newLocal gen Type/DOUBLE_TYPE)])
+                         (for [[action index expr] ops
+                               :when (= :store action)]
+                           [index (.newLocal gen (primitive (first expr)))]))))]
     (.visitCode gen)
     (.loadArg gen 0)
     (.checkCast gen array)
@@ -159,8 +165,14 @@
     ;; runs the ordinary program once on this row.
     (doseq [[kind _ index] guards]
       (load-slot gen index)
-      (.instanceOf gen (Type/getType ^Class (boxed kind)))
+      (.instanceOf gen (if (contains? inputs index)
+                         cell (Type/getType ^Class (boxed kind))))
       (.ifZCmp gen GeneratorAdapter/EQ miss))
+    (doseq [col inputs]
+      (load-slot gen col)
+      (.checkCast gen cell)
+      (.getField gen cell "value" Type/DOUBLE_TYPE)
+      (.storeLocal gen (int (locals col))))
     (doseq [[action target a b] ops]
       (if (= action :store)
         (if adds
@@ -200,11 +212,14 @@
         (let [used   (into #{} (filter symbol?)
                            (tree-seq sequential? seq forms))
               adds   (updates env ops plan)
+              inputs (when adds (:double-inputs plan))
               ;; Also guard SUM/AVG inputs outside the expressions.
               slots  (into #{} (map second) adds)
               guards (for [[sym [_ _ col :as input]] env
-                           :when (or (used sym) (slots col))]
+                           :when (or (used sym)
+                                     (slots col)
+                                     (contains? inputs col))]
                        input)]
           (jvm/implementation
             (if adds ToIntBiFunction ToIntFunction)
-            #(emit-program % guards ops adds)))))))
+            #(emit-program % guards ops adds inputs)))))))

@@ -289,9 +289,7 @@ fn dispatch_with_dictionaries(request: &Value, dictionaries: &mut Vec<Dictionary
         | "bits/bitmap64-min"
         | "bits/bitmap64-max"
         | "bits/bitmap64->longs" => bitmap64_operation(operation, arguments),
-        "protocol/negotiate-wire-opts" => {
-            protocol_negotiate_operation(arguments)
-        }
+        "protocol/negotiate-wire-opts" => protocol_negotiate_operation(arguments),
         "echo" | "bits/serialize" | "bits/deserialize" | "bits/encode-base64"
         | "bits/decode-base64" | "bits/encode-bigint" | "bits/decode-bigint" => {
             let [argument] = arguments.as_slice() else {
@@ -676,56 +674,50 @@ fn open_compression_operation(arguments: &[Value], dictionaries: &mut Vec<Dictio
     }
 }
 
-
-/// `datalevin.protocol/negotiate-wire-opts` (one-arg form): local
-/// compression is `:zstd` by default; it survives only when the peer
-/// advertises `:zstd`, and peer settings (when claimed) supply the
-/// threshold/level. Mirrors the JVM result shape the protocol test
-/// asserts on (`:compression` is `:zstd` or nil).
+/// `datalevin.protocol/negotiate-wire-opts` (one-arg form), routed
+/// through the production Rust client's negotiation (`frame::negotiate`)
+/// so a production regression fails this compatibility test.
 fn protocol_negotiate_operation(arguments: &[Value]) -> Value {
     let [argument] = arguments else {
         return protocol_error("protocol/negotiate-wire-opts requires exactly one argument");
     };
-    let Some(caps) = field(argument, "value")
-        .filter(|_| field(argument, "kind") == Some(&keyword("value")))
+    let Some(caps) =
+        field(argument, "value").filter(|_| field(argument, "kind") == Some(&keyword("value")))
     else {
-        return protocol_error(
-            "protocol/negotiate-wire-opts requires a value argument descriptor",
-        );
+        return protocol_error("protocol/negotiate-wire-opts requires a value argument descriptor");
     };
-    let peer_zstd = matches!(field(caps, "compression"), Some(Value::Vector(items))
-        if items
-            .iter()
-            .any(|i| matches!(i, Value::Keyword(k) if &**k == "zstd")));
-    let settings = matches!(field(caps, "compression-settings?"), Some(Value::Bool(true)));
-    let threshold = if settings {
-        match field(caps, "compression-threshold") {
-            Some(v @ Value::Long(_)) => v.clone(),
-            _ => Value::Long(8192),
-        }
-    } else {
-        Value::Long(8192)
+    // Production negotiation path (datalevin-client frame::negotiate)
+    // with the JVM one-arg defaults as local opts: compression on,
+    // threshold 8192, level 3; peer settings then override. The
+    // result is translated back to the JVM wire-opts map shape the
+    // protocol test asserts on (`:compression` is `:zstd` or nil).
+    let peer = datalevin_client::frame::Capabilities::parse(caps);
+    let local = datalevin_client::frame::WireOpts {
+        compression: true,
+        ..Default::default()
     };
-    let level = if settings {
-        match field(caps, "compression-level") {
-            Some(v @ Value::Long(_)) => v.clone(),
-            _ => Value::Long(3),
-        }
-    } else {
-        Value::Long(3)
-    };
+    let (negotiated, _) = datalevin_client::frame::negotiate(&peer, local);
     success(map(vec![
         (
             "compression",
-            if peer_zstd {
+            if negotiated.compression {
                 keyword("zstd")
             } else {
                 Value::Null
             },
         ),
-        ("compression-threshold", threshold),
-        ("compression-level", level),
-        ("max-message-size", Value::Long(64 * 1024 * 1024)),
+        (
+            "compression-threshold",
+            Value::Long(negotiated.compression_threshold as i64),
+        ),
+        (
+            "compression-level",
+            Value::Long(negotiated.compression_level as i64),
+        ),
+        (
+            "max-message-size",
+            Value::Long(negotiated.max_message_size as i64),
+        ),
     ]))
 }
 

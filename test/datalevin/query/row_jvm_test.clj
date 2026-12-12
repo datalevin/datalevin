@@ -1,14 +1,56 @@
 (ns datalevin.query.row-jvm-test
   (:require
    [clojure.test :refer [deftest is testing]]
+   [datalevin.bits :as bits]
    [datalevin.built-ins :as built-ins]
    [datalevin.core :as d]
    [datalevin.query :as q]
    [datalevin.query.execute.fused-aggregate :as fused]
-   [datalevin.query.execute.row-jvm :as row-jvm])
+   [datalevin.query.execute.row-jvm :as row-jvm]
+   [datalevin.query.optimizer.parallel :as parallel]
+   [datalevin.storage.scan :as scan])
   (:import
    [datalevin.utl GroupedAggregate]
+   [java.nio ByteBuffer]
    [java.util.function ToIntBiFunction ToIntFunction]))
+
+(deftest projected-double-codec
+  (let [encoded (fn [v t]
+                  (ByteBuffer/wrap
+                    (bits/indexable-bytes (bits/indexable 1 12 v t 0))))]
+    (doseq [v [0.0 -0.0 -1.25 42.5 Double/MIN_VALUE Double/MAX_VALUE
+               ##Inf ##-Inf]]
+      (let [^ByteBuffer buf (encoded v :db.type/double)]
+        (is (bits/inline-double? buf))
+        (is (= (Double/doubleToRawLongBits
+                 (bits/avg->inline-value (.duplicate buf)))
+               (Double/doubleToRawLongBits (bits/avg->double buf))))
+        (is (zero? (.position buf)))))
+    (is (not (bits/inline-double? (encoded 1 :db.type/long))))
+    (is (not (bits/inline-double? (ByteBuffer/allocate 0))))
+    (doseq [i [4 13 14]]
+      (let [^ByteBuffer buf (encoded 1.0 :db.type/double)]
+        (.put buf (int i) (byte 17))
+        (is (not (bits/inline-double? buf)))))))
+
+(deftest composite-keys-keep-query-equality
+  (let [make-acc #(GroupedAggregate.
+                    (int-array [0 1 2])
+                    (int-array [GroupedAggregate/KEY GroupedAggregate/KEY
+                                GroupedAggregate/COUNT]))
+        ^GroupedAggregate a (make-acc)
+        ^GroupedAggregate b (make-acc)]
+    ;; The strings collide. Equal byte arrays are distinct objects.
+    (doseq [s ["Aa" "BB"]]
+      (.add a (object-array [s (byte-array [1]) 1]))
+      (.add b (object-array [s (byte-array [1]) 2])))
+    (.add a (object-array [(int 7) :x 3]))
+    (.add b (object-array [(long 7) :x 4]))
+    (.merge a b)
+    (is (= 6 (.inputCount a)))
+    (is (= 3 (.groupCount a)))
+    (is (= {"Aa" 2 "BB" 2 7 2}
+           (into {} (map (juxt first last)) (.results a))))))
 
 (deftest guarded-row-program
   (let [^ToIntFunction program
@@ -184,3 +226,40 @@
             (is (= :hash (:aggregation summary)))
             (is (nil? (:row-execution summary)))
             (is (= #{["a" 1.5] ["b" 1.75]} (set (d/q division @conn))))))))))
+
+(deftest primitive-inputs-exclude-group-keys
+  (let [spec (assoc schema :tax {:db/valueType :db.type/double})
+        form '[:find ?g ?price (sum ?total) (avg ?tax) (count ?e)
+               :where [?e :g ?g] [?e :price ?price] [?e :tax ?tax]
+               [(* ?price (+ 1.0 ?tax)) ?total]]]
+    (with-open [conn (d/create-conn nil spec {:background-sampling? false})]
+      (d/transact! conn
+        (conj (vec (mapcat (fn [_]
+                            [{:g "a" :price 1.0 :tax 0.5}
+                             {:g "a" :price 2.0 :tax 0.25}
+                             {:g "a" :price 1.0 :tax -0.5}])
+                          (range 64)))
+              {:g "b" :price 3.0}))
+      (binding [q/*cache?* false
+                fused/*min-input* 0
+                fused/*min-scan-fraction* 0
+                fused/*compile-min-input* 0
+                parallel/*scan-rows-per-worker* 1]
+        (doseq [mode [:ordinary :full :selective]
+                strings? [false true]]
+          (binding [scan/*project-entity-rows?* (not= mode :ordinary)
+                    scan/*selective-materialization?* (= mode :selective)
+                    scan/*cache-string-values?* strings?]
+            (let [db       @conn
+                  plan     (:fused-aggregation (d/explain {:run? true} form db))
+                  expected #{["a" 1.0 128.0 0.0 128]
+                             ["a" 2.0 160.0 0.25 64]}]
+              (is (= 192 (:input-tuples plan)))
+              (is (= 2 (:group-count plan)))
+              (is (= (when (not= :ordinary
+                                 (get-in plan [:eav-materialization :mode]))
+                       1)
+                     (:primitive-inputs plan)))
+              (is (= expected (set (d/q form db))))
+              (binding [fused/*primitive-inputs?* false]
+                (is (= expected (set (d/q form db))))))))))))
