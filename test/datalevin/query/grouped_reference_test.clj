@@ -80,3 +80,35 @@
             (is (= (:result explain)
                    (binding [grouped/*enabled?* false]
                      (d/q form @conn 19 50))))))))))
+
+(deftest grouped-reference-prunes-the-ordered-scan-to-the-date-domain
+  (with-open [^java.lang.AutoCloseable conn
+              (d/create-conn nil schema {:background-sampling? false})]
+    (d/transact!
+      conn
+      (concat [{:db/id 9999 :record/day 50 :record/owner 1}
+               {:db/id 10000 :record/day 20 :record/owner 1}
+               {:db/id 16500 :record/day 50 :record/owner 1}
+               {:db/id 17000 :record/day 21 :record/owner 2}
+               {:db/id 17001 :record/day 50 :record/root 10000}
+               {:db/id 17002 :record/day 50 :record/owner 2}]
+              (for [i (range 6000)]
+                {:db/id (+ 10001 i) :record/day 20
+                 :record/root (nth [10000 17000 16500 9999 17002] (mod i 5))})
+              (for [id (range 18000 21000)]
+                {:db/id id :record/day 50 :record/root id})))
+    (binding [q/*cache?* false
+              parallel/*max-workers* 2
+              parallel/*scan-rows-per-worker* 128
+              parallel/*witness-keys-per-worker* 64]
+      (let [explain (d/explain {:run? true} query @conn 20 21)
+            summary (:fused-aggregation explain)
+            expected #{[1 1 1200] [2 1 1200]}]
+        (is (= expected (set (:result explain))))
+        (is (= expected (set (binding [grouped/*range-pruning?* false]
+                              (d/q query @conn 20 21)))))
+        (is (= :scan (:access summary)))
+        (is (= [[:closed 10000] [:closed 17000]]
+               (get-in summary [:scan-range :window])))
+        (is (= 3 (get-in summary [:scan-range :root-keys])))
+        (is (= 3601 (get-in summary [:scan-range :reference-rows])))))))

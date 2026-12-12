@@ -132,7 +132,8 @@
   "Compare ordered scan ranges covering the same exact key domain."
   [full bounded n live-keys live-postings]
   (let [original (access-costs full n live-keys live-postings)
-        pruned   (when bounded (access-costs bounded n live-keys live-postings))]
+        pruned   (when bounded
+                   (access-costs bounded n live-keys live-postings))]
     (if (and pruned (< (:scan pruned) (:scan original)))
       (assoc pruned :scan-range bounded)
       (assoc original :scan-range full))))

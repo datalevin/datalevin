@@ -3,5 +3,12 @@
  :aliases
  {:bench {:jvm-opts ["-Xmx8g" "-Dclojure.compiler.direct-linking=true"]
           :main-opts ["-m" "temporel-bench.core"]}
+  :compare
+  {:extra-deps {org.duckdb/duckdb_jdbc {:mvn/version "2.0.1.0"}
+                local/openrulebench    {:local/root "../openrulebench"}}
+   :jvm-opts   ["-Xmx8g" "-Dclojure.compiler.direct-linking=true"]
+   :main-opts  ["-m" "temporel-bench.compare"]}
+  :check {:extra-paths ["test"]
+          :main-opts ["-m" "temporel-bench.compare-test"]}
   :test  {:extra-paths ["test"]
           :main-opts ["-m" "temporel-bench.core-test"]}}}

@@ -280,9 +280,10 @@
                 (scan-chunk in)))))))))
 
 (defn- parallel-ave-tuples
-  "Materialize a large AVE scan in parallel chunks, or return nil. A string
-  posting scan tests distinct values instead, and writes stay serial."
-  [lmdb schema attr val-ranges vpred get-v?]
+  "Scan a large AVE range in parallel chunks, passing their tuples to emit in
+  index order. Return nil when it stays serial: a string posting scan tests
+  distinct values instead, and writes stay serial."
+  [lmdb schema attr val-ranges vpred get-v? emit]
   (when-let [props (schema attr)]
     (let [vt (idx/storage-type lmdb props)]
       (when (and *parallel-list-scan?*
@@ -294,7 +295,7 @@
                            (= val-ranges
                               [[[:closed c/v0] [:closed c/vmax]]]))))
         (ave-tuples-parallel lmdb (props :db/aid) vt val-ranges vpred
-                             get-v?)))))
+                             get-v? emit)))))
 
 (defn- ave-filter-bound-id-list*
   [lmdb ^List in value-idx aid value-type bound-id]
@@ -1136,33 +1137,38 @@
     (.ave-tuples store out attr val-range vpred get-v? nil))
   (ave-tuples [_ out attr val-ranges vpred get-v? indices]
     (when-let [props (schema attr)]
-      (let [aid (props :db/aid)
-            vt  (idx/storage-type lmdb props)]
-        (cond
-          (and vpred
-               (nil? indices)
-               (= vt :db.type/string)
-               (::qpred/value-scan (meta vpred))
-               (= val-ranges [[[:closed c/v0] [:closed c/vmax]]]))
-          (scans/string-posting-scan lmdb out aid vpred get-v?)
+      (or
+        ;; A pipe receives each chunk as soon as the chunks before it have.
+        (and (nil? indices)
+             (parallel-ave-tuples lmdb schema attr val-ranges vpred get-v?
+                                  #(p/add-batch out %)))
+        (let [aid (props :db/aid)
+              vt  (idx/storage-type lmdb props)]
+          (cond
+            (and vpred
+                 (nil? indices)
+                 (= vt :db.type/string)
+                 (::qpred/value-scan (meta vpred))
+                 (= val-ranges [[[:closed c/v0] [:closed c/vmax]]]))
+            (scans/string-posting-scan lmdb out aid vpred get-v?)
 
-          (and get-v?
-               vpred)
-          (ave-tuples-scan-need-v-vpred lmdb out vpred aid vt val-ranges
+            (and get-v?
+                 vpred)
+            (ave-tuples-scan-need-v-vpred lmdb out vpred aid vt val-ranges
+                                          indices)
+            vpred
+            (ave-tuples-scan-no-v-vpred lmdb out vpred aid vt val-ranges
                                         indices)
-          vpred
-          (ave-tuples-scan-no-v-vpred lmdb out vpred aid vt val-ranges indices)
-          get-v?
-          (ave-tuples-scan-need-v lmdb out aid vt val-ranges indices)
-          :else
-          (ave-tuples-scan-no-v lmdb out aid vt val-ranges indices)))))
+            get-v?
+            (ave-tuples-scan-need-v lmdb out aid vt val-ranges indices)
+            :else
+            (ave-tuples-scan-no-v lmdb out aid vt val-ranges indices))))))
 
   (ave-tuples-list [store attr val-ranges vpred get-v?]
-    (or (parallel-ave-tuples lmdb schema attr val-ranges vpred get-v?)
-        (let [out (FastList.)]
-          (.ave-tuples store out attr val-ranges vpred get-v? nil)
-          (p/remove-end-scan out)
-          out)))
+    (let [out (FastList.)]
+      (.ave-tuples store out attr val-ranges vpred get-v? nil)
+      (p/remove-end-scan out)
+      out))
 
   (sample-ave-tuples [store out attr mcount val-ranges vpred get-v?]
     (when mcount

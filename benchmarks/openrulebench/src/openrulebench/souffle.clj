@@ -300,7 +300,7 @@ int main(int argc, char** argv) {
                ["-g" cpp-file prog-file])))
 
 (defn- compile-embedded-harness!
-  [task program]
+  [task program harness]
   (let [dir          (str "/tmp/openrulebench-souffle-compiled-"
                           (UUID/randomUUID))
         _            (io/make-parents (str dir "/dummy"))
@@ -310,7 +310,7 @@ int main(int argc, char** argv) {
         binary       (str dir "/task-bench")]
     (try
       (spit prog-file program)
-      (spit harness-file embedded-harness-source)
+      (spit harness-file harness)
       (apply run-command! "Souffle C++ generation"
              (souffle-generation-args task cpp-file prog-file))
       (run-command-with-env! "Souffle harness compilation"
@@ -322,13 +322,24 @@ int main(int argc, char** argv) {
         (delete-flat-dir! dir)
         (throw e)))))
 
+(defn with-compiled-program
+  "Compile an unbound Soufflé program and run f with its binary and
+   temporary directory. The C++ harness includes task.cpp."
+  [program harness f]
+  (let [{:keys [dir binary]}
+        (compile-embedded-harness! {:binding :ff} program harness)]
+    (try
+      (f binary dir)
+      (finally (delete-flat-dir! dir)))))
+
 (defn- compiled-harness-for
   [task]
   (let [program (program-for-task task)]
     (or (get @compiled-harnesses program)
         (locking compiled-harnesses
           (or (get @compiled-harnesses program)
-              (let [compiled (compile-embedded-harness! task program)]
+              (let [compiled (compile-embedded-harness!
+                               task program embedded-harness-source)]
                 (swap! compiled-harnesses assoc program compiled)
                 compiled))))))
 

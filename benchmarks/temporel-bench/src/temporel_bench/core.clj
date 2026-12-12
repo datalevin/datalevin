@@ -73,43 +73,71 @@
                    (every? true? (map matches? a b)))
       (throw (ex-info "Wrong result" {:task task :expected a :actual b})))))
 
+(def cases
+  [[:win-sum 30] [:win-zscore 10] [:win-zscore 30]
+   [:hadamard 10] [:k-means 10]])
+
+(defn expected [rows task parameter]
+  (case task
+    :win-sum    (windows rows parameter false)
+    :win-zscore (windows rows parameter true)
+    :hadamard   (products rows parameter)
+    :k-means    (centers rows parameter)))
+
 (defn workloads [db rows]
-  [[:win-sum 30 (queries/win-sum db 30) (windows rows 30 false)]
-   [:win-zscore 10 (queries/win-zscore db 10) (windows rows 10 true)]
-   [:win-zscore 30 (queries/win-zscore db 30) (windows rows 30 true)]
-   [:hadamard 10 (queries/hadamard db 10) (products rows 10)]
-   [:k-means 10 (queries/k-means db 10) (centers rows 10)]])
+  (for [[task parameter] cases
+        :let [query (case task
+                      :win-sum    queries/win-sum
+                      :win-zscore queries/win-zscore
+                      :hadamard   queries/hadamard
+                      :k-means    queries/k-means)]]
+    [task parameter (query db parameter) (expected rows task parameter)]))
 
-(defn- measure [n [task parameter run expected]]
-  (let [trial (fn []
-                (binding [timeout/*deadline* (timeout/to-deadline 30000)]
-                  (let [start  (System/nanoTime)
-                        result (run)
-                        ms     (/ (- (System/nanoTime) start) 1e6)]
-                    (check! task expected result)
-                    ms)))]
-    (trial)
-    (let [samples (vec (repeatedly 3 trial))]
-      {:task task :n n :parameter parameter :rows (count expected)
-       :median-ms (second (sort samples)) :samples-ms samples})))
+(defn timed [run]
+  (let [start  (System/nanoTime)
+        result (run)]
+    [(/ (- (System/nanoTime) start) 1e6) result]))
 
-(defn run-benchmark [n heads?]
+(defn measure
+  "Run one warmup and three timed calls, checking every materialized result.
+   A native harness can supply its own elapsed time alongside the rows."
+  [n task parameter answer run]
+  (let [trial   (fn []
+                  (let [[ms result] (run)]
+                    (check! task answer result)
+                    ms))
+        _       (trial)
+        samples (vec (repeatedly 3 trial))]
+    {:task task :n n :parameter parameter :rows (count answer)
+     :median-ms (second (sort samples)) :samples-ms samples}))
+
+(defn- check-size [n]
   (when-not (and (pos-int? n)
                  (>= n 30))
     (throw (ex-info "Expected a size of at least 30" {:size n})))
+  n)
+
+(defn sizes [args]
+  (if (seq args) (mapv (comp check-size parse-long) args) [512 2048]))
+
+(defn run-rows [rows heads?]
   (binding [q/*cache?* false
             cache/*cache?* false]
     (with-open [conn (d/create-conn nil {} {:background-sampling? false})]
-      (let [rows (data n)]
-        (d/transact! conn rows)
-        (mapv #(measure n %)
-              (for [[task :as work] (workloads @conn rows)
-                    :when (or heads? (not= task :k-means))]
-                work))))))
+      (d/transact! conn rows)
+      (vec
+        (for [[task parameter run answer] (workloads @conn rows)
+              :when (or heads? (not= task :k-means))]
+          (measure (count rows) task parameter answer
+                   #(binding [timeout/*deadline* (timeout/to-deadline 30000)]
+                      (timed run))))))))
 
-(defn -main [& sizes]
+(defn run-benchmark [n heads?]
+  (run-rows (data (check-size n)) heads?))
+
+(defn -main [& args]
   (try
-    (doseq [n (if (seq sizes) (map parse-long sizes) [512 2048])
+    (doseq [n (sizes args)
             report (run-benchmark n true)]
       (prn report))
     (finally (shutdown-agents))))

@@ -576,11 +576,13 @@
        (= lv hv)))
 
 (defn ave-tuples-parallel
-  "Scan large AVE value ranges in rank-split key chunks on the common pool,
-  in index order. Return nil when the scan should stay serial: custom value
-  types and point ranges need whole-value checks, an opaque predicate cannot
-  be copied for each worker, and small ranges do not repay the split."
-  [lmdb aid vt val-ranges vpred get-v?]
+  "Scan large AVE value ranges in rank-split key chunks on the common pool.
+  Pass each chunk's tuples to emit in index order, as soon as the chunks
+  before it have been passed, and return true. Return nil when the scan
+  should stay serial: custom value types and point ranges need whole-value
+  checks, an opaque predicate cannot be copied for each worker, and small
+  ranges do not repay the split."
+  [lmdb aid vt val-ranges vpred get-v? emit]
   (when (and (not (map? vt))
              (qpred/forkable-predicate? vpred)
              (not-any? point-range? val-ranges))
@@ -591,29 +593,46 @@
           total        (long (reduce + 0 totals))
           participants (parallel-scan-participant-count total)]
       (when (< 1 participants)
-        (let [chunks (into []
-                           (mapcat
-                             (fn [k-range ^long n]
-                               (ave-range-chunks
-                                 lmdb k-range n
-                                 (max 1 (Math/round (/ (* (double n)
-                                                          participants)
-                                                       total)))))
-                             k-ranges totals))
-              scan-part
-              (fn [^List part]
-                (let [out   (FastList.)
-                      visit (ave-tuple-visitor
-                              lmdb out (qpred/fork-predicate vpred) get-v?)]
-                  (doseq [k-range part]
-                    (visit-list-key-range lmdb c/ave visit k-range
-                                          :raw :id true))
-                  out))]
+        (let [^List chunks
+              (into []
+                    (mapcat
+                      (fn [k-range ^long n]
+                        (ave-range-chunks
+                          lmdb k-range n
+                          (max 1 (Math/round (/ (* (double n) participants)
+                                                total)))))
+                      k-ranges totals))
+              scan-chunk
+              (fn [k-range]
+                (let [out (FastList.)]
+                  (visit-list-key-range
+                    lmdb c/ave
+                    (ave-tuple-visitor
+                      lmdb out (qpred/fork-predicate vpred) get-v?)
+                    k-range :raw :id true)
+                  out))
+              ^ForkJoinPool pool (ForkJoinPool/commonPool)
+              bindings           (get-thread-bindings)
+              futures            (ArrayList.)]
           (try
-            (ordered-parallel-list-chunks
-              (FastList. ^Collection chunks) participants scan-part)
+            (dotimes [i (dec (.size chunks))]
+              (let [k-range (.get chunks (inc i))]
+                (.add futures
+                      (.submit pool
+                               ^Callable
+                               (reify Callable
+                                 (call [_]
+                                   (with-bindings bindings
+                                     (scan-chunk k-range))))))))
+            (emit (scan-chunk (.get chunks 0)))
+            (dotimes [i (.size futures)]
+              (emit (.get ^Future (.get futures i))))
+            true
             (catch ExecutionException e
-              (throw (or (.getCause e) e)))))))))
+              (throw (or (.getCause e) e)))
+            (finally
+              (dotimes [i (.size futures)]
+                (.cancel ^Future (.get futures i) true)))))))))
 
 (defn group-counts
   [aids]

@@ -1,24 +1,45 @@
 # Temporel benchmark
 
-These local Datalevin queries adapt four workloads from sections 6.2–6.5
+Datalevin, DuckDB and compiled Soufflé run on the same seeded inputs.
+The four workloads adapt sections 6.2–6.5
 of [Optimizing Nested Recursive Queries](https://doi.org/10.1145/3639271)
-([paper](https://par.nsf.gov/servlets/purl/10518784)). They use our own
-seeded inputs and parameters. The timings measure Datalevin alone.
+([paper](https://par.nsf.gov/servlets/purl/10518784)).
+
+## Running the benchmark
 
 From this directory, after building the Java classes at the project root,
-run the tests and benchmark with Clojure CLI and JDK 21.
+run Datalevin alone with Clojure CLI and JDK 21.
 
 ```sh
 clojure -M:test
 clojure -M:bench 512 2048
 ```
 
-Each argument sets the number of vector elements or points. The default
-sizes are 512 and 2,048. Each size uses a temporary embedded database,
-Java random seed 396 and no query result cache. Each query gets one warmup
-and three measured calls with a 30-second deadline per call. The EDN output
-includes each time and the median in milliseconds. Loading, generating
-expected answers and checking results happen outside the timer.
+For all three engines, install 64-bit Soufflé with its C++ headers and
+compiler toolchain. Put `souffle` and `souffle-compile.py` on the path.
+The comparison alias supplies DuckDB through JDBC.
+
+```sh
+clojure -M:compare:check
+clojure -M:compare
+```
+
+Each size argument sets the number of vector elements or points. The
+defaults are 512 and 2,048. To run one comparison engine separately,
+use `clojure -M:compare duckdb 512` or `clojure -M:compare souffle 512`.
+The DuckDB command works without a Soufflé installation.
+
+## Timing
+
+Each query gets one warmup and three timed calls. The EDN output includes
+all samples and the median in milliseconds. Seed 396 generates the input.
+The timer includes execution and materializing all output rows. Loading,
+SQL preparation, Soufflé compilation and correctness checks are excluded.
+
+Datalevin runs embedded with result caching off. DuckDB uses one thread
+and returns rows through JDBC. Each Soufflé call uses a fresh single-threaded
+executable. Its timer includes copying the result into a C++ vector and
+excludes process startup and serialization.
 
 ## Workloads
 
@@ -33,7 +54,7 @@ expected answers and checking results happen outside the timer.
   ten times and requests just the final vector, following Figure 9.
 - **K-means** assigns 2D points to two centers for ten updates. Initial
   centers are (25, 25) and (75, 75). Ties go to the first center. Two
-  averages in one rule head compute the new coordinates. The private
+  averages in one Datalevin rule head compute the new coordinates. The
   point ID keeps repeated points distinct. The seeded inputs keep both
   groups populated.
 
@@ -44,7 +65,8 @@ results have an absolute tolerance of 1e-10.
 
 ## Release checks
 
-From the repository root, run `python3 script/release-perf.py 1.2.12 temporel`
+Release checks require only Datalevin. From the repository root, run
+`python3 script/release-perf.py 1.2.12 temporel`
 to compare the checkout against a published version. A slowdown of 1.25×
 or more on any median at either default size blocks release. For baselines
 through 1.2.12, K-means runs only in the correctness suite because it needs
