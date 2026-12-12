@@ -189,15 +189,34 @@ fn check_frame_size(total: usize, opts: &WireOpts) -> Result<()> {
     Ok(())
 }
 
+/// Map socket I/O errors: a blocking read/write that exceeds its
+/// SO timeout surfaces as TimedOut/WouldBlock and means the request
+/// deadline expired mid-frame — a Timeout, not a transport failure.
+fn client_io_error(e: std::io::Error) -> Error {
+    if matches!(
+        e.kind(),
+        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+    ) {
+        Error::new(
+            ErrorKind::Timeout { phase: "request" },
+            "Request deadline exceeded",
+        )
+    } else {
+        Error::from(e)
+    }
+}
+
 /// Read one frame. Returns `None` on clean EOF at a frame boundary.
 pub fn read_frame<R: Read>(reader: &mut R, opts: &WireOpts) -> Result<Option<Frame>> {
     let mut prefix = [0u8; HEADER_SIZE];
     match reader.read(&mut prefix[..1]) {
         Ok(0) => return Ok(None),
         Ok(_) => {}
-        Err(e) => return Err(Error::from(e)),
+        Err(e) => return Err(client_io_error(e)),
     }
-    reader.read_exact(&mut prefix[1..])?;
+    reader
+        .read_exact(&mut prefix[1..])
+        .map_err(client_io_error)?;
     let fmt = prefix[0];
     let format = fmt & FORMAT_MASK;
     let total = u32::from_be_bytes(prefix[1..].try_into().unwrap()) as usize;
@@ -226,7 +245,7 @@ pub fn read_frame<R: Read>(reader: &mut R, opts: &WireOpts) -> Result<Option<Fra
     }
     let payload_len = total - HEADER_SIZE;
     let mut bytes = vec![0u8; payload_len];
-    reader.read_exact(&mut bytes)?;
+    reader.read_exact(&mut bytes).map_err(client_io_error)?;
     let raw = if fmt & FLAG_ZSTD != 0 {
         decompress_zstd(&bytes, opts)?
     } else {
@@ -300,8 +319,8 @@ pub fn write_frame<W: Write>(writer: &mut W, value: &NippyValue, opts: &WireOpts
     framed.push(fmt);
     framed.extend_from_slice(&(total as u32).to_be_bytes());
     framed.extend_from_slice(&payload);
-    writer.write_all(&framed)?;
-    writer.flush()?;
+    writer.write_all(&framed).map_err(client_io_error)?;
+    writer.flush().map_err(client_io_error)?;
     Ok(())
 }
 

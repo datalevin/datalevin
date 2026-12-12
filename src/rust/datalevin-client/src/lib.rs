@@ -125,14 +125,16 @@ impl Client {
     }
 
     /// KV read: `:get-value` with `:args [db-name dbi-name key
-    /// :data :data true]` (the JVM batch-get shape). `dbi` may be
-    /// `None` for the default DBI.
-    pub fn kv_get(&self, db: &str, dbi: Option<&str>, key: &N) -> Result<Option<Value>> {
+    /// :data :data true]` (the JVM batch-get shape). A DBI name is
+    /// required — the wire path has no default DBI (nil names are
+    /// rejected or misrouted server-side); open it with `:open-dbi`
+    /// first.
+    pub fn kv_get(&self, db: &str, dbi: &str, key: &N) -> Result<Option<Value>> {
         let req = Request::new("get-value").with(
             "args",
             N::Vector(vec![
                 N::Text(db.to_string()),
-                dbi.map(|d| N::Text(d.to_string())).unwrap_or(N::Null),
+                N::Text(dbi.to_string()),
                 key.clone(),
                 N::Keyword("data".into()),
                 N::Keyword("data".into()),

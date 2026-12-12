@@ -845,6 +845,26 @@ ordered inputs and typed results for all three implementations. The
 [JVM tests](../test/datalevin/query/numeric_aggregate_test.clj) use query
 inputs so they can cover NaNs despite the [storage limits](limits.md).
 
+### Compiled row expressions
+
+For a large fused hash aggregate, the JVM can compile the filters and
+arithmetic bindings into one function shared by the scan workers. In
+`(d/explain {:run? true} query db)`, look for `:row-execution :jvm`
+under `:fused-aggregation`. Grouping and aggregation use the same reducers
+as the ordinary scan.
+
+When the plan also reports `:direct-updates true`, the compiled function
+passes double values directly to the group's sums and averages. This
+requires at least one computed aggregate input, double inputs for every
+sum and average, and group keys already present in the scan row. The
+function runs all filters before looking up or changing the group.
+
+This path supports binary `+`, `-` and `*` on longs and doubles, including
+nested expressions, and `<`, `<=`, `>` and `>=` on two longs, two doubles
+or two strings. Unsupported expressions keep the ordinary evaluator.
+If a row has an unexpected input type, the evaluator handles that row
+before the aggregate sees it.
+
 ### Native EAV materialization
 
 Eligible fused aggregate scans automatically choose full or selective native

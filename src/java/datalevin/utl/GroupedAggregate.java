@@ -106,6 +106,17 @@ public final class GroupedAggregate {
 
     /** Consume a borrowed engine tuple, retaining only per-group state. */
     public void add(Object[] tuple) {
+        consume(tuple, false);
+    }
+
+    /** Count a qualifying row whose sums are updated by the compiled code. */
+    public Group beginRow(Object[] tuple) {
+        return consume(tuple, true);
+    }
+
+    // Keep the ordinary per-column loop inline. The compiled path shares
+    // key lookup and counting, then supplies each update from a JVM local.
+    private Group consume(Object[] tuple, boolean direct) {
         Object key;
         if (groupColumns.length == 1) {
             key = tuple[groupColumns[0]];
@@ -122,13 +133,16 @@ public final class GroupedAggregate {
             for (int i = 0; i < operations.length; i++) {
                 group.values[i] = operations[i] == KEY ? tuple[columns[i]] : 0L;
             }
-            groups.put(key == lookup ? new GroupKey(lookup.values.clone()) : key, group);
+            groups.put(key == lookup ? new GroupKey(lookup.values.clone())
+                                     : key, group);
         }
         group.count++;
+        if (direct) return group;
         for (int i = 0; i < operations.length; i++) {
             if (operations[i] == SUM || operations[i] == AVG) {
                 Object value = tuple[columns[i]];
-                if (group.doubles != null && group.doubles[i] && value instanceof Double number) {
+                if (group.doubles != null && group.doubles[i]
+                        && value instanceof Double number) {
                     // Exactly the same left-to-right DoubleOps addition, with
                     // boxing deferred until output or a numeric-tower change.
                     group.sums[i] += number.doubleValue();
@@ -152,6 +166,7 @@ public final class GroupedAggregate {
                 }
             }
         }
+        return group;
     }
 
     /** Number of groups retained, without materializing the final rows. */
@@ -207,7 +222,8 @@ public final class GroupedAggregate {
         };
     }
 
-    private static final class Group {
+    /** A worker-local group. Compiled programs use output positions. */
+    public static final class Group {
         private final Object[] values;
         private double[] sums;
         private boolean[] doubles;
@@ -215,6 +231,21 @@ public final class GroupedAggregate {
         private Group(int width) {
             values = new Object[width];
         }
+
+        /** Compiled plans have bounded groups and verified double inputs. */
+        public void addDouble(int i, double input) {
+            if (doubles == null) {
+                doubles = new boolean[values.length];
+                sums = new double[values.length];
+            }
+            if (doubles[i]) {
+                sums[i] += input;
+            } else {
+                sums[i] = Numbers.add(values[i], input);
+                doubles[i] = true;
+            }
+        }
+
         private Object value(int i) {
             return doubles != null && doubles[i] ? Double.valueOf(sums[i]) : values[i];
         }

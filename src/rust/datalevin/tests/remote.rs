@@ -184,15 +184,26 @@ fn remote_facade_end_to_end() {
     // KV surface: open-kv, transact-kv put, get-value read.
     let kv_name = format!("r1a-kv-{unique}");
     let kv = conn.kv_database(&kv_name, None).expect("open-kv");
+    // An empty DBI name is rejected client-side, before any wire use.
+    let empty_err = kv
+        .put("", &Value::String("k1".into()), &Value::Long(1))
+        .expect_err("empty DBI name must be rejected");
+    assert!(
+        empty_err.message.contains("DBI name must not be empty"),
+        "{empty_err:?}"
+    );
+    assert!(
+        matches!(empty_err.kind, datalevin::ErrorKind::Protocol(_)),
+        "{empty_err:?}"
+    );
+
     kv.open_dbi("data", None).expect("open-dbi");
-    kv.put(Some("data"), &Value::String("k1".into()), &Value::Long(42))
+    kv.put("data", &Value::String("k1".into()), &Value::Long(42))
         .expect("kv put");
-    let got = kv
-        .get(Some("data"), &Value::String("k1".into()))
-        .expect("kv get");
+    let got = kv.get("data", &Value::String("k1".into())).expect("kv get");
     assert_eq!(got, Some(Value::Long(42)), "{got:?}");
     let missing = kv
-        .get(Some("data"), &Value::String("nope".into()))
+        .get("data", &Value::String("nope".into()))
         .expect("kv get missing");
     assert_eq!(missing, None, "{missing:?}");
 
@@ -226,8 +237,10 @@ fn lost_tx_reply_preserves_write_uncertainty() {
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut client) = stream else { continue };
-                let refused = refuse_next
-                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+                let refused =
+                    refuse_next.try_update(Ordering::SeqCst, Ordering::SeqCst, |n: usize| {
+                        n.checked_sub(1)
+                    });
                 if refused.is_ok() {
                     drop(client);
                     continue;
@@ -358,4 +371,191 @@ fn anonymous_connect_remote_fails_fast() {
         "{err:?}"
     );
     assert!(err.message.contains("Authentication failure"), "{err:?}");
+}
+
+/// Uncertainty-preservation regression: the relay drops the
+/// committed transaction's response, then answers the retry with a
+/// simulated non-retryable `:server/busy` error without forwarding
+/// it. The client must still surface `WriteIndeterminate` carrying
+/// the original operation id — the busy error on the retry does not
+/// establish the original outcome (the write had committed).
+#[test]
+#[ignore = "live JVM server required: DATALEVIN_TEST_SERVER"]
+fn lost_reply_then_error_response_preserves_indeterminate() {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    fn read_raw_frame(stream: &mut std::net::TcpStream) -> Option<Vec<u8>> {
+        let mut header = [0u8; 5];
+        stream.read_exact(&mut header).ok()?;
+        let total = u32::from_be_bytes(header[1..].try_into().unwrap()) as usize;
+        if total < 5 {
+            return None;
+        }
+        let mut frame = header.to_vec();
+        let mut rest = vec![0u8; total - 5];
+        stream.read_exact(&mut rest).ok()?;
+        frame.extend_from_slice(&rest);
+        Some(frame)
+    }
+
+    fn busy_error_frame() -> Vec<u8> {
+        let err = Value::Map(vec![
+            (kw("type"), kw("error-response")),
+            (
+                kw("message"),
+                Value::String("Database writer is busy; retry the request later".into()),
+            ),
+            (
+                kw("err-data"),
+                Value::Map(vec![
+                    (kw("error"), kw("server/busy")),
+                    (kw("retryable?"), Value::Bool(false)),
+                ]),
+            ),
+        ]);
+        let payload = datalevin::fast_freeze(&err).expect("freeze busy error");
+        let mut frame = vec![0x02u8]; // nippy, uncompressed
+        frame.extend_from_slice(&((payload.len() + 5) as u32).to_be_bytes());
+        frame.extend_from_slice(&payload);
+        frame
+    }
+
+    let addr = live_addr();
+    let tx_seen = Arc::new(AtomicUsize::new(0));
+    let listener = TcpListener::bind("127.0.0.1:0").expect("proxy bind");
+    let proxy_addr = listener.local_addr().unwrap().to_string();
+    {
+        let tx_seen = tx_seen.clone();
+        let target = addr.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut client) = stream else { continue };
+                let Ok(mut upstream) = std::net::TcpStream::connect(&target) else {
+                    continue;
+                };
+                let drop_this = Arc::new(AtomicBool::new(false));
+                let mut c2s_in = client.try_clone().unwrap();
+                let mut c2s_out = upstream.try_clone().unwrap();
+                let mut s2c_in = upstream.try_clone().unwrap();
+                let mut s2c_out = client.try_clone().unwrap();
+                let mut busy_out = client.try_clone().unwrap();
+                let (seen1, drop1) = (tx_seen.clone(), drop_this.clone());
+                std::thread::spawn(move || {
+                    while let Some(frame) = read_raw_frame(&mut c2s_in) {
+                        let is_tx = frame
+                            .windows(b"tx-data+db-info".len())
+                            .any(|w| w == b"tx-data+db-info");
+                        if is_tx {
+                            let n = seen1.fetch_add(1, Ordering::SeqCst);
+                            if n == 0 {
+                                // First attempt: forward, drop reply.
+                                drop1.store(true, Ordering::SeqCst);
+                            } else if n == 1 {
+                                // Retry: simulate a non-retryable
+                                // busy error locally; never forward.
+                                // Write BEFORE any shutdown: closing
+                                // the upstream first lets the s2c pump
+                                // EOF and shut the client socket before
+                                // the busy frame lands.
+                                let _ = busy_out.write_all(&busy_error_frame());
+                                let _ = busy_out.flush();
+                                let _ = busy_out.shutdown(std::net::Shutdown::Write);
+                                let _ = c2s_out.shutdown(std::net::Shutdown::Both);
+                                return;
+                            }
+                        }
+                        if c2s_out.write_all(&frame).is_err() {
+                            break;
+                        }
+                    }
+                    let _ = c2s_out.shutdown(std::net::Shutdown::Both);
+                });
+                std::thread::spawn(move || {
+                    while let Some(frame) = read_raw_frame(&mut s2c_in) {
+                        eprintln!(
+                            "relay: s2c frame len={} drop={}",
+                            frame.len(),
+                            drop_this.load(Ordering::SeqCst)
+                        );
+                        if drop_this.load(Ordering::SeqCst) {
+                            let _ = s2c_in.shutdown(std::net::Shutdown::Both);
+                            let _ = s2c_out.shutdown(std::net::Shutdown::Both);
+                            return;
+                        }
+                        if s2c_out.write_all(&frame).is_err() {
+                            break;
+                        }
+                    }
+                    let _ = s2c_out.shutdown(std::net::Shutdown::Both);
+                });
+                let _ = &mut client;
+                let _ = &mut upstream;
+            }
+        });
+    }
+
+    let conn = Connection::connect_remote_with(
+        &proxy_addr,
+        Some("datalevin"),
+        Some("datalevin"),
+        Duration::from_secs(30),
+    )
+    .expect("connect via relay");
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let db_name = format!("r1a-busy-retry-{unique}");
+    let schema = Value::Map(vec![(
+        kw("user/name"),
+        Value::Map(vec![(kw("db/valueType"), kw("db.type/string"))]),
+    )]);
+    let db = conn
+        .database_with_schema(&db_name, Some(&schema), None)
+        .expect("open via relay");
+
+    let tx = Value::Vector(vec![Value::Map(vec![
+        (kw("db/id"), Value::Long(-1)),
+        (kw("user/name"), Value::String("busy-alice".into())),
+    ])]);
+    let err = db
+        .transact(&tx)
+        .expect_err("lost reply + busy retry must not succeed");
+    assert_eq!(
+        err.kind,
+        datalevin::ErrorKind::WriteIndeterminate,
+        "{err:?}"
+    );
+    let op_id = err
+        .client_op_id()
+        .expect("indeterminate preserves original operation id");
+    let error_key = err
+        .data
+        .iter()
+        .find(|(k, _)| k.as_ref() == "error")
+        .map(|(_, v)| v.clone());
+    assert_eq!(
+        error_key,
+        Some(Value::Keyword(Keyword::from("ha/write-indeterminate"))),
+        "{err:?}"
+    );
+
+    // The write committed on the first attempt. Retrying with the
+    // preserved operation id returns the recorded outcome, and the
+    // entity exists exactly once.
+    db.transact_with_op(&tx, op_id)
+        .expect("retry with preserved op id");
+    let rows = db
+        .query("[:find ?e :where [?e :user/name \"busy-alice\"]]")
+        .expect("count busy-alice");
+    let count = match &rows {
+        Value::Set(v) | Value::Vector(v) | Value::List(v) => v.len(),
+        other => panic!("expected relation, got {other:?}"),
+    };
+    assert_eq!(count, 1, "write applied exactly once: {rows:?}");
+
+    conn.close();
 }

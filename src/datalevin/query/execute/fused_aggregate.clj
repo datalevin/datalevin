@@ -24,7 +24,8 @@
    [datalevin.query.shape :as shape]
    [datalevin.relation :as relation]
    [datalevin.storage.metadata :as metadata]
-   [datalevin.storage.scan :as scan])
+   [datalevin.storage.scan :as scan]
+   [datalevin.util :as u])
   (:import
    [datalevin.db DB]
    [datalevin.storage Store]
@@ -32,7 +33,7 @@
     Function Pattern PlainSymbol Predicate SrcVar Variable]
    [datalevin.utl GroupedAggregate OrderedAggregate
     OrderedAggregate$OrderViolation]
-   [java.util.function Consumer]
+   [java.util.function Consumer ToIntBiFunction ToIntFunction]
    [org.eclipse.collections.impl.list.mutable FastList]))
 
 (def ^:dynamic *enabled?*
@@ -45,6 +46,18 @@
   "Minimum estimated coverage of the anchor population and stored entities.
   Entity-ID offsets and gaps do not add work to a native EAV walk."
   0.5)
+
+(def ^:dynamic *compile-rows?*
+  "Specialize filters and arithmetic for large fused hash aggregations."
+  true)
+
+(def ^:dynamic *compile-min-input*
+  "Minimum estimated qualifying rows to amortize JVM class generation."
+  65536)
+
+(def ^:dynamic *direct-updates?*
+  "Pass computed doubles directly to the grouped reducer when eligible."
+  true)
 
 (def ^:dynamic *max-groups*
   "Conservative product of grouping attribute domains admitted by this scan."
@@ -122,8 +135,8 @@
         (into ordered todo)))))
 
 (defn- row-program
-  [clauses columns context]
-  (loop [clauses    (seq (schedule-row-clauses clauses (keys columns)))
+  [scheduled columns context]
+  (loop [clauses    (seq scheduled)
          columns    columns
          operations []]
     (if-let [clause (first clauses)]
@@ -141,7 +154,33 @@
             (recur (next clauses)
                    (if output (assoc columns output index) columns)
                    (conj operations [index call])))))
-      {:columns columns :operations operations})))
+      {:columns columns :operations operations :program-clauses scheduled})))
+
+(def ^:private row-compiler
+  (delay (requiring-resolve 'datalevin.query.execute.row-jvm/compile-program)))
+
+(defn- compile-rows
+  [{:keys [summary program-columns program-clauses program-types columns]
+    :as plan}
+   context]
+  (when (and *compile-rows?*
+             (pos? (long (:expressions summary)))
+             (<= (long *compile-min-input*) (long (:estimated-input summary)))
+             (nil? (:prepare-call context))
+             (not (u/graal?)))
+    (let [forms (mapv (fn [clause]
+                        (let [out (clause-output clause)
+                              f   (get-in clause [:fn :symbol])]
+                          [out (get columns out)
+                           (apply list f (expression-arguments clause))]))
+                      program-clauses)]
+      ;; The ordinary resolver gives static Var bindings precedence over
+      ;; row slots. Only specialize unambiguous column references.
+      (when (or (resolve/server-safe-resolver?)
+                (not-any? #(some? (resolve/resolve-sym %))
+                          (shape/collect-vars (mapv last forms))))
+        (@row-compiler program-columns program-types forms
+                       (when *direct-updates?* plan))))))
 
 (defn- aggregate-plan
   [parsed columns entity]
@@ -213,20 +252,24 @@
         (cond (some #{:double} kinds) :double
               (not= op '/)            :long)))))
 
+(defn- program-types [fields schema input-vars values entity]
+  (let [kinds  {:db.type/double :double
+                :db.type/long   :long
+                :db.type/string :string}
+        types  (into {entity :long}
+                     (map (fn [{:keys [variable attr]}]
+                            [variable (kinds (:db/valueType (schema attr)))]))
+                     fields)]
+    (into types (map (fn [var value]
+                       [var (if (string? value)
+                              :string (numeric-type {} value))])
+                     input-vars values))))
+
 (defn- parallel-aggregates?
-  [parsed fields schema clauses input-vars values entity]
+  [parsed types clauses]
   ;; Floating aggregates allow reassociation; keep exact numeric towers and
   ;; overflow-sensitive integer sums on their existing serial path.
-  (let [types (into {entity :long}
-                    (map (fn [{:keys [variable attr]}]
-                           [variable
-                            ({:db.type/double :double :db.type/long :long}
-                             (get-in schema [attr :db/valueType]))]))
-                    fields)
-        types (into types (map (fn [var value]
-                                 [var (numeric-type {} value)])
-                               input-vars values))
-        types (reduce
+  (let [types (reduce
                 (fn [types clause]
                   (if (instance? Function clause)
                     (assoc types (get-in clause [:binding :variable :symbol])
@@ -295,7 +338,9 @@
                    (< (long (peek aids)) Integer/MAX_VALUE)
                    (<= (inc (- (long (peek aids)) (long (first aids)))) 4096)
                    (every? scalar? values))
-          (when-let [program (row-program clauses columns context)]
+          (when-some [program (row-program
+                                (schedule-row-clauses clauses variables)
+                                columns context)]
             (when-let [aggregate (aggregate-plan
                                    parsed-q (:columns program) entity)]
               (let [small?  (small-group-domain?
@@ -307,7 +352,10 @@
                 (when (or small? ordered)
                   (let [snapshot (i/schema-snapshot store)]
                     (when (= schema (:schema snapshot))
-                      (let [materialization
+                      (let [types
+                            (program-types fields schema input-vars values
+                                           entity)
+                            materialization
                             (scan/entity-materialization-plan
                               (.-lmdb ^Store store) schema (:attr anchor)
                               (count fields) population-size)
@@ -336,14 +384,13 @@
                              :input-columns
                              (int-array (map columns input-vars))
                              :input-values            values
-                             :program-clauses         clauses
-                             :program-columns columns
+                             :program-columns         columns
+                             :program-types           types
                              :parallel?
                              (and (#{:full :selective} (:mode materialization))
                                   (or ordered
                                       (parallel-aggregates?
-                                        parsed-q fields schema clauses
-                                        input-vars values entity)))
+                                        parsed-q types clauses)))
                              :summary
                              {:operator              :fused-aggregate :scan :eav
                               :aggregation           (if ordered :ordered :hash)
@@ -407,14 +454,33 @@
 
 (defn- reduce-range
   [{:keys [database aids scan-columns columns input-columns input-values
-           aggregate-columns aggregate-operations operations
+           aggregate-columns aggregate-operations operations projector
            schema-revision entity-value? materialization
            string-cache-capacities]}
    entity-range]
   (let [accumulator (GroupedAggregate. aggregate-columns aggregate-operations)
         row         (object-array (count columns))
         input-count (long-array 1)
-        operations  (object-array operations)]
+        operations  (object-array operations)
+        fallback    (fn [row]
+                      (when (project-row! operations row)
+                        (.add accumulator ^objects row)
+                        true))
+        consume!
+        (cond
+          (instance? ToIntBiFunction projector)
+          (fn [row]
+            (case (.applyAsInt ^ToIntBiFunction projector row accumulator)
+              1 true
+              0 false
+              (fallback row)))
+          projector
+          (fn [row]
+            (case (.applyAsInt ^ToIntFunction projector row)
+              1 (do (.add accumulator ^objects row) true)
+              0 false
+              (fallback row)))
+          :else fallback)]
     (dotimes [i (count input-values)]
       (aset row (aget ^ints input-columns i) (nth input-values i)))
     (when (binding [scan/*selective-materialization?*
@@ -422,8 +488,7 @@
             (scan/fold-entity-rows
               (.-lmdb ^Store (.-store ^DB database)) aids scan-columns row
               (fn [^objects row]
-                (when (project-row! operations row)
-                  (.add accumulator row)
+                (when (consume! row)
                   (aset input-count 0 (unchecked-inc (aget input-count 0)))))
               parallel/check! schema-revision (boolean entity-value?)
               string-cache-capacities entity-range))
@@ -523,7 +588,13 @@
             :as   plan}]
   (if (:ordered-aggregation plan)
     (execute-ordered context plan)
-    (let [participants
+    (let [projector (compile-rows plan context)
+          plan      (assoc plan :projector projector)
+          summary   (cond-> summary
+                      projector (assoc :row-execution :jvm)
+                      (instance? ToIntBiFunction projector)
+                      (assoc :direct-updates true))
+          participants
           (if parallel?
             (parallel-plan/participants
               (:estimated-input summary) parallel-plan/*scan-rows-per-worker*)

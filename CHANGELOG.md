@@ -14,6 +14,7 @@
 - [Planner] remove accidental clause order dependencies.
 
 ### Improved
+- [Datalog] compile eligible physical operations into JVM byte code.
 - [Planner] costed choice between scan or lookup of index.
 - [Federation] reduce wasted work in core and adapters.
 - [Bench] add LDBC-SNB-BI, temporel and Pokec benchmarks.

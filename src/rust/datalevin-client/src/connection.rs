@@ -133,7 +133,7 @@ impl Connection {
                     "Authentication timed out",
                 ));
             }
-            let mut stream = connect_with_timeout(
+            let stream = connect_with_timeout(
                 addr,
                 remaining(deadline).map_err(|_| {
                     Error::new(
@@ -152,10 +152,16 @@ impl Connection {
             let req = Request::new("authentication")
                 .with("username", text_or_null(username))
                 .with("password", text_or_null(password));
-            refresh_timeouts(&stream, deadline, "authentication")?;
-            let result = frame::write_frame(&mut stream, &req.to_nippy(), &opts).and_then(|()| {
-                refresh_timeouts(&stream, deadline, "authentication")?;
-                match frame::read_frame(&mut stream, &opts)? {
+            let result = frame::write_frame(
+                &mut DeadlineWriter::new(&stream, deadline, "authentication"),
+                &req.to_nippy(),
+                &opts,
+            )
+            .and_then(|()| {
+                match frame::read_frame(
+                    &mut DeadlineReader::new(&stream, deadline, "authentication"),
+                    &opts,
+                )? {
                     Some(frame) => Response::from_nippy(&frame.value),
                     None => Err(Error::new(
                         ErrorKind::Transport("connection closed by peer".into()),
@@ -238,14 +244,19 @@ impl Connection {
             compression: false,
             ..self.wire_opts
         };
-        let mut stream = self
+        let stream = self
             .stream
             .lock()
             .map_err(|_| Error::transport("connection mutex poisoned"))?;
-        refresh_timeouts(&stream, deadline, "registration")?;
-        frame::write_frame(&mut *stream, &req.to_nippy(), &plain)?;
-        refresh_timeouts(&stream, deadline, "registration")?;
-        let frame = match frame::read_frame(&mut *stream, &plain)? {
+        frame::write_frame(
+            &mut DeadlineWriter::new(&stream, deadline, "registration"),
+            &req.to_nippy(),
+            &plain,
+        )?;
+        let frame = match frame::read_frame(
+            &mut DeadlineReader::new(&stream, deadline, "registration"),
+            &plain,
+        )? {
             Some(frame) => frame,
             None => {
                 return Err(Error::new(
@@ -382,15 +393,18 @@ impl Connection {
     }
 
     fn send_recv(&self, req: &Request, msg: &N, deadline: Instant) -> Result<Response> {
-        let mut stream = self
+        let stream = self
             .stream
             .lock()
             .map_err(|_| Error::transport("connection mutex poisoned"))?;
         // Bounds are the *remaining* request budget, refreshed
         // before every operation — never the full configured
         // timeout restarted per socket call.
-        refresh_timeouts(&stream, deadline, "request")?;
-        frame::write_frame(&mut *stream, msg, &self.wire_opts)?;
+        frame::write_frame(
+            &mut DeadlineWriter::new(&stream, deadline, "request"),
+            msg,
+            &self.wire_opts,
+        )?;
         // Copy-out assembly may poison the connection (mark closed
         // without taking the stream lock again); the pool drops
         // closed connections instead of reusing a desynced stream.
@@ -398,12 +412,16 @@ impl Connection {
         let mut poison = move || {
             closed.store(true, std::sync::atomic::Ordering::SeqCst);
         };
-        // Timeout refreshes act on a cloned handle to the same
-        // socket; the guarded stream itself is the reader.
-        let timeout_sock = stream.try_clone().map_err(Error::from)?;
-        let mut before_read = || refresh_timeouts(&timeout_sock, deadline, "request");
+        // Per-syscall enforcement lives in DeadlineReader (the
+        // guarded stream is the reader); before_read additionally
+        // fails fast between frames once the deadline has passed.
+        let mut before_read = || {
+            remaining(deadline)?;
+            Ok(())
+        };
+        let mut reader = DeadlineReader::new(&stream, deadline, "request");
         read_response(
-            &mut *stream,
+            &mut reader,
             &self.wire_opts,
             is_tx_op(req.ty.as_ref()),
             &mut poison,
@@ -444,6 +462,73 @@ fn refresh_timeouts(stream: &TcpStream, deadline: Instant, phase: &'static str) 
     let _ = stream.set_read_timeout(Some(left));
     let _ = stream.set_write_timeout(Some(left));
     Ok(())
+}
+
+/// Reader that re-derives the socket timeout from the remaining
+/// deadline before EVERY underlying read syscall. A frame arrives
+/// as several reads (header byte, rest of header, payload chunks
+/// via `read_exact`); refreshing only per frame would let each
+/// fragment wait a full budget, so a progressively delivered frame
+/// could overrun the deadline by multiples. Here the total wait
+/// across fragments is bounded by the deadline itself.
+struct DeadlineReader<'a> {
+    stream: &'a TcpStream,
+    deadline: Instant,
+    phase: &'static str,
+}
+
+impl<'a> DeadlineReader<'a> {
+    fn new(stream: &'a TcpStream, deadline: Instant, phase: &'static str) -> Self {
+        Self {
+            stream,
+            deadline,
+            phase,
+        }
+    }
+}
+
+impl std::io::Read for DeadlineReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        refresh_timeouts(self.stream, self.deadline, self.phase).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::TimedOut, "request deadline exceeded")
+        })?;
+        self.stream.read(buf)
+    }
+}
+
+/// Writer counterpart of [`DeadlineReader`]: the remaining budget
+/// is re-applied before every underlying write syscall (a large
+/// frame written in partial chunks cannot overrun either).
+struct DeadlineWriter<'a> {
+    stream: &'a TcpStream,
+    deadline: Instant,
+    phase: &'static str,
+}
+
+impl<'a> DeadlineWriter<'a> {
+    fn new(stream: &'a TcpStream, deadline: Instant, phase: &'static str) -> Self {
+        Self {
+            stream,
+            deadline,
+            phase,
+        }
+    }
+}
+
+impl std::io::Write for DeadlineWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        refresh_timeouts(self.stream, self.deadline, self.phase).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::TimedOut, "request deadline exceeded")
+        })?;
+        self.stream.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        refresh_timeouts(self.stream, self.deadline, self.phase).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::TimedOut, "request deadline exceeded")
+        })?;
+        self.stream.flush()
+    }
 }
 
 /// Transaction ops whose copy-out result needs tx reconstruction

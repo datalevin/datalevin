@@ -176,10 +176,24 @@ pub(crate) fn to_nippy(value: &Value) -> Result<NippyValue> {
 }
 
 /// A remote KV store handle: one named KV database on a connection.
+///
+/// KV operations require an explicit DBI name (there is no default
+/// DBI on this path — nil/empty names fail server-side); open the
+/// DBI with `open_dbi` before `get`/`put`.
 #[derive(Clone, Debug)]
 pub struct KvDatabase {
     conn: Connection,
     pub name: String,
+}
+
+fn check_dbi_name(dbi: &str) -> Result<()> {
+    if dbi.is_empty() {
+        return Err(Error::new(
+            ErrorKind::Protocol("DBI name must not be empty".into()),
+            "DBI name must not be empty",
+        ));
+    }
+    Ok(())
 }
 
 impl KvDatabase {
@@ -188,7 +202,9 @@ impl KvDatabase {
     }
 
     /// Open one DBI (`:open-dbi`) with optional public-model opts.
+    /// Must be called before `get`/`put` on that DBI.
     pub fn open_dbi(&self, dbi: &str, opts: Option<&Value>) -> Result<Value> {
+        check_dbi_name(dbi)?;
         #[cfg(feature = "client")]
         {
             let opts = match opts {
@@ -206,9 +222,11 @@ impl KvDatabase {
         }
     }
 
-    /// Read one key from a DBI (`None` = default DBI), with `:data`
-    /// key/value types as the JVM batch-get sends.
-    pub fn get(&self, dbi: Option<&str>, key: &Value) -> Result<Option<Value>> {
+    /// Read one key from a named DBI (open it first with
+    /// `open_dbi`), with `:data` key/value types as the JVM
+    /// batch-get sends.
+    pub fn get(&self, dbi: &str, key: &Value) -> Result<Option<Value>> {
+        check_dbi_name(dbi)?;
         #[cfg(feature = "client")]
         {
             let key = to_nippy(key)?;
@@ -224,9 +242,11 @@ impl KvDatabase {
         }
     }
 
-    /// Write one key/value pair (`:transact-kv`, request mode,
-    /// `:data` types). Returns the server result value.
-    pub fn put(&self, dbi: Option<&str>, key: &Value, value: &Value) -> Result<Value> {
+    /// Write one key/value pair to a named DBI (`:transact-kv`,
+    /// request mode, `:data` types; open it first with `open_dbi`).
+    /// Returns the server result value.
+    pub fn put(&self, dbi: &str, key: &Value, value: &Value) -> Result<Value> {
+        check_dbi_name(dbi)?;
         #[cfg(feature = "client")]
         {
             let txs = NippyValue::Vector(vec![NippyValue::Vector(vec![
@@ -235,8 +255,7 @@ impl KvDatabase {
                 to_nippy(value)?,
             ])]);
             let args = NippyValue::Vector(vec![
-                dbi.map(|d| NippyValue::Text(d.to_string()))
-                    .unwrap_or(NippyValue::Null),
+                NippyValue::Text(dbi.to_string()),
                 txs,
                 NippyValue::Keyword(Keyword::from("data")),
                 NippyValue::Keyword(Keyword::from("data")),

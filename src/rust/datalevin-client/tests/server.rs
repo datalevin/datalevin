@@ -409,3 +409,107 @@ fn compression_threshold_zero_registers_uncompressed_then_compresses() {
     );
     conn.close();
 }
+
+#[test]
+#[ignore = "live JVM server required: DATALEVIN_TEST_SERVER"]
+fn fragmented_response_cannot_exceed_request_deadline() {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    fn read_raw_frame(stream: &mut std::net::TcpStream) -> Option<Vec<u8>> {
+        let mut header = [0u8; 5];
+        stream.read_exact(&mut header).ok()?;
+        let total = u32::from_be_bytes(header[1..].try_into().unwrap()) as usize;
+        if total < 5 {
+            return None;
+        }
+        let mut frame = header.to_vec();
+        let mut rest = vec![0u8; total - 5];
+        stream.read_exact(&mut rest).ok()?;
+        frame.extend_from_slice(&rest);
+        Some(frame)
+    }
+
+    let addr = server_addr();
+    let listener = TcpListener::bind("127.0.0.1:0").expect("proxy bind");
+    let proxy_addr = listener.local_addr().unwrap().to_string();
+    {
+        let target = addr.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut client) = stream else { continue };
+                let Ok(mut upstream) = std::net::TcpStream::connect(&target) else {
+                    continue;
+                };
+                let fragment_next = Arc::new(AtomicBool::new(false));
+                let mut c2s_in = client.try_clone().unwrap();
+                let mut c2s_out = upstream.try_clone().unwrap();
+                let flag1 = fragment_next.clone();
+                std::thread::spawn(move || {
+                    while let Some(frame) = read_raw_frame(&mut c2s_in) {
+                        if frame
+                            .windows(b"list-databases".len())
+                            .any(|w| w == b"list-databases")
+                        {
+                            flag1.store(true, Ordering::SeqCst);
+                        }
+                        if c2s_out.write_all(&frame).is_err() {
+                            break;
+                        }
+                    }
+                });
+                std::thread::spawn(move || {
+                    while let Some(frame) = read_raw_frame(&mut upstream) {
+                        if fragment_next.swap(false, Ordering::SeqCst) {
+                            // Deliver one response in three fragments
+                            // spanning ~500 ms: a per-frame (not
+                            // per-syscall) deadline would accept it.
+                            let third = frame.len() / 3;
+                            let cuts = [third, 2 * third, frame.len()];
+                            let mut at = 0;
+                            for cut in cuts {
+                                if client.write_all(&frame[at..cut]).is_err() {
+                                    return;
+                                }
+                                at = cut;
+                                std::thread::sleep(Duration::from_millis(250));
+                            }
+                        } else if client.write_all(&frame).is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    let conn = Connection::connect(
+        &proxy_addr,
+        Some("datalevin"),
+        Some("datalevin"),
+        WireOpts::default(),
+        Duration::from_secs(30),
+    )
+    .expect("connect via fragmenting relay");
+
+    let req = Request::new("list-databases");
+    let started = Instant::now();
+    let result = conn.exchange(&req, Instant::now() + Duration::from_millis(400));
+    let elapsed = started.elapsed();
+    match result {
+        Err(e) => {
+            assert!(
+                matches!(e.kind, datalevin_client::ErrorKind::Timeout { .. }),
+                "{e:?}"
+            );
+        }
+        Ok(other) => panic!("fragmented response must time out, got {other:?}"),
+    }
+    assert!(
+        elapsed >= Duration::from_millis(300) && elapsed < Duration::from_millis(800),
+        "elapsed {elapsed:?}"
+    );
+    conn.close();
+}

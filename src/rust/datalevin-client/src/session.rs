@@ -528,7 +528,27 @@ impl Pool {
                     ));
                 }
                 Ok(response) => {
-                    // Definitive response: outcome known.
+                    // A command-complete definitively establishes the
+                    // outcome. An error-response does NOT when an
+                    // earlier attempt is uncertain: it may be an
+                    // admission/auth/busy rejection on the retry,
+                    // before the server could deduplicate against the
+                    // original operation — which may already have
+                    // committed. Preserve WriteIndeterminate (merging
+                    // the server error's data, as the JVM budget
+                    // `failure` does) until a definitive response.
+                    if let Some(u) = &uncertain {
+                        if let Response::Error(ref server_error) = response {
+                            self.release(conn);
+                            return Err(indeterminate_error_with_cause(
+                                u,
+                                &self.addr,
+                                "recovery-failed",
+                                BUDGET_INDETERMINATE_MESSAGE,
+                                &server_error.data,
+                            ));
+                        }
+                    }
                     self.release(conn);
                     return Ok(response);
                 }
@@ -648,6 +668,30 @@ fn indeterminate_error(req: &Request, endpoint: &str, reason: &str, message: &st
     error
 }
 
+/// Indeterminate error merging a server error's data underneath the
+/// preserved operation metadata (JVM `client.request/failure`:
+/// existing err-data first, then op keys and
+/// `:error :ha/write-indeterminate` override). Cause entries whose
+/// keys we set ourselves are dropped in favor of ours.
+fn indeterminate_error_with_cause(
+    req: &Request,
+    endpoint: &str,
+    reason: &str,
+    message: &str,
+    cause_data: &[(Keyword, datalevin_codec::value::Value)],
+) -> Error {
+    let mut error = indeterminate_error(req, endpoint, reason, message);
+    let ours: Vec<&str> = error.data.iter().map(|(k, _)| k.as_ref()).collect();
+    let mut merged: Vec<(Keyword, datalevin_codec::value::Value)> = cause_data
+        .iter()
+        .filter(|(k, _)| !ours.iter().any(|o| *o == k.as_ref()))
+        .cloned()
+        .collect();
+    merged.extend(error.data);
+    error.data = merged;
+    error
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -708,6 +752,44 @@ mod tests {
         assert_eq!(
             find("termination-reason"),
             Some(Value::Keyword(Keyword::from("recovery-failed")))
+        );
+    }
+
+    #[test]
+    fn indeterminate_with_cause_merges_server_error_data_underneath() {
+        let cause = vec![
+            (
+                Keyword::from("error"),
+                Value::Keyword(Keyword::from("server/busy")),
+            ),
+            (Keyword::from("retryable?"), Value::Bool(false)),
+            (Keyword::from("retry-after-ms"), Value::Long(250)),
+        ];
+        let err = indeterminate_error_with_cause(
+            &sample_tx_request(),
+            "127.0.0.1:8898",
+            "recovery-failed",
+            BUDGET_INDETERMINATE_MESSAGE,
+            &cause,
+        );
+        assert_eq!(err.kind, ErrorKind::WriteIndeterminate);
+        assert_eq!(err.client_op_id(), Some([7u8; 16]));
+        // Ours wins on shared keys (exactly one :error entry).
+        let errors: Vec<_> = err
+            .data
+            .iter()
+            .filter(|(k, _)| k.as_ref() == "error")
+            .collect();
+        assert_eq!(errors.len(), 1);
+        assert_eq!(
+            errors[0].1,
+            Value::Keyword(Keyword::from("ha/write-indeterminate"))
+        );
+        // Non-conflicting cause keys are preserved.
+        assert!(
+            err.data
+                .iter()
+                .any(|(k, v)| k.as_ref() == "retry-after-ms" && *v == Value::Long(250))
         );
     }
 }

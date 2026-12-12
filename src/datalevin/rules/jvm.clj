@@ -10,11 +10,12 @@
 (ns ^:no-doc datalevin.rules.jvm
   "Emit a long-valued loop from a validated scalar plan. All JVM names,
    types and calls are fixed here. Query symbols only identify local slots."
+  (:require
+   [datalevin.query.jvm :as jvm])
   (:import
    [clojure.asm ClassWriter Label Opcodes Type]
    [clojure.asm.commons GeneratorAdapter Method]
    [clojure.lang IFn$LLO IFn$LLLO]
-   [java.lang.invoke MethodHandles MethodHandles$Lookup$ClassOption]
    [java.util List]
    [java.util.function BiPredicate]))
 
@@ -115,22 +116,4 @@
   "Create an unloadable class for one plan. Its two arguments are a
    point reader and a row sink taking primitive longs."
   ^BiPredicate [plan]
-  (let [writer (ClassWriter. ClassWriter/COMPUTE_FRAMES)
-        ctor   (Method. "<init>" "()V")]
-    (.visit writer Opcodes/V1_8 Opcodes/ACC_PUBLIC
-            "datalevin/rules/ScalarLoop" nil "java/lang/Object"
-            (into-array String ["java/util/function/BiPredicate"]))
-    (let [gen (GeneratorAdapter. Opcodes/ACC_PUBLIC ctor nil nil writer)]
-      (.visitCode gen)
-      (.loadThis gen)
-      (.invokeConstructor gen (Type/getType Object) ctor)
-      (.returnValue gen)
-      (.endMethod gen))
-    (emit-loop writer plan)
-    (.visitEnd writer)
-    (let [lookup (.defineHiddenClass
-                   (MethodHandles/lookup) (.toByteArray writer) true
-                   (make-array MethodHandles$Lookup$ClassOption 0))
-          klass  (.lookupClass lookup)]
-      (.newInstance (.getDeclaredConstructor klass (make-array Class 0))
-                    (object-array 0)))))
+  (jvm/implementation BiPredicate #(emit-loop % plan)))
