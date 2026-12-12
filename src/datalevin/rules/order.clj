@@ -42,6 +42,14 @@
                                [:magic-seeds (shape/clause-head clause)]))]
       (rel-size rel))))
 
+(defn- self-call-size
+  "A direct recursive call reads exactly this iteration's delta. Use its
+   size only while ordering the current body, never as a rule total."
+  [context clause]
+  (let [rule (:current-rule context)]
+    (when (= rule (shape/clause-head clause))
+      (some-> (get-in context [:rule-rels rule]) rel-size))))
+
 (defn- unbound-eav-pattern?
   [clause bound]
   (let [[e _ v] (shape/pattern-form clause)]
@@ -130,7 +138,9 @@
 
     (sequential? clause)
     (if (rule-call? context clause)
-      (or (cached-rule-rel-size context clause) Long/MAX_VALUE)
+      (or (cached-rule-rel-size context clause)
+          (self-call-size context clause)
+          Long/MAX_VALUE)
       0)
 
     :else Long/MAX_VALUE))

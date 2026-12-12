@@ -24,6 +24,7 @@
    [java.util Date]))
 
 (def ^:dynamic *enabled?* true)
+(def ^:dynamic *range-pruning?* true)
 
 (defn- scalar-indexed? [props type?]
   (and (integer? (:db/aid props))
@@ -126,6 +127,15 @@
     {:lookup (+ 256.0 lookup merge-work) :scan (+ 256.0 scan)
      :lookup-upper-bound (+ 256.0 lookup merge-limit)
      :lookup-workers lookup-reads :scan-workers scan-readers}))
+
+(defn scan-costs
+  "Compare ordered scan ranges covering the same exact key domain."
+  [full bounded n live-keys live-postings]
+  (let [original (access-costs full n live-keys live-postings)
+        pruned   (when bounded (access-costs bounded n live-keys live-postings))]
+    (if (and pruned (< (:scan pruned) (:scan original)))
+      (assoc pruned :scan-range bounded)
+      (assoc original :scan-range full))))
 
 (defn- price-plan [database shape incumbent]
   (let [{:keys [date-attr window ref-attr]} shape

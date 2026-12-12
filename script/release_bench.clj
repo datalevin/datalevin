@@ -99,6 +99,18 @@
       (throw (ex-info "Incomplete Pokec coverage" {:keys (keys samples)})))
     (into {} (for [[task times] samples] [task (median times)]))))
 
+(defn temporel [mode]
+  (let [run     (requiring-resolve 'temporel-bench.core/run-benchmark)
+        heads?  (case mode "ordinary" false "heads" true)
+        metrics (into {}
+                      (for [n [512 2048]
+                            {:keys [task parameter median-ms]} (run n heads?)]
+                        [(str (name task) "/" parameter "/" n "/ms")
+                         median-ms]))]
+    (when-not (= (if heads? 10 8) (count metrics))
+      (throw (ex-info "Incomplete Temporel coverage" {:keys (keys metrics)})))
+    metrics))
+
 (defn transaction-metrics [prefix rate operations]
   (into {(str prefix "/ops-per-sec") rate}
         (for [[op stats] operations]
@@ -230,6 +242,7 @@
           "ldbc" (ldbc scratch db-dir)
           "openrulebench" (openrules)
           "pokec" (pokec scratch db-dir data-dir)
+          "temporel" (temporel db-dir)
           "idoc" (idoc)
           "ycsb" (ycsb)
           "write" (writes scratch)

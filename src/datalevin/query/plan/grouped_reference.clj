@@ -48,7 +48,7 @@
     ids))
 
 (defn- half-open-ranges [[[_ start] _ :as window] cuts]
-  (let [cuts (distinct cuts)]
+  (let [cuts (distinct (remove #{start} cuts))]
     (mapv (fn [lo high] [[:closed lo] high])
           (cons start cuts)
           (concat (map #(vector :open %) cuts) [(peek window)]))))
@@ -79,21 +79,35 @@
     (doseq [^Roaring64Bitmap part more] (.or ids part))
     ids))
 
-(defn- sample-refs [lmdb {:keys [db/aid]} ranks]
+(defn- sample-refs [lmdb {:keys [db/aid]} window ^longs ranks]
   (let [keys (FastList.)]
-    (index-scan/ave-tuples-scan*
-      lmdb aid :db.type/ref [all-values] ranks
-      (fn [entry] (.add keys (bits/avg->inline-value (lmdb/k entry)))))
+    (when (pos? (alength ranks))
+      (index-scan/ave-tuples-scan*
+        lmdb aid :db.type/ref [window] ranks
+        (fn [entry] (.add keys (bits/avg->inline-value (lmdb/k entry))))))
     keys))
 
+(defn- bounded-scan-range
+  "Constrain a reference scan to the endpoints of its exact key domain."
+  [{:keys [lmdb reference root-keys]} ^Roaring64Bitmap ids]
+  (when (and optimizer/*range-pruning?*
+             (not (.isEmpty ids)))
+    (let [window [[:closed (.first ids)] [:closed (.last ids)]]
+          bounds (index-scan/ave-key-range (:db/aid reference)
+                                           :db.type/ref window)
+          keys   (i/key-range-count lmdb c/ave bounds :avg)]
+      (when (< keys root-keys)
+        {:window window :root-keys keys
+         :reference-rows (i/key-range-list-count lmdb c/ave bounds :avg)}))))
+
 (defn- posting-work
-  [{:keys [database lmdb reference reference-rows ref-attr root-keys]}
-   ^Roaring64Bitmap ids]
+  [{:keys [database lmdb reference ref-attr]} ^Roaring64Bitmap ids
+   {:keys [window root-keys reference-rows]}]
   (let [rows  (long reference-rows)
         n     (min rows (long sample-size))
         ranks (long-array (map #(quot (*' (inc (* 2 %)) rows) (* 2 n))
                                (range n)))
-        keys  (sample-refs lmdb reference ranks)
+        keys  (sample-refs lmdb reference window ranks)
         store (.-store ^DB database)
         sizes (into {} (map #(vector % (max 1 (i/av-size store ref-attr %))))
                     (distinct keys))
@@ -114,12 +128,15 @@
 
 (defn- choose-access [plan ^Roaring64Bitmap ids]
   (let [n           (.getLongCardinality ids)
-        optimistic (optimizer/access-costs plan n 0.0 0.0)]
+        full        {:window all-values :root-keys (:root-keys plan)
+                     :reference-rows (:reference-rows plan)}
+        bounded     (bounded-scan-range plan ids)
+        optimistic  (optimizer/scan-costs full bounded n 0.0 0.0)]
     (if (or (zero? n) (zero? (:reference-rows plan))
             (<= (:lookup-upper-bound optimistic) (:scan optimistic)))
       (assoc optimistic :access :lookup :scan-lower-bound? true)
-      (let [[keys postings] (posting-work plan ids)
-            costs           (optimizer/access-costs plan n keys postings)]
+      (let [[keys postings] (posting-work plan ids (or bounded full))
+            costs          (optimizer/scan-costs full bounded n keys postings)]
         (assoc costs :estimated-live-keys keys :estimated-postings postings
                :access (if (< (:scan costs) (:lookup costs)) :scan :lookup))))))
 
@@ -244,22 +261,22 @@
          :input-tuples input-tuples :group-count (.size threads)}))))
 
 (defn- execute-grouping
-  [{:keys [lmdb reference reference-rows summary] :as plan} snapshot]
+  [{:keys [lmdb reference summary] :as plan} snapshot]
   (let [ids      (window-ids plan snapshot)
         choice   (choose-access plan ids)
         workers  (:scan-workers choice)
         [parts readers]
         (if (= :scan (:access choice))
-          (let [cuts  (sample-refs lmdb reference
-                                   (long-array
-                                     (map #(quot (*' % reference-rows) workers)
-                                          (range 1 workers))))
+          (let [{:keys [window reference-rows]} (:scan-range choice)
+                ranks (long-array
+                        (map #(quot (*' % reference-rows) workers)
+                             (range 1 workers)))
+                cuts  (sample-refs lmdb reference window ranks)
                 ;; Root partitions are disjoint through owner enrichment.
                 parts (scan-parts lmdb snapshot
                                   #(count-owners
                                      plan (scan-counts lmdb reference ids %))
-                                  (half-open-ranges all-values cuts)
-                                  all-values)]
+                                  (half-open-ranges window cuts) window)]
             [parts (count parts)])
           (let [[counts readers]
                 (lookup-counts plan snapshot ids (:lookup-workers choice))]

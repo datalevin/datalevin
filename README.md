@@ -385,8 +385,8 @@ issue](https://github.com/datalevin/datalevin/issues/383).
 The goal of Datalevin is to simplify data storage and access. We aim to support
 diverse workloads and use cases.
 
-* [Rule-head aggregation](roadmap.md#aggregation-in-rule-heads) is a current priority.
-* 1.3.0 Data federation, encryption at rest and in transit.
+* 1.2.x Rule-head aggregation and data federation are the current priority.
+* 1.3.0 Encryption at rest and in transit.
 * 1.4.0 Derived-fact views and incremental maintenance
 * 2.0.0 Compression and KV TTL
 * 2.1.0 Entity-level security

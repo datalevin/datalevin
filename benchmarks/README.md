@@ -31,6 +31,8 @@ The current benchmark suite includes:
 * [Pokec](Pokec-bench) compares Datalevin and Cozo on social graph reads
   and exercises Datalevin rules for friends of friends, aggregation and
   PageRank.
+* [Temporel](temporel-bench) checks recursive sliding windows, repeated
+  Hadamard products and K-means clustering against independent results.
 * [OpenRuleBench](openrulebench) compares Datalevin with six alternative
   rule/SQL engines on portable transitive closure, same generation, and Join1
   tasks, important for recursive rule resolutions.

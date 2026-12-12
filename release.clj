@@ -166,8 +166,8 @@ A 1.25x slowdown in latency or inverse throughput blocks publication."
   (run-postgres-tests federation-dir "POSTGRES_TEST_URL")
 
   (println "\n\n[ Checking benchmark performance against" baseline "]\n")
-  (doseq [suite ["math" "job" "ldbc" "openrulebench" "pokec" "idoc" "write"
-                 "ycsb" "tpcc" "tpch"]]
+  (doseq [suite ["math" "job" "ldbc" "openrulebench" "pokec" "temporel"
+                 "idoc" "write" "ycsb" "tpcc" "tpch"]]
     (sh "python3" "script/release-perf.py" baseline suite))
 
   ;; These checks also time each binding using their freshly verified fixtures.
@@ -208,6 +208,9 @@ A 1.25x slowdown in latency or inverse throughput blocks publication."
 
   (println "\n\n[ Checking Pokec reads, rules and PageRank ]\n")
   (sh "clojure" "-M:test" :dir "benchmarks/Pokec-bench")
+
+  (println "\n\n[ Checking Temporel windows, Hadamard and K-means ]\n")
+  (sh "clojure" "-M:test" :dir "benchmarks/temporel-bench")
 
   (println "\n\n[ Running YCSB benchmark tests ]\n")
   (sh "clojure" "-M:jvm:test" :dir "benchmarks/ycsb-bench")

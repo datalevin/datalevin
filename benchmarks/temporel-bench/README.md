@@ -1,0 +1,67 @@
+# Temporel benchmark
+
+These local Datalevin queries adapt four workloads from sections 6.2–6.5
+of [Optimizing Nested Recursive Queries](https://doi.org/10.1145/3639271)
+([paper](https://par.nsf.gov/servlets/purl/10518784)). They use our own
+seeded inputs and parameters. The timings measure Datalevin alone.
+
+From this directory, after building the Java classes at the project root,
+run the tests and benchmark with Clojure CLI and JDK 21.
+
+```sh
+clojure -M:test
+clojure -M:bench 512 2048
+```
+
+Each argument sets the number of vector elements or points. The default
+sizes are 512 and 2,048. Each size uses a temporary embedded database,
+Java random seed 396 and no query result cache. Each query gets one warmup
+and three measured calls with a 30-second deadline per call. The EDN output
+includes each time and the median in milliseconds. Loading, generating
+expected answers and checking results happen outside the timer.
+
+## Workloads
+
+- **WIN-SUM** adds the incoming value and subtracts the outgoing value for
+  a 30-element window. The starting index is one.
+- **WIN-ZSCORE** joins two recursive series, the sum and the sum of squares,
+  at widths 10 and 30. The current value is centered and divided by the
+  population standard deviation. This uses the conventional z-score formula
+  in place of the expression printed in Figure 8c. Constant windows yield
+  zero. Both window queries return every complete window.
+- **Hadamard product** multiplies a vector elementwise by a fixed vector
+  ten times and requests just the final vector, following Figure 9.
+- **K-means** assigns 2D points to two centers for ten updates. Initial
+  centers are (25, 25) and (75, 75). Ties go to the first center. Two
+  averages in one rule head compute the new coordinates. The private
+  point ID keeps repeated points distinct. The seeded inputs keep both
+  groups populated.
+
+Every call checks all rows. The independent calculations rescan each
+window, use direct powers for vector elements and group points in Clojure
+for each centroid update. Integer values must match exactly. Floating
+results have an absolute tolerance of 1e-10.
+
+## Release checks
+
+From the repository root, run `python3 script/release-perf.py 1.2.12 temporel`
+to compare the checkout against a published version. A slowdown of 1.25×
+or more on any median at either default size blocks release. For baselines
+through 1.2.12, K-means runs only in the correctness suite because it needs
+aggregate rule heads.
+
+## Fixed window count
+
+```sh
+clojure -J-Xmx8g -J-Dclojure.compiler.direct-linking=true -M padding.clj
+```
+
+The control runs WIN-SUM on the same first 512 positions in three stores
+with 512, 2,048 and 8,192 rows. Position 513 is absent in all three.
+The recurrence stops there and returns the same 483 windows. The script
+rotates store order across six timed passes after one warmup.
+
+Each pass alternates which form runs first. The pattern form uses
+`[?next :v ?new]`. The lookup form uses `[(get-some $ ?next :v) [_ ?new]]`
+and does the same for the outgoing value. The two forms are equivalent
+here because each position has one value.

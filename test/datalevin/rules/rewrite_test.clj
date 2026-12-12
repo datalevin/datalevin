@@ -5,6 +5,19 @@
    [datalevin.rules :as rules]
    [datalevin.util :as u]))
 
+(deftest expansion-preserves-input-function-arguments
+  (with-open [conn (d/create-conn nil {} {:background-sampling? false})]
+    (d/transact! conn [{:db/id 1 :value 3} {:db/id 2 :value 5}])
+    (let [program '[[(point ?i ?v) [?i :value ?v]]]]
+      (is (= #{[1 [3 1]] [2 [5 1]]}
+             (d/q '[:find ?i ?z :in $ % ?f
+                    :where (point ?i ?v) [(?f ?v 1) ?z]]
+                  @conn program vector)))
+      (is (= #{[2]}
+             (d/q '[:find ?i :in $ % ?pred
+                    :where (point ?i ?v) [(?pred ?v)]]
+                  @conn program #(= 5 %)))))))
+
 (deftest expansion-reuses-call-local-stratification-state
   (doseq [[program where]
           [['[[(large ?e) [?e :value ?v] [(>= ?v 60)]]]

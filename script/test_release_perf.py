@@ -8,8 +8,8 @@ compare = driver["compare"]
 
 
 class ReleasePerformanceTest(unittest.TestCase):
-    def test_pokec_baselines(self):
-        mode = driver["pokec_mode"]
+    def test_rule_baselines(self):
+        mode = driver["rule_mode"]
         self.assertEqual(mode("1.2.9"), "ordinary")
         self.assertEqual(mode("1.2.12"), "ordinary")
         self.assertEqual(mode("1.2.13"), "heads")

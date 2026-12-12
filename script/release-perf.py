@@ -24,6 +24,7 @@ SUITES = {
     "ldbc": ("LDBC-SNB-bench", 21),
     "openrulebench": ("openrulebench", 5),
     "pokec": ("Pokec-bench", 24),
+    "temporel": ("temporel-bench", 8),
     "idoc": ("idoc-bench", 20),
     "write": ("write-bench", 22),
     "ycsb": ("ycsb-bench", 96),
@@ -104,9 +105,8 @@ def measure(suite, version, scratch, inputs):
     return metrics
 
 
-def pokec_mode(baseline):
-    # Both JVMs must run the same query forms. Through 1.2.12 the engine
-    # supported ordinary rules and client PageRank but no aggregate heads.
+def rule_mode(baseline):
+    # Both JVMs must run the same queries. Aggregate heads came after 1.2.12.
     version = tuple(map(int, baseline.split(".")))
     return "ordinary" if version <= (1, 2, 12) else "heads"
 
@@ -116,7 +116,7 @@ def pokec_inputs(root, baseline):
     cwd = ROOT / "benchmarks" / SUITES["pokec"][0]
     subprocess.run([sys.executable, "-B", "pokec.py", "fixture", dataset],
                    cwd=cwd, check=True, timeout=300)
-    mode = pokec_mode(baseline)
+    mode = rule_mode(baseline)
     if mode == "ordinary":
         print("Pokec: aggregate heads are oracle-only for this baseline",
               flush=True)
@@ -169,6 +169,12 @@ def main():
         base_inputs = next_inputs = inputs
         if args.suite == "pokec":
             base_inputs = next_inputs = pokec_inputs(root, args.baseline)
+        elif args.suite == "temporel":
+            mode = rule_mode(args.baseline)
+            if mode == "ordinary":
+                print("Temporel: K-means is oracle-only for this baseline",
+                      flush=True)
+            base_inputs = next_inputs = [mode]
         elif inputs:
             source, *data = inputs
             first, second = base_dir / "store", next_dir / "store"

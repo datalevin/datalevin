@@ -612,8 +612,11 @@
   (when (sequential? form)
     (let [[fn & args] form
           args        (if (nil? args) [] args)
+          ;; Rule expansion can reparse a call after an input function
+          ;; has replaced its variable. Keep the argument dependencies.
           fn*         (or (parse-plain-symbol fn)
-                          (parse-variable fn))
+                          (parse-variable fn)
+                          (when (fn? fn) (Constant. fn)))
           args*       (parse-seq parse-fn-arg args)]
       (when (and fn*
                  args*)

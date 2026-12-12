@@ -287,9 +287,12 @@
     (let [vt (idx/storage-type lmdb props)]
       (when (and *parallel-list-scan?*
                  (not (lmdb/writing? lmdb))
+                 ;; Matches the posting-scan dispatch in ave-tuples.
                  (not (and vpred
                            (= vt :db.type/string)
-                           (::qpred/value-scan (meta vpred)))))
+                           (::qpred/value-scan (meta vpred))
+                           (= val-ranges
+                              [[[:closed c/v0] [:closed c/vmax]]]))))
         (ave-tuples-parallel lmdb (props :db/aid) vt val-ranges vpred
                              get-v?)))))
 
