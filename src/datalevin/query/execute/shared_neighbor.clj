@@ -43,7 +43,9 @@
                (= width (count right))
                (= width (count (set left)) (count (set right)))
                (every? shape/binding-var? (concat left right))
-               node-col id-col edge-col
+               node-col
+               id-col
+               edge-col
                (not= node-col edge-col)
                (not= id-col edge-col)
                (= right-node (right node-col))
@@ -84,7 +86,8 @@
                (= 2 (count aggregate))
                (= 'count (first aggregate))
                (shape/binding-var? (second aggregate)))
-      (let [patterns (filterv #(and (vector? %) (= source (first %)))
+      (let [patterns (filterv #(and (vector? %)
+                                     (= source (first %)))
                               qorig-where)
             unequal  (some #(when (and (shape/predicate-clause? %)
                                        (= 3 (count (first %)))
@@ -94,12 +97,17 @@
                                        (= 3 (count %))
                                        (= 'not-join (first %))) %)
                            qorig-where)]
-        (when (and (= 2 (count patterns)) unequal anti)
+        (when (and (= 2 (count patterns))
+                   unequal
+                   anti)
           (edge-shape source qorig-find [patterns unequal anti]))))))
 
 (defn plan [{:keys [parsed-q sources rels plan rules]}]
-  (when (and *enabled?* (= 1 (count sources))
-             (empty? plan) (empty? rules) (empty? rels))
+  (when (and *enabled?*
+             (= 1 (count sources))
+             (empty? plan)
+             (empty? rules)
+             (empty? rels))
     (let [[source rows] (first sources)]
       (when (and (shape/source? source)
                  (coll? rows)
@@ -122,11 +130,14 @@
     (loop [remaining (seq rows) n 0]
       (when (zero? (bit-and n 4095)) (parallel/check!))
       (if-let [row (first remaining)]
-        (when (and (vector? row) (= width (count row))
+        (when (and (vector? row)
+                   (= width (count row))
                    (or (nil? partition-col)
-                       (and (int? partition) (int? (row partition-col))
+                       (and (int? partition)
+                            (int? (row partition-col))
                             (= partition (row partition-col))))
-                   (int? (row node-col)) (int? (row id-col))
+                   (int? (row node-col))
+                   (int? (row id-col))
                    (int? (row edge-col)))
           (let [node (long (row node-col))
                 id   (long (row id-col))

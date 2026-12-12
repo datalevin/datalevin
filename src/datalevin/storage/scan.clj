@@ -29,7 +29,8 @@
   (:import
    [java.util ArrayList List Comparator Collection Map Arrays Iterator]
    [datalevin.utl QueryKey TupleSort]
-   [java.util.concurrent Callable ForkJoinPool ForkJoinWorkerThread Future]
+   [java.util.concurrent Callable ExecutionException ForkJoinPool
+    ForkJoinWorkerThread Future]
    [java.nio ByteBuffer]
    [java.lang AutoCloseable]
    [java.lang.reflect Array]
@@ -173,14 +174,41 @@
         (visit-list-key-range
          lmdb c/ave work k-range :avg :id)))))
 
-(defn ave-tuples-scan-need-v
-  [lmdb ^Collection out aid vt val-ranges sample-indices]
-  (ave-tuples-scan*
-    lmdb aid vt val-ranges sample-indices
+(defn ave-tuple-visitor
+  "Return a visitor that adds one tuple per AVE entry to out. Read the entity
+  first: decoding a giant value or running a predicate can reuse cursor
+  buffers."
+  [lmdb ^Collection out vpred get-v?]
+  (cond
+    (and vpred
+         get-v?)
     (fn [kv]
       (let [e (.getLong ^ByteBuffer (lmdb/v kv) 0)
             v (idx/avg-buffer->v lmdb (lmdb/k kv))]
-        (.add out (object-array [e v]))))))
+        (when (vpred v)
+          (.add out (object-array [e v])))))
+
+    vpred
+    (fn [kv]
+      (let [e (.getLong ^ByteBuffer (lmdb/v kv) 0)
+            v (idx/avg-buffer->v lmdb (lmdb/k kv))]
+        (when (vpred v)
+          (.add out (object-array [e])))))
+
+    get-v?
+    (fn [kv]
+      (let [e (.getLong ^ByteBuffer (lmdb/v kv) 0)
+            v (idx/avg-buffer->v lmdb (lmdb/k kv))]
+        (.add out (object-array [e v]))))
+
+    :else
+    (fn [kv]
+      (.add out (object-array [(.getLong ^ByteBuffer (lmdb/v kv) 0)])))))
+
+(defn ave-tuples-scan-need-v
+  [lmdb ^Collection out aid vt val-ranges sample-indices]
+  (ave-tuples-scan* lmdb aid vt val-ranges sample-indices
+                    (ave-tuple-visitor lmdb out nil true)))
 
 (defn- posting-string
   [lmdb rtx ^ByteBuffer key]
@@ -340,31 +368,18 @@
 
 (defn ave-tuples-scan-need-v-vpred
   [lmdb ^Collection out vpred aid vt val-ranges sample-indices]
-  (ave-tuples-scan*
-    lmdb aid vt val-ranges sample-indices
-    (fn [kv]
-      (let [e (.getLong ^ByteBuffer (lmdb/v kv) 0)
-            v (idx/avg-buffer->v lmdb (lmdb/k kv))]
-        (when (vpred v)
-          (.add out (object-array [e v])))))))
+  (ave-tuples-scan* lmdb aid vt val-ranges sample-indices
+                    (ave-tuple-visitor lmdb out vpred true)))
 
 (defn ave-tuples-scan-no-v
   [lmdb ^Collection out aid vt val-ranges sample-indices]
-  (ave-tuples-scan*
-    lmdb aid vt val-ranges sample-indices
-    (fn [kv]
-      (.add out (object-array [(.getLong ^ByteBuffer (lmdb/v kv) 0)])))))
+  (ave-tuples-scan* lmdb aid vt val-ranges sample-indices
+                    (ave-tuple-visitor lmdb out nil false)))
 
 (defn ave-tuples-scan-no-v-vpred
   [lmdb ^Collection out vpred aid vt val-ranges sample-indices]
-  (ave-tuples-scan*
-    lmdb aid vt val-ranges sample-indices
-    (fn [kv]
-      ;; Reading a giant value or running a predicate can reuse cursor buffers.
-      (let [e (.getLong ^ByteBuffer (lmdb/v kv) 0)
-            v (idx/avg-buffer->v lmdb (lmdb/k kv))]
-        (when (vpred v)
-          (.add out (object-array [e])))))))
+  (ave-tuples-scan* lmdb aid vt val-ranges sample-indices
+                    (ave-tuple-visitor lmdb out vpred false)))
 
 (defn sort-tuples-by-eid
   "Sort a private list of tuples that may be shared by query plans."
@@ -508,6 +523,97 @@
             (dotimes [i (.size futures)]
               (.cancel ^Future (.get futures i) true))
             (throw e)))))))
+
+(defn- avg-bytes
+  ^bytes [x]
+  (let [bf (ByteBuffer/allocate c/+max-key-size+)]
+    (b/put-buffer bf x :avg)
+    (.flip bf)
+    (b/get-bytes bf)))
+
+(defn- range-op
+  [start? stop?]
+  (if start?
+    (if stop? :closed :closed-open)
+    (if stop? :open-closed :open)))
+
+(defn- ave-range-chunks
+  "Split an AVE key range into raw key ranges at keys found by list rank, so
+  each chunk visits about the same number of entries. A key keeps its whole
+  entity list in one chunk. The chunks cover the range exactly and in index
+  order, so their concatenated scans equal the serial scan."
+  [lmdb [op lo hi :as k-range] ^long total ^long chunks]
+  (let [splits (FastList.)]
+    (when (< 1 chunks)
+      (visit-list-sample
+        lmdb c/ave
+        (long-array (map #(quot (* total (long %)) chunks) (range 1 chunks)))
+        (fn [kv]
+          (let [k (b/get-bytes (.duplicate ^ByteBuffer (lmdb/k kv)))]
+            (when-not (and (pos? (.size splits))
+                           (Arrays/equals ^bytes (.getLast splits) k))
+              (.add splits k))))
+        k-range :avg :id true))
+    (let [bounds (doto (FastList.)
+                   (.add (avg-bytes lo))
+                   (.addAll splits)
+                   (.add (avg-bytes hi)))
+          n      (dec (.size bounds))
+          start? (or (identical? op :closed)
+                     (identical? op :closed-open))
+          stop?  (or (identical? op :closed)
+                     (identical? op :open-closed))]
+      (mapv (fn [^long j]
+              [(range-op (or (pos? j) start?)
+                         (and (== j (dec n)) stop?))
+               (.get bounds j) (.get bounds (inc j))])
+            (range n)))))
+
+(defn- point-range?
+  [[[cl lv] [ch hv]]]
+  (and (identical? cl :closed)
+       (identical? ch :closed)
+       (= lv hv)))
+
+(defn ave-tuples-parallel
+  "Scan large AVE value ranges in rank-split key chunks on the common pool,
+  in index order. Return nil when the scan should stay serial: custom value
+  types and point ranges need whole-value checks, an opaque predicate cannot
+  be copied for each worker, and small ranges do not repay the split."
+  [lmdb aid vt val-ranges vpred get-v?]
+  (when (and (not (map? vt))
+             (qpred/forkable-predicate? vpred)
+             (not-any? point-range? val-ranges))
+    (let [k-ranges     (mapv #(ave-key-range aid vt %) val-ranges)
+          totals       (mapv #(long (i/key-range-list-count
+                                      lmdb c/ave % :avg))
+                             k-ranges)
+          total        (long (reduce + 0 totals))
+          participants (parallel-scan-participant-count total)]
+      (when (< 1 participants)
+        (let [chunks (into []
+                           (mapcat
+                             (fn [k-range ^long n]
+                               (ave-range-chunks
+                                 lmdb k-range n
+                                 (max 1 (Math/round (/ (* (double n)
+                                                          participants)
+                                                       total)))))
+                             k-ranges totals))
+              scan-part
+              (fn [^List part]
+                (let [out   (FastList.)
+                      visit (ave-tuple-visitor
+                              lmdb out (qpred/fork-predicate vpred) get-v?)]
+                  (doseq [k-range part]
+                    (visit-list-key-range lmdb c/ave visit k-range
+                                          :raw :id true))
+                  out))]
+          (try
+            (ordered-parallel-list-chunks
+              (FastList. ^Collection chunks) participants scan-part)
+            (catch ExecutionException e
+              (throw (or (.getCause e) e)))))))))
 
 (defn group-counts
   [aids]

@@ -298,13 +298,19 @@
                        :sample-hit-count (.size ^List rows))
                 ;; The init predicate has already filtered its sample.
                 (and (:pred init)
-                     (nil? step)
                      (nil? (:value-scan-keys init)))
                 (assoc :sample-input-size
                        (if (or (:range init) (some? (:val init)))
                          (min (long mcount) (long c/init-exec-size-threshold))
                          (.size ^List (-sample
-                                        (assoc init :pred nil) db nil)))))]
+                                        (assoc init :pred nil) db nil))))
+                ;; Record the predicate's yield before the merge sample keeps
+                ;; only the roots it inspected.
+                (and (:pred init)
+                     (nil? (:value-scan-keys init))
+                     step
+                     rows)
+                (assoc :sample-hit-count (.size ^List rows)))]
           (if (and step
                    rows)
             (merge-sample initial step db)

@@ -89,3 +89,49 @@
       (finally
         (d/close conn)
         (u/delete-files dir)))))
+
+(deftest negated-rule-bodies-inline-as-one-distributed-union
+  (let [program '[[(place ?t ?p) [$src ?t :zip ?z] [?s :zip ?z] [?s :place ?p]]
+                  [(place ?t ?p) [$src ?t :city ?c] (not [$src ?t :zip _])
+                   [?s :city ?c] (not [?s :zip _]) [?s :place ?p]]]
+        out     (rules/inline-calls
+                  program '[[$src ?t :time ?ts] [(< ?ts ?hi)] (place ?t ?p)
+                            [?p :key ?k]])
+        [union] out
+        [op vars & branches] union]
+    ;; Every outer clause joins each body, so each branch stands alone.
+    (is (= 1 (count out)))
+    (is (list? union))
+    (is (= 'or-join op))
+    (is (= '[?hi ?k ?p ?t ?ts] vars))
+    (is (= 2 (count branches)))
+    (is (every? #(and (list? %) (= 'and (first %))) branches))
+    (is (every? #(= '[[$src ?t :time ?ts] [(< ?ts ?hi)]] (take 2 (rest %)))
+                branches))
+    (is (every? #(= '[?p :key ?k] (last %)) branches))
+    (is (some #(some #{'(not [$src ?t :zip _])} %) branches)))
+  (is (nil? (rules/inline-calls
+              '[[(place ?t ?p) [?t :city ?c] [(str ?c) ?s] [?s :place ?p]]]
+              '[(place ?t ?p)])))
+  (is (nil? (rules/inline-calls
+              '[[(place ?t ?p) [?t :city ?p]]
+                [(place ?t ?p) [?t :town ?p]]]
+              '[(place ?t "x")]))))
+
+(deftest multi-body-rules-inline-only-as-a-capture-free-whole-union
+  (let [program '[[(named ?e ?v) [?e :value ?v]]
+                  [(named ?e ?v) [?e :label ?v]]]]
+    ;; A negation among the other clauses keeps the union from
+    ;; distributing, so the call keeps its own scope.
+    (is (nil? (rules/inline-calls
+                program '[[$c ?id :value ?v] (named ?id ?v)
+                          (not [?id :value "x"])])))
+    (is (some? (rules/inline-calls program
+                                   '[[$c ?id :value ?v] (named ?id ?v)]))))
+  ;; A branch's own ?id is not the outer ?id: the union stays in place.
+  (is (= '[(or-join [?tag] (and [$seed ?id _] [(ground :a) ?tag]))
+           [$s ?id :value ?v]]
+         (rules/inline-calls
+           '[[(named ?e ?v) [?e :value ?v]]]
+           '[(or-join [?tag] (and [$seed ?id _] [(ground :a) ?tag]))
+             ($s named ?id ?v)]))))

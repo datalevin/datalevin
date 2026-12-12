@@ -152,6 +152,18 @@
                                  (inc n))))
       size)))
 
+(defn- init-matches
+  "Estimate the rows an initial scan passes to its merge. A predicate tested
+  during the scan removes rows before the merge reads them."
+  ^long [init ^long size]
+  (cond
+    (:value-scan-keys init)  (value-scan-matches init size)
+    (nil? (:pred init))      size
+    ;; Keep an executed empty root a positive estimate, as a sample is.
+    (:result init)           (max 1 (.size ^List (:result init)))
+    (:sample-hit-count init) (value-scan-matches init size)
+    :else                    size))
+
 (defn estimate-base-size
   "Estimate a single predicate root from its observed yield. A partial
   sample receives Jeffreys smoothing, including when no sampled row matched."
@@ -179,13 +191,13 @@
         (estimate-round (* size (/ (double output-size) (double input-size))))
 
         :else size)
-      (if (:value-scan-keys init)
-        (let [matches (value-scan-matches init size)]
-          ;; No input to the second check means no evidence about its yield.
-          (if (zero? (long (or (:sample-hit-count init) 0)))
-            matches
-            (estimate-scan-v-size matches steps)))
-        (estimate-scan-v-size size steps)))))
+      (let [matches (init-matches init size)]
+        ;; No input to the second check means no evidence about its yield.
+        (if (and (or (:value-scan-keys init)
+                     (:sample-hit-count init))
+                 (zero? (long (or (:sample-hit-count init) 0))))
+          matches
+          (estimate-scan-v-size matches steps))))))
 
 (defn- factor
   [magic ^long n]
@@ -241,8 +253,7 @@
   [{:keys [mcount]} steps]
   (let [{:keys [pred value-scan-keys] :as init}
         (first steps)
-        matches   (if value-scan-keys (value-scan-matches init (long mcount))
-                    (long mcount))
+        matches   (init-matches init (long mcount))
         work      (cond
                     value-scan-keys (+ matches (* (long value-scan-keys) ^double
                                                   c/magic-cost-pred))

@@ -1,0 +1,23 @@
+[package]
+name = "datalevin"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+description = "Datalevin embedded after R2; remote client in R1a"
+repository = "https://github.com/datalevin/datalevin"
+documentation = "https://github.com/datalevin/datalevin/blob/master/doc/rust-api.md"
+license.workspace = true
+publish = false
+
+[lib]
+name = "datalevin"
+path = "src/lib.rs"
+
+[features]
+default = ["client"]
+client = ["dep:datalevin-client"]
+embedded = []
+
+[dependencies]
+datalevin-codec = { path = ".." }
+datalevin-client = { path = "../datalevin-client", optional = true }

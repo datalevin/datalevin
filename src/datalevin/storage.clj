@@ -73,7 +73,8 @@
     :refer [av-entities ave-filter-bound-id-chunk ave-filter-tuple-id-chunk
             ave-tuples-scan* ave-tuples-scan-need-v
             ave-tuples-scan-need-v-vpred ave-tuples-scan-no-v
-            ave-tuples-scan-no-v-vpred datom-pred->kv-pred ea->avg-buffer
+            ave-tuples-scan-no-v-vpred ave-tuples-parallel
+            datom-pred->kv-pred ea->avg-buffer
             eav-filter-presence-chunk eav-scan-v-list-chunk eav-scan-v-multi*
             eav-scan-v-single* group-counts group-starts kv->datom
             ordered-parallel-list-chunks parallel-scan-participant-count
@@ -277,6 +278,20 @@
               (if parallel?
                 (scan-list-in-chunks lmdb in scan-chunk)
                 (scan-chunk in)))))))))
+
+(defn- parallel-ave-tuples
+  "Materialize a large AVE scan in parallel chunks, or return nil. A string
+  posting scan tests distinct values instead, and writes stay serial."
+  [lmdb schema attr val-ranges vpred get-v?]
+  (when-let [props (schema attr)]
+    (let [vt (idx/storage-type lmdb props)]
+      (when (and *parallel-list-scan?*
+                 (not (lmdb/writing? lmdb))
+                 (not (and vpred
+                           (= vt :db.type/string)
+                           (::qpred/value-scan (meta vpred)))))
+        (ave-tuples-parallel lmdb (props :db/aid) vt val-ranges vpred
+                             get-v?)))))
 
 (defn- ave-filter-bound-id-list*
   [lmdb ^List in value-idx aid value-type bound-id]
@@ -1140,10 +1155,11 @@
           (ave-tuples-scan-no-v lmdb out aid vt val-ranges indices)))))
 
   (ave-tuples-list [store attr val-ranges vpred get-v?]
-    (let [out (FastList.)]
-      (.ave-tuples store out attr val-ranges vpred get-v? nil)
-      (p/remove-end-scan out)
-      out))
+    (or (parallel-ave-tuples lmdb schema attr val-ranges vpred get-v?)
+        (let [out (FastList.)]
+          (.ave-tuples store out attr val-ranges vpred get-v? nil)
+          (p/remove-end-scan out)
+          out)))
 
   (sample-ave-tuples [store out attr mcount val-ranges vpred get-v?]
     (when mcount

@@ -1585,13 +1585,64 @@
              (or (not (sequential? (first c)))
                  (nil? (next c)))))))
 
+(defn- inlinable-clause?
+  "A positive clause, or a negation of positive clauses. A negation binds
+  nothing, so it filters the same rows inside or outside a rule boundary."
+  [context clause]
+  (let [head (shape/clause-head clause)
+        args (shape/clause-args clause)]
+    (case head
+      not      (every? #(positive-clause? context %) args)
+      not-join (every? #(positive-clause? context %) (rest args))
+      (positive-clause? context clause))))
+
+(defn- plain-lists
+  "Expansion builds seqs with cons; query values must be lists."
+  [form]
+  (walk/postwalk #(if (and (seq? %) (not (list? %))) (apply list %) %) form))
+
+(defn- distribute-union
+  "Rewrite `A (or-join v b1 b2) C` as `(or-join V (and A b1 C) (and A b2 C))`
+  when the other clauses are positive and no branch's own variable occurs in
+  them. V holds every variable of those clauses and v, so the union of the
+  branches equals the original conjunction, and each branch plans like a
+  query with that body alone. Return nil when it does not apply."
+  [context where]
+  (let [union? #(and (seq? %) (= 'or-join (first %)))
+        [union & more] (filter union? where)
+        others (remove union? where)]
+    (when (and union
+               (nil? more)
+               (every? #(and (vector? %) (positive-clause? context %))
+                       others))
+      (let [[_ vars & branches] union
+            free  #(set (u/walk-collect % shape/free-var?))
+            used  (into #{} (mapcat free) others)
+            outer (into (set vars) used)
+            [before after] (split-with (complement union?) where)]
+        (when (every? #(empty? (set/intersection
+                                 used (set/difference (free %) (set vars))))
+                      branches)
+          [(apply list 'or-join (vec (sort outer))
+                  (map (fn [branch]
+                         (apply list 'and
+                                (concat before
+                                        (if (and (seq? branch)
+                                                 (= 'and (first branch)))
+                                          (rest branch)
+                                          [branch])
+                                        (rest after))))
+                       branches))])))))
+
 (defn inline-calls
   "Expand rule calls in raw `where` clauses as `rewrite` does before native
    planning, and return the result only when it calls no rule, else nil.
-   Only positive single-branch rules are expanded: their bodies hold data
-   patterns, predicates and calls of such rules, so no function, negation or
-   union can bind a value a rule boundary would treat differently. Calls
-   must pass variables: a constant would replace a variable the body binds."
+   Rule bodies may hold data patterns, predicates, negations of these, and
+   calls of such rules. A rule with several bodies inlines only as the
+   whole `where`: one `or-join` with the other clauses in every branch. No
+   function or union in a body can bind a value a rule boundary would treat
+   differently. Calls must pass variables: a constant would replace a
+   variable the body binds."
   [rules where]
   (let [parsed  (parse-rules rules)
         context {:rules parsed}
@@ -1607,14 +1658,18 @@
                                            (parsed head)))))
                     heads))
         bodies  (mapcat #(map rest (parsed %)) heads)]
-    (when (and (every? #(= 1 (count (parsed %))) heads)
-               (every? #(every? (partial positive-clause? context) %) bodies)
+    (when (and (every? #(every? (partial inlinable-clause? context) %) bodies)
                (every? #(every? shape/free-var? (shape/clause-args %))
                        (concat (calls where) (mapcat calls bodies))))
       (let [out (expand-clauses context parsed (dependency-graph parsed)
                                 where false)]
+        ;; A rule with several bodies inlines only when its union distributes:
+        ;; an or-join left among other clauses can plan worse than the call.
         (when (empty? (calls out))
-          out)))))
+          (some-> (if (some #(next (parsed %)) heads)
+                    (distribute-union context out)
+                    out)
+                  plain-lists))))))
 
 (defn rewrite
   "optimization that pulls out non-recursive rules"

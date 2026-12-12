@@ -1839,19 +1839,26 @@
           (semijoin/try-plan! runtime compilation input execute? join! finish!)
           (site-join/try-plan! runtime compilation input execute? join! finish!
                                nil)
-          (fragment/try! runtime compilation input snapshots execute?
-            (fn [prefix-runtime shape run?]
-              (let [prefix (planning/capture! prefix-runtime
-                                              (:native-entries shape)
-                                              (:prefix-query shape) []
-                             (:bindings input) (set (map :variable
-                                                         (:columns input))) nil)
-                    program
-                    (compile-program! prefix-runtime prefix nil nil
-                                      snapshots
-                                      (select-keys
-                                        input [:columns :relation]))]
-                (when run? (execute! prefix-runtime program)))))))))
+          (let [input-vars (set (map :variable (:columns input)))
+                compile-prefix
+                (fn [prefix-runtime shape run?]
+                  (let [prefix  (planning/capture! prefix-runtime
+                                                   (:native-entries shape)
+                                                   (:prefix-query shape) []
+                                                   (:bindings input)
+                                                   input-vars nil)
+                        program (compile-program! prefix-runtime prefix nil nil
+                                                  snapshots
+                                                  (select-keys
+                                                    input
+                                                    [:columns :relation]))]
+                    (when run? (execute! prefix-runtime program))))]
+            (or (fragment/try-union!
+                  runtime compilation input execute? compile-prefix
+                  #(planning/capture! runtime (:entries input) % []
+                                      (:bindings input) input-vars nil))
+                (fragment/try! runtime compilation input snapshots execute?
+                               compile-prefix)))))))
 
 ;; A non-recursive rule call kept as its own scope is planned apart from its
 ;; caller: its sources serve dependent lookups for the caller's bindings

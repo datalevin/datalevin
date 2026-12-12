@@ -1,5 +1,5 @@
 [workspace]
-members = ["test-adapter"]
+members = ["test-adapter", "datalevin-client", "datalevin"]
 resolver = "3"
 
 [workspace.package]

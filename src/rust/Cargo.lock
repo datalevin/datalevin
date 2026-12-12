@@ -88,6 +88,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "datalevin"
+version = "0.1.0"
+dependencies = [
+ "datalevin-client",
+ "datalevin-codec",
+]
+
+[[package]]
+name = "datalevin-client"
+version = "0.1.0"
+dependencies = [
+ "datalevin-codec",
+ "zstd",
+]
+
+[[package]]
 name = "datalevin-codec"
 version = "0.1.0"
 dependencies = [

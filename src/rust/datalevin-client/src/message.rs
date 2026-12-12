@@ -1,0 +1,199 @@
+//! Request/response message shapes (Nippy maps), mirroring the JVM
+//! `{:type ...}` maps in `client.clj` / `server.dispatch`.
+
+use crate::error::{Error, ErrorKind, Result};
+use datalevin_codec::nippy::Value as N;
+use datalevin_codec::value::{Keyword, Value};
+
+pub fn kw(name: &str) -> N {
+    N::Keyword(name.into())
+}
+
+pub fn field<'a>(value: &'a N, key: &str) -> Option<&'a N> {
+    match value {
+        N::Map(entries) => entries
+            .iter()
+            .find(|(k, _)| matches!(k, N::Keyword(name) if &**name == key))
+            .map(|(_, v)| v),
+        _ => None,
+    }
+}
+
+/// A request map: `{:type <kw> ...}` plus caller fields.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Request {
+    pub ty: Keyword,
+    pub fields: Vec<(Keyword, N)>,
+    /// Server-side execution only: `:writing?` mirrors the JVM flag.
+    pub writing: bool,
+    /// Local prepared handle id, when this request is prepared.
+    pub prepared_id: Option<i64>,
+}
+
+impl Request {
+    pub fn new(ty: impl Into<Keyword>) -> Self {
+        Self {
+            ty: ty.into(),
+            fields: Vec::new(),
+            writing: false,
+            prepared_id: None,
+        }
+    }
+
+    pub fn with(mut self, key: &str, value: N) -> Self {
+        self.fields.push((Keyword::from(key), value));
+        self
+    }
+
+    pub fn writing(mut self, writing: bool) -> Self {
+        self.writing = writing;
+        self
+    }
+
+    /// Read-only classification mirrors `command.clj read-only?` for the
+    /// R1a command set: reads replay safely, writes do not (unless they
+    /// carry client-op metadata, which the tx path sets).
+    pub fn read_only(&self) -> bool {
+        !self.writing && READ_ONLY_COMMANDS.contains(&self.ty.as_ref())
+    }
+
+    pub fn has_client_op(&self) -> bool {
+        self.fields.iter().any(|(k, _)| k.as_ref() == "client-op-id")
+    }
+
+    pub fn to_nippy(&self) -> N {
+        let mut entries: Vec<(N, N)> = vec![(kw("type"), N::Keyword(self.ty.clone()))];
+        for (k, v) in &self.fields {
+            entries.push((N::Keyword(k.clone()), v.clone()));
+        }
+        if self.writing {
+            entries.push((kw("writing?"), N::Bool(true)));
+        }
+        N::Map(entries)
+    }
+
+    pub fn is_write(&self) -> bool {
+        self.writing || WRITE_COMMANDS.contains(&self.ty.as_ref())
+    }
+}
+
+/// Commands classified read-only for replay purposes (subset of
+/// `command.clj properties` covering the R1a surface; unknown commands
+/// are treated as writes, never assumed safe).
+pub static READ_ONLY_COMMANDS: &[&str] = &[
+    "q", "pull", "pull-many", "explain", "db-info", "last-modified", "schema",
+    "rschema", "schema-snapshot", "opts", "closed?", "max-tx", "init-max-eid",
+    "datom-count", "e-datoms", "e-first-datom", "av-datoms", "av-first-datom",
+    "av-first-e", "ea-first-datom", "ea-first-v", "v-datoms", "size-filter",
+    "head-filter", "tail-filter", "slice-filter", "rslice-filter", "head",
+    "tail", "slice", "rslice", "size", "a-size", "e-size", "av-size", "v-size",
+    "fetch", "populated?", "list-databases", "list-databases-in-use",
+    "admin-status", "db-changes", "list-users", "list-roles", "list-user-roles",
+    "list-role-permissions", "list-user-permissions", "query-system",
+    "show-clients", "get-env-flags", "ha-watermark", "txlog-watermarks",
+    "open-tx-log", "open-tx-log-rows", "open-tx-log-batch", "read-commit-marker",
+    "verify-commit-marker!", "list-snapshots", "snapshot-scheduler-state",
+    "txlog-retention-state", "replica-status", "stat", "kv-read-cache-token",
+    "entries", "list-dbis", "batch-kv", "visit-key-range", "get-some",
+    "range-filter", "range-keep", "range-some", "range-filter-count", "visit",
+    "visit-list", "list-range-filter", "list-range-some", "list-range-keep",
+    "list-range-filter-count", "visit-list-range", "get-value", "get-rank",
+    "get-by-rank", "sample-kv", "get-first", "get-first-n", "get-range",
+    "key-range", "key-range-count", "key-range-list-count", "range-count",
+    "get-list", "list-count", "in-list?", "list-range", "list-range-count",
+    "list-range-first", "list-range-first-n", "fulltext-datoms", "doc-indexed?",
+    "doc-count", "search", "vecs-info", "vec-indexed?", "search-vec",
+];
+
+/// Write commands in the R1a surface (mirrors `command.clj` db-write /
+/// client-op-write classifications).
+pub static WRITE_COMMANDS: &[&str] = &[
+    "tx-data", "tx-data+db-info", "tx-data-prepared", "tx-data-ack",
+    "set-schema", "index-attr", "swap-attr", "del-attr", "rename-attr",
+    "load-datoms", "transact-kv", "update-kv", "set-env-flags",
+    "open-dbi", "register-type", "clear-dbi", "drop-dbi", "analyze",
+    "datalog-register-type",
+];
+
+/// A server response map.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Response {
+    Complete(N),
+    Error(Error),
+    Reopen { db_name: String, db_type: String },
+    Reconnect,
+    AuthenticationOk { client_id: N },
+    CopyIn,
+    CopyOut(N),
+    CopyDone,
+}
+
+impl Response {
+    pub fn from_nippy(value: &N) -> Result<Self> {
+        let ty = match field(value, "type") {
+            Some(N::Keyword(k)) => k.clone(),
+            _ => {
+                return Err(Error::new(
+                    ErrorKind::Protocol("response without :type".into()),
+                    "Expected a response map with :type",
+                ))
+            }
+        };
+        Ok(match ty.as_ref() {
+            "command-complete" => {
+                Response::Complete(field(value, "result").cloned().unwrap_or(N::Null))
+            }
+            "error-response" => {
+                let message = match field(value, "message") {
+                    Some(N::Text(s)) => s.clone(),
+                    _ => String::new(),
+                };
+                let data = match field(value, "err-data") {
+                    Some(N::Map(entries)) => entries
+                        .iter()
+                        .filter_map(|(k, v)| match (k, v) {
+                            (N::Keyword(k), v) => match Value::try_from(v.clone()) {
+                                Ok(v) => Some((k.clone(), v)),
+                                Err(_) => None,
+                            },
+                            _ => None,
+                        })
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                Response::Error(Error::from_response(&message, &data))
+            }
+            "reopen" => Response::Reopen {
+                db_name: text_field(value, "db-name"),
+                db_type: text_field(value, "db-type"),
+            },
+            "reconnect" => Response::Reconnect,
+            "authentication-ok" => Response::AuthenticationOk {
+                client_id: field(value, "client-id").cloned().unwrap_or(N::Null),
+            },
+            "copy-in-response" => Response::CopyIn,
+            "copy-out-response" => Response::CopyOut(value.clone()),
+            "copy-done" => Response::CopyDone,
+            other => {
+                return Err(Error::new(
+                    ErrorKind::Protocol(format!("unknown response type {other}")),
+                    format!("Unknown response type {other}"),
+                ))
+            }
+        })
+    }
+}
+
+fn text_field(value: &N, key: &str) -> String {
+    match field(value, key) {
+        Some(N::Text(s)) => s.clone(),
+        Some(N::Keyword(k)) => k.to_string(),
+        _ => String::new(),
+    }
+}
+
+/// Convert a Nippy result into the public value model (normalize or
+/// refuse, per `doc/rust-api.md`).
+pub fn into_value(value: N) -> Result<Value> {
+    Value::try_from(value).map_err(Error::from)
+}

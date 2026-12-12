@@ -12,6 +12,7 @@
   (:require
    [datalevin.inline :as inl]
    [clojure.set :as set]
+   [clojure.string :as str]
    [datalevin.parser :as parser]
    [datalevin.query.source :as source]
    [datalevin.query.source.batch :as batch]
@@ -745,18 +746,14 @@
                (value/owned-copy row))))
     out))
 
-(defn try!
-  "Compile the native prefix through the shared compiler. Return nil before
-  acquisition on decline or an oversized complete aggregate group; never split
-  such groups or merge partial aggregates. Pins are owned by the caller."
-  [runtime compilation input snapshots execute? compile-prefix]
-  (when-let [shape (plan! runtime compilation input)]
-    (or
-      (when-let [driver (independent-driver runtime shape input snapshots)]
-        {:independent-driver driver})
-      (let [prefix-runtime (assoc runtime :cleanup (atom []))
-            close          (rt/own! runtime #(close-scope! prefix-runtime))
-            primary        (volatile! nil)]
+(defn- prepare-run!
+  "Run the native prefix and size keyed batches before any session is
+  acquired. Return nil on decline. Otherwise the result holds the prefix
+  scope's :close, which the caller runs after the fragment."
+  [runtime shape input execute? compile-prefix]
+  (let [prefix-runtime (assoc runtime :cleanup (atom []))
+        close          (rt/own! runtime #(close-scope! prefix-runtime))
+        ready
         (try
           (let [relation
                 (if (and (empty? (:native-entries shape))
@@ -773,100 +770,319 @@
                               (:grouped shape)
                               (or (nil? batches) (next batches)))]
             (when (or (not execute?) (some? batches) grouped?)
-              (let [sessions (session/acquire! runtime (:prepared compilation))
-                    session  (first sessions)]
-                (ensure!
-                  (inl/implements-protocol? source/IRelationalFragmentSession
-                              (:session session)))
-                (describe! runtime compilation shape sessions)
-                (cond
-                  (not execute?)
-                  {:result nil :fragment? true}
-                  grouped?
-                  (let [parsed (get-in compilation [:compiled :parsed])
-                        query  (grouped-query parsed (:grouped shape))]
-                    {:fragment? true
-                     :result
-                     (relational/finish!
-                       runtime query nil
-                       (grouped-rows! runtime shape session groups query)
-                       false)})
-                  :else
-                  (let [bounded
-                        (window/collector!
-                          runtime (get-in compilation [:compiled :parsed]))
-                        collected
-                        (when-not bounded
-                          (spill/new-spillable-set
-                            nil {:spill-threshold Long/MAX_VALUE}))
-                        elements (:elements shape)
-                        remote-positions
-                        (into {}
-                              (map-indexed
-                                (fn [i e]
-                                  [(if (= :variable (:kind e))
-                                     (:variable e)
-                                     e)
-                                   i]))
-                              (get-in shape [:request :find]))
-                        all-vars
-                        (into (vec (parser/find-vars
-                                     (:qfind (get-in compilation
-                                                     [:compiled :parsed]))))
-                              (map :symbol)
-                              (get-in compilation [:compiled :parsed :qwith]))
-                        emit!
-                        (fn [row]
-                          (let [id (first row)]
-                            (ensure!
-                              (and (integer? id)
-                                   (not (neg? (compare id 0)))
-                                   (value/at-most? id (dec (count groups)))))
-                            (let [host (:host (nth groups (int id)))
-                                  output
-                                  (if (:aggregate? shape)
-                                    (mapv
-                                      (fn [e]
-                                        (if (and (= :variable (:kind e))
-                                                 ((:native-vars shape)
-                                                  (:variable e)))
-                                          (get host (:variable e))
-                                          (nth row (remote-positions
-                                                     (if (= :variable
-                                                            (:kind e))
-                                                       (:variable e)
-                                                       e)))))
-                                      elements)
-                                    (mapv
-                                      #(if ((:native-vars shape) %)
-                                         (get host %)
-                                         (nth row (remote-positions %)))
-                                      all-vars))]
-                              (if bounded
-                                ((:add! bounded) output)
-                                (do
-                                  (retain! runtime output)
-                                  (reserve! runtime 192)
-                                  (.cons
-                                    ^clojure.lang.IPersistentCollection
-                                    collected
-                                    (value/owned-copy output)))))))]
-                    (doseq [bindings batches]
-                      (consume! runtime shape session bindings emit!))
-                    {:fragment? true
-                     :result
-                     (relational/finish!
-                       runtime (get-in compilation [:compiled :parsed])
-                       (mapv
-                         #(hash-map :variable
-                                    (symbol (str "?fragment_final_" %)))
-                         (range (count elements)))
-                       (if bounded
-                         ((:rows bounded))
-                         collected)
-                       (:aggregate? shape))})))))
+              {:shape    shape
+               :groups   groups
+               :batches  batches
+               :grouped? grouped?}))
           (catch Throwable e
-            (vreset! primary e)
-            (throw e))
-          (finally
-            (close-after! @primary close)))))))
+            (close-after! e close)
+            (throw e)))]
+    (if ready
+      (assoc ready :close close)
+      (do (close) nil))))
+
+(defn- run-prepared!
+  "Run a prepared fragment on acquired sessions, the first of which serves
+  its source."
+  [runtime compilation {:keys [shape groups batches grouped?]} sessions
+   execute?]
+  (let [session (first sessions)]
+    (ensure!
+      (inl/implements-protocol? source/IRelationalFragmentSession
+                  (:session session)))
+    (describe! runtime compilation shape sessions)
+    (cond
+      (not execute?)
+      {:result nil :fragment? true}
+      grouped?
+      (let [parsed (get-in compilation [:compiled :parsed])
+            query  (grouped-query parsed (:grouped shape))]
+        {:fragment? true
+         :result
+         (relational/finish!
+           runtime query nil
+           (grouped-rows! runtime shape session groups query)
+           false)})
+      :else
+      (let [bounded
+            (window/collector!
+              runtime (get-in compilation [:compiled :parsed]))
+            collected
+            (when-not bounded
+              (spill/new-spillable-set
+                nil {:spill-threshold Long/MAX_VALUE}))
+            elements (:elements shape)
+            remote-positions
+            (into {}
+                  (map-indexed
+                    (fn [i e]
+                      [(if (= :variable (:kind e))
+                         (:variable e)
+                         e)
+                       i]))
+                  (get-in shape [:request :find]))
+            all-vars
+            (into (vec (parser/find-vars
+                         (:qfind (get-in compilation
+                                         [:compiled :parsed]))))
+                  (map :symbol)
+                  (get-in compilation [:compiled :parsed :qwith]))
+            emit!
+            (fn [row]
+              (let [id (first row)]
+                (ensure!
+                  (and (integer? id)
+                       (not (neg? (compare id 0)))
+                       (value/at-most? id (dec (count groups)))))
+                (let [host (:host (nth groups (int id)))
+                      output
+                      (if (:aggregate? shape)
+                        (mapv
+                          (fn [e]
+                            (if (and (= :variable (:kind e))
+                                     ((:native-vars shape)
+                                      (:variable e)))
+                              (get host (:variable e))
+                              (nth row (remote-positions
+                                         (if (= :variable
+                                                (:kind e))
+                                           (:variable e)
+                                           e)))))
+                          elements)
+                        (mapv
+                          #(if ((:native-vars shape) %)
+                             (get host %)
+                             (nth row (remote-positions %)))
+                          all-vars))]
+                  (if bounded
+                    ((:add! bounded) output)
+                    (do
+                      (retain! runtime output)
+                      (reserve! runtime 192)
+                      (.cons
+                        ^clojure.lang.IPersistentCollection
+                        collected
+                        (value/owned-copy output)))))))]
+        (doseq [bindings batches]
+          (consume! runtime shape session bindings emit!))
+        {:fragment? true
+         :result
+         (relational/finish!
+           runtime (get-in compilation [:compiled :parsed])
+           (mapv
+             #(hash-map :variable
+                        (symbol (str "?fragment_final_" %)))
+             (range (count elements)))
+           (if bounded
+             ((:rows bounded))
+             collected)
+           (:aggregate? shape))}))))
+
+(defn try!
+  "Compile the native prefix through the shared compiler. Return nil before
+  acquisition on decline or an oversized complete aggregate group; never split
+  such groups or merge partial aggregates. Pins are owned by the caller."
+  [runtime compilation input snapshots execute? compile-prefix]
+  (when-let [shape (plan! runtime compilation input)]
+    (or
+      (when-let [driver (independent-driver runtime shape input snapshots)]
+        {:independent-driver driver})
+      (when-let [ready (prepare-run! runtime shape input execute?
+                                     compile-prefix)]
+        (let [primary (volatile! nil)]
+          (try
+            (run-prepared! runtime compilation ready
+                           (session/acquire! runtime (:prepared compilation))
+                           execute?)
+            (catch Throwable e
+              (vreset! primary e)
+              (throw e))
+            (finally
+              (close-after! @primary (:close ready)))))))))
+
+(defn- query-var? [x] (and (symbol? x) (str/starts-with? (name x) "?")))
+
+(defn- fact-key
+  "[source entity attribute] of a data pattern on an entity variable."
+  [source clause]
+  (when (vector? clause)
+    (let [[x & more] clause
+          [src terms] (if (and (symbol? x) (str/starts-with? (name x) "$"))
+                        [x more]
+                        [source clause])
+          [e a]       terms]
+      (when (and (query-var? e) (keyword? a))
+        [src e a]))))
+
+(defn- absent-key
+  "[source entity attribute] whose every fact a negation of one data pattern
+  denies: the pattern leaves its value unconstrained."
+  [clause]
+  (when (seq? clause)
+    (let [[x & more]        clause
+          [src [op & body]] (if (= 'not x) ['$ clause] [x more])]
+      (when (and (= 'not op) (symbol? src) (= 1 (count body)))
+        (let [pattern (first body)
+              [s :as k] (fact-key src pattern)
+              terms   (if (= s (first pattern)) (rest pattern) pattern)]
+          (when (and k
+                     (<= (count terms) 3)
+                     (or (< (count terms) 3) (= '_ (nth terms 2))))
+            k))))))
+
+(defn- disjoint?
+  "True when, for some witness variable, one branch holds a fact the other
+  negates, so no witness tuple satisfies both."
+  [witnesses a b]
+  (let [facts  #(into #{} (keep (partial fact-key '$)) %)
+        absent #(into #{} (keep absent-key) %)
+        denies (fn [x y]
+                 (some #(contains? witnesses (second %))
+                       (set/intersection (facts x) (absent y))))]
+    (boolean (or (denies a b) (denies b a)))))
+
+(defn- union-branches
+  "The branches of a `where` that is one `or-join` on plain variables."
+  [parsed]
+  (let [[clause & more] (:qorig-where parsed)]
+    (when (and (seq? clause) (nil? more) (= 'or-join (first clause)))
+      (let [[_ vars & branches] clause]
+        (when (and (vector? vars)
+                   (every? query-var? vars)
+                   (<= 2 (count branches) 8))
+          {:vars     (set vars)
+           :branches (mapv #(if (and (seq? %) (= 'and (first %)))
+                              (vec (rest %))
+                              [%])
+                           branches)})))))
+
+(defn- union-shape
+  "The branch queries when the union's result equals the union of theirs,
+  and its counts the sums of theirs, else nil."
+  [compilation input]
+  (let [parsed     (get-in compilation [:compiled :parsed])
+        union      (union-branches parsed)
+        found      (parser/find-elements (:qfind parsed))
+        elements   (mapv relational/projection found)
+        aggregate? (some #(= :aggregate (:kind %)) elements)
+        with       (mapv :symbol (:qwith parsed))
+        witnesses  (into (set with) (map :variable) elements)
+        inputs     (into (set (keys (:bindings input)))
+                         (map :variable) (:columns input))
+        used       #(into #{} (filter query-var?) (flatten (seq %)))]
+    (when (and union
+               (every? some? elements)
+               (apply distinct? elements)
+               (empty? (:qhaving parsed))
+               (empty? (:qorder parsed))
+               (nil? *math-context*)
+               (empty? (get-in compilation [:compiled :rules]))
+               (= 1 (count (get-in compilation [:prepared :groups])))
+               (set/subset? witnesses (:vars union))
+               (every? #(or (= :variable (:kind %)) (= :count (:operator %)))
+                       elements)
+               ;; An input outside the join variables would be a fresh
+               ;; variable inside its branch, not the input.
+               (every? #(set/subset? (set/intersection inputs (used %))
+                                     (:vars union))
+                       (:branches union))
+               (or (not aggregate?)
+                   (every? (fn [[i a]]
+                             (every? #(disjoint? witnesses a %)
+                                     (subvec (:branches union) (inc i))))
+                           (map-indexed vector (:branches union)))))
+      {:elements   elements
+       :aggregate? aggregate?
+       :branches   (:branches union)
+       :query
+       (assoc parsed
+              :qfind (parser/->FindRel
+                       (if aggregate?
+                         (vec found)
+                         (into (vec found) (map parser/->Variable) with)))
+              :qwith (if aggregate? (:qwith parsed) [])
+              :qlimit nil :qoffset nil :qreturn-map nil)})))
+
+(defn try-union!
+  "Run a `where` that is one `or-join` of whole conjunctions as one fragment
+  per branch, on sessions acquired once: each branch reads the same
+  snapshots and plans like the query with that body alone. Return nil
+  before acquisition unless every branch runs as a fragment."
+  [runtime compilation input execute? compile-prefix compile-branch]
+  (when-let [{:keys [elements aggregate? branches query]}
+             (union-shape compilation input)]
+    (let [compilations
+          (mapv #(assoc compilation :compiled
+                        (:compiled
+                          (compile-branch
+                            (assoc query
+                                   :qorig-where %
+                                   :qwhere (parser/parse-where %)))))
+                branches)
+          shapes (mapv #(plan! runtime % input) compilations)]
+      (when (every? some? shapes)
+        (let [readies (volatile! [])
+              primary (volatile! nil)]
+          (try
+            (when (every?
+                    (fn [shape]
+                      (when-let [ready (prepare-run! runtime shape input
+                                                     execute? compile-prefix)]
+                        (vswap! readies conj ready)))
+                    shapes)
+              (let [groups  (session/acquire! runtime (:prepared compilation))
+                    results (mapv #(:result (run-prepared! runtime %1 %2 groups
+                                                           execute?))
+                                  compilations @readies)]
+                (if-not execute?
+                  {:result nil :fragment? true}
+                  (let [collected (spill/new-spillable-set
+                                    nil {:spill-threshold Long/MAX_VALUE})
+                        taken     (into (set (:qwith query))
+                                        (map :variable) elements)
+                        tag       (fresh taken "branch")]
+                    (doseq [[i rows] (map-indexed vector results)
+                            row      rows]
+                      (control/check-active! (:control runtime))
+                      (let [row (cond-> (vec row) aggregate? (conj i))]
+                        (retain! runtime row)
+                        (reserve! runtime 192)
+                        (.cons ^clojure.lang.IPersistentCollection collected
+                               (value/owned-copy row))))
+                    {:fragment? true
+                     :result
+                     (if aggregate?
+                       ;; Disjoint branches: each count is the sum of theirs.
+                       ;; The tag keeps equal partials of two branches apart.
+                       (relational/finish!
+                         runtime
+                         (grouped-query
+                           (get-in compilation [:compiled :parsed])
+                           {:boundary [tag]
+                            :find     (into [{:kind :variable :variable tag}]
+                                            elements)
+                            :columns
+                            (into [{:variable tag}]
+                                  (map-indexed
+                                    (fn [i e]
+                                      {:variable
+                                       (if (= :aggregate (:kind e))
+                                         (fresh taken (str "partial" i))
+                                         (:variable e))}))
+                                  elements)})
+                         nil collected false)
+                       (relational/finish!
+                         runtime (get-in compilation [:compiled :parsed])
+                         nil collected false))}))))
+            (catch Throwable e
+              (vreset! primary e)
+              (throw e))
+            (finally
+              ;; Close every prefix scope; the first failure is primary.
+              (doseq [ready (reverse @readies)]
+                (try
+                  (close-after! @primary (:close ready))
+                  (catch Throwable e
+                    (vreset! primary e))))
+              (when-let [e @primary]
+                (throw e)))))))))

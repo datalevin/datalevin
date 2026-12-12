@@ -1,0 +1,21 @@
+[package]
+name = "datalevin-client"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+description = "Datalevin server client: wire framing, negotiation, sessions, prepared operations"
+repository = "https://github.com/datalevin/datalevin"
+documentation = "https://github.com/datalevin/datalevin/blob/master/doc/format/wire.md"
+license.workspace = true
+publish = false
+
+[lib]
+name = "datalevin_client"
+path = "src/lib.rs"
+
+[features]
+default = []
+
+[dependencies]
+datalevin-codec = { path = ".." }
+zstd = { version = "0.13", default-features = false, features = ["zdict_builder"] }
