@@ -586,7 +586,15 @@ session, and use it for each backend operation:
 
 Acquire a permit for every actual backend operation, including setup, each
 page, retry, and split request. Closing releases live concurrency but does not
-refund cumulative request counts or rate history. Waiting is cancellable and
+refund cumulative request counts or rate history.
+
+A page fetched from a cursor that an earlier, counted request opened is a
+continuation: acquire it with `(source/acquire-request! limiter
+{:continuation? true})`. It waits for concurrency and the rate limit like any
+request but is not counted against `:external-requests`, which therefore
+bounds the requests that start work (opens, lookups, retries, and splits),
+not the length of a scan. `:result-rows`, `:retained-bytes`, and the
+deadline bound a long scan. Waiting is cancellable and
 observes the deadline. Close the limiter during session cleanup, and clean it
 up if acquisition fails. Limits shared across queries remain provider-owned.
 

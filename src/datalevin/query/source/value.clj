@@ -56,6 +56,35 @@
   (when (> (long depth) (long maximum-depth))
     (fail! :query-source/limit phase)))
 
+(defn- query-form*
+  [x check! depth]
+  (when check! (check!))
+  (check-depth! depth :syntax)
+  (let [form    #(query-form* % check! (inc (long depth)))
+        rebuilt (fn [children rebuild]
+                  ;; Keep the collection itself, with its type, metadata and
+                  ;; comparator, unless a child changed.
+                  (if (every? true? (map identical? x children))
+                    x
+                    (rebuild children)))]
+    (cond
+      (list? x)   (rebuilt (mapv form x)
+                           #(with-meta (apply list %) (meta x)))
+      ;; A clause built with list*, cons, concat or map is a seq, not a list.
+      ;; The native query parser accepts both, so the query form does too.
+      (seq? x)    (with-meta (apply list (map form x)) (meta x))
+      (vector? x) (rebuilt (mapv form x) #(into (empty x) %))
+      (map? x)    (let [entries (mapv (fn [[k v]] [k (form v)]) x)]
+                    (rebuilt (map second entries) (fn [_] (into (empty x)
+                                                                entries))))
+      :else       x)))
+
+(defn query-form
+  "The query form with every seq written as a list, as a quoted query reads.
+  Map keys and set elements are left alone; they hold no clauses."
+  ([x] (query-form x nil))
+  ([x check!] (query-form* x check! 0)))
+
 (defn- custom-comparator? [x]
   (and (sorted? x)
        (not (identical? RT/DEFAULT_COMPARATOR (.comparator ^Sorted x)))))

@@ -54,6 +54,7 @@
             tuple->persistent-vector]]
    [datalevin.query.execute.rewrite :as rewrite]
    [datalevin.query.execute.shared-neighbor :as shared-neighbor]
+   [datalevin.query.execute.triangle :as triangle]
    [datalevin.query.optimizer.aggregate :as aggregate-plan]
    [datalevin.query.optimizer.count-anchor :as count-anchor]
    [datalevin.query.optimizer.count-bitmap :as count-bitmap]
@@ -520,10 +521,13 @@
 (defn execute-plan
   [context]
   (cond
-    (::shared-neighbor/plan context)
-    (or (shared-neighbor/execute context (::shared-neighbor/plan context))
+    (or (::shared-neighbor/plan context) (::triangle/plan context))
+    (or (if-let [choice (::triangle/plan context)]
+          (triangle/execute context choice)
+          (shared-neighbor/execute context (::shared-neighbor/plan context)))
         (-> context
-            (dissoc ::shared-neighbor/plan :fused-aggregation-plan)
+            (dissoc ::shared-neighbor/plan ::triangle/plan
+                    :fused-aggregation-plan)
             live-projection/plan
             aggregate-plan/plan-local-minima
             execute-materialized-plan))
@@ -684,7 +688,16 @@
                                  (nil? fused-plan)
                                  (nil? grouped-plan))
                         (shared-neighbor/plan context))
+          triangle-plan (when (and aggregate?
+                                   (nil? fused-plan)
+                                   (nil? grouped-plan)
+                                   (nil? shared-plan))
+                          (triangle/plan context))
           context    (cond
+                       triangle-plan
+                       (assoc context ::triangle/plan triangle-plan
+                              :fused-aggregation-plan (:summary triangle-plan))
+
                        shared-plan
                        (assoc context ::shared-neighbor/plan shared-plan
                               :fused-aggregation-plan (:summary shared-plan))

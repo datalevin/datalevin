@@ -1912,6 +1912,7 @@
                              (rt/charge-metadata! child options :context))
                     _       (retain! child (rt/charge-copy! child options))
                     options (value/owned-copy options check!)
+                    query   (value/query-form query check!)
                     _       (retain! child (rt/charge-copy! child query))
                     parsed  (input-program/parse!
                               #(parser/parse-query

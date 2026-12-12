@@ -300,7 +300,7 @@
                  (= 1 (count output)) (vector? columns)
                  (seq columns) (apply distinct? columns)
                  (every? shape/binding-var? columns))
-        {:index idx :call call :columns columns :clause clause}))))
+        {:index idx :call call :columns columns}))))
 
 (defn- simple-native-relation?
   [query width]
@@ -329,12 +329,15 @@
           groups (filter #(<= 2 (count %)) (vals (group-by :call calls)))]
       (reduce
         (fn [ctx group]
-          (let [{:keys [call columns clause]} (first group)]
+          (let [{:keys [call columns]} (first group)]
             (if (simple-native-relation? (second call) (count columns))
               (let [source (gensym "$shared")
-                    result (qresolve/resolve-clause
-                             (assoc ctx :rels []) clause)
-                    rows   (:tuples (first (:rels result)))
+                    ;; The selection already returns the exact tuple layout.
+                    ;; Keep its rows in order without binding each cell to a
+                    ;; singleton relation and joining those relations back.
+                    select (qresolve/-call-fn ctx (r/prod-rel)
+                                              (first call) (rest call))
+                    rows   (vec (select (object-array 0)))
                     where  (reduce (fn [forms {:keys [index columns]}]
                                      (assoc forms index (into [source] columns)))
                                    (get-in ctx [:parsed-q :qorig-where]) group)]
@@ -343,7 +346,7 @@
                           (fnil conj []) {:rows (count rows)
                                           :consumers (count group)}))
                 (-> ctx
-                    (assoc-in [:sources source] (or rows []))
+                    (assoc-in [:sources source] rows)
                     (assoc-in [:parsed-q :qorig-where] where)
                     (assoc-in [:parsed-q :qwhere] (dp/parse-where where))))
               ctx)))

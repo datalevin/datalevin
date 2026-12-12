@@ -238,9 +238,11 @@
   "Wait for an actual backend request permit under the shared query ledger,
   session concurrency, rolling rate, cancellation, and deadline. Close the
   returned permit in finally, including on provider errors. Pages, retries,
-  and split requests each acquire a separate permit."
-  [limiter]
-  (permissions/acquire-request! limiter))
+  and split requests each acquire a separate permit. Pass
+  {:continuation? true} for the next page of an open cursor: it observes
+  concurrency and rate but is not counted against :external-requests."
+  ([limiter] (permissions/acquire-request! limiter nil))
+  ([limiter options] (permissions/acquire-request! limiter options)))
 (defn batch-charge-bytes
   "Conservative retained charge for owned values. Custom values must implement
   datalevin.query.source.value/IQuerySourceValue; unknown values reject. The

@@ -385,14 +385,20 @@ issue](https://github.com/datalevin/datalevin/issues/383).
 The goal of Datalevin is to simplify data storage and access. We aim to support
 diverse workloads and use cases.
 
-* 1.2.x Rule-head aggregation and data federation are the current priority.
-* 1.3.0 Encryption at rest and in transit.
-* 1.4.0 Derived-fact views and incremental maintenance
+* 1.2.x Rule-head aggregation, federation, and query performance. Keep
+  upgrades in place. Client/server TLS and opt-in views can ship independently
+  when compatible.
+* 1.2.x candidate — [opt-in local sharding](roadmap.md#local-sharding)
+  for new databases. Existing databases keep their layout.
+* 1.2.x experiment — [route independent tenants](roadmap.md#distributed-routing)
+  across existing HA databases with different leaders.
+* 1.3 is reserved for a justified storage transition. Candidates include
+  native encryption at rest and the DLMDB page layout. See the
+  [upgrade criteria](roadmap.md#upgrade-criteria).
 * 2.0.0 Compression and KV TTL
 * 2.1.0 Entity-level security
 * 2.2.0 Provenance annotations
-* 3.0.0 Local sharding
-* 3.1.0 Distributed data
+* 3.1.0 Distributed snapshots, rebalancing and cross-database operations
 
 Completed milestones:
 

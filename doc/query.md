@@ -617,6 +617,42 @@ The planner proves the dependency from schema cardinality and uniqueness.
 Values used for ordering, filtering, aggregate inputs, `:with`, or `:having`
 remain available at their point of use.
 
+### Triangle counts over a shared relation
+
+When three clauses use the same binary relation, Datalevin can count
+matching triples directly. For example, this query counts a path from
+`?a` through `?b` to `?c` when the direct edge from `?a` to `?c` exists.
+
+```clojure
+[:find (count ?a) :with ?b ?c
+ :in $edges
+ :where
+ [$edges ?a ?b]
+ [$edges ?b ?c]
+ [$edges ?a ?c]]
+```
+
+For each distinct edge `(a,b)`, the executor intersects the outgoing
+neighbors of `a` and `b`. Reversing the last edge gives a directed
+cycle. In that case it intersects the outgoing neighbors of `b` with
+the incoming neighbors of `a`. It probes the smaller set against the
+larger one and adds the match count without constructing path tuples.
+
+Every assignment of the three variables counts once. Duplicate edges
+add no witnesses. A directed three-cycle with three distinct nodes
+contributes three assignments, one for each starting node. Self-loops
+can bind different variables to the same value. The two `:with` variables
+are essential here. Omitting one changes the identity of a contribution.
+
+The planner considers this reduction for a materialized collection of
+at least 256 integer pairs, including a shared result of repeated
+independent native subqueries. It requires a single `count`, the other
+two variables in `:with`, all three pairs and no additional clauses.
+Unsupported rows and inputs exceeding the estimated memory budget use
+ordinary joins. An executed `explain` reports `:triangle-count` under
+`:fused-aggregation`, with orientation, input rows, distinct edges and
+matching triples.
+
 ### Terminal keyed grouped reduction
 
 A high-fanout terminal fragment need not join all of its payload rows back into

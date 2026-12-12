@@ -146,73 +146,83 @@
 (defn acquire-request!
   "Wait cancellably for a request start, charging actual query requests once.
   The returned Closeable owns live concurrency and must close in finally.
-  Waiting neither charges an external request nor holds a concurrency slot."
-  [^RequestLimiter limiter]
-  (let [ctl         (.-ctl limiter)
-        lock        (monitor ctl)
-        waiting     (control/reserve! ctl {:retained-bytes 1024})
-        registered? (volatile! false)]
-    (try
-      (locking lock
-        (control/check-active! ctl)
-        (when (:closed? @(.-state limiter))
-          (fail! :query-source/invalid :open {:state :closed}))
-        (vswap! (.-state limiter) update :waiting inc)
-        (vreset! registered? true)
-        (loop []
+  Waiting neither charges an external request nor holds a concurrency slot.
+  A continuation (the next page of a cursor whose opening request was
+  charged) observes concurrency and rate like any request but is not counted
+  against :external-requests."
+  ([limiter] (acquire-request! limiter nil))
+  ([^RequestLimiter limiter {:keys [continuation?]}]
+    (let [ctl         (.-ctl limiter)
+          lock        (monitor ctl)
+          waiting     (control/reserve! ctl {:retained-bytes 1024})
+          registered? (volatile! false)]
+      (try
+        (locking lock
           (control/check-active! ctl)
           (when (:closed? @(.-state limiter))
             (fail! :query-source/invalid :open {:state :closed}))
-          (let [now    (biginteger (System/nanoTime))
-                limits (control/limits ctl)
-                usage  (control/usage ctl)]
-            (when (>= (long (:external-requests usage))
-                      (long (:external-requests limits)))
-              (fail!
-                :query-source/limit :reserve
-                {:category  :external-requests
-                 :maximum   (:external-requests limits)
-                 :attempted (inc' (long (:external-requests usage)))}))
-            (when (.-interval limiter) (prune-requests! limiter now))
-            (if (and (< (long (:concurrent-requests usage))
-                        (long (:concurrent-requests limits)))
-                     (< (long (:active @(.-state limiter)))
-                        (.-maximum limiter))
-                     (or (nil? (.-interval limiter))
-                         (< (.size ^LinkedList (.-history limiter))
-                            (.-requests limiter))))
-              (let [history-charge
-                    (when (.-interval limiter)
-                      (control/reserve! ctl {:retained-bytes 512}))]
-                (try
-                  (let [request (control/reserve!
-                                  ctl {:external-requests   1
-                                       :concurrent-requests 1})]
-                    (when history-charge
-                      (.addLast ^LinkedList (.-history limiter)
-                                (RequestStart.
-                                  (biginteger (System/nanoTime))
-                                  history-charge)))
-                    (vswap! (.-state limiter)
-                            #(-> % (update :active inc) (update :waiting dec)))
-                    (vreset! registered? false)
-                    (RequestPermit. limiter request waiting (volatile! false)))
-                  (catch Throwable e
-                    (when history-charge (control/release! history-charge))
-                    (throw e))))
-              (do
-                (try (.wait ^Object lock (wait-ms limiter now))
-                     (catch InterruptedException _
-                       (.interrupt (Thread/currentThread))
-                       (control/check-active! ctl)))
-                (recur))))))
-      (catch Throwable e
-        (locking lock
-          (when @registered?
-            (vswap! (.-state limiter) update :waiting dec))
-          (control/release! waiting)
-          (release-request-metadata! limiter))
-        (throw e)))))
+          (vswap! (.-state limiter) update :waiting inc)
+          (vreset! registered? true)
+          (loop []
+            (control/check-active! ctl)
+            (when (:closed? @(.-state limiter))
+              (fail! :query-source/invalid :open {:state :closed}))
+            (let [now    (biginteger (System/nanoTime))
+                  limits (control/limits ctl)
+                  usage  (control/usage ctl)]
+              (when (and (not continuation?)
+                         (>= (long (:external-requests usage))
+                             (long (:external-requests limits))))
+                (fail!
+                  :query-source/limit :reserve
+                  {:category  :external-requests
+                   :maximum   (:external-requests limits)
+                   :attempted (inc' (long (:external-requests usage)))}))
+              (when (.-interval limiter) (prune-requests! limiter now))
+              (if (and (< (long (:concurrent-requests usage))
+                          (long (:concurrent-requests limits)))
+                       (< (long (:active @(.-state limiter)))
+                          (.-maximum limiter))
+                       (or (nil? (.-interval limiter))
+                           (< (.size ^LinkedList (.-history limiter))
+                              (.-requests limiter))))
+                (let [history-charge
+                      (when (.-interval limiter)
+                        (control/reserve! ctl {:retained-bytes 512}))]
+                  (try
+                    (let [request (control/reserve!
+                                    ctl (if continuation?
+                                          {:concurrent-requests 1}
+                                          {:external-requests   1
+                                           :concurrent-requests 1}))]
+                      (when history-charge
+                        (.addLast ^LinkedList (.-history limiter)
+                                  (RequestStart.
+                                    (biginteger (System/nanoTime))
+                                    history-charge)))
+                      (vswap! (.-state limiter)
+                              #(-> %
+                                   (update :active inc)
+                                   (update :waiting dec)))
+                      (vreset! registered? false)
+                      (RequestPermit. limiter request waiting
+                                      (volatile! false)))
+                    (catch Throwable e
+                      (when history-charge (control/release! history-charge))
+                      (throw e))))
+                (do
+                  (try (.wait ^Object lock (wait-ms limiter now))
+                       (catch InterruptedException _
+                         (.interrupt (Thread/currentThread))
+                         (control/check-active! ctl)))
+                  (recur))))))
+        (catch Throwable e
+          (locking lock
+            (when @registered?
+              (vswap! (.-state limiter) update :waiting dec))
+            (control/release! waiting)
+            (release-request-metadata! limiter))
+          (throw e))))))
 
 (defn release-request!
   [^RequestPermit permit]
