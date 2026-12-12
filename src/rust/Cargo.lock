@@ -93,6 +93,7 @@ version = "0.1.0"
 dependencies = [
  "datalevin-client",
  "datalevin-codec",
+ "sha2",
 ]
 
 [[package]]
@@ -100,6 +101,7 @@ name = "datalevin-client"
 version = "0.1.0"
 dependencies = [
  "datalevin-codec",
+ "sha2",
  "zstd",
 ]
 

@@ -1,8 +1,11 @@
 (ns ldbc-snb-bench.bi.queries
   (:require
    [datalevin.core :as d]
-   [datalevin.query.plan :as plan])
+   [datalevin.db :as db]
+   [datalevin.query.plan :as plan]
+   [ldbc-snb-bench.bi.dialogue :as dialogue])
   (:import
+   [datalevin.db DB]
    [java.time Instant LocalDate ZoneOffset]
    [java.time.format DateTimeFormatter]
    [java.util Date]))
@@ -147,85 +150,117 @@
                       db)]
     [(or (first rows) [0])]))
 
-(defn bi14 [db {:keys [country1 country2]}]
-  (let [pairs   (select '[:find ?p1 ?p2 ?id1 ?id2 ?city ?name
-                          :in $ ?country1 ?country2
-                          :where
-                          [?c1 :place/name ?country1]
-                          [?c1 :place/type "Country"]
-                          [?c2 :place/name ?country2]
-                          [?c2 :place/type "Country"]
-                          [?city :place/isPartOf ?c1]
-                          [?city :place/name ?name]
-                          [?city2 :place/isPartOf ?c2]
-                          [?p1 :person/isLocatedIn ?city]
-                          [?p2 :person/isLocatedIn ?city2]
-                          [?e :knows/person1 ?p1]
-                          [?e :knows/person2 ?p2]
-                          [?p1 :person/id ?id1]
-                          [?p2 :person/id ?id2]]
-                        db country1 country2)
-        both    (into #{} (mapcat (fn [[p1 p2]] [[p1 p2] [p2 p1]])) pairs)
-        country (if (<= (count (into #{} (map first) pairs))
-                        (count (into #{} (map second) pairs)))
-                  country1 country2)
-        opposite-country (if (= country country1) country2 country1)
-        ;; Run each direction from the country with fewer eligible people.
-        ;; Filter both countries before checking the exact friendship pairs.
+(defn- country-residents [db country]
+  (select '[:find [?p ...]
+            :in $ ?country
+            :where
+            [?c :place/name ?country]
+            [?c :place/type "Country"]
+            [?city :place/isPartOf ?c]
+            [?p :person/isLocatedIn ?city]]
+          db country))
+
+(defn- country-activity [db country opposite pairs]
+  (let [both (into #{} (mapcat (fn [[p1 p2]] [[p1 p2] [p2 p1]])) pairs)
         directed
         (fn [clauses]
-          (when (seq both)
-            (into #{}
-                  (comp
-                    (mapcat
-                      (fn [person]
-                        (let [other (if (= person '?p1) '?p2 '?p1)
-                              where (conj
-                                      '[[?country :place/name ?name]
-                                        [?country :place/type "Country"]
-                                        [?city :place/isPartOf ?country]
-                                        [?other-country :place/name ?other-name]
-                                        [?other-country :place/type "Country"]
-                                        [?other-city :place/isPartOf
-                                         ?other-country]]
-                                      [person :person/isLocatedIn '?city]
-                                      [other :person/isLocatedIn '?other-city])
-                              query (into (into '[:find ?p1 ?p2
-                                                  :in $ ?name ?other-name
-                                                  :where]
-                                                where)
-                                          clauses)]
-                          (select query db country opposite-country))))
-                    (filter both))
-                  ['?p1 '?p2])))
-        replies (directed '[[?r :message/hasCreator ?p1]
-                            [?r :message/replyOf ?m]
-                            [?m :message/hasCreator ?p2]])
-        likes   (directed '[[?l :likes/person ?p1]
-                            [?l :likes/message ?m]
-                            [?m :message/hasCreator ?p2]])
-        scored  (map (fn [[p1 p2 id1 id2 city name]]
-                       (let [forward [p1 p2]
-                             back    [p2 p1]
-                             score   (+ (if (replies forward) 4 0)
-                                        (if (replies back) 1 0)
-                                        (if (likes forward) 10 0)
-                                        (if (likes back) 1 0))]
-                         [id1 id2 name score city]))
-                     pairs)]
-    (->> scored
-         (sort-by (juxt (comp - #(nth % 3)) first second))
-         (reduce (fn [acc row]
-                   (let [city (peek row)]
-                     (if (contains? (:seen acc) city)
-                       acc
-                       (-> acc
-                           (update :seen conj city)
-                           (update :rows conj (pop row))))))
-                 {:seen #{} :rows []})
-         :rows
-         (take 100)
-         vec)))
+          (into #{}
+                (comp
+                  (mapcat
+                    (fn [person]
+                      (let [other (if (= person '?p1) '?p2 '?p1)
+                            where
+                            (conj '[[?country :place/name ?name]
+                                    [?country :place/type "Country"]
+                                    [?city :place/isPartOf ?country]
+                                    [?other-country :place/name ?other-name]
+                                    [?other-country :place/type "Country"]
+                                    [?other-city :place/isPartOf
+                                     ?other-country]]
+                                  [person :person/isLocatedIn '?city]
+                                  [other :person/isLocatedIn '?other-city])
+                            query (into (into '[:find ?p1 ?p2
+                                                :in $ ?name ?other-name
+                                                :where]
+                                              where)
+                                        clauses)]
+                        (select query db country opposite))))
+                  (filter both))
+                ['?p1 '?p2]))]
+    [(directed '[[?r :message/hasCreator ?p1]
+                 [?r :message/replyOf ?m]
+                 [?m :message/hasCreator ?p2]])
+     (directed '[[?l :likes/person ?p1]
+                 [?l :likes/message ?m]
+                 [?m :message/hasCreator ?p2]])]))
+
+(defn- score-dialogue [pairs replies likes]
+  (->> pairs
+       (map (fn [[p1 p2 id1 id2 city name]]
+              (let [forward [p1 p2]
+                    back    [p2 p1]
+                    score   (+ (if (replies forward) 4 0)
+                               (if (replies back) 1 0)
+                               (if (likes forward) 10 0)
+                               (if (likes back) 1 0))]
+                [id1 id2 name score city])))
+       (sort-by (juxt (comp - #(nth % 3)) first second))
+       (reduce (fn [acc row]
+                 (let [city (peek row)]
+                   (if (contains? (:seen acc) city)
+                     acc
+                     (-> acc
+                         (update :seen conj city)
+                         (update :rows conj (pop row))))))
+               {:seen #{} :rows []})
+       :rows
+       (take 100)
+       vec))
+
+(defn bi14
+  "Rank cross-country friendships by directional reply and like activity."
+  ([db params] (bi14 db params {}))
+  ([db {:keys [country1 country2]} {:keys [scan on-plan]}]
+   (let [pairs (select '[:find ?p1 ?p2 ?id1 ?id2 ?city ?name
+                         :in $ ?country1 ?country2
+                         :where
+                         [?c1 :place/name ?country1]
+                         [?c1 :place/type "Country"]
+                         [?c2 :place/name ?country2]
+                         [?c2 :place/type "Country"]
+                         [?city :place/isPartOf ?c1]
+                         [?city :place/name ?name]
+                         [?city2 :place/isPartOf ?c2]
+                         [?p1 :person/isLocatedIn ?city]
+                         [?p2 :person/isLocatedIn ?city2]
+                         [?e :knows/person1 ?p1]
+                         [?e :knows/person2 ?p2]
+                         [?p1 :person/id ?id1]
+                         [?p2 :person/id ?id2]]
+                       db country1 country2)]
+     (if (seq pairs)
+       (let [left (into #{} (map first) pairs)
+             right (into #{} (map second) pairs)
+             people (into left right)
+             decision
+             (cond
+               scan {:scan scan}
+               (and (instance? DB db)
+                    (db/standalone-local-kv db))
+               (dialogue/choose-plan db
+                 (country-residents db country1)
+                 (country-residents db country2)
+                 people)
+               :else {:scan :country})
+             _ (when on-plan (on-plan decision))
+             [replies likes]
+             (case (:scan decision)
+               :exact (dialogue/exact-pair-activity db pairs people)
+               :country (if (<= (count left) (count right))
+                          (country-activity db country1 country2 pairs)
+                          (country-activity db country2 country1 pairs)))]
+         (score-dialogue pairs replies likes))
+       []))))
 
 (defn bi18 [db {:keys [tag]}]
   ;; Only people with the requested interest participate on either side.

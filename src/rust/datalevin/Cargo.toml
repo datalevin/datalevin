@@ -21,3 +21,4 @@ embedded = []
 [dependencies]
 datalevin-codec = { path = ".." }
 datalevin-client = { path = "../datalevin-client", optional = true }
+sha2 = "0.10.9"

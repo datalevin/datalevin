@@ -1,7 +1,9 @@
 (ns ^:no-doc datalevin.rules.round
   "Validation and synchronous evaluation of bounded aggregate components."
   (:require
+   [datalevin.db :as db]
    [datalevin.query.shape :as shape]
+   [datalevin.query-util :as qu]
    [datalevin.relation :as r]
    [datalevin.rules.aggregate :as aggregate]
    [datalevin.rules.clause :as clause]
@@ -11,6 +13,11 @@
   (:import
    [java.util List]
    [org.eclipse.collections.impl.list.mutable FastList]))
+
+(def ^:dynamic *observe-round*
+  "Optional diagnostic receiving the round, output list and relations
+  retained for the next update. The output list is mutable."
+  nil)
 
 (defn head-inputs
   "Return the branch-local variable at each ordinary output position.
@@ -107,6 +114,29 @@
                           #(cons (aliases source) (rest %)))))))
     branches calls))
 
+(defn- invariant-count?
+  "Only unconditional counts over plain patterns. Do not move functions,
+  input-dependent rules or potentially failing arithmetic ahead of a guard."
+  [branches]
+  (when-let [{:keys [ops]} (clause/aggregate-plan branches)]
+    (and (zero? (clause/required-count branches))
+         (every? #{'count} (remove nil? ops))
+         (every? #(and (shape/entity-var-eav-pattern? %)
+                       (or (shape/free-var? (nth % 2))
+                           (= '_ (nth % 2))))
+                 (mapcat rest branches)))))
+
+(defn- invariant-counts
+  [rules stages]
+  (into #{}
+        (for [stage stages
+              [_ & body] (:later stage)
+              call body
+              :when (seq? call)
+              :let [name (first call)]
+              :when (invariant-count? (rules name))]
+          name)))
+
 (defn schedule
   "Validate the whole component before running any branch. The same-round
   graph is acyclic and its producers precede their consumers in order."
@@ -137,10 +167,12 @@
       (invalid! "missing round-zero seed" scc))
     (when-not (= 1 (count bounds))
       (invalid! "expected a common round bound" scc))
-    {:stages  (mapv #(dissoc % :kinds) stages)
-     :same    same
-     :aliases aliases
-     :bound   (first bounds)}))
+    {:stages     (mapv #(dissoc % :kinds) stages)
+     :positions  positions
+     :invariants (invariant-counts rules stages)
+     :same       same
+     :aliases    aliases
+     :bound      (first bounds)}))
 
 (defn- final-stages
   "There is no next update. Only compute the requested predicate and its
@@ -179,14 +211,45 @@
         (aggregate/evaluate ctx branches columns eval-branch resolve-fn)
         (eval-body ctx name branches resolve-fn)))))
 
+(defn- requested-rounds
+  "Nil means the round is unconstrained. Outer joins still enforce any
+  correlations between selected rounds and other arguments."
+  [context arg]
+  (cond
+    (= '_ arg) nil
+    (shape/free-var? arg)
+    (when ((clause/context-bound-vars context) arg)
+      (set (clause/values-for-var context arg)))
+    :else #{arg}))
+
+(defn- initial-relations
+  [context invariants eval-branch resolve-fn]
+  ;; A rule relation is keyed by name alone. Never share across sources.
+  (let [rels (:rule-rels context)
+        src  qu/*implicit-source*]
+    (if (and (seq invariants)
+             (= 1 (count (:sources context)))
+             (or (vector? src) (set? src) (db/-searchable? src)))
+      (reduce
+        (fn [out id]
+          (let [branches (get (:rules context) id)
+                columns  (rest (ffirst branches))]
+            (if (contains? out id)
+              out
+              (assoc out id (aggregate/evaluate context branches columns
+                                                eval-branch resolve-fn)))))
+        rels invariants)
+      rels)))
+
 (defn evaluate
-  "Keep the full requested history. Publish the completed current relations
-  together as the previous round for the next iteration."
-  [context name args eval-body eval-branch resolve-fn]
+  "Only advancing calls read across a round boundary. Keep those inputs
+  complete even when the caller asks for just one row of one round."
+  [context name args eval-body eval-branch resolve-fn optimize?]
   (let [rules    (:rules context)
         branches (rules name)
         columns  (rest (ffirst branches))
-        {:keys [stages aliases bound same]} (::clause/rounds (meta branches))
+        {:keys [stages aliases bound same positions invariants]}
+        (::clause/rounds (meta branches))
         inputs   (mapv #(fixed-input context %)
                        (take (clause/required-count branches) args))
         limit    (if (= :input (first bound))
@@ -202,24 +265,38 @@
     (when-not (nat-int? limit)
       (raise "Expected a nonnegative integer round bound: " limit
              {:error :query/where :bound limit}))
-    (loop [t        0
-           previous {}]
-      (timeout/assert-time-left)
-      (let [start (reduce-kv #(assoc %1 %3 (previous %2))
-                             (:rule-rels context) aliases)
-            phase (if (zero? t) :initial :later)
-            current
-            (reduce
-              (fn [rels stage]
-                (let [id  (:name stage)
-                      ctx (assoc local :rule-rels rels)]
-                  (assoc rels id
-                         (run-stage ctx id (phase stage) inputs eval-body
-                                    eval-branch resolve-fn))))
-              start (if (= t limit) (final-stages stages same name) stages))]
-        (.addAll history ^List (:tuples (current name)))
-        (if (or (= t limit)
-                (not-any? #(r/rel-not-empty (current (:name %))) stages))
-          (rel/map-rule-result (r/relation! (zipmap columns (range)) history)
-                               columns args)
-          (recur (inc t) current))))))
+    (let [wanted (when optimize?
+                   (requested-rounds context (nth args (positions name))))
+          base   (if (and optimize?
+                          (> limit 1))
+                   (initial-relations context invariants eval-branch resolve-fn)
+                   (:rule-rels context))
+          live   (keys aliases)
+          final  (final-stages stages same name)]
+      (loop [t        0
+             previous {}]
+        (timeout/assert-time-left)
+        (let [start (reduce-kv #(assoc %1 %3 (previous %2)) base aliases)
+              phase (if (zero? t) :initial :later)
+              current
+              (reduce
+                (fn [rels stage]
+                  (let [id  (:name stage)
+                        ctx (assoc local :rule-rels rels)]
+                    (assoc rels id
+                           (run-stage ctx id (phase stage) inputs eval-body
+                                      eval-branch resolve-fn))))
+                start (if (= t limit) final stages))
+              done? (or (= t limit)
+                        (not-any? #(r/rel-not-empty (current (:name %)))
+                                  stages))
+              carry (when-not done?
+                      (if optimize? (select-keys current live) current))]
+          (when (or (nil? wanted) (contains? wanted t))
+            (.addAll history ^List (:tuples (current name))))
+          (when *observe-round*
+            (*observe-round* t history (when carry (merge base carry))))
+          (if done?
+            (rel/map-rule-result (r/relation! (zipmap columns (range)) history)
+                                 columns args)
+            (recur (inc t) carry)))))))

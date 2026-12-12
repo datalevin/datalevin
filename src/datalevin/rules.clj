@@ -1262,16 +1262,24 @@
                     :vars missing}))))))
   (let [branches (get (:rules context) rule-name)
         cached   (get (:rule-rels context) rule-name)
+        plan     (clause/aggregate-plan branches)
         specialized
         (cond
+          (and plan
+               (not= (count args) (count (:ops plan))))
+          (raise "Arity mismatch for aggregate rule " rule-name
+                 {:error :query/where :args args})
+
           cached
           (map-rule-result cached (rest (ffirst branches)) args)
 
           (::clause/rounds (meta branches))
           (round/evaluate context rule-name args eval-rule-body
-                          eval-rule-branch resolve-clause-fn)
+                          eval-rule-branch resolve-clause-fn
+                          (and *auto-optimize-temporal*
+                               (not *keep-temporal-intermediates*)))
 
-          (clause/aggregate-plan branches)
+          plan
           (aggregate/evaluate context branches args eval-rule-branch
                               resolve-clause-fn)
 

@@ -16,6 +16,9 @@ path = "src/lib.rs"
 [features]
 default = []
 
+[dev-dependencies]
+sha2 = "0.10.9"
+
 [dependencies]
 datalevin-codec = { path = ".." }
 zstd = { version = "0.13", default-features = false, features = ["zdict_builder"] }

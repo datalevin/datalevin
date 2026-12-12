@@ -1,20 +1,26 @@
 //! Connection pool and request exchange with retry semantics mirroring
 //! `client.session/request-bound!`: reads replay after transport
-//! failure, writes without client-op metadata are indeterminate, and
-//! server-busy replies back off. Blocking.
+//! failure, writes without client-op metadata are indeterminate,
+//! server-busy replies back off, `:reopen` reopens the named store
+//! through the pool, and `:reconnect` renews the connection. Blocking.
+//!
+//! The pool authenticates once (on a temporary connection) and shares
+//! the resulting server client-id across pooled connections, exactly
+//! like the JVM pool; stores opened on the session are therefore
+//! visible from every pooled connection.
 
 use crate::connection::Connection;
 use crate::error::{Error, ErrorKind, Result};
 use crate::frame::WireOpts;
 use crate::message::{Request, Response};
+use datalevin_codec::nippy::Value as N;
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 pub struct Pool {
     addr: String,
-    username: Option<String>,
-    password: Option<String>,
+    client_id: Option<N>,
     opts: WireOpts,
     timeout: Duration,
     idle: Mutex<VecDeque<Arc<Connection>>>,
@@ -28,16 +34,14 @@ pub struct Pool {
 impl Pool {
     pub fn new(
         addr: impl Into<String>,
-        username: Option<String>,
-        password: Option<String>,
+        client_id: Option<N>,
         opts: WireOpts,
         timeout: Duration,
         max_size: usize,
     ) -> Self {
         Self {
             addr: addr.into(),
-            username,
-            password,
+            client_id,
             opts,
             timeout,
             idle: Mutex::new(VecDeque::new()),
@@ -54,14 +58,8 @@ impl Pool {
     }
 
     fn open_one(&self) -> Result<Arc<Connection>> {
-        let conn = Connection::connect(
-            &self.addr,
-            self.username.as_deref(),
-            self.password.as_deref(),
-            self.opts,
-            self.timeout,
-        )?;
-        *self.live.lock().expect("pool lock") += 1;
+        // Callers account live++ before calling; do not recount here.
+        let conn = Connection::open(&self.addr, self.opts, self.client_id.clone(), self.timeout)?;
         Ok(Arc::new(conn))
     }
 
@@ -131,25 +129,65 @@ impl Pool {
         *closed = true;
         drop(closed);
         self.condvar.notify_all();
-        let drained: Vec<Arc<Connection>> = self
-            .idle
-            .lock()
-            .expect("pool lock")
-            .drain(..)
-            .collect();
+        let drained: Vec<Arc<Connection>> =
+            self.idle.lock().expect("pool lock").drain(..).collect();
         for conn in drained {
             conn.close();
         }
     }
 
+    /// Open (or reopen) one store on the pool session, mirroring
+    /// `client.session/open-database!` shapes: `:open` for datalog
+    /// (with `:opts {:db-name ...}`), `:open-kv` for KV, and the
+    /// index/engine commands otherwise. No schema is sent on reopen;
+    /// the server opens the existing store.
+    pub fn open_database(&self, db_name: &str, db_type: &str, deadline: Instant) -> Result<()> {
+        let conn = self.checkout(deadline)?;
+        let result = (|| {
+            let req = match db_type {
+                "kv" => Request::new("open-kv").with("db-name", N::Text(db_name.to_string())),
+                "index" => Request::new("new-vector-index").with(
+                    "args",
+                    N::Vector(vec![N::Text(db_name.to_string()), N::Null]),
+                ),
+                "engine" => Request::new("new-search-engine").with(
+                    "args",
+                    N::Vector(vec![N::Text(db_name.to_string()), N::Null]),
+                ),
+                _ => Request::new("open")
+                    .with("db-name", N::Text(db_name.to_string()))
+                    .with(
+                        "opts",
+                        N::Map(vec![(
+                            N::Keyword("db-name".into()),
+                            N::Text(db_name.to_string()),
+                        )]),
+                    ),
+            };
+            match conn.exchange(&req)? {
+                Response::Complete(_) => Ok(()),
+                Response::Error(e) => Err(Error::new(
+                    ErrorKind::Protocol(e.message.clone()),
+                    format!("Unable to open database: {db_name} {}", e.message),
+                )),
+                Response::Reopen { .. } | Response::Reconnect => Err(Error::new(
+                    ErrorKind::Protocol("open-database reopen/reconnect loop".into()),
+                    format!("Unable to open database: {db_name}"),
+                )),
+                other => Err(Error::new(
+                    ErrorKind::Protocol(format!("unexpected open response {other:?}")),
+                    format!("Unable to open database: {db_name}"),
+                )),
+            }
+        })();
+        self.release(conn);
+        result
+    }
+
     /// One request through the pool with the JVM retry contract:
-    /// busy backoff, reopen/reconnect handling by the caller layer,
-    /// read replay after transport failure, write indeterminacy.
-    pub fn request(
-        &self,
-        req: &Request,
-        deadline: Instant,
-    ) -> Result<Response> {
+    /// busy backoff, reopen/reconnect absorption, read replay after
+    /// transport failure, write indeterminacy.
+    pub fn request(&self, req: &Request, deadline: Instant) -> Result<Response> {
         let mut busy_delay = Duration::from_millis(25);
         loop {
             if Instant::now() >= deadline {
@@ -163,10 +201,28 @@ impl Pool {
             match exchanged {
                 Ok(Response::Error(ref e)) if is_retryable_busy(e) => {
                     self.release(conn);
-                    std::thread::sleep(busy_delay.min(
-                        deadline.saturating_duration_since(Instant::now()),
-                    ));
+                    std::thread::sleep(
+                        busy_delay.min(deadline.saturating_duration_since(Instant::now())),
+                    );
                     busy_delay = (busy_delay * 2).min(Duration::from_millis(200));
+                    continue;
+                }
+                Ok(Response::Reconnect) => {
+                    // Renew: drop this connection and retry on a fresh
+                    // one (the request was not executed server-side).
+                    conn.close();
+                    self.release(conn);
+                    continue;
+                }
+                Ok(Response::Reopen { db_name, db_type }) => {
+                    self.release(conn);
+                    if db_name.is_empty() {
+                        return Err(Error::new(
+                            ErrorKind::Protocol("reopen without :db-name".into()),
+                            "Server requested reopen without a database",
+                        ));
+                    }
+                    self.open_database(&db_name, &db_type, deadline)?;
                     continue;
                 }
                 Ok(response) => {
@@ -185,7 +241,8 @@ impl Pool {
                     if req.is_write() && !req.has_client_op() {
                         return Err(Error::new(
                             ErrorKind::WriteIndeterminate,
-                            "Write outcome is unknown; a fresh invocation is not a safe retry",
+                            "Write outcome is unknown; a fresh \
+                             invocation is not a safe retry",
                         ));
                     }
                     return Err(e);
@@ -197,10 +254,9 @@ impl Pool {
 
 fn is_retryable_busy(error: &Error) -> bool {
     error.kind == ErrorKind::ServerBusy
-        && error
-            .data
-            .iter()
-            .any(|(k, v)| k.as_ref() == "retryable?" && *v == datalevin_codec::value::Value::Bool(true))
+        && error.data.iter().any(|(k, v)| {
+            k.as_ref() == "retryable?" && *v == datalevin_codec::value::Value::Bool(true)
+        })
 }
 
 fn is_replay_safe(req: &Request) -> bool {

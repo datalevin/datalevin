@@ -57,17 +57,34 @@ pub struct Client {
 }
 
 impl Client {
+    /// Connect: authenticate once on a temporary connection (when
+    /// credentials are present) and create the pool around the shared
+    /// server client-id, mirroring the JVM client. Pooled connections
+    /// are opened lazily and register with that id.
     pub fn connect(config: ClientConfig) -> Result<Self> {
         config.wire.validate()?;
+        let client_id = match (&config.username, &config.password) {
+            (Some(user), Some(pass)) => Some(Connection::authenticate(
+                &config.addr,
+                user,
+                pass,
+                config.timeout,
+            )?),
+            _ => None,
+        };
         let pool = Arc::new(Pool::new(
             config.addr.clone(),
-            config.username.clone(),
-            config.password.clone(),
+            client_id,
             config.wire,
             config.timeout,
             config.pool_size,
         ));
         Ok(Self { pool, config })
+    }
+
+    /// The pool this client owns.
+    pub fn pool(&self) -> &Pool {
+        &self.pool
     }
 
     pub fn close(&self) {
@@ -101,62 +118,41 @@ impl Client {
         }
     }
 
-    /// `values`-style KV read: `{:type :get-value ...}`.
-    pub fn get_value(&self, db: &str, args: N) -> Result<Option<Value>> {
-        let req = Request::new("get-value")
-            .with("db-name", N::Text(db.to_string()))
-            .with("args", args);
+    /// KV read: `:get-value` with `:args [db-name dbi-name key
+    /// :data :data true]` (the JVM batch-get shape). `dbi` may be
+    /// `None` for the default DBI.
+    pub fn kv_get(&self, db: &str, dbi: Option<&str>, key: &N) -> Result<Option<Value>> {
+        let req = Request::new("get-value").with(
+            "args",
+            N::Vector(vec![
+                N::Text(db.to_string()),
+                dbi.map(|d| N::Text(d.to_string())).unwrap_or(N::Null),
+                key.clone(),
+                N::Keyword("data".into()),
+                N::Keyword("data".into()),
+                N::Bool(true),
+            ]),
+        );
         match self.call(&req)? {
             Value::Nil => Ok(None),
             v => Ok(Some(v)),
         }
     }
 
-    /// Server-side query: the single remote database is substituted by
-    /// the `:remote-db-placeholder`, mirroring `query.clj only-remote-db`.
-    /// Mixed/local inputs are refused by name until R5c.
-    pub fn query(&self, query: &N, inputs: &[N]) -> Result<Value> {
-        // Inputs are Nippy values; a database input would arrive as the
-        // placeholder keyword from the facade layer. Any other
-        // searchable source here means client-side execution is needed.
-        if inputs
-            .iter()
-            .any(|i| !matches!(i, N::Keyword(k) if k.as_ref() == "remote-db-placeholder") && is_db_like(i))
-        {
-            return Err(Error::unsupported_feature(
-                "client-side query execution (mixed/local inputs); arrives with R5c",
-            ));
-        }
-        let req = Request::new("q")
-            .with("args", N::Vector(vec![query.clone(), inputs_vec(inputs)]));
+    /// One long-poll `:db-changes` round: `:args [db-name token
+    /// timeout-ms]`, timeout capped at 1000 ms server-side. The
+    /// result carries the next `:token` plus the new db state.
+    pub fn listen_changes(&self, db: &str, token: Option<N>, timeout_ms: u64) -> Result<Value> {
+        let req = Request::new("db-changes").with(
+            "args",
+            N::Vector(vec![
+                N::Text(db.to_string()),
+                token.unwrap_or(N::Null),
+                N::Long(timeout_ms.min(1000) as i64),
+            ]),
+        );
         self.call(&req)
     }
-
-    /// Server-side pull for one entity ref.
-    pub fn pull(&self, pattern: &N, entity: &N) -> Result<Value> {
-        let req = Request::new("pull")
-            .with("args", N::Vector(vec![pattern.clone(), entity.clone()]));
-        self.call(&req)
-    }
-
-    /// Subscribe to database changes (long-poll `:db-changes`).
-    pub fn listen_changes(&self, db: &str) -> Result<Value> {
-        let req = Request::new("db-changes")
-            .with("db-name", N::Text(db.to_string()))
-            .writing(false);
-        self.call(&req)
-    }
-}
-
-fn inputs_vec(inputs: &[N]) -> N {
-    N::Vector(inputs.to_vec())
-}
-
-fn is_db_like(value: &N) -> bool {
-    // A database value on the wire is the placeholder keyword (facade
-    // layer); anything map-shaped with a :db-name is treated as a
-    // database reference a mixed query would need locally.
-    matches!(value, N::Map(_))
 }
 
 /// Keyword shorthand for facade use.

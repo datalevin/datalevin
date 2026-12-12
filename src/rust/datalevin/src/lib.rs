@@ -104,9 +104,7 @@ impl From<datalevin_client::Error> for Error {
     fn from(error: datalevin_client::Error) -> Self {
         use datalevin_client::ErrorKind as ClientKind;
         let kind = match error.kind {
-            ClientKind::MessageTooLarge { size, max } => {
-                ErrorKind::MessageTooLarge { size, max }
-            }
+            ClientKind::MessageTooLarge { size, max } => ErrorKind::MessageTooLarge { size, max },
             ClientKind::Timeout { phase } => ErrorKind::Timeout { phase },
             ClientKind::Closed => ErrorKind::Closed,
             ClientKind::ServerBusy => ErrorKind::ServerBusy,
@@ -114,9 +112,7 @@ impl From<datalevin_client::Error> for Error {
             ClientKind::PreparedUnsupported => ErrorKind::PreparedUnsupported,
             ClientKind::InvalidHandle => ErrorKind::InvalidHandle,
             ClientKind::WriteIndeterminate => ErrorKind::WriteIndeterminate,
-            ClientKind::UnsupportedFeature { feature } => {
-                ErrorKind::UnsupportedFeature { feature }
-            }
+            ClientKind::UnsupportedFeature { feature } => ErrorKind::UnsupportedFeature { feature },
             ClientKind::Server(k) => ErrorKind::Server(k),
             ClientKind::Transport(m) => ErrorKind::Transport(m),
             ClientKind::UnsupportedValue { class } => ErrorKind::UnsupportedValue { class },
@@ -154,8 +150,82 @@ pub(crate) fn to_nippy(value: &Value) -> Result<NippyValue> {
     NippyValue::try_from(value).map_err(Error::from)
 }
 
-pub(crate) fn from_nippy(value: NippyValue) -> Result<Value> {
-    Value::try_from(value).map_err(Error::from)
+/// A remote KV store handle: one named KV database on a connection.
+#[derive(Clone, Debug)]
+pub struct KvDatabase {
+    conn: Connection,
+    pub name: String,
+}
+
+impl KvDatabase {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Open one DBI (`:open-dbi`) with optional public-model opts.
+    pub fn open_dbi(&self, dbi: &str, opts: Option<&Value>) -> Result<Value> {
+        #[cfg(feature = "client")]
+        {
+            let opts = match opts {
+                Some(v) => to_nippy(v)?,
+                None => NippyValue::Null,
+            };
+            let args = NippyValue::Vector(vec![NippyValue::Text(dbi.to_string()), opts]);
+            let req = client_request("open-dbi", &self.name, Some(args));
+            self.conn.client()?.call(&req).map_err(Error::from)
+        }
+        #[cfg(not(feature = "client"))]
+        {
+            let _ = (dbi, opts);
+            Err(Error::unsupported_feature("client feature disabled"))
+        }
+    }
+
+    /// Read one key from a DBI (`None` = default DBI), with `:data`
+    /// key/value types as the JVM batch-get sends.
+    pub fn get(&self, dbi: Option<&str>, key: &Value) -> Result<Option<Value>> {
+        #[cfg(feature = "client")]
+        {
+            let key = to_nippy(key)?;
+            self.conn
+                .client()?
+                .kv_get(&self.name, dbi, &key)
+                .map_err(Error::from)
+        }
+        #[cfg(not(feature = "client"))]
+        {
+            let _ = (dbi, key);
+            Err(Error::unsupported_feature("client feature disabled"))
+        }
+    }
+
+    /// Write one key/value pair (`:transact-kv`, request mode,
+    /// `:data` types). Returns the server result value.
+    pub fn put(&self, dbi: Option<&str>, key: &Value, value: &Value) -> Result<Value> {
+        #[cfg(feature = "client")]
+        {
+            let txs = NippyValue::Vector(vec![NippyValue::Vector(vec![
+                NippyValue::Keyword(Keyword::from("put")),
+                to_nippy(key)?,
+                to_nippy(value)?,
+            ])]);
+            let args = NippyValue::Vector(vec![
+                dbi.map(|d| NippyValue::Text(d.to_string()))
+                    .unwrap_or(NippyValue::Null),
+                txs,
+                NippyValue::Keyword(Keyword::from("data")),
+                NippyValue::Keyword(Keyword::from("data")),
+            ]);
+            let req = client_request("transact-kv", &self.name, Some(args))
+                .with("mode", NippyValue::Keyword(Keyword::from("request")));
+            self.conn.client()?.call(&req).map_err(Error::from)
+        }
+        #[cfg(not(feature = "client"))]
+        {
+            let _ = (dbi, key, value);
+            Err(Error::unsupported_feature("client feature disabled"))
+        }
+    }
 }
 
 /// A database handle: a named remote database on one connection.
@@ -174,7 +244,10 @@ impl Database {
     pub fn info(&self) -> Result<Value> {
         #[cfg(feature = "client")]
         {
-            self.conn.client()?.call(&client_request("db-info", &self.name, None)).map_err(Error::from)
+            self.conn
+                .client()?
+                .call(&client_request("db-info", &self.name, None))
+                .map_err(Error::from)
         }
         #[cfg(not(feature = "client"))]
         {
@@ -182,12 +255,16 @@ impl Database {
         }
     }
 
-    /// Entity read by id (`:fetch`-shaped datom scan via `:e-datoms`).
+    /// Entity read by id: pull with the `[*]` pattern. Returns the
+    /// entity map value, or `Value::Nil` when the entity is absent.
     pub fn entity(&self, entity: i64) -> Result<Value> {
         #[cfg(feature = "client")]
         {
-            let args = NippyValue::Vector(vec![NippyValue::Text(self.name.clone()), NippyValue::Long(entity)]);
-            self.conn.client()?.call(&client_request("e-datoms", &self.name, Some(args))).map_err(Error::from)
+            let pattern = NippyValue::Vector(vec![NippyValue::Symbol("*".into())]);
+            let args =
+                NippyValue::Vector(vec![pattern, NippyValue::Long(entity), NippyValue::Null]);
+            let req = client_request("pull", &self.name, Some(args));
+            self.conn.client()?.call(&req).map_err(Error::from)
         }
         #[cfg(not(feature = "client"))]
         {
@@ -196,13 +273,104 @@ impl Database {
         }
     }
 
-    /// Datom scan (`:datoms`-equivalent server read commands).
-    pub fn datoms(&self, query: &NippyValue) -> Result<Vec<Datom>> {
+    /// Datoms for one entity (`:e-datoms`).
+    pub fn e_datoms(&self, entity: i64) -> Result<Vec<Datom>> {
+        self.datoms_call(
+            "e-datoms",
+            NippyValue::Vector(vec![NippyValue::Long(entity)]),
+        )
+    }
+
+    /// Datoms for one attribute/value pair (`:av-datoms`).
+    pub fn av_datoms(&self, attr: &Keyword, value: &Value) -> Result<Vec<Datom>> {
         #[cfg(feature = "client")]
         {
-            let req = client_request("e-datoms", &self.name, Some(query.clone()));
+            let args =
+                NippyValue::Vector(vec![NippyValue::Keyword(attr.clone()), to_nippy(value)?]);
+            self.datoms_call("av-datoms", args)
+        }
+        #[cfg(not(feature = "client"))]
+        {
+            let _ = (attr, value);
+            Err(Error::unsupported_feature("client feature disabled"))
+        }
+    }
+
+    /// Datoms for one entity/attribute pair (`:ea-datoms`... the
+    /// store forwards `ea-first-datom` for single reads; the scan
+    /// command is `e-datoms` filtered here by attribute.
+    pub fn ea_datoms(&self, entity: i64, attr: &Keyword) -> Result<Vec<Datom>> {
+        self.e_datoms(entity).map(|datoms| {
+            datoms
+                .into_iter()
+                .filter(|d| d.attribute == Value::Keyword(attr.clone()))
+                .collect()
+        })
+    }
+
+    /// Datoms for one value (`:v-datoms`).
+    pub fn v_datoms(&self, value: &Value) -> Result<Vec<Datom>> {
+        #[cfg(feature = "client")]
+        {
+            let args = NippyValue::Vector(vec![to_nippy(value)?]);
+            self.datoms_call("v-datoms", args)
+        }
+        #[cfg(not(feature = "client"))]
+        {
+            let _ = value;
+            Err(Error::unsupported_feature("client feature disabled"))
+        }
+    }
+
+    fn datoms_call(&self, op: &str, rest: NippyValue) -> Result<Vec<Datom>> {
+        #[cfg(feature = "client")]
+        {
+            let req = client_request(op, &self.name, Some(rest));
             let raw = self.conn.client()?.call(&req).map_err(Error::from)?;
-            Ok(datom_vec(raw)?)
+            datom_vec(raw)
+        }
+        #[cfg(not(feature = "client"))]
+        {
+            let _ = op;
+            Err(Error::unsupported_feature("client feature disabled"))
+        }
+    }
+
+    /// One `:db-changes` long-poll round. Pass the `:token` from the
+    /// previous result (or `None` initially) and a timeout in
+    /// milliseconds (the server caps it at 1000). The result is a map
+    /// carrying the next token and the new db state.
+    pub fn listen(&self, token: Option<[u8; 16]>, timeout_ms: u64) -> Result<Value> {
+        #[cfg(feature = "client")]
+        {
+            let token = token.map(NippyValue::Uuid);
+            self.conn
+                .client()?
+                .listen_changes(&self.name, token, timeout_ms)
+                .map_err(Error::from)
+        }
+        #[cfg(not(feature = "client"))]
+        {
+            let _ = (token, timeout_ms);
+            Err(Error::unsupported_feature("client feature disabled"))
+        }
+    }
+
+    /// Server-side query with this database as the only source.
+    /// Wire shape mirrors the JVM store: `:args [db-name query inputs]`
+    /// with the db input replaced by `:remote-db-placeholder`.
+    pub fn query(&self, query: &str) -> Result<Value> {
+        #[cfg(feature = "client")]
+        {
+            let parsed = datalevin_codec::edn::read_string(query)
+                .map_err(|e| Error::new(ErrorKind::Protocol(e.to_string()), e.to_string()))?;
+            let nippy_q = to_nippy(&parsed)?;
+            let inputs = NippyValue::Vector(vec![NippyValue::Keyword(Keyword::from(
+                "remote-db-placeholder",
+            ))]);
+            let args = NippyValue::Vector(vec![nippy_q, inputs]);
+            let req = client_request("q", &self.name, Some(args));
+            self.conn.client()?.call(&req).map_err(Error::from)
         }
         #[cfg(not(feature = "client"))]
         {
@@ -211,22 +379,99 @@ impl Database {
         }
     }
 
-    /// Server-side query with this database as the only source.
-    pub fn query(&self, query: &str) -> Result<Value> {
+    /// Server-side pull of one entity.
+    pub fn pull(&self, pattern: &Value, entity: i64) -> Result<Value> {
         #[cfg(feature = "client")]
         {
-            let parsed = datalevin_codec::edn::read_string(query)
-                .map_err(|e| Error::new(ErrorKind::Protocol(e.to_string()), e.to_string()))?;
-            let nippy_q = to_nippy(&parsed)?;
-            let inputs = vec![NippyValue::Keyword(Keyword::from("remote-db-placeholder"))];
-            self.conn.client()?.query(&nippy_q, &inputs).map_err(Error::from)
+            let nippy_pattern = to_nippy(pattern)?;
+            let args = NippyValue::Vector(vec![
+                nippy_pattern,
+                NippyValue::Long(entity),
+                NippyValue::Null,
+            ]);
+            let req = client_request("pull", &self.name, Some(args));
+            self.conn.client()?.call(&req).map_err(Error::from)
         }
         #[cfg(not(feature = "client"))]
         {
-            let _ = query;
+            let _ = (pattern, entity);
             Err(Error::unsupported_feature("client feature disabled"))
         }
     }
+
+    /// Transact tx-data (server-executed). Wire shape mirrors the JVM
+    /// store: `:tx-data+db-info` with `:args [db-name txs false]`,
+    /// `:mode :request`, and client-op id/hash/kind metadata so the
+    /// server deduplicates retries atomically.
+    pub fn transact(&self, tx_data: &Value) -> Result<Value> {
+        #[cfg(feature = "client")]
+        {
+            let nippy_tx = to_nippy(tx_data)?;
+            let simulated = NippyValue::Bool(false);
+            let args = NippyValue::Vector(vec![nippy_tx.clone(), simulated]);
+            // request-hash = hex SHA-256 of the Nippy freeze of
+            // [:tx-data+db-info db-name false txs] (client_op.clj).
+            let payload = NippyValue::Vector(vec![
+                NippyValue::Keyword(Keyword::from("tx-data+db-info")),
+                NippyValue::Text(self.name.clone()),
+                NippyValue::Bool(false),
+                nippy_tx,
+            ]);
+            let frozen = datalevin_codec::nippy::fast_freeze(&payload)
+                .map_err(|e| Error::new(ErrorKind::Protocol(e.to_string()), e.to_string()))?;
+            let hash = {
+                use sha2::Digest as _;
+                let digest = sha2::Sha256::digest(&frozen);
+                format!("{digest:x}")
+            };
+            let req = client_request("tx-data+db-info", &self.name, Some(args))
+                .with("mode", NippyValue::Keyword(Keyword::from("request")))
+                .with("client-op-id", NippyValue::Uuid(new_uuid_bytes()))
+                .with("client-op-hash", NippyValue::Text(hash))
+                .with(
+                    "client-op-response-kind",
+                    NippyValue::Keyword(Keyword::from("tx-data+db-info")),
+                );
+            self.conn.client()?.call(&req).map_err(Error::from)
+        }
+        #[cfg(not(feature = "client"))]
+        {
+            let _ = tx_data;
+            Err(Error::unsupported_feature("client feature disabled"))
+        }
+    }
+}
+
+/// Fresh random UUID bytes for a client-op id. A fresh id per call is
+/// required: the server deduplicates by id, so reusing one for a
+/// different payload would be rejected (and for the same payload
+/// would replay the recorded outcome instead of executing).
+fn new_uuid_bytes() -> [u8; 16] {
+    use std::io::Read as _;
+    let mut bytes = [0u8; 16];
+    let filled = std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut bytes))
+        .is_ok();
+    if !filled {
+        use sha2::Digest as _;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let seed = format!(
+            "{}:{}:{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0),
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::SeqCst),
+        );
+        let digest = sha2::Sha256::digest(seed.as_bytes());
+        bytes.copy_from_slice(&digest[..16]);
+    }
+    // RFC 4122 version 4 / variant bits, like UUID.randomUUID.
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    bytes
 }
 
 fn datom_vec(value: Value) -> Result<Vec<Datom>> {
@@ -242,14 +487,21 @@ fn datom_vec(value: Value) -> Result<Vec<Datom>> {
     }
 }
 
+/// Build a store request in the JVM wire shape: `{:type op
+/// :args [db-name <rest...>] :writing? false}`. Every store handler
+/// reads the db name from `args[0]`.
 #[cfg(feature = "client")]
 fn client_request(ty: &str, db: &str, args: Option<NippyValue>) -> datalevin_client::Request {
-    let mut req = datalevin_client::Request::new(ty)
-        .with("db-name", NippyValue::Text(db.to_string()));
-    if let Some(args) = args {
-        req = req.with("args", args);
-    }
-    req
+    let argv = match args {
+        Some(NippyValue::Vector(items)) => {
+            let mut v = vec![NippyValue::Text(db.to_string())];
+            v.extend(items);
+            NippyValue::Vector(v)
+        }
+        Some(other) => NippyValue::Vector(vec![NippyValue::Text(db.to_string()), other]),
+        None => NippyValue::Vector(vec![NippyValue::Text(db.to_string())]),
+    };
+    datalevin_client::Request::new(ty).with("args", argv)
 }
 
 /// Shared connection handle. Cheap to clone; `Send + Sync`.
@@ -312,28 +564,89 @@ impl Connection {
 
     #[cfg(feature = "client")]
     fn client(&self) -> Result<&datalevin_client::Client> {
-        self.inner.client.as_ref().ok_or_else(|| {
-            Error::unsupported_feature("client feature disabled")
-        })
+        self.inner
+            .client
+            .as_ref()
+            .ok_or_else(|| Error::unsupported_feature("client feature disabled"))
     }
 
-    /// Handle for one named remote database.
+    /// Handle for one named remote database: sends `:open` with
+    /// `:opts {:db-name name}` and `:return-db-info? true` (the JVM
+    /// `open-database!` shape), creating the store when absent.
     pub fn database(&self, name: &str) -> Result<Database> {
+        self.database_with_schema(name, None, None)
+    }
+
+    /// Open a remote datalog database with a schema (public-model
+    /// map) and optional extra open opts.
+    pub fn database_with_schema(
+        &self,
+        name: &str,
+        schema: Option<&Value>,
+        opts: Option<&Value>,
+    ) -> Result<Database> {
         #[cfg(feature = "client")]
         {
-            // Opening sends `:open` (or `:open-kv` for KV stores); the
-            // facade resolves the store type on first use via db-info.
-            let req = datalevin_client::Request::new("open")
-                .with("db-name", NippyValue::Text(name.to_string()));
-            let _ = self.client()?.request(&req);
-            Ok(Database {
-                conn: self.clone(),
-                name: name.to_string(),
-            })
+            let mut req = datalevin_client::Request::new("open")
+                .with("db-name", NippyValue::Text(name.to_string()))
+                .with("return-db-info?", NippyValue::Bool(true));
+            if let Some(schema) = schema {
+                req = req.with("schema", to_nippy(schema)?);
+            }
+            let mut opt_entries: Vec<(NippyValue, NippyValue)> = vec![(
+                NippyValue::Keyword(Keyword::from("db-name")),
+                NippyValue::Text(name.to_string()),
+            )];
+            if let Some(Value::Map(entries)) = opts {
+                for (k, v) in entries {
+                    opt_entries.push((to_nippy(k)?, to_nippy(v)?));
+                }
+            }
+            req = req.with("opts", NippyValue::Map(opt_entries));
+            match self.client()?.request(&req).map_err(Error::from)? {
+                datalevin_client::Response::Complete(_) => Ok(Database {
+                    conn: self.clone(),
+                    name: name.to_string(),
+                }),
+                datalevin_client::Response::Error(e) => Err(e.into()),
+                other => Err(Error::new(
+                    ErrorKind::Protocol(format!("unexpected open response {other:?}")),
+                    format!("Unable to open database: {name}"),
+                )),
+            }
         }
         #[cfg(not(feature = "client"))]
         {
-            let _ = name;
+            let _ = (name, schema, opts);
+            Err(Error::unsupported_feature("client feature disabled"))
+        }
+    }
+
+    /// Open a remote KV store (`:open-kv` with `:db-name` and
+    /// optional opts as a public-model map).
+    pub fn kv_database(&self, name: &str, opts: Option<&Value>) -> Result<KvDatabase> {
+        #[cfg(feature = "client")]
+        {
+            let mut req = datalevin_client::Request::new("open-kv")
+                .with("db-name", NippyValue::Text(name.to_string()));
+            if let Some(opts) = opts {
+                req = req.with("opts", to_nippy(opts)?);
+            }
+            match self.client()?.request(&req).map_err(Error::from)? {
+                datalevin_client::Response::Complete(_) => Ok(KvDatabase {
+                    conn: self.clone(),
+                    name: name.to_string(),
+                }),
+                datalevin_client::Response::Error(e) => Err(e.into()),
+                other => Err(Error::new(
+                    ErrorKind::Protocol(format!("unexpected open-kv response {other:?}")),
+                    format!("Unable to open KV store: {name}"),
+                )),
+            }
+        }
+        #[cfg(not(feature = "client"))]
+        {
+            let _ = (name, opts);
             Err(Error::unsupported_feature("client feature disabled"))
         }
     }
@@ -346,36 +659,64 @@ impl Connection {
     }
 }
 
-/// Prepared server-side query (parse once via the facade, execute many
-/// times through the connection-local handle registry).
+/// Prepared server-side query: the Datalog text is parsed once at
+/// `prepare` time; each `execute` binds inputs (everything after the
+/// database source) and reuses the connection-local server handle
+/// when the peer negotiated prepared queries.
 pub struct PreparedQuery {
     pub id: i64,
     pub db: Database,
+    query_form: NippyValue,
 }
 
 impl PreparedQuery {
-    pub fn execute(&self, _value: Value) -> Result<Value> {
-        // R1a: value binding via :execute-prepared lands with the
-        // prepared execution path; direct db.query covers R1a gates.
-        Err(Error::unsupported_feature(
-            "prepared execution binding (next R1a step)",
-        ))
+    /// Execute with bound inputs, e.g. `&[Value::Text("alice".into())]`
+    /// for a query whose second input is a string. With no extra
+    /// inputs, pass `&[]`.
+    pub fn execute(&self, inputs: &[Value]) -> Result<Value> {
+        #[cfg(feature = "client")]
+        {
+            // The server replaces args[2] wholesale on execute, so the
+            // bound inputs must start with the db placeholder (the
+            // registered args[2] shape), followed by caller inputs.
+            let mut bound: Vec<NippyValue> = Vec::with_capacity(inputs.len() + 1);
+            bound.push(NippyValue::Keyword(Keyword::from("remote-db-placeholder")));
+            for input in inputs {
+                bound.push(to_nippy(input)?);
+            }
+            let bound_vec = NippyValue::Vector(bound);
+            let args = NippyValue::Vector(vec![self.query_form.clone(), bound_vec.clone()]);
+            let req = client_request("q", &self.db.name, Some(args))
+                .with("value", bound_vec)
+                .prepared(self.id);
+            self.db.conn.client()?.call(&req).map_err(Error::from)
+        }
+        #[cfg(not(feature = "client"))]
+        {
+            let _ = inputs;
+            Err(Error::unsupported_feature("client feature disabled"))
+        }
     }
 }
 
 impl Database {
-    pub fn prepare(&self, _query: &str) -> Result<PreparedQuery> {
+    /// Parse a query once for repeated prepared execution.
+    pub fn prepare(&self, query: &str) -> Result<PreparedQuery> {
         #[cfg(feature = "client")]
         {
             use std::sync::atomic::{AtomicI64, Ordering};
             static NEXT_ID: AtomicI64 = AtomicI64::new(1);
+            let parsed = datalevin_codec::edn::read_string(query)
+                .map_err(|e| Error::new(ErrorKind::Protocol(e.to_string()), e.to_string()))?;
             Ok(PreparedQuery {
                 id: NEXT_ID.fetch_add(1, Ordering::SeqCst),
                 db: self.clone(),
+                query_form: to_nippy(&parsed)?,
             })
         }
         #[cfg(not(feature = "client"))]
         {
+            let _ = query;
             Err(Error::unsupported_feature("client feature disabled"))
         }
     }

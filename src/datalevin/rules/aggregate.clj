@@ -9,8 +9,7 @@
    [datalevin.rules.clause :as clause]
    [datalevin.rules.order :as order]
    [datalevin.rules.relation :as rel]
-   [datalevin.timeout :as timeout]
-   [datalevin.util :refer [raise]])
+   [datalevin.timeout :as timeout])
   (:import
    [datalevin.utl QueryKey$KeySet]
    [org.eclipse.collections.impl.list.mutable FastList]))
@@ -91,10 +90,7 @@
   arguments and caller joins only to the completed output relation."
   [context branches args eval-branch resolve-fn]
   (let [{:keys [ops inputs]} (clause/aggregate-plan branches)
-        [name & columns] (ffirst branches)
-        _       (when-not (= (count args) (count columns))
-                  (raise "Arity mismatch for aggregate rule " name
-                         {:error :query/where :args args}))
+        columns (rest (ffirst branches))
         rows    (contributions context branches args inputs eval-branch
                                resolve-fn)
         check!  (when timeout/*deadline* timeout/assert-time-left)

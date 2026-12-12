@@ -50,6 +50,12 @@ impl Request {
         self
     }
 
+    /// Attach a connection-local prepared handle id.
+    pub fn prepared(mut self, id: i64) -> Self {
+        self.prepared_id = Some(id);
+        self
+    }
+
     /// Read-only classification mirrors `command.clj read-only?` for the
     /// R1a command set: reads replay safely, writes do not (unless they
     /// carry client-op metadata, which the tx path sets).
@@ -58,7 +64,16 @@ impl Request {
     }
 
     pub fn has_client_op(&self) -> bool {
-        self.fields.iter().any(|(k, _)| k.as_ref() == "client-op-id")
+        self.fields
+            .iter()
+            .any(|(k, _)| k.as_ref() == "client-op-id")
+    }
+
+    pub fn field(&self, key: &str) -> Option<&N> {
+        self.fields
+            .iter()
+            .find(|(k, _)| k.as_ref() == key)
+            .map(|(_, v)| v)
     }
 
     pub fn to_nippy(&self) -> N {
@@ -66,9 +81,9 @@ impl Request {
         for (k, v) in &self.fields {
             entries.push((N::Keyword(k.clone()), v.clone()));
         }
-        if self.writing {
-            entries.push((kw("writing?"), N::Bool(true)));
-        }
+        // The JVM always sends :writing? (it selects an existing
+        // transaction store server-side); mirror that exactly.
+        entries.push((kw("writing?"), N::Bool(self.writing)));
         N::Map(entries)
     }
 
@@ -81,37 +96,133 @@ impl Request {
 /// `command.clj properties` covering the R1a surface; unknown commands
 /// are treated as writes, never assumed safe).
 pub static READ_ONLY_COMMANDS: &[&str] = &[
-    "q", "pull", "pull-many", "explain", "db-info", "last-modified", "schema",
-    "rschema", "schema-snapshot", "opts", "closed?", "max-tx", "init-max-eid",
-    "datom-count", "e-datoms", "e-first-datom", "av-datoms", "av-first-datom",
-    "av-first-e", "ea-first-datom", "ea-first-v", "v-datoms", "size-filter",
-    "head-filter", "tail-filter", "slice-filter", "rslice-filter", "head",
-    "tail", "slice", "rslice", "size", "a-size", "e-size", "av-size", "v-size",
-    "fetch", "populated?", "list-databases", "list-databases-in-use",
-    "admin-status", "db-changes", "list-users", "list-roles", "list-user-roles",
-    "list-role-permissions", "list-user-permissions", "query-system",
-    "show-clients", "get-env-flags", "ha-watermark", "txlog-watermarks",
-    "open-tx-log", "open-tx-log-rows", "open-tx-log-batch", "read-commit-marker",
-    "verify-commit-marker!", "list-snapshots", "snapshot-scheduler-state",
-    "txlog-retention-state", "replica-status", "stat", "kv-read-cache-token",
-    "entries", "list-dbis", "batch-kv", "visit-key-range", "get-some",
-    "range-filter", "range-keep", "range-some", "range-filter-count", "visit",
-    "visit-list", "list-range-filter", "list-range-some", "list-range-keep",
-    "list-range-filter-count", "visit-list-range", "get-value", "get-rank",
-    "get-by-rank", "sample-kv", "get-first", "get-first-n", "get-range",
-    "key-range", "key-range-count", "key-range-list-count", "range-count",
-    "get-list", "list-count", "in-list?", "list-range", "list-range-count",
-    "list-range-first", "list-range-first-n", "fulltext-datoms", "doc-indexed?",
-    "doc-count", "search", "vecs-info", "vec-indexed?", "search-vec",
+    "q",
+    "pull",
+    "pull-many",
+    "explain",
+    "db-info",
+    "last-modified",
+    "schema",
+    "rschema",
+    "schema-snapshot",
+    "opts",
+    "closed?",
+    "max-tx",
+    "init-max-eid",
+    "datom-count",
+    "e-datoms",
+    "e-first-datom",
+    "av-datoms",
+    "av-first-datom",
+    "av-first-e",
+    "ea-first-datom",
+    "ea-first-v",
+    "v-datoms",
+    "size-filter",
+    "head-filter",
+    "tail-filter",
+    "slice-filter",
+    "rslice-filter",
+    "head",
+    "tail",
+    "slice",
+    "rslice",
+    "size",
+    "a-size",
+    "e-size",
+    "av-size",
+    "v-size",
+    "fetch",
+    "populated?",
+    "list-databases",
+    "list-databases-in-use",
+    "admin-status",
+    "db-changes",
+    "list-users",
+    "list-roles",
+    "list-user-roles",
+    "list-role-permissions",
+    "list-user-permissions",
+    "query-system",
+    "show-clients",
+    "get-env-flags",
+    "ha-watermark",
+    "txlog-watermarks",
+    "open-tx-log",
+    "open-tx-log-rows",
+    "open-tx-log-batch",
+    "read-commit-marker",
+    "verify-commit-marker!",
+    "list-snapshots",
+    "snapshot-scheduler-state",
+    "txlog-retention-state",
+    "replica-status",
+    "stat",
+    "kv-read-cache-token",
+    "entries",
+    "list-dbis",
+    "batch-kv",
+    "visit-key-range",
+    "get-some",
+    "range-filter",
+    "range-keep",
+    "range-some",
+    "range-filter-count",
+    "visit",
+    "visit-list",
+    "list-range-filter",
+    "list-range-some",
+    "list-range-keep",
+    "list-range-filter-count",
+    "visit-list-range",
+    "get-value",
+    "get-rank",
+    "get-by-rank",
+    "sample-kv",
+    "get-first",
+    "get-first-n",
+    "get-range",
+    "key-range",
+    "key-range-count",
+    "key-range-list-count",
+    "range-count",
+    "get-list",
+    "list-count",
+    "in-list?",
+    "list-range",
+    "list-range-count",
+    "list-range-first",
+    "list-range-first-n",
+    "fulltext-datoms",
+    "doc-indexed?",
+    "doc-count",
+    "search",
+    "vecs-info",
+    "vec-indexed?",
+    "search-vec",
 ];
 
 /// Write commands in the R1a surface (mirrors `command.clj` db-write /
 /// client-op-write classifications).
 pub static WRITE_COMMANDS: &[&str] = &[
-    "tx-data", "tx-data+db-info", "tx-data-prepared", "tx-data-ack",
-    "set-schema", "index-attr", "swap-attr", "del-attr", "rename-attr",
-    "load-datoms", "transact-kv", "update-kv", "set-env-flags",
-    "open-dbi", "register-type", "clear-dbi", "drop-dbi", "analyze",
+    "tx-data",
+    "tx-data+db-info",
+    "tx-data-prepared",
+    "tx-data-ack",
+    "set-schema",
+    "index-attr",
+    "swap-attr",
+    "del-attr",
+    "rename-attr",
+    "load-datoms",
+    "transact-kv",
+    "update-kv",
+    "set-env-flags",
+    "open-dbi",
+    "register-type",
+    "clear-dbi",
+    "drop-dbi",
+    "analyze",
     "datalog-register-type",
 ];
 
@@ -136,7 +247,7 @@ impl Response {
                 return Err(Error::new(
                     ErrorKind::Protocol("response without :type".into()),
                     "Expected a response map with :type",
-                ))
+                ));
             }
         };
         Ok(match ty.as_ref() {
@@ -178,7 +289,7 @@ impl Response {
                 return Err(Error::new(
                     ErrorKind::Protocol(format!("unknown response type {other}")),
                     format!("Unknown response type {other}"),
-                ))
+                ));
             }
         })
     }

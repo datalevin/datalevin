@@ -126,8 +126,12 @@ the slope. The sample ID keeps equal gradients from distinct samples.
 - A free round returns the history. Bind the round to select the seed,
   an intermediate result or the final state. A round past the bound
   yields no rows. Equal successive values still advance the round.
-  The current evaluator retains the requested predicate's history even
-  for a final-state lookup.
+  When the round is bound at the call, the evaluator retains only the
+  selected results and the inputs needed for the next update. Selecting
+  one vertex still lets every vertex contribute to its score.
+- On a single source, the evaluator can compute counts such as vertex
+  outdegrees once per run and reuse them across updates. This applies to
+  counts over plain data patterns with no required inputs.
 
 ## Rule Evaluation Algorithm
 

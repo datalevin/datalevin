@@ -37,9 +37,7 @@ impl Default for WireOpts {
 
 impl WireOpts {
     pub fn validate(&self) -> Result<()> {
-        if self.max_message_size == 0
-            || self.max_message_size > i32::MAX as usize - HEADER_SIZE
-        {
+        if self.max_message_size == 0 || self.max_message_size > i32::MAX as usize - HEADER_SIZE {
             return Err(Error::new(
                 ErrorKind::Protocol("invalid maximum wire message size".into()),
                 "Invalid maximum wire message size",
@@ -70,6 +68,71 @@ impl Capabilities {
     }
 }
 
+/// Local wire capabilities advertised to the peer (`local-wire-capabilities`).
+pub fn local_capabilities(opts: &WireOpts) -> datalevin_codec::nippy::Value {
+    use datalevin_codec::nippy::Value as N;
+    let kw = |s: &str| N::Keyword(s.into());
+    N::Map(vec![
+        (
+            kw("compression"),
+            if opts.compression {
+                N::Vector(vec![kw("zstd")])
+            } else {
+                N::Vector(vec![])
+            },
+        ),
+        (kw("compression-settings?"), N::Bool(true)),
+        (kw("storage-read?"), N::Bool(true)),
+        (kw("prepared-read?"), N::Bool(true)),
+        (kw("prepared-update?"), N::Bool(true)),
+        (kw("prepared-write?"), N::Bool(true)),
+        (kw("prepared-query?"), N::Bool(true)),
+        (kw("prepared-pull?"), N::Bool(true)),
+        (
+            kw("compression-threshold"),
+            N::Long(opts.compression_threshold as i64),
+        ),
+        (
+            kw("compression-level"),
+            N::Long(opts.compression_level as i64),
+        ),
+    ])
+}
+
+impl Capabilities {
+    /// Parse a peer `:wire-capabilities` map.
+    pub fn parse(value: &datalevin_codec::nippy::Value) -> Self {
+        use datalevin_codec::nippy::Value as N;
+        let field = |key: &str| crate::message::field(value, key);
+        let truthy = |key: &str| matches!(field(key), Some(N::Bool(true)));
+        let numbers = |key: &str| match field(key) {
+            Some(N::Long(n)) => Some(*n),
+            _ => None,
+        };
+        Self {
+            compression: match field("compression") {
+                Some(N::Vector(items)) => items
+                    .iter()
+                    .filter_map(|i| match i {
+                        N::Keyword(k) => Some(k.to_string()),
+                        _ => None,
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            },
+            compression_settings: truthy("compression-settings?"),
+            storage_read: truthy("storage-read?"),
+            prepared_read: truthy("prepared-read?"),
+            prepared_update: truthy("prepared-update?"),
+            prepared_write: truthy("prepared-write?"),
+            prepared_query: truthy("prepared-query?"),
+            prepared_pull: truthy("prepared-pull?"),
+            compression_threshold: numbers("compression-threshold").map(|n| n as usize),
+            compression_level: numbers("compression-level").map(|n| n as i32),
+        }
+    }
+}
+
 /// Negotiate local opts against peer capabilities (mirrors
 /// `protocol.clj negotiate-wire-opts`).
 pub fn negotiate(peer: &Capabilities, local: WireOpts) -> (WireOpts, Capabilities) {
@@ -88,15 +151,14 @@ pub fn negotiate(peer: &Capabilities, local: WireOpts) -> (WireOpts, Capabilitie
     (
         negotiated,
         Capabilities {
-            prepared_pull: peer.prepared_pull
-                && peer.prepared_read
-                && peer.storage_read,
+            prepared_pull: peer.prepared_pull && peer.prepared_read && peer.storage_read,
             ..peer.clone()
         },
     )
 }
 
 /// One decoded frame: format code + payload value (nippy tree).
+#[derive(Debug)]
 pub struct Frame {
     pub value: NippyValue,
 }
@@ -120,7 +182,6 @@ fn check_frame_size(total: usize, opts: &WireOpts) -> Result<()> {
     }
     Ok(())
 }
-
 
 /// Read one frame. Returns `None` on clean EOF at a frame boundary.
 pub fn read_frame<R: Read>(reader: &mut R, opts: &WireOpts) -> Result<Option<Frame>> {
@@ -178,8 +239,7 @@ pub fn read_frame<R: Read>(reader: &mut R, opts: &WireOpts) -> Result<Option<Fra
 
 fn decompress_zstd(bytes: &[u8], opts: &WireOpts) -> Result<Vec<u8>> {
     use std::io::Read as _;
-    let mut decoder =
-        zstd::stream::read::Decoder::new(bytes).map_err(Error::from)?;
+    let mut decoder = zstd::stream::read::Decoder::new(bytes).map_err(Error::from)?;
     let mut out = Vec::new();
     (&mut decoder)
         .take(opts.max_message_size as u64 + 1)
@@ -197,11 +257,7 @@ fn decompress_zstd(bytes: &[u8], opts: &WireOpts) -> Result<Vec<u8>> {
 }
 
 /// Write one frame atomically (single buffer).
-pub fn write_frame<W: Write>(
-    writer: &mut W,
-    value: &NippyValue,
-    opts: &WireOpts,
-) -> Result<()> {
+pub fn write_frame<W: Write>(writer: &mut W, value: &NippyValue, opts: &WireOpts) -> Result<()> {
     let raw = nippy::fast_freeze(value)
         .map_err(|e| Error::new(ErrorKind::Protocol(e.to_string()), e.to_string()))?;
     let (fmt, payload) = if opts.compression && raw.len() >= opts.compression_threshold {

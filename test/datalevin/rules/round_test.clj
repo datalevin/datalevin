@@ -2,7 +2,8 @@
   (:require
    [clojure.test :refer [deftest is testing]]
    [datalevin.core :as d]
-   [datalevin.rules :as rules]))
+   [datalevin.rules :as rules]
+   [datalevin.rules.round :as round]))
 
 (defn- close?
   [expected actual]
@@ -200,6 +201,88 @@
     [(total [?n] ?t (sum ?x)) (state ?n ?t ?x)]
     [(state [?n] ?next ?x)
      (total ?n ?t ?x) [(< ?t ?n)] [(+ ?t 1) ?next]]])
+
+(defn- observed-query
+  [query & args]
+  (let [trace (volatile! [])
+        watch (fn [_ history carry]
+                (vswap! trace conj [(count history) (set (keys carry))]))]
+    (binding [round/*observe-round* watch]
+      [(apply d/q query args) @trace])))
+
+(deftest retained-rounds
+  (doseq [[query inputs sizes]
+          [['[:find ?x :in % :where (state 4 4 ?x)]
+            [] [0 0 0 0 1]]
+           ['[:find ?x :in % :where (state 4 1 ?x)]
+            [] [0 1 1 1 1]]
+           ['[:find ?x :in % :where (state 4 5 ?x)]
+            [] [0 0 0 0 0]]
+           ['[:find ?t ?x :in % [?t ...] :where (state 4 ?t ?x)]
+            [[1 3 3 8]] [0 1 1 2 2]]
+           ['[:find ?t ?x :in % :where (state 4 ?t ?x)]
+            [] [1 2 3 4 5]]
+           ['[:find ?x :in % :where (state 4 _ ?x)]
+            [] [1 2 3 4 5]]
+           ['[:find ?x :in % ?n :where (total ?n ?n ?x)]
+            [4] [0 0 0 0 1]]]]
+    (let [[result trace] (apply observed-query query bounded inputs)]
+      (is (= (binding [rules/*keep-temporal-intermediates* true]
+               (apply d/q query bounded inputs))
+             result))
+      (is (= sizes (mapv first trace)))
+      (is (= (repeat 4 '#{total}) (map second (butlast trace)))))))
+
+(deftest invariant-counts-per-run
+  (let [nodes [[1 :node/id 1] [2 :node/id 2]]
+        query '[:find ?v ?r :in $ % :where (rank 20 ?v ?r)]]
+    (doseq [data [nodes (conj nodes [1 :edge/to 2])]]
+      (let [[scores trace] (observed-query query data pagerank)]
+        (is (= (binding [rules/*keep-temporal-intermediates* true]
+                 (d/q query data pagerank))
+               scores))
+        (is (= (repeat 20 [0 '#{size degree incoming dangling}])
+               (butlast trace)))
+        (is (= [2 #{}] (last trace)))))))
+
+(deftest dependent-counts-stay-in-the-loop
+  (let [program '[[(state ?t ?x) [(ground 0) ?t] [(ground 1) ?x]]
+                  [(matches [?x] (count ?v)) [?v :value ?x]]
+                  [(total ?t (sum ?n)) (state ?t ?x) (matches ?x ?n)]
+                  [(state ?next ?x)
+                   (total ?t ?x) [(< ?t 3)] [(inc ?t) ?next]]]
+        data    [[1 :value 1] [2 :value 1] [3 :value 2]]
+        [result trace]
+        (observed-query '[:find ?t ?x :in $ % :where (state ?t ?x)]
+                        data program)]
+    (is (= #{[0 1] [1 2] [2 1] [3 2]} result))
+    (is (= (repeat 3 '#{total}) (map second (butlast trace))))))
+
+(deftest invariant-count-arity
+  (let [program '[[(degree ?v (count ?w)) [?v :edge/to ?w]]
+                  [(state ?t ?x) [(ground 0) ?t] [(ground 1) ?x]]
+                  [(total ?t (sum ?x)) (state ?t ?x) (degree ?x)]
+                  [(state ?next ?x)
+                   (total ?t ?x) [(< ?t 3)] [(inc ?t) ?next]]]]
+    (doseq [keep? [true false]]
+      (binding [rules/*keep-temporal-intermediates* keep?]
+        (is (thrown-with-msg? clojure.lang.ExceptionInfo
+                              #"Arity mismatch for aggregate rule degree"
+                              (d/q '[:find ?t ?x :in $ % :where (state ?t ?x)]
+                                   [[1 :edge/to 2]] program)))))))
+
+(deftest source-specific-counts
+  (let [program '[[(size (count ?v)) [?v :value _]]
+                  [(state ?t ?x) [(ground 0) ?t] [(ground 0) ?x]]
+                  [(total ?t (sum ?n))
+                   (state ?t ?x) (size ?a) ($b size ?b) [(+ ?a ?b ?x) ?n]]
+                  [(state ?next ?x)
+                   (total ?t ?x) [(< ?t 3)] [(inc ?t) ?next]]]
+        [result trace]
+        (observed-query '[:find ?x :in $ $b % :where (state 3 ?x)]
+                        [[1 :value 1]] [[1 :value 1] [2 :value 1]] program)]
+    (is (= #{[9]} result))
+    (is (= (repeat 3 '#{total}) (map second (butlast trace))))))
 
 (deftest required-round-bound
   (doseq [n [0 1 5]]

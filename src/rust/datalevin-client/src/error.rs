@@ -108,20 +108,26 @@ impl Error {
                 Value::Keyword(k) => Some(k.clone()),
                 _ => None,
             });
-        let mut kind = keyword.map(ErrorKind::from_keyword).unwrap_or(ErrorKind::Server(
-            Keyword::from("unknown"),
-        ));
+        let mut kind = keyword
+            .map(ErrorKind::from_keyword)
+            .unwrap_or(ErrorKind::Server(Keyword::from("unknown")));
         if let ErrorKind::Server(k) = &kind {
             if k.as_ref() == "protocol/message-too-large" {
                 let size = data
                     .iter()
                     .find(|(k, _)| k.as_ref() == "size")
-                    .and_then(|(_, v)| match v { Value::Long(n) => Some(*n), _ => None })
+                    .and_then(|(_, v)| match v {
+                        Value::Long(n) => Some(*n),
+                        _ => None,
+                    })
                     .unwrap_or(0);
                 let max = data
                     .iter()
                     .find(|(k, _)| k.as_ref() == "max-message-size")
-                    .and_then(|(_, v)| match v { Value::Long(n) => Some(*n), _ => None })
+                    .and_then(|(_, v)| match v {
+                        Value::Long(n) => Some(*n),
+                        _ => None,
+                    })
                     .unwrap_or(0);
                 kind = ErrorKind::MessageTooLarge {
                     size: size as usize,
@@ -172,9 +178,6 @@ impl From<datalevin_codec::value::ConvertError> for Error {
 
 impl From<std::io::Error> for Error {
     fn from(error: std::io::Error) -> Self {
-        Error::new(
-            ErrorKind::Transport(error.to_string()),
-            error.to_string(),
-        )
+        Error::new(ErrorKind::Transport(error.to_string()), error.to_string())
     }
 }
