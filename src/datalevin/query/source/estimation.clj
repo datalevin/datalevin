@@ -146,7 +146,12 @@
                       (zero? (long @left))
                       (assoc base :decision :skipped :reason :request-budget)
 
-                      (or (seq inputs) (< (count (driver-groups requests)) 2))
+                      ;; Captured scalar inputs are constants in every
+                      ;; request, so they leave the choice independent.
+                      (or (seq (remove #(contains? (:bindings region)
+                                                   (:variable %))
+                                       inputs))
+                          (< (count (driver-groups requests)) 2))
                       (assoc base :decision :skipped
                              :reason :no-independent-choice)
 

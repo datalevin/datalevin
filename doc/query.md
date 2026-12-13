@@ -653,6 +653,32 @@ ordinary joins. An executed `explain` reports `:triangle-count` under
 `:fused-aggregation`, with orientation, input rows, distinct edges and
 matching triples.
 
+### Counting pairs of many-valued attributes
+
+This query counts interest and language pairs for each person.
+
+```clojure
+[:find ?p (count ?interest) :with ?language
+ :where [?p :person/hasInterest ?interest]
+        [?p :person/speaks ?language]]
+```
+
+A person with three interests and two languages contributes six pairs.
+Datalevin can count the values on each side and multiply the counts
+without building those pairs. A person missing either attribute contributes
+no row. Using the same attribute twice with independent variables counts
+ordered pairs, including a value paired with itself.
+
+The planner requires two indexed, many-valued patterns on one local
+entity variable and a single `count`. The group, counted variable and
+`:with` must together retain the entity and both values. For a global
+count, `:find (count ?p) . :with ?interest ?language` also qualifies.
+Dropping `?p` from the aggregate input would merge identical pairs across
+people. Such queries use ordinary execution.
+
+An executed `explain` reports `:factored-count` under `:fused-aggregation`,
+with the two index sizes, matching entities and logical input tuple count.
+
 ### Terminal keyed grouped reduction
 
 A high-fanout terminal fragment need not join all of its payload rows back into

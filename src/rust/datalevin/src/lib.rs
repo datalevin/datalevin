@@ -559,13 +559,16 @@ fn new_uuid_bytes() -> [u8; 16] {
 }
 
 fn datom_vec(value: Value) -> Result<Vec<Datom>> {
+    // Datom scans may answer with a vector or a list/seq depending on
+    // the server op (e.g. `v-datoms` is a mapcat seq on the JVM);
+    // both normalize to the same public List/Vector shapes.
     match value {
-        Value::Vector(items) => items
+        Value::Vector(items) | Value::List(items) => items
             .into_iter()
             .map(|item| Datom::try_from(item).map_err(Error::from))
             .collect(),
         other => Err(Error::new(
-            ErrorKind::Protocol(format!("expected datom vector, got {other:?}")),
+            ErrorKind::Protocol(format!("expected datom list or vector, got {other:?}")),
             "Unexpected datom result shape",
         )),
     }
@@ -752,10 +755,28 @@ impl Connection {
 /// `prepare` time; each `execute` binds inputs (everything after the
 /// database source) and reuses the connection-local server handle
 /// when the peer negotiated prepared queries.
+///
+/// The handle is permanently bound to the database and query it was
+/// prepared from: `id` and `db` are private (read via accessors), so
+/// a prepared query can never be silently re-pointed at another
+/// database or query whose server-side handle would answer for the
+/// wrong binding.
 pub struct PreparedQuery {
-    pub id: i64,
-    pub db: Database,
+    id: i64,
+    db: Database,
     query_form: NippyValue,
+}
+
+impl PreparedQuery {
+    /// Connection-local prepared handle id assigned at prepare time.
+    pub fn id(&self) -> i64 {
+        self.id
+    }
+
+    /// The database this query is bound to.
+    pub fn db(&self) -> &Database {
+        &self.db
+    }
 }
 
 impl PreparedQuery {

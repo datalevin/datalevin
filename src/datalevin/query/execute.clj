@@ -27,6 +27,7 @@
    [datalevin.query.aggregate :as qagg]
    [datalevin.query.execute.bound-limit :as bound-limit]
    [datalevin.query.execute.bound-top-k :as bound-top-k]
+   [datalevin.query.execute.factored-count :as factored]
    [datalevin.query.execute.fused-aggregate :as fused]
    [datalevin.query.execute.enrichment :as enrichment
     :refer [plan-post-top-k-enrichment]]
@@ -532,10 +533,15 @@
             aggregate-plan/plan-local-minima
             execute-materialized-plan))
 
-    (::plan-grouped-reference/plan context)
-    (let [plan (::plan-grouped-reference/plan context)]
-      (or (plan-grouped-reference/execute context plan)
-          (binding [grouped-reference/*enabled?* false]
+    (or (::plan-grouped-reference/plan context) (::factored/plan context))
+    (let [count-plan (::factored/plan context)
+          plan       (or count-plan (::plan-grouped-reference/plan context))]
+      (or (if count-plan
+            (factored/execute context plan)
+            (plan-grouped-reference/execute context plan))
+          ;; A schema change invalidates the proof. Rebuild the native plan.
+          (binding [grouped-reference/*enabled?* false
+                    factored/*enabled?*          false]
             (execute-plan
               (assoc (prepare-context (:parsed-q context) [(:database plan)]
                                       [] false)
@@ -670,6 +676,16 @@
               (- ^long (System/nanoTime)
                  (+ ^long qplan/*start-time* parsing-time building-time))))))
 
+(defn- plan-aggregation [context]
+  (letfn [(choose [k plan]
+            (when plan
+              (assoc context k plan :fused-aggregation-plan (:summary plan))))]
+    (or (choose ::fused/plan (fused/plan context))
+        (choose ::plan-grouped-reference/plan (grouped-reference/plan context))
+        (choose ::factored/plan (factored/plan context))
+        (choose ::shared-neighbor/plan (shared-neighbor/plan context))
+        (choose ::triangle/plan (triangle/plan context)))))
+
 (defn -q
   [context run?]
   (binding [qu/*implicit-source* (get (:sources context) '$)
@@ -680,40 +696,15 @@
           ordinary?  (and (not= result-set #{})
                           (nil? (::result-policy context))
                           (= *access-methods* default-access-methods))
-          aggregate? (and ordinary? qagg/*unique-group-aggregation?*)
-          fused-plan (when aggregate? (fused/plan context))
-          grouped-plan (when (and aggregate? (nil? fused-plan))
-                         (grouped-reference/plan context))
-          shared-plan (when (and aggregate?
-                                 (nil? fused-plan)
-                                 (nil? grouped-plan))
-                        (shared-neighbor/plan context))
-          triangle-plan (when (and aggregate?
-                                   (nil? fused-plan)
-                                   (nil? grouped-plan)
-                                   (nil? shared-plan))
-                          (triangle/plan context))
-          context    (cond
-                       triangle-plan
-                       (assoc context ::triangle/plan triangle-plan
-                              :fused-aggregation-plan (:summary triangle-plan))
-
-                       shared-plan
-                       (assoc context ::shared-neighbor/plan shared-plan
-                              :fused-aggregation-plan (:summary shared-plan))
-
-                       grouped-plan
-                       (assoc context ::plan-grouped-reference/plan grouped-plan
-                              :fused-aggregation-plan (:summary grouped-plan))
-
-                       fused-plan
-                       (assoc context ::fused/plan fused-plan
-                              :fused-aggregation-plan (:summary fused-plan))
-                       (and ordinary?
-                            (nil? result-set))
-                       (-> context live-projection/plan
-                         aggregate-plan/plan-local-minima)
-                       :else context)]
+          context    (or (when (and ordinary?
+                                    qagg/*unique-group-aggregation?*)
+                           (plan-aggregation context))
+                         (when (and ordinary?
+                                    (nil? result-set))
+                           (-> context
+                               live-projection/plan
+                               aggregate-plan/plan-local-minima))
+                         context)]
       (if (= result-set #{})
         (do (plan-explain) context)
         (as-> context c

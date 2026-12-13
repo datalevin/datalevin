@@ -16,7 +16,14 @@ use std::time::{Duration, Instant};
 /// linear ordered set is enough and eviction cannot renumber live ids
 /// (the registry refuses nothing; it evicts least-recently-used first,
 /// and a missing handle re-registers on next use).
+///
+/// Each id maps to a fingerprint of the (operation, database, query)
+/// it was registered for. The server's execute-prepared replaces only
+/// `args[2]` in the REGISTERED entry, so an id reused for a different
+/// database/query would silently answer from the wrong binding; a
+/// fingerprint mismatch forces full re-registration instead.
 pub struct PreparedHandles {
+    fingerprints: std::collections::HashMap<i64, u64>,
     order: VecDeque<i64>,
 }
 
@@ -25,24 +32,32 @@ const PREPARED_CACHE_MAX: usize = 128;
 impl PreparedHandles {
     pub fn new() -> Self {
         Self {
+            fingerprints: std::collections::HashMap::new(),
             order: VecDeque::new(),
         }
     }
 
-    pub fn contains(&self, id: i64) -> bool {
-        self.order.contains(&id)
+    pub fn fingerprint(&self, id: i64) -> Option<u64> {
+        self.fingerprints.get(&id).copied()
     }
 
-    pub fn remember(&mut self, id: i64) {
+    pub fn remember(&mut self, id: i64, fingerprint: u64) {
+        self.fingerprints.insert(id, fingerprint);
         // Refresh recency: drop any previous position, then append.
         self.order.retain(|&x| x != id);
         self.order.push_back(id);
-        while self.order.len() > PREPARED_CACHE_MAX {
-            self.order.pop_front();
+        while self.fingerprints.len() > PREPARED_CACHE_MAX {
+            match self.order.pop_front() {
+                Some(oldest) => {
+                    self.fingerprints.remove(&oldest);
+                }
+                None => break,
+            }
         }
     }
 
     pub fn evict(&mut self, id: i64) {
+        self.fingerprints.remove(&id);
         self.order.retain(|&x| x != id);
     }
 }
@@ -294,12 +309,14 @@ impl Connection {
         }
         let prepared_id = req.prepared_id;
         let enabled = prepared_id.is_some() && self.prepared_enabled(req);
+        let fingerprint = prepared_fingerprint(req);
         let mut register = enabled
-            && !self
+            && self
                 .prepared
                 .lock()
                 .map_err(|_| Error::transport("prepared registry poisoned"))?
-                .contains(prepared_id.unwrap());
+                .fingerprint(prepared_id.unwrap())
+                != Some(fingerprint);
         loop {
             let wire_msg = if enabled {
                 let id = prepared_id.unwrap();
@@ -344,7 +361,7 @@ impl Connection {
                 self.prepared
                     .lock()
                     .map_err(|_| Error::transport("prepared registry poisoned"))?
-                    .remember(prepared_id.unwrap());
+                    .remember(prepared_id.unwrap(), fingerprint);
             }
             return Ok(response);
         }
@@ -529,6 +546,23 @@ impl std::io::Write for DeadlineWriter<'_> {
         })?;
         self.stream.flush()
     }
+}
+
+/// Fingerprint of the binding a prepared handle registers: operation
+/// type plus the first two request args (database name and
+/// query/pattern/DBI — everything execute-prepared would otherwise
+/// silently inherit from the registered entry).
+fn prepared_fingerprint(req: &Request) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let arg = |i: usize| match req.field("args") {
+        Some(N::Vector(items)) => items.get(i).cloned().unwrap_or(N::Null),
+        _ => N::Null,
+    };
+    let parts = N::Vector(vec![N::Keyword(req.ty.clone()), arg(0), arg(1)]);
+    let frozen = datalevin_codec::nippy::fast_freeze(&parts).unwrap_or_default();
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    frozen.hash(&mut hasher);
+    hasher.finish()
 }
 
 /// Transaction ops whose copy-out result needs tx reconstruction
@@ -1025,5 +1059,25 @@ mod tests {
             read_all(&[N::Map(vec![(kw("type"), kw("copy-in-response"))])], true);
         assert!(poisoned);
         assert!(result.is_err());
+    }
+}
+
+#[cfg(test)]
+mod prepared_binding_tests {
+    use super::PreparedHandles;
+
+    #[test]
+    fn registry_binds_ids_to_fingerprints() {
+        let mut handles = PreparedHandles::new();
+        assert_eq!(handles.fingerprint(7), None);
+        handles.remember(7, 111);
+        assert_eq!(handles.fingerprint(7), Some(111));
+        // Re-registering the same id for a different binding
+        // replaces the fingerprint (exchange() then re-registers
+        // the full form instead of executing the stale handle).
+        handles.remember(7, 222);
+        assert_eq!(handles.fingerprint(7), Some(222));
+        handles.evict(7);
+        assert_eq!(handles.fingerprint(7), None);
     }
 }

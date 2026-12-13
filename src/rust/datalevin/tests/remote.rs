@@ -73,6 +73,47 @@ fn remote_facade_end_to_end() {
         .expect("av-datoms");
     assert_eq!(av.len(), 1, "{av:?}");
 
+    // Reverse-reference scan: `v-datoms` (ref attrs only) answers
+    // with a seq (list), not a vector — both representations must
+    // be accepted, with and without matches.
+    let ref_schema = Value::Map(vec![
+        (
+            kw("user/name"),
+            Value::Map(vec![(kw("db/valueType"), kw("db.type/string"))]),
+        ),
+        (
+            kw("friend"),
+            Value::Map(vec![(kw("db/valueType"), kw("db.type/ref"))]),
+        ),
+    ]);
+    let ref_db_name = format!("r1a-ref-{unique}");
+    let ref_db = conn
+        .database_with_schema(&ref_db_name, Some(&ref_schema), None)
+        .expect("open ref db");
+    ref_db
+        .transact(&Value::Vector(vec![
+            Value::Map(vec![
+                (kw("db/id"), Value::Long(-1)),
+                (kw("user/name"), Value::String("alice".into())),
+            ]),
+            Value::Map(vec![
+                (kw("db/id"), Value::Long(-2)),
+                (kw("user/name"), Value::String("bob".into())),
+                (kw("friend"), Value::Long(1)),
+            ]),
+        ]))
+        .expect("ref tx");
+    let rev = ref_db
+        .v_datoms(&Value::Long(1))
+        .expect("v-datoms with match");
+    assert_eq!(rev.len(), 1, "{rev:?}");
+    assert_eq!(rev[0].entity, 2, "{rev:?}");
+    assert_eq!(rev[0].attribute, kw("friend"), "{rev:?}");
+    let none = ref_db
+        .v_datoms(&Value::Long(999))
+        .expect("v-datoms without match");
+    assert!(none.is_empty(), "{none:?}");
+
     let rows = db
         .query("[:find ?n :where [_ :user/name ?n]]")
         .expect("query");
@@ -180,6 +221,35 @@ fn remote_facade_end_to_end() {
         .query("[:find ?e ?n :where [?e :user/name ?n]]")
         .expect("query total");
     assert_eq!(row_count(&total), 1652, "{total:?}");
+
+    // Prepared queries stay bound to their original database: the
+    // same prepared count query on two databases returns each
+    // database's own count (fields are private; handles cannot be
+    // re-pointed at another database).
+    let db2_name = format!("r1a-prepared-b-{unique}");
+    let db2 = conn
+        .database_with_schema(&db2_name, Some(&schema), None)
+        .expect("open db2");
+    db2.transact(&bulk_tx("other600", 600))
+        .expect("db2 bulk tx");
+
+    let count_query = "[:find ?e :where [?e :user/name ?n]]";
+    let prepared_a = db.prepare(count_query).expect("prepare on A");
+    let prepared_b = db2.prepare(count_query).expect("prepare on B");
+    assert_ne!(prepared_a.id(), prepared_b.id());
+    assert_eq!(prepared_a.db().name(), db.name());
+    assert_eq!(prepared_b.db().name(), db2.name());
+
+    let rows_a = prepared_a.execute(&[]).expect("prepared A");
+    assert_eq!(row_count(&rows_a), 1652, "{rows_a:?}");
+    let rows_b = prepared_b.execute(&[]).expect("prepared B");
+    assert_eq!(row_count(&rows_b), 600, "{rows_b:?}");
+    // Second executions take the execute-prepared path and must
+    // still answer from their own registered bindings.
+    let rows_a2 = prepared_a.execute(&[]).expect("prepared A again");
+    assert_eq!(row_count(&rows_a2), 1652, "{rows_a2:?}");
+    let rows_b2 = prepared_b.execute(&[]).expect("prepared B again");
+    assert_eq!(row_count(&rows_b2), 600, "{rows_b2:?}");
 
     // KV surface: open-kv, transact-kv put, get-value read.
     let kv_name = format!("r1a-kv-{unique}");

@@ -16,7 +16,7 @@
   (:import
    [datalevin.parser Pattern PlainSymbol Variable]))
 
-(def ^:private exact-count-types
+(def exact-count-types
   ;; Query tuple keys and count-distinct use different equality for decimal
   ;; scale, signed zero and some generic values. Only admit uniform native
   ;; domains where both equality relations agree.
