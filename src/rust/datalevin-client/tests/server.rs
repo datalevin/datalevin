@@ -811,3 +811,504 @@ fn missing_wire_capabilities_disables_compression() {
     );
     conn.close();
 }
+
+#[test]
+#[ignore = "live JVM server required: DATALEVIN_TEST_SERVER"]
+fn failed_prepared_reregistration_cannot_retarget_handle() {
+    let addr = server_addr();
+    let conn = Connection::connect(
+        &addr,
+        Some("datalevin"),
+        Some("datalevin"),
+        WireOpts::default(),
+        Duration::from_secs(60),
+    )
+    .expect("connect");
+
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let db_a = format!("prep-reg-a-{unique}");
+    let db_b = format!("prep-reg-b-{unique}");
+
+    let open_db = |db: &str| {
+        let schema = N::Map(vec![(
+            kw("user/name"),
+            N::Map(vec![(kw("db/valueType"), kw("db.type/string"))]),
+        )]);
+        let req = Request::new("open")
+            .with("db-name", txt(db))
+            .with("schema", schema)
+            .with("return-db-info?", N::Bool(true))
+            .with("opts", N::Map(vec![(kw("db-name"), txt(db))]));
+        conn.exchange(&req, deadline()).expect("open");
+    };
+    let transact_bulk = |db: &str, prefix: &str, n: i64, op_seed: u8| {
+        let tx = N::Vector(
+            (0..n)
+                .map(|i| {
+                    N::Map(vec![
+                        (kw("db/id"), N::Long(-(i + 1))),
+                        (kw("user/name"), N::Text(format!("{prefix}-{i}"))),
+                    ])
+                })
+                .collect(),
+        );
+        let payload = N::Vector(vec![
+            kw("tx-data+db-info"),
+            txt(db),
+            N::Bool(false),
+            tx.clone(),
+        ]);
+        let frozen = datalevin_codec::nippy::fast_freeze(&payload).expect("freeze");
+        let hash = {
+            use sha2::Digest as _;
+            format!("{:x}", sha2::Sha256::digest(&frozen))
+        };
+        let req = Request::new("tx-data+db-info")
+            .with("mode", kw("request"))
+            .with("client-op-id", N::Uuid([op_seed; 16]))
+            .with("client-op-hash", txt(&hash))
+            .with("client-op-response-kind", kw("tx-data+db-info"))
+            .with("args", N::Vector(vec![txt(db), tx, N::Bool(false)]));
+        conn.exchange(&req, deadline()).expect("bulk tx");
+    };
+    open_db(&db_a);
+    transact_bulk(&db_a, "a", 1050, 21);
+    open_db(&db_b);
+    transact_bulk(&db_b, "b", 600, 22);
+
+    let query_form = N::Vector(vec![
+        kw("find"),
+        N::Symbol("?n".into()),
+        kw("where"),
+        N::Vector(vec![
+            N::Symbol("_".into()),
+            kw("user/name"),
+            N::Symbol("?n".into()),
+        ]),
+    ]);
+    let placeholder = kw("remote-db-placeholder");
+    let exec_prepared = |db: &str, handle: i64, inputs: Vec<N>| {
+        let bound = N::Vector(std::iter::once(placeholder.clone()).chain(inputs).collect());
+        let req = Request::new("q")
+            .with(
+                "args",
+                N::Vector(vec![txt(db), query_form.clone(), bound.clone()]),
+            )
+            .with("value", bound)
+            .prepared(handle);
+        conn.exchange(&req, deadline())
+    };
+    let count_rows = |response: &datalevin_client::message::Response| -> usize {
+        match response {
+            datalevin_client::message::Response::Complete(N::SpillableSet(v)) => match &**v {
+                N::Vector(items) => items.len(),
+                other => panic!("unexpected set payload {other:?}"),
+            },
+            datalevin_client::message::Response::Complete(N::Set(v)) => v.len(),
+            other => panic!("expected complete relation, got {other:?}"),
+        }
+    };
+
+    // 1. Register handle 10 on A and execute: 1050.
+    let r1 = exec_prepared(&db_a, 10, vec![]).expect("execute A");
+    assert_eq!(count_rows(&r1), 1050, "{r1:?}");
+
+    // 2. Reuse handle 10 on B with invalid inputs (extra input):
+    // registration replaces the server entry, execution errors.
+    let r2 = exec_prepared(&db_b, 10, vec![N::Long(999)]);
+    match r2 {
+        Ok(datalevin_client::message::Response::Error(_)) => {}
+        other => panic!("invalid-input attempt must error, got {other:?}"),
+    }
+
+    // 3. Execute handle 10 on A again: must re-register and answer
+    // from A (1050), never silently from B (600).
+    let r3 = exec_prepared(&db_a, 10, vec![]).expect("execute A again");
+    assert_eq!(count_rows(&r3), 1050, "{r3:?}");
+
+    // 4. Sanity: a fresh handle on A also returns 1050.
+    let r4 = exec_prepared(&db_a, 11, vec![]).expect("fresh handle A");
+    assert_eq!(count_rows(&r4), 1050, "{r4:?}");
+
+    conn.close();
+}
+
+#[test]
+#[ignore = "live JVM server required: DATALEVIN_TEST_SERVER"]
+fn concurrent_prepared_exchange_is_serialized_per_connection() {
+    use std::sync::{Arc, Barrier};
+
+    let addr = server_addr();
+    let conn = Arc::new(
+        Connection::connect(
+            &addr,
+            Some("datalevin"),
+            Some("datalevin"),
+            WireOpts::default(),
+            Duration::from_secs(60),
+        )
+        .expect("connect"),
+    );
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let db_a = format!("prep-conc-a-{unique}");
+    let db_b = format!("prep-conc-b-{unique}");
+
+    let open_db = |db: &str| {
+        let schema = N::Map(vec![(
+            kw("user/name"),
+            N::Map(vec![(kw("db/valueType"), kw("db.type/string"))]),
+        )]);
+        let req = Request::new("open")
+            .with("db-name", txt(db))
+            .with("schema", schema)
+            .with("return-db-info?", N::Bool(true))
+            .with("opts", N::Map(vec![(kw("db-name"), txt(db))]));
+        conn.exchange(&req, deadline()).expect("open");
+    };
+    let transact_bulk = |db: &str, prefix: &str, n: i64, op_seed: u8| {
+        let tx = N::Vector(
+            (0..n)
+                .map(|i| {
+                    N::Map(vec![
+                        (kw("db/id"), N::Long(-(i + 1))),
+                        (kw("user/name"), N::Text(format!("{prefix}-{i}"))),
+                    ])
+                })
+                .collect(),
+        );
+        let payload = N::Vector(vec![
+            kw("tx-data+db-info"),
+            txt(db),
+            N::Bool(false),
+            tx.clone(),
+        ]);
+        let frozen = datalevin_codec::nippy::fast_freeze(&payload).expect("freeze");
+        let hash = {
+            use sha2::Digest as _;
+            format!("{:x}", sha2::Sha256::digest(&frozen))
+        };
+        let req = Request::new("tx-data+db-info")
+            .with("mode", kw("request"))
+            .with("client-op-id", N::Uuid([op_seed; 16]))
+            .with("client-op-hash", txt(&hash))
+            .with("client-op-response-kind", kw("tx-data+db-info"))
+            .with("args", N::Vector(vec![txt(db), tx, N::Bool(false)]));
+        conn.exchange(&req, deadline()).expect("bulk tx");
+    };
+    open_db(&db_a);
+    transact_bulk(&db_a, "a", 1050, 31);
+    open_db(&db_b);
+    transact_bulk(&db_b, "b", 600, 32);
+
+    fn exec_count(conn: &Connection, db: &str, query_form: &N) -> Result<usize, String> {
+        let bound = N::Vector(vec![kw("remote-db-placeholder")]);
+        let req = Request::new("q")
+            .with(
+                "args",
+                N::Vector(vec![txt(db), query_form.clone(), bound.clone()]),
+            )
+            .with("value", bound)
+            .prepared(10);
+        let dl = Instant::now() + Duration::from_secs(30);
+        match conn.exchange(&req, dl) {
+            Ok(datalevin_client::message::Response::Complete(N::SpillableSet(v))) => match &*v {
+                N::Vector(items) => Ok(items.len()),
+                other => Err(format!("unexpected set payload {other:?}")),
+            },
+            Ok(datalevin_client::message::Response::Complete(N::Set(v))) => Ok(v.len()),
+            Ok(other) => Err(format!("unexpected response {other:?}")),
+            Err(e) => Err(format!("{e:?}")),
+        }
+    }
+
+    let query_form = N::Vector(vec![
+        kw("find"),
+        N::Symbol("?n".into()),
+        kw("where"),
+        N::Vector(vec![
+            N::Symbol("_".into()),
+            kw("user/name"),
+            N::Symbol("?n".into()),
+        ]),
+    ]);
+
+    // Two threads share ONE connection and reuse handle 10 for
+    // different databases in lockstep. Without whole-exchange
+    // serialization, the decision/socket/cache-update interleave
+    // returns the other database's count.
+    let barrier = Arc::new(Barrier::new(2));
+    let run = |db: String, expected: usize| {
+        let conn = conn.clone();
+        let barrier = barrier.clone();
+        let query_form = query_form.clone();
+        std::thread::spawn(move || {
+            let mut failures = Vec::new();
+            for _ in 0..15 {
+                barrier.wait();
+                match exec_count(&conn, &db, &query_form) {
+                    Ok(n) if n == expected => {}
+                    Ok(n) => failures.push(format!("{db}: expected {expected}, got {n}")),
+                    Err(e) => failures.push(format!("{db}: {e}")),
+                }
+            }
+            failures
+        })
+    };
+    let handle_a = run(db_a.clone(), 1050);
+    let handle_b = run(db_b.clone(), 600);
+    let failures_a = handle_a.join().expect("thread A");
+    let failures_b = handle_b.join().expect("thread B");
+    assert!(failures_a.is_empty(), "{failures_a:?}");
+    assert!(failures_b.is_empty(), "{failures_b:?}");
+
+    conn.close();
+}
+
+#[test]
+#[ignore = "live JVM server required: DATALEVIN_TEST_SERVER"]
+fn prepared_kv_handle_binds_fixed_arguments() {
+    let addr = server_addr();
+    let conn = Connection::connect(
+        &addr,
+        Some("datalevin"),
+        Some("datalevin"),
+        WireOpts::default(),
+        Duration::from_secs(30),
+    )
+    .expect("connect");
+
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let db = format!("prep-kv-{unique}");
+    let open = Request::new("open-kv").with("db-name", txt(&db));
+    conn.exchange(&open, deadline()).expect("open-kv");
+    let open_dbi =
+        Request::new("open-dbi").with("args", N::Vector(vec![txt(&db), txt("data"), N::Null]));
+    conn.exchange(&open_dbi, deadline()).expect("open-dbi");
+    let txs = N::Vector(vec![N::Vector(vec![kw("put"), N::Long(1), txt("one")])]);
+    let put = Request::new("transact-kv")
+        .with("mode", kw("request"))
+        .with(
+            "args",
+            N::Vector(vec![txt(&db), txt("data"), txs, kw("data"), kw("data")]),
+        );
+    conn.exchange(&put, deadline()).expect("kv put");
+
+    let get_prepared = |handle: i64, ignore: bool| {
+        let req = Request::new("get-value")
+            .with(
+                "args",
+                N::Vector(vec![
+                    txt(&db),
+                    txt("data"),
+                    N::Long(1),
+                    kw("data"),
+                    kw("data"),
+                    N::Bool(ignore),
+                ]),
+            )
+            .with("value", N::Long(1))
+            .prepared(handle);
+        conn.exchange(&req, deadline())
+    };
+
+    // Handle 5, ignore-key? true -> bare value.
+    let r1 = get_prepared(5, true).expect("get ignore=true");
+    assert_eq!(
+        r1,
+        datalevin_client::message::Response::Complete(txt("one")),
+        "{r1:?}"
+    );
+    // Same handle, ignore-key? false is a DIFFERENT fixed binding:
+    // must re-register, returning the [key value] pair — never the
+    // stale bare value.
+    let r2 = get_prepared(5, false).expect("get ignore=false");
+    assert_eq!(
+        r2,
+        datalevin_client::message::Response::Complete(N::Vector(vec![N::Long(1), txt("one")])),
+        "{r2:?}"
+    );
+    // Fresh handle with ignore=false agrees.
+    let r3 = get_prepared(6, false).expect("fresh handle ignore=false");
+    assert_eq!(r3, r2, "{r3:?}");
+
+    conn.close();
+}
+
+#[test]
+#[ignore = "live JVM server required: DATALEVIN_TEST_SERVER"]
+fn close_during_renewal_disconnects_replacement_session() {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    fn read_raw_frame(stream: &mut std::net::TcpStream) -> Option<Vec<u8>> {
+        let mut header = [0u8; 5];
+        stream.read_exact(&mut header).ok()?;
+        let total = u32::from_be_bytes(header[1..].try_into().unwrap()) as usize;
+        if total < 5 {
+            return None;
+        }
+        let mut frame = header.to_vec();
+        let mut rest = vec![0u8; total - 5];
+        stream.read_exact(&mut rest).ok()?;
+        frame.extend_from_slice(&rest);
+        Some(frame)
+    }
+
+    fn uuid_bytes(v: &datalevin_codec::value::Value) -> Option<[u8; 16]> {
+        match v {
+            datalevin_codec::value::Value::Uuid(b) => Some(*b),
+            _ => None,
+        }
+    }
+
+    let addr = server_addr();
+    // Relay that can pause the next authentication-ok response.
+    let pause_armed = Arc::new(AtomicBool::new(false));
+    let paused = Arc::new(AtomicBool::new(false));
+    let release = Arc::new(AtomicBool::new(false));
+    let listener = TcpListener::bind("127.0.0.1:0").expect("proxy bind");
+    let proxy_addr = listener.local_addr().unwrap().to_string();
+    {
+        let target = addr.clone();
+        let (pause_armed, paused, release) = (pause_armed.clone(), paused.clone(), release.clone());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut client) = stream else { continue };
+                let Ok(mut upstream) = std::net::TcpStream::connect(&target) else {
+                    continue;
+                };
+                let mut c2s_in = client.try_clone().unwrap();
+                let mut c2s_out = upstream.try_clone().unwrap();
+                let (armed, paused_c, release_c) =
+                    (pause_armed.clone(), paused.clone(), release.clone());
+                std::thread::spawn(move || {
+                    while let Some(frame) = read_raw_frame(&mut c2s_in) {
+                        if c2s_out.write_all(&frame).is_err() {
+                            break;
+                        }
+                    }
+                });
+                std::thread::spawn(move || {
+                    while let Some(frame) = read_raw_frame(&mut upstream) {
+                        let hold = frame
+                            .windows(b"authentication-ok".len())
+                            .any(|w| w == b"authentication-ok")
+                            && armed.swap(false, Ordering::SeqCst);
+                        if hold {
+                            paused_c.store(true, Ordering::SeqCst);
+                            while !release_c.load(Ordering::SeqCst) {
+                                std::thread::sleep(Duration::from_millis(10));
+                            }
+                        }
+                        if client.write_all(&frame).is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    let mut config = client_config(&proxy_addr);
+    config.timeout = Duration::from_secs(30);
+    let victim = Arc::new(datalevin_client::Client::connect(config).expect("victim connect"));
+    let victim_id = match victim.client_id() {
+        Some(N::Uuid(b)) => b,
+        other => panic!("expected uuid client id, got {other:?}"),
+    };
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let db = format!("renew-close-{unique}");
+    let open = Request::new("open")
+        .with("db-name", txt(&db))
+        .with("opts", N::Map(vec![(kw("db-name"), txt(&db))]))
+        .with("return-db-info?", N::Bool(true));
+    victim.call(&open).expect("open");
+
+    // Invalidate victim session; admin (direct) tracks sessions.
+    let admin = datalevin_client::Client::connect(client_config(&addr)).expect("admin connect");
+    let admin_id = match admin.client_id() {
+        Some(N::Uuid(b)) => b,
+        other => panic!("expected uuid client id, got {other:?}"),
+    };
+    admin
+        .call(&Request::new("disconnect-client").with("args", N::Vector(vec![N::Uuid(victim_id)])))
+        .expect("disconnect-client");
+
+    let show_client_ids = |admin: &datalevin_client::Client| -> Vec<[u8; 16]> {
+        let shown = admin
+            .call(&Request::new("show-clients"))
+            .expect("show-clients");
+        match shown {
+            datalevin_codec::value::Value::Map(entries) => {
+                entries.iter().filter_map(|(k, _)| uuid_bytes(k)).collect()
+            }
+            other => panic!("expected clients map, got {other:?}"),
+        }
+    };
+
+    // Trigger renewal; pause its authentication response at the relay.
+    pause_armed.store(true, Ordering::SeqCst);
+    let victim_a = victim.clone();
+    let db_a = db.clone();
+    let handle_a = std::thread::spawn(move || {
+        let req = Request::new("db-info").with("args", N::Vector(vec![txt(&db_a)]));
+        victim_a
+            .pool()
+            .request(&req, Instant::now() + Duration::from_secs(30))
+    });
+    let wait_deadline = Instant::now() + Duration::from_secs(15);
+    while !paused.load(Ordering::SeqCst) && Instant::now() < wait_deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        paused.load(Ordering::SeqCst),
+        "renewal auth response was not paused"
+    );
+
+    // Close the client while renewal authentication is paused...
+    victim.close();
+
+    // ...then release the response. The renewal must NOT publish
+    // the replacement session; it disconnects it instead.
+    release.store(true, Ordering::SeqCst);
+    let result_a = handle_a.join().expect("thread A");
+    match result_a {
+        Err(e) => assert!(
+            matches!(e.kind, datalevin_client::ErrorKind::Closed),
+            "{e:?}"
+        ),
+        Ok(other) => panic!("renewal after close must fail closed, got {other:?}"),
+    }
+
+    // Server-side: only the admin session remains (the replacement
+    // session was disconnected, not leaked).
+    let deadline_poll = Instant::now() + Duration::from_secs(10);
+    loop {
+        let ids = show_client_ids(&admin);
+        if ids == vec![admin_id] {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline_poll,
+            "sessions after close during renewal: {ids:?} (admin={admin_id:?}, victim={victim_id:?})"
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
+
+    drop(victim);
+    admin.close();
+}

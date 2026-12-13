@@ -30,6 +30,11 @@
 (defn- lvar? [x] (and (symbol? x) (.startsWith (name x) "?")))
 (defn- src? [x] (and (symbol? x) (.startsWith (name x) "$")))
 
+(defn- vars-of-sources
+  "Explicit source symbols in clauses, including inside rule calls."
+  [form]
+  (into #{} (filter src?) (tree-seq coll? seq form)))
+
 (defn- vars [form]
   (into #{} (filter lvar?) (tree-seq coll? seq form)))
 
@@ -40,7 +45,8 @@
     (map? query) query
     (vector? query)
     (let [m (parser/query->map query)]
-      (when (every? #{:find :with :in :where :timeout :query-source} (keys m))
+      (when (every? #{:find :with :in :where :having :timeout :query-source}
+                    (keys m))
         (cond-> m
           (:timeout m)      (update :timeout first)
           (:query-source m) (update :query-source first))))))
@@ -167,6 +173,16 @@
                     [clause]))))
             where))))
 
+(def ^:private aggregate-names
+  '#{count count-distinct sum avg min max median variance stddev distinct
+     rand sample})
+
+(defn- having-aggregates
+  "Aggregate calls in :having clauses."
+  [having]
+  (filter #(and (seq? %) (aggregate-names (first %)))
+          (tree-seq coll? seq having)))
+
 (defn split
   "Return {:inner q :inner-args args :outer q :outer-args args} for a
   query that can aggregate one source's part first, else nil. The outer
@@ -179,8 +195,11 @@
                (every? #(or (lvar? %) (aggregate %)) (:find qm))
                (some aggregate (:find qm))
                (vector? (:where qm))
-               (every? #(#{:find :with :in :where :timeout :query-source} %)
-                       (keys qm)))
+               (every? #(#{:find :with :in :where :having :timeout
+                           :query-source} %)
+                       (keys qm))
+               ;; :having may test only the aggregates that :find returns.
+               (every? (set (:find qm)) (having-aggregates (:having qm))))
       (let [in         (or (:in qm) '[$])
             {:keys [sources scalars]} (inputs in arguments)
             elements   (:find qm)
@@ -218,6 +237,14 @@
                                                       :value-type))))]
             (when (and (seq rest-where)
                        (seq k)
+                       ;; Joins within one compute context delegate whole,
+                       ;; and native data joins delegate grouped fragments.
+                       ;; Only a join with another context needs the split.
+                       (some (fn [src]
+                               (when-let [d (descriptor (sources src))]
+                                 (not= (:compute-context-id d)
+                                       (:compute-context-id (:descriptor a)))))
+                             (vars-of-sources rest-where))
                        (contains? (into with aggregated) entity)
                        (set/subset? with (conj (set groups) entity))
                        (not (contains? rest-vars entity))
@@ -250,12 +277,16 @@
                     keep-in  (fn [binding] (not= binding source))
                     outer-in (conj (filterv keep-in in)
                                    [(into k partials)])
-                    outer    (cond-> {:find  (mapv #(if-let [ag (aggregate %)]
-                                                      (list 'sum (combine ag))
-                                                      %)
-                                                   elements)
+                    combined (fn [form]
+                                (if-let [ag (aggregate form)]
+                                  (list 'sum (combine ag))
+                                  form))
+                    outer    (cond-> {:find  (mapv combined elements)
                                       :in    outer-in
                                       :where rest-where}
+                               (:having qm)
+                               (assoc :having
+                                      (walk/prewalk combined (:having qm)))
                                (seq k-rest)          (assoc :with k-rest)
                                (:timeout qm)         (assoc :timeout
                                                             (:timeout qm))

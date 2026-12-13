@@ -6,8 +6,9 @@
 
 (defn- stub
   "A source that only describes itself; split never plans or reads."
-  [attributes]
-  (let [info {:logical-schema
+  [context attributes]
+  (let [info {:compute-context-id context
+              :logical-schema
               {:attributes (into {}
                                  (map (fn [[a [c _]]] [a {:cardinality c}]))
                                  attributes)}
@@ -19,12 +20,12 @@
       (-source-info [_] info))))
 
 (def txn
-  (stub {:txn/time [:one :instant] :txn/amount [:one :bigdec]
+  (stub :bank {:txn/time [:one :instant] :txn/amount [:one :bigdec]
          :txn/user [:one :long] :txn/rate [:one :double]
          :txn/units [:one :long] :txn/tag [:many :long]}))
 
 (def crm
-  (stub {:crm/position [:one :long] :crm/income [:one :long]}))
+  (stub :crm {:crm/position [:one :long] :crm/income [:one :long]}))
 
 (def spend
   '{:find  [?pos (sum ?amt) ?inc]
@@ -65,6 +66,11 @@
     ;; Partials of different positions stay distinct in each income group.
     (is (= '[?inc (sum ?__partial0_0)] (:find outer)))
     (is (= '[?pos] (:with outer)))))
+
+(deftest having-tests-the-combined-aggregates
+  (let [q     (assoc spend :having '[[(> (sum ?amt) 10M)] [(< ?pos 9)]])
+        outer (:outer (pre/split q args))]
+    (is (= '[[(> (sum ?__partial0_0) 10M)] [(< ?pos 9)]] (:having outer)))))
 
 (deftest single-body-rules-are-inlined-first
   (let [rules '[[(txn-customer ?t ?c)
@@ -109,10 +115,20 @@
                                    [$crm ?c :crm/position ?pos]
                                    [$crm ?c :crm/income ?inc]])))))
     (testing "other syntax"
-      (is (nil? (variant #(assoc % :having '[[(> (sum ?amt) 0)]]))))
+      (is (nil? (variant #(assoc % :having '[[(> (count ?t) 0)]]))))
       (is (nil? (variant #(update % :where
                                   (fn [w] (vec (take 5 w)))))))
       (is (nil? (pre/split spend [txn crm 1]))))
+    (testing "joins that delegate whole or as native fragments"
+      (is (nil? (pre/split spend [txn (stub :bank {:crm/position [:one :long]
+                                                   :crm/income [:one :long]})
+                                  1 2])))
+      (is (nil? (pre/split (assoc spend :in '[$txn $ ?lo ?hi]
+                                  :where (mapv #(if (= '$crm (first %))
+                                                  (vec (cons '$ (rest %)))
+                                                  %)
+                                               (:where spend)))
+                           [txn :native-db 1 2]))))
     (testing "a decimal context changes decimal addition"
       (is (nil? (binding [*math-context* java.math.MathContext/DECIMAL64]
                   (pre/split spend args)))))

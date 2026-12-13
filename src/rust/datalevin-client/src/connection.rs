@@ -74,6 +74,13 @@ pub struct Connection {
     stream: Mutex<TcpStream>,
     pub wire_opts: WireOpts,
     pub prepared: Mutex<PreparedHandles>,
+    /// Serializes complete prepared exchanges (handle lookup,
+    /// registration decision, socket I/O, cache update) per
+    /// connection. Without it, two concurrent callers reusing one
+    /// handle id on different databases can interleave between the
+    /// fingerprint decision and the socket exchange, so an
+    /// execute-prepared lands on the other caller's registration.
+    prepared_exchange: Mutex<()>,
     pub capabilities: Capabilities,
     pub client_id: Option<N>,
     closed: std::sync::atomic::AtomicBool,
@@ -119,6 +126,7 @@ impl Connection {
             stream: Mutex::new(stream),
             wire_opts: opts,
             prepared: Mutex::new(PreparedHandles::new()),
+            prepared_exchange: Mutex::new(()),
             capabilities: Capabilities::default(),
             client_id: client_id.clone(),
             closed: std::sync::atomic::AtomicBool::new(false),
@@ -313,6 +321,19 @@ impl Connection {
             return Err(Error::new(ErrorKind::Closed, "Socket channel is closed."));
         }
         let prepared_id = req.prepared_id;
+        // Serialize the WHOLE prepared exchange on this connection:
+        // fingerprint lookup/decision, eviction, socket I/O, and
+        // cache updates must be atomic w.r.t. other prepared
+        // callers sharing this connection. The guard lives until
+        // this call returns (including :prepared/missing retries).
+        let _prepared_guard = match prepared_id {
+            Some(_) => Some(
+                self.prepared_exchange
+                    .lock()
+                    .map_err(|_| Error::transport("prepared exchange lock poisoned"))?,
+            ),
+            None => None,
+        };
         let enabled = prepared_id.is_some() && self.prepared_enabled(req);
         let fingerprint = prepared_fingerprint(req);
         let mut register = enabled
@@ -322,6 +343,20 @@ impl Connection {
                 .map_err(|_| Error::transport("prepared registry poisoned"))?
                 .fingerprint(prepared_id.unwrap())
                 != Some(fingerprint);
+        if register {
+            // Invalidate the previous cached registration BEFORE
+            // attempting replacement. The server registers the new
+            // binding before executing the query, so a failed
+            // attempt (e.g. invalid inputs) leaves the server cache
+            // replaced while a stale local fingerprint would make
+            // the next execute-prepared silently run against the
+            // wrong database/query. Evicting first forces the next
+            // attempt to re-register the full form.
+            self.prepared
+                .lock()
+                .map_err(|_| Error::transport("prepared registry poisoned"))?
+                .evict(prepared_id.unwrap());
+        }
         loop {
             let wire_msg = if enabled {
                 let id = prepared_id.unwrap();
@@ -575,12 +610,28 @@ impl std::io::Write for DeadlineWriter<'_> {
 /// silently inherit from the registered entry).
 fn prepared_fingerprint(req: &Request) -> u64 {
     use std::hash::{Hash, Hasher};
-    let arg = |i: usize| match req.field("args") {
-        Some(N::Vector(items)) => items.get(i).cloned().unwrap_or(N::Null),
-        _ => N::Null,
-    };
-    let parts = N::Vector(vec![N::Keyword(req.ty.clone()), arg(0), arg(1)]);
-    let frozen = datalevin_codec::nippy::fast_freeze(&parts).unwrap_or_default();
+    // The server's execute-prepared replaces exactly args[2] (the
+    // dynamically bound value) in the registered entry; every other
+    // argument is fixed for the life of the handle — database,
+    // query/pattern/DBI, and trailing fixed args such as pull opts
+    // or KV key type, value type, and `ignore-key?`. Fingerprint
+    // all of them: omitting a trailing fixed arg lets a stale
+    // registration silently answer with the old binding's shape.
+    let mut parts = vec![N::Keyword(req.ty.clone())];
+    match req.field("args") {
+        Some(N::Vector(items)) => {
+            parts.extend(
+                items
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| *i != 2)
+                    .map(|(_, v)| v.clone()),
+            );
+        }
+        Some(other) => parts.push(other.clone()),
+        None => {}
+    }
+    let frozen = datalevin_codec::nippy::fast_freeze(&N::Vector(parts)).unwrap_or_default();
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     frozen.hash(&mut hasher);
     hasher.finish()
@@ -1168,5 +1219,62 @@ mod alignment_tests {
         };
         assert!(result.is_err());
         assert!(poisoned, "misaligned stream must poison the connection");
+    }
+}
+
+#[cfg(test)]
+mod fingerprint_tests {
+    use super::{Request, prepared_fingerprint};
+    use datalevin_codec::nippy::Value as N;
+
+    fn get_value_req(key: i64, k_type: &str, ignore: bool) -> Request {
+        Request::new("get-value").with(
+            "args",
+            N::Vector(vec![
+                N::Text("kvdb".into()),
+                N::Text("data".into()),
+                N::Long(key),
+                N::Keyword(k_type.into()),
+                N::Keyword("data".into()),
+                N::Bool(ignore),
+            ]),
+        )
+    }
+
+    #[test]
+    fn fingerprint_covers_every_fixed_argument() {
+        // Trailing fixed args differ -> different binding.
+        assert_ne!(
+            prepared_fingerprint(&get_value_req(1, "data", true)),
+            prepared_fingerprint(&get_value_req(1, "data", false))
+        );
+        assert_ne!(
+            prepared_fingerprint(&get_value_req(1, "data", true)),
+            prepared_fingerprint(&get_value_req(1, "long", true))
+        );
+        // Only the dynamic key (args[2]) differs -> same binding.
+        assert_eq!(
+            prepared_fingerprint(&get_value_req(1, "data", true)),
+            prepared_fingerprint(&get_value_req(2, "data", true))
+        );
+        // Query inputs are dynamic; database is fixed.
+        let q = |db: &str, inputs: Vec<N>| {
+            Request::new("q").with(
+                "args",
+                N::Vector(vec![
+                    N::Text(db.into()),
+                    N::Vector(vec![N::Keyword("find".into())]),
+                    N::Vector(inputs),
+                ]),
+            )
+        };
+        assert_eq!(
+            prepared_fingerprint(&q("a", vec![N::Long(1)])),
+            prepared_fingerprint(&q("a", vec![N::Long(2), N::Long(3)]))
+        );
+        assert_ne!(
+            prepared_fingerprint(&q("a", vec![])),
+            prepared_fingerprint(&q("b", vec![]))
+        );
     }
 }

@@ -676,17 +676,31 @@ count, `:find (count ?p) . :with ?interest ?language` also qualifies.
 Dropping `?p` from the aggregate input would merge identical pairs across
 people. Such queries use ordinary execution.
 
-You can also restrict the people with an indexed equality pattern on a
-third attribute, for example `[?p :person/browserUsed "Safari"]`. Datalevin
-reads the matching entity IDs first. It can look up both counts in one
+An indexed third attribute can restrict the people by equality, such as
+`[?p :person/browserUsed "Safari"]`, or by a range of longs or instants.
+For example, add these clauses to count pairs for people born in 1980
+or 1981.
+
+```clojure
+[?p :person/birthday ?day]
+[(<= #inst "1980-01-01" ?day)]
+[(< ?day #inst "1982-01-01")]
+```
+
+The range can have one or two literal bounds. Each person qualifies
+once even if several values match. Including the filter variable in
+`:with` makes those values part of the count and uses ordinary execution.
+
+Datalevin reads the matching entity IDs first. It can look up both counts in one
 EAV walk per person or scan the two AVE indexes and count only selected
 people. It estimates the cost of lookups from the number of people and
 the width of up to eight sample entities, including unrelated attributes.
 
 An executed `explain` reports `:factored-count` under `:fused-aggregation`,
 with the two index sizes, matching entities and logical input tuple count.
-For filtered counts, `:selected` gives the number of entities passing the
-filter and `:access` reports `:probe` or `:scan`.
+For filtered counts, `:filter-size` counts matching index entries,
+`:selected` counts distinct qualifying entities and `:access` reports
+`:probe` or `:scan`. A range filter also reports its bounds in `:filter-range`.
 
 ### Terminal keyed grouped reduction
 

@@ -18,8 +18,7 @@
 
 (defn- pre-aggregated
   "Run the source part first, then the rest of the query over its partial
-  aggregates, under one runtime and its limits. A plan-only explanation
-  plans the outer query over no partial rows."
+  aggregates, under one runtime and its limits."
   [runtime {:keys [inner inner-args outer outer-args]} explain-options
    reduction]
   (let [rows #(program/query! runtime inner inner-args)]
@@ -33,6 +32,12 @@
                :pre-aggregate {:inner       inner-plan
                                :inner-query inner
                                :outer-query outer})))))
+
+(defn- memory-limit?
+  [e]
+  (let [{:keys [error category]} (ex-data e)]
+    (and (= :query-source/limit error)
+         (contains? #{:retained-bytes :spill-bytes} category))))
 
 (defn run
   "Run or explain a query without native parse/result caches. Accept the
@@ -50,13 +55,27 @@
            {:timeout-ms (timeout/time-left)}
            #(context/read! % query nil))]
      (binding [timeout/*deadline* deadline]
-       (rt/with-runtime {:limits (:limits options) :timeout-ms timeout-ms}
-         (fn [runtime]
-           (if-let [split (when (get-in options [:planning :pre-aggregate?]
-                                        true)
-                            (pre-aggregate/split query arguments))]
-             (pre-aggregated runtime split explain-options reduction)
-             (if (nil? explain-options)
-               (program/query! runtime query arguments options reduction)
-               (program/explain!
-                 runtime query arguments explain-options options)))))))))
+       (let [attempt (fn [f]
+                       (rt/with-runtime {:limits     (:limits options)
+                                         :timeout-ms (or (timeout/time-left)
+                                                         timeout-ms)}
+                         f))
+             whole   (fn [runtime]
+                       (if (nil? explain-options)
+                         (program/query! runtime query arguments options
+                                         reduction)
+                         (program/explain!
+                           runtime query arguments explain-options options)))
+             split   (when (get-in options [:planning :pre-aggregate?] true)
+                       (pre-aggregate/split query arguments))]
+         (if-not split
+           (attempt whole)
+           ;; The split loses to the placement plans when the rest of the
+           ;; query is selective, and nothing prices the two yet. Rerun
+           ;; split only a plan that ran out of memory, in a fresh runtime.
+           (try (attempt whole)
+                (catch clojure.lang.ExceptionInfo e
+                  (if (memory-limit? e)
+                    (attempt #(pre-aggregated % split explain-options
+                                              reduction))
+                    (throw e))))))))))

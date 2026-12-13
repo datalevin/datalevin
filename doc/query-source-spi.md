@@ -993,7 +993,13 @@ costs, bounded candidate search, and chosen binding inputs.
 ### Aggregation before cross-source joins
 
 A grouped query whose aggregated variables all belong to one entity `?t` of
-one source `$S` can aggregate that source's part first. The `$S` patterns on
+one source `$S` can aggregate that source's part first. It is a fallback:
+when the planned query fails on its `:retained-bytes` or `:spill-bytes`
+limit, the query reruns split, in a fresh runtime with the remaining time.
+Splitting first would lose to semijoin placement when the rest of the query
+is selective, and the planner does not yet price the two against each other.
+Only joins with another compute context are split; joins within one
+context delegate whole, and native joins delegate grouped fragments. The `$S` patterns on
 `?t`, and the scalar predicates over their variables and scalar inputs, run
 as a child query grouped by K: the variables of that part that the rest of
 the query or the result uses. The child query shares the invocation's
@@ -1010,11 +1016,12 @@ variables, every K variable is the value of a cardinality-one attribute of
 `*math-context*`. Each `?t` then has one K value, and each (K value, group)
 pair contributes once, as each `?t` did. Long sums can overflow at a
 different step, and floating sums depend on order, so they stay unsplit.
-Queries with `:having`, ordering, limits, or other find shapes also stay
+`:having` may test the aggregates that `:find` returns; it tests their
+combined values. Queries with ordering, limits, or other find shapes stay
 unsplit. Set `:planning {:pre-aggregate? false}` to disable the rewrite.
-Explanations of a split query add `:pre-aggregate` with the child query's
-explanation and both generated queries; a plan-only explanation plans the
-outer query over no partial rows.
+An executed explanation of a split query adds `:pre-aggregate` with the
+child query's explanation and both generated queries. A plan-only
+explanation executes nothing, so it shows the unsplit plan.
 
 A nested grouped `q` can use a batched lookup when a mandatory outer EAV
 pattern restricts its single group key by a literal attribute value. The

@@ -26,11 +26,13 @@
   (:import
    [datalevin.binding.cpp CppLMDB]
    [datalevin.db DB]
-   [datalevin.parser Constant FindRel Pattern PlainSymbol Variable]
+   [datalevin.parser Constant FindRel Pattern PlainSymbol Predicate Variable]
    [java.lang AutoCloseable]
    [java.nio ByteBuffer]
+   [java.util Date]
    [org.eclipse.collections.impl.list.mutable.primitive LongArrayList]
-   [org.eclipse.collections.impl.map.mutable.primitive LongLongHashMap]))
+   [org.eclipse.collections.impl.map.mutable.primitive LongLongHashMap]
+   [org.eclipse.collections.impl.set.mutable.primitive LongHashSet]))
 
 (def ^:dynamic *enabled?* true)
 
@@ -82,8 +84,54 @@
                  (= 1 (count (:args agg)))
                  (instance? Variable (first (:args agg))))
         {:attrs [(:value a) (:value b)]
-         :selector (when selector [(:value k) (:value v)])
+         :selector (when selector {:attr (:value k) :value (:value v)})
          :grouped? grouped? :entity-first? first-group?}))))
+
+(defn- comparison?
+  "Only inequalities on the same variable can be discharged by one range."
+  [variable {:keys [args] :as clause}]
+  (and (instance? Predicate clause)
+       (instance? PlainSymbol (:fn clause))
+       (#{'< '<= '> '>=} (get-in clause [:fn :symbol]))
+       (or (= 2 (count args))
+           (and (= 3 (count args))
+                (= variable (second args))))
+       (= [variable] (remove #(instance? Constant %) args))))
+
+(defn- range-layout
+  "Reuse a fully pushed range. Its variable must be absent from both
+  counted branches and from the aggregate identity."
+  [{:keys [qwhere] :as parsed} graph]
+  (let [patterns (filterv #(instance? Pattern %) qwhere)
+        tests    (remove #(instance? Pattern %) qwhere)]
+    (when (and (= 3 (count patterns))
+               (every? entity-pattern? patterns)
+               (seq tests))
+      (let [variable (some #(when (instance? Variable %) %)
+                           (:args (first tests)))
+            matches? #(= variable (nth (:pattern %) 2))
+            [e a]    (:pattern (first (filter matches? patterns)))
+            branches (remove matches? patterns)
+            field    (some #(when (and (= (:attr %) (:value a))
+                                       (= (:var %) (:symbol variable))) %)
+                           (get-in graph ['$ (:symbol e) :free]))
+            ranges   (:range field)
+            bounds   (remove #{variable} (mapcat :args tests))]
+        (when (and variable
+                   (= 2 (count branches))
+                   (not= e variable)
+                   (every? #(= e (first (:pattern %))) branches)
+                   (every? #(comparison? variable %) tests)
+                   (nil? (:pred field))
+                   (sequential? ranges)
+                   (= 1 (count ranges)))
+          (when-let [spec (layout (assoc parsed :qwhere branches))]
+            (when (and (nil? (:selector spec))
+                       (not-any? #{(:value a)} (:attrs spec)))
+              (assoc spec :selector
+                     {:attr (:value a)
+                      :window (first ranges)
+                      :bounds (mapv :value bounds)}))))))))
 
 (defn- exact-index? [props]
   (and (integer? (:db/aid props))
@@ -96,23 +144,36 @@
                        (= :db.cardinality/many (:db/cardinality props))))
                attrs)
        (or (nil? selector)
-           (let [[k v] selector
-                 props (schema k)]
+           (let [{:keys [attr value window bounds]} selector
+                 props (schema attr)
+                 vt    (:db/valueType props)]
              (and (exact-index? props)
-                  (not= c/v0 v)
-                  (not= c/vmax v)
-                  (bits/valid-data? v (:db/valueType props)))))))
+                  (if window
+                    (case vt
+                      :db.type/long (every? int? bounds)
+                      :db.type/instant (every? #(= Date (class %)) bounds)
+                      false)
+                    (and (not= c/v0 value)
+                         (not= c/vmax value)
+                         (bits/valid-data? value vt))))))))
+
+(defn- filter-size
+  [store lmdb {:keys [db/aid db/valueType]} {:keys [attr value window]}]
+  (if window
+    (i/key-range-list-count lmdb c/ave
+                            (scan/ave-key-range aid valueType window) :avg)
+    (i/av-size store attr value)))
 
 (defn- price-plan
   "Build counters on the smaller index. Avoid scanning a much larger
   second index when the conventional plan can probe it selectively."
-  [store schema {:keys [attrs selector] :as spec}]
+  [store lmdb schema {:keys [attrs selector] :as spec}]
   (let [[a b] attrs
         na    (long (i/a-size store a))
         nb    (if (= a b) na (long (i/a-size store b)))
         n     (min na nb)
-        [k v] selector
-        size  (when selector (long (i/av-size store k v)))
+        props (when selector (schema (:attr selector)))
+        size  (when selector (filter-size store lmdb props selector))
         heap  (.maxMemory (Runtime/getRuntime))
         cap   (quot heap (* 8 (if selector 256 192)))]
     ;; Filtered counters contain only selected entities. Include room for
@@ -124,34 +185,36 @@
                       (<= n cap))))
       (assoc spec
              :branches (mapv schema (if (< nb na) [b a] attrs))
-             :filter-props (when selector (schema k))
+             :filter-props props
              :summary (cond-> {:operator :factored-count
                                :attributes attrs
                                :branch-sizes [na nb]}
-                        selector (assoc :filter-attribute k
-                                        :filter-size size))))))
+                        selector (assoc :filter-attribute (:attr selector)
+                                        :filter-size size)
+                        (:window selector)
+                        (assoc :filter-range (:window selector)))))))
 
 (defn- plan-at
   "Read just the two or three schema records and their revision together."
   [^DB database lmdb {:keys [attrs selector] :as spec}]
   (let [rtx (i/get-rtx lmdb)]
     (try
-      (let [keys   (cond-> (set attrs) selector (conj (first selector)))
+      (let [keys   (cond-> (set attrs) selector (conj (:attr selector)))
             schema (into {} (for [k keys]
                               [k (custom/metadata-value-at
                                    lmdb rtx c/schema k :attr)]))]
         (when (supported? schema spec)
-          (when-let [choice (price-plan (.-store database) schema spec)]
+          (when-let [choice (price-plan (.-store database) lmdb schema spec)]
             (assoc choice :database database :lmdb lmdb
                    :schema-revision (metadata/schema-revision lmdb)))))
       (finally (i/return-rtx lmdb rtx)))))
 
 (defn plan
   "Require a standalone reader with nested snapshot reuse for both scans."
-  [{:keys [parsed-q sources rules rels late-clauses access-plans]}]
+  [{:keys [parsed-q graph sources rules rels late-clauses access-plans]}]
   (when (and *enabled?*
              (seq (:qwith parsed-q))
-             (<= 2 (count (:qwhere parsed-q)) 3)
+             (<= 2 (count (:qwhere parsed-q)) 5)
              (= 1 (count (:qin parsed-q)))
              (= 1 (count sources))
              (empty? rels)
@@ -160,7 +223,9 @@
              (empty? access-plans)
              (instance? DB (sources '$))
              (not (.isVirtual (Thread/currentThread))))
-    (when-let [spec (layout parsed-q)]
+    (when-let [spec (if (> (count (:qwhere parsed-q)) 3)
+                      (range-layout parsed-q graph)
+                      (layout parsed-q))]
       (let [^DB database (sources '$)
             lmdb         (db/standalone-local-kv database)]
         (when (and lmdb
@@ -189,14 +254,25 @@
     out))
 
 (defn- selected-ids
-  "Read one exact AVE posting list under the aggregate's snapshot."
-  ^LongArrayList [lmdb {:keys [db/aid db/valueType]} v]
-  (let [ids (LongArrayList.)]
+  "A matching filter value is evidence of membership, never a weight.
+  Only ranges over many-valued attributes can visit an entity twice."
+  ^LongArrayList [lmdb {:keys [db/aid db/valueType db/cardinality]}
+                  {:keys [window value]}]
+  (let [ids     (LongArrayList.)
+        seen    (when (and window
+                           (= cardinality :db.cardinality/many))
+                  (LongHashSet.))
+        visited (long-array 1)
+        bounds  (or window [[:closed value] [:closed value]])]
     (scan/ave-tuples-scan*
-      lmdb aid valueType [[[:closed v] [:closed v]]] nil
+      lmdb aid valueType [bounds] nil
       (fn [entry]
-        (when (zero? (bit-and (.size ids) 4095)) (parallel/check!))
-        (.add ids (.getLong ^ByteBuffer (lmdb/v entry) 0))))
+        (let [pos (aget visited 0)
+              eid (.getLong ^ByteBuffer (lmdb/v entry) 0)]
+          (when (zero? (bit-and pos 4095)) (parallel/check!))
+          (aset-long visited 0 (inc pos))
+          (when (or (nil? seen) (.add seen eid))
+            (.add ids eid)))))
     ids))
 
 (defn- probe-count
@@ -293,8 +369,8 @@
       (when (= (long schema-revision) (metadata/schema-revision lmdb))
         (let [[a b]    branches
               [na nb]  (:branch-sizes summary)
-              ids      (when-let [[_ v] (:selector choice)]
-                         (selected-ids lmdb (:filter-props choice) v))
+              ids      (when-let [selector (:selector choice)]
+                         (selected-ids lmdb (:filter-props choice) selector))
               access   (when ids
                          (filtered-access lmdb ids (if (= a b) na (+ na nb))))
               probe?   (= (:access access) :probe)

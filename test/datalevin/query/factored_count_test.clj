@@ -210,3 +210,81 @@
               (binding [timeout/*deadline* 0]
                 (factored/execute context choice))))
         (is (= 4 (d/q form @conn)))))))
+
+(deftest range-membership
+  (with-open [conn (d/create-conn nil {:a many :b many :k many})]
+    (d/transact! conn [{:db/id 1 :a [1 2] :b [3 4] :k [-3 0 1 2 3]}
+                       {:db/id 2 :a [1 2] :b [3 4] :k [0]}
+                       {:db/id 3 :a [1] :b [3 4] :k [2]}
+                       {:db/id 4 :a [1] :k [1]}
+                       {:db/id 5 :b [3] :k [1]}
+                       {:db/id 6 :a [1] :b [3]}])
+    (let [db    @conn
+          base  (conj grouped '[?e :k ?k])
+          form  (into base '[[(<= 0 ?k)] [(< ?k 2)]])
+          info  (:fused-aggregation (d/explain {:run? true} form db))]
+      (check-filter db form #{[1 4] [2 4]})
+      (is (= [[:closed 0] [:open 2]] (:filter-range info)))
+      (is (= 5 (:filter-size info)))
+      (is (= 4 (:selected info)))
+      (is (= 2 (:entities info)))
+      (is (= 8 (:input-tuples info)))
+      (check-filter db (conj base '[(< 0 ?k 2)]) #{[1 4]})
+      (check-filter db (conj base '[(>= 2 ?k 0)]) #{[1 4] [2 4] [3 2]})
+      (check-filter db (conj base '[(> ?k 1)]) #{[1 4] [3 2]})
+      (check-filter db (conj base '[(> 0 ?k)]) #{[1 4]})
+      (check-filter db (conj base '[(<= 2 ?k 2)]) #{[1 4] [3 2]})
+      (check-filter db (conj base '[(< 1 ?k 2)]) #{})
+      (check-filter db '[:find ?e (count ?b) :with ?a
+                         :where [?e :k ?k] [(>= ?k 2)]
+                         [?e :b ?b] [?e :a ?a]]
+                    #{[1 4] [3 2]})
+      (testing "retained filter values and residual predicates"
+        (doseq [query ['[:find ?e (count ?a) :with ?b ?k
+                        :where [?e :a ?a] [?e :b ?b] [?e :k ?k] [(< ?k 2)]]
+                       (conj base '[(< ?a ?k)])
+                       (conj base '[(> ?k 0)] '[(odd? ?k)])
+                       (conj base '[(> ?k 0)] '[(< ?a 2)])
+                       (conj base '[(< ?k 0)] '[(> ?k 2)])]]
+          (is (not= :factored-count (operator db query)))
+          (is (= (set (ordinary query db)) (set (d/q query db)))))))))
+
+(deftest instant-range
+  (with-open [conn (d/create-conn nil {:a many :b many
+                                       :k {:db/valueType :db.type/instant}})]
+    (d/transact! conn [{:db/id 1 :a [1 2] :b [3] :k #inst "1969-01-01"}
+                       {:db/id 2 :a [1] :b [3] :k #inst "1970-01-01"}
+                       {:db/id 3 :a [1] :b [3] :k #inst "1971-01-01"}])
+    (let [form '[:find (count ?e) . :with ?a ?b
+                 :where [?e :a ?a] [?e :k ?k] [?e :b ?b]
+                 [(<= #inst "1969-01-01" ?k)] [(< ?k #inst "1971-01-01")]]]
+      (is (= :factored-count (operator @conn form)))
+      (is (= 3 (ordinary form @conn) (d/q form @conn))))))
+
+(deftest sparse-range-oracle
+  (doseq [seed [42 396 2027]]
+    (with-open [conn (d/create-conn nil {:a many :b many :k many})]
+      (let [rng  (Random. seed)
+            item #(long (- (.nextInt rng 13) 6))
+            draw #(vec (repeatedly (.nextInt rng 9) item))
+            data (vec (for [i (range 1 129)]
+                        {:db/id i :a (draw) :b (draw) :k (draw)}))]
+        (d/transact! conn data)
+        (doseq [[lo hi] [[-5 -3] [-2 4] [-6 7]]]
+          (let [form (into grouped [['?e :k '?k] [(list '<= lo '?k)]
+                                    [(list '< '?k hi)]])
+                rows (set (for [{:keys [db/id a b k]} data
+                                :when (and (seq a)
+                                           (seq b)
+                                           (some #(and (<= lo %)
+                                                       (< % hi)) k))]
+                            [id (* (count (set a)) (count (set b)))]))]
+            (check-filter @conn form rows)))))))
+
+(deftest unsupported-range-domain
+  (with-open [conn (d/create-conn nil {:a many :b many
+                                       :k {:db/valueType :db.type/double}})]
+    (d/transact! conn [{:db/id 1 :a [1 2] :b [3] :k 0.5}])
+    (let [form (into total '[[?e :k ?k] [(< ?k 1.0)]])]
+      (is (not= :factored-count (operator @conn form)))
+      (is (= 2 (ordinary form @conn) (d/q form @conn))))))

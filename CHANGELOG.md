@@ -4,8 +4,8 @@
 
 ## Added
 - [Rule] aggregation in rule head, with `:with` for identity. Now Datalevin
-  can run nested recursive algorithms, e.g. gradient descent, PageRank, k-means,
-  etc.
+  can run nested recursive algorithms as rules, e.g. gradient descent, PageRank,
+  k-means, etc.
 - [Federation] `q-reducible` for streaming results.
 
 ### Fixed
@@ -18,6 +18,7 @@
 - [Planner] costed choice between scan or lookup of index.
 - [Federation] reduce wasted work in core and adapters.
 - [Bench] add LDBC-SNB-BI, temporel and Pokec benchmarks.
+- deps update.
 
 ## 1.2.12 (2026-12-09)
 
