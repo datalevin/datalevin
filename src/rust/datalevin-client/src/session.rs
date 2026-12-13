@@ -9,7 +9,7 @@
 //! like the JVM pool; stores opened on the session are therefore
 //! visible from every pooled connection.
 
-use crate::connection::Connection;
+use crate::connection::{Connection, DISCONNECT_NOTIFY_GRACE};
 use crate::error::{Error, ErrorKind, Result};
 use crate::frame::WireOpts;
 use crate::message::{Request, Response};
@@ -174,13 +174,18 @@ impl Pool {
                 self.password.as_deref(),
                 deadline,
             )?;
-            // Recheck closure before publishing: if the pool was
-            // closed while authentication was in flight, the new
-            // session must not be published (it would leak
-            // server-side — close already ran its disconnect for
-            // the old session). Disconnect the just-authenticated
-            // replacement session instead.
-            if self.lock_state().closed {
+            // Check closure and publish under ONE lock acquisition:
+            // close() takes the same lock to set `closed`, so either
+            // it lands first (we disconnect the just-authenticated
+            // replacement session instead of publishing — publishing
+            // would leak it, as close already ran its disconnect for
+            // the old session) or publication lands first (close's
+            // disconnect snapshot then sees the new id and removes
+            // it). Two separate acquisitions would let close() run
+            // in between and leak the replacement.
+            let mut s = self.lock_state();
+            if s.closed {
+                drop(s);
                 let grace = Instant::now() + DISCONNECT_NOTIFY_GRACE;
                 if let Ok(conn) = Connection::open(&self.addr, self.opts, Some(new_id), grace) {
                     let _ = conn.notify_disconnect(grace);
@@ -188,18 +193,15 @@ impl Pool {
                 }
                 return Err(Error::new(ErrorKind::Closed, "This client is closed"));
             }
-            let (generation, drained) = {
-                let mut s = self.lock_state();
-                s.client_id = Some(new_id);
-                s.generation += 1;
-                let generation = s.generation;
-                let drained: Vec<Arc<Connection>> = s.idle.drain(..).collect();
-                s.live = s.live.saturating_sub(drained.len());
-                // Publish before closing sockets so waiters observe the
-                // new generation under the same lock acquisition.
-                self.condvar.notify_all();
-                (generation, drained)
-            };
+            s.client_id = Some(new_id);
+            s.generation += 1;
+            let generation = s.generation;
+            let drained: Vec<Arc<Connection>> = s.idle.drain(..).collect();
+            s.live = s.live.saturating_sub(drained.len());
+            // Publish before closing sockets so waiters observe the
+            // new generation under the same lock acquisition.
+            self.condvar.notify_all();
+            drop(s);
             for conn in &drained {
                 conn.close();
             }
@@ -701,8 +703,6 @@ impl Pool {
         }
     }
 }
-
-const DISCONNECT_NOTIFY_GRACE: Duration = Duration::from_secs(2);
 
 impl Drop for Pool {
     fn drop(&mut self) {

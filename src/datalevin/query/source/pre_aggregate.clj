@@ -186,7 +186,9 @@
 (defn split
   "Return {:inner q :inner-args args :outer q :outer-args args} for a
   query that can aggregate one source's part first, else nil. The outer
-  arguments end with the binding for the inner rows; callers append them."
+  arguments end with the binding for the inner rows; callers append them.
+  :probe is the inner query without grouping, and :filtered? tells whether
+  the rest of the query filters its rows."
   [query arguments]
   (let [qm (query-map query)]
     (when (and qm
@@ -295,6 +297,16 @@
                                       (narrow (:query-source qm)
                                               #(dissoc % source))))]
                 {:inner      inner
+                 ;; The same rows ungrouped: what an unsplit plan reads.
+                 :probe      (-> inner
+                                 (dissoc :with)
+                                 (assoc :find (conj k entity)))
+                 :filtered?  (boolean
+                               (some #(or (not (vector? %))
+                                          (predicate? %)
+                                          (let [v (peek %)]
+                                            (not (or (symbol? v) (coll? v)))))
+                                     rest-where))
                  :inner-args (into [(sources source)] (map scalars) used)
                  :outer      outer
                  :outer-args (into []

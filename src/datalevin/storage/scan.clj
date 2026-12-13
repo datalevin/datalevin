@@ -28,7 +28,7 @@
    [datalevin.util :as u :refer [raise]])
   (:import
    [java.util ArrayList List Comparator Collection Map Arrays Iterator]
-   [datalevin.utl QueryKey TupleSort]
+   [datalevin.utl QueryKey QueryKey$KeyMap TupleSort]
    [java.util.concurrent Callable ExecutionException ForkJoinPool
     ForkJoinWorkerThread Future]
    [java.nio ByteBuffer]
@@ -1296,6 +1296,30 @@
         (.put seen v :no-result)
         (do (.put seen v entities)
             (append-postings out tuple entities))))))
+
+(defn scan-postings
+  "Probe a required sibling posting before expanding the current list.
+  Both seeks share the cursor. Reuse the ordinary per-key result for every
+  occurrence of the input, including misses."
+  [lmdb input index attr aid vt guard-aid]
+  (let [^List rows (sort-tuples-by-val input index vt)
+        n          (.size rows)
+        out        (FastList. (* 2 n))
+        seen       (QueryKey$KeyMap. n)]
+    (scan/scan lmdb c/ave
+      (with-open [^AutoCloseable iter
+                  (lmdb/val-iterator (lmdb/iterate-list-val-full dbi rtx cur))]
+        (dotimes [i n]
+          (let [^objects tuple (.get rows i)
+                v              (aget tuple index)]
+            (if (and guard-aid
+                     (not (.containsKey seen v))
+                     (not (lmdb/seek-key
+                            iter (b/indexable nil guard-aid v vt c/g0) :avg)))
+              (.put seen v :no-result)
+              (val-eq-scan-e* lmdb iter out tuple seen aid v vt)))))
+      (raise "Fail to val-eq-scan-e-list: " e {:v-idx index :attr attr}))
+    out))
 
 (defn val-eq-scan-e-bound*
   [lmdb rtx cur ^Collection out tuple aid v vt bound]

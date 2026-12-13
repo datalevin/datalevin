@@ -68,6 +68,95 @@ impl Default for PreparedHandles {
     }
 }
 
+/// Bound for best-effort `:disconnect` notification on close.
+pub(crate) const DISCONNECT_NOTIFY_GRACE: Duration = Duration::from_secs(2);
+
+/// Disconnect a session on a temporary registered connection
+/// (best-effort; used when an owned connection failed mid-open).
+fn disconnect_session(addr: &str, opts: WireOpts, client_id: Option<N>) {
+    let deadline = Instant::now() + DISCONNECT_NOTIFY_GRACE;
+    if let Ok(conn) = Connection::open(addr, opts, client_id, deadline) {
+        let _ = conn.notify_disconnect(deadline);
+        conn.close();
+    }
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        // Standalone-owned sessions disconnect on drop as well as on
+        // explicit close; pooled connections just shut down (the
+        // pool owns their session lifecycle).
+        self.close();
+    }
+}
+
+/// Deadline-aware mutual exclusion for prepared exchanges on one
+/// connection. A plain `Mutex::lock` would let a short-deadline
+/// caller block unboundedly behind another exchange (and then run
+/// after its deadline); acquisition here waits on a condvar with
+/// the caller's remaining budget and fails with a timeout instead.
+struct PreparedExchange {
+    in_use: Mutex<bool>,
+    condvar: std::sync::Condvar,
+}
+
+struct PreparedExchangeGuard<'a> {
+    exchange: &'a PreparedExchange,
+}
+
+impl PreparedExchange {
+    fn new() -> Self {
+        Self {
+            in_use: Mutex::new(false),
+            condvar: std::sync::Condvar::new(),
+        }
+    }
+
+    fn acquire(&self, deadline: Instant) -> Result<PreparedExchangeGuard<'_>> {
+        let mut in_use = self
+            .in_use
+            .lock()
+            .map_err(|_| Error::transport("prepared exchange lock poisoned"))?;
+        loop {
+            if Instant::now() >= deadline {
+                return Err(Error::new(
+                    ErrorKind::Timeout {
+                        phase: "prepared-exchange",
+                    },
+                    "Timeout waiting for prepared exchange",
+                ));
+            }
+            if !*in_use {
+                *in_use = true;
+                return Ok(PreparedExchangeGuard { exchange: self });
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(Error::new(
+                    ErrorKind::Timeout {
+                        phase: "prepared-exchange",
+                    },
+                    "Timeout waiting for prepared exchange",
+                ));
+            }
+            let (guard, _) = self
+                .condvar
+                .wait_timeout(in_use, remaining)
+                .map_err(|_| Error::transport("prepared exchange lock poisoned"))?;
+            in_use = guard;
+        }
+    }
+}
+
+impl Drop for PreparedExchangeGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut in_use) = self.exchange.in_use.lock() {
+            *in_use = false;
+        }
+        self.exchange.condvar.notify_all();
+    }
+}
+
 /// One live connection. All I/O is serialized by its mutex, mirroring
 /// the JVM's per-connection reentrant lock.
 pub struct Connection {
@@ -80,7 +169,7 @@ pub struct Connection {
     /// handle id on different databases can interleave between the
     /// fingerprint decision and the socket exchange, so an
     /// execute-prepared lands on the other caller's registration.
-    prepared_exchange: Mutex<()>,
+    prepared_exchange: PreparedExchange,
     pub capabilities: Capabilities,
     pub client_id: Option<N>,
     closed: std::sync::atomic::AtomicBool,
@@ -88,6 +177,12 @@ pub struct Connection {
     /// Connections from superseded generations are discarded, never
     /// pooled (session renewal replaces the whole session).
     generation: std::sync::atomic::AtomicU64,
+    /// True only for connections from `connect()` (which authenticated
+    /// independently): this connection owns its server session, so
+    /// `close()` must send `:disconnect` before shutting down.
+    /// Pooled connections register under the pool's shared session
+    /// and never own it — their lifecycle is the pool's.
+    owned_session: bool,
 }
 
 impl Connection {
@@ -109,7 +204,18 @@ impl Connection {
         // instead of leaving an unauthenticated connection that only
         // ever draws :reconnect replies).
         let client_id = Some(Self::authenticate(addr, username, password, deadline)?);
-        Self::open(addr, opts, client_id, deadline)
+        match Self::open(addr, opts, client_id.clone(), deadline) {
+            Ok(mut conn) => {
+                conn.owned_session = true;
+                Ok(conn)
+            }
+            Err(e) => {
+                // Registration failed after authentication created a
+                // session: disconnect it rather than leaking it.
+                disconnect_session(addr, opts, client_id);
+                Err(e)
+            }
+        }
     }
 
     /// Open one pooled connection and register it with the pool's
@@ -126,11 +232,12 @@ impl Connection {
             stream: Mutex::new(stream),
             wire_opts: opts,
             prepared: Mutex::new(PreparedHandles::new()),
-            prepared_exchange: Mutex::new(()),
+            prepared_exchange: PreparedExchange::new(),
             capabilities: Capabilities::default(),
             client_id: client_id.clone(),
             closed: std::sync::atomic::AtomicBool::new(false),
             generation: std::sync::atomic::AtomicU64::new(0),
+            owned_session: false,
         };
         conn.register_with_server(deadline)?;
         conn.client_id = client_id;
@@ -240,7 +347,17 @@ impl Connection {
     }
 
     pub fn close(&self) {
-        self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+        if self.closed.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        // Independently owned sessions (from `connect()`) must send
+        // `:disconnect` before the socket closes, or the server
+        // session leaks until its idle timeout. Pooled connections
+        // never do this — the pool owns (and disconnects) the
+        // shared session.
+        if self.owned_session {
+            let _ = self.notify_disconnect(Instant::now() + DISCONNECT_NOTIFY_GRACE);
+        }
         if let Ok(stream) = self.stream.lock() {
             let _ = stream.shutdown(std::net::Shutdown::Both);
         }
@@ -327,12 +444,22 @@ impl Connection {
         // callers sharing this connection. The guard lives until
         // this call returns (including :prepared/missing retries).
         let _prepared_guard = match prepared_id {
-            Some(_) => Some(
-                self.prepared_exchange
-                    .lock()
-                    .map_err(|_| Error::transport("prepared exchange lock poisoned"))?,
-            ),
+            Some(_) => Some(self.prepared_exchange.acquire(deadline)?),
             None => None,
+        };
+        // Normalize the prepared binding ONCE: registration sends
+        // the full form (binding = args[2]) while execute-prepared
+        // historically preferred a separate :value field — if both
+        // are present and differ, first and repeat executions would
+        // silently run different operations. Fold :value into
+        // args[2] (dropping the field) or reject the conflict.
+        let normalized_req;
+        let req = match normalize_prepared_binding(req)? {
+            Some(normalized) => {
+                normalized_req = normalized;
+                &normalized_req
+            }
+            None => req,
         };
         let enabled = prepared_id.is_some() && self.prepared_enabled(req);
         // Fingerprint (clone + Nippy-freeze of the fixed args) is
@@ -622,6 +749,42 @@ fn prepared_command_enabled(ty: &str, caps: &Capabilities) -> bool {
         "get-value" | "pull" => caps.prepared_read,
         _ => false,
     }
+}
+
+/// Normalize a prepared request's dynamic binding to a single
+/// source of truth. Registration executes the full form (binding =
+/// `args[2]`); execute-prepared substitutes the `:value`. If a
+/// request carries both and they differ, the two executions would
+/// run different operations. Fold `:value` into `args[2]` (it is
+/// authoritative, mirroring the JVM) and drop the field, so
+/// registration and execution cannot diverge. Returns `None`
+/// when no normalization is needed (binding already solely in
+/// `args[2]`, or no vector args to normalize into).
+fn normalize_prepared_binding(req: &Request) -> Result<Option<Request>> {
+    let Some(value) = req.field("value").cloned() else {
+        return Ok(None);
+    };
+    let items = match req.field("args") {
+        Some(N::Vector(items)) | Some(N::List(items)) => items.clone(),
+        _ => return Ok(None),
+    };
+    // :value is authoritative (mirroring the JVM, where the prepared
+    // request's bound value replaces args[2]): fold it into args[2]
+    // unconditionally so registration and execution cannot diverge,
+    // whatever placeholder or stale value sat in args[2].
+    let mut normalized = req.clone();
+    let mut new_items = items;
+    while new_items.len() < 3 {
+        new_items.push(N::Null);
+    }
+    new_items[2] = value;
+    for (k, v) in &mut normalized.fields {
+        if k.as_ref() == "args" {
+            *v = N::Vector(new_items.clone());
+        }
+    }
+    normalized.fields.retain(|(k, _)| k.as_ref() != "value");
+    Ok(Some(normalized))
 }
 
 /// Fingerprint of the binding a prepared handle registers: operation
@@ -1343,5 +1506,72 @@ mod prepared_allowlist_tests {
         assert!(!prepared_command_enabled("pull", &no_read));
         assert!(!prepared_command_enabled("get-value", &no_read));
         assert!(prepared_command_enabled("tx-data-prepared", &no_read));
+    }
+}
+
+#[cfg(test)]
+mod binding_normalization_tests {
+    use super::{Request, normalize_prepared_binding};
+    use datalevin_codec::nippy::Value as N;
+
+    fn get_value(args: Vec<N>, value: Option<N>) -> Request {
+        let mut req = Request::new("get-value").with("args", N::Vector(args));
+        if let Some(v) = value {
+            req = req.with("value", v);
+        }
+        req.prepared(5)
+    }
+
+    fn base_args(key: N) -> Vec<N> {
+        vec![
+            N::Text("kvdb".into()),
+            N::Text("data".into()),
+            key,
+            N::Keyword("data".into()),
+            N::Keyword("data".into()),
+            N::Bool(true),
+        ]
+    }
+
+    #[test]
+    fn value_field_wins_over_stale_args2() {
+        // args[2]=1 would read "one" at registration; :value="bogus"
+        // must win at BOTH registration and execution (folded into
+        // args[2]), never one-then-something-else.
+        let req = get_value(base_args(N::Long(1)), Some(N::Text("bogus".into())));
+        let normalized = normalize_prepared_binding(&req)
+            .expect("normalize")
+            .expect("value folding produces a normalized request");
+        match normalized.field("args") {
+            Some(N::Vector(items)) => assert_eq!(items[2], N::Text("bogus".into())),
+            other => panic!("expected vector args, got {other:?}"),
+        }
+        assert!(normalized.field("value").is_none(), ":value field dropped");
+    }
+
+    #[test]
+    fn value_field_folds_into_args2_once() {
+        // args[2] is a placeholder; :value carries the real binding.
+        let req = get_value(base_args(N::Null), Some(N::Long(1)));
+        let normalized = normalize_prepared_binding(&req)
+            .expect("normalize")
+            .expect("value folding produces a normalized request");
+        match normalized.field("args") {
+            Some(N::Vector(items)) => assert_eq!(items[2], N::Long(1)),
+            other => panic!("expected vector args, got {other:?}"),
+        }
+        assert!(normalized.field("value").is_none(), ":value field dropped");
+        assert_eq!(normalized.prepared_id, Some(5));
+    }
+
+    #[test]
+    fn args_only_binding_needs_no_normalization() {
+        let req = get_value(base_args(N::Long(1)), None);
+        assert!(normalize_prepared_binding(&req).expect("ok").is_none());
+        let equal = get_value(base_args(N::Long(1)), Some(N::Long(1)));
+        let normalized = normalize_prepared_binding(&equal)
+            .expect("ok")
+            .expect("equal bindings still fold :value away");
+        assert!(normalized.field("value").is_none());
     }
 }

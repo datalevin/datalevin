@@ -323,17 +323,19 @@
   IStep
   (-type [_] :link)
 
-  (-execute [_ db src]
+  (-execute [this db src]
     (cond
       (int? var) (db/-val-eq-scan-e-list db src index attr var)
       fidx       (db/-val-eq-filter-e-list db src index attr fidx)
-      :else      (db/-val-eq-scan-e-list db src index attr)))
+      :else      (scan/expand-link db src index attr (:posting-guard this))))
 
-  (-execute-pipe [_ db src sink]
-    (scan/link-execute-pipe db src sink index attr var fidx))
+  (-execute-pipe [this db src sink]
+    (scan/link-execute-pipe db src sink this))
 
-  (-explain [_ _]
-    (str "Obtain " var " by "
+  (-explain [this _]
+    (str (when-let [guard (:posting-guard this)]
+           (str "Check for postings of " guard " before expansion. "))
+         "Obtain " var " by "
          (if (identical? type :_ref) "reverse reference" "equal values")
          " of " attr ".")))
 

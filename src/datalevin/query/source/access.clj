@@ -776,13 +776,23 @@
              seeded        (set (map :variable input-columns))
              ;; An input-free access with a fresh count within one lookup
              ;; batch is a cheaper seed than a native enumeration: native
-             ;; reads then wait for its keys instead of running first.
+             ;; reads then wait for its keys instead of running first. A
+             ;; native read with a known value and no more rows still runs
+             ;; first.
+             native-rows
+             (reduce (fn [n operator]
+                       (if-let [rows (:binding-rows (:step operator))]
+                         (min (double n) (double rows))
+                         n))
+                     Double/POSITIVE_INFINITY
+                     operators)
              small-seed?
              (some (fn [plan]
                      (let [[unknown rows] (count-key plan)]
                        (and (empty? (:requires (options plan)))
                             (zero? (long unknown))
-                            (<= (double rows) 256.0))))
+                            (<= (double rows) 256.0)
+                            (< (double rows) (double native-rows)))))
                    candidates)
              independent?
              (fn [operator]

@@ -993,11 +993,16 @@ costs, bounded candidate search, and chosen binding inputs.
 ### Aggregation before cross-source joins
 
 A grouped query whose aggregated variables all belong to one entity `?t` of
-one source `$S` can aggregate that source's part first. It is a fallback:
-when the planned query fails on its `:retained-bytes` or `:spill-bytes`
-limit, the query reruns split, in a fresh runtime with the remaining time.
-Splitting first would lose to semijoin placement when the rest of the query
-is selective, and the planner does not yet price the two against each other.
+one source `$S` can aggregate that source's part first. Before running,
+the driver asks the source to estimate the grouped part through
+`IRelationalEstimateSession`, in a separate runtime. When the estimated
+groups are at most one eighth of the rows before grouping (`:join-rows`, or
+an ungrouped probe), and the rest of the query has no filters, the query
+runs split. A filtered rest lets semijoin and site placement restrict the
+source instead, and those are not yet priced against the split, so such
+queries run as placed. Any query that fails on its `:retained-bytes` or
+`:spill-bytes` limit reruns split, in a fresh runtime with the remaining
+time.
 Only joins with another compute context are split; joins within one
 context delegate whole, and native joins delegate grouped fragments. The `$S` patterns on
 `?t`, and the scalar predicates over their variables and scalar inputs, run
@@ -1019,9 +1024,10 @@ different step, and floating sums depend on order, so they stay unsplit.
 `:having` may test the aggregates that `:find` returns; it tests their
 combined values. Queries with ordering, limits, or other find shapes stay
 unsplit. Set `:planning {:pre-aggregate? false}` to disable the rewrite.
-An executed explanation of a split query adds `:pre-aggregate` with the
-child query's explanation and both generated queries. A plan-only
-explanation executes nothing, so it shows the unsplit plan.
+An explanation of a split query adds `:pre-aggregate` with the child
+query's explanation and both generated queries. A plan-only explanation
+plans the outer query over no partial rows; it shows the fallback split
+only when executed.
 
 A nested grouped `q` can use a batched lookup when a mandatory outer EAV
 pattern restricts its single group key by a literal attribute value. The

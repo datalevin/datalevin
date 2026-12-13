@@ -18,7 +18,8 @@
 
 (defn- pre-aggregated
   "Run the source part first, then the rest of the query over its partial
-  aggregates, under one runtime and its limits."
+  aggregates, under one runtime and its limits. A plan-only explanation
+  plans the rest of the query over no partial rows."
   [runtime {:keys [inner inner-args outer outer-args]} explain-options
    reduction]
   (let [rows #(program/query! runtime inner inner-args)]
@@ -38,6 +39,30 @@
   (let [{:keys [error category]} (ex-data e)]
     (and (= :query-source/limit error)
          (contains? #{:retained-bytes :spill-bytes} category))))
+
+(def ^:private group-ratio
+  "Split first only when the groups are this many times fewer than the rows
+  an unsplit plan reads."
+  8)
+
+(defn- split-first?
+  "Whether the source's estimates make aggregating first clearly cheaper. A
+  filtered rest of the query lets placement restrict the source instead,
+  and nothing prices that yet, so it keeps the placed plan. Estimates run in
+  their own runtime; a failure only declines."
+  [attempt {:keys [inner probe inner-args filtered?]}]
+  (when-not filtered?
+    (let [estimate #(try (attempt (fn [runtime]
+                                    (program/estimate! runtime % inner-args)))
+                         (catch clojure.lang.ExceptionInfo _ nil))
+          grouped  (estimate inner)
+          groups   (:rows grouped)
+          ;; Rows before grouping, when the source reports them.
+          read     (when groups
+                     (or (:join-rows grouped) (:rows (estimate probe))))]
+      (boolean (and groups read
+                    (< (* (long group-ratio) (double groups))
+                       (double read)))))))
 
 (defn run
   "Run or explain a query without native parse/result caches. Accept the
@@ -68,11 +93,16 @@
                            runtime query arguments explain-options options)))
              split   (when (get-in options [:planning :pre-aggregate?] true)
                        (pre-aggregate/split query arguments))]
-         (if-not split
+         (cond
+           (nil? split)
            (attempt whole)
-           ;; The split loses to the placement plans when the rest of the
-           ;; query is selective, and nothing prices the two yet. Rerun
-           ;; split only a plan that ran out of memory, in a fresh runtime.
+
+           (split-first? attempt split)
+           (attempt #(pre-aggregated % split explain-options reduction))
+
+           ;; Otherwise run the plan as placed, and rerun split a plan that
+           ;; ran out of memory, in a fresh runtime.
+           :else
            (try (attempt whole)
                 (catch clojure.lang.ExceptionInfo e
                   (if (memory-limit? e)

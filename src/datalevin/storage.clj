@@ -1260,23 +1260,8 @@
   (val-eq-scan-e-list [_ in v-idx attr]
     (when attr
       (when-let [props (schema attr)]
-        (let [vt       (idx/storage-type lmdb props)
-              aid      (props :db/aid)
-              in       (sort-tuples-by-val in v-idx vt)
-              nt       (.size ^List in)
-              out      (FastList. (* 2 nt))
-              seen     (QueryKey$KeyMap. nt)
-              dbi-name c/ave]
-          (scan/scan lmdb dbi-name
-            (with-open [^AutoCloseable iter
-                        (lmdb/val-iterator
-                          (lmdb/iterate-list-val-full dbi rtx cur))]
-              (dotimes [i nt]
-                (let [^objects tuple (.get ^List in i)
-                      v              (aget tuple v-idx)]
-                  (val-eq-scan-e* lmdb iter out tuple seen aid v vt))))
-            (raise "Fail to val-eq-scan-e-list: " e {:v-idx v-idx :attr attr}))
-          out))))
+        (scans/scan-postings lmdb in v-idx attr (:db/aid props)
+                             (idx/storage-type lmdb props) nil))))
 
   (val-eq-scan-e [_ in out v-idx attr bound]
     (if attr

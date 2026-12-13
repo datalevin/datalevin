@@ -1962,7 +1962,14 @@
                     (if-let [delegation (relational/plan!
                                           child compilation
                                           (cond-> input
-                                            reduction (assoc :reduce? true)))]
+                                            (and reduction
+                                                 (not (:estimate? reduction)))
+                                            (assoc :reduce? true)))]
+                      (if (:estimate? reduction)
+                        ;; Price the delegated relation; open no cursor.
+                        ((relational/estimator
+                           child (get-in compilation [:prepared :planning]))
+                         (:group delegation) delegation)
                       (let [result
                             (when execute?
                               (if (and reduction
@@ -1984,73 +1991,74 @@
                                :grouping (boolean (some parser/aggregate?
                                                    (parser/find-elements
                                                      (:qfind parsed))))
-                               :result :retained})))
-                    (native/with-views
-                      (filter db/db? (keep :native (:entries compilation)))
-                      (fn [snapshots]
-                        (let [delegated   (placed-relation!
-                                            child compilation input snapshots
-                                            execute? check!
-                                            (when (nil? explain-options)
-                                              reduction))
-                              independent (:independent-driver delegated)]
-                          ;; A fragment of distinct result rows streams them
-                          ;; into the reduction and returns its value.
-                          (when (:streamed delegated)
-                            (vreset! (:streamed reduction) true))
-                          (if (and delegated
-                                   (not independent))
-                            (if (nil? explain-options) (:result delegated)
-                                (diagnostics/finish! child execute?
-                                                     (:result-rows
-                                                       (control/usage
-                                                         (:control child)))
-                                  {:storage :memory :spill-policy :reject
-                                   :relational-fragment?
-                                     (boolean (:fragment? delegated))
-                                   :distinct :find-and-with
-                                   :grouping (boolean
-                                               (some parser/aggregate?
-                                                     (parser/find-elements
-                                                       (:qfind parsed))))
-                                   :result :retained}))
-                            (let [compilation
-                                  (cond-> compilation independent
-                                    (assoc-in
-                                      [:prepared :planning
-                                       :independent-driver]
-                                      independent))
-                                  program (compile-program! child compilation
-                                                            nil nil snapshots
-                                                            (select-keys
-                                                              input
-                                                              [:columns
-                                                               :relation]))
-                                  result  (when execute?
-                                            (result! child program))]
-                              (if (nil? explain-options) result
+                               :result :retained}))))
+                    (when-not (:estimate? reduction)
+                      (native/with-views
+                        (filter db/db? (keep :native (:entries compilation)))
+                        (fn [snapshots]
+                          (let [delegated   (placed-relation!
+                                              child compilation input snapshots
+                                              execute? check!
+                                              (when (nil? explain-options)
+                                                reduction))
+                                independent (:independent-driver delegated)]
+                            ;; A fragment of distinct result rows streams them
+                            ;; into the reduction and returns its value.
+                            (when (:streamed delegated)
+                              (vreset! (:streamed reduction) true))
+                            (if (and delegated
+                                     (not independent))
+                              (if (nil? explain-options) (:result delegated)
                                   (diagnostics/finish! child execute?
                                                        (:result-rows
                                                          (control/usage
                                                            (:control child)))
-                                    (cond-> {:storage :memory :spill-policy
-                                               :reject :replay-spools :none
-                                     :empty-input? (.isEmpty
-                                                     ^List
-                                                     (get-in program
-                                                             [:input :tuples]))
-                                     :join-indexes :bounded-hash
-                                             :distinct :find-and-with
+                                    {:storage :memory :spill-policy :reject
+                                     :relational-fragment?
+                                       (boolean (:fragment? delegated))
+                                     :distinct :find-and-with
                                      :grouping (boolean
                                                  (some parser/aggregate?
                                                        (parser/find-elements
                                                          (:qfind parsed))))
-                                     :result :retained}
-                                      (:key-demand program)
-                                      (assoc :key-demand
-                                             (key-demand/explanation
-                                               (:key-demand
-                                                 program)))))))))))))))))))
+                                     :result :retained}))
+                              (let [compilation
+                                    (cond-> compilation independent
+                                      (assoc-in
+                                        [:prepared :planning
+                                         :independent-driver]
+                                        independent))
+                                    program (compile-program! child compilation
+                                                              nil nil snapshots
+                                                              (select-keys
+                                                                input
+                                                                [:columns
+                                                                 :relation]))
+                                    result  (when execute?
+                                              (result! child program))]
+                                (if (nil? explain-options) result
+                                    (diagnostics/finish! child execute?
+                                                         (:result-rows
+                                                           (control/usage
+                                                             (:control child)))
+                                      (cond-> {:storage :memory :spill-policy
+                                                 :reject :replay-spools :none
+                                       :empty-input?
+                                       (.isEmpty ^List (get-in program
+                                                               [:input
+                                                                :tuples]))
+                                       :join-indexes :bounded-hash
+                                               :distinct :find-and-with
+                                       :grouping (boolean
+                                                   (some parser/aggregate?
+                                                         (parser/find-elements
+                                                           (:qfind parsed))))
+                                       :result :retained}
+                                        (:key-demand program)
+                                        (assoc :key-demand
+                                               (key-demand/explanation
+                                                 (:key-demand
+                                                   program))))))))))))))))))))
       (catch Throwable e
         (let [e     (rt/active-error @active e)
               error (rt/redacted-error @active (or (:phase (ex-data e)) :inputs)
@@ -2088,6 +2096,13 @@
    ;; cursor, which then sets :streamed and returns the reduced value; any
    ;; other plan returns its ordinary result for the caller to reduce.
    (invoke-query! runtime query arguments options nil reduction)))
+
+(defn estimate!
+  "Price a query that delegates whole to one source: the source's estimate of
+  its relation, {:rows :row-bytes :request-ns :fetch-rows}, or nil when the
+  query does not delegate or the source declines. Opens no cursor."
+  [runtime query arguments]
+  (invoke-query! runtime query arguments nil nil {:estimate? true}))
 
 (defn explain!
   "Compile a v2 query and return an owned, redacted explanation after cleanup.

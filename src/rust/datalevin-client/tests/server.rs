@@ -1569,3 +1569,475 @@ fn unsupported_prepared_command_never_executes_stale_binding() {
 
     conn.close();
 }
+
+#[test]
+#[ignore = "live JVM server required: DATALEVIN_TEST_SERVER"]
+fn raw_prepare_id_field_cannot_retarget_cached_handle() {
+    let addr = server_addr();
+    let conn = Connection::connect(
+        &addr,
+        Some("datalevin"),
+        Some("datalevin"),
+        WireOpts::default(),
+        Duration::from_secs(60),
+    )
+    .expect("connect");
+
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let db_a = format!("prep-raw-a-{unique}");
+    let db_b = format!("prep-raw-b-{unique}");
+
+    let open_db = |db: &str| {
+        let schema = N::Map(vec![(
+            kw("user/name"),
+            N::Map(vec![(kw("db/valueType"), kw("db.type/string"))]),
+        )]);
+        let req = Request::new("open")
+            .with("db-name", txt(db))
+            .with("schema", schema)
+            .with("return-db-info?", N::Bool(true))
+            .with("opts", N::Map(vec![(kw("db-name"), txt(db))]));
+        conn.exchange(&req, deadline()).expect("open");
+    };
+    let transact_bulk = |db: &str, prefix: &str, n: i64, op_seed: u8| {
+        let tx = N::Vector(
+            (0..n)
+                .map(|i| {
+                    N::Map(vec![
+                        (kw("db/id"), N::Long(-(i + 1))),
+                        (kw("user/name"), N::Text(format!("{prefix}-{i}"))),
+                    ])
+                })
+                .collect(),
+        );
+        let payload = N::Vector(vec![
+            kw("tx-data+db-info"),
+            txt(db),
+            N::Bool(false),
+            tx.clone(),
+        ]);
+        let frozen = datalevin_codec::nippy::fast_freeze(&payload).expect("freeze");
+        let hash = {
+            use sha2::Digest as _;
+            format!("{:x}", sha2::Sha256::digest(&frozen))
+        };
+        let req = Request::new("tx-data+db-info")
+            .with("mode", kw("request"))
+            .with("client-op-id", N::Uuid([op_seed; 16]))
+            .with("client-op-hash", txt(&hash))
+            .with("client-op-response-kind", kw("tx-data+db-info"))
+            .with("args", N::Vector(vec![txt(db), tx, N::Bool(false)]));
+        conn.exchange(&req, deadline()).expect("bulk tx");
+    };
+    open_db(&db_a);
+    transact_bulk(&db_a, "a", 1050, 41);
+    open_db(&db_b);
+    transact_bulk(&db_b, "b", 600, 42);
+
+    let query_form = N::Vector(vec![
+        kw("find"),
+        N::Symbol("?n".into()),
+        kw("where"),
+        N::Vector(vec![
+            N::Symbol("_".into()),
+            kw("user/name"),
+            N::Symbol("?n".into()),
+        ]),
+    ]);
+    let count_of = |response: &datalevin_client::message::Response| -> usize {
+        match response {
+            datalevin_client::message::Response::Complete(N::SpillableSet(v)) => match &**v {
+                N::Vector(items) => items.len(),
+                other => panic!("unexpected set payload {other:?}"),
+            },
+            datalevin_client::message::Response::Complete(N::Set(v)) => v.len(),
+            other => panic!("expected complete relation, got {other:?}"),
+        }
+    };
+    let legit_prepared = |db: &str| {
+        let bound = N::Vector(vec![kw("remote-db-placeholder")]);
+        let req = Request::new("q")
+            .with(
+                "args",
+                N::Vector(vec![txt(db), query_form.clone(), bound.clone()]),
+            )
+            .with("value", bound)
+            .prepared(10);
+        conn.exchange(&req, deadline())
+    };
+
+    // 1. Legit prepared query on A registers handle 10 -> A.
+    let r1 = legit_prepared(&db_a).expect("prepared A");
+    assert_eq!(count_of(&r1), 1050, "{r1:?}");
+
+    // 2. Raw request smuggling :prepare-id 10 for B (no .prepared()):
+    // must execute plainly as B (600) WITHOUT registering server-side.
+    let raw = Request::new("q")
+        .with(
+            "args",
+            N::Vector(vec![
+                txt(&db_b),
+                query_form.clone(),
+                N::Vector(vec![kw("remote-db-placeholder")]),
+            ]),
+        )
+        .with("prepare-id", N::Long(10));
+    let r2 = conn.exchange(&raw, deadline()).expect("raw B");
+    assert_eq!(count_of(&r2), 600, "{r2:?}");
+
+    // 3. Legit prepared query on A again: still A's binding (1050),
+    // never B's 600 via a retargeted handle.
+    let r3 = legit_prepared(&db_a).expect("prepared A again");
+    assert_eq!(count_of(&r3), 1050, "{r3:?}");
+
+    conn.close();
+}
+
+#[test]
+#[ignore = "live JVM server required: DATALEVIN_TEST_SERVER"]
+fn prepared_binding_is_normalized_once() {
+    let addr = server_addr();
+    let conn = Connection::connect(
+        &addr,
+        Some("datalevin"),
+        Some("datalevin"),
+        WireOpts::default(),
+        Duration::from_secs(30),
+    )
+    .expect("connect");
+
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let db = format!("prep-bind-{unique}");
+    conn.exchange(
+        &Request::new("open-kv").with("db-name", txt(&db)),
+        deadline(),
+    )
+    .expect("open-kv");
+    conn.exchange(
+        &Request::new("open-dbi").with("args", N::Vector(vec![txt(&db), txt("data"), N::Null])),
+        deadline(),
+    )
+    .expect("open-dbi");
+    let txs = N::Vector(vec![N::Vector(vec![kw("put"), N::Long(1), txt("one")])]);
+    conn.exchange(
+        &Request::new("transact-kv")
+            .with("mode", kw("request"))
+            .with(
+                "args",
+                N::Vector(vec![txt(&db), txt("data"), txs, kw("data"), kw("data")]),
+            ),
+        deadline(),
+    )
+    .expect("kv put");
+
+    let get_prepared = |handle: i64, args2: N, value: N| {
+        let req = Request::new("get-value")
+            .with(
+                "args",
+                N::Vector(vec![
+                    txt(&db),
+                    txt("data"),
+                    args2,
+                    kw("data"),
+                    kw("data"),
+                    N::Bool(true),
+                ]),
+            )
+            .with("value", value)
+            .prepared(handle);
+        conn.exchange(&req, deadline())
+    };
+
+    // Conflicting bindings (args[2]=1 vs :value="bogus"): the
+    // normalized :value wins at BOTH registration and execution —
+    // identical requests must not flip from "one" to nil.
+    let r1 = get_prepared(7, N::Long(1), txt("bogus")).expect("conflicting 1st");
+    let r2 = get_prepared(7, N::Long(1), txt("bogus")).expect("conflicting repeat");
+    assert_eq!(r1, r2, "identical requests diverged: {r1:?} vs {r2:?}");
+    assert_eq!(
+        r1,
+        datalevin_client::message::Response::Complete(N::Null),
+        "normalized binding is :value (absent key): {r1:?}"
+    );
+
+    // Placeholder args[2]=nil with :value=1 folds to key 1.
+    let r3 = get_prepared(8, N::Null, N::Long(1)).expect("placeholder 1st");
+    let r4 = get_prepared(8, N::Null, N::Long(1)).expect("placeholder repeat");
+    assert_eq!(r3, r4, "{r3:?} vs {r4:?}");
+    assert_eq!(
+        r3,
+        datalevin_client::message::Response::Complete(txt("one")),
+        "{r3:?}"
+    );
+
+    conn.close();
+}
+
+#[test]
+#[ignore = "live JVM server required: DATALEVIN_TEST_SERVER"]
+fn prepared_exchange_acquisition_respects_deadline() {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    fn read_raw_frame(stream: &mut std::net::TcpStream) -> Option<Vec<u8>> {
+        let mut header = [0u8; 5];
+        stream.read_exact(&mut header).ok()?;
+        let total = u32::from_be_bytes(header[1..].try_into().unwrap()) as usize;
+        if total < 5 {
+            return None;
+        }
+        let mut frame = header.to_vec();
+        let mut rest = vec![0u8; total - 5];
+        stream.read_exact(&mut rest).ok()?;
+        frame.extend_from_slice(&rest);
+        Some(frame)
+    }
+
+    let addr = server_addr();
+    let delay_armed = Arc::new(AtomicBool::new(false));
+    let saw_query = Arc::new(AtomicBool::new(false));
+    let listener = TcpListener::bind("127.0.0.1:0").expect("proxy bind");
+    let proxy_addr = listener.local_addr().unwrap().to_string();
+    {
+        let target = addr.clone();
+        let (delay0, saw0) = (delay_armed.clone(), saw_query.clone());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut client) = stream else { continue };
+                let Ok(mut upstream) = std::net::TcpStream::connect(&target) else {
+                    continue;
+                };
+                let mut c2s_in = client.try_clone().unwrap();
+                let mut c2s_out = upstream.try_clone().unwrap();
+                let saw = saw0.clone();
+                std::thread::spawn(move || {
+                    while let Some(frame) = read_raw_frame(&mut c2s_in) {
+                        if frame
+                            .windows(b"remote-db-placeholder".len())
+                            .any(|w| w == b"remote-db-placeholder")
+                        {
+                            saw.store(true, Ordering::SeqCst);
+                        }
+                        if c2s_out.write_all(&frame).is_err() {
+                            break;
+                        }
+                    }
+                    let _ = c2s_out.shutdown(std::net::Shutdown::Both);
+                });
+                let delay = delay0.clone();
+                std::thread::spawn(move || {
+                    while let Some(frame) = read_raw_frame(&mut upstream) {
+                        if frame.windows(b"alice".len()).any(|w| w == b"alice")
+                            && delay.swap(false, Ordering::SeqCst)
+                        {
+                            std::thread::sleep(Duration::from_millis(600));
+                        }
+                        if client.write_all(&frame).is_err() {
+                            break;
+                        }
+                    }
+                    let _ = client.shutdown(std::net::Shutdown::Both);
+                });
+            }
+        });
+    }
+
+    let conn = Arc::new(
+        Connection::connect(
+            &proxy_addr,
+            Some("datalevin"),
+            Some("datalevin"),
+            WireOpts::default(),
+            Duration::from_secs(30),
+        )
+        .expect("connect via delaying relay"),
+    );
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let db = format!("prep-deadline-{unique}");
+    let schema = N::Map(vec![(
+        kw("user/name"),
+        N::Map(vec![(kw("db/valueType"), kw("db.type/string"))]),
+    )]);
+    conn.exchange(
+        &Request::new("open")
+            .with("db-name", txt(&db))
+            .with("schema", schema)
+            .with("return-db-info?", N::Bool(true))
+            .with("opts", N::Map(vec![(kw("db-name"), txt(&db))])),
+        deadline(),
+    )
+    .expect("open");
+    let tx = N::Vector(vec![N::Map(vec![
+        (kw("db/id"), N::Long(-1)),
+        (kw("user/name"), txt("alice")),
+    ])]);
+    let payload = N::Vector(vec![
+        kw("tx-data+db-info"),
+        txt(&db),
+        N::Bool(false),
+        tx.clone(),
+    ]);
+    let frozen = datalevin_codec::nippy::fast_freeze(&payload).expect("freeze");
+    let hash = {
+        use sha2::Digest as _;
+        format!("{:x}", sha2::Sha256::digest(&frozen))
+    };
+    conn.exchange(
+        &Request::new("tx-data+db-info")
+            .with("mode", kw("request"))
+            .with("client-op-id", N::Uuid([61u8; 16]))
+            .with("client-op-hash", txt(&hash))
+            .with("client-op-response-kind", kw("tx-data+db-info"))
+            .with("args", N::Vector(vec![txt(&db), tx, N::Bool(false)])),
+        deadline(),
+    )
+    .expect("tx");
+
+    let prepared_q = |db: &str, handle: i64| {
+        let bound = N::Vector(vec![kw("remote-db-placeholder")]);
+        let query_form = N::Vector(vec![
+            kw("find"),
+            N::Symbol("?n".into()),
+            kw("where"),
+            N::Vector(vec![
+                N::Symbol("_".into()),
+                kw("user/name"),
+                N::Symbol("?n".into()),
+            ]),
+        ]);
+        Request::new("q")
+            .with("args", N::Vector(vec![txt(db), query_form, bound.clone()]))
+            .with("value", bound)
+            .prepared(handle)
+    };
+
+    // Thread A: prepared exchange whose response is delayed ~600 ms,
+    // holding the prepared-exchange lock throughout.
+    delay_armed.store(true, Ordering::SeqCst);
+    let conn_a = conn.clone();
+    let db_a = db.clone();
+    let handle_a = std::thread::spawn(move || {
+        conn_a.exchange(
+            &prepared_q(&db_a, 10),
+            Instant::now() + Duration::from_secs(30),
+        )
+    });
+    let wait_deadline = Instant::now() + Duration::from_secs(10);
+    while !saw_query.load(Ordering::SeqCst) && Instant::now() < wait_deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        saw_query.load(Ordering::SeqCst),
+        "relay did not see A's query"
+    );
+
+    // Thread B (main): prepared exchange with a 30 ms deadline must
+    // time out at lock acquisition instead of blocking behind A.
+    let started = Instant::now();
+    let result_b = conn.exchange(
+        &prepared_q(&db, 11),
+        Instant::now() + Duration::from_millis(30),
+    );
+    let elapsed_b = started.elapsed();
+    match result_b {
+        Err(e) => {
+            assert!(
+                matches!(
+                    e.kind,
+                    datalevin_client::ErrorKind::Timeout {
+                        phase: "prepared-exchange"
+                    }
+                ),
+                "{e:?}"
+            );
+        }
+        Ok(other) => panic!("short-deadline prepared exchange must time out, got {other:?}"),
+    }
+    assert!(
+        elapsed_b < Duration::from_millis(400),
+        "lock acquisition blocked unboundedly: {elapsed_b:?}"
+    );
+
+    let result_a = handle_a.join().expect("thread A");
+    assert!(
+        matches!(
+            result_a,
+            Ok(datalevin_client::message::Response::Complete(_))
+        ),
+        "{result_a:?}"
+    );
+
+    conn.close();
+}
+
+#[test]
+#[ignore = "live JVM server required: DATALEVIN_TEST_SERVER"]
+fn standalone_close_and_drop_remove_server_session() {
+    let addr = server_addr();
+    let admin = datalevin_client::Client::connect(client_config(&addr)).expect("admin connect");
+
+    let standalone_id = |conn: &Connection| match &conn.client_id {
+        Some(N::Uuid(b)) => *b,
+        other => panic!("expected uuid client id, got {other:?}"),
+    };
+    let wait_absent = |admin: &datalevin_client::Client, id: &[u8; 16]| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline && session_present(admin, id) {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        assert!(
+            !session_present(admin, id),
+            "standalone session {id:?} still present"
+        );
+    };
+
+    // Victim 1: explicit close() on an independently-owned connection.
+    let conn = Connection::connect(
+        &addr,
+        Some("datalevin"),
+        Some("datalevin"),
+        WireOpts::default(),
+        Duration::from_secs(30),
+    )
+    .expect("standalone connect");
+    let id1 = standalone_id(&conn);
+    conn.exchange(&Request::new("list-databases"), deadline())
+        .expect("warm standalone");
+    assert!(
+        session_present(&admin, &id1),
+        "standalone session present before close"
+    );
+    conn.close();
+    wait_absent(&admin, &id1);
+    drop(conn);
+
+    // Victim 2: drop without explicit close().
+    let conn2 = Connection::connect(
+        &addr,
+        Some("datalevin"),
+        Some("datalevin"),
+        WireOpts::default(),
+        Duration::from_secs(30),
+    )
+    .expect("standalone connect 2");
+    let id2 = standalone_id(&conn2);
+    assert!(
+        session_present(&admin, &id2),
+        "second standalone session present"
+    );
+    drop(conn2);
+    wait_absent(&admin, &id2);
+
+    admin.close();
+}

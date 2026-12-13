@@ -506,6 +506,22 @@
                                (seq constraints))
            :binding-enumerate?
            (get-in snapshot [:schema (:value attribute) :db/noindex])
+           ;; Advisory output size when the value is known before execution:
+           ;; a constant or a captured scalar. Nil when it must enumerate.
+           :binding-rows
+           (let [attr  (:value attribute)
+                 known (cond (instance? Constant v) [(:value v)]
+                             (and (instance? Variable v)
+                                  (contains? bindings (:symbol v)))
+                             [(get bindings (:symbol v))])]
+             (cond
+               (instance? Constant e) 1
+               (and known
+                    (some? (first known))
+                    (get-in snapshot [:schema attr]))
+               (try (long (i/av-size (.-store ^DB database) attr
+                                     (first known)))
+                    (catch Exception _ nil))))
            :binding-inputs
            (when (get-in snapshot [:schema (:value attribute)])
              (cond-> #{}

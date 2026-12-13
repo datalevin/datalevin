@@ -114,6 +114,15 @@ impl Request {
     pub fn to_nippy(&self) -> N {
         let mut entries: Vec<(N, N)> = vec![(kw("type"), N::Keyword(self.ty.clone()))];
         for (k, v) in &self.fields {
+            // `:prepare-id` is reserved for the prepared-request
+            // implementation (set from `prepared_id` during exchange,
+            // alongside fingerprint-cache updates). A raw user-supplied
+            // field would register/replace a server handle without
+            // updating the local cache, desyncing later
+            // execute-prepared calls onto the wrong binding — drop it.
+            if k.as_ref() == "prepare-id" {
+                continue;
+            }
             entries.push((N::Keyword(k.clone()), v.clone()));
         }
         // The JVM always sends :writing? (it selects an existing
@@ -411,5 +420,36 @@ mod tests {
             Request::new("tx-data").with("args", N::Vector(vec![N::Text("db2".into()), N::Null]));
         assert_eq!(by_args.db_name().as_deref(), Some("db2"));
         assert_eq!(Request::new("q").db_name(), None);
+    }
+}
+
+#[cfg(test)]
+mod reserved_field_tests {
+    use super::*;
+
+    fn has_prepare_id(req: &Request) -> bool {
+        match req.to_nippy() {
+            N::Map(entries) => entries
+                .iter()
+                .any(|(k, _)| matches!(k, N::Keyword(name) if name.as_ref() == "prepare-id")),
+            _ => false,
+        }
+    }
+
+    #[test]
+    fn user_supplied_prepare_id_is_stripped_from_wire() {
+        // Via the builder...
+        let via_with = Request::new("q").with("prepare-id", N::Long(10));
+        assert!(!has_prepare_id(&via_with));
+        // ...and via direct field mutation (fields are exposed).
+        let mut direct = Request::new("q");
+        direct
+            .fields
+            .push((Keyword::from("prepare-id"), N::Long(10)));
+        assert!(!has_prepare_id(&direct));
+        // The sanctioned path is unaffected: prepared_id is carried
+        // separately and emitted by the exchange layer, not fields.
+        let sanctioned = Request::new("q").prepared(10);
+        assert_eq!(sanctioned.prepared_id, Some(10));
     }
 }

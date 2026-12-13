@@ -266,37 +266,47 @@
                 (p/add-batch
                   sink (db/-eav-scan-v-list db buffer index attrs-v))))))))))
 
+(defn expand-link
+  "Use a shared AVE cursor only for native reference keys in this read view."
+  [db rows index attr guard]
+  (let [store (:store db)]
+    (or (when (and guard
+                   (instance? Store store)
+                   (not (db/pending-tx-cache? db)))
+          (let [schema (db/-schema db)
+                target (schema attr)
+                check  (schema guard)]
+            (when (and (= :db.type/ref (:db/valueType target))
+                       (= :db.type/ref (:db/valueType check)))
+              (storage-scan/scan-postings
+                (.-lmdb ^Store store) rows index attr (:db/aid target)
+                :db.type/ref (:db/aid check)))))
+        (db/-val-eq-scan-e-list db rows index attr))))
+
 (defn link-execute-pipe
-  [db src sink index attr var fidx]
+  [db src sink {:keys [index attr var fidx posting-guard]}]
   (let [batch-size (long c/query-pipe-batch-size)]
     (if (zero? batch-size)
       (cond
         (int? var) (db/-val-eq-scan-e db src sink index attr var)
         fidx       (db/-val-eq-filter-e db src sink index attr fidx)
         :else      (db/-val-eq-scan-e db src sink index attr))
-      (let [buffer (p/batch-buffer)]
+      (let [buffer (p/batch-buffer)
+            flush! (fn []
+                     (p/add-batch
+                       sink
+                       (cond
+                         (int? var)
+                         (db/-val-eq-scan-e-list db buffer index attr var)
+                         fidx
+                         (db/-val-eq-filter-e-list db buffer index attr fidx)
+                         :else
+                         (expand-link db buffer index attr posting-guard))))]
         (loop []
           (if-let [tuple (p/produce src)]
             (do (.add buffer tuple)
                 (when (>= (.size buffer) batch-size)
-                  (p/add-batch
-                    sink
-                    (cond
-                      (int? var)
-                      (db/-val-eq-scan-e-list db buffer index attr var)
-                      fidx
-                      (db/-val-eq-filter-e-list db buffer index attr fidx)
-                      :else
-                      (db/-val-eq-scan-e-list db buffer index attr)))
+                  (flush!)
                   (.clear buffer))
                 (recur))
-            (when (pos? (.size buffer))
-              (p/add-batch
-                sink
-                (cond
-                  (int? var)
-                  (db/-val-eq-scan-e-list db buffer index attr var)
-                  fidx
-                  (db/-val-eq-filter-e-list db buffer index attr fidx)
-                  :else
-                  (db/-val-eq-scan-e-list db buffer index attr))))))))))
+            (when (pos? (.size buffer)) (flush!))))))))

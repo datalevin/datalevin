@@ -210,6 +210,67 @@
         (is (= 4 (count (run ordered))))
         (is (= (run trace) (run ordered)))))))
 
+(deftest probe-a-shared-key-before-expanding-postings
+  (with-open [conn (d/create-conn nil {:left   {:db/valueType :db.type/ref}
+                                      :right  {:db/valueType :db.type/ref}
+                                      :target {:db/valueType :db.type/ref}}
+                                 {:background-sampling? false})]
+    (d/transact! conn
+      (concat (for [i (range 32)]
+                {:db/id (+ 100 i) :left (inc (mod i 4))
+                 :target (if (< i 16) 10 20)})
+              [{:db/id 201 :right 1 :target 10}
+               {:db/id 202 :right 1 :target 30}
+               {:db/id 203 :right 5}]))
+    (let [rows    (mapv #(object-array [%]) (take 160 (cycle [1 2 3 4 5])))
+          root    (p/map->InitStep {:cols '[?p] :out '[?p] :result rows})
+          left    (p/map->LinkStep '{:type :_ref :attr :left :var ?l
+                                     :in [?p] :out [?p ?l] :cols [?p ?l]
+                                     :index 0})
+          right   (p/map->LinkStep '{:type :_ref :attr :right :var ?r
+                                     :in [?p ?l] :out [?p ?l ?r]
+                                     :cols [?p ?l ?r] :index 0})
+          trace   [(p/->Plan [root] 1 2000 0)
+                   (p/->Plan [left] 50000 16000 0)
+                   (p/->Plan [right] 100000 32000 0)]
+          ordered (filters/order-filters @conn trace)
+          guarded (get-in ordered [1 :steps 0])
+          run     (fn [stages]
+                    (frequencies
+                      (map vec (:tuples (p/execute-steps
+                                         nil @conn (mapcat :steps stages))))))]
+      (is (= :right (:posting-guard guarded)))
+      (is (= 1024 (count (p/step-execute left @conn rows))))
+      (is (= 256 (count (p/step-execute guarded @conn rows))))
+      (is (= (run trace) (run ordered)))
+      (is (= 512 (reduce + (vals (run ordered)))))
+      ;; Both arms of the diamond must still reach the same target.
+      (let [project (p/map->MergeScanStep
+                      '{:index 1 :cols [?p ?l ?t] :vars [?t]
+                        :attrs-v [[:target {:skip? false}]]})
+            expand  (assoc right :cols '[?p ?l ?t ?r])
+            check   (p/map->MergeScanStep
+                      '{:index 3 :cols [?p ?l ?t ?r]
+                        :attrs-v [[:target {:skip? true :fidx 2}]]})
+            diamond (-> trace
+                        (assoc-in [1 :steps] [left project])
+                        (assoc-in [2 :steps] [expand check]))
+            delayed (filters/order-filters @conn diamond)]
+        (is (= :right (get-in delayed [1 :steps 0 :posting-guard])))
+        (is (= (run diamond) (run delayed)))
+        (is (= 128 (reduce + (vals (run delayed))))))
+      ;; A dependent link cannot reject a parent before its child is known.
+      (doseq [other [(assoc-in trace [2 :steps 0 :index] 1)
+                     (assoc-in trace [2 :steps 0 :fidx] 1)
+                     (assoc-in trace [1 :size] 2000)]]
+        (is (= other (filters/order-filters @conn other))))
+      ;; A reused plan must read current postings, including former misses.
+      (d/transact! conn [{:db/id 204 :right 2} {:db/id 205 :right 3}
+                         {:db/id 206 :right 4}])
+      (is (= 1024 (count (p/step-execute guarded @conn rows))))
+      (is (= (run trace) (run ordered)))
+      (is (= trace (filters/order-filters @conn trace))))))
+
 (deftest correlated-intervals-preserve-branch-conditions
   (let [form  '(or (and (= ?tag "a")
                         (>= ?x 1)

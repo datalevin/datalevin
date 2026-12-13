@@ -8,17 +8,19 @@
 ;; You must not remove this notice, or any other, from this software.
 ;;
 (ns ^:no-doc datalevin.query.optimizer.reference-filters
-  "Place scalar reference filters using a bounded sample of their input."
+  "Place reference filters using a bounded sample of their input."
   (:require
    [clojure.set :as set]
    [datalevin.constants :as c]
    [datalevin.db :as db]
+   [datalevin.interface :as i]
    [datalevin.query.optimizer.estimates :refer [estimate-round]]
    [datalevin.query.optimizer.posting-sample :as posting]
    [datalevin.query.optimizer.plan-cost :refer [estimate-scan-v-cost]]
    [datalevin.query.plan :as p]
    [datalevin.util :as u])
   (:import
+   [datalevin.storage Store]
    [java.util List]
    [org.eclipse.collections.impl.list.mutable FastList]))
 
@@ -242,6 +244,78 @@
                   (when (< ratio 1.0)
                     (relocate trace index pos check ratio payload)))))))))))
 
+(defn- reverse-link?
+  [schema step]
+  (and step
+       (= :link (p/step-type step))
+       (#{:_ref :val-eq} (:type step))
+       (symbol? (:var step))
+       (nil? (:fidx step))
+       (let [props (schema (:attr step))]
+         (and (= :db.type/ref (:db/valueType props))
+              (not (:db/noindex props))))))
+
+(defn- profitable-probe?
+  "Sample only keys already available in the root result. Replaying earlier
+  joins can cost more than the saved expansion. Require broad rejection and
+  at least two avoided postings per extra seek."
+  [store root expansion probe]
+  (let [^List rows (or (:sample root) (:result root))
+        index      (:index expansion)]
+    (when (and (instance? List rows)
+               (integer? index)
+               (< index (count (:cols root)))
+               (>= (.size rows) 32))
+      (let [n (.size rows)
+            k (min n 128)]
+        (loop [i      0
+               misses 0
+               saved  0]
+          (cond
+            (and (>= (* 4 misses) k)
+                 (>= saved (* 2 k))) true
+            (or (= i k) (< (* 4 (+ misses (- k i))) k)) false
+            :else
+            (let [^objects row (.get rows (quot (* i n) k))
+                  key          (aget row index)]
+              (when (instance? Long key)
+                (if (zero? (long (i/av-size store (:attr probe) key)))
+                  (let [degree (long (i/av-size store (:attr expansion) key))]
+                    (recur (inc i) (if (pos? degree) (inc misses) misses)
+                           (+ saved degree)))
+                  (recur (inc i) misses saved))))))))))
+
+(defn- delay-expansion
+  "Split a later independent reverse join into an early existence probe
+  and its original expansion. Only cross pure, scalar target checks."
+  [db schema trace index]
+  (let [previous        (nth trace (dec index))
+        stage           (nth trace index)
+        [link & checks] (:steps stage)
+        probe           (first (:steps (nth trace (inc index))))
+        size            (long (or (:size previous) 0))]
+    (when (and (>= size (long c/init-exec-size-threshold))
+               (>= (quot (long (or (:size stage) 0)) 2) size)
+               (reverse-link? schema link)
+               (reverse-link? schema probe)
+               (= (:index link) (:index probe))
+               (not= (:attr link) (:attr probe))
+               (every? #(and (nil? (:result %))
+                             (safe-merge? schema % true))
+                       checks)
+               (profitable-probe? (:store db) (peek (:steps (first trace)))
+                                  link probe))
+      (assoc-in trace [index :steps 0 :posting-guard] (:attr probe)))))
+
+(defn- delay-expansions
+  [db schema trace]
+  (if (and (instance? Store (:store db))
+           (not (db/pending-tx-cache? db)))
+    (reduce (fn [stages index]
+              (or (delay-expansion db schema stages index) stages))
+            trace (range 1 (dec (count trace))))
+    trace))
+
 (defn order-filters
   "Place scalar checks before expansions when sampled savings justify the
   lookups. A projected payload can stay at its original tuple positions."
@@ -251,4 +325,4 @@
            index 1]
       (if (< index (count trace))
         (recur (or (place-filter db schema trace index) trace) (inc index))
-        trace))))
+        (delay-expansions db schema trace)))))
