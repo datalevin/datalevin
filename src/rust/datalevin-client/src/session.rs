@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 /// waiter count, closed flag, session generation/client-id), so
 /// checkout/release/renewal observe a single consistent snapshot
 /// and wakeups cannot be lost between separate locks. The condvar
-/// guards on this same mutex. `renewal_lock` is a separate
+/// guards on this same mutex. Renewal coordination is separate
 /// coordination lock serializing the single-flight re-authentication
 /// (it guards no state). Network I/O never runs while the state
 /// lock is held: slots are reserved under the lock, opened outside
@@ -45,7 +45,15 @@ pub struct Pool {
     max_size: usize,
     state: Mutex<PoolState>,
     condvar: Condvar,
-    renewal_lock: Mutex<()>,
+    renewal: Mutex<RenewalState>,
+    renewal_condvar: Condvar,
+}
+
+/// Single-flight renewal coordination (guards no pool state; the
+/// generation itself lives in `PoolState` under the state mutex).
+#[derive(Default)]
+struct RenewalState {
+    in_progress: bool,
 }
 
 impl Pool {
@@ -72,7 +80,8 @@ impl Pool {
                 generation: 0,
             }),
             condvar: Condvar::new(),
-            renewal_lock: Mutex::new(()),
+            renewal: Mutex::new(RenewalState::default()),
+            renewal_condvar: Condvar::new(),
         }
     }
 
@@ -109,56 +118,89 @@ impl Pool {
     /// session. Borrowed old-generation connections are discarded
     /// on release. Returns the current generation.
     pub fn renew_session(&self, observed_generation: u64, deadline: Instant) -> Result<u64> {
-        {
-            let s = self.lock_state();
-            if s.generation != observed_generation {
-                return Ok(s.generation);
-            }
-            if s.closed {
-                return Err(Error::new(ErrorKind::Closed, "This client is closed"));
-            }
-        }
-        let _guard = self
-            .renewal_lock
+        // Become the renewal owner, or wait for the in-flight
+        // renewal — always bounded by this caller's deadline (the
+        // previous plain-mutex handoff could block a short-deadline
+        // caller for the owner's whole authentication, then return
+        // success after its deadline).
+        let mut renewal = self
+            .renewal
             .lock()
             .map_err(|_| Error::transport("renewal lock poisoned"))?;
+        loop {
+            {
+                let s = self.lock_state();
+                if s.generation != observed_generation {
+                    let generation = s.generation;
+                    drop(s);
+                    drop(renewal);
+                    return checked_generation(generation, deadline);
+                }
+                if s.closed {
+                    return Err(Error::new(ErrorKind::Closed, "This client is closed"));
+                }
+            }
+            if !renewal.in_progress {
+                if Instant::now() >= deadline {
+                    return Err(renewal_timeout());
+                }
+                renewal.in_progress = true;
+                break;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(renewal_timeout());
+            }
+            let (guard, _) = self
+                .renewal_condvar
+                .wait_timeout(renewal, remaining)
+                .map_err(|_| Error::transport("renewal lock poisoned"))?;
+            renewal = guard;
+        }
+        drop(renewal);
+
+        // Owner: re-authenticate and publish. Any failure clears
+        // in-progress and wakes waiters, one of which may retry as
+        // the next owner within its own deadline.
+        let result = (|| {
+            if Instant::now() >= deadline {
+                return Err(renewal_timeout());
+            }
+            let new_id = Connection::authenticate(
+                &self.addr,
+                self.username.as_deref(),
+                self.password.as_deref(),
+                deadline,
+            )?;
+            let (generation, drained) = {
+                let mut s = self.lock_state();
+                s.client_id = Some(new_id);
+                s.generation += 1;
+                let generation = s.generation;
+                let drained: Vec<Arc<Connection>> = s.idle.drain(..).collect();
+                s.live = s.live.saturating_sub(drained.len());
+                // Publish before closing sockets so waiters observe the
+                // new generation under the same lock acquisition.
+                self.condvar.notify_all();
+                (generation, drained)
+            };
+            for conn in &drained {
+                conn.close();
+            }
+            Ok(generation)
+        })();
         {
-            let s = self.lock_state();
-            if s.generation != observed_generation {
-                return Ok(s.generation);
-            }
-            if s.closed {
-                return Err(Error::new(ErrorKind::Closed, "This client is closed"));
-            }
+            let mut renewal = self
+                .renewal
+                .lock()
+                .map_err(|_| Error::transport("renewal lock poisoned"))?;
+            renewal.in_progress = false;
         }
-        if Instant::now() >= deadline {
-            return Err(Error::new(
-                ErrorKind::Timeout { phase: "renewal" },
-                "Timeout in renewing session",
-            ));
+        self.renewal_condvar.notify_all();
+        match result {
+            Ok(generation) => checked_generation(generation, deadline),
+            Err(e) => Err(e),
         }
-        let new_id = Connection::authenticate(
-            &self.addr,
-            self.username.as_deref(),
-            self.password.as_deref(),
-            deadline,
-        )?;
-        let (generation, drained) = {
-            let mut s = self.lock_state();
-            s.client_id = Some(new_id);
-            s.generation += 1;
-            let generation = s.generation;
-            let drained: Vec<Arc<Connection>> = s.idle.drain(..).collect();
-            s.live = s.live.saturating_sub(drained.len());
-            // Publish before closing sockets so waiters observe the
-            // new generation under the same lock acquisition.
-            self.condvar.notify_all();
-            (generation, drained)
-        };
-        for conn in &drained {
-            conn.close();
-        }
-        Ok(generation)
     }
 
     fn open_one(&self, deadline: Instant) -> Result<Arc<Connection>> {
@@ -284,6 +326,11 @@ impl Pool {
         self.condvar.notify_one();
     }
 
+    /// Close the pool, first notifying the server to drop this
+    /// session (`:disconnect`, as the JVM client's
+    /// `notify-disconnect!`): closing sockets alone leaves the
+    /// server session alive until its idle timeout (48h by
+    /// default). Best-effort and time-bounded; closing never fails.
     pub fn close(&self) {
         let drained: Vec<Arc<Connection>> = {
             let mut st = self.lock_state();
@@ -296,7 +343,25 @@ impl Pool {
             drained
         };
         self.condvar.notify_all();
-        for conn in drained {
+        self.notify_disconnect(&drained);
+        for conn in &drained {
+            conn.close();
+        }
+    }
+
+    fn notify_disconnect(&self, drained: &[Arc<Connection>]) {
+        let deadline = Instant::now() + DISCONNECT_NOTIFY_GRACE;
+        if let Some(conn) = drained.first() {
+            let _ = conn.notify_disconnect(deadline);
+            return;
+        }
+        // No idle pooled connection (e.g. the pool never opened one,
+        // but initial authentication still created a session):
+        // register a temporary connection under the pool session
+        // just to carry the notification.
+        let (client_id, _) = self.session_snapshot();
+        if let Ok(conn) = Connection::open(&self.addr, self.opts, client_id, deadline) {
+            let _ = conn.notify_disconnect(deadline);
             conn.close();
         }
     }
@@ -553,15 +618,14 @@ impl Pool {
                     return Ok(response);
                 }
                 Err(e) if !is_transport_failure(&e) => {
-                    // Decode/protocol failures: the frame was consumed
-                    // (the stream stays aligned), except oversized
-                    // frames whose payload was never read — discard
-                    // those connections. Never replay these. A write
-                    // without a definitive response is outcome-unknown
-                    // (the JVM budget wraps the failure the same way).
-                    if matches!(e.kind, ErrorKind::MessageTooLarge { .. }) {
-                        conn.close();
-                    }
+                    // Decode/protocol failures: never replay these. A
+                    // write without a definitive response is
+                    // outcome-unknown (the JVM budget wraps the
+                    // failure the same way). Stream alignment was
+                    // already handled in the connection layer: reads
+                    // that left unread bytes poison the connection,
+                    // and release() discards poisoned connections
+                    // instead of pooling them.
                     self.release(conn);
                     if is_read_only_type(&req.ty) {
                         if let Some(u) = &uncertain {
@@ -605,6 +669,35 @@ impl Pool {
                 }
             }
         }
+    }
+}
+
+const DISCONNECT_NOTIFY_GRACE: Duration = Duration::from_secs(2);
+
+impl Drop for Pool {
+    fn drop(&mut self) {
+        // Dropping the last pool reference without an explicit
+        // close still removes the server session (best-effort,
+        // bounded by DISCONNECT_NOTIFY_GRACE). Already-closed
+        // pools return immediately.
+        self.close();
+    }
+}
+
+fn renewal_timeout() -> Error {
+    Error::new(
+        ErrorKind::Timeout { phase: "renewal" },
+        "Timeout in renewing session",
+    )
+}
+
+/// A renewed generation is only a success if the caller's deadline
+/// has not already passed — waiters must recheck before returning.
+fn checked_generation(generation: u64, deadline: Instant) -> Result<u64> {
+    if Instant::now() >= deadline {
+        Err(renewal_timeout())
+    } else {
+        Ok(generation)
     }
 }
 

@@ -208,56 +208,109 @@ fn client_io_error(e: std::io::Error) -> Error {
 
 /// Read one frame. Returns `None` on clean EOF at a frame boundary.
 pub fn read_frame<R: Read>(reader: &mut R, opts: &WireOpts) -> Result<Option<Frame>> {
+    read_frame_inner(reader, opts).0
+}
+
+/// Like [`read_frame`], plus whether the stream is still aligned to
+/// a frame boundary afterwards. Rejected frames whose bounded
+/// payload was drained (unsupported format, unnegotiated zstd) stay
+/// aligned; oversized/corrupt lengths and mid-frame I/O failures do
+/// not — callers must discard such connections instead of pooling
+/// them, or the unread payload bytes are parsed as the next header.
+pub fn read_frame_aligned<R: Read>(
+    reader: &mut R,
+    opts: &WireOpts,
+) -> (Result<Option<Frame>>, bool) {
+    read_frame_inner(reader, opts)
+}
+
+fn drain_payload<R: Read>(reader: &mut R, payload_len: usize) -> bool {
+    // Bounded by the already-validated size check (payload <= max).
+    let mut limited = reader.take(payload_len as u64);
+    std::io::copy(&mut limited, &mut std::io::sink())
+        .map(|n| n as usize == payload_len)
+        .unwrap_or(false)
+}
+
+fn read_frame_inner<R: Read>(reader: &mut R, opts: &WireOpts) -> (Result<Option<Frame>>, bool) {
     let mut prefix = [0u8; HEADER_SIZE];
     match reader.read(&mut prefix[..1]) {
-        Ok(0) => return Ok(None),
+        Ok(0) => return (Ok(None), true),
         Ok(_) => {}
-        Err(e) => return Err(client_io_error(e)),
+        Err(e) => return (Err(client_io_error(e)), false),
     }
-    reader
-        .read_exact(&mut prefix[1..])
-        .map_err(client_io_error)?;
+    if let Err(e) = reader.read_exact(&mut prefix[1..]).map_err(client_io_error) {
+        return (Err(e), false);
+    }
     let fmt = prefix[0];
     let format = fmt & FORMAT_MASK;
     let total = u32::from_be_bytes(prefix[1..].try_into().unwrap()) as usize;
-    check_frame_size(total, opts)?;
-    if fmt & FLAG_ZSTD != 0 && !opts.compression {
-        return Err(Error::new(
-            ErrorKind::UnsupportedFeature {
-                feature: "zstd wire compression (not negotiated)".into(),
-            },
-            "Received compressed wire message without negotiated support",
-        ));
-    }
-    if format != FORMAT_NIPPY {
-        return Err(match format {
-            FORMAT_TRANSIT => Error::new(
-                ErrorKind::UnsupportedFeature {
-                    feature: "transit wire payload".into(),
-                },
-                "transit payloads are not implemented",
-            ),
-            other => Error::new(
-                ErrorKind::Protocol(format!("unknown wire format {other}")),
-                "Unknown wire message format",
-            ),
-        });
+    if let Err(e) = check_frame_size(total, opts) {
+        // Length untrusted or payload over the limit: never drain
+        // an unbounded claim; alignment is lost.
+        return (Err(e), false);
     }
     let payload_len = total - HEADER_SIZE;
+    if fmt & FLAG_ZSTD != 0 && !opts.compression {
+        let aligned = drain_payload(reader, payload_len);
+        return (
+            Err(Error::new(
+                ErrorKind::UnsupportedFeature {
+                    feature: "zstd wire compression (not negotiated)".into(),
+                },
+                "Received compressed wire message without negotiated support",
+            )),
+            aligned,
+        );
+    }
+    if format != FORMAT_NIPPY {
+        let aligned = drain_payload(reader, payload_len);
+        return (
+            Err(match format {
+                FORMAT_TRANSIT => Error::new(
+                    ErrorKind::UnsupportedFeature {
+                        feature: "transit wire payload".into(),
+                    },
+                    "transit payloads are not implemented",
+                ),
+                other => Error::new(
+                    ErrorKind::Protocol(format!("unknown wire format {other}")),
+                    "Unknown wire message format",
+                ),
+            }),
+            aligned,
+        );
+    }
     let mut bytes = vec![0u8; payload_len];
-    reader.read_exact(&mut bytes).map_err(client_io_error)?;
-    let raw = if fmt & FLAG_ZSTD != 0 {
-        decompress_zstd(&bytes, opts)?
+    if let Err(e) = reader.read_exact(&mut bytes).map_err(client_io_error) {
+        return (Err(e), false);
+    }
+    // Payload fully consumed: decode failures keep alignment.
+    let raw = match if fmt & FLAG_ZSTD != 0 {
+        decompress_zstd(&bytes, opts)
     } else {
-        bytes
+        Ok(bytes)
+    } {
+        Ok(raw) => raw,
+        Err(e) => return (Err(e), true),
     };
     let limits = Limits {
         max_bytes: opts.max_message_size,
         ..Limits::default()
     };
-    let value = nippy::fast_thaw_with_limits(&raw, limits)
-        .map_err(|e| Error::new(ErrorKind::Protocol(e.to_string()), e.to_string()))?;
-    Ok(Some(Frame { value }))
+    let value = match nippy::fast_thaw_with_limits(&raw, limits) {
+        Ok(v) => v,
+        Err(e) => {
+            return (
+                Err(Error::new(
+                    ErrorKind::Protocol(e.to_string()),
+                    e.to_string(),
+                )),
+                true,
+            );
+        }
+    };
+    (Ok(Some(Frame { value })), true)
 }
 
 /// Wire zstd payloads are `4-byte BE uncompressed length ++ zstd
@@ -454,5 +507,57 @@ mod tests {
         };
         let (negotiated, _) = negotiate(&peer, local);
         assert!(!negotiated.compression);
+    }
+}
+
+#[cfg(test)]
+mod alignment_tests {
+    use super::*;
+    use std::io::Cursor;
+
+    fn transit_frame(payload: &[u8]) -> Vec<u8> {
+        let mut buf = vec![FORMAT_TRANSIT];
+        buf.extend_from_slice(&((HEADER_SIZE + payload.len()) as u32).to_be_bytes());
+        buf.extend_from_slice(payload);
+        buf
+    }
+
+    #[test]
+    fn rejected_transit_payload_is_drained_and_next_frame_is_intact() {
+        let opts = WireOpts::default();
+        let mut buf = transit_frame(b"junk-payload");
+        write_frame(&mut buf, &NippyValue::Long(42), &opts).unwrap();
+        let mut cursor = Cursor::new(buf);
+        let (result, aligned) = read_frame_aligned(&mut cursor, &opts);
+        assert!(aligned, "bounded rejected payload must be drained");
+        match result {
+            Err(Error {
+                kind: ErrorKind::UnsupportedFeature { feature },
+                ..
+            }) => assert!(feature.contains("transit"), "{feature}"),
+            other => panic!("expected transit refusal, got {other:?}"),
+        }
+        let next = read_frame(&mut cursor, &opts).unwrap().expect("next frame");
+        assert_eq!(next.value, NippyValue::Long(42));
+    }
+
+    #[test]
+    fn oversized_frame_reports_misaligned_without_draining() {
+        let opts = WireOpts {
+            max_message_size: 16,
+            ..WireOpts::default()
+        };
+        let mut buf = vec![FORMAT_NIPPY];
+        buf.extend_from_slice(&1005u32.to_be_bytes());
+        buf.extend_from_slice(&vec![0u8; 1000]);
+        let (result, aligned) = read_frame_aligned(&mut Cursor::new(buf), &opts);
+        assert!(!aligned, "oversized payload must not be drained");
+        assert!(matches!(
+            result,
+            Err(Error {
+                kind: ErrorKind::MessageTooLarge { .. },
+                ..
+            })
+        ));
     }
 }

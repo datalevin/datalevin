@@ -513,3 +513,166 @@ fn fragmented_response_cannot_exceed_request_deadline() {
     );
     conn.close();
 }
+
+fn value_contains_uuid(v: &datalevin_codec::value::Value, id: &[u8; 16]) -> bool {
+    use datalevin_codec::value::Value as V;
+    match v {
+        V::Uuid(b) => b == id,
+        V::Vector(items) | V::List(items) | V::Set(items) => {
+            items.iter().any(|i| value_contains_uuid(i, id))
+        }
+        V::Map(entries) => entries
+            .iter()
+            .any(|(k, val)| value_contains_uuid(k, id) || value_contains_uuid(val, id)),
+        V::Datom(d) => value_contains_uuid(&d.value, id),
+        _ => false,
+    }
+}
+
+fn session_present(admin: &datalevin_client::Client, id: &[u8; 16]) -> bool {
+    let shown = admin
+        .call(&Request::new("show-clients"))
+        .expect("show-clients");
+    value_contains_uuid(&shown, id)
+}
+
+#[test]
+#[ignore = "live JVM server required: DATALEVIN_TEST_SERVER"]
+fn explicit_close_removes_server_session() {
+    let addr = server_addr();
+    let admin = datalevin_client::Client::connect(client_config(&addr)).expect("admin connect");
+
+    // Victim 1: pooled connection opened (idle at close time).
+    let victim = datalevin_client::Client::connect(client_config(&addr)).expect("victim connect");
+    let victim_id = match victim.client_id() {
+        Some(N::Uuid(b)) => b,
+        other => panic!("expected uuid client id, got {other:?}"),
+    };
+    victim
+        .call(&Request::new("list-databases"))
+        .expect("warm pool");
+    assert!(
+        session_present(&admin, &victim_id),
+        "session present before close"
+    );
+
+    victim.close();
+    drop(victim);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline && session_present(&admin, &victim_id) {
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert!(
+        !session_present(&admin, &victim_id),
+        "session must be removed after close() + drop"
+    );
+
+    // Victim 2: pool never opened a connection (session exists from
+    // initial authentication alone); close must still remove it via
+    // a temporary registered connection.
+    let victim2 = datalevin_client::Client::connect(client_config(&addr)).expect("victim2 connect");
+    let victim2_id = match victim2.client_id() {
+        Some(N::Uuid(b)) => b,
+        other => panic!("expected uuid client id, got {other:?}"),
+    };
+    assert!(
+        session_present(&admin, &victim2_id),
+        "session2 present before close"
+    );
+    victim2.close();
+    drop(victim2);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline && session_present(&admin, &victim2_id) {
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert!(
+        !session_present(&admin, &victim2_id),
+        "never-pooled session must be removed after close() + drop"
+    );
+
+    admin.close();
+}
+
+#[test]
+#[ignore = "live JVM server required: DATALEVIN_TEST_SERVER"]
+fn concurrent_renewal_waiter_respects_its_deadline() {
+    use std::sync::Arc;
+
+    let addr = server_addr();
+    let victim =
+        Arc::new(datalevin_client::Client::connect(client_config(&addr)).expect("victim connect"));
+    let victim_id = match victim.client_id() {
+        Some(N::Uuid(b)) => b,
+        other => panic!("expected uuid client id, got {other:?}"),
+    };
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let db = format!("renewal-deadline-{unique}");
+    let open = Request::new("open")
+        .with("db-name", txt(&db))
+        .with("opts", N::Map(vec![(kw("db-name"), txt(&db))]))
+        .with("return-db-info?", N::Bool(true));
+    victim.call(&open).expect("open");
+
+    // Invalidate the victim session server-side.
+    let admin = datalevin_client::Client::connect(client_config(&addr)).expect("admin connect");
+    admin
+        .call(&Request::new("disconnect-client").with("args", N::Vector(vec![N::Uuid(victim_id)])))
+        .expect("disconnect-client");
+    admin.close();
+
+    fn info_req(db: &str) -> Request {
+        Request::new("db-info").with("args", N::Vector(vec![txt(db)]))
+    }
+
+    // Thread A triggers renewal (re-authentication takes a while).
+    let victim_a = victim.clone();
+    let db_a = db.clone();
+    let handle_a = std::thread::spawn(move || {
+        victim_a
+            .pool()
+            .request(&info_req(&db_a), Instant::now() + Duration::from_secs(30))
+    });
+    std::thread::sleep(Duration::from_millis(150));
+
+    // Thread B, with a 30 ms deadline, must fail fast with a renewal
+    // timeout instead of blocking until A's authentication finishes
+    // and then returning success after its deadline.
+    let victim_b = victim.clone();
+    let started = Instant::now();
+    let result_b = victim_b
+        .pool()
+        .request(&info_req(&db), Instant::now() + Duration::from_millis(30));
+    let elapsed_b = started.elapsed();
+    match result_b {
+        Err(e) => {
+            assert!(
+                matches!(
+                    e.kind,
+                    datalevin_client::ErrorKind::Timeout { phase: "renewal" }
+                ),
+                "{e:?}"
+            );
+        }
+        Ok(other) => panic!("short-deadline waiter must time out, got {other:?}"),
+    }
+    assert!(
+        elapsed_b < Duration::from_millis(400),
+        "waiter blocked unboundedly: {elapsed_b:?}"
+    );
+
+    // The owner completes renewal and its request succeeds.
+    let result_a = handle_a.join().expect("thread A");
+    assert!(
+        matches!(
+            result_a,
+            Ok(datalevin_client::message::Response::Complete(_))
+        ),
+        "{result_a:?}"
+    );
+    assert_ne!(victim.client_id(), Some(N::Uuid(victim_id)));
+
+    victim.close();
+}

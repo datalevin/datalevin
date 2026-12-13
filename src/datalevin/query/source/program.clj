@@ -114,8 +114,8 @@
     (control/check-active! ctl)
     (when (or (> rows Integer/MAX_VALUE)
               (not (value/at-most? attempted maximum)))
-      (fail! :query-source/limit :reserve
-             {:category :retained-bytes :maximum maximum :attempted attempted}))
+      (do (when (System/getenv "DTLV_TRACE_LIMIT") (.printStackTrace (Exception. (str "PLIMIT rows " rows " bytes " bytes)))) (fail! :query-source/limit :reserve
+             {:category :retained-bytes :maximum maximum :attempted attempted})))
     (control/reserve! ctl {:retained-bytes bytes})))
 
 (defn- retain! [runtime token] (rt/own! runtime #(control/release! token)))

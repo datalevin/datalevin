@@ -229,7 +229,7 @@
         (doseq [[category attempted] usage]
           (when-not (value/at-most?
                       attempted (long (get (.-limits control) category)))
-            (fail! :query-source/limit :reserve
+            (do (when (System/getenv "DTLV_TRACE_LIMIT") (.printStackTrace (Exception. (str "LIMIT " charges " usage " (:usage @state)))))) (fail! :query-source/limit :reserve
                    {:category  category
                     :maximum   (get (.-limits control) category)
                     :attempted attempted})))

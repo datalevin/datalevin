@@ -446,6 +446,22 @@ impl Connection {
         )
     }
 
+    /// Best-effort fire-and-forget `:disconnect` notification (the
+    /// JVM client's `notify-disconnect!`): the server removes this
+    /// connection's whole session on receipt. No reply is read.
+    pub fn notify_disconnect(&self, deadline: Instant) -> Result<()> {
+        let stream = self
+            .stream
+            .lock()
+            .map_err(|_| Error::transport("connection mutex poisoned"))?;
+        let req = Request::new("disconnect");
+        frame::write_frame(
+            &mut DeadlineWriter::new(&stream, deadline, "disconnect"),
+            &req.to_nippy(),
+            &self.wire_opts,
+        )
+    }
+
     /// Raw stream access for the copy transfer path (R1b).
     pub fn with_stream<R>(&self, f: impl FnOnce(&mut TcpStream) -> R) -> R {
         let mut stream = self.stream.lock().expect("connection mutex");
@@ -579,9 +595,16 @@ fn next_value<R: std::io::Read>(
     reader: &mut R,
     opts: &WireOpts,
     before_read: &mut dyn FnMut() -> Result<()>,
+    poison: &mut dyn FnMut(),
 ) -> Result<Option<N>> {
     before_read()?;
-    Ok(frame::read_frame(reader, opts)?.map(|f| f.value))
+    let (result, aligned) = frame::read_frame_aligned(reader, opts);
+    if !aligned {
+        // Unread/misaligned bytes remain on the wire: this
+        // connection must be discarded, never pooled.
+        poison();
+    }
+    Ok(result?.map(|f| f.value))
 }
 
 fn type_name(value: &N) -> Option<String> {
@@ -705,7 +728,7 @@ fn drain_copy_out<R: std::io::Read>(
     before_read: &mut dyn FnMut() -> Result<()>,
 ) -> Result<Response> {
     loop {
-        let value = match next_value(reader, opts, before_read) {
+        let value = match next_value(reader, opts, before_read, poison) {
             Ok(Some(v)) => v,
             Ok(None) => {
                 poison();
@@ -764,7 +787,7 @@ fn assemble_copy_out<R: std::io::Read>(
     let mut meta = meta_entries(&header, true);
     let mut items: Vec<N> = Vec::new();
     loop {
-        let value = match next_value(reader, opts, before_read) {
+        let value = match next_value(reader, opts, before_read, poison) {
             Ok(Some(v)) => v,
             Ok(None) => {
                 poison();
@@ -823,7 +846,7 @@ fn read_response<R: std::io::Read>(
     poison: &mut dyn FnMut(),
     before_read: &mut dyn FnMut() -> Result<()>,
 ) -> Result<Response> {
-    let first = match next_value(reader, opts, before_read)? {
+    let first = match next_value(reader, opts, before_read, poison)? {
         Some(v) => v,
         None => {
             return Err(Error::new(
@@ -905,9 +928,14 @@ mod tests {
                 &mut before_read,
             )
         };
-        let exhausted = next_value(&mut cursor, &WireOpts::default(), &mut || Ok(()))
-            .unwrap()
-            .is_none();
+        let exhausted = next_value(
+            &mut cursor,
+            &WireOpts::default(),
+            &mut || Ok(()),
+            &mut || {},
+        )
+        .unwrap()
+        .is_none();
         (result, poisoned, exhausted)
     }
 
@@ -1079,5 +1107,61 @@ mod prepared_binding_tests {
         assert_eq!(handles.fingerprint(7), Some(222));
         handles.evict(7);
         assert_eq!(handles.fingerprint(7), None);
+    }
+}
+
+#[cfg(test)]
+mod alignment_tests {
+    use super::*;
+    use crate::frame::{FORMAT_TRANSIT, HEADER_SIZE};
+    use std::io::Cursor;
+
+    #[test]
+    fn transit_response_does_not_poison_but_oversized_does() {
+        // Transit first frame (bounded payload drained), then a good
+        // frame: error surfaces, connection stays usable.
+        let mut bytes = vec![FORMAT_TRANSIT];
+        bytes.extend_from_slice(&((HEADER_SIZE + 4) as u32).to_be_bytes());
+        bytes.extend_from_slice(b"junk");
+        frame::write_frame(&mut bytes, &N::Long(7), &WireOpts::default()).unwrap();
+        let mut cursor = Cursor::new(bytes);
+        let mut poisoned = false;
+        let result = {
+            let mut poison = || poisoned = true;
+            read_response(
+                &mut cursor,
+                &WireOpts::default(),
+                false,
+                &mut poison,
+                &mut || Ok(()),
+            )
+        };
+        assert!(result.is_err());
+        assert!(!poisoned, "drained transit payload keeps alignment");
+        let next = next_value(
+            &mut cursor,
+            &WireOpts::default(),
+            &mut || Ok(()),
+            &mut || {},
+        )
+        .unwrap();
+        assert_eq!(next, Some(N::Long(7)));
+
+        // Oversized frame: payload never consumed -> poison.
+        let opts = WireOpts {
+            max_message_size: 16,
+            ..WireOpts::default()
+        };
+        let mut bytes = vec![crate::frame::FORMAT_NIPPY];
+        bytes.extend_from_slice(&1005u32.to_be_bytes());
+        bytes.extend_from_slice(&vec![0u8; 1000]);
+        let mut cursor = Cursor::new(bytes);
+        let mut poisoned = false;
+        let result = {
+            let mut poison = || poisoned = true;
+            read_response(&mut cursor, &opts, false, &mut poison, &mut || Ok(()))
+        };
+        assert!(result.is_err());
+        assert!(poisoned, "misaligned stream must poison the connection");
     }
 }

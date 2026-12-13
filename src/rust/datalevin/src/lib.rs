@@ -301,6 +301,9 @@ impl Database {
 
     /// Entity read by id: pull with the `[*]` pattern. Returns the
     /// entity map value, or `Value::Nil` when the entity is absent.
+    /// (The server's wildcard pull answers `{:db/id <eid>}` for a
+    /// nonexistent entity — a map with only `:db/id` and no
+    /// attributes — which is normalized to `Value::Nil` here.)
     pub fn entity(&self, entity: i64) -> Result<Value> {
         #[cfg(feature = "client")]
         {
@@ -308,7 +311,16 @@ impl Database {
             let args =
                 NippyValue::Vector(vec![pattern, NippyValue::Long(entity), NippyValue::Null]);
             let req = client_request("pull", &self.name, Some(args));
-            self.conn.client()?.call(&req).map_err(Error::from)
+            let pulled = self.conn.client()?.call(&req).map_err(Error::from)?;
+            Ok(match &pulled {
+                Value::Map(entries)
+                    if entries.len() == 1
+                        && entries[0].0 == Value::Keyword(Keyword::from("db/id")) =>
+                {
+                    Value::Nil
+                }
+                _ => pulled,
+            })
         }
         #[cfg(not(feature = "client"))]
         {

@@ -66,6 +66,11 @@ fn remote_facade_end_to_end() {
     };
     assert!(alice, "entity: {entity:?}");
 
+    // Missing entity: wildcard pull answers {:db/id 999} server-side;
+    // entity() normalizes that absence to Value::Nil as documented.
+    let missing = db.entity(999).expect("missing entity");
+    assert_eq!(missing, Value::Nil, "{missing:?}");
+
     let datoms = db.e_datoms(1).expect("e-datoms");
     assert_eq!(datoms.len(), 1, "{datoms:?}");
     let av = db
