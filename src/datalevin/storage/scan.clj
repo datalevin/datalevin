@@ -1335,10 +1335,13 @@
         last-eid        (when cache-eids? (long-array 1))
         last-val        (when cache-eids? (object-array 1))
         cached?         (when cache-eids? (boolean-array 1))
-        ;; A scalar constant has the same answer for every occurrence of
-        ;; the entity in this snapshot, including a failed comparison.
-        constant-check? (and (= 1 (count attrs-v))
-                             (:constant-pred? (second (first attrs-v))))
+        ;; A constant or pure index range has the same outcome for every
+        ;; occurrence of this entity, including a missing value or rejection.
+        reuse-failure?  (when (= 1 (count attrs-v))
+                          (let [opts (second (first attrs-v))]
+                            (or (:constant-pred? opts)
+                                (:range-pred? opts)
+                                (:disjoint-range-pred? opts))))
         preds           (qpred/fork-predicates preds)
         dbi-name        c/eav]
     (scan/scan lmdb dbi-name
@@ -1367,7 +1370,7 @@
                                       lmdb iter dimensions tuple eid aids preds
                                       fidxs skips)]
                               (when (and cached?
-                                         (or constant-check?
+                                         (or reuse-failure?
                                              (identical? x :skip)
                                              (and (some? x)
                                                   (not (keyword? x)))))

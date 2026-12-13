@@ -5,6 +5,7 @@ import static datalevin.cpp.UnsafeAccess.UNSAFE;
 import org.bytedeco.javacpp.*;
 import datalevin.dtlvnative.DTLV;
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 
 /**
  * Wrap a MDB_cursor
@@ -245,6 +246,57 @@ public class Cursor {
         if (ptr == null) return;
         if (pool == null) close();
         else pool.release(this);
+    }
+
+    /**
+     * Count duplicates for packed, fixed-width keys on a read-only cursor.
+     * DLMDB visits each distinct hit once, in database order. Scatter back
+     * to input order, leaving zeroes for missing keys.
+     */
+    public long[] countBatch(ByteBuffer packed, int width) {
+        if (!packed.isDirect() || width <= 0
+            || packed.remaining() % width != 0) {
+            throw new IllegalArgumentException("Invalid packed keys");
+        }
+        int n = packed.remaining() / width;
+        long[] counts = new long[n];
+        if (n == 0) return counts;
+
+        try (BytePointer data = new BytePointer(packed.slice());
+             DTLV.MDB_val keys = new DTLV.MDB_val(n);
+             SizeTPointer copies = new SizeTPointer(1);
+             SizeTPointer degree = new SizeTPointer(1)) {
+            ByteBuffer vals =
+                keys.asByteBuffer().order(ByteOrder.nativeOrder());
+            long address = data.address();
+            for (int i = 0; i < n; i++, address += width) {
+                int offset = i * MDB_VAL_STRUCT_SIZE;
+                vals.putLong(offset + MDB_VAL_SIZE_OFFSET, width);
+                vals.putLong(offset + MDB_VAL_DATA_OFFSET, address);
+            }
+
+            DTLV.MDB_key_batch batch = new DTLV.MDB_key_batch();
+            // Borrowed from the batch. Only valid until destroy.
+            SizeTPointer indices = new SizeTPointer();
+            Util.checkRc(DTLV.mdb_key_batch_create(batch, ptr, keys, n));
+            try {
+                int rc;
+                while ((rc = DTLV.mdb_key_batch_next(
+                            batch, null, null, indices, copies))
+                       != DTLV.MDB_NOTFOUND) {
+                    Util.checkRc(rc);
+                    Util.checkRc(DTLV.mdb_cursor_count(ptr, degree));
+                    long count = degree.get();
+                    long size = copies.get();
+                    for (int j = 0; j < size; j++) {
+                        counts[(int) indices.get(j)] = count;
+                    }
+                }
+            } finally {
+                DTLV.mdb_key_batch_destroy(batch);
+            }
+        }
+        return counts;
     }
 
     /**

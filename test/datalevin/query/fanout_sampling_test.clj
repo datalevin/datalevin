@@ -9,9 +9,51 @@
    [datalevin.query.optimizer.plan-build.join :as join]
    [datalevin.query.optimizer.plan-cost :as cost]
    [datalevin.query.plan :as plan]
+   [datalevin.storage :as storage]
    [datalevin.util :as u])
   (:import
+   [datalevin.storage Store]
    [java.util ArrayList IdentityHashMap]))
+
+(deftest posting-counts-preserve-the-input-sample
+  (with-open [conn (d/create-conn nil {:x/key {:db/valueType :db.type/long}
+                                      :x/ref {:db/valueType :db.type/ref}}
+                                 {:background-sampling? false})]
+    (d/transact! conn [{:db/id 1 :x/key Long/MIN_VALUE}
+                       {:db/id 2 :x/key Long/MAX_VALUE :x/ref 1}
+                       {:db/id 3 :x/key -7 :x/ref 1}
+                       {:db/id 4 :x/key -7 :x/ref 2}])
+    (let [^Store store (:store @conn)
+          rows         (fn [vs] (mapv #(object-array [nil %]) vs))
+          sample       (fn [attr vs]
+                         (estimates/count-init-follows-summary-cached
+                           @conn (IdentityHashMap.) (rows vs) attr 1 nil))
+          ids          (vec (take 1000 (cycle [2 1 999 1 3])))
+          keys         (vec (take 1000 (cycle [Long/MAX_VALUE -7 0
+                                               Long/MIN_VALUE -7])))]
+      (is (= (take 1000 (cycle [2 1 0 1 2]))
+             (seq (storage/entity-widths (.-lmdb store) ids))))
+      (is (= {:n 1000 :hits 600 :sum 1000.0} (sample :x/ref ids)))
+      (is (= {:n 1000 :hits 800 :sum 1200.0} (sample :x/key keys)))
+      (is (= (sample :x/key keys) (sample :x/key (sort keys))))
+      (is (= (take 1000 (cycle [1 2 0 1 2]))
+             (seq (storage/long-key-batch-counts store :x/key (rows keys) 1))))
+      (is (nil? (storage/long-key-batch-counts
+                  store :x/key (rows (assoc keys 999 nil)) 1)))
+      (is (= (sample :x/key keys) (sample :x/key (assoc keys 999 (int -7)))))
+      (let [input (ArrayList. (rows keys))]
+        (.add input :datalevin/end-scan)
+        (is (= 1200 (estimates/count-init-follows @conn input :x/key 1))))
+      (testing "write transactions see uncommitted rows"
+        (d/with-transaction [tx conn]
+          (d/transact! tx [{:db/id 5 :x/key -7 :x/ref 1}])
+          (let [^Store pending (:store @tx)]
+            (is (= 1600 (estimates/count-init-follows @tx (rows keys)
+                                                       :x/key 1)))
+            (is (= (repeat 256 2)
+                   (seq (storage/entity-widths (.-lmdb pending)
+                                               (vec (repeat 256 5)))))))
+          (d/abort-transact tx))))))
 
 (deftest bounded-one-hop-sampling
   (with-open [conn (d/create-conn nil {:x/key {:db/valueType :db.type/long}

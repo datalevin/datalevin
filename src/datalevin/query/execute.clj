@@ -534,18 +534,30 @@
             execute-materialized-plan))
 
     (or (::plan-grouped-reference/plan context) (::factored/plan context))
-    (let [count-plan (::factored/plan context)
-          plan       (or count-plan (::plan-grouped-reference/plan context))]
-      (or (if count-plan
-            (factored/execute context plan)
-            (plan-grouped-reference/execute context plan))
-          ;; A schema change invalidates the proof. Rebuild the native plan.
-          (binding [grouped-reference/*enabled?* false
-                    factored/*enabled?*          false]
-            (execute-plan
-              (assoc (prepare-context (:parsed-q context) [(:database plan)]
-                                      [] false)
-                     :run? true)))))
+    (let [pair-plan (::factored/plan context)
+          plan      (or pair-plan (::plan-grouped-reference/plan context))
+          result    (if pair-plan
+                      (factored/execute context plan)
+                      (plan-grouped-reference/execute context plan))]
+      (cond
+        (:fallback result)
+        (-> context
+            (dissoc ::factored/plan :fused-aggregation-plan)
+            (assoc :fused-aggregation-fallback (:fallback result))
+            live-projection/plan
+            aggregate-plan/plan-local-minima
+            execute-materialized-plan)
+
+        result result
+
+        ;; A schema change invalidates the proof. Rebuild the native plan.
+        :else
+        (binding [grouped-reference/*enabled?* false
+                  factored/*enabled?*          false]
+          (execute-plan
+            (assoc (prepare-context (:parsed-q context) [(:database plan)]
+                                    [] false)
+                   :run? true)))))
 
     (::fused/plan context)
     (let [plan (::fused/plan context)

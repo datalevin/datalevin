@@ -130,14 +130,16 @@ impl Pool {
         loop {
             {
                 let s = self.lock_state();
+                // Closed wins over a changed generation: success
+                // must never be reported for a closed pool.
+                if s.closed {
+                    return Err(Error::new(ErrorKind::Closed, "This client is closed"));
+                }
                 if s.generation != observed_generation {
                     let generation = s.generation;
                     drop(s);
                     drop(renewal);
-                    return checked_generation(generation, deadline);
-                }
-                if s.closed {
-                    return Err(Error::new(ErrorKind::Closed, "This client is closed"));
+                    return self.checked_generation(generation, deadline);
                 }
             }
             if !renewal.in_progress {
@@ -212,9 +214,18 @@ impl Pool {
         }
         self.renewal_condvar.notify_all();
         match result {
-            Ok(generation) => checked_generation(generation, deadline),
+            Ok(generation) => self.checked_generation(generation, deadline),
             Err(e) => Err(e),
         }
+    }
+
+    /// Return a renewed generation only if the pool is still open
+    /// and the caller's deadline has not passed.
+    fn checked_generation(&self, generation: u64, deadline: Instant) -> Result<u64> {
+        if self.lock_state().closed {
+            return Err(Error::new(ErrorKind::Closed, "This client is closed"));
+        }
+        checked_generation(generation, deadline)
     }
 
     fn open_one(&self, deadline: Instant) -> Result<Arc<Connection>> {
@@ -357,6 +368,11 @@ impl Pool {
             drained
         };
         self.condvar.notify_all();
+        // Wake renewal waiters too: they recheck closed state at
+        // the top of their loop and fail promptly instead of
+        // blocking until the owner's authentication completes or
+        // their own (possibly distant) deadline.
+        self.renewal_condvar.notify_all();
         self.notify_disconnect(&drained);
         for conn in &drained {
             conn.close();

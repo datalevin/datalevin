@@ -687,9 +687,11 @@ or 1981.
 [(< ?day #inst "1982-01-01")]
 ```
 
-The range can have one or two literal bounds. Each person qualifies
-once even if several values match. Including the filter variable in
-`:with` makes those values part of the count and uses ordinary execution.
+The range can have one or two bounds, supplied as literals or scalar
+`:in` arguments. A prepared query uses the bounds from each call. Each
+person qualifies once even if several values match. Including the filter
+variable in `:with` makes those values part of the count and uses ordinary
+execution.
 
 Datalevin reads the matching entity IDs first. It can look up both counts in one
 EAV walk per person or scan the two AVE indexes and count only selected
@@ -701,6 +703,39 @@ with the two index sizes, matching entities and logical input tuple count.
 For filtered counts, `:filter-size` counts matching index entries,
 `:selected` counts distinct qualifying entities and `:access` reports
 `:probe` or `:scan`. A range filter also reports its bounds in `:filter-range`.
+
+### Summing pairs of many-valued attributes
+
+The same optimization applies to a single `sum` when the aggregate input
+retains the entity and both values. For example, this query sums each
+order's adjustments once per tag, within a date range.
+
+```clojure
+[:find ?e (sum ?amount) :with ?tag
+ :in $ ?lo ?hi
+ :where [?e :order/adjustment ?amount]
+        [?e :order/tag ?tag]
+        [?e :order/date ?date]
+        [(<= ?lo ?date)]
+        [(< ?date ?hi)]]
+```
+
+For adjustments of −2 and 5 and three tags, Datalevin computes
+`(-2 + 5) × 3 = 9` without constructing six pairs. An order missing
+either attribute contributes no row. For a global sum across orders,
+use `:find (sum ?amount) . :with ?e ?tag`.
+
+Datalevin can sum long values, reference IDs or the entity ID this way.
+It checks positive and negative subtotals separately, including the
+repetitions contributed by the other attribute. If any addition order
+could overflow a signed long, Datalevin runs the ordinary aggregate to
+preserve its overflow behavior. Floating-point and decimal sums use
+ordinary execution.
+
+An executed `explain` reports `:operator :factored-sum` and the
+`:sum-attribute` under `:fused-aggregation`. If the overflow check
+requires ordinary execution, `:fused-aggregation-fallback` reports
+`:sum-overflow-risk`.
 
 ### Terminal keyed grouped reduction
 
@@ -1073,6 +1108,12 @@ full price and, by default, each additional output value at only 15 percent of
 that price. Residual value predicates and equality checks against columns
 already in the input tuple are evaluated during the scan, before rejected rows
 are materialized.
+
+Within a chunk, adjacent tuples for the same entity can share the result
+of a constant or index range check on one scalar attribute. This includes
+missing values and failed checks, even for disjoint ranges. Every matching
+input tuple still contributes a row. A residual predicate or comparison
+against another input column prevents reuse of a failed check.
 
 Presence-only EAV checks and exact AVE membership checks have narrower native
 loops. Their invariant key portion is encoded once per chunk, and repeated

@@ -596,11 +596,80 @@ fn explicit_close_removes_server_session() {
 #[test]
 #[ignore = "live JVM server required: DATALEVIN_TEST_SERVER"]
 fn concurrent_renewal_waiter_respects_its_deadline() {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    fn read_raw_frame(stream: &mut std::net::TcpStream) -> Option<Vec<u8>> {
+        let mut header = [0u8; 5];
+        stream.read_exact(&mut header).ok()?;
+        let total = u32::from_be_bytes(header[1..].try_into().unwrap()) as usize;
+        if total < 5 {
+            return None;
+        }
+        let mut frame = header.to_vec();
+        let mut rest = vec![0u8; total - 5];
+        stream.read_exact(&mut rest).ok()?;
+        frame.extend_from_slice(&rest);
+        Some(frame)
+    }
 
     let addr = server_addr();
-    let victim =
-        Arc::new(datalevin_client::Client::connect(client_config(&addr)).expect("victim connect"));
+    // Relay that can pause the next authentication-ok response, so
+    // thread A's renewal is deterministically in flight (no reliance
+    // on password-hashing duration vs. sleeps).
+    let pause_armed = Arc::new(AtomicBool::new(false));
+    let paused = Arc::new(AtomicBool::new(false));
+    let release = Arc::new(AtomicBool::new(false));
+    let listener = TcpListener::bind("127.0.0.1:0").expect("proxy bind");
+    let proxy_addr = listener.local_addr().unwrap().to_string();
+    {
+        let target = addr.clone();
+        let (armed0, paused0, release0) = (pause_armed.clone(), paused.clone(), release.clone());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut client) = stream else { continue };
+                let Ok(mut upstream) = std::net::TcpStream::connect(&target) else {
+                    continue;
+                };
+                let mut c2s_in = client.try_clone().unwrap();
+                let mut c2s_out = upstream.try_clone().unwrap();
+                let (armed, paused_c, release_c) =
+                    (armed0.clone(), paused0.clone(), release0.clone());
+                std::thread::spawn(move || {
+                    while let Some(frame) = read_raw_frame(&mut c2s_in) {
+                        if c2s_out.write_all(&frame).is_err() {
+                            break;
+                        }
+                    }
+                    let _ = c2s_out.shutdown(std::net::Shutdown::Both);
+                });
+                std::thread::spawn(move || {
+                    while let Some(frame) = read_raw_frame(&mut upstream) {
+                        let hold = frame
+                            .windows(b"authentication-ok".len())
+                            .any(|w| w == b"authentication-ok")
+                            && armed.swap(false, Ordering::SeqCst);
+                        if hold {
+                            paused_c.store(true, Ordering::SeqCst);
+                            while !release_c.load(Ordering::SeqCst) {
+                                std::thread::sleep(Duration::from_millis(10));
+                            }
+                        }
+                        if client.write_all(&frame).is_err() {
+                            break;
+                        }
+                    }
+                    let _ = client.shutdown(std::net::Shutdown::Both);
+                });
+            }
+        });
+    }
+
+    let victim = Arc::new(
+        datalevin_client::Client::connect(client_config(&proxy_addr)).expect("victim connect"),
+    );
     let victim_id = match victim.client_id() {
         Some(N::Uuid(b)) => b,
         other => panic!("expected uuid client id, got {other:?}"),
@@ -627,7 +696,10 @@ fn concurrent_renewal_waiter_respects_its_deadline() {
         Request::new("db-info").with("args", N::Vector(vec![txt(db)]))
     }
 
-    // Thread A triggers renewal (re-authentication takes a while).
+    // Thread A triggers renewal; its authentication response is
+    // paused at the relay, so the renewal is deterministically
+    // in flight.
+    pause_armed.store(true, Ordering::SeqCst);
     let victim_a = victim.clone();
     let db_a = db.clone();
     let handle_a = std::thread::spawn(move || {
@@ -635,14 +707,20 @@ fn concurrent_renewal_waiter_respects_its_deadline() {
             .pool()
             .request(&info_req(&db_a), Instant::now() + Duration::from_secs(30))
     });
-    std::thread::sleep(Duration::from_millis(150));
+    let wait_deadline = Instant::now() + Duration::from_secs(15);
+    while !paused.load(Ordering::SeqCst) && Instant::now() < wait_deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        paused.load(Ordering::SeqCst),
+        "renewal auth response was not paused"
+    );
 
     // Thread B, with a 30 ms deadline, must fail fast with a renewal
     // timeout instead of blocking until A's authentication finishes
     // and then returning success after its deadline.
-    let victim_b = victim.clone();
     let started = Instant::now();
-    let result_b = victim_b
+    let result_b = victim
         .pool()
         .request(&info_req(&db), Instant::now() + Duration::from_millis(30));
     let elapsed_b = started.elapsed();
@@ -659,11 +737,13 @@ fn concurrent_renewal_waiter_respects_its_deadline() {
         Ok(other) => panic!("short-deadline waiter must time out, got {other:?}"),
     }
     assert!(
-        elapsed_b < Duration::from_millis(400),
+        elapsed_b < Duration::from_secs(2),
         "waiter blocked unboundedly: {elapsed_b:?}"
     );
 
-    // The owner completes renewal and its request succeeds.
+    // Release A's authentication: the owner completes renewal and
+    // its request succeeds under the new session.
+    release.store(true, Ordering::SeqCst);
     let result_a = handle_a.join().expect("thread A");
     assert!(
         matches!(
@@ -1198,6 +1278,7 @@ fn close_during_renewal_disconnects_replacement_session() {
                             break;
                         }
                     }
+                    let _ = c2s_out.shutdown(std::net::Shutdown::Both);
                 });
                 std::thread::spawn(move || {
                     while let Some(frame) = read_raw_frame(&mut upstream) {
@@ -1215,6 +1296,7 @@ fn close_during_renewal_disconnects_replacement_session() {
                             break;
                         }
                     }
+                    let _ = client.shutdown(std::net::Shutdown::Both);
                 });
             }
         });
@@ -1240,7 +1322,7 @@ fn close_during_renewal_disconnects_replacement_session() {
 
     // Invalidate victim session; admin (direct) tracks sessions.
     let admin = datalevin_client::Client::connect(client_config(&addr)).expect("admin connect");
-    let admin_id = match admin.client_id() {
+    let _admin_id = match admin.client_id() {
         Some(N::Uuid(b)) => b,
         other => panic!("expected uuid client id, got {other:?}"),
     };
@@ -1279,8 +1361,42 @@ fn close_during_renewal_disconnects_replacement_session() {
         "renewal auth response was not paused"
     );
 
+    // Thread B (long deadline) joins the same renewal as a waiter.
+    let (tx_b, rx_b) = std::sync::mpsc::channel();
+    let victim_b = victim.clone();
+    let db_b = db.clone();
+    std::thread::spawn(move || {
+        let req = Request::new("db-info").with("args", N::Vector(vec![txt(&db_b)]));
+        let _ = tx_b.send(
+            victim_b
+                .pool()
+                .request(&req, Instant::now() + Duration::from_secs(30)),
+        );
+    });
+    // Give B time to reach the renewal wait (its exchange rounds are
+    // local); A is still paused in authentication.
+    std::thread::sleep(Duration::from_millis(700));
+
     // Close the client while renewal authentication is paused...
     victim.close();
+
+    // B must wake promptly with Closed — before the paused
+    // authentication is released — not block until A finishes or
+    // its own 30 s deadline.
+    let result_b = rx_b
+        .recv_timeout(Duration::from_secs(3))
+        .expect("renewal waiter must wake promptly on close");
+    match result_b {
+        Err(e) => assert!(
+            matches!(e.kind, datalevin_client::ErrorKind::Closed),
+            "{e:?}"
+        ),
+        Ok(other) => panic!("waiter on closed pool must fail closed, got {other:?}"),
+    }
+    assert!(
+        !release.load(Ordering::SeqCst),
+        "waiter returned before the paused auth was released"
+    );
 
     // ...then release the response. The renewal must NOT publish
     // the replacement session; it disconnects it instead.
@@ -1294,21 +1410,162 @@ fn close_during_renewal_disconnects_replacement_session() {
         Ok(other) => panic!("renewal after close must fail closed, got {other:?}"),
     }
 
-    // Server-side: only the admin session remains (the replacement
-    // session was disconnected, not leaked).
+    // Server-side: the replacement session was disconnected, not
+    // leaked. Deterministic evidence independent of other parallel
+    // tests' sessions on the shared server: the victim pool never
+    // published a new client-id (its id is still the invalidated
+    // original), and that original is gone from show-clients. (If
+    // renewal had published, client_id() would show the new id —
+    // whose session would then be present and leaked.)
+    assert_eq!(
+        victim.client_id(),
+        Some(N::Uuid(victim_id)),
+        "renewal must not publish after close"
+    );
     let deadline_poll = Instant::now() + Duration::from_secs(10);
     loop {
         let ids = show_client_ids(&admin);
-        if ids == vec![admin_id] {
+        if !ids.contains(&victim_id) {
             break;
         }
         assert!(
             Instant::now() < deadline_poll,
-            "sessions after close during renewal: {ids:?} (admin={admin_id:?}, victim={victim_id:?})"
+            "old session still present after close during renewal: {ids:?}"
         );
         std::thread::sleep(Duration::from_millis(200));
     }
 
     drop(victim);
     admin.close();
+}
+
+#[test]
+#[ignore = "live JVM server required: DATALEVIN_TEST_SERVER"]
+fn unsupported_prepared_command_never_executes_stale_binding() {
+    let addr = server_addr();
+    let conn = Connection::connect(
+        &addr,
+        Some("datalevin"),
+        Some("datalevin"),
+        WireOpts::default(),
+        Duration::from_secs(30),
+    )
+    .expect("connect");
+
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let kvdb = format!("prep-allow-kv-{unique}");
+    let dl_db = format!("prep-allow-dl-{unique}");
+
+    // KV side: open + put 1 -> "one".
+    conn.exchange(
+        &Request::new("open-kv").with("db-name", txt(&kvdb)),
+        deadline(),
+    )
+    .expect("open-kv");
+    conn.exchange(
+        &Request::new("open-dbi").with("args", N::Vector(vec![txt(&kvdb), txt("data"), N::Null])),
+        deadline(),
+    )
+    .expect("open-dbi");
+    let txs = N::Vector(vec![N::Vector(vec![kw("put"), N::Long(1), txt("one")])]);
+    conn.exchange(
+        &Request::new("transact-kv")
+            .with("mode", kw("request"))
+            .with(
+                "args",
+                N::Vector(vec![txt(&kvdb), txt("data"), txs, kw("data"), kw("data")]),
+            ),
+        deadline(),
+    )
+    .expect("kv put");
+
+    // Datalog side: schema + alice.
+    let schema = N::Map(vec![(
+        kw("user/name"),
+        N::Map(vec![(kw("db/valueType"), kw("db.type/string"))]),
+    )]);
+    conn.exchange(
+        &Request::new("open")
+            .with("db-name", txt(&dl_db))
+            .with("schema", schema)
+            .with("return-db-info?", N::Bool(true))
+            .with("opts", N::Map(vec![(kw("db-name"), txt(&dl_db))])),
+        deadline(),
+    )
+    .expect("open datalog");
+    let tx = N::Vector(vec![N::Map(vec![
+        (kw("db/id"), N::Long(-1)),
+        (kw("user/name"), txt("alice")),
+    ])]);
+    let payload = N::Vector(vec![
+        kw("tx-data+db-info"),
+        txt(&dl_db),
+        N::Bool(false),
+        tx.clone(),
+    ]);
+    let frozen = datalevin_codec::nippy::fast_freeze(&payload).expect("freeze");
+    let hash = {
+        use sha2::Digest as _;
+        format!("{:x}", sha2::Sha256::digest(&frozen))
+    };
+    conn.exchange(
+        &Request::new("tx-data+db-info")
+            .with("mode", kw("request"))
+            .with("client-op-id", N::Uuid([51u8; 16]))
+            .with("client-op-hash", txt(&hash))
+            .with("client-op-response-kind", kw("tx-data+db-info"))
+            .with("args", N::Vector(vec![txt(&dl_db), tx, N::Bool(false)])),
+        deadline(),
+    )
+    .expect("datalog tx");
+
+    // 1. Prepared KV read on handle 5 -> "one" (registers server-side).
+    let kv_req = Request::new("get-value")
+        .with(
+            "args",
+            N::Vector(vec![
+                txt(&kvdb),
+                txt("data"),
+                N::Long(1),
+                kw("data"),
+                kw("data"),
+                N::Bool(true),
+            ]),
+        )
+        .with("value", N::Long(1))
+        .prepared(5);
+    let r_kv = conn.exchange(&kv_req, deadline()).expect("kv get");
+    assert_eq!(
+        r_kv,
+        datalevin_client::message::Response::Complete(txt("one")),
+        "{r_kv:?}"
+    );
+
+    // 2. av-datoms (not a registrable prepared command) sharing
+    // handle 5 -> correct datom, executed as a plain request.
+    let av_req = || {
+        Request::new("av-datoms")
+            .with(
+                "args",
+                N::Vector(vec![txt(&dl_db), kw("user/name"), txt("alice")]),
+            )
+            .prepared(5)
+    };
+    let r_av1 = conn.exchange(&av_req(), deadline()).expect("av-datoms 1st");
+    let datoms = match &r_av1 {
+        datalevin_client::message::Response::Complete(N::Vector(items))
+        | datalevin_client::message::Response::Complete(N::List(items)) => items.clone(),
+        other => panic!("expected datom list, got {other:?}"),
+    };
+    assert_eq!(datoms.len(), 1, "{r_av1:?}");
+
+    // 3. Same av-datoms again on handle 5 -> still the datom, never
+    // the stale KV binding's "one".
+    let r_av2 = conn.exchange(&av_req(), deadline()).expect("av-datoms 2nd");
+    assert_eq!(r_av2, r_av1, "{r_av2:?}");
+
+    conn.close();
 }

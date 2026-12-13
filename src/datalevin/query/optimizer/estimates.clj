@@ -27,6 +27,7 @@
   (:import
    [java.util BitSet HashMap IdentityHashMap List Random]
    [java.util.concurrent ThreadLocalRandom]
+   [org.eclipse.collections.impl.set.mutable.primitive LongHashSet]
    [datalevin.db DB]
    [datalevin.storage Store]
    [datalevin.parser Variable ]))
@@ -338,25 +339,59 @@
 
 (defn count-init-follows
   [^DB db tuples attr index]
-  (let [store (.-store db)]
-    (rd/fold
-      +
-      (rd/map #(av-size store attr (aget ^objects % index))
-              (p/remove-end-scan tuples)))))
+  (let [store      (.-store db)
+        ^List rows (p/remove-end-scan tuples)]
+    (if-let [degrees (when (instance? Store store)
+                       (storage/long-key-batch-counts store attr rows index))]
+      (areduce degrees i total 0 (+ total (aget degrees i)))
+      (let [counts (rd/map #(av-size store attr (aget ^objects % index)) rows)]
+        ;; A write transaction belongs to the calling thread.
+        (if (and (instance? Store store)
+                 (lmdb/writing? (.-lmdb ^Store store)))
+          (reduce + 0 counts)
+          (rd/fold + counts))))))
+
+(defn- repeated-probes?
+  "The sample cursor already shares adjacent probes. Prefer native grouping
+  only when the first 32 rows show substantial nonadjacent reuse."
+  [^List rows index]
+  (let [seen (LongHashSet. 32)]
+    (loop [i       0
+           prev    0
+           repeats 0]
+      (cond
+        (>= repeats 6) true
+        (= i 32)       false
+        :else
+        (let [v (aget ^objects (.get rows i) index)]
+          (when (instance? Long v)
+            (let [k (long v)]
+              (recur (inc i) k
+                     (if (or (.add seen k) (= k prev))
+                       repeats
+                       (inc repeats))))))))))
 
 (defn- count-init-follows-summary
   [^DB db ^List rows attr index]
-  (let [store (.-store db)
-        n     (.size rows)]
-    (or (when (and (>= n 32)
-                   (instance? Store store))
+  (let [store   (.-store db)
+        n       (.size rows)
+        local?  (instance? Store store)
+        degrees (when (and local?
+                           (storage/batch-count-size? n)
+                           (repeated-probes? rows index))
+                  (storage/long-key-batch-counts store attr rows index))]
+    (or (when (and local?
+                   (>= n 32)
+                   (nil? degrees))
           (storage/long-key-fanout-summary store attr rows index))
         (loop [i    0
                hits 0
                sum  0.0]
           (if (< i n)
-            (let [^objects row (.get rows i)
-                  degree       (long (av-size store attr (aget row index)))]
+            (let [degree (if degrees
+                           (aget degrees i)
+                           (let [^objects row (.get rows i)]
+                             (long (av-size store attr (aget row index)))))]
               (recur (u/long-inc i) (if (pos? degree) (inc hits) hits)
                      (+ sum degree)))
             {:n n :sum sum :hits hits})))))

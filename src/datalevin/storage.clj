@@ -108,6 +108,7 @@
    [org.eclipse.collections.impl.list.mutable.primitive LongArrayList]
    [org.eclipse.collections.impl.set.mutable.primitive LongHashSet]
    [org.eclipse.collections.impl.map.mutable.primitive LongObjectHashMap]
+   [datalevin.cpp Cursor]
    [datalevin.datom Datom]
    [datalevin.db.tx.plan AttrInfo]
    [datalevin.storage.scan EavScanDimensions]
@@ -1579,6 +1580,63 @@
                               ts))
           (catch Exception _)))
       ts)))
+
+(defn batch-count-size?
+  "Amortize batch setup while bounding temporary native memory."
+  [n]
+  (<= 256 n 4096))
+
+(defn- packed-list-counts
+  "Count a bounded batch of uncompressed, fixed-width keys. The cursor
+  and key buffer remain live until the native batch is destroyed."
+  ^longs [lmdb dbi-name n width fill!]
+  (let [raw (kv/raw-lmdb lmdb)]
+    (when (and (batch-count-size? n)
+               (instance? datalevin.binding.cpp.CppLMDB raw)
+               (not (lmdb/writing? raw))
+               (nil? (i/key-compressor raw))
+               (not (custom-kv/custom-dbi? raw dbi-name)))
+      (let [buf (bf/allocate-buffer (* n width))]
+        (try
+          (when (fill! buf)
+            #_{:clj-kondo/ignore [:unused-binding]} ; scan manages dbi and rtx
+            (scan/scan raw dbi-name
+              (.countBatch ^Cursor cur (.flip buf) width)
+              (throw e)))
+          (finally (bf/release-buffer! buf)))))))
+
+(defn entity-widths
+  "Return EAV duplicate counts in sample order, including repeated IDs."
+  ^longs [lmdb ^List entities]
+  (let [n (.size entities)]
+    (or (packed-list-counts
+          lmdb c/eav n Long/BYTES
+          (fn [^ByteBuffer buf]
+            (dotimes [i n] (.putLong buf (long (.get entities i))))
+            true))
+        (long-array (map #(i/list-count lmdb c/eav % :id) entities)))))
+
+(defn long-key-batch-counts
+  "Return AVE degrees in input order, or nil when scalar lookups are needed."
+  ^longs [^Store store attr ^List rows index]
+  (let [props ((schema store) attr)
+        vt    (:db/valueType props)
+        aid   (:db/aid props)
+        n     (.size rows)]
+    (when (and aid
+               (or (identical? vt :db.type/ref)
+                   (identical? vt :db.type/long)))
+      ;; AVG has an int aid, type byte, long, separator and giant flag.
+      (packed-list-counts
+        (.-lmdb store) c/ave n 15
+        (fn [^ByteBuffer buf]
+          (loop [i 0]
+            (if (< i n)
+              (let [v (aget ^objects (.get rows i) index)]
+                (when (instance? Long v)
+                  (b/put-buffer buf (b/indexable c/e0 aid v vt c/g0) :avg)
+                  (recur (inc i))))
+              true)))))))
 
 (defn long-key-fanout-summary
   "Read a sample's posting-list degrees using one AVE cursor. Consecutive

@@ -62,7 +62,7 @@
         (doseq [form [(into grouped '[[(< ?a ?b)]])
                       '[:find ?e (count ?a) :where [?e :a ?a] [?e :b ?a]]
                       '[:find ?e (count ?a) :where [?e :a ?a] [?e :b ?b]]
-                      '[:find ?e (sum ?a) :with ?b :where [?e :a ?a] [?e :b ?b]]
+                      '[:find ?e (avg ?a) :with ?b :where [?e :a ?a] [?e :b ?b]]
                       '[:find ?e (count-distinct ?a) :with ?b
                         :where [?e :a ?a] [?e :b ?b]]]]
           (is (not= :factored-count (operator db form)))
@@ -273,13 +273,17 @@
         (doseq [[lo hi] [[-5 -3] [-2 4] [-6 7]]]
           (let [form (into grouped [['?e :k '?k] [(list '<= lo '?k)]
                                     [(list '< '?k hi)]])
-                rows (set (for [{:keys [db/id a b k]} data
-                                :when (and (seq a)
-                                           (seq b)
-                                           (some #(and (<= lo %)
-                                                       (< % hi)) k))]
-                            [id (* (count (set a)) (count (set b)))]))]
-            (check-filter @conn form rows)))))))
+                sums (assoc form 2 '(sum ?a))
+                rows (fn [aggregate]
+                       (set (for [{:keys [db/id a b k]} data
+                                  :when (and (seq a)
+                                             (seq b)
+                                             (some #(and (<= lo %)
+                                                         (< % hi)) k))]
+                              [id (* (aggregate (set a)) (count (set b)))])))]
+            (check-filter @conn form (rows count))
+            (is (= :factored-sum (operator @conn sums)))
+            (is (= (rows #(reduce + %)) (set (d/q sums @conn))))))))))
 
 (deftest unsupported-range-domain
   (with-open [conn (d/create-conn nil {:a many :b many
@@ -288,3 +292,130 @@
     (let [form (into total '[[?e :k ?k] [(< ?k 1.0)]])]
       (is (not= :factored-count (operator @conn form)))
       (is (= 2 (ordinary form @conn) (d/q form @conn))))))
+
+(def ^:private grouped-sum
+  '[:find ?e (sum ?a) :with ?b :where [?e :a ?a] [?e :b ?b]])
+
+(def ^:private global-sum
+  '[:find (sum ?a) . :with ?e ?b :where [?e :a ?a] [?e :b ?b]])
+
+(deftest parameterized-ranges
+  (with-open [conn (d/create-conn nil {:a many :b many :k many})]
+    (d/transact! conn (for [i (range 1 257)]
+                        {:db/id i :a [(- i)] :b [1 2] :k [i (inc i)]}))
+    (let [counts '[:find (count ?e) . :with ?a ?b :in $ ?lo ?hi
+                   :where [?e :a ?a] [?e :k ?k] [?e :b ?b]
+                   [(<= ?lo ?k)] [(< ?k ?hi)]]
+          sums   '[:find (sum ?a) . :with ?e ?b :in $ ?lo ?hi
+                   :where [?e :k ?k] [(<= ?lo ?k ?hi)] [?e :a ?a] [?e :b ?b]]
+          db     @conn]
+      (doseq [[form op] [[counts :factored-count] [sums :factored-sum]]]
+        (let [run (d/prepare-q db form)]
+          (doseq [[lo hi] [[2 4] [1 258] [300 310] [3 9] [2 4]]]
+            (let [plan (d/explain {:run? true} form db lo hi)
+                  info (:fused-aggregation plan)
+                  want (binding [q/*cache?*          false
+                                 factored/*enabled?* false]
+                         (d/q form db lo hi))]
+              (is (= want (run [lo hi]) (:result plan)))
+              (if (= lo 300)
+                ;; The planner can prove an empty result before execution.
+                (is (nil? (:result plan)))
+                (let [end (if (= form sums) :closed :open)]
+                  (is (= op (:operator info)))
+                  (is (= [[:closed lo] [end hi]] (:filter-range info)))
+                  (is (= (if (= hi 258) :scan :probe) (:access info))))))))))))
+
+(deftest sum-multiplicity
+  (with-open [conn (d/create-conn nil {:a many :b many :k many})]
+    (d/transact! conn [{:db/id 1 :a [-2 1 1] :b [3 4] :k [0 1]}
+                       {:db/id 2 :a [-2 1] :b [3 4] :k [1 2]}
+                       {:db/id 3 :a [-1 1] :b [3] :k [2 3]}
+                       {:db/id 4 :a [5] :b [1 2 3] :k [1]}
+                       {:db/id 5 :a [1] :k [1]}
+                       {:db/id 6 :b [3] :k [1]}])
+    (let [db @conn]
+      (doseq [[form rows] [[grouped-sum #{[1 -2] [2 -2] [3 0] [4 15]}]
+                           ['[:find (sum ?b) ?e :with ?a
+                              :where [?e :b ?b] [?e :a ?a]]
+                            #{[14 1] [14 2] [6 3] [6 4]}]
+                           ['[:find ?e (sum ?a) :with ?b
+                              :where [?e :a ?a] [?e :a ?b]]
+                            #{[1 -2] [2 -2] [3 0] [4 5] [5 1]}]]]
+        (is (= :factored-sum (operator db form)))
+        (is (= rows (set (ordinary form db)) (set (d/q form db))))
+        (let [query (into form '[[?e :k ?k] [(<= 0 ?k 2)]])]
+          (doseq [access [:probe :scan]]
+            (binding [factored/*filter-access* access]
+              (let [plan (d/explain {:run? true} query db)]
+                (is (= access (get-in plan [:fused-aggregation :access])))
+                (is (= rows (set (:result plan))
+                       (set (ordinary query db)))))))))
+      (is (= 11 (d/q global-sum db) (ordinary global-sum db)))
+      (is (= 0 (d/q (conj global-sum '[?e :k 3]) db)))
+      (is (nil? (d/q (conj global-sum '[?e :k 9]) db)))
+      (let [form '[:find (sum ?e) . :with ?a ?b :where [?e :a ?a] [?e :b ?b]]]
+        (is (= :factored-sum (operator db form)))
+        (is (= 30 (ordinary form db) (d/q form db))))
+      (testing "a discarded entity merges pairs across people"
+        (let [form '[:find (sum ?a) . :with ?b :where [?e :a ?a] [?e :b ?b]]]
+          (is (not= :factored-sum (operator db form)))
+          (is (= (ordinary form db) (d/q form db))))))))
+
+(deftest sum-numeric-contract
+  (with-open [conn (d/create-conn nil {:a many :b many})]
+    (d/transact! conn [{:db/id 1 :a [9007199254740992 1] :b [0]}
+                       {:db/id 2 :a [Long/MIN_VALUE] :b [1]}
+                       {:db/id 3 :a [Long/MAX_VALUE 1]}])
+    (let [rows (d/q grouped-sum @conn)]
+      (is (= :factored-sum (operator @conn grouped-sum)))
+      (is (every? #(instance? Long (second %)) rows))
+      (is (= #{[1 9007199254740993] [2 Long/MIN_VALUE]} (set rows)))))
+  (testing "a change of order may overflow even with a representable sum"
+    (with-open [conn (d/create-conn nil {:a many :b many})]
+      (d/transact! conn [{:db/id 1 :a [Long/MAX_VALUE 1 -1] :b [1]}])
+      (let [ctx  (execute/plan-context* (cache/parsed-q global-sum) [@conn])
+            plan (::factored/plan ctx)]
+        (when (is (some? plan))
+          (is (= {:fallback :sum-overflow-risk}
+                 (factored/execute ctx plan))))
+        (let [run (fn [enabled?]
+                    (binding [q/*cache?*          false
+                              factored/*enabled?* enabled?]
+                      (try (d/q global-sum @conn)
+                           (catch ArithmeticException _ :overflow))))]
+          (is (= (run true) (run false)))))))
+  (testing "checked multiplication and addition across entities"
+    (doseq [data [[{:db/id 1 :a [Long/MAX_VALUE] :b [1 2]}]
+                  [{:db/id 1 :a [Long/MIN_VALUE] :b [1]}
+                   {:db/id 2 :a [-1] :b [1]}]]]
+      (with-open [conn (d/create-conn nil {:a many :b many})]
+        (d/transact! conn data)
+        (is (thrown? ArithmeticException (ordinary global-sum @conn)))
+        (is (thrown? ArithmeticException (d/q global-sum @conn))))))
+  (with-open [conn (d/create-conn nil {:a (assoc many :db/valueType
+                                                  :db.type/double)
+                                       :b many})]
+    (d/transact! conn [{:db/id 1 :a [0.1 0.2] :b [1 2]}])
+    (is (not= :factored-sum (operator @conn global-sum)))
+    (is (= (ordinary global-sum @conn) (d/q global-sum @conn)))))
+
+(deftest prepared-instant-and-reference-sums
+  (with-open [conn (d/create-conn nil {:a (assoc many :db/valueType
+                                                  :db.type/ref)
+                                       :b many
+                                       :k {:db/valueType :db.type/instant}})]
+    (d/transact! conn [{:db/id 1 :a [2 3] :b [1 2] :k #inst "2000"}
+                       {:db/id 2 :a [3] :b [1] :k #inst "2001"}
+                       {:db/id 3 :a [1 2] :b [2] :k #inst "2002"}])
+    (let [query '[:find (sum ?a) . :with ?e ?b :in $ ?lo ?hi
+                  :where [?e :a ?a] [?e :b ?b] [?e :k ?day]
+                  [(<= ?lo ?day)] [(< ?day ?hi)]]
+          db    @conn
+          run   (d/prepare-q db query)]
+      (doseq [[lo hi expected] [[#inst "2000" #inst "2002" 13]
+                                [#inst "2001" #inst "2003" 6]
+                                [#inst "2000" #inst "2001" 10]]]
+        (let [plan (d/explain {:run? true} query db lo hi)]
+          (is (= :factored-sum (get-in plan [:fused-aggregation :operator])))
+          (is (= expected (run [lo hi]) (:result plan))))))))

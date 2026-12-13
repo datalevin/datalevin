@@ -335,7 +335,15 @@ impl Connection {
             None => None,
         };
         let enabled = prepared_id.is_some() && self.prepared_enabled(req);
-        let fingerprint = prepared_fingerprint(req);
+        // Fingerprint (clone + Nippy-freeze of the fixed args) is
+        // only needed for prepared execution; ordinary requests —
+        // including large transactions — must not pay a second
+        // serialization of their payload.
+        let fingerprint = if enabled {
+            prepared_fingerprint(req)
+        } else {
+            0
+        };
         let mut register = enabled
             && self
                 .prepared
@@ -439,14 +447,7 @@ impl Connection {
     }
 
     fn prepared_enabled(&self, req: &Request) -> bool {
-        // Mirrors `exchange-request!`: prepared-write stands alone;
-        // everything else needs prepared-read plus its feature flag.
-        match req.ty.as_ref() {
-            "tx-data-prepared" => self.capabilities.prepared_write,
-            "update-kv" => self.capabilities.prepared_read && self.capabilities.prepared_update,
-            "q" => self.capabilities.prepared_read && self.capabilities.prepared_query,
-            _ => self.capabilities.prepared_read,
-        }
+        prepared_command_enabled(req.ty.as_ref(), &self.capabilities)
     }
 
     fn send_recv(&self, req: &Request, msg: &N, deadline: Instant) -> Result<Response> {
@@ -601,6 +602,25 @@ impl std::io::Write for DeadlineWriter<'_> {
             std::io::Error::new(std::io::ErrorKind::TimedOut, "request deadline exceeded")
         })?;
         self.stream.flush()
+    }
+}
+
+/// Whether prepared execution may be used for this command.
+/// Mirrors the JVM: the server only REGISTERS specific commands
+/// (`server.prepared/reader!` for `:get-value`/`:pull`/`:q`,
+/// `update-function!` for `:update-kv`, write templates for
+/// `:tx-data-prepared`). For any other command the server ignores
+/// `:prepare-id` and executes the full form — so the client must
+/// never cache a response as a registration nor send
+/// execute-prepared for it (doing so would run whatever previous
+/// binding the handle id has server-side).
+fn prepared_command_enabled(ty: &str, caps: &Capabilities) -> bool {
+    match ty {
+        "tx-data-prepared" => caps.prepared_write,
+        "update-kv" => caps.prepared_read && caps.prepared_update,
+        "q" => caps.prepared_read && caps.prepared_query,
+        "get-value" | "pull" => caps.prepared_read,
+        _ => false,
     }
 }
 
@@ -1276,5 +1296,52 @@ mod fingerprint_tests {
             prepared_fingerprint(&q("a", vec![])),
             prepared_fingerprint(&q("b", vec![]))
         );
+    }
+}
+
+#[cfg(test)]
+mod prepared_allowlist_tests {
+    use super::{Capabilities, prepared_command_enabled};
+
+    #[test]
+    fn only_registrable_commands_are_prepared_enabled() {
+        let caps = Capabilities {
+            prepared_read: true,
+            prepared_update: true,
+            prepared_write: true,
+            prepared_query: true,
+            ..Default::default()
+        };
+        for ty in ["get-value", "pull", "q", "update-kv", "tx-data-prepared"] {
+            assert!(prepared_command_enabled(ty, &caps), "{ty}");
+        }
+        // Datom scans and everything else: never prepared — the
+        // server does not register them, so caching a successful
+        // response as a registration would retarget the handle.
+        for ty in [
+            "av-datoms",
+            "e-datoms",
+            "v-datoms",
+            "fetch",
+            "tx-data",
+            "tx-data+db-info",
+            "db-info",
+            "explain",
+        ] {
+            assert!(!prepared_command_enabled(ty, &caps), "{ty}");
+        }
+        // Capability gates still apply within the allowlist.
+        let no_query = Capabilities {
+            prepared_query: false,
+            ..caps.clone()
+        };
+        assert!(!prepared_command_enabled("q", &no_query));
+        let no_read = Capabilities {
+            prepared_read: false,
+            ..caps.clone()
+        };
+        assert!(!prepared_command_enabled("pull", &no_read));
+        assert!(!prepared_command_enabled("get-value", &no_read));
+        assert!(prepared_command_enabled("tx-data-prepared", &no_read));
     }
 }

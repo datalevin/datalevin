@@ -19,6 +19,7 @@
    [datalevin.query.optimizer.estimates
     :refer [estimate-link-cost estimate-round materialized-output-cost
             relation-size]]
+   [datalevin.storage :as storage]
    [datalevin.util :as u])
   (:import
    [java.nio ByteBuffer]
@@ -44,10 +45,9 @@
             (* (/ (double total) n)
                (double
                  (reduce
-                   (fn [^double sum e]
-                     (+ sum
-                        (/ 1.0 (max 1 (long (i/list-count lmdb c/eav e :id))))))
-                   0.0 @entities)))))))))
+                   (fn [^double sum width]
+                     (+ sum (/ 1.0 (max 1 (long width)))))
+                   0.0 (storage/entity-widths lmdb @entities))))))))))
 
 (defn -sample [step db source] (qplan/step-sample step db source))
 

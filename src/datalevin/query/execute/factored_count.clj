@@ -8,7 +8,7 @@
 ;; You must not remove this notice, or any other, from this software.
 ;;
 (ns ^:no-doc datalevin.query.execute.factored-count
-  "Count pairs of independent many-valued attributes by entity."
+  "Count or sum pairs of independent many-valued attributes by entity."
   (:require
    [datalevin.bits :as bits]
    [datalevin.constants :as c]
@@ -32,12 +32,13 @@
    [java.util Date]
    [org.eclipse.collections.impl.list.mutable.primitive LongArrayList]
    [org.eclipse.collections.impl.map.mutable.primitive LongLongHashMap]
+   [org.eclipse.collections.impl.map.mutable.primitive LongObjectHashMap]
    [org.eclipse.collections.impl.set.mutable.primitive LongHashSet]))
 
 (def ^:dynamic *enabled?* true)
 
 (def ^:dynamic *filter-access*
-  "Force :probe or :scan for comparisons on filtered counts."
+  "Force :probe or :scan for comparisons on filtered counts and sums."
   nil)
 
 (defn- entity-pattern? [{:keys [source pattern] :as clause}]
@@ -65,6 +66,8 @@
           grouped?     (= 2 (count elements))
           first-group? (instance? Variable (first elements))
           [agg group]  (if first-group? (reverse elements) elements)
+          op           (get-in agg [:fn :symbol])
+          arg          (first (:args agg))
           basis        (into (set (dp/find-vars qfind)) (map :symbol) qwith)]
       (when (and (= 2 (count branches))
                  (= e other)
@@ -80,10 +83,15 @@
                           (= group e)))
                  (dp/aggregate? agg)
                  (instance? PlainSymbol (:fn agg))
-                 (= 'count (get-in agg [:fn :symbol]))
+                 (#{'count 'sum} op)
                  (= 1 (count (:args agg)))
-                 (instance? Variable (first (:args agg))))
+                 (instance? Variable arg))
         {:attrs [(:value a) (:value b)]
+         :sum (when (= op 'sum)
+                (cond
+                  (= arg x) (:value a)
+                  (= arg y) (:value b)
+                  :else :db/id))
          :selector (when selector {:attr (:value k) :value (:value v)})
          :grouped? grouped? :entity-first? first-group?}))))
 
@@ -138,8 +146,11 @@
        (not (:db/noindex props))
        (aggregate/exact-count-types (:db/valueType props))))
 
-(defn- supported? [schema {:keys [attrs selector]}]
-  (and (every? #(let [props (schema %)]
+(defn- supported? [schema {:keys [attrs selector sum]}]
+  (and (or (nil? sum)
+           (= sum :db/id)
+           (#{:db.type/long :db.type/ref} (:db/valueType (schema sum))))
+       (every? #(let [props (schema %)]
                   (and (exact-index? props)
                        (= :db.cardinality/many (:db/cardinality props))))
                attrs)
@@ -167,7 +178,7 @@
 (defn- price-plan
   "Build counters on the smaller index. Avoid scanning a much larger
   second index when the conventional plan can probe it selectively."
-  [store lmdb schema {:keys [attrs selector] :as spec}]
+  [store lmdb schema {:keys [attrs selector sum] :as spec}]
   (let [[a b] attrs
         na    (long (i/a-size store a))
         nb    (if (= a b) na (long (i/a-size store b)))
@@ -175,7 +186,8 @@
         props (when selector (schema (:attr selector)))
         size  (when selector (filter-size store lmdb props selector))
         heap  (.maxMemory (Runtime/getRuntime))
-        cap   (quot heap (* 8 (if selector 256 192)))]
+        bytes (+ (if selector 256 192) (if sum 128 0))
+        cap   (quot heap (* 8 bytes))]
     ;; Filtered counters contain only selected entities. Include room for
     ;; the filter domain and map growth during rehash.
     (when (and (pos? n)
@@ -186,9 +198,11 @@
       (assoc spec
              :branches (mapv schema (if (< nb na) [b a] attrs))
              :filter-props props
-             :summary (cond-> {:operator :factored-count
+             :sum-aid (get-in schema [sum :db/aid])
+             :summary (cond-> {:operator (if sum :factored-sum :factored-count)
                                :attributes attrs
                                :branch-sizes [na nb]}
+                        sum (assoc :sum-attribute sum)
                         selector (assoc :filter-attribute (:attr selector)
                                         :filter-size size)
                         (:window selector)
@@ -235,10 +249,29 @@
 
 (def ^:private all-values [[[:closed c/v0] [:closed c/vmax]]])
 
+(defn- add-value!
+  "Keep the two signed subtotals and the unweighted branch count. A
+  negative count requests ordinary evaluation if the entity joins."
+  [^LongObjectHashMap sums ^long e ^ByteBuffer buffer]
+  (let [^longs state (or (.get sums e)
+                         (let [v (long-array 3)]
+                           (.put sums e v)
+                           v))
+        n            (aget state 2)]
+    (when-not (neg? n)
+      (let [x (long (bits/avg->inline-value buffer))
+            i (if (neg? x) 1 0)]
+        (try
+          (aset state i (Math/addExact (aget state i) x))
+          (aset state 2 (inc n))
+          (catch ArithmeticException _
+            (aset state 2 -1)))))))
+
 (defn- counts
   "Each AVE entry contributes one, or the number of matching left values.
-  Read only the entity ID, even for giant values."
-  ^LongLongHashMap [lmdb {:keys [db/aid db/valueType]} ^LongLongHashMap left]
+  Decode values only on the summed branch."
+  ^LongLongHashMap
+  [lmdb {:keys [db/aid db/valueType]} ^LongLongHashMap left sums]
   (let [out     (LongLongHashMap.)
         visited (long-array 1)]
     (scan/ave-tuples-scan*
@@ -250,6 +283,7 @@
           (when (zero? (bit-and pos 4095)) (parallel/check!))
           (aset-long visited 0 (inc pos))
           (when (pos? n)
+            (when sums (add-value! sums e (lmdb/k entry)))
             (.put out e (Math/addExact (.get out e) n))))))
     out))
 
@@ -277,34 +311,38 @@
 
 (defn- probe-count
   "Count both attributes in one walk of an entity's sorted EAV entries."
-  ^long [iter ^long eid ^long a ^long b]
-  (loop [more? (lmdb/seek-key iter eid :id)
-         na    0
-         nb    0
-         seen  0]
-    (if more?
-      (let [aid (.getInt ^ByteBuffer (lmdb/next-val iter) 0)]
-        (when (= 4095 (bit-and seen 4095)) (parallel/check!))
-        (if (> aid (max a b))
-          (Math/multiplyExact na nb)
-          (recur (lmdb/has-next-val iter)
-                 (if (= aid a) (inc na) na)
-                 (if (= aid b) (inc nb) nb)
-                 (inc seen))))
-      (Math/multiplyExact na nb))))
+  ^long [iter ^long eid ^longs aids sums]
+  (let [a   (aget aids 0)
+        b   (aget aids 1)
+        src (aget aids 2)]
+    (loop [more? (lmdb/seek-key iter eid :id)
+           na    0
+           nb    0
+           seen  0]
+      (if more?
+        (let [^ByteBuffer value (lmdb/next-val iter)
+              aid               (.getInt value 0)]
+          (when (= 4095 (bit-and seen 4095)) (parallel/check!))
+          (when (= aid src) (add-value! sums eid value))
+          (if (> aid (max a b))
+            (Math/multiplyExact na nb)
+            (recur (lmdb/has-next-val iter)
+                   (if (= aid a) (inc na) na)
+                   (if (= aid b) (inc nb) nb)
+                   (inc seen))))
+        (Math/multiplyExact na nb)))))
 
 (defn- probe-totals
-  ^LongLongHashMap [lmdb ^LongArrayList ids a b]
-  (let [out (LongLongHashMap.)
-        aid (long (:db/aid a))
-        bid (long (:db/aid b))]
+  ^LongLongHashMap [lmdb ^LongArrayList ids a b sum-aid sums]
+  (let [out  (LongLongHashMap.)
+        aids (long-array [(:db/aid a) (:db/aid b) (or sum-aid -1)])]
     (cursor/scan lmdb c/eav
       (with-open [^AutoCloseable iter
                   (lmdb/val-iterator (lmdb/iterate-list-val-full dbi rtx cur))]
         (dotimes [j (.size ids)]
           (when (zero? (bit-and j 255)) (parallel/check!))
           (let [e (.get ids j)
-                n (probe-count iter e aid bid)]
+                n (probe-count iter e aids sums)]
             (when (pos? n) (.put out e n)))))
       (throw e))
     out))
@@ -339,9 +377,29 @@
      :probe-work work
      :scan-work  scan-size}))
 
+(defn- weighted-sum!
+  "Every prefix lies between the negative and positive subtotals. Check
+  both after weighting, including across entities for a global sum."
+  ^long [^longs group ^LongObjectHashMap sums ^long e ^long pairs]
+  (let [^longs state (when sums (.get sums e))
+        n            (if sums (aget state 2) 1)]
+    (when (neg? n) (throw (ArithmeticException.)))
+    (let [weight (quot pairs n)
+          pos    (if sums (aget state 0) e)
+          neg    (if sums (aget state 1) 0)
+          hi     (Math/multiplyExact pos weight)
+          lo     (Math/multiplyExact neg weight)]
+      (when group
+        (aset group 0 (Math/addExact (aget group 0) hi))
+        (aset group 1 (Math/addExact (aget group 1) lo)))
+      (+ hi lo))))
+
 (defn- reduce-counts
-  [^LongLongHashMap totals square? {:keys [grouped? entity-first?]}]
-  (let [ids (.longIterator (.keySet totals))]
+  [^LongLongHashMap totals square? sums {:keys [grouped? entity-first? sum]}]
+  (let [ids   (.longIterator (.keySet totals))
+        group (when (and sum
+                         (not grouped?))
+                (long-array 2))]
     (loop [rows  (transient [])
            total 0
            i     0]
@@ -349,17 +407,19 @@
       (if (.hasNext ids)
         (let [e (.next ids)
               m (.get totals e)
-              n (if square? (Math/multiplyExact m m) m)]
+              n (if square? (Math/multiplyExact m m) m)
+              v (if sum (weighted-sum! group sums e n) n)]
           (recur (if grouped?
-                   (conj! rows (if entity-first? [e n] [n e]))
+                   (conj! rows (if entity-first? [e v] [v e]))
                    rows)
                  (Math/addExact total n)
                  (inc i)))
         {:input-tuples total
          :rows (cond
                  grouped? (persistent! rows)
-                 (pos? total) [[total]]
-                 :else [])}))))
+                 (zero? total) []
+                 group [[(+ (aget group 0) (aget group 1))]]
+                 :else [[total]])}))))
 
 (defn execute
   "Pin selection and counting to one reader. Replan on a schema change."
@@ -376,15 +436,29 @@
               probe?   (= (:access access) :probe)
               square?  (and (not probe?)
                             (= a b))
-              totals   (if probe?
-                         (probe-totals lmdb ids a b)
-                         (let [left (counts lmdb a (domain ids))]
-                           (if square? left (counts lmdb b left))))
-              result   (reduce-counts totals square? choice)
-              summary  (assoc (if access (merge summary access) summary)
-                              :entities (.size totals)
-                              :input-tuples (:input-tuples result))]
-          (assoc context :rels [] :late-clauses []
-                 :fused-aggregation result
-                 :fused-aggregation-plan summary)))
+              sum-aid  (:sum-aid choice)
+              sums     (when sum-aid (LongObjectHashMap.))
+              totals
+              (if probe?
+                (probe-totals lmdb ids a b sum-aid sums)
+                (let [left (counts lmdb a (domain ids)
+                                   (when (= sum-aid (:db/aid a)) sums))]
+                  (if square?
+                    left
+                    (counts lmdb b left (when (= sum-aid (:db/aid b)) sums)))))
+              result
+              (try
+                (reduce-counts totals square? sums choice)
+                (catch ArithmeticException err
+                  ;; A different order could still succeed. Replay the
+                  ;; original aggregate before publishing any groups.
+                  (when-not (:sum choice) (throw err))))]
+          (if-not result
+            {:fallback :sum-overflow-risk}
+            (assoc context :rels [] :late-clauses []
+                   :fused-aggregation result
+                   :fused-aggregation-plan
+                   (assoc (if access (merge summary access) summary)
+                          :entities (.size totals)
+                          :input-tuples (:input-tuples result))))))
       (finally (i/return-rtx lmdb rtx)))))
