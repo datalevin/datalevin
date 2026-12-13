@@ -1,0 +1,21 @@
+[package]
+name = "datalevin-ffi"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+description = "C ABI for Datalevin (built on the datalevin facade API)"
+repository = "https://github.com/datalevin/datalevin"
+documentation = "https://github.com/datalevin/datalevin/blob/master/doc/rust-api.md"
+license.workspace = true
+publish = false
+
+[lib]
+name = "datalevin_ffi"
+path = "src/lib.rs"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[dependencies]
+datalevin = { path = "../datalevin" }
+
+[dev-dependencies]
+datalevin = { path = "../datalevin" }

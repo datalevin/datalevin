@@ -46,23 +46,43 @@
   8)
 
 (defn- split-first?
-  "Whether the source's estimates make aggregating first clearly cheaper. A
-  filtered rest of the query lets placement restrict the source instead,
-  and nothing prices that yet, so it keeps the placed plan. Estimates run in
-  their own runtime; a failure only declines."
-  [attempt {:keys [inner probe inner-args filtered?]}]
-  (when-not filtered?
-    (let [estimate #(try (attempt (fn [runtime]
-                                    (program/estimate! runtime % inner-args)))
-                         (catch clojure.lang.ExceptionInfo _ nil))
-          grouped  (estimate inner)
-          groups   (:rows grouped)
-          ;; Rows before grouping, when the source reports them.
-          read     (when groups
-                     (or (:join-rows grouped) (:rows (estimate probe))))]
-      (boolean (and groups read
-                    (< (* (long group-ratio) (double groups))
-                       (double read)))))))
+  "Whether aggregating first moves clearly fewer rows into the core than
+  the placed plan. Both read the source's filtered rows; the split returns
+  its G groups, and semijoin placement returns the R rows before grouping
+  restricted to the D join keys the rest of the query yields, about
+  R * D / G. Split when G * group-ratio < R * min(1, D / G). G and R are
+  the source's estimates. D is measured: the rest's distinct keys, stopped
+  at the count that decides. Estimates and the key count run in their own
+  runtimes; a failure only declines."
+  [attempt {:keys [inner probe inner-args filtered? outer-args]
+            keys-query :keys}]
+  (let [estimate #(try (attempt (fn [runtime]
+                                  (program/estimate! runtime % inner-args)))
+                       (catch clojure.lang.ExceptionInfo _ nil))
+        grouped  (estimate inner)
+        groups   (some-> (:rows grouped) double (max 1.0))
+        ;; Rows before grouping, when the source reports them.
+        read     (when groups
+                   (some-> (or (:join-rows grouped) (:rows (estimate probe)))
+                           double))
+        ratio    (double group-ratio)]
+    (boolean
+      (and groups read
+           (< (* ratio groups) read)
+           (or (not filtered?)
+               ;; The fewest keys for which the split still wins.
+               (when keys-query
+                 (let [needed (long (Math/ceil (/ (* ratio groups groups)
+                                                  read)))
+                       found  (try (count (attempt
+                                            (fn [runtime]
+                                              (program/query!
+                                                runtime
+                                                (assoc keys-query
+                                                       :limit needed)
+                                                outer-args))))
+                                   (catch clojure.lang.ExceptionInfo _ 0))]
+                   (>= found needed))))))))
 
 (defn run
   "Run or explain a query without native parse/result caches. Accept the

@@ -8,72 +8,135 @@
 ;; You must not remove this notice, or any other, from this software.
 ;;
 (ns ^:no-doc datalevin.query.execute.triangle
-  "Count triples over one materialized binary relation."
+  "Count or enumerate triangles over binary relations or reference indexes."
   (:require
    [datalevin.parser :as dp]
+   [datalevin.query.execute.triangle-index :as index]
    [datalevin.query.parallel :as parallel]
-   [datalevin.query.shape :as shape])
+   [datalevin.query.shape :as shape]
+   [datalevin.spill :as sp])
   (:import
-   [datalevin.parser Variable]
+   [clojure.lang IPersistentCollection]
+   [datalevin.parser FindRel Variable]
    [org.eclipse.collections.impl.list.mutable FastList]
    [org.eclipse.collections.impl.map.mutable.primitive LongObjectHashMap]
    [org.eclipse.collections.impl.set.mutable.primitive LongHashSet]))
 
 (def ^:dynamic *enabled?* true)
 
-(defn- layout
-  "Require all three unordered pairs and the complete aggregate identity.
-  The directions give either a cycle or a transitive triangle."
-  [{:keys [qfind qwith]} clauses source]
+(defn- output
+  "Only full triples have the same distinct identity as the edge intersection."
+  [{:keys [qfind qwith]}]
   (let [elements (dp/find-elements qfind)
         agg      (first elements)
         arg      (first (:args agg))]
-    (when (and (= 1 (count elements))
-               (dp/aggregate? agg)
-               (= 'count (get-in agg [:fn :symbol]))
-               (= 1 (count (:args agg)))
-               (instance? Variable arg)
-               (every? #(and (vector? %)
-                             (= source (shape/clause-source % '$)))
-                       clauses))
-      (let [vars  (into #{(:symbol arg)} (map :symbol) qwith)
-            edges (mapv shape/pattern-form clauses)]
-        (when (and (= 3 (count vars))
-                   (every? shape/binding-var? vars)
-                   (every? #(and (= 2 (count %))
-                                 (not= (first %) (second %))
-                                 (every? vars %))
-                           edges)
-                   (= 3 (count (set (map set edges)))))
-          (if (= 3 (count (set (map first edges)))) :cycle :transitive))))))
+    (cond
+      (and (= 1 (count elements))
+           (= 2 (count qwith))
+           (dp/aggregate? agg)
+           (= 'count (get-in agg [:fn :symbol]))
+           (= 1 (count (:args agg)))
+           (instance? Variable arg))
+      {:operator :triangle-count
+       :symbols  (into [(:symbol arg)] (map :symbol) qwith)}
+
+      (and (instance? FindRel qfind)
+           (empty? qwith)
+           (= 3 (count elements))
+           (every? #(instance? Variable %) elements))
+      {:operator :triangle-join :symbols (mapv :symbol elements)})))
+
+(defn- layout
+  "Normalize to a->b, b->c and either c->a or a->c. Keep the relation
+  used by each edge, independently of clause and projection order."
+  [symbols edges]
+  (let [vars  (set symbols)
+        pairs (mapv #(subvec % 0 2) edges)]
+    (when (and (= 3 (count vars))
+               (every? shape/binding-var? vars)
+               (every? #(and (not= (first %) (second %))
+                             (every? vars %))
+                       pairs)
+               (= 3 (count (set (map set pairs)))))
+      (let [starts (set (map first pairs))
+            cycle? (= 3 (count starts))
+            a      (if cycle?
+                     (ffirst pairs)
+                     (first (remove (set (map second pairs)) starts)))
+            b      (some (fn [[x y]]
+                           (when (and (= a x)
+                                      (starts y))
+                             y))
+                         pairs)
+            c      (first (disj vars a b))
+            labels (zipmap pairs (map peek edges))]
+        {:orientation (if cycle? :cycle :transitive)
+         :columns     (mapv {a 0 b 1 c 2} symbols)
+         :relations   (mapv labels [[a b] [b c] (if cycle? [c a] [a c])])}))))
+
+(defn- relation-plan
+  [sources relations cycle? columns]
+  (let [labels (distinct relations)
+        rows   (map sources labels)]
+    (when (every? #(or (and (coll? %)
+                            (counted? %))
+                       (instance? FastList %))
+                  rows)
+      (let [sizes (zipmap labels (map count rows))
+            total (reduce + (vals sizes))]
+        (when (and (<= 256 (apply min (vals sizes)))
+                   (index/hash-fits? sizes relations cycle?))
+          {:relations relations
+           :columns   columns
+           :summary   {:input-rows total}})))))
+
+(defn- db-edge [clause]
+  (let [[e attr v :as form] (shape/pattern-form clause)]
+    (when (and (= '$ (shape/clause-source clause '$))
+               (= 3 (count form))
+               (keyword? attr))
+      [e v attr])))
+
+(defn- relation-edge [clause]
+  (let [form (shape/pattern-form clause)]
+    (when (= 2 (count form))
+      (conj form (shape/clause-source clause '$)))))
+
+(defn- choose
+  [sources db? {:keys [operator symbols]} edges]
+  (when (every? some? edges)
+    (when-let [{:keys [orientation columns relations]} (layout symbols edges)]
+      (let [cycle? (= :cycle orientation)
+            choice (if db?
+                     (index/plan (sources '$) relations cycle? columns)
+                     (relation-plan sources relations cycle? columns))]
+        (when choice
+          (-> choice
+              (assoc :symbols symbols)
+              (update :summary assoc :operator operator
+                      :orientation orientation)))))))
 
 (defn plan
-  "Consider only a complete self-join with no residual clauses or bindings."
+  "Require exactly the three edges, with no residual filters or bindings."
   [{:keys [parsed-q sources late-clauses plan rels rules access-plans]}]
   (when (and *enabled?*
-             (= 2 (count (:qwith parsed-q)))
-             (= 3 (count late-clauses))
              (= 3 (count (:qorig-where parsed-q)))
-             (empty? plan)
              (empty? rels)
              (empty? rules)
-             (empty? access-plans)
-             (vector? (first late-clauses)))
-    (let [source (shape/clause-source (first late-clauses) '$)
-          rows   (sources source)]
-      (when (and (or (and (coll? rows)
-                          (counted? rows))
-                     (instance? FastList rows))
-                 (<= 256 (count rows)))
-        (when-let [kind (layout parsed-q late-clauses source)]
-          ;; Budget for a map and a small set per distinct source. A cycle
-          ;; also needs the incoming edges. Keep large joins on the spill path.
-          (let [bytes (* (long (count rows)) (if (= kind :cycle) 384 192))]
-            (when (<= bytes (quot (.maxMemory (Runtime/getRuntime)) 8))
-              {:source  source
-               :summary {:operator :triangle-count
-                         :orientation kind
-                         :input-rows (count rows)}})))))))
+             (empty? access-plans))
+    (when-let [out (output parsed-q)]
+      (let [where (:qorig-where parsed-q)]
+        (cond
+          (and (= 3 (count late-clauses))
+               (empty? plan)
+               (every? vector? late-clauses))
+          (choose sources false out (mapv relation-edge late-clauses))
+
+          (and (empty? late-clauses)
+               (= 1 (count sources))
+               (= 1 (count (:qin parsed-q)))
+               (every? vector? where))
+          (choose sources true out (mapv db-edge where)))))))
 
 (def ^:private objects-class (class (object-array 0)))
 
@@ -102,59 +165,112 @@
                 b (nth row 1)]
             (when (and (int? a)
                        (int? b))
-              (let [new? (add-edge! forward a b)]
-                (when (and new? reverse-edges)
+              (let [new? (if forward
+                           (add-edge! forward a b)
+                           (add-edge! reverse-edges b a))]
+                (when (and new?
+                           forward
+                           reverse-edges)
                   (add-edge! reverse-edges b a))
                 (recur (next xs) (inc n) (if new? (inc edges) edges)))))))
       edges)))
 
 (defn- overlap
   "Probe the larger set once per neighbor of the smaller endpoint."
-  ^long [^LongHashSet a ^LongHashSet b]
+  ^long [^LongHashSet a ^LongHashSet b ^long middle emit]
   (let [swap?              (> (.size a) (.size b))
         iter               (.longIterator (if swap? b a))
         ^LongHashSet other (if swap? a b)]
     (loop [i 0
            n 0]
       (if (.hasNext iter)
-        (do
+        (let [c   (.next iter)
+              hit (.contains other c)]
           (when (== 1023 (bit-and i 1023)) (parallel/check!))
-          (recur (inc i) (if (.contains other (.next iter)) (inc n) n)))
+          (when (and hit
+                     emit)
+            (emit middle c))
+          (recur (inc i) (if hit (inc n) n)))
         n))))
 
-(defn- count-from
-  ^long [^LongObjectHashMap forward ^LongHashSet outgoing candidates]
+(defn- visit-from
+  ^long [^LongObjectHashMap forward ^LongHashSet outgoing candidates emit]
   (let [bs (.longIterator outgoing)]
     (loop [i 0
            n 0]
       (if (.hasNext bs)
-        (let [cs (.get forward (.next bs))]
+        (let [b  (.next bs)
+              cs (.get forward b)]
           (when (== 255 (bit-and i 255)) (parallel/check!))
-          (recur (inc i) (if cs (+ n (overlap cs candidates)) n)))
+          (recur (inc i) (if cs (+ n (overlap cs candidates b emit)) n)))
         n))))
 
-(defn- triangle-count
+(defn- visit-triangles
   "For each (a,b), count c in out(b) intersected with out(a) or in(a).
   Each assignment counts once, including assignments with repeated IDs."
-  ^long [^LongObjectHashMap forward ^LongObjectHashMap closing]
-  (let [nodes (.longIterator (.keySet forward))]
+  ^long [^LongObjectHashMap driver ^LongObjectHashMap forward
+         ^LongObjectHashMap closing emit]
+  (let [nodes (.longIterator (.keySet driver))]
     (loop [n 0]
       (if (.hasNext nodes)
         (let [a (.next nodes)]
           (parallel/check!)
           (if-let [candidates (.get closing a)]
-            (recur (+ n (count-from forward (.get forward a) candidates)))
+            (let [accept (when emit (fn [b c] (emit a b c)))]
+              (recur (+ n (visit-from forward (.get driver a)
+                                      candidates accept))))
             (recur n)))
         n))))
 
-(defn execute [context {:keys [source summary]}]
-  (let [forward (LongObjectHashMap.)
-        inverse (when (= :cycle (:orientation summary)) (LongObjectHashMap.))
-        rows    (get-in context [:sources source])]
-    (when-let [edges (index-edges! rows forward inverse)]
-      (let [n (triangle-count forward (or inverse forward))]
+(defn- collector
+  [^IPersistentCollection rows [i j k]]
+  (fn [a b c]
+    (let [values [a b c]]
+      (.cons rows [(values i) (values j) (values k)]))))
+
+(defn- hash-join
+  [context {:keys [lmdb attrs aids relations]} cycle? emit]
+  (let [[ab bc ac :as labels] (or attrs relations)
+        forward               (if cycle? [ab bc] labels)
+        graphs                (into {} (map #(vector % (LongObjectHashMap.)))
+                                    (distinct forward))
+        closing               (if cycle? (LongObjectHashMap.) (graphs ac))]
+    (loop [remaining (distinct labels)
+           edges     0]
+      (if-let [label (first remaining)]
+        (let [graph   (graphs label)
+              inverse (when (and cycle?
+                                 (= label ac))
+                        closing)
+              n       (if lmdb
+                        (index/visit-edges
+                          lmdb (aids label)
+                          (fn [a b]
+                            (when graph (add-edge! graph a b))
+                            (when inverse (add-edge! inverse b a))))
+                        (index-edges! (get-in context [:sources label])
+                                      graph inverse))]
+          (when n
+            (recur (next remaining) (+ edges (long n)))))
+        [edges (visit-triangles (graphs ab) (graphs bc) closing emit)]))))
+
+(defn execute
+  [context {:keys [lmdb summary symbols columns access] :as choice}]
+  (parallel/check!)
+  (let [cycle? (= :cycle (:orientation summary))
+        out    (when (= :triangle-join (:operator summary))
+                 (sp/new-spillable-set))
+        emit   (when out (collector out columns))
+        run    #(if (= access :postings)
+                  (index/execute choice cycle? emit)
+                  (hash-join context choice cycle? emit))]
+    (when-let [[edges n] (if lmdb (index/on-snapshot choice run) (run))]
+      (let [report (assoc summary :edge-count edges :triangles n)
+            done   (assoc context :rels [] :late-clauses [])]
         (parallel/check!)
-        (assoc context :rels [] :late-clauses []
-               :fused-aggregation {:input-tuples n :rows (if (pos? n) [[n]] [])}
-               :fused-aggregation-plan
-               (assoc summary :edge-count edges :triangles n))))))
+        (if out
+          (assoc done :result-set out :terminal-collected-symbols symbols
+                 :triangle-join-plan report)
+          (assoc done :fused-aggregation-plan report
+                 :fused-aggregation
+                 {:input-tuples n :rows (if (pos? n) [[n]] [])}))))))

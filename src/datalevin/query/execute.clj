@@ -527,7 +527,7 @@
           (triangle/execute context choice)
           (shared-neighbor/execute context (::shared-neighbor/plan context)))
         (-> context
-            (dissoc ::shared-neighbor/plan ::triangle/plan
+            (dissoc ::shared-neighbor/plan ::triangle/plan :triangle-join-plan
                     :fused-aggregation-plan)
             live-projection/plan
             aggregate-plan/plan-local-minima
@@ -695,8 +695,15 @@
     (or (choose ::fused/plan (fused/plan context))
         (choose ::plan-grouped-reference/plan (grouped-reference/plan context))
         (choose ::factored/plan (factored/plan context))
-        (choose ::shared-neighbor/plan (shared-neighbor/plan context))
-        (choose ::triangle/plan (triangle/plan context)))))
+        (choose ::shared-neighbor/plan (shared-neighbor/plan context)))))
+
+(defn- plan-triangle [context]
+  (when-let [{:keys [summary] :as choice} (triangle/plan context)]
+    (if (= :triangle-join (:operator summary))
+      (assoc context ::triangle/plan choice :triangle-join-plan summary)
+      (when qagg/*unique-group-aggregation?*
+        (assoc context ::triangle/plan choice
+               :fused-aggregation-plan summary)))))
 
 (defn -q
   [context run?]
@@ -711,6 +718,7 @@
           context    (or (when (and ordinary?
                                     qagg/*unique-group-aggregation?*)
                            (plan-aggregation context))
+                         (when ordinary? (plan-triangle context))
                          (when (and ordinary?
                                     (nil? result-set))
                            (-> context

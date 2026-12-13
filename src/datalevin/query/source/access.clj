@@ -889,6 +889,33 @@
                                 (map #(vector (:id %) rank))
                                 ready)))))
              deferred?     #(contains? ranks (:id %))
+             ;; A lookup with an unknown count whose keys all come from
+             ;; native reads that run first ranks by those reads' smallest
+             ;; known size, as one row per key. Without it, any counted
+             ;; scan would run first, however few keys the reads leave.
+             early-rows    (reduce (fn [n operator]
+                                     (if-let [rows (and (early? operator)
+                                                        (:binding-rows
+                                                          (:step operator)))]
+                                       (min (double n) (double rows))
+                                       n))
+                                   Double/POSITIVE_INFINITY
+                                   operators)
+             ranked        (if (Double/isInfinite early-rows)
+                             candidates
+                             (sort-by
+                               (fn [plan]
+                                 (let [[unknown rows] (count-key plan)
+                                       requires (:requires (options plan))]
+                                   (cond
+                                     (zero? (long unknown)) [0 (double rows)]
+                                     (and (seq requires)
+                                          (every? #(contains?
+                                                     preferred (:variable %))
+                                                  requires))
+                                     [0 early-rows]
+                                     :else [1 0.0])))
+                               candidates))
              core-choice   (fn [operator]
                              {:kind      :core
                               :value     operator
@@ -937,7 +964,7 @@
                         :unavailable? (and
                                         (= :once (:opens p))
                                         (:spent? p))}))
-                   candidates)
+                   ranked)
                  (mapcat
                    #(map core-choice
                          (remove (comp seq :requires) (alternatives %)))

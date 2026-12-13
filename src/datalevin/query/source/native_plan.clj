@@ -516,12 +516,33 @@
                              [(get bindings (:symbol v))])]
              (cond
                (instance? Constant e) 1
+               ;; Built-in types only: counting a custom value would call
+               ;; its ordering function during planning.
                (and known
                     (some? (first known))
-                    (get-in snapshot [:schema attr]))
+                    (#{:db.type/long :db.type/ref :db.type/string
+                       :db.type/keyword :db.type/boolean :db.type/instant
+                       :db.type/uuid}
+                      (get-in snapshot [:schema attr :db/valueType])))
                (try (long (i/av-size (.-store ^DB database) attr
                                      (first known)))
-                    (catch Exception _ nil))))
+                    (catch Exception _ nil))
+
+               ;; Range filters on the value bound it by the smallest range.
+               (and (instance? Variable v)
+                    (#{:db.type/long :db.type/instant}
+                      (get-in snapshot [:schema attr :db/valueType]))
+                    (some :range constraints))
+               (let [edge #(when-not (keyword? %) %)
+                     sizes
+                     (keep (fn [{[[_ lo] [_ hi]] :range}]
+                             (when (or (edge lo) (edge hi))
+                               (try (long (i/av-range-size
+                                            (.-store ^DB database) attr
+                                            (edge lo) (edge hi)))
+                                    (catch Exception _ nil))))
+                           constraints)]
+                 (when (seq sizes) (reduce min sizes)))))
            :binding-inputs
            (when (get-in snapshot [:schema (:value attribute)])
              (cond-> #{}

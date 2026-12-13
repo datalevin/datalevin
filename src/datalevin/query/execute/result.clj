@@ -246,15 +246,15 @@
             post-top-k-enrichment aggregate-enrichment access-path-execution
             explain-actual-result-size keyed-group-reduction
             terminal-result-collection unique-group-aggregation
-            fused-aggregation-plan fused-aggregation-fallback]
+            triangle-join-plan fused-aggregation-plan fused-aggregation-fallback]
      :as   context}]
    (when qplan/*explain*
      (let [{:keys [^long planning-time ^long parsing-time ^long building-time]}
            @qplan/*explain*
            memo-summary     (some-> property-memo qo/property-memo-summary)
-           aggregation-kind (:operator fused-aggregation-plan)
-           selected-summary (if fused-aggregation-plan
-                              {:kind aggregation-kind}
+           special-plan     (or triangle-join-plan fused-aggregation-plan)
+           selected-summary (if special-plan
+                              {:kind (:operator special-plan)}
                               (:selected memo-summary))
            runtime-post-top-k
            (:post-top-k-enrichment @qplan/*explain*)
@@ -277,13 +277,13 @@
                                       [(:out (last steps))
                                        :tuples-count]))))
                    e)) plan))
-           explained-plan   (or fused-aggregation-plan
+           explained-plan   (or special-plan
                                 access-path-execution
                                 conventional-plan)
            executed-summary
            (cond
              (not run?)             {:kind :not-run}
-             fused-aggregation-plan {:kind aggregation-kind}
+             special-plan           selected-summary
              access-path-execution
              (cond-> selected-summary
                (:fallback access-path-execution)

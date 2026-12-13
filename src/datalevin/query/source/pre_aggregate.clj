@@ -188,7 +188,8 @@
   query that can aggregate one source's part first, else nil. The outer
   arguments end with the binding for the inner rows; callers append them.
   :probe is the inner query without grouping, and :filtered? tells whether
-  the rest of the query filters its rows."
+  the rest of the query filters its rows. :keys finds the rest's distinct
+  join keys, over the outer arguments."
   [query arguments]
   (let [qm (query-map query)]
     (when (and qm
@@ -307,6 +308,18 @@
                                           (let [v (peek %)]
                                             (not (or (symbol? v) (coll? v)))))
                                      rest-where))
+                 ;; The rest's distinct join keys: how far placement could
+                 ;; restrict the source.
+                 :keys       (when-let [j (seq (filter rest-vars k))]
+                               (cond-> {:find  (vec j)
+                                        :in    (pop outer-in)
+                                        :where rest-where}
+                                 (:timeout qm)
+                                 (assoc :timeout (:timeout qm))
+                                 (:query-source qm)
+                                 (assoc :query-source
+                                        (narrow (:query-source qm)
+                                                #(dissoc % source)))))
                  :inner-args (into [(sources source)] (map scalars) used)
                  :outer      outer
                  :outer-args (into []

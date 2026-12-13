@@ -4,6 +4,7 @@
    [datalevin.core :as d]
    [datalevin.query :as q]
    [datalevin.query.execute.triangle :as triangle]
+   [datalevin.query.execute.triangle-index :as index]
    [datalevin.test.core :refer [db-fixture]]
    [datalevin.timeout :as timeout])
   (:import
@@ -19,6 +20,14 @@
   '[:find (count ?c) . :with ?a ?b :in $edges :where
     [$edges ?c ?a] [$edges ?b ?c] [$edges ?a ?b]])
 
+(def ^:private cycle-rows
+  '[:find ?c ?b ?a :in $edges :where
+    [$edges ?c ?a] [$edges ?b ?c] [$edges ?a ?b]])
+
+(def ^:private transitive-rows
+  '[:find ?c ?a ?b :in $edges :where
+    [$edges ?a ?c] [$edges ?b ?c] [$edges ?a ?b]])
+
 (defn- pad [edges]
   (into (vec edges) (for [i (range 256)] [(+ 1000 i) (+ 2000 i)])))
 
@@ -26,6 +35,50 @@
   (binding [triangle/*enabled?* false
             q/*cache?*          false]
     (d/q form rows)))
+
+(deftest enumerate-directed-triples
+  (let [edges (pad [[1 2] [2 3] [3 1] [1 3] [1 2] [-1 -1]])
+        rows  (mapv object-array edges)]
+    (doseq [[query kind expected]
+            [[cycle-rows :cycle #{[3 2 1] [1 3 2] [2 1 3] [-1 -1 -1]}]
+             [transitive-rows :transitive #{[3 1 2] [-1 -1 -1]}]]]
+      (let [plan (d/explain {:run? true} query rows)]
+        (is (= expected (:result plan) (ordinary query rows) (d/q query rows)))
+        (is (= :triangle-join (get-in plan [:executed-plan-alternative :kind])))
+        (is (= kind (get-in plan [:plan :orientation])))
+        (is (= (count expected) (get-in plan [:plan :triangles])))
+        (is (nil? (:fused-aggregation plan)))))
+    (let [query (into cycle-rows '[:order-by [0 :asc] :offset 1 :limit 2])]
+      (is (= (ordinary query edges) (d/q query edges))))
+    (let [query (into transitive-rows '[:keys c a b])]
+      (is (= (set (ordinary query edges)) (set (d/q query edges)))))
+    (is (empty? (d/q cycle-rows (pad []))))))
+
+(deftest enumerate-compared-with-binary-joins
+  (doseq [seed (range 5)]
+    (let [rng   (Random. seed)
+          edges (vec (repeatedly 300
+                                 #(vector (.nextInt rng 35)
+                                          (.nextInt rng 35))))]
+      (doseq [form [cycle-rows transitive-rows
+                    '[:find ?x ?z ?y :in $r :where
+                      [$r ?z ?y] [$r ?x ?y] [$r ?x ?z]]]]
+        (let [plan (d/explain {:run? true} form edges)]
+          (is (= :triangle-join (get-in plan [:plan :operator])))
+          (is (= (ordinary form edges) (:result plan))))))))
+
+(deftest enumeration-fallback
+  (let [edges (pad [[1 2] [2 3] [3 1]])]
+    (doseq [[form data]
+            [[cycle-rows (subvec edges 0 3)]
+             [cycle-rows (conj edges [:a :b] [:b :c] [:c :a])]
+             [(into cycle-rows '[[(< ?a ?b)]]) edges]
+             ['[:find ?a ?c :in $r :where
+                [$r ?a ?b] [$r ?b ?c] [$r ?c ?a]] edges]]]
+      (let [plan (d/explain {:run? true} form data)]
+        (is (not= :triangle-join (get-in plan [:executed-plan-alternative
+                                               :kind])))
+        (is (= (ordinary form data) (:result plan)))))))
 
 (deftest directed-triples
   (let [edges (pad [[5 1] [1 -2] [5 -2] [5 -2] [-2 5]
@@ -66,6 +119,8 @@
                     (range 1 2049))
         plan  (d/explain {:run? true} transitive (mapv object-array edges))]
     (is (= :triangle-count (get-in plan [:fused-aggregation :operator])))
+    (is (= (set (map (fn [i] [i (- i) 0]) (range 1 2049)))
+           (d/q transitive-rows edges)))
     (is (= [[2048]] (:result plan)))))
 
 (deftest sources-and-bindings
@@ -74,8 +129,13 @@
         form  '[:find (count ?a) :with ?b ?c :in $r $s :where
                 [$r ?a ?b] [$s ?b ?c] [$r ?a ?c]]
         plan  (d/explain {:run? true} form data other)]
-    (is (nil? (:fused-aggregation plan)))
+    (is (= :triangle-count (get-in plan [:plan :operator])))
     (is (empty? (:result plan)))
+    (let [rows '[:find ?c ?b ?a :in $r $s :where
+                 [$r ?a ?b] [$s ?b ?c] [$r ?a ?c]]
+          plan (d/explain {:run? true} rows data other)]
+      (is (= :triangle-join (get-in plan [:plan :operator])))
+      (is (empty? (:result plan))))
     (testing "a prepared query uses the relation supplied on each call"
       (with-open [conn (d/create-conn nil)]
         (let [query '[:find (count ?a) :with ?b ?c :in $ $r :where
@@ -83,7 +143,120 @@
               read! (d/prepare-q @conn query)]
           (is (= [[1]] (read! [data])))
           (is (empty? (read! [other])))
-          (is (= [[2]] (read! [(conj data [1 4] [2 4])]))))))))
+          (is (= [[2]] (read! [(conj data [1 4] [2 4])]))))
+        (let [query '[:find ?b ?c ?a :in $ $r :where
+                      [$r ?a ?b] [$r ?b ?c] [$r ?c ?a]]
+              read! (d/prepare-q @conn query)]
+          (is (empty? (read! [data])))
+          (is (= #{[2 3 1] [3 1 2] [1 2 3]} (read! [(conj data [3 1])])))
+          (is (empty? (read! [other]))))))))
+
+(deftest different-relations
+  (let [ab (pad [[1 2] [1 2] [4 4]])
+        bc (pad [[2 3] [4 4]])
+        ca (pad [[3 1] [4 4] [3 1]])
+        q  '[:find ?c ?a ?b :in $ab $bc $ca :where
+             [$bc ?b ?c] [$ab ?a ?b] [$ca ?c ?a]]
+        p  (d/explain {:run? true} q ab bc ca)]
+    (is (= :triangle-join (get-in p [:plan :operator])))
+    (is (= #{[3 1 2] [4 4 4]} (:result p)))
+    (is (= (:result p)
+           (binding [triangle/*enabled?* false] (d/q q ab bc ca))))
+    (let [p (d/explain {:run? true} q ab bc (conj ca [:a :b]))]
+      (is (not= :triangle-join (get-in p [:executed-plan-alternative :kind])))
+      (is (= #{[3 1 2] [4 4 4]} (:result p))))))
+
+(def ^:private many-ref
+  {:db/valueType :db.type/ref :db/cardinality :db.cardinality/many})
+
+(def ^:private db-cycle
+  '[:find ?c ?a ?b :where
+    [?b :r/bc ?c] [?c :r/ca ?a] [?a :r/ab ?b]])
+
+(def ^:private db-transitive
+  '[:find ?c ?a ?b :where
+    [?a :r/ac ?c] [?b :r/bc ?c] [?a :r/ab ?b]])
+
+(defn- check-access [db form access]
+  (let [expected (ordinary form db)]
+    (doseq [mode [nil :hash :postings]]
+      (binding [index/*access* mode
+                q/*cache?*     false]
+        (let [p (d/explain {:run? true} form db)]
+          (is (= (or mode access) (get-in p [:plan :access])))
+          (is (= expected (d/q form db))))))))
+
+(deftest indexed-triangles
+  (with-open [conn (d/create-conn nil {:r/ab {:db/valueType :db.type/ref}
+                                       :r/bc many-ref
+                                       :r/ca many-ref
+                                       :r/ac many-ref
+                                       :r/n  {:db/valueType :db.type/long}})]
+    (d/transact! conn
+                 (mapv (fn [i]
+                         {:db/id i :r/ab i :r/n i
+                          :r/bc [i (+ i 1)] :r/ca [i 1]
+                          :r/ac [i (+ i 2)]})
+                       (range 1 301)))
+    (let [db @conn]
+      (is (= 300 (count (ordinary db-transitive db))))
+      (check-access db db-transitive :postings)
+      (check-access db db-cycle :postings)
+      (check-access db '[:find (count ?a) . :with ?b ?c :where
+                         [?a :r/ab ?b] [?b :r/bc ?c] [?c :r/ca ?a]]
+                    :postings)
+      (check-access db '[:find ?b ?c ?a :where
+                         [?a :r/bc ?b] [?b :r/bc ?c] [?a :r/bc ?c]]
+                    :hash)
+      (doseq [form [(into db-cycle '[[(< ?a ?b)]])
+                    (assoc db-cycle 7 '[?a :r/n ?b])
+                    '[:find ?a ?b :where
+                      [?a :r/ab ?b] [?b :r/bc ?c] [?c :r/ca ?a]]]]
+        (let [p (d/explain {:run? true} form db)]
+          (is (not= :triangle-join (get-in p [:plan :operator])))
+          (is (= (ordinary form db) (:result p))))))))
+
+(deftest indexed-random-graphs
+  (with-open [conn (d/create-conn nil {:r/ab many-ref :r/bc many-ref
+                                       :r/ca many-ref :r/ac many-ref})]
+    (let [rng (Random. 42)]
+      (d/transact! conn (vec (for [attr [:r/ab :r/bc :r/ca :r/ac]
+                                   _    (range 400)]
+                               [:db/add (inc (.nextInt rng 48)) attr
+                                (inc (.nextInt rng 48))]))))
+    (doseq [form [db-transitive db-cycle
+                  '[:find (count ?b) :with ?a ?c :where
+                    [?c :r/ca ?a] [?b :r/bc ?c] [?a :r/ab ?b]]
+                  '[:find ?a ?c ?b :where
+                    [?b :r/ab ?c] [?a :r/ab ?b] [?c :r/ab ?a]
+                    :order-by [0 :asc 1 :asc 2 :asc] :offset 2 :limit 10]]]
+      (check-access @conn form :hash))))
+
+(deftest indexed-snapshot-and-fallback
+  (let [form '[:find ?a ?b ?c :where
+               [?a :r/link ?b] [?b :r/link ?c] [?c :r/link ?a]]
+        rows (mapv (fn [i] {:db/id i :r/link [i]}) (range 1 301))]
+    (with-open [conn (d/create-conn nil {:r/link many-ref})]
+      (d/transact! conn (subvec rows 0 3))
+      (is (not= :triangle-join (get-in (d/explain {} form @conn)
+                                       [:plan :operator])))
+      (d/transact! conn (subvec rows 3))
+      (let [read! (d/prepare-q @conn form)]
+        (is (= 300 (count (read! []))))
+        (d/with-transaction [tx conn]
+          (d/transact! tx [[:db/retract 1 :r/link 1]])
+          (let [p (d/explain {:run? true} form @tx)]
+            (is (not= :triangle-join (get-in p [:plan :operator])))
+            (is (= 299 (count (:result p)))))
+          (d/abort-transact tx))
+        (is (= 300 (count (read! []))))
+        (d/transact! conn [[:db/retract 2 :r/link 2]])
+        (is (= 299 (count (read! []))))))
+    (with-open [conn (d/create-conn nil {:r/link {:db/valueType :db.type/ref}})]
+      (d/transact! conn (mapv #(assoc % :r/link (:db/id %)) rows))
+      (let [p (d/explain {:run? true} form @conn)]
+        (is (not= :triangle-join (get-in p [:plan :operator])))
+        (is (= 300 (count (:result p))))))))
 
 (deftest ordinary-fallback
   (let [data (pad [[1 2] [2 3] [1 3] [1 4] [2 4]])]
@@ -116,6 +289,10 @@
       (is (= [{:rows 261 :consumers 3}] (:shared-independent-relations plan)))
       (is (= :triangle-count (get-in plan [:fused-aggregation :operator])))
       (is (= [[2]] (:result plan) (ordinary form @conn) (d/q form @conn)))
+      (let [form (into '[:find ?c ?a ?b :in $ :where] (take-last 3 form))
+            plan (d/explain {:run? true} form @conn)]
+        (is (= :triangle-join (get-in plan [:executed-plan-alternative :kind])))
+        (is (= #{[3 1 2] [4 1 2]} (ordinary form @conn) (:result plan))))
       (testing "an empty shared selection produces no group"
         (let [none (list 'q query '$ 0)
               form (into '[:find (count ?a) :with ?b ?c :in $ :where]

@@ -930,7 +930,17 @@ performed requests, and the heuristic `:budget-ns`. These observations remain
 separate from access cardinalities and executed cursor work.
 
 Smaller qualifying counts come first. Missing, unknown, or expired counts follow
-qualifying ones and use structural ordering among themselves. Explanations report
+qualifying ones and use structural ordering among themselves.
+
+Native reads count their rows when the value is known before execution: a
+constant or captured scalar is counted from the attribute-value index, and a
+range filter on a long or instant value from the index range. Other types,
+including custom ones, are not counted, so planning never calls user code. A
+counted provider scan of at most 256 rows runs before native reads only
+when it is smaller than every counted native read. A dependent lookup with
+an unknown count whose keys all come from native reads that run first ranks
+as if it returned one row per key of the smallest counted read. These are
+advisory: the scheduler still proves every dependency. Explanations report
 `:selection :cardinality` when qualifying counts rank candidates, otherwise
 `:selection :structural`. Fresh time hints additionally guide complete-path
 lookahead as described below. Transfer-byte fields remain diagnostic. A

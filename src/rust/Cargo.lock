@@ -191,6 +191,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "datalevin-ffi"
+version = "0.1.0"
+dependencies = [
+ "datalevin",
+]
+
+[[package]]
 name = "datalevin-test-adapter"
 version = "0.1.0"
 dependencies = [
