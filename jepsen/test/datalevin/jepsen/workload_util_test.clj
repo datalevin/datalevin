@@ -17,7 +17,9 @@
    [datalevin.jepsen.local :as local]
    [jepsen.checker :as checker]
    [jepsen.client :as client]
-   [jepsen.history :as history]))
+   [jepsen.history :as history])
+  (:import
+   [java.time OffsetDateTime]))
 
 (use-fixtures :once test-support/quiet-logs-fixture)
 
@@ -110,7 +112,7 @@
         result  (checker/check
                  (#'register/register-checker)
                  {:name "register-indeterminate-cas-smoke"
-                  :start-time "20260710T000000"}
+                  :start-time (OffsetDateTime/parse "2026-07-10T00:00:00Z")}
                  (history/history history)
                  nil)]
     (is (true? (get-in result [:results 0 :linearizable :valid?]))

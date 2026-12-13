@@ -433,7 +433,7 @@ The query-map `:query-source` value accepts these options:
 | `:sources` | Source-symbol map of `{:consistency ...}` overrides for declared external aliases. |
 | `:limits` | Overrides for the shared resource limits shown below. |
 | `:native-extrema` | Optional map from an aggregate input variable to `{:source $alias :attribute :mapped/text}`. Explicitly requests that source column's native text ordering for `min`/`max`; ordinary Datalog extrema retain their usual semantics. Requires the optional session protocol below. |
-| `:planning` | `:max-alternatives` (default `32`), `:estimate-max-age-ms` (default `300000`), `:estimate-budget-ms` (default `100`), `:estimate-max-requests` (default `8`), `:cost-model` (default `:elapsed`, also `:cardinality`), `:local-row-ns` (default `1000`), and `:local-column-ns` (default `250`). Local cost coefficients are nonnegative integers. Estimate age limits ranking; either preparation cap set to zero disables optional probes. |
+| `:planning` | `:max-alternatives` (default `32`), `:estimate-max-age-ms` (default `300000`), `:estimate-budget-ms` (default `100`), `:estimate-max-requests` (default `8`), `:cost-model` (default `:elapsed`, also `:cardinality`), `:local-row-ns` (default `1000`), `:local-column-ns` (default `250`), and `:pre-aggregate?` (default `true`; see [Aggregation before cross-source joins](#aggregation-before-cross-source-joins)). Local cost coefficients are nonnegative integers. Estimate age limits ranking; either preparation cap set to zero disables optional probes. |
 
 For example, put limits inside `:limits`, rather than directly under
 `:query-source`:
@@ -989,6 +989,32 @@ Prefix comparisons additionally report `:cost-scope :mandatory-prefix`;
 their costs exclude the opaque suffix and are not whole-query predictions.
 `:union-selection` reports the comparison scope, original/candidate/selected
 costs, bounded candidate search, and chosen binding inputs.
+
+### Aggregation before cross-source joins
+
+A grouped query whose aggregated variables all belong to one entity `?t` of
+one source `$S` can aggregate that source's part first. The `$S` patterns on
+`?t`, and the scalar predicates over their variables and scalar inputs, run
+as a child query grouped by K: the variables of that part that the rest of
+the query or the result uses. The child query shares the invocation's
+control and limits, so a source that delegates whole queries computes the
+groups itself. The rest of the query then reads the partial rows as a
+relation input, with K outside the result in `:with`, and adds the partials.
+Single-body rules are inlined first, so their `$S` patterns can join the part.
+
+The rewrite applies only when it gives the same answer: `?t` is in `:find`
+or `:with`, the rest of the query does not use `?t` or the aggregated
+variables, every K variable is the value of a cardinality-one attribute of
+`?t`, other `:with` variables are grouping variables, and each aggregate is
+`count` or a `sum` of a `:bigdec` attribute without a bound
+`*math-context*`. Each `?t` then has one K value, and each (K value, group)
+pair contributes once, as each `?t` did. Long sums can overflow at a
+different step, and floating sums depend on order, so they stay unsplit.
+Queries with `:having`, ordering, limits, or other find shapes also stay
+unsplit. Set `:planning {:pre-aggregate? false}` to disable the rewrite.
+Explanations of a split query add `:pre-aggregate` with the child query's
+explanation and both generated queries; a plan-only explanation plans the
+outer query over no partial rows.
 
 A nested grouped `q` can use a batched lookup when a mandatory outer EAV
 pattern restricts its single group key by a literal attribute value. The

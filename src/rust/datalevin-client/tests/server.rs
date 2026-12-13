@@ -676,3 +676,138 @@ fn concurrent_renewal_waiter_respects_its_deadline() {
 
     victim.close();
 }
+
+#[test]
+#[ignore = "live JVM server required: DATALEVIN_TEST_SERVER"]
+fn missing_wire_capabilities_disables_compression() {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+
+    fn read_raw_frame(stream: &mut std::net::TcpStream) -> Option<Vec<u8>> {
+        let mut header = [0u8; 5];
+        stream.read_exact(&mut header).ok()?;
+        let total = u32::from_be_bytes(header[1..].try_into().unwrap()) as usize;
+        if total < 5 {
+            return None;
+        }
+        let mut frame = header.to_vec();
+        let mut rest = vec![0u8; total - 5];
+        stream.read_exact(&mut rest).ok()?;
+        frame.extend_from_slice(&rest);
+        Some(frame)
+    }
+
+    let addr = server_addr();
+    let list_fmt = Arc::new(Mutex::new(None::<u8>));
+    let listener = TcpListener::bind("127.0.0.1:0").expect("proxy bind");
+    let proxy_addr = listener.local_addr().unwrap().to_string();
+    {
+        let list_fmt = list_fmt.clone();
+        let target = addr.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut client) = stream else { continue };
+                let Ok(mut upstream) = std::net::TcpStream::connect(&target) else {
+                    continue;
+                };
+                let mut c2s_in = client.try_clone().unwrap();
+                let mut c2s_out = upstream.try_clone().unwrap();
+                let seen = list_fmt.clone();
+                std::thread::spawn(move || {
+                    while let Some(frame) = read_raw_frame(&mut c2s_in) {
+                        if frame
+                            .windows(b"list-databases".len())
+                            .any(|w| w == b"list-databases")
+                        {
+                            let mut slot = seen.lock().unwrap();
+                            if slot.is_none() {
+                                *slot = Some(frame[0]);
+                            }
+                        }
+                        if c2s_out.write_all(&frame).is_err() {
+                            break;
+                        }
+                    }
+                });
+                std::thread::spawn(move || {
+                    while let Some(frame) = read_raw_frame(&mut upstream) {
+                        if frame
+                            .windows(b"set-client-id-ok".len())
+                            .any(|w| w == b"set-client-id-ok")
+                        {
+                            // Strip :wire-capabilities from the
+                            // registration reply.
+                            let value = datalevin_codec::nippy::fast_thaw(&frame[5..])
+                                .expect("thaw registration reply");
+                            let stripped = match value {
+                                N::Map(entries) => N::Map(
+                                    entries
+                                        .into_iter()
+                                        .filter(|(k, _)| {
+                                            !matches!(k, N::Keyword(name) if &**name == "wire-capabilities")
+                                        })
+                                        .collect(),
+                                ),
+                                other => other,
+                            };
+                            let payload = datalevin_codec::nippy::fast_freeze(&stripped)
+                                .expect("freeze stripped reply");
+                            let mut out = vec![0x02u8];
+                            out.extend_from_slice(&((payload.len() + 5) as u32).to_be_bytes());
+                            out.extend_from_slice(&payload);
+                            if client.write_all(&out).is_err() {
+                                break;
+                            }
+                            continue;
+                        }
+                        if client.write_all(&frame).is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    let opts = WireOpts {
+        compression: true,
+        compression_threshold: 0,
+        ..WireOpts::default()
+    };
+    let conn = Connection::connect(
+        &proxy_addr,
+        Some("datalevin"),
+        Some("datalevin"),
+        opts,
+        Duration::from_secs(30),
+    )
+    .expect("connect via stripping relay");
+    assert!(
+        !conn.wire_opts.compression,
+        "missing capabilities must default compression off: {:?}",
+        conn.wire_opts
+    );
+
+    let req = Request::new("list-databases");
+    // The relay stripped only the client's view of the capabilities;
+    // the server still replies compressed (its side negotiated), and
+    // the client must refuse that rather than having negotiated
+    // compression unilaterally. The decisive evidence is the request
+    // frame the relay observed: it must be plain.
+    let result = conn.exchange(&req, deadline());
+    match result {
+        Err(e) => {
+            let text = format!("{e:?}");
+            assert!(text.contains("zstd"), "{text}");
+        }
+        Ok(other) => panic!("compressed reply must be refused, got {other:?}"),
+    }
+    let fmt = list_fmt.lock().unwrap().expect("relay saw list-databases");
+    assert_eq!(
+        fmt & 0x10,
+        0,
+        "request frame must not be zstd-compressed: fmt={fmt:#x}"
+    );
+    conn.close();
+}

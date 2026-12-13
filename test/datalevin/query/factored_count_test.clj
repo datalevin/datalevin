@@ -138,3 +138,75 @@
       (d/transact! conn [{:db/id 1 :a [1 2]
                           :b (if (:db/cardinality b) [3.0] 3)}])
       (is (not= :factored-count (operator @conn total))))))
+
+(defn- check-filter [db form expected]
+  (is (= expected (set (ordinary form db))))
+  (doseq [access [:probe :scan nil]]
+    (binding [factored/*filter-access* access]
+      (let [plan (d/explain {:run? true} form db)
+            info (:fused-aggregation plan)]
+        (is (= :factored-count (:operator info)))
+        (when access (is (= access (:access info))))
+        (is (= expected (set (:result plan))))))))
+
+(deftest filtered-count
+  (with-open [conn (d/create-conn nil {:a many :b many :tag many})]
+    (d/transact! conn [{:db/id 1 :a [1 2] :b [3 4] :tag [1 1 2]}
+                       {:db/id 2 :a [1 2] :b [3 4] :tag [2]}
+                       {:db/id 3 :a [1] :tag [1 2]}
+                       {:db/id 4 :b [2] :tag [1 2]}
+                       {:db/id 5 :a [1 2] :b [3 4] :tag [1]}])
+    (let [db   @conn
+          form (conj grouped '[?e :tag 1])]
+      (check-filter db form #{[1 4] [5 4]})
+      (check-filter db '[:find (count ?b) ?e :with ?a
+                         :where [?e :tag 2] [?e :b ?b] [?e :a ?a]]
+                    #{[4 1] [4 2]})
+      (check-filter db '[:find ?e (count ?a) :with ?b
+                         :where [?e :a ?a] [?e :tag 1] [?e :a ?b]]
+                    #{[1 4] [3 1] [5 4]})
+      (doseq [access [:probe :scan]]
+        (binding [factored/*filter-access* access
+                  q/*cache?*               false]
+          (is (= 8 (d/q (conj total '[?e :tag 1]) db)))
+          (is (nil? (d/q (conj total '[?e :tag 99]) db)))))
+      (testing "no cross-entity filter or lost identity"
+        (doseq [query [(conj grouped '[?other :tag 1])
+                       (conj grouped '[?e :a 1])
+                       (conj form '[?e :tag 2])
+                       '[:find (count ?a) :with ?b :where
+                         [?e :a ?a] [?e :b ?b] [?e :tag 1]]]]
+          (is (not= :factored-count (operator db query)))
+          (is (= (set (ordinary query db)) (set (d/q query db)))))))))
+
+(deftest filtered-values
+  (with-open [conn (d/create-conn nil {:a many :b many
+                                       :active {:db/valueType :db.type/boolean}
+                                       :name {:db/valueType :db.type/string}})]
+    (let [prefix (apply str (repeat 1024 "x"))]
+      (d/transact! conn [{:db/id 1 :a [1 2] :b [3] :name prefix :active false}
+                         {:db/id 2 :a [1] :b [4] :name (str prefix "y")
+                          :active true}])
+      (check-filter @conn (conj grouped '[?e :active false]) #{[1 2]})
+      (check-filter @conn (conj grouped ['?e :name prefix]) #{[1 2]}))))
+
+(deftest choose-access-from-selected-entities
+  (with-open [conn (d/create-conn nil {:a many :b many :tag many})]
+    (d/transact! conn (for [i (range 1 257)]
+                        {:db/id i :a [1] :b [2] :tag (if (< i 5) [1 2] [2])}))
+    (doseq [[tag n access] [[1 4 :probe] [2 256 :scan]]]
+      (let [form (conj total ['?e :tag tag])
+            plan (d/explain {:run? true} form @conn)
+            info (:fused-aggregation plan)]
+        (is (= n (:selected info) (:result plan) (ordinary form @conn)))
+        (is (= access (:access info)))
+        (is (= 512 (:scan-work info)))))
+    (let [form    (conj total '[?e :tag 1])
+          context (execute/plan-context* (cache/parsed-q form) [@conn])
+          choice  (::factored/plan context)]
+      (when (is (some? choice))
+        (is (thrown-with-msg?
+              clojure.lang.ExceptionInfo #"too long"
+              (binding [timeout/*deadline* 0]
+                (factored/execute context choice))))
+        (is (= 4 (d/q form @conn)))))))

@@ -35,6 +35,7 @@
    [jepsen.tests.cycle.append :as cycle.append]
    [datalevin.util :as u])
   (:import
+   [java.time OffsetDateTime]
    [java.util UUID]
    [java.util.concurrent TimeUnit]))
 
@@ -877,7 +878,8 @@
                   :leader "n2"}}]
         result (checker/check append-checker
                               {:name "append-read-only-empty-graph-smoke"
-                               :start-time "20260329T2215"}
+                               :start-time
+                               (OffsetDateTime/parse "2026-03-29T22:15:00Z")}
                               (history/history history)
                               nil)]
     (is (= :unknown (:valid? result))

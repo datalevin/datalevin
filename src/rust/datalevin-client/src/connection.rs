@@ -291,12 +291,17 @@ impl Connection {
                 ),
             });
         }
-        if let Some(caps) = crate::message::field(&frame.value, "wire-capabilities") {
-            let peer = Capabilities::parse(caps);
-            let (negotiated, caps) = frame::negotiate(&peer, self.wire_opts);
-            self.wire_opts = negotiated;
-            self.capabilities = caps;
-        }
+        // Missing :wire-capabilities means the peer advertised
+        // nothing: negotiate against empty capabilities (compression
+        // and prepared/storage features default OFF) rather than
+        // retaining the locally requested settings.
+        let peer = match crate::message::field(&frame.value, "wire-capabilities") {
+            Some(caps) => Capabilities::parse(caps),
+            None => Capabilities::default(),
+        };
+        let (negotiated, caps) = frame::negotiate(&peer, self.wire_opts);
+        self.wire_opts = negotiated;
+        self.capabilities = caps;
         drop(stream);
         Ok(())
     }

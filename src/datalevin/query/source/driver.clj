@@ -11,9 +11,28 @@
   "Public v2 query/explain invocation boundary."
   (:require
    [datalevin.query.source.context :as context]
+   [datalevin.query.source.pre-aggregate :as pre-aggregate]
    [datalevin.query.source.program :as program]
    [datalevin.query.source.runtime :as rt]
    [datalevin.timeout :as timeout]))
+
+(defn- pre-aggregated
+  "Run the source part first, then the rest of the query over its partial
+  aggregates, under one runtime and its limits. A plan-only explanation
+  plans the outer query over no partial rows."
+  [runtime {:keys [inner inner-args outer outer-args]} explain-options
+   reduction]
+  (let [rows #(program/query! runtime inner inner-args)]
+    (if (nil? explain-options)
+      (program/query! runtime outer (conj outer-args (rows)) nil reduction)
+      (let [inner-plan (program/explain! runtime inner inner-args
+                                         explain-options)
+            partials   (if (:run? explain-options) (rows) [])]
+        (assoc (program/explain! runtime outer (conj outer-args partials)
+                                 explain-options)
+               :pre-aggregate {:inner       inner-plan
+                               :inner-query inner
+                               :outer-query outer})))))
 
 (defn run
   "Run or explain a query without native parse/result caches. Accept the
@@ -33,7 +52,11 @@
      (binding [timeout/*deadline* deadline]
        (rt/with-runtime {:limits (:limits options) :timeout-ms timeout-ms}
          (fn [runtime]
-           (if (nil? explain-options)
-             (program/query! runtime query arguments options reduction)
-             (program/explain!
-               runtime query arguments explain-options options))))))))
+           (if-let [split (when (get-in options [:planning :pre-aggregate?]
+                                        true)
+                            (pre-aggregate/split query arguments))]
+             (pre-aggregated runtime split explain-options reduction)
+             (if (nil? explain-options)
+               (program/query! runtime query arguments options reduction)
+               (program/explain!
+                 runtime query arguments explain-options options)))))))))

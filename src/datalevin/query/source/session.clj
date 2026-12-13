@@ -60,7 +60,8 @@
 
 (def ^:private planning-keys
   (into (set (keys planning-defaults)) [:link-rtt-ns :transfer-ns-per-byte
-                                        :source-ns-per-cost-unit]))
+                                        :source-ns-per-cost-unit
+                                        :pre-aggregate?]))
 
 (defn- options! [ctl options aliases]
   (fields! options #{} #{:limits :authorization :consistency :sources :planning
@@ -79,6 +80,7 @@
       (ensure! (case k
                  (:max-alternatives :source-ns-per-cost-unit) (positive? v)
                  :cost-model (#{:elapsed :cardinality} v)
+                 :pre-aggregate? (boolean? v)
                  (nonnegative? v)) :context))
     (let [specs (get options :native-extrema {})]
       (ensure! (value/plain-map? specs) :context)

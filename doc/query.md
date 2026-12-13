@@ -676,8 +676,17 @@ count, `:find (count ?p) . :with ?interest ?language` also qualifies.
 Dropping `?p` from the aggregate input would merge identical pairs across
 people. Such queries use ordinary execution.
 
+You can also restrict the people with an indexed equality pattern on a
+third attribute, for example `[?p :person/browserUsed "Safari"]`. Datalevin
+reads the matching entity IDs first. It can look up both counts in one
+EAV walk per person or scan the two AVE indexes and count only selected
+people. It estimates the cost of lookups from the number of people and
+the width of up to eight sample entities, including unrelated attributes.
+
 An executed `explain` reports `:factored-count` under `:fused-aggregation`,
 with the two index sizes, matching entities and logical input tuple count.
+For filtered counts, `:selected` gives the number of entities passing the
+filter and `:access` reports `:probe` or `:scan`.
 
 ### Terminal keyed grouped reduction
 

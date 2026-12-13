@@ -8,9 +8,12 @@
    [jepsen.client :as client]
    [jepsen.db :as jdb]
    [jepsen.history :as history]
-   [jepsen.nemesis :as jn]))
+   [jepsen.nemesis :as jn])
+  (:import
+   [java.time OffsetDateTime]))
 
-(def ^:private local-history-start-time "20260312T000000.000-0800")
+(def ^:private local-history-start-time
+  (OffsetDateTime/parse "2026-03-12T00:00:00-08:00"))
 ;; The production sofa-jraft control plane converges more slowly than the old
 ;; in-process test backend, so give failover smoke checks a wider replication
 ;; window before declaring live-node catch-up failed.
