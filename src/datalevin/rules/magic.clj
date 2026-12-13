@@ -328,3 +328,35 @@
             {:rules       (merge rules @adorned-rules final-magic-rules)
              :magic-heads @magic-heads
              :goal        (adorned-name goal-name goal-pattern)}))))))
+
+(defn- duplicates-unrestricted-recursion?
+  [branches rewritten stratum-set]
+  ;; A restricted call gets a new name and drops out of the original
+  ;; stratum. Compare all calls, but count each relation once per branch.
+  (let [inputs (fn [branch]
+                 (keep (fn [call]
+                         (let [head (shape/clause-head call)]
+                           (when (stratum-set head)
+                             [(shape/clause-source call '$) head])))
+                       (rest branch)))
+        calls  (map inputs rewritten)]
+    (and (some #(< 1 (long %)) (vals (frequencies (mapcat distinct calls))))
+         (= calls (map inputs branches)))))
+
+(defn plan-magic-rewrite
+  "Return a magic program when it can narrow recursion. Keep required
+   inputs even when the rewrite would repeat a full traversal."
+  [rules rule-name pattern stratum-set required-idxs]
+  (when (and (positive-recursive? rules stratum-set)
+             (not (magic-head? rule-name))
+             (magic-effective? rules rule-name (bound-indices pattern)
+                               stratum-set))
+    (let [{:keys [goal] :as program}
+          (magic-rewrite-program rules rule-name pattern stratum-set)]
+      (when-not (and (empty? required-idxs)
+                     (every? #(zero? (clause/required-count (rules %)))
+                             stratum-set)
+                     (duplicates-unrestricted-recursion?
+                       (rules rule-name) (get-in program [:rules goal])
+                       stratum-set))
+        program))))

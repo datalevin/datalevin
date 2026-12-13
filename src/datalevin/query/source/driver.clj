@@ -11,6 +11,7 @@
   "Public v2 query/explain invocation boundary."
   (:require
    [datalevin.query.source.context :as context]
+   [datalevin.query.source.control :as control]
    [datalevin.query.source.pre-aggregate :as pre-aggregate]
    [datalevin.query.source.program :as program]
    [datalevin.query.source.runtime :as rt]
@@ -84,19 +85,40 @@
            {:timeout-ms (timeout/time-left)}
            #(context/read! % query nil))]
      (binding [timeout/*deadline* deadline]
-       (let [attempt (fn [f]
-                       (rt/with-runtime {:limits     (:limits options)
-                                         :timeout-ms (or (timeout/time-left)
-                                                         timeout-ms)}
-                         f))
-             whole   (fn [runtime]
-                       (if (nil? explain-options)
-                         (program/query! runtime query arguments options
-                                         reduction)
-                         (program/explain!
-                           runtime query arguments explain-options options)))
-             split   (when (get-in options [:planning :pre-aggregate?] true)
-                       (pre-aggregate/split query arguments))]
+       ;; Each attempt (estimate, execution, fallback) has its own runtime, so
+       ;; a failed one cannot cancel the next. External requests are never
+       ;; refunded: carry the invocation's total into each new ledger. A
+       ;; nested invocation's attempts already share the caller's ledger.
+       (let [requests (atom 0)
+             spent    #(long (:external-requests (control/usage %)))
+             attempt  (fn [f]
+                        (let [ctl (atom nil)]
+                          (try
+                            (rt/with-runtime
+                              {:limits     (:limits options)
+                               :timeout-ms (or (timeout/time-left)
+                                               timeout-ms)}
+                              (fn [runtime]
+                                (let [c (:control runtime)
+                                      n (- (long @requests) (spent c))]
+                                  (reset! ctl c)
+                                  (when (pos? n)
+                                    (control/reserve!
+                                      c {:external-requests n}))
+                                  (f runtime))))
+                            (finally
+                              ;; Read after cleanup, which can send requests.
+                              (when-let [c @ctl]
+                                (swap! requests max (spent c)))))))
+             whole    (fn [runtime]
+                        (if (nil? explain-options)
+                          (program/query! runtime query arguments options
+                                          reduction)
+                          (program/explain!
+                            runtime query arguments explain-options options)))
+             split    (when (get-in options [:planning :pre-aggregate?]
+                                    true)
+                        (pre-aggregate/split query arguments))]
          (cond
            (nil? split)
            (attempt whole)

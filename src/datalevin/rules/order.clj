@@ -145,41 +145,58 @@
 
     :else Long/MAX_VALUE))
 
+(defn- prepare-clauses
+  [clauses context]
+  (mapv (fn [clause]
+          {:clause   clause
+           :required (clause-required-vars clause context)
+           :free     (clause-free-vars clause)
+           :bound    (clause-bound-vars clause context)})
+        clauses))
+
+(defn- order-clauses
+  [prepared context]
+  (loop [remaining prepared
+         bound     (context-bound-vars context)
+         ordered   []]
+    (if (empty? remaining)
+      ordered
+      (let [ready  (keep-indexed
+                     (fn [idx item]
+                       (when (set/subset? (:required item) bound) idx))
+                     remaining)
+            scores (mapv
+                     (fn [idx]
+                       (let [{:keys [free clause]} (nth remaining idx)]
+                         [idx [(- (count (set/intersection free bound)))
+                               (estimate-clause-size clause context bound)]]))
+                     (or (seq ready) (range (count remaining))))
+            idx    (long (ffirst (sort-by second scores)))
+            best   (nth remaining idx)]
+        (recur (concatv (take idx remaining) (drop (inc idx) remaining))
+               (set/union bound (:bound best))
+               (conj ordered (:clause best)))))))
+
 (defn reorder-clauses
   [clauses context]
-  (let [bound (volatile! (context-bound-vars context))]
-    (loop [remaining clauses
-           ordered   []]
-      (if (empty? remaining)
-        ordered
-        (let [candidates-indices
-              (keep-indexed
-                (fn [idx clause]
-                  (when (set/subset?
-                          (clause-required-vars clause context) @bound)
-                    idx))
-                remaining)
+  (order-clauses (prepare-clauses clauses context) context))
 
-              candidates-indices
-              (if (seq candidates-indices)
-                candidates-indices
-                (range (count remaining)))
+(defn- singleton-delta?
+  [context]
+  (= 1 (rel-size (get (:rule-rels context) (:current-rule context)))))
 
-              scored-candidates
-              (mapv
-                (fn [idx]
-                  (let [clause (nth remaining idx)]
-                    [idx
-                     [(- (count (set/intersection
-                                  (clause-free-vars clause) @bound)))
-                      (estimate-clause-size clause context @bound)]]))
-                candidates-indices)
-
-              ^long best-idx (ffirst (sort-by second scored-candidates))
-
-              best-clause    (nth remaining best-idx)]
-
-          (vswap! bound set/union (clause-bound-vars best-clause context))
-          (recur (concatv (take best-idx remaining)
-                          (drop (inc best-idx) remaining))
-                 (conj ordered best-clause)))))))
+(defn plan-recursive-body
+  "Prepare dependencies for one invocation. Only the self-call size varies
+   between iterations with the same seeds. Reuse the initial singleton
+   order while that cost holds, otherwise score against the live delta."
+  [clauses context]
+  (let [prepared (prepare-clauses clauses context)
+        seeds    (:rels context)
+        order    (when (singleton-delta? context)
+                   (order-clauses prepared context))]
+    (fn [iteration]
+      (if (and order
+               (identical? seeds (:rels iteration))
+               (singleton-delta? iteration))
+        order
+        (order-clauses prepared iteration)))))

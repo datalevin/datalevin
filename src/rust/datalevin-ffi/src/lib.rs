@@ -91,6 +91,7 @@ struct LastErrorInner {
     kind: CString,
     message: CString,
     view: DatalevinError,
+    client_op_id: Option<[u8; 16]>,
 }
 
 thread_local! {
@@ -112,7 +113,12 @@ fn cstring_lossy(text: &str) -> CString {
     CString::new(text.replace('\0', "?")).unwrap_or_else(|_| CString::new("").unwrap())
 }
 
-fn set_last_error(status: DatalevinStatus, kind: &str, message: &str) {
+fn set_last_error(
+    status: DatalevinStatus,
+    kind: &str,
+    message: &str,
+    client_op_id: Option<[u8; 16]>,
+) {
     let kind_c = cstring_lossy(kind);
     let message_c = cstring_lossy(message);
     let view = DatalevinError {
@@ -125,6 +131,7 @@ fn set_last_error(status: DatalevinStatus, kind: &str, message: &str) {
             kind: kind_c,
             message: message_c,
             view,
+            client_op_id,
         }));
     });
 }
@@ -153,7 +160,16 @@ fn fail(error: FacadeError) -> DatalevinStatus {
         ErrorKind::UnsupportedValue { .. } => DatalevinStatus::Unsupported,
         _ => DatalevinStatus::Error,
     };
-    set_last_error(status, &kind_string(&error), &error.message);
+    let client_op_id = error.client_op_id();
+    // Preserve the offending class in the message: callers must be
+    // able to tell WHICH JVM type was refused (normalize-or-refuse).
+    let message = match &error.kind {
+        ErrorKind::UnsupportedValue { class } if !error.message.contains(class.as_str()) => {
+            format!("{}: {class}", error.message)
+        }
+        _ => error.message.clone(),
+    };
+    set_last_error(status, &kind_string(&error), &message, client_op_id);
     status
 }
 
@@ -162,6 +178,7 @@ fn invalid(message: &str) -> DatalevinStatus {
         DatalevinStatus::InvalidArgument,
         "invalid-argument",
         message,
+        None,
     );
     DatalevinStatus::InvalidArgument
 }
@@ -177,6 +194,7 @@ fn guard<F: FnOnce() -> DatalevinStatus>(f: F) -> DatalevinStatus {
                 DatalevinStatus::Error,
                 "internal",
                 "internal panic across FFI boundary",
+                None,
             );
             DatalevinStatus::Error
         }
@@ -258,6 +276,49 @@ pub extern "C" fn datalevin_last_error() -> *const DatalevinError {
         Some(inner) => &inner.view as *const DatalevinError,
         None => EMPTY_ERROR.with(|e| e as *const DatalevinError),
     })
+}
+
+/// Copy the client-operation UUID preserved in this thread's last
+/// error (see [`datalevin_db_transact_with_op`]) into `out` (16
+/// bytes). Returns `Ok` only when the last error carries one — the
+/// `ha/write-indeterminate` case. This accessor does not clear the
+/// slot on success.
+///
+/// # Safety
+/// `out` must be non-null and writable for 16 bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn datalevin_last_error_client_op_id(out: *mut u8) -> DatalevinStatus {
+    // Snapshot BEFORE anything can clear the slot; this accessor
+    // intentionally bypasses guard()'s clear-on-entry.
+    let preserved =
+        LAST_ERROR.with(|slot| slot.borrow().as_ref().and_then(|inner| inner.client_op_id));
+    match catch_unwind(AssertUnwindSafe(|| match preserved {
+        _ if out.is_null() => invalid("output buffer must not be null"),
+        Some(id) => {
+            unsafe { std::ptr::copy_nonoverlapping(id.as_ptr(), out, 16) };
+            DatalevinStatus::Ok
+        }
+        None => {
+            set_last_error(
+                DatalevinStatus::Error,
+                "client-op-id-absent",
+                "last error carries no client operation id",
+                None,
+            );
+            DatalevinStatus::Error
+        }
+    })) {
+        Ok(status) => status,
+        Err(_) => {
+            set_last_error(
+                DatalevinStatus::Error,
+                "internal",
+                "internal panic across FFI boundary",
+                None,
+            );
+            DatalevinStatus::Error
+        }
+    }
 }
 
 /// Release bytes produced by an allocating call. `ptr` must come
@@ -438,6 +499,49 @@ pub unsafe extern "C" fn datalevin_db_transact(
     })
 }
 
+/// Transact tx-data with a caller-provided client-operation UUID
+/// (16 bytes at `client_op_id`). Retry with the SAME id and tx data
+/// after an indeterminate failure (recover it via
+/// [`datalevin_last_error_client_op_id`]): the server returns the
+/// recorded outcome exactly once instead of duplicating the write.
+/// Reusing an id with different tx data is rejected server-side
+/// (hash mismatch).
+///
+/// # Safety
+/// `db` must be a live handle; tx bytes readable for `tx_len`;
+/// `client_op_id` must point to 16 readable bytes; `out` non-null
+/// and writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn datalevin_db_transact_with_op(
+    db: *mut datalevin_database,
+    tx_nippy: *const u8,
+    tx_len: usize,
+    client_op_id: *const u8,
+    out: *mut DatalevinBytes,
+) -> DatalevinStatus {
+    guard(|| {
+        if db.is_null() {
+            return invalid("database must not be null");
+        }
+        if out.is_null() {
+            return invalid("output bytes pointer must not be null");
+        }
+        if client_op_id.is_null() {
+            return invalid("client_op_id must not be null");
+        }
+        let op_id: [u8; 16] = unsafe { std::ptr::read(client_op_id.cast::<[u8; 16]>()) };
+        let tx_data = match thaw_input(tx_nippy, tx_len) {
+            Ok(v) => v,
+            Err(s) => return s,
+        };
+        let db_ref = unsafe { &*db.cast::<Database>() };
+        match db_ref.transact_with_op(&tx_data, op_id) {
+            Ok(report) => write_bytes(out, &report),
+            Err(e) => fail(e),
+        }
+    })
+}
+
 /// Run a server-side Datalog query (text) whose only source is this
 /// database; the result is written to `out` as owned bytes.
 #[unsafe(no_mangle)]
@@ -492,4 +596,48 @@ pub unsafe extern "C" fn datalevin_db_entity(
             Err(e) => fail(e),
         }
     })
+}
+
+#[cfg(test)]
+mod error_message_tests {
+    use super::*;
+    use datalevin::{ErrorKind as FacadeKind, ValueError};
+
+    #[test]
+    fn unsupported_value_preserves_class_in_message() {
+        // Direct construction with a generic message: fail() must
+        // append the class so C callers can identify the JVM type.
+        let err = FacadeError::new(
+            FacadeKind::UnsupportedValue {
+                class: "com.example.Widget".into(),
+            },
+            "value outside the public data model",
+        );
+        assert_eq!(fail(err), DatalevinStatus::Unsupported);
+        let view = datalevin_last_error();
+        assert!(!view.is_null());
+        let kind = unsafe { CStr::from_ptr((*view).kind) }.to_string_lossy();
+        let message = unsafe { CStr::from_ptr((*view).message) }.to_string_lossy();
+        assert_eq!(kind, "unsupported-value");
+        assert!(
+            message.contains("com.example.Widget"),
+            "class lost from message: {message}"
+        );
+
+        // Facade conversion also carries the class in its message.
+        let converted = FacadeError::from(ValueError::Refused {
+            class: "com.example.Widget".into(),
+        });
+        assert!(
+            converted.message.contains("com.example.Widget"),
+            "{}",
+            converted.message
+        );
+        assert_eq!(fail(converted), DatalevinStatus::Unsupported);
+        let view = datalevin_last_error();
+        let message = unsafe { CStr::from_ptr((*view).message) }.to_string_lossy();
+        assert!(message.contains("com.example.Widget"), "{message}");
+        // No duplication when the message already names the class.
+        assert_eq!(message.matches("com.example.Widget").count(), 1);
+    }
 }

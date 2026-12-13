@@ -44,9 +44,8 @@
             #_{:clj-kondo/ignore [:unused-referred-var]}
             dense-synchronized-domain?]]
    [datalevin.rules.magic
-    :refer [binding-pattern bound-indices magic-effective? magic-head?
-            magic-name magic-rewrite-program magic-rules-size magic-seed-rel
-            positive-recursive?]]
+    :refer [binding-pattern bound-indices magic-name magic-rules-size
+            magic-seed-rel plan-magic-rewrite]]
    [datalevin.rules.order
     :refer [reorder-clauses
             ;; Resolved here by tests in the sibling test project.
@@ -1326,18 +1325,14 @@
                                     (range (count base-pattern))
                                     base-pattern)
                               base-pattern)
-              has-bound?    (some #{:b} magic-pattern)]
-        (if (and *magic-rewrite?*
-                 has-bound?
-                 recursive?
-                 (positive-recursive? rules stratum)
-                 (not (magic-head? rule-name))
-                 (magic-effective? rules rule-name
-                                   (bound-indices magic-pattern) stratum-set))
-          ;; Try magic evaluation; fall back to non-magic if explosion detected
-          (let [{:keys [rules magic-heads goal]}
-                (magic-rewrite-program rules rule-name magic-pattern
-                                       stratum-set)
+              rewrite
+              (when (and *magic-rewrite?*
+                         recursive?
+                         (some #{:b} magic-pattern))
+                (plan-magic-rewrite rules rule-name magic-pattern
+                                    stratum-set required-idxs))]
+        (if rewrite
+          (let [{:keys [rules magic-heads goal]} rewrite
                 magic-goal    (magic-name goal)
                 b-idxs        (vec (bound-indices magic-pattern))
                 bound-args    (mapv #(nth args %) b-idxs)

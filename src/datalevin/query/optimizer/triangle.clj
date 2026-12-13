@@ -8,7 +8,7 @@
 ;; You must not remove this notice, or any other, from this software.
 ;;
 (ns ^:no-doc datalevin.query.optimizer.triangle
-  "Recognize shared triangle edges and independent vertex restrictions."
+  "Plan vertex filters, overlapping triangles and four-cycle joins."
   (:require
    [datalevin.db :as db]
    [datalevin.query.shape :as shape]))
@@ -114,12 +114,12 @@
                                        [[[x y] [label false]]
                                         [[y x] [label true]]])
                                      edges))]
-          (mapv (fn [a]
-                  (let [[b d] (filter #(steps [a %]) symbols)
-                        c     (first (disj vars a b d))]
-                    {:columns (mapv {a 0 b 1 c 2 d 3} symbols)
-                     :paths   (mapv steps [[a b] [b c] [a d] [d c]])}))
-                symbols))))))
+          (for [a symbols
+                :let [[x y] (filter #(steps [a %]) symbols)
+                      c     (first (disj vars a x y))]
+                [b d] [[x y] [y x]]]
+            {:columns (mapv {a 0 b 1 c 2 d 3} symbols)
+             :paths   (mapv steps [[a b] [b c] [a d] [d c]])}))))))
 
 (defn choose-paths
   "Prefer the smallest driving relation, then fewer adjacency indexes.

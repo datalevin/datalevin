@@ -57,6 +57,20 @@ datalevin_status datalevin_db_transact(
     datalevin_database *db, const uint8_t *tx_nippy, size_t tx_len,
     datalevin_bytes *out_report);
 
+/* Transact with a caller-provided client-operation UUID (16 bytes).
+ * After a ha/write-indeterminate failure, recover the preserved id
+ * with datalevin_last_error_client_op_id and retry with this call
+ * and the same tx bytes: the server returns the recorded outcome
+ * exactly once instead of duplicating the write. */
+datalevin_status datalevin_db_transact_with_op(
+    datalevin_database *db, const uint8_t *tx_nippy, size_t tx_len,
+    const uint8_t *client_op_id /* 16 bytes */,
+    datalevin_bytes *out_report);
+
+/* Copy the client-operation UUID preserved in this thread's last
+ * error into out[16]. Returns DATALEVIN_OK only when present. */
+datalevin_status datalevin_last_error_client_op_id(uint8_t *out);
+
 datalevin_status datalevin_db_query(
     datalevin_database *db, const char *query, datalevin_bytes *out_result);
 

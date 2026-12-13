@@ -1007,16 +1007,16 @@ one source `$S` can aggregate that source's part first. Before running,
 the driver asks the source to estimate the grouped part through
 `IRelationalEstimateSession`, in a separate runtime. When the estimated
 groups G are under one eighth of the rows before grouping R (`:join-rows`,
-or an ungrouped probe), the query runs split, unless placement would bring
-in fewer rows. Semijoin placement restricts the source by its best join
-key k: of the source's G_k values of k (estimated by grouping on k alone),
-the rest of the query yields D_k, leaving about R * D_k / G_k rows. A
-filtered rest therefore runs split only when, for every key, D_k reaches
-8 * G * G_k / R. D_k is counted by running the rest for its distinct
-values of k with that count as `:limit`, so the probe stops where the
-choice is decided. An unfiltered rest restricts nothing. Any query that fails on its `:retained-bytes` or
+or an ungrouped probe), and the rest of the query has no filters, the
+query runs split. These estimates acquire only the aggregated source and
+open no cursor. A filtered rest lets semijoin placement restrict the source
+by the rest's join keys; pricing that needs the rest's distinct keys, and
+counting them would acquire the rest's sources outside the query,
+consuming one-shot sources and rereading others. Such queries run as
+placed. Any query that fails on its `:retained-bytes` or
 `:spill-bytes` limit reruns split, in a fresh runtime with the remaining
-time.
+time; when a one-shot source cannot be acquired again, the limit failure
+is reported.
 Only joins with another compute context are split; joins within one
 context delegate whole, and native joins delegate grouped fragments. The `$S` patterns on
 `?t`, and the scalar predicates over their variables and scalar inputs, run

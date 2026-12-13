@@ -62,6 +62,20 @@ fn db_entity(
     unsafe { datalevin_db_entity(db, entity, out) }
 }
 
+fn db_transact_with_op(
+    db: *mut datalevin_database,
+    tx: *const u8,
+    tx_len: usize,
+    op_id: *const u8,
+    out: *mut DatalevinBytes,
+) -> DatalevinStatus {
+    unsafe { datalevin_db_transact_with_op(db, tx, tx_len, op_id, out) }
+}
+
+fn last_error_client_op_id(out: *mut u8) -> DatalevinStatus {
+    unsafe { datalevin_last_error_client_op_id(out) }
+}
+
 fn free_bytes(ptr: *mut u8, len: usize) {
     unsafe { datalevin_free_bytes(ptr, len) }
 }
@@ -138,6 +152,18 @@ fn refused_connect_reports_transport_error() {
     let (code, kind, message) = last_error();
     assert_eq!(code, DatalevinStatus::Error as u32);
     assert_eq!(kind, "transport", "{message}");
+
+    // No preserved operation id on an ordinary transport error.
+    let mut buf = [0u8; 16];
+    assert_eq!(
+        last_error_client_op_id(buf.as_mut_ptr()),
+        DatalevinStatus::Error
+    );
+    // Null out is invalid argument (checked before absence).
+    assert_eq!(
+        last_error_client_op_id(std::ptr::null_mut()),
+        DatalevinStatus::InvalidArgument
+    );
 }
 
 fn thaw_out(out: &DatalevinBytes) -> Value {
@@ -234,6 +260,196 @@ fn remote_round_trip_through_c_abi() {
     };
     assert_eq!(db_entity(db, 999, &mut out), DatalevinStatus::Ok);
     assert_eq!(thaw_out(&out), Value::Nil);
+    free_bytes(out.ptr, out.len);
+
+    database_free(db);
+    connection_free(conn);
+}
+
+/// Lost-reply recovery through the C ABI: the relay drops the
+/// committed transaction's response and refuses the reconnect; the
+/// FFI caller recovers the preserved operation id from the
+/// indeterminate error and retries with it, getting the recorded
+/// outcome exactly once.
+#[test]
+#[ignore = "live JVM server required: DATALEVIN_TEST_SERVER"]
+fn lost_reply_recovery_through_c_abi() {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let addr = std::env::var("DATALEVIN_TEST_SERVER")
+        .expect("DATALEVIN_TEST_SERVER must be set with --ignored");
+
+    let drop_armed = Arc::new(AtomicBool::new(false));
+    let refuse_next = Arc::new(AtomicUsize::new(0));
+    let listener = TcpListener::bind("127.0.0.1:0").expect("proxy bind");
+    let proxy_addr = listener.local_addr().unwrap().to_string();
+    {
+        let (drop0, refuse0) = (drop_armed.clone(), refuse_next.clone());
+        let target = addr.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut client) = stream else { continue };
+                let refused = refuse0.try_update(Ordering::SeqCst, Ordering::SeqCst, |n: usize| {
+                    n.checked_sub(1)
+                });
+                if refused.is_ok() {
+                    drop(client);
+                    continue;
+                }
+                let Ok(mut upstream) = std::net::TcpStream::connect(&target) else {
+                    continue;
+                };
+                let drop_this = Arc::new(AtomicBool::new(false));
+                let mut c2s_in = client.try_clone().unwrap();
+                let mut c2s_out = upstream.try_clone().unwrap();
+                let (d1, a1) = (drop_this.clone(), drop0.clone());
+                std::thread::spawn(move || {
+                    let mut buf = [0u8; 8192];
+                    loop {
+                        match c2s_in.read(&mut buf) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                let chunk = &buf[..n];
+                                let needle = b"tx-data+db-info";
+                                if a1.swap(false, Ordering::SeqCst)
+                                    && chunk.windows(needle.len()).any(|w| w == needle)
+                                {
+                                    d1.store(true, Ordering::SeqCst);
+                                }
+                                if c2s_out.write_all(chunk).is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let _ = c2s_out.shutdown(std::net::Shutdown::Both);
+                });
+                std::thread::spawn(move || {
+                    let mut buf = [0u8; 8192];
+                    loop {
+                        match upstream.read(&mut buf) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                if drop_this.load(Ordering::SeqCst) {
+                                    let _ = upstream.shutdown(std::net::Shutdown::Both);
+                                    let _ = client.shutdown(std::net::Shutdown::Both);
+                                    break;
+                                }
+                                if client.write_all(&buf[..n]).is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let _ = client.shutdown(std::net::Shutdown::Both);
+                });
+            }
+        });
+    }
+
+    let addr_c = CString::new(proxy_addr).unwrap();
+    let user = CString::new("datalevin").unwrap();
+    let pass = CString::new("datalevin").unwrap();
+    let mut conn: *mut datalevin_connection = std::ptr::null_mut();
+    assert_eq!(
+        connect_remote(
+            addr_c.as_ptr(),
+            user.as_ptr(),
+            pass.as_ptr(),
+            30_000,
+            &mut conn
+        ),
+        DatalevinStatus::Ok
+    );
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let db_name = CString::new(format!("ffi-lost-{unique}")).unwrap();
+    let schema = Value::Map(vec![(
+        Value::Keyword(datalevin::Keyword::from("user/name")),
+        Value::Map(vec![(
+            Value::Keyword(datalevin::Keyword::from("db/valueType")),
+            Value::Keyword(datalevin::Keyword::from("db.type/string")),
+        )]),
+    )]);
+    let schema_bytes = datalevin::fast_freeze(&schema).unwrap();
+    let mut db: *mut datalevin_database = std::ptr::null_mut();
+    assert_eq!(
+        database_open(
+            conn,
+            db_name.as_ptr(),
+            schema_bytes.as_ptr(),
+            schema_bytes.len(),
+            &mut db,
+        ),
+        DatalevinStatus::Ok
+    );
+
+    let tx = Value::Vector(vec![Value::Map(vec![
+        (
+            Value::Keyword(datalevin::Keyword::from("db/id")),
+            Value::Long(-1),
+        ),
+        (
+            Value::Keyword(datalevin::Keyword::from("user/name")),
+            Value::String("alice".into()),
+        ),
+    ])]);
+    let tx_bytes = datalevin::fast_freeze(&tx).unwrap();
+
+    drop_armed.store(true, Ordering::SeqCst);
+    refuse_next.store(1, Ordering::SeqCst);
+    let mut out = DatalevinBytes {
+        ptr: std::ptr::null_mut(),
+        len: 0,
+    };
+    let status = db_transact(db, tx_bytes.as_ptr(), tx_bytes.len(), &mut out);
+    assert_eq!(status, DatalevinStatus::Error, "lost reply must error");
+    let (_, kind, _) = last_error();
+    assert_eq!(kind, "ha/write-indeterminate", "{kind}");
+
+    let mut op_id = [0u8; 16];
+    assert_eq!(
+        last_error_client_op_id(op_id.as_mut_ptr()),
+        DatalevinStatus::Ok,
+        "indeterminate error must preserve the operation id"
+    );
+
+    let mut out = DatalevinBytes {
+        ptr: std::ptr::null_mut(),
+        len: 0,
+    };
+    assert_eq!(
+        db_transact_with_op(
+            db,
+            tx_bytes.as_ptr(),
+            tx_bytes.len(),
+            op_id.as_ptr(),
+            &mut out
+        ),
+        DatalevinStatus::Ok,
+        "retry with preserved id returns recorded outcome"
+    );
+    let report = thaw_out(&out);
+    assert!(matches!(report, Value::Map(_)), "{report:?}");
+    free_bytes(out.ptr, out.len);
+
+    let query = CString::new("[:find ?n :where [_ :user/name ?n]]").unwrap();
+    let mut out = DatalevinBytes {
+        ptr: std::ptr::null_mut(),
+        len: 0,
+    };
+    assert_eq!(db_query(db, query.as_ptr(), &mut out), DatalevinStatus::Ok);
+    let rows = thaw_out(&out);
+    let count = match &rows {
+        Value::Set(v) | Value::Vector(v) | Value::List(v) => v.len(),
+        other => panic!("expected relation, got {other:?}"),
+    };
+    assert_eq!(count, 1, "write applied exactly once: {rows:?}");
     free_bytes(out.ptr, out.len);
 
     database_free(db);

@@ -156,8 +156,10 @@ impl From<ValueError> for Error {
     fn from(error: ValueError) -> Self {
         match error {
             ValueError::Refused { class } => Error::new(
-                ErrorKind::UnsupportedValue { class },
-                "value outside the public data model",
+                ErrorKind::UnsupportedValue {
+                    class: class.clone(),
+                },
+                format!("value outside the public data model: {class}"),
             ),
             other => Error::new(ErrorKind::Protocol(other.to_string()), other.to_string()),
         }

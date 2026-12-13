@@ -699,7 +699,7 @@
 
 (defn- plan-triangle [context]
   (when-let [{:keys [summary] :as choice} (triangle/plan context)]
-    (if (= :triangle-join (:operator summary))
+    (if (#{:triangle-join :cycle-join} (:operator summary))
       (assoc context ::triangle/plan choice :triangle-join-plan summary)
       (when qagg/*unique-group-aggregation?*
         (assoc context ::triangle/plan choice
