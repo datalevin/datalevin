@@ -6,6 +6,66 @@ use datalevin::Value;
 use datalevin_ffi::*;
 use std::ffi::{CStr, CString};
 
+// Safe test wrappers: the pointer arguments below are all
+// test-controlled (CStrings/out-params owned by the test), which is
+// exactly the caller contract the unsafe exports require.
+fn connect_remote(
+    addr: *const std::os::raw::c_char,
+    user: *const std::os::raw::c_char,
+    pass: *const std::os::raw::c_char,
+    timeout_ms: u64,
+    out: *mut *mut datalevin_connection,
+) -> DatalevinStatus {
+    unsafe { datalevin_connect_remote(addr, user, pass, timeout_ms, out) }
+}
+
+fn connection_free(conn: *mut datalevin_connection) {
+    unsafe { datalevin_connection_free(conn) }
+}
+
+fn database_open(
+    conn: *mut datalevin_connection,
+    name: *const std::os::raw::c_char,
+    schema: *const u8,
+    schema_len: usize,
+    out: *mut *mut datalevin_database,
+) -> DatalevinStatus {
+    unsafe { datalevin_database_open(conn, name, schema, schema_len, out) }
+}
+
+fn database_free(db: *mut datalevin_database) {
+    unsafe { datalevin_database_free(db) }
+}
+
+fn db_transact(
+    db: *mut datalevin_database,
+    tx: *const u8,
+    tx_len: usize,
+    out: *mut DatalevinBytes,
+) -> DatalevinStatus {
+    unsafe { datalevin_db_transact(db, tx, tx_len, out) }
+}
+
+fn db_query(
+    db: *mut datalevin_database,
+    query: *const std::os::raw::c_char,
+    out: *mut DatalevinBytes,
+) -> DatalevinStatus {
+    unsafe { datalevin_db_query(db, query, out) }
+}
+
+fn db_entity(
+    db: *mut datalevin_database,
+    entity: i64,
+    out: *mut DatalevinBytes,
+) -> DatalevinStatus {
+    unsafe { datalevin_db_entity(db, entity, out) }
+}
+
+fn free_bytes(ptr: *mut u8, len: usize) {
+    unsafe { datalevin_free_bytes(ptr, len) }
+}
+
 fn last_error() -> (u32, String, String) {
     let err = datalevin_last_error();
     assert!(!err.is_null());
@@ -30,7 +90,7 @@ fn abi_version_and_error_slot_basics() {
 #[test]
 fn null_and_invalid_arguments_are_rejected_without_crashing() {
     // Null addr.
-    let status = datalevin_connect_remote(
+    let status = connect_remote(
         std::ptr::null(),
         std::ptr::null(),
         std::ptr::null(),
@@ -43,7 +103,7 @@ fn null_and_invalid_arguments_are_rejected_without_crashing() {
 
     // Null out-pointer (with a valid addr string).
     let addr = CString::new("127.0.0.1:8898").unwrap();
-    let status = datalevin_connect_remote(
+    let status = connect_remote(
         addr.as_ptr(),
         std::ptr::null(),
         std::ptr::null(),
@@ -53,16 +113,16 @@ fn null_and_invalid_arguments_are_rejected_without_crashing() {
     assert_eq!(status, DatalevinStatus::InvalidArgument);
 
     // Null-handle frees are no-ops.
-    datalevin_connection_free(std::ptr::null_mut());
-    datalevin_database_free(std::ptr::null_mut());
-    datalevin_free_bytes(std::ptr::null_mut(), 0);
+    connection_free(std::ptr::null_mut());
+    database_free(std::ptr::null_mut());
+    free_bytes(std::ptr::null_mut(), 0);
 
     // Null database on a database call.
     let mut out = DatalevinBytes {
         ptr: std::ptr::null_mut(),
         len: 0,
     };
-    let status = datalevin_db_query(std::ptr::null_mut(), addr.as_ptr(), &mut out);
+    let status = db_query(std::ptr::null_mut(), addr.as_ptr(), &mut out);
     assert_eq!(status, DatalevinStatus::InvalidArgument);
 }
 
@@ -72,8 +132,7 @@ fn refused_connect_reports_transport_error() {
     let user = CString::new("datalevin").unwrap();
     let pass = CString::new("datalevin").unwrap();
     let mut conn: *mut datalevin_connection = std::ptr::null_mut();
-    let status =
-        datalevin_connect_remote(addr.as_ptr(), user.as_ptr(), pass.as_ptr(), 2000, &mut conn);
+    let status = connect_remote(addr.as_ptr(), user.as_ptr(), pass.as_ptr(), 2000, &mut conn);
     assert_eq!(status, DatalevinStatus::Error);
     assert!(conn.is_null());
     let (code, kind, message) = last_error();
@@ -100,7 +159,7 @@ fn remote_round_trip_through_c_abi() {
     let pass = CString::new("datalevin").unwrap();
     let mut conn: *mut datalevin_connection = std::ptr::null_mut();
     assert_eq!(
-        datalevin_connect_remote(
+        connect_remote(
             addr_c.as_ptr(),
             user.as_ptr(),
             pass.as_ptr(),
@@ -125,7 +184,7 @@ fn remote_round_trip_through_c_abi() {
     let schema_bytes = datalevin::fast_freeze(&schema).unwrap();
     let mut db: *mut datalevin_database = std::ptr::null_mut();
     assert_eq!(
-        datalevin_database_open(
+        database_open(
             conn,
             db_name.as_ptr(),
             schema_bytes.as_ptr(),
@@ -151,35 +210,32 @@ fn remote_round_trip_through_c_abi() {
         len: 0,
     };
     assert_eq!(
-        datalevin_db_transact(db, tx_bytes.as_ptr(), tx_bytes.len(), &mut out),
+        db_transact(db, tx_bytes.as_ptr(), tx_bytes.len(), &mut out),
         DatalevinStatus::Ok
     );
     let report = thaw_out(&out);
     assert!(matches!(report, Value::Map(_)), "{report:?}");
-    datalevin_free_bytes(out.ptr, out.len);
+    free_bytes(out.ptr, out.len);
 
     let query = CString::new("[:find ?n :where [_ :user/name ?n]]").unwrap();
     let mut out = DatalevinBytes {
         ptr: std::ptr::null_mut(),
         len: 0,
     };
-    assert_eq!(
-        datalevin_db_query(db, query.as_ptr(), &mut out),
-        DatalevinStatus::Ok
-    );
+    assert_eq!(db_query(db, query.as_ptr(), &mut out), DatalevinStatus::Ok);
     let rows = thaw_out(&out);
     assert!(format!("{rows:?}").contains("alice"), "{rows:?}");
-    datalevin_free_bytes(out.ptr, out.len);
+    free_bytes(out.ptr, out.len);
 
     // Missing entity -> Nil through the ABI.
     let mut out = DatalevinBytes {
         ptr: std::ptr::null_mut(),
         len: 0,
     };
-    assert_eq!(datalevin_db_entity(db, 999, &mut out), DatalevinStatus::Ok);
+    assert_eq!(db_entity(db, 999, &mut out), DatalevinStatus::Ok);
     assert_eq!(thaw_out(&out), Value::Nil);
-    datalevin_free_bytes(out.ptr, out.len);
+    free_bytes(out.ptr, out.len);
 
-    datalevin_database_free(db);
-    datalevin_connection_free(conn);
+    database_free(db);
+    connection_free(conn);
 }

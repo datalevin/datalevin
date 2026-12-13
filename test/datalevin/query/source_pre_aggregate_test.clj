@@ -90,6 +90,13 @@
     (is (nil? (pre/split (update q :where conj '(placed ?t ?p))
                          [txn crm rules])))))
 
+(deftest bindings-of-the-rest-stay-outside
+  (let [q (update spend :in conj '[?inc ...])
+        {:keys [inner outer outer-args]} (pre/split q (conj args [5 6]))]
+    (is (= '[$txn ?lo ?hi] (:in inner)))
+    (is (= '[$crm ?lo ?hi [?inc ...]] (pop (:in outer))))
+    (is (= [crm 1 2 [5 6]] outer-args))))
+
 (deftest unsafe-shapes-are-left-alone
   (let [variant (fn [f] (pre/split (f spend) args))]
     (testing "partials that do not add exactly"
@@ -129,6 +136,14 @@
                                                   %)
                                                (:where spend)))
                            [txn :native-db 1 2]))))
+    (testing "bindings that restrict the source's rows"
+      (doseq [[binding argument] [['[?ts ...] [1 2]]
+                                  ['[?ts ?pos] [1 2]]
+                                  ['[[?ts]] [[1] [2]]]
+                                  ['[[?pos ?ts]] [[1 1]]]]]
+        (is (nil? (pre/split (update spend :in conj binding)
+                             (conj args argument)))
+            (pr-str binding))))
     (testing "a decimal context changes decimal addition"
       (is (nil? (binding [*math-context* java.math.MathContext/DECIMAL64]
                   (pre/split spend args)))))

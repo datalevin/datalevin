@@ -1032,7 +1032,10 @@ or `:with`, the rest of the query does not use `?t` or the aggregated
 variables, every K variable is the value of a cardinality-one attribute of
 `?t`, other `:with` variables are grouping variables, and each aggregate is
 `count` or a `sum` of a `:bigdec` attribute without a bound
-`*math-context*`. Each `?t` then has one K value, and each (K value, group)
+`*math-context*`, and no collection, tuple or relation input binds a
+variable of the `$S` part. The child query takes only sources and scalars,
+so such a binding would restrict rows after grouping; bindings of the
+rest's variables stay in the outer query. Each `?t` then has one K value, and each (K value, group)
 pair contributes once, as each `?t` did. Long sums can overflow at a
 different step, and floating sums depend on order, so they stay unsplit.
 `:having` may test the aggregates that `:find` returns; it tests their

@@ -46,52 +46,27 @@
   8)
 
 (defn- split-first?
-  "Whether aggregating first moves clearly fewer rows into the core than
-  the placed plan. Both read the source's filtered rows; the split returns
-  its G groups. Semijoin placement restricts the R rows before grouping by
-  its best join key k: of the source's G_k values of k, the rest of the
-  query yields D_k, so about R * D_k / G_k rows remain. Split when
-  G * group-ratio < R * min(1, D_k / G_k) for every key. G, R and G_k are
-  the source's estimates. D_k is measured: the rest's distinct values,
-  stopped at the count that decides. An unfiltered rest restricts nothing.
-  Estimates and key counts run in their own runtimes; a failure only
-  declines."
-  [attempt {:keys [inner probe inner-args filtered? outer-args]
-            join-keys :keys}]
-  (let [estimate #(try (attempt (fn [runtime]
-                                  (program/estimate! runtime % inner-args)))
-                       (catch clojure.lang.ExceptionInfo _ nil))
-        rows     #(some-> (:rows %) double (max 1.0))
-        grouped  (estimate inner)
-        groups   (rows grouped)
-        ;; Rows before grouping, when the source reports them.
-        read     (when groups
-                   (some-> (or (:join-rows grouped) (:rows (estimate probe)))
-                           double))
-        ratio    (double group-ratio)
-        ;; Whether the rest yields at least needed distinct values.
-        reaches? (fn [rest-query needed]
-                   (>= (try (count (attempt
-                                     (fn [runtime]
-                                       (program/query!
-                                         runtime
-                                         (assoc rest-query :limit needed)
-                                         outer-args))))
-                            (catch clojure.lang.ExceptionInfo _ 0))
-                       (long needed)))]
-    (boolean
-      (and groups read
-           (< (* ratio groups) read)
-           (or (not filtered?)
-               (and (seq join-keys)
-                    (every?
-                      (fn [{rest-query :rest source-query :source}]
-                        (when-let [values (rows (estimate source-query))]
-                          (reaches? rest-query
-                                    (long (Math/ceil
-                                            (/ (* ratio groups values)
-                                               read))))))
-                      join-keys)))))))
+  "Whether the source's estimates make aggregating first clearly cheaper:
+  G * group-ratio < R, for the G groups and R rows before grouping. A
+  filtered rest lets semijoin placement restrict the source by the rest's
+  join keys, and pricing that needs the rest's distinct keys. Counting them
+  would acquire the rest's sources outside this invocation, consuming
+  one-shot sources and rereading others, so such queries keep the placed
+  plan. The estimates touch only the aggregated source, in their own
+  runtime, and open no cursor; a failure only declines."
+  [attempt {:keys [inner probe inner-args filtered?]}]
+  (when-not filtered?
+    (let [estimate #(try (attempt (fn [runtime]
+                                    (program/estimate! runtime % inner-args)))
+                         (catch clojure.lang.ExceptionInfo _ nil))
+          grouped  (estimate inner)
+          groups   (:rows grouped)
+          ;; Rows before grouping, when the source reports them.
+          read     (when groups
+                     (or (:join-rows grouped) (:rows (estimate probe))))]
+      (boolean (and groups read
+                    (< (* (double group-ratio) (double groups))
+                       (double read)))))))
 
 (defn run
   "Run or explain a query without native parse/result caches. Accept the
@@ -135,6 +110,13 @@
            (try (attempt whole)
                 (catch clojure.lang.ExceptionInfo e
                   (if (memory-limit? e)
-                    (attempt #(pre-aggregated % split explain-options
-                                              reduction))
+                    ;; A one-shot source cannot be acquired again; its
+                    ;; limit is the failure to report.
+                    (try (attempt #(pre-aggregated % split explain-options
+                                                   reduction))
+                         (catch clojure.lang.ExceptionInfo again
+                           (throw (if (= :query-source/snapshot-lost
+                                         (:error (ex-data again)))
+                                    e
+                                    again))))
                     (throw e))))))))))

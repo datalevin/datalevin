@@ -21,10 +21,27 @@
 //!
 //! The header shipped with this crate (`datalevin.h`) declares the
 //! same surface for C/C++/other-language callers.
-
-// FFI entry points dereference caller pointers after explicit null
-// checks — that is the C ABI contract, not an oversight.
-#![allow(clippy::not_unsafe_ptr_arg_deref)]
+//!
+//! # Safety
+//!
+//! Pointer-consuming exports are `unsafe extern "C" fn` (same C
+//! calling convention; Rust callers via the shipped rlib must use
+//! `unsafe` blocks). The caller must guarantee, for every such call:
+//!
+//! - string pointers are null or point to a valid NUL-terminated
+//!   UTF-8 string that lives for the whole call;
+//! - byte inputs (`ptr` with `len > 0`) point to readable,
+//!   initialized bytes of at least `len`;
+//! - out-parameter pointers are non-null, aligned, and writable;
+//! - handles are live pointers previously returned by this ABI,
+//!   used only while owned, freed exactly once with the matching
+//!   free call, and never used after being freed;
+//! - `datalevin_free_bytes` receives a `(ptr, len)` pair produced
+//!   by a single allocating call of this ABI.
+//!
+//! Null checks inside the exports reject nulls but cannot establish
+//! validity, alignment, ownership, or lifetime — those remain the
+//! caller's obligation, as in any C ABI.
 
 use std::cell::RefCell;
 use std::ffi::{CStr, CString};
@@ -246,7 +263,10 @@ pub extern "C" fn datalevin_last_error() -> *const DatalevinError {
 /// Release bytes produced by an allocating call. `ptr` must come
 /// from such a call with its exact `len`; null/zero is a no-op.
 #[unsafe(no_mangle)]
-pub extern "C" fn datalevin_free_bytes(ptr: *mut u8, len: usize) {
+///
+/// # Safety
+/// `ptr`/`len` must come from one allocating call of this ABI and be freed exactly once (null/0 is a no-op).
+pub unsafe extern "C" fn datalevin_free_bytes(ptr: *mut u8, len: usize) {
     let _ = guard(|| {
         if !ptr.is_null() && len > 0 {
             // Mirror of write_bytes: reconstruct the exact-size
@@ -262,7 +282,10 @@ pub extern "C" fn datalevin_free_bytes(ptr: *mut u8, len: usize) {
 /// On success `*out` owns the connection handle; release it with
 /// [`datalevin_connection_free`].
 #[unsafe(no_mangle)]
-pub extern "C" fn datalevin_connect_remote(
+///
+/// # Safety
+/// `addr`/`username`/`password` must be null or valid NUL-terminated UTF-8 living for the call; `out` must be non-null and writable.
+pub unsafe extern "C" fn datalevin_connect_remote(
     addr: *const c_char,
     username: *const c_char,
     password: *const c_char,
@@ -306,7 +329,10 @@ pub extern "C" fn datalevin_connect_remote(
 /// Close the connection (sending `:disconnect` for its session) and
 /// release the handle. Null is a no-op.
 #[unsafe(no_mangle)]
-pub extern "C" fn datalevin_connection_free(conn: *mut datalevin_connection) {
+///
+/// # Safety
+/// `conn` must be null or a live handle from `datalevin_connect_remote`, freed exactly once and never used afterwards.
+pub unsafe extern "C" fn datalevin_connection_free(conn: *mut datalevin_connection) {
     let _ = guard(|| {
         if !conn.is_null() {
             let boxed = unsafe { Box::from_raw(conn.cast::<Connection>()) };
@@ -322,7 +348,10 @@ pub extern "C" fn datalevin_connection_free(conn: *mut datalevin_connection) {
 /// headerless Nippy bytes of the public value model (both null/0
 /// for no schema). On success `*out` owns the database handle.
 #[unsafe(no_mangle)]
-pub extern "C" fn datalevin_database_open(
+///
+/// # Safety
+/// `conn` must be a live handle; `name` valid NUL-terminated UTF-8; schema bytes readable for `schema_len` (or both null/0); `out` non-null and writable.
+pub unsafe extern "C" fn datalevin_database_open(
     conn: *mut datalevin_connection,
     name: *const c_char,
     schema_nippy: *const u8,
@@ -366,7 +395,10 @@ pub extern "C" fn datalevin_database_open(
 /// Release a database handle. Null is a no-op. The connection it
 /// came from stays alive and owns the session.
 #[unsafe(no_mangle)]
-pub extern "C" fn datalevin_database_free(db: *mut datalevin_database) {
+///
+/// # Safety
+/// `db` must be null or a live handle from `datalevin_database_open`, freed exactly once and never used afterwards.
+pub unsafe extern "C" fn datalevin_database_free(db: *mut datalevin_database) {
     let _ = guard(|| {
         if !db.is_null() {
             drop(unsafe { Box::from_raw(db.cast::<Database>()) });
@@ -378,7 +410,10 @@ pub extern "C" fn datalevin_database_free(db: *mut datalevin_database) {
 /// Transact tx-data (headerless Nippy bytes of the public model);
 /// the report is written to `out` as owned bytes.
 #[unsafe(no_mangle)]
-pub extern "C" fn datalevin_db_transact(
+///
+/// # Safety
+/// `db` must be a live handle; tx bytes readable for `tx_len`; `out` non-null and writable.
+pub unsafe extern "C" fn datalevin_db_transact(
     db: *mut datalevin_database,
     tx_nippy: *const u8,
     tx_len: usize,
@@ -406,7 +441,10 @@ pub extern "C" fn datalevin_db_transact(
 /// Run a server-side Datalog query (text) whose only source is this
 /// database; the result is written to `out` as owned bytes.
 #[unsafe(no_mangle)]
-pub extern "C" fn datalevin_db_query(
+///
+/// # Safety
+/// `db` must be a live handle; `query` valid NUL-terminated UTF-8; `out` non-null and writable.
+pub unsafe extern "C" fn datalevin_db_query(
     db: *mut datalevin_database,
     query: *const c_char,
     out: *mut DatalevinBytes,
@@ -433,7 +471,10 @@ pub extern "C" fn datalevin_db_query(
 /// Pull one entity by id (`[*]` pattern); a missing entity yields
 /// the Nippy encoding of `Value::Nil`. Result written to `out`.
 #[unsafe(no_mangle)]
-pub extern "C" fn datalevin_db_entity(
+///
+/// # Safety
+/// `db` must be a live handle; `out` non-null and writable.
+pub unsafe extern "C" fn datalevin_db_entity(
     db: *mut datalevin_database,
     entity: i64,
     out: *mut DatalevinBytes,

@@ -2,11 +2,13 @@
   (:require
    [clojure.test :refer [deftest is testing]]
    [datalevin.core :as d]
+   [datalevin.interface :as i]
    [datalevin.query :as q]
    [datalevin.query.cache :as cache]
    [datalevin.query.execute :as execute]
    [datalevin.query.optimizer.grouped-reference :as grouped]
    [datalevin.query.optimizer.parallel :as parallel]
+   [datalevin.query.parallel :as read]
    [datalevin.query.plan.grouped-reference :as plan]))
 
 (def ^:private schema
@@ -85,6 +87,45 @@
                    (binding [grouped/*enabled?* false]
                      (d/q form @conn 19 50))))))))))
 
+(deftest grouped-reference-batches-across-root-ranges
+  (with-open [^java.lang.AutoCloseable conn
+              (d/create-conn nil schema {:background-sampling? false})]
+    ;; More than two full batches of roots, shared by two owners. Half
+    ;; the postings belong to the first root, collapsing many rank cuts.
+    (d/fill-db
+      @conn
+      (into []
+            (mapcat (fn [root]
+                      [(d/datom root :record/day 20)
+                       (d/datom root :record/root root)
+                       (d/datom root :record/owner (if (even? root) 1 2))
+                       (d/datom (+ 40000 root) :record/day 20)
+                       (d/datom (+ 40000 root) :record/root 10)]))
+            (range 10 33010)))
+    (binding [q/*cache?* false
+              parallel/*max-workers* 2
+              parallel/*scan-rows-per-worker* 128]
+      (let [context   (execute/plan-context* (cache/parsed-q query)
+                                              [@conn 19 21])
+            candidate (::plan/plan context)
+            lmdb      (:lmdb candidate)
+            rtx       (i/get-rtx lmdb)
+            expected  #{[1 16500 49500] [2 16500 16500]}]
+        (try
+          (let [snapshot (read/snapshot-id rtx)
+                readers  (parallel/participants 66000 128)]
+            ;; A mismatched snapshot must discard all partials and retry
+            ;; the full range on the pinned reader.
+            (doseq [[id n] [[snapshot readers] [(inc snapshot) 1]]]
+              (let [{:keys [grouped summary]}
+                    (#'plan/execute-grouping candidate id)]
+                (is (= :scan (:access summary)))
+                (is (= n (:readers summary)))
+                (is (= 33000 (:root-count grouped)))
+                (is (= 66000 (:input-tuples grouped)))
+                (is (= expected (set (:rows grouped)))))))
+          (finally (i/return-rtx lmdb rtx)))))))
+
 (deftest grouped-reference-prunes-the-ordered-scan-to-the-date-domain
   (with-open [^java.lang.AutoCloseable conn
               (d/create-conn nil schema {:background-sampling? false})]
@@ -99,7 +140,9 @@
               (for [i (range 6000)]
                 {:db/id (+ 10001 i) :record/day 20
                  :record/root (nth [10000 17000 16500 9999 17002] (mod i 5))})
-              (for [id (range 18000 21000)]
+              ;; Leave enough unrelated roots to make pruning profitable
+              ;; while keeping the grouped scan viable with one reader.
+              (for [id (range 18000 18300)]
                 {:db/id id :record/day 50 :record/root id})))
     (binding [q/*cache?* false
               parallel/*max-workers* 2

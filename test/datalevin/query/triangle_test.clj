@@ -373,3 +373,99 @@
         (binding [timeout/*deadline* 0]
           (triangle/execute {:sources {'$edges (pad [])}}
                             {:source '$edges :summary {}})))))
+
+(def ^:private overlapping-cycles
+  '[:find ?d ?b ?a ?c :in $r :where
+    [$r ?c ?a] [$r ?b ?d] [$r ?b ?c] [$r ?a ?b] [$r ?d ?a]])
+
+(deftest overlapping-relation-triangles
+  (let [edges  (pad [[1 2] [2 3] [3 1] [2 4] [4 1] [4 1] [5 5]])
+        query  overlapping-cycles
+        plan   (d/explain {:run? true} query edges)
+        countq (into '[:find (count ?c) . :with ?d ?a ?b :in $r]
+                     (drop 7 query))]
+    (is (true? (get-in plan [:plan :reuse?])))
+    (is (= [7 7] (get-in plan [:plan :side-rows])))
+    (is (= 9 (get-in plan [:plan :assignments])))
+    (is (= (ordinary query edges) (:result plan)))
+    (is (= 9 (ordinary countq edges) (d/q countq edges)))
+    (is (nil? (d/q countq (pad []))))
+    (is (empty? (d/q query (pad []))))
+    (let [window (into query '[:order-by [0 :asc 1 :desc 2 :asc 3 :asc]
+                               :offset 1 :limit 3])]
+      (is (= (ordinary window edges) (d/q window edges))))
+    (let [short (into '[:find ?a ?b ?c :in $r] (drop 7 query))
+          plan  (d/explain {:run? true} short edges)]
+      (is (nil? (get-in plan [:plan :shared-edge])))
+      (is (= (ordinary short edges) (:result plan))))))
+
+(deftest overlapping-distinct-relations
+  (let [form '[:find ?c ?a ?d ?b :in $r $s :where
+               [$r ?a ?b] [$r ?a ?c] [$r ?b ?c] [$s ?a ?d] [$s ?b ?d]]
+        r    (pad [[1 2] [2 3] [1 3]])
+        s    (pad [[1 4] [2 4] [2 4]])
+        plan (d/explain {:run? true} form r s)]
+    (is (false? (get-in plan [:plan :reuse?])))
+    (is (= #{[3 1 4 2]} (:result plan)
+           (binding [triangle/*enabled?* false] (d/q form r s))))
+    (let [plan (d/explain {:run? true} form r (conj s [:x :y]))]
+      (is (nil? (get-in plan [:plan :shared-edge])))
+      (is (= #{[3 1 4 2]} (:result plan))))))
+
+(deftest overlapping-indexed-triangles
+  (with-open [conn (d/create-conn nil {:edge many-ref})]
+    (let [rng (Random. 76)]
+      (d/transact! conn
+                   (vec (repeatedly 350
+                                    #(vector :db/add (inc (.nextInt rng 37))
+                                             :edge (inc (.nextInt rng 37)))))))
+    (let [edges '[[?c :edge ?a] [?a :edge ?b] [?b :edge ?d]
+                  [?b :edge ?c] [?a :edge ?d]]]
+      (doseq [end ['[?a :edge ?d] '[?d :edge ?a]]
+              head ['[:find ?a ?d ?b ?c :where]
+                    '[:find (count ?d) . :with ?a ?b ?c :where]]]
+        (let [form (into head (assoc edges 4 end))
+              plan (d/explain {:run? true} form @conn)]
+          (is (= (= '?d (first end)) (get-in plan [:plan :reuse?])))
+          (check-access @conn form :hash))))))
+
+(deftest restricted-vertex-domains
+  (with-open [conn (d/create-conn nil {:edge many-ref
+                                       :owner {:db/valueType :db.type/ref}
+                                       :group {:db/valueType :db.type/long}
+                                       :score {:db/valueType :db.type/long
+                                               :db/cardinality
+                                               :db.cardinality/many}})]
+    (d/transact! conn
+                 (mapv (fn [i]
+                         {:db/id i :owner i :edge [i (inc (mod i 300))]
+                          :group (mod i 2) :score [i (+ i 1000)]})
+                       (range 1 301)))
+    (let [edges  '[[?a :edge ?b] [?b :edge ?c] [?c :edge ?a]]
+          query  (into '[:find ?c ?a ?b :where] edges)
+          form   (conj query '[?b :group 1])
+          rangeq (conj query '[?c :score ?s] '[(>= ?s 150)])
+          countq (into '[:find (count ?b) . :with ?c ?a :where]
+                       (conj edges '[?a :group 1]))]
+      (doseq [[q sym n] [[form '?b 150] [rangeq '?c 300] [countq '?a 150]]]
+        (let [plan (d/explain {:run? true} q @conn)]
+          (is (= sym (get-in plan [:plan :domain-variable])))
+          (is (= n (get-in plan [:plan :domain-size])))
+          (is (= (ordinary q @conn) (:result plan)
+                 (binding [triangle/*push-domains?* false] (d/q q @conn))))))
+      (let [q '[:find ?b ?a ?c :where
+                [?a :owner ?b] [?b :edge ?c] [?a :edge ?c] [?b :group 1]]
+            p (d/explain {:run? true} q @conn)]
+        (is (= :postings (get-in p [:plan :access])))
+        (is (= '?b (get-in p [:plan :domain-variable])))
+        (is (= 150 (get-in p [:plan :domain-size])))
+        (is (= (ordinary q @conn) (:result p))))
+      (let [read! (d/prepare-q @conn form)]
+        (is (= 150 (count (read! []))))
+        (d/transact! conn [[:db/add 1 :group 0]])
+        (is (= 149 (count (read! [])))))
+      (let [q (into '[:find ?s ?a ?b ?c :where]
+                    (conj edges '[?c :score ?s] '[(>= ?s 150)]))
+            p (d/explain {:run? true} q @conn)]
+        (is (nil? (get-in p [:plan :domain-variable])))
+        (is (= (ordinary q @conn) (:result p)))))))

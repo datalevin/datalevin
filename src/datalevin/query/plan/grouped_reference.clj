@@ -33,6 +33,7 @@
    [org.roaringbitmap.longlong Roaring64Bitmap]))
 
 (def ^:private batch-size 16384)
+(def ^:private ranges-per-reader 16)
 (def ^:private sample-size 128)
 (def ^:private all-values [[:closed c/v0] [:closed c/vmax]])
 
@@ -239,38 +240,76 @@
         (value [_ root hits] (.put counts root hits))))
     counts))
 
+(defn- owner-counts []
+  {:threads (LongLongHashMap.) :messages (LongLongHashMap.)})
+
 (defn- aggregate-owners
-  [{:keys [database schema owner-attr]} more? next-row owner-idx facts]
-  (let [owner-idx (int owner-idx)
-        threads  (LongLongHashMap.)
-        messages (LongLongHashMap.)]
+  [{:keys [database schema owner-attr]}
+   {:keys [^LongLongHashMap threads ^LongLongHashMap messages] :as counts}
+   more? next-row owner-idx facts]
+  (let [owner-idx (int owner-idx)]
     (read-batches database schema owner-attr more? next-row
                   (fn [^objects row]
                     (let [owner (long (aget row owner-idx))]
                       (.addToValue threads owner 1)
                       (.addToValue messages owner (long (facts row))))))
-    {:threads threads :messages messages}))
+    counts))
 
 (defn- count-owners [plan ^LongLongHashMap counts]
   (let [keys (.longIterator (.keySet counts))]
-    (aggregate-owners plan #(.hasNext keys) #(object-array [(.next keys)]) 1
+    (aggregate-owners plan (owner-counts)
+                      #(.hasNext keys) #(object-array [(.next keys)]) 1
                       (fn [^objects row] (.get counts (long (aget row 0)))))))
 
-(defn- scan-ordered-owners [{:keys [lmdb reference] :as plan} ids window]
-  (let [pairs (LongArrayList.)
-        pos   (long-array 1)]
-    ;; Every root's posting list belongs to one partition. Keep the counts
-    ;; in index order and carry them into the existing EAV owner lookup.
-    (visit-root-counts lmdb reference ids window
-      (reify LongLongProcedure
-        (value [_ root hits]
-          (.add pairs root)
-          (.add pairs hits))))
-    (aggregate-owners plan #(< (aget pos 0) (.size pairs))
-                      #(let [i (int (aget pos 0))]
-                         (aset-long pos 0 (+ i 2))
-                         (object-array [(.get pairs i) (.get pairs (inc i))]))
-                      2 (fn [^objects row] (aget row 1)))))
+(defn- scan-ordered-owners
+  [{:keys [lmdb reference] :as plan} ids windows batched?]
+  (let [counts   (owner-counts)
+        limit    (if batched? (* 2 batch-size) Long/MAX_VALUE)
+        pairs    (if batched? (LongArrayList. (int limit)) (LongArrayList.))
+        pos      (int-array 1)
+        more?    #(< (aget pos 0) (.size pairs))
+        next-row (fn []
+                   (let [i (aget pos 0)]
+                     (aset-int pos 0 (+ i 2))
+                     (object-array [(.get pairs i) (.get pairs (inc i))])))
+        flush!   (fn []
+                   (aggregate-owners plan counts more? next-row 2
+                                     (fn [^objects row] (aget row 1)))
+                   (.clear pairs)
+                   (aset-int pos 0 0))
+        emit!    (reify LongLongProcedure
+                   (value [_ root hits]
+                     (.add pairs root)
+                     (.add pairs hits)
+                     (when (= limit (.size pairs)) (flush!))))]
+    (doseq [window windows]
+      (parallel/check!)
+      (visit-root-counts lmdb reference ids window emit!))
+    (when (more?) (flush!))
+    counts))
+
+(defn- scan-owners
+  [{:keys [lmdb reference] :as plan} snapshot ids choice ordered?]
+  (let [{:keys [window reference-rows]} (:scan-range choice)
+        workers (long (:scan-workers choice))
+        split?  (and ordered?
+                     (< 1 workers))
+        n       (if split?
+                  (min reference-rows (* workers ranges-per-reader))
+                  workers)
+        ranks   (long-array (map #(quot (*' % reference-rows) n) (range 1 n)))
+        cuts    (sample-refs lmdb reference window ranks)
+        ranges  (half-open-ranges window cuts)]
+    (if ordered?
+      ;; Assign whole roots round-robin, in increasing key order per reader.
+      ;; Repeated cuts can leave fewer ranges than readers.
+      (let [parts (mapv #(take-nth workers (drop % ranges))
+                        (range (min workers (count ranges))))]
+        (scan-parts lmdb snapshot #(scan-ordered-owners plan ids % split?)
+                    parts [window]))
+      (scan-parts lmdb snapshot
+                  #(count-owners plan (scan-counts lmdb reference ids %))
+                  ranges window))))
 
 (defn- owner-result [parts]
   (let [threads  (merge-counts (map :threads parts))
@@ -288,26 +327,14 @@
          :input-tuples input-tuples :group-count (.size threads)}))))
 
 (defn- execute-grouping
-  [{:keys [lmdb reference summary] :as plan} snapshot]
+  [{:keys [summary] :as plan} snapshot]
   (let [ids      (window-ids plan snapshot)
         choice   (choose-access plan ids)
-        workers  (:scan-workers choice)
         ordered? (and (= :scan (:access choice))
                       optimizer/*ordered-owner-lookup?*)
         [parts readers]
         (if (= :scan (:access choice))
-          (let [{:keys [window reference-rows]} (:scan-range choice)
-                ranks (long-array
-                        (map #(quot (*' % reference-rows) workers)
-                             (range 1 workers)))
-                cuts  (sample-refs lmdb reference window ranks)
-                ;; Root partitions are disjoint through owner enrichment.
-                read-part (if ordered?
-                            #(scan-ordered-owners plan ids %)
-                            #(count-owners
-                               plan (scan-counts lmdb reference ids %)))
-                parts (scan-parts lmdb snapshot read-part
-                                  (half-open-ranges window cuts) window)]
+          (let [parts (scan-owners plan snapshot ids choice ordered?)]
             [parts (count parts)])
           (let [[counts readers]
                 (lookup-counts plan snapshot ids (:lookup-workers choice))]

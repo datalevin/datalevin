@@ -26,7 +26,8 @@
    [datalevin.db DB]
    [java.lang AutoCloseable]
    [java.nio ByteBuffer]
-   [org.eclipse.collections.impl.list.mutable.primitive LongArrayList]))
+   [org.eclipse.collections.impl.list.mutable.primitive LongArrayList]
+   [org.eclipse.collections.impl.set.mutable.primitive LongHashSet]))
 
 (def ^:dynamic *access*
   "Force :postings or :hash for comparisons within the memory budget."
@@ -78,35 +79,22 @@
                  (quot (.maxMemory (Runtime/getRuntime)) 8)))
         :postings))))
 
-(defn- plan-at [^DB database lmdb rtx attrs cycle? columns]
+(defn- plan-at [^DB database lmdb rtx attrs choose]
   (let [props (into {} (map #(vector % (ref-attr lmdb rtx %)))
                     (distinct attrs))]
     (when (every? some? (vals props))
-      ;; Rotate a directed cycle to start with the smallest relation.
-      ;; At equal sizes prefer a single-valued driver to avoid repeat seeks.
-      (let [store  (.-store database)
-            sizes  (into {} (map #(vector % (i/a-size store %))) (keys props))
-            rank   (fn [i]
-                     (let [attr (attrs i)]
-                       [(sizes attr)
-                        (= :db.cardinality/many (:db/cardinality (props attr)))
-                        attr]))
-            offset (if cycle? (first (sort-by rank (range 3))) 0)
-            attrs  (mapv #(attrs (mod (+ % offset) 3)) (range 3))]
-        (when-let [access (choose-access props sizes attrs cycle?)]
-          {:lmdb     lmdb
-           :revision (metadata/schema-revision lmdb)
-           :aids     (update-vals props :db/aid)
-           :attrs    attrs
-           :columns  (mapv #(mod (- % offset) 3) columns)
-           :access   access
-           :summary  {:attributes attrs :access access
-                      :input-rows (mapv sizes attrs)}})))))
+      (let [store (.-store database)
+            sizes (into {} (map #(vector % (i/a-size store %))) (keys props))]
+        (when-let [choice (choose props sizes)]
+          (assoc choice
+                 :lmdb lmdb
+                 :revision (metadata/schema-revision lmdb)
+                 :aids (update-vals props :db/aid)))))))
 
-(defn plan
-  "Resolve the three reference indexes together. Nested cursors must share
+(defn reference-plan
+  "Resolve all reference indexes together. Nested cursors must share
   the outer read transaction, which requires a local platform thread."
-  [database attrs cycle? columns]
+  [database attrs choose]
   (when (and (instance? DB database)
              (not (.isVirtual (Thread/currentThread)))
              (not (db/pending-tx-cache? database)))
@@ -114,8 +102,28 @@
       (when (instance? CppLMDB (kv/raw-lmdb lmdb))
         (let [rtx (i/get-rtx lmdb)]
           (try
-            (plan-at database lmdb rtx attrs cycle? columns)
+            (plan-at database lmdb rtx attrs choose)
             (finally (i/return-rtx lmdb rtx))))))))
+
+(defn plan [database attrs cycle? columns]
+  (reference-plan
+    database attrs
+    (fn [props sizes]
+      ;; Rotate a directed cycle to start with the smallest relation.
+      ;; At equal sizes prefer a single-valued driver to avoid repeat seeks.
+      (let [rank   (fn [i]
+                     (let [attr (attrs i)]
+                       [(sizes attr)
+                        (= :db.cardinality/many (:db/cardinality (props attr)))
+                        attr]))
+            offset (if cycle? (first (sort-by rank (range 3))) 0)
+            attrs  (mapv #(attrs (mod (+ % offset) 3)) (range 3))]
+        (when-let [access (choose-access props sizes attrs cycle?)]
+          {:attrs   attrs
+           :columns (mapv #(mod (- % offset) 3) columns)
+           :access  access
+           :summary {:attributes attrs :access access
+                     :input-rows (mapv sizes attrs)}})))))
 
 (defn on-snapshot
   "Retry the ordinary plan if attribute IDs changed since planning."
@@ -204,7 +212,7 @@
 (defn- visit-groups
   "All edges a->b for a given b are adjacent. Read b->c once per group
   and intersect with either a->c or c->a for each a."
-  [{:keys [lmdb attrs aids]} forward closing reverse? emit]
+  [{:keys [lmdb attrs aids domain]} forward closing reverse? emit]
   (let [[ab bc ac] (mapv aids attrs)
         bs         (LongArrayList.)
         as         (LongArrayList.)
@@ -215,7 +223,9 @@
           (fn [a b]
             (when (not= (long b) (aget state 0))
               (aset-long state 0 (long b))
-              (read-posting! bs forward bc b false))
+              (if (or (nil? domain) (.contains ^LongHashSet domain (long b)))
+                (read-posting! bs forward bc b false)
+                (.clear bs)))
             (when-not (.isEmpty bs)
               (read-posting! as closing ac a reverse?)
               (let [accept (when emit (fn [c] (emit a b c)))]

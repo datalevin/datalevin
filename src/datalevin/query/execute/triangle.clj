@@ -10,8 +10,10 @@
 (ns ^:no-doc datalevin.query.execute.triangle
   "Intersect triangle edges and pass bindings to connected binary joins."
   (:require
+   [datalevin.join :as join]
    [datalevin.parser :as dp]
    [datalevin.query.execute.triangle-index :as index]
+   [datalevin.query.optimizer.triangle :as planner]
    [datalevin.query.parallel :as parallel]
    [datalevin.query.resolve :as resolve]
    [datalevin.query.shape :as shape]
@@ -20,21 +22,24 @@
   (:import
    [clojure.lang IPersistentCollection]
    [datalevin.parser FindRel Variable]
+   [java.util Collection List]
    [org.eclipse.collections.impl.list.mutable FastList]
    [org.eclipse.collections.impl.map.mutable.primitive LongObjectHashMap]
    [org.eclipse.collections.impl.set.mutable.primitive LongHashSet]))
 
 (def ^:dynamic *enabled?* true)
 
+(def ^:dynamic *push-domains?* true)
+
 (defn- output
-  "Only full triples have the same distinct identity as the edge intersection."
-  [{:keys [qfind qwith]}]
+  "Require the complete assignment as projection or aggregate identity."
+  [{:keys [qfind qwith]} width]
   (let [elements (dp/find-elements qfind)
         agg      (first elements)
         arg      (first (:args agg))]
     (cond
       (and (= 1 (count elements))
-           (= 2 (count qwith))
+           (= width (inc (count qwith)))
            (dp/aggregate? agg)
            (= 'count (get-in agg [:fn :symbol]))
            (= 1 (count (:args agg)))
@@ -44,7 +49,7 @@
 
       (and (instance? FindRel qfind)
            (empty? qwith)
-           (= 3 (count elements))
+           (= width (count elements))
            (every? #(instance? Variable %) elements))
       {:operator :triangle-join :symbols (mapv :symbol elements)})))
 
@@ -187,11 +192,45 @@
                   (assoc :residual more)
                   (assoc-in [:summary :residual-clauses] (vec more))))))))))
 
+(defn- overlapping-plan
+  [parsed-q sources db? where]
+  (when (= 5 (count where))
+    (when-let [out (output parsed-q 4)]
+      (when-let [{:keys [shared left right rename]}
+                 (planner/overlap (mapv (if db? db-edge relation-edge) where))]
+        (let [vars (shape/collect-vars where)
+              side (fn [edges]
+                     (choose sources db?
+                             {:symbols  (vec (shape/collect-vars edges))
+                              :operator :triangle-join}
+                             edges))]
+          (when (= vars (set (:symbols out)))
+            (when-let [a (side left)]
+              (when-let [b (if rename
+                             (update a :symbols #(replace rename %))
+                             (side right))]
+                (when (= (:revision a) (:revision b))
+                  (-> a
+                      (assoc :other b :projection (:symbols out)
+                             :reuse? (some? rename))
+                      (update :summary assoc :operator (:operator out)
+                              :shared-edge shared :reuse? (some? rename)
+                              :other (:summary b))))))))))))
+
+(defn- fragment
+  [{:keys [parsed-q sources]} db? where]
+  (or (when-let [choice (subgraph sources db? where)]
+        (or (when (and db?
+                       *push-domains?*)
+              (planner/domain (sources '$) choice (output parsed-q 3)))
+            choice))
+      (overlapping-plan parsed-q sources db? where)))
+
 (defn- candidate
-  [{:keys [parsed-q sources plan]} db? where]
+  [{:keys [parsed-q sources plan] :as context} db? where]
   (when (every? vector? where)
     (if (= 3 (count where))
-      (when-let [out (output parsed-q)]
+      (when-let [out (output parsed-q 3)]
         (choose sources db? out (mapv (if db? db-edge relation-edge) where)))
       (if db?
         ;; Skip even the schema reads if the smallest admissible driver
@@ -199,14 +238,17 @@
         (when-let [size (get-in plan ['$ 0 0 :size])]
           (let [budget (* 8 size)]
             (when (<= index/min-driver-rows budget)
-              (when-let [choice (subgraph sources true where)]
-                (when (<= (first (get-in choice [:summary :input-rows]))
-                          budget)
-                  choice)))))
-        (subgraph sources false where)))))
+              (when-let [choice (fragment context true where)]
+                (let [sizes (fn [side] (first (:input-rows side)))
+                      info  (:summary choice)]
+                  (when (and (<= (sizes info) budget)
+                             (or (nil? (:other info))
+                                 (<= (sizes (:other info)) budget)))
+                    choice))))))
+        (fragment context false where)))))
 
 (defn plan
-  "Choose a complete triangle or a triangle with filters and attached trees."
+  "Choose one triangle, a filtered subgraph or two edge-sharing triangles."
   [{:keys [parsed-q sources late-clauses plan rels rules access-plans
            aggregate-enrichment post-top-k-enrichment] :as context}]
   (let [where (:qorig-where parsed-q)]
@@ -298,14 +340,15 @@
 (defn- visit-triangles
   "For each (a,b), count c in out(b) intersected with out(a) or in(a).
   Each assignment counts once, including assignments with repeated IDs."
-  ^long [^LongObjectHashMap driver ^LongObjectHashMap forward
-         ^LongObjectHashMap closing emit]
+  [^LongObjectHashMap driver ^LongObjectHashMap forward
+   ^LongObjectHashMap closing ^LongHashSet domain emit]
   (let [nodes (.longIterator (.keySet driver))]
     (loop [n 0]
       (if (.hasNext nodes)
         (let [a (.next nodes)]
           (parallel/check!)
-          (if-let [candidates (.get closing a)]
+          (if-let [candidates (when (or (nil? domain) (.contains domain a))
+                                (.get closing a))]
             (let [accept (when emit (fn [b c] (emit a b c)))]
               (recur (+ n (visit-from forward (.get driver a)
                                       candidates accept))))
@@ -319,7 +362,7 @@
       (.cons rows [(values i) (values j) (values k)]))))
 
 (defn- hash-join
-  [context {:keys [lmdb attrs aids relations]} cycle? emit]
+  [context {:keys [lmdb attrs aids relations domain]} cycle? emit]
   (let [[ab bc ac :as labels] (or attrs relations)
         forward               (if cycle? [ab bc] labels)
         graphs                (into {} (map #(vector % (LongObjectHashMap.)))
@@ -342,7 +385,8 @@
                                       graph inverse))]
           (when n
             (recur (next remaining) (+ edges (long n)))))
-        [edges (visit-triangles (graphs ab) (graphs bc) closing emit)]))))
+        [edges (visit-triangles (graphs ab) (graphs bc) closing
+                                domain emit)]))))
 
 (defn- subgraph-collector
   "Compile comparisons with the ordinary resolver. Only matching triples
@@ -391,14 +435,90 @@
                  :fused-aggregation
                  {:input-tuples n :rows (if (pos? n) [[n]] [])}))))))
 
-(defn execute [context {:keys [lmdb summary access residual] :as choice}]
+(defn- visitor [context {:keys [summary access] :as choice}]
+  (let [cycle? (= :cycle (:orientation summary))]
+    (if (= access :postings)
+      #(index/execute choice cycle? %)
+      #(hash-join context choice cycle? %))))
+
+(defn- vertex-domain
+  "Resolve an independent selector once, on the triangle reader."
+  [context {:keys [selector summary]}]
+  (let [selected (reduce resolve/resolve-clause context selector)
+        rel      (first (:rels selected))
+        ^List xs (:tuples rel)
+        ids      (LongHashSet.)]
+    (when (seq xs)
+      (let [col (int (get (:attrs rel) (:domain-variable summary)))]
+        (dotimes [i (.size xs)]
+          (when (zero? (bit-and i 1023)) (parallel/check!))
+          (.add ids (long (aget ^objects (.get xs i) col))))))
+    ids))
+
+(defn- joined-rows
+  "The hash join appends the single right-only column to the left tuple.
+  Project directly into the spillable result without storing the expansion."
+  [a b projection]
+  (let [attrs (:attrs a)
+        ids   (int-array (map #(get attrs % 3) projection))
+        rows  (sp/new-spillable-set)
+        sink  (reify Collection
+                 (add [_ tuple]
+                   (when (zero? (bit-and (count rows) 4095)) (parallel/check!))
+                   (let [^objects t tuple]
+                     (.cons ^IPersistentCollection rows
+                            [(aget t (aget ids 0)) (aget t (aget ids 1))
+                             (aget t (aget ids 2)) (aget t (aget ids 3))]))
+                   true))]
+    (join/hash-join-into a b sink)
+    rows))
+
+(defn- joined-triangles
+  "Each side has unique triples, so a matching pair identifies one distinct
+  assignment of the four variables. Count joined rows without expanding them."
+  [context {:keys [summary other symbols columns projection]} left right]
+  (let [a      (r/relation! (zipmap symbols columns) left)
+        b      (r/relation! (zipmap (:symbols other) (:columns other)) right)
+        report (assoc summary :side-rows [(count left) (count right)])
+        done   (assoc context :rels [] :late-clauses [])]
+    (if (= :triangle-count (:operator summary))
+      (let [n (join/hash-join-row-count a b parallel/check!)]
+        (assoc done :fused-aggregation-plan (assoc report :assignments n)
+               :fused-aggregation
+               {:input-tuples n :rows (if (pos? n) [[n]] [])}))
+      (let [rows (joined-rows a b projection)]
+        (assoc done :result-set rows :terminal-collected-symbols projection
+               :triangle-join-plan (assoc report :assignments (count rows)))))))
+
+(defn- triangle-rows [visit]
+  (let [rows   (sp/new-spillable-vector)
+        append (sp/spill-vector-appender rows)]
+    (when (visit (fn [a b c] (append (object-array [a b c]))))
+      rows)))
+
+(defn- execute-at [context {:keys [residual other selector reuse?] :as plan}]
+  (let [choice (if selector
+                 (let [ids (vertex-domain context plan)]
+                   (-> plan
+                       (assoc :domain ids)
+                       (assoc-in [:summary :domain-size]
+                                 (.size ^LongHashSet ids))))
+                 plan)
+        visit  (visitor context choice)]
+    (cond
+      other
+      (when-let [left (triangle-rows visit)]
+        (when-let [right (if reuse?
+                           left
+                           (triangle-rows (visitor context other)))]
+          (joined-triangles context choice left right)))
+
+      residual (execute-subgraph context choice visit)
+      :else    (execute-terminal context choice visit))))
+
+(defn execute [context {:keys [lmdb] :as choice}]
   (parallel/check!)
-  (let [cycle?  (= :cycle (:orientation summary))
-        visit   #(if (= access :postings)
-                   (index/execute choice cycle? %)
-                   (hash-join context choice cycle? %))
-        consume (if residual execute-subgraph execute-terminal)
-        run     #(consume context choice visit)
-        result  (if lmdb (index/on-snapshot choice run) (run))]
+  (let [run    #(execute-at context choice)
+        result (if lmdb (index/on-snapshot choice run) (run))]
     (parallel/check!)
     result))
