@@ -7,6 +7,7 @@
    [datalevin.query.optimizer.estimates :as estimates]
    [datalevin.query.optimizer.plan-build :as build]
    [datalevin.query.optimizer.plan-build.join :as join]
+   [datalevin.query.optimizer.plan-build.scan :as scan]
    [datalevin.query.optimizer.plan-cost :as cost]
    [datalevin.query.plan :as plan]
    [datalevin.storage :as storage]
@@ -167,6 +168,30 @@
                (estimates/count-init-follows-summary-cached
                  @conn (IdentityHashMap.) rows attr 1 nil)))
         (is (= values (mapv #(aget ^objects % 1) (take 64 rows))))))))
+
+(deftest initial-scan-breaks-only-real-ties
+  (let [schema {:owner {:db/valueType :db.type/long}
+                :date  {:db/valueType :db.type/long}}]
+    (with-open [conn (d/create-conn nil schema
+                                    {:kv-opts {:inmemory? true}})]
+      (d/transact! conn [{:db/id 1 :owner 10 :date 1}
+                         {:db/id 2 :owner 20 :date 2}
+                         {:db/id 3 :date 3}])
+      (let [start
+            (fn [ranges]
+              (let [node {:free [{:attr :owner :var '?u}
+                                 {:attr :date :var '?d :range ranges}]}
+                    plan (get (scan/update-nodes @conn {'?e node}) '?e)]
+                [(get-in plan (conj (:mpath plan) :attr)) (:mcount plan)]))]
+        (testing "a larger filtered range cannot displace a smaller scan"
+          (is (= [:owner 2] (start [[[:closed 1] [:closed 3]]]))))
+        (testing "a second range can break an apparent tie"
+          (is (= [:owner 2] (start [[[:closed 1] [:closed 2]]
+                                    [[:closed 3] [:closed 3]]]))))
+        (testing "a real tie still favors filtering during the scan"
+          (is (= [:date 2] (start [[[:closed 1] [:closed 2]]]))))
+        (testing "a smaller range wins"
+          (is (= [:date 1] (start [[[:closed 1] [:closed 1]]]))))))))
 
 (deftest partial-root-smoothing
   (let [rows #(java.util.Collections/nCopies % :row)

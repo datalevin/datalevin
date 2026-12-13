@@ -8,12 +8,14 @@
 ;; You must not remove this notice, or any other, from this software.
 ;;
 (ns ^:no-doc datalevin.query.execute.triangle
-  "Count or enumerate triangles over binary relations or reference indexes."
+  "Intersect triangle edges and pass bindings to connected binary joins."
   (:require
    [datalevin.parser :as dp]
    [datalevin.query.execute.triangle-index :as index]
    [datalevin.query.parallel :as parallel]
+   [datalevin.query.resolve :as resolve]
    [datalevin.query.shape :as shape]
+   [datalevin.relation :as r]
    [datalevin.spill :as sp])
   (:import
    [clojure.lang IPersistentCollection]
@@ -116,27 +118,115 @@
               (update :summary assoc :operator operator
                       :orientation orientation)))))))
 
-(defn plan
-  "Require exactly the three edges, with no residual filters or bindings."
-  [{:keys [parsed-q sources late-clauses plan rels rules access-plans]}]
-  (when (and *enabled?*
-             (= 3 (count (:qorig-where parsed-q)))
-             (empty? rels)
-             (empty? rules)
-             (empty? access-plans))
-    (when-let [out (output parsed-q)]
-      (let [where (:qorig-where parsed-q)]
-        (cond
-          (and (= 3 (count late-clauses))
-               (empty? plan)
-               (every? vector? late-clauses))
-          (choose sources false out (mapv relation-edge late-clauses))
+(defn- peel
+  "Remove leaf edges until three remain. Replaying the removals backwards
+  gives a connected binary join order if the remainder is a triangle."
+  [patterns]
+  (loop [edges patterns
+         tail  ()]
+    (when (<= 3 (count edges))
+      (if (= 3 (count edges))
+        [edges tail]
+        (let [degree (frequencies (mapcat shape/collect-vars edges))
+              leaf   (some (fn [edge]
+                             (let [vars (shape/collect-vars edge)]
+                               (when (and (= 2 (count vars))
+                                          (some #(= 1 (degree %)) vars)
+                                          (some #(< 1 (degree %)) vars))
+                                 edge)))
+                           edges)]
+          (when leaf
+            (recur (filterv #(not= % leaf) edges) (cons leaf tail))))))))
 
-          (and (empty? late-clauses)
-               (= 1 (count sources))
-               (= 1 (count (:qin parsed-q)))
-               (every? vector? where))
-          (choose sources true out (mapv db-edge where)))))))
+(defn- residual-order
+  "Apply each comparison and constant check as soon as its inputs exist."
+  [vars tail checks]
+  (loop [bound   vars
+         pending checks
+         edges   tail
+         result  []]
+    (let [ready? #(every? bound (shape/collect-vars %))
+          ready  (filter ready? pending)
+          later  (remove ready? pending)
+          result (into result ready)]
+      (if-let [edge (first edges)]
+        (recur (into bound (shape/collect-vars edge)) later
+               (next edges) (conj result edge))
+        (when (empty? later) result)))))
+
+(defn- check-clause?
+  [db? clause]
+  (or (and (shape/scalar-comparison-predicate? clause)
+           (seq (shape/collect-vars clause)))
+      (and db?
+           (= '$ (shape/clause-source clause '$))
+           (shape/entity-var-eav-pattern? (shape/pattern-form clause))
+           (some? (peek clause))
+           (not (coll? (peek clause)))
+           (not (symbol? (peek clause))))))
+
+(defn- subgraph
+  "Restrict the extra clauses to a forest rooted on a triangle, constants
+  on bound entities, and simple comparisons. Each clause is consumed once."
+  [sources db? where]
+  (let [edge     (if db? db-edge relation-edge)
+        pattern? #(when-let [[a b] (edge %)]
+                    (and (shape/binding-var? a)
+                         (shape/binding-var? b)
+                         (not= a b)))
+        patterns (filterv pattern? where)
+        checks   (remove pattern? where)]
+    (when (and (<= 3 (count patterns))
+               (every? #(check-clause? db? %) checks))
+      (when-let [[core tail] (peel patterns)]
+        (let [vars (shape/collect-vars core)
+              out  {:operator :triangle-join :symbols (vec vars)}]
+          (when-let [more (seq (residual-order vars tail checks))]
+            (when-let [choice (choose sources db? out (mapv edge core))]
+              (-> choice
+                  (assoc :residual more)
+                  (assoc-in [:summary :residual-clauses] (vec more))))))))))
+
+(defn- candidate
+  [{:keys [parsed-q sources plan]} db? where]
+  (when (every? vector? where)
+    (if (= 3 (count where))
+      (when-let [out (output parsed-q)]
+        (choose sources db? out (mapv (if db? db-edge relation-edge) where)))
+      (if db?
+        ;; Skip even the schema reads if the smallest admissible driver
+        ;; would exceed eight times the estimated first binary stage.
+        (when-let [size (get-in plan ['$ 0 0 :size])]
+          (let [budget (* 8 size)]
+            (when (<= index/min-driver-rows budget)
+              (when-let [choice (subgraph sources true where)]
+                (when (<= (first (get-in choice [:summary :input-rows]))
+                          budget)
+                  choice)))))
+        (subgraph sources false where)))))
+
+(defn plan
+  "Choose a complete triangle or a triangle with filters and attached trees."
+  [{:keys [parsed-q sources late-clauses plan rels rules access-plans
+           aggregate-enrichment post-top-k-enrichment] :as context}]
+  (let [where (:qorig-where parsed-q)]
+    (when (and *enabled?*
+               (<= 3 (count where) 6)
+               (empty? rels)
+               (empty? rules)
+               (empty? access-plans)
+               (not aggregate-enrichment)
+               (not post-top-k-enrichment))
+      (cond
+        (and (empty? plan)
+             (= (count where) (count late-clauses)))
+        (candidate context false late-clauses)
+
+        (and (= 1 (count sources))
+             (= 1 (count (:qin parsed-q)))
+             (or (> (count where) 3)
+                 (empty? late-clauses)))
+        (candidate context true where)))))
 
 (def ^:private objects-class (class (object-array 0)))
 
@@ -254,23 +344,61 @@
             (recur (next remaining) (+ edges (long n)))))
         [edges (visit-triangles (graphs ab) (graphs bc) closing emit)]))))
 
-(defn execute
-  [context {:keys [lmdb summary symbols columns access] :as choice}]
-  (parallel/check!)
-  (let [cycle? (= :cycle (:orientation summary))
-        out    (when (= :triangle-join (:operator summary))
-                 (sp/new-spillable-set))
-        emit   (when out (collector out columns))
-        run    #(if (= access :postings)
-                  (index/execute choice cycle? emit)
-                  (hash-join context choice cycle? emit))]
-    (when-let [[edges n] (if lmdb (index/on-snapshot choice run) (run))]
+(defn- subgraph-collector
+  "Compile comparisons with the ordinary resolver. Only matching triples
+  need storage. The scratch tuple is private to this traversal."
+  [context rel checks]
+  (let [append (sp/spill-vector-appender (:tuples rel))]
+    (if (seq checks)
+      (let [compile-pred (fn [[[f & args]]]
+                           (resolve/-call-fn context rel f args))
+            accept?      (apply every-pred (map compile-pred checks))
+            row          (object-array 3)]
+        (fn [a b c]
+          (aset row 0 a)
+          (aset row 1 b)
+          (aset row 2 c)
+          (when (accept? row) (append (aclone row)))))
+      (fn [a b c] (append (object-array [a b c]))))))
+
+(defn- execute-subgraph
+  "Pass distinct triangle bindings to the ordinary binary join and filter
+  operators. Run the entire fragment on the same reader."
+  [context {:keys [symbols columns residual summary]} visit]
+  (let [[checks more] (split-with shape/scalar-comparison-predicate? residual)
+        rows          (sp/new-spillable-vector)
+        rel           (r/relation! (zipmap symbols columns) rows)
+        emit          (subgraph-collector context rel checks)]
+    (when-let [[edges n] (visit emit)]
+      (let [report (assoc summary :edge-count edges :triangles n
+                          :retained-tuples (count rows))
+            start  (assoc context :rels [rel] :late-clauses []
+                          :triangle-join-plan report)]
+        (reduce resolve/resolve-clause start more)))))
+
+(defn- execute-terminal
+  [context {:keys [summary symbols columns]} visit]
+  (let [out  (when (= :triangle-join (:operator summary))
+               (sp/new-spillable-set))
+        emit (when out (collector out columns))]
+    (when-let [[edges n] (visit emit)]
       (let [report (assoc summary :edge-count edges :triangles n)
             done   (assoc context :rels [] :late-clauses [])]
-        (parallel/check!)
         (if out
           (assoc done :result-set out :terminal-collected-symbols symbols
                  :triangle-join-plan report)
           (assoc done :fused-aggregation-plan report
                  :fused-aggregation
                  {:input-tuples n :rows (if (pos? n) [[n]] [])}))))))
+
+(defn execute [context {:keys [lmdb summary access residual] :as choice}]
+  (parallel/check!)
+  (let [cycle?  (= :cycle (:orientation summary))
+        visit   #(if (= access :postings)
+                   (index/execute choice cycle? %)
+                   (hash-join context choice cycle? %))
+        consume (if residual execute-subgraph execute-terminal)
+        run     #(consume context choice visit)
+        result  (if lmdb (index/on-snapshot choice run) (run))]
+    (parallel/check!)
+    result))

@@ -72,13 +72,43 @@
     (doseq [[form data]
             [[cycle-rows (subvec edges 0 3)]
              [cycle-rows (conj edges [:a :b] [:b :c] [:c :a])]
-             [(into cycle-rows '[[(< ?a ?b)]]) edges]
+             [(into cycle-rows '[[(odd? ?a)]]) edges]
              ['[:find ?a ?c :in $r :where
                 [$r ?a ?b] [$r ?b ?c] [$r ?c ?a]] edges]]]
       (let [plan (d/explain {:run? true} form data)]
         (is (not= :triangle-join (get-in plan [:executed-plan-alternative
                                                :kind])))
         (is (= (ordinary form data) (:result plan)))))))
+
+(deftest filtered-relation-triangles
+  (let [edges (pad [[1 2] [2 3] [3 1] [1 2] [2 2]])
+        form  (conj cycle-rows '[(< ?a ?b)] '[(< ?a ?c)])
+        plan  (d/explain {:run? true} form edges)]
+    (is (= :triangle-join (get-in plan [:plan :operator])))
+    (is (= #{[3 2 1]} (ordinary form edges) (:result plan)))
+    (is (= 4 (get-in plan [:plan :triangles])))
+    (is (= 1 (get-in plan [:plan :retained-tuples])))
+    (doseq [form [(conj cyclic '[(not= ?a ?c)])
+                  (conj cyclic '[(< ?b 0)])
+                  (conj cycle-rows '[(>= ?a 2)])]]
+      (let [plan (d/explain {:run? true} form edges)]
+        (is (= :triangle-join (get-in plan [:plan :operator])))
+        (is (= (ordinary form edges) (:result plan)))))
+    (let [form '[:find ?a ?b ?c ?x ?y :in $edges $labels :where
+                 [$edges ?c ?a] [$edges ?a ?b] [$edges ?b ?c]
+                 [$labels ?x ?y]]
+          plan (d/explain {:run? true} form edges [[8 9]])]
+      (is (not= :triangle-join (get-in plan [:plan :operator])))
+      (is (= 4 (count (:result plan)))))
+    (let [form '[:find ?a ?label :in $edges $labels :where
+                 [$labels ?c ?label] [$edges ?c ?a]
+                 [$edges ?a ?b] [$edges ?b ?c] [(< ?a ?b)]]
+          tags [[3 "one"] [3 "two"] [3 "two"]]
+          plan (d/explain {:run? true} form edges tags)]
+      (is (= :triangle-join (get-in plan [:plan :operator])))
+      (is (= #{[1 "one"] [1 "two"]} (:result plan)
+             (binding [triangle/*enabled?* false]
+               (d/q form edges tags)))))))
 
 (deftest directed-triples
   (let [edges (pad [[5 1] [1 -2] [5 -2] [5 -2] [-2 5]
@@ -208,7 +238,7 @@
       (check-access db '[:find ?b ?c ?a :where
                          [?a :r/bc ?b] [?b :r/bc ?c] [?a :r/bc ?c]]
                     :hash)
-      (doseq [form [(into db-cycle '[[(< ?a ?b)]])
+      (doseq [form [(into db-cycle '[[(odd? ?a)]])
                     (assoc db-cycle 7 '[?a :r/n ?b])
                     '[:find ?a ?b :where
                       [?a :r/ab ?b] [?b :r/bc ?c] [?c :r/ca ?a]]]]
@@ -231,6 +261,43 @@
                     [?b :r/ab ?c] [?a :r/ab ?b] [?c :r/ab ?a]
                     :order-by [0 :asc 1 :asc 2 :asc] :offset 2 :limit 10]]]
       (check-access @conn form :hash))))
+
+(deftest indexed-subgraphs
+  (with-open [conn (d/create-conn nil {:r/link many-ref
+                                       :r/parent {:db/valueType :db.type/ref}
+                                       :r/tag {:db/valueType :db.type/long
+                                               :db/cardinality
+                                               :db.cardinality/many}})]
+    (d/transact! conn
+                 (mapv (fn [i]
+                         (let [j (inc (mod i 300))]
+                           {:db/id    i
+                            :r/link   [i j (inc (mod j 300))]
+                            :r/parent j
+                            :r/tag    [i (mod i 2)]}))
+                       (range 1 301)))
+    (let [db     @conn
+          edges  '[[?a :r/link ?b] [?b :r/link ?c] [?a :r/link ?c]]
+          rows   (into '[:find ?c ?a ?b :where] edges)
+          branch (into '[:find ?name ?a :where
+                         [?p :r/tag ?name] [?b :r/parent ?p]] edges)
+          countq (into '[:find ?a (count ?name) :with ?c :where
+                         [?b :r/tag ?name]] edges)]
+      (doseq [form [(conj rows '[(< ?a ?c)])
+                    (conj rows '[?b :r/tag 1])
+                    branch
+                    (conj branch '[(> ?name 2)])
+                    (into branch '[[(< ?a ?b)] :order-by [0 :asc 1 :desc]
+                                   :offset 2 :limit 10])
+                    (conj countq '[(< ?b ?c)])]]
+        (check-access db form :hash))
+      (testing "a selective seed and non-tree residuals keep ordinary joins"
+        (doseq [form [(conj rows '[?b :r/tag 183])
+                      (conj rows '[?b :r/parent ?a])
+                      (conj rows '[?a :r/parent ?p] '[?p :r/parent ?b])]]
+          (let [p (d/explain {:run? true} form db)]
+            (is (not= :triangle-join (get-in p [:plan :operator])))
+            (is (= (ordinary form db) (:result p)))))))))
 
 (deftest indexed-snapshot-and-fallback
   (let [form '[:find ?a ?b ?c :where

@@ -54,6 +54,11 @@
   [{:keys [pred range val]}]
   (boolean (or pred range (some? val))))
 
+(defn- count-cap
+  "Count one past the current best so a larger scan cannot win a tie."
+  ^long [^long mcount]
+  (if (= mcount Long/MAX_VALUE) mcount (inc mcount)))
+
 (defn- better-init?
   "Whether a clause counting `c` should replace the current initial scan.
   Lower counts win. Between equal counts, a clause that filters during the
@@ -69,7 +74,7 @@
   [^DB db {:keys [free bound] :as node}]
   (reduce
     (fn [{:keys [mcount] :as node} [k i clause]]
-      (let [c (fast-clause-count db nil clause (long mcount))
+      (let [c (fast-clause-count db nil clause (count-cap (long mcount)))
             c (if (zero? c) (zero-count-clause-size db nil clause) c)]
         (cond
           (zero? c)
@@ -90,7 +95,7 @@
   [db e {:keys [bound free] :as node}]
   (reduce
     (fn [{:keys [mcount] :as node} [k i clause]]
-      (let [c (fast-clause-count db e clause (long mcount))
+      (let [c (fast-clause-count db e clause (count-cap (long mcount)))
             c (if (zero? c) (zero-count-clause-size db e clause) c)]
         (cond
           (zero? c)

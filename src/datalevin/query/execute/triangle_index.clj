@@ -32,6 +32,8 @@
   "Force :postings or :hash for comparisons within the memory budget."
   nil)
 
+(def ^:const min-driver-rows 256)
+
 (defn- ref-attr [lmdb rtx attr]
   (let [props (custom/metadata-value-at lmdb rtx c/schema attr :attr)]
     (when (and (= :db.type/ref (:db/valueType props))
@@ -60,7 +62,7 @@
         many?   #(= :db.cardinality/many (:db/cardinality (props %)))
         hash?   (and (<= largest (* 8 n))
                      (hash-fits? sizes attrs cycle?))]
-    (when (and (<= 256 n)
+    (when (and (<= min-driver-rows n)
                (<= n (* 4 (long (apply min (vals sizes)))))
                (some many? attrs))
       (cond

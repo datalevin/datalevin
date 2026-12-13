@@ -201,10 +201,16 @@ fn write_bytes(out: *mut DatalevinBytes, value: &Value) -> DatalevinStatus {
         return invalid("output bytes pointer must not be null");
     }
     match datalevin::fast_freeze(value) {
-        Ok(mut bytes) => {
-            let len = bytes.len();
-            let ptr = bytes.as_mut_ptr();
-            std::mem::forget(bytes);
+        Ok(bytes) => {
+            // Transfer ownership as an exact-size boxed slice: the
+            // allocation size is `len`, which is all the C caller
+            // (ptr, len) carries to datalevin_free_bytes. A raw Vec
+            // would lose its spare capacity (len < capacity for small
+            // payloads) and reconstructing it with capacity = len
+            // would deallocate with the wrong layout (UB).
+            let boxed = bytes.into_boxed_slice();
+            let len = boxed.len();
+            let ptr = Box::into_raw(boxed).cast::<u8>();
             unsafe {
                 (*out).ptr = ptr;
                 (*out).len = len;
@@ -243,7 +249,9 @@ pub extern "C" fn datalevin_last_error() -> *const DatalevinError {
 pub extern "C" fn datalevin_free_bytes(ptr: *mut u8, len: usize) {
     let _ = guard(|| {
         if !ptr.is_null() && len > 0 {
-            drop(unsafe { Vec::from_raw_parts(ptr, len, len) });
+            // Mirror of write_bytes: reconstruct the exact-size
+            // boxed slice (allocation size = len, align 1).
+            drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(ptr, len)) });
         }
         DatalevinStatus::Ok
     });

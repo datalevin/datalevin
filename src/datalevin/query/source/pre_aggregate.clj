@@ -188,8 +188,9 @@
   query that can aggregate one source's part first, else nil. The outer
   arguments end with the binding for the inner rows; callers append them.
   :probe is the inner query without grouping, and :filtered? tells whether
-  the rest of the query filters its rows. :keys finds the rest's distinct
-  join keys, over the outer arguments."
+  the rest of the query filters its rows. :keys has, per join key, a :rest
+  query for the rest's distinct values over the outer arguments and a
+  :source query grouped by that key over the inner arguments."
   [query arguments]
   (let [qm (query-map query)]
     (when (and qm
@@ -308,18 +309,27 @@
                                           (let [v (peek %)]
                                             (not (or (symbol? v) (coll? v)))))
                                      rest-where))
-                 ;; The rest's distinct join keys: how far placement could
-                 ;; restrict the source.
-                 :keys       (when-let [j (seq (filter rest-vars k))]
-                               (cond-> {:find  (vec j)
-                                        :in    (pop outer-in)
-                                        :where rest-where}
-                                 (:timeout qm)
-                                 (assoc :timeout (:timeout qm))
-                                 (:query-source qm)
-                                 (assoc :query-source
-                                        (narrow (:query-source qm)
-                                                #(dissoc % source)))))
+                 ;; Per join key: the rest's distinct values, and the
+                 ;; source's values grouped by that key alone. Placement
+                 ;; restricts the source by one key at a time.
+                 :keys       (vec
+                               (for [v k
+                                     :when (contains? rest-vars v)]
+                                 {:rest   (cond-> {:find  [v]
+                                                   :in    (pop outer-in)
+                                                   :where rest-where}
+                                            (:timeout qm)
+                                            (assoc :timeout (:timeout qm))
+                                            (:query-source qm)
+                                            (assoc :query-source
+                                                   (narrow
+                                                     (:query-source qm)
+                                                     #(dissoc % source))))
+                                  :source (-> inner
+                                              (dissoc :with)
+                                              (assoc :find
+                                                     [v (list 'count
+                                                              entity)]))}))
                  :inner-args (into [(sources source)] (map scalars) used)
                  :outer      outer
                  :outer-args (into []
