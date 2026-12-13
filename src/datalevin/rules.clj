@@ -47,7 +47,7 @@
     :refer [binding-pattern bound-indices magic-name magic-rules-size
             magic-seed-rel plan-magic-rewrite]]
    [datalevin.rules.order
-    :refer [reorder-clauses
+    :refer [plan-recursive-body reorder-clauses
             ;; Resolved here by tests in the sibling test project.
             #_{:clj-kondo/ignore [:unused-referred-var]}
             cached-rule-rel-size
@@ -290,12 +290,13 @@
   (let [context (assoc context :current-rule rule-name)]
     (reduce
       (fn [rel branch]
-        (let [delta-bounds           (extract-delta-bound-values context branch)
+        (let [[[_ & args] & clauses] branch
+              ordered-clauses        (reorder-clauses clauses context)
+              delta-bounds           (extract-delta-bound-values
+                                       context ordered-clauses)
               branch-context         (cond-> context
                                        delta-bounds
                                        (assoc :delta-bound-values delta-bounds))
-              [[_ & args] & clauses] branch
-              ordered-clauses        (reorder-clauses clauses context)
               projected-rel          (eval-rule-branch branch-context
                                                        ordered-clauses args
                                                        resolve-fn)]
@@ -303,31 +304,43 @@
       (empty-rel-for-rule rule-name (:rules context))
       rule-branches)))
 
+(defn- plan-recursive-branches
+  [context branches-by-rule]
+  (reduce-kv
+    (fn [plans rule-name branches]
+      (let [context (assoc context :current-rule rule-name)]
+        (assoc plans rule-name
+               (mapv (fn [branch]
+                       [branch (plan-recursive-body (rest branch) context)])
+                     branches))))
+    {} branches-by-rule))
+
 (defn- eval-rule-body-with-dedup
   [context rule-name rule-branches resolve-fn ^HashSet seen-set]
   (let [context (assoc context
                        :current-rule rule-name
                        :single-recursive-branch? (= 1 (count rule-branches)))]
     (reduce
-      (fn [rel branch]
-        (if-let [fast-rel (eval-linear-eav-branch-with-dedup
-                            context branch seen-set)]
+      (fn [rel [branch order-body]]
+        (if-let [fast-rel (when seen-set
+                            (eval-linear-eav-branch-with-dedup
+                              context branch seen-set))]
           (r/sum-rel rel fast-rel)
-          (let [delta-bounds     (extract-delta-bound-values context branch)
+          (let [ordered-clauses  (order-body context)
+                delta-bounds     (extract-delta-bound-values
+                                   context ordered-clauses)
                 branch-context   (cond-> context
                                    delta-bounds
                                    (assoc :delta-bound-values delta-bounds))
-                [[_ & args] & clauses]
-                branch
-                ordered-clauses  (reorder-clauses clauses context)
+                args             (rest (first branch))
                 body-res-context (reduce resolve-fn branch-context
                                          ordered-clauses)
                 body-rel         (reduce j/hash-join
                                      (:rels body-res-context))
-                projected-rel    (project-rule-result body-rel args)
-                deduped-rel      (r/difference-with-seen! projected-rel
-                                                          seen-set)]
-            (r/sum-rel rel deduped-rel))))
+                projected-rel    (project-rule-result body-rel args)]
+            (if seen-set
+              (r/sum-rel rel (r/difference-with-seen! projected-rel seen-set))
+              (r/with-unique-key projected-rel [(:round-key context)])))))
       (empty-rel-for-rule rule-name (:rules context))
       rule-branches)))
 
@@ -1062,6 +1075,48 @@
             acc))))
     totals deltas))
 
+(defn- preserves-entity?
+  "A scalar binding, filter or single-valued lookup on the carried entity
+   can produce at most one row per input entity."
+  [schema entity clause]
+  (cond
+    (shape/predicate-clause? clause) true
+    (shape/function-clause? clause)
+    (and (= 2 (count clause))
+         (shape/binding-var? (second clause))
+         (not= entity (second clause)))
+    (shape/eav-pattern? clause)
+    (let [[e attr] clause
+          spec     (schema attr)]
+      (and (= entity e)
+           spec
+           (not= :db.cardinality/many (:db/cardinality spec))))
+    :else false))
+
+(defn- unique-round-key
+  "Selected rounds are disjoint. Prove uniqueness within each round by
+   induction from a single seed branch and a single linear update."
+  [rules name]
+  (let [branches (rules name)
+        source   qu/*implicit-source*]
+    (when (and (= 2 (count branches))
+               (instance? DB source)
+               (not (db/pending-tx-cache? source)))
+      (let [body   (mapcat rest branches)
+            calls  (filter #(= name (shape/clause-head %)) body)
+            schema (db/-schema source)]
+        (when (= 1 (count calls))
+          (let [call (first calls)
+                args (shape/clause-args call)]
+            (some (fn [[entity input]]
+                    (when (and (shape/binding-var? entity)
+                               (= entity input)
+                               (every? #(or (identical? % call)
+                                            (preserves-entity? schema entity %))
+                                       body))
+                      entity))
+                  (map vector (rest (ffirst branches)) args))))))))
+
 (defn- run-stratum-fixpoint
   [start-totals stratum-recursive? stratum clean-context full-renamed-rules
    seed-rels base-rule-rels empty-stratum-rels rec-branches-map stratum-deps
@@ -1071,39 +1126,44 @@
     ;; Maintain seen-sets for deduplication across iterations.
     ;; This is critical for cyclic graphs where the same tuple can be
     ;; reached through paths of different lengths.
-    (let [seen-sets
-          (reduce
-            (fn [m rname]
-              (let [init-rel  (start-totals rname)
-                    init-size (if-let [^List ts (:tuples init-rel)]
-                                (.size ts)
-                                0)
-                    capacity  (max 16 (* 4 ^long init-size))
-                    seen      (HashSet. (int capacity))]
-                (r/add-to-seen! init-rel seen)
-                (assoc m rname seen)))
-            {} stratum)]
+    (let [round-key (when (and round-selection
+                               (empty? seed-rels))
+                      (unique-round-key full-renamed-rules (first stratum)))
+          seen-sets
+          (when-not round-key
+            (reduce
+              (fn [m rname]
+                (let [init-rel  (start-totals rname)
+                      init-size (if-let [^List ts (:tuples init-rel)]
+                                  (.size ts)
+                                  0)
+                      capacity  (max 16 (* 4 ^long init-size))
+                      seen      (HashSet. (int capacity))]
+                  (r/add-to-seen! init-rel seen)
+                  (assoc m rname seen)))
+              {} stratum))
+          ;; Only precomputed relations supply stable rule totals. The
+          ;; recursive inputs below are replaced by each iteration's deltas.
+          context (assoc clean-context
+                         :round-key round-key
+                         :rules full-renamed-rules
+                         :rels seed-rels
+                         :rule-totals base-rule-rels)
+          prepare (fn [_ deltas]
+                    (assoc context :rule-rels
+                           (merge base-rule-rels empty-stratum-rels deltas)))
+          plans   (plan-recursive-branches (prepare nil start-totals)
+                                           rec-branches-map)]
       (fixed-point/run! start-totals (vec stratum)
         {:dependencies stratum-deps
          :check! (when timeout/*deadline* timeout/assert-time-left)
          :parallel? (> (count stratum) 1)
-         :prepare! (fn [_ deltas]
-                     (assoc clean-context
-                       :rules full-renamed-rules
-                       :rels seed-rels
-                       :rule-rels (merge base-rule-rels
-                                         empty-stratum-rels
-                                         deltas)
-                       ;; Only use base-rule-rels for size estimation
-                       ;; (pre-computed non-recursive rules), not the
-                       ;; stratum's iterative totals which can affect
-                       ;; clause ordering in ways that break correctness
-                       :rule-totals base-rule-rels))
+         :prepare! prepare
          :evaluate! (fn [iter-context rname]
-                      (when-let [branches (rec-branches-map rname)]
+                      (when-let [branches (plans rname)]
                         (eval-rule-body-with-dedup iter-context rname branches
                                                    resolve-clause-fn
-                                                   (seen-sets rname))))
+                                                   (get seen-sets rname))))
          :merge! (if round-selection
                    #(retain-round %1 %2 (first stratum) round-selection)
                    #(accumulate-history start-totals %1 %2))

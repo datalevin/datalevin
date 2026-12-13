@@ -23,14 +23,23 @@
             context {:rules        (rules/parse-rules program)
                      :sources      {'$ @conn}
                      :current-rule 'step
-                     :rule-rels    {'step (delta 1)}}]
+                     :rule-rels    {'step (delta 1)}}
+            plan    (order/plan-recursive-body body context)]
         (testing "the preceding step supplies the lookup key in either order"
           (is (= [call advance pattern] (order/reorder-clauses body context)))
-          (is (= #{[0] [1] [2]}
-                 (d/q '[:find ?i :in $ % :where (step ?i)] @conn program))))
-        (testing "a cheap scan still wins against a large recursive input"
-          (let [large (assoc-in context [:rule-rels 'step] (delta 32))]
-            (is (= pattern (first (order/reorder-clauses body large))))))
+          (is (= [call advance pattern] (plan context)))
+          (binding [rules/*compile-recursive-loops?* false]
+            (is (= #{[0] [1] [2]}
+                   (d/q '[:find ?i :in $ % :where (step ?i)] @conn program)))))
+        (testing "reuse the singleton order and adapt as the delta changes"
+          (let [large (assoc-in context [:rule-rels 'step] (delta 32))
+                small (assoc-in context [:rule-rels 'step] (delta 1))
+                batch (order/plan-recursive-body body large)]
+            (is (= pattern (first (order/reorder-clauses body large))))
+            (is (= (order/reorder-clauses body large) (plan large)))
+            (is (identical? (plan context) (plan small)))
+            (is (= pattern (first (batch large))))
+            (is (= [call advance pattern] (batch small)))))
         (testing "iteration sizes never become stable rule totals"
           (is (nil? (order/cached-rule-rel-size context call)))
           (is (= Long/MAX_VALUE
@@ -48,6 +57,11 @@
                   :current-rule 'walk
                   :rule-rels    {'walk rel}}
         producer '[?r :root true]
-        consumer '(walk ?r ?i)]
+        consumer '(walk ?r ?i)
+        plan     (order/plan-recursive-body [consumer producer] context)
+        seeded   (assoc context :rels [(r/relation! {'?r 0}
+                                                     [(object-array [1])])])]
     (is (= [producer consumer]
-           (order/reorder-clauses [consumer producer] context)))))
+           (order/reorder-clauses [consumer producer] context)))
+    (is (= [producer consumer] (plan context)))
+    (is (= [consumer producer] (plan seeded)))))

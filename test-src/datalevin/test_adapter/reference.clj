@@ -6,6 +6,8 @@
    [datalevin.hu :as hu]
    [datalevin.core :as d]
    [datalevin.csv :as csv]
+   [datalevin.buffer :as bf]
+   [datalevin.constants :as c]
    [datalevin.protocol :as p]
    [datalevin.test-adapter :as adapter]))
 
@@ -78,6 +80,19 @@
       :close-db (apply d/close-db arguments)
       :protocol/negotiate-wire-opts
       (apply p/negotiate-wire-opts arguments)
+      :protocol/write-message
+      (let [[value fmt opts] arguments
+            buffer (bf/allocate-buffer (* 2 c/+buffer-size+))]
+        (p/write-message-bf buffer value fmt opts)
+        (.flip buffer)
+        (let [format (.get buffer)
+              length (.getInt buffer)
+              payload (byte-array (- length c/message-header-size))]
+          (.get buffer payload)
+          {:format (long format) :length length :payload payload}))
+      :protocol/read-value
+      (let [[fmt payload opts] arguments]
+        (p/read-value (byte fmt) payload opts))
       (adapter/unsupported! :adapter operation
                             (clojure.core/str
                               "Operation is not exposed by the reference "

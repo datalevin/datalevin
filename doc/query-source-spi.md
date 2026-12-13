@@ -1016,7 +1016,10 @@ consuming one-shot sources and rereading others. Such queries run as
 placed. Any query that fails on its `:retained-bytes` or
 `:spill-bytes` limit reruns split, in a fresh runtime with the remaining
 time; when a one-shot source cannot be acquired again, the limit failure
-is reported.
+is reported. Estimates, execution and the rerun each get a fresh runtime,
+so a failed one cannot cancel the next, but they share one
+`:external-requests` limit: each new runtime starts with the requests that
+earlier ones sent.
 Only joins with another compute context are split; joins within one
 context delegate whole, and native joins delegate grouped fragments. The `$S` patterns on
 `?t`, and the scalar predicates over their variables and scalar inputs, run

@@ -17,3 +17,16 @@
   backend, mirroring `datalevin.protocol/negotiate-wire-opts`."
   [peer-capabilities]
   (adapter/call! :protocol/negotiate-wire-opts [peer-capabilities]))
+
+(defn write-message
+  "Encode one wire frame on the selected backend; returns
+  `{:format long :length long :payload bytes}` mirroring
+  `datalevin.protocol/write-message-bf` + header reads."
+  [value format opts]
+  (adapter/call! :protocol/write-message [value format opts]))
+
+(defn read-value
+  "Decode one frame payload on the selected backend, mirroring
+  `datalevin.protocol/read-value`."
+  [format payload opts]
+  (adapter/call! :protocol/read-value [format payload opts]))

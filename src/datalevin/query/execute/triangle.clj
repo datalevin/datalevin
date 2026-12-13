@@ -244,29 +244,36 @@
 
 (defn- cycle-plan
   [parsed-q sources db? where]
-  (when (= 4 (count where))
-    (when-let [{:keys [operator symbols]} (output parsed-q 4)]
-      (let [edges (mapv (if db? db-edge relation-edge) where)]
-        (when-let [layouts (planner/four-cycle symbols edges)]
-          (let [labels (mapv peek edges)
-                choice
-                (if db?
-                  (index/reference-plan
-                    (sources '$) labels
-                    (fn [props sizes]
-                      (when (and (not= index/*access* :postings)
-                                 (some #(= :db.cardinality/many
-                                           (:db/cardinality %))
-                                       (vals props)))
-                        (planner/choose-paths layouts sizes))))
-                  (when-let [sizes (relation-sizes sources labels)]
-                    (planner/choose-paths layouts sizes)))]
-            (when choice
-              (-> choice
-                  (assoc :symbols symbols)
-                  (assoc-in [:summary :operator]
-                            (if (= operator :triangle-join)
-                              :cycle-join :cycle-count))))))))))
+  (when-let [{:keys [operator symbols]} (output parsed-q 4)]
+    (let [edge   (if db? db-edge relation-edge)
+          vars   (set symbols)
+          link?  (fn [clause]
+                   (when-let [[a b] (edge clause)]
+                     (and (vars a)
+                          (vars b))))
+          edges  (mapv edge (filter link? where))]
+      (when-let [layouts (planner/four-cycle symbols edges)]
+        (let [labels (mapv peek edges)
+              checks (filterv (complement link?) where)
+              choose #(planner/cycle-choice layouts %1 symbols checks %2)
+              choice
+              (if db?
+                (index/reference-plan
+                  (sources '$) labels
+                  (fn [props sizes]
+                    (when (and (not= index/*access* :postings)
+                               (some #(= :db.cardinality/many
+                                         (:db/cardinality %))
+                                     (vals props)))
+                      (choose sizes (when *push-domains?* (sources '$))))))
+                (when-let [sizes (relation-sizes sources labels)]
+                  (choose sizes nil)))]
+          (when choice
+            (-> choice
+                (assoc :symbols symbols)
+                (assoc-in [:summary :operator]
+                          (if (= operator :triangle-join)
+                            :cycle-join :cycle-count)))))))))
 
 (defn- fragment
   [{:keys [parsed-q sources]} db? where]
@@ -454,10 +461,28 @@
              :fused-aggregation
              {:input-tuples n :rows (if (pos? n) [[n]] [])}))))
 
+(defn- comparisons [context rel checks]
+  (let [compile-pred (fn [[[f & args]]]
+                       (resolve/-call-fn context rel f args))]
+    (apply every-pred (map compile-pred checks))))
+
+(defn- path-test [context symbols columns checks]
+  (when (seq checks)
+    (let [rel     (r/relation! (zipmap symbols columns) [])
+          accept? (comparisons context rel checks)
+          row     (object-array 3)]
+      (fn [a b c]
+        (aset row 0 a)
+        (aset row 1 b)
+        (aset row 2 c)
+        (accept? row)))))
+
 (defn- execute-cycle
-  [context {:keys [paths summary columns symbols] :as plan}]
-  (when-let [[edges graphs] (build-graphs context plan paths)]
-    (let [[i j k l] columns
+  [context {:keys [paths symbols domain] :as plan}]
+  (when-let [[edges indexes] (build-graphs context plan paths)]
+    (let [[graphs columns summary] (planner/orient-cycle plan indexes)
+          [i j k l] columns
+          accept?   (path-test context symbols columns (:path-filters summary))
           rows      (when (= :cycle-join (:operator summary))
                       (sp/new-spillable-set))
           emit      (when rows
@@ -465,7 +490,7 @@
                         (let [v [a b c d]]
                           (.cons ^IPersistentCollection rows
                                  [(v i) (v j) (v k) (v l)]))))
-          total     (four/execute graphs emit)
+          total     (four/execute graphs domain accept? emit)
           n         (if rows (count rows) total)
           report    (assoc summary :edge-count edges :assignments n)]
       (finish context report symbols rows n))))
@@ -476,10 +501,8 @@
   [context rel checks]
   (let [append (sp/spill-vector-appender (:tuples rel))]
     (if (seq checks)
-      (let [compile-pred (fn [[[f & args]]]
-                           (resolve/-call-fn context rel f args))
-            accept?      (apply every-pred (map compile-pred checks))
-            row          (object-array 3)]
+      (let [accept? (comparisons context rel checks)
+            row     (object-array 3)]
         (fn [a b c]
           (aset row 0 a)
           (aset row 1 b)
@@ -518,7 +541,7 @@
       #(hash-join context choice cycle? %))))
 
 (defn- vertex-domain
-  "Resolve an independent selector once, on the triangle reader."
+  "Resolve an independent selector once, on the same reader."
   [context {:keys [selector summary]}]
   (let [selected (reduce resolve/resolve-clause context selector)
         rel      (first (:rels selected))
@@ -577,8 +600,10 @@
                        (assoc-in [:summary :domain-size]
                                  (.size ^LongHashSet ids))))
                  plan)
-        visit  (visitor context choice)]
+        visit  (when-not (:paths choice) (visitor context choice))]
     (cond
+      (:paths choice) (execute-cycle context choice)
+
       other
       (when-let [left (triangle-rows context choice visit)]
         (when-let [right (if reuse?
@@ -592,9 +617,7 @@
 
 (defn execute [context {:keys [lmdb] :as choice}]
   (parallel/check!)
-  (let [run    (if (:paths choice)
-                 #(execute-cycle context choice)
-                 #(execute-at context choice))
+  (let [run    #(execute-at context choice)
         result (if lmdb (index/on-snapshot choice run) (run))]
     (parallel/check!)
     result))

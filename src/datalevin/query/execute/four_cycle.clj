@@ -35,31 +35,40 @@
                   (recur (inc j)))))))
         (recur (inc i))))))
 
+(defn- filtered [a accept? ^LongLongProcedure visit]
+  (if accept?
+    (reify LongLongProcedure
+      (value [_ b c]
+        (when (accept? a b c) (.value visit b c))))
+    visit))
+
 (defn- count-matches
   "Every right path contributes the number of left paths to its endpoint."
-  ^long [bs bc ds dc]
+  [a bs bc ds dc accept?]
   (let [counts (LongLongHashMap.)
         total  (long-array 1)]
     (paths bs bc
-           (reify LongLongProcedure
-             (value [_ _ c] (.addToValue counts c 1))))
+           (filtered a accept?
+                     (reify LongLongProcedure
+                       (value [_ _ c] (.addToValue counts c 1)))))
     (paths ds dc
            (reify LongLongProcedure
              (value [_ _ c]
                (aset-long total 0 (+ (aget total 0) (.get counts c))))))
     (aget total 0)))
 
-(defn- emit-matches [a bs bc ds dc emit]
-  (let [groups (LongObjectHashMap.)]
-    (paths bs bc
-           (reify LongLongProcedure
-             (value [_ b c]
-               (let [^LongArrayList bucket
-                     (or (.get groups c)
-                         (let [xs (LongArrayList. 1)]
-                           (.put groups c xs)
-                           xs))]
-                 (.add bucket b)))))
+(defn- emit-matches [a bs bc ds dc accept? emit]
+  (let [groups (LongObjectHashMap.)
+        save
+        (reify LongLongProcedure
+          (value [_ b c]
+            (let [^LongArrayList bucket
+                  (or (.get groups c)
+                      (let [xs (LongArrayList. 1)]
+                        (.put groups c xs)
+                        xs))]
+              (.add bucket b))))]
+    (paths bs bc (filtered a accept? save))
     (paths ds dc
            (reify LongLongProcedure
              (value [_ d c]
@@ -70,16 +79,18 @@
 
 (defn execute
   "Match a-b-c with a-d-c. Count directly or send each assignment to emit."
-  [[^LongObjectHashMap ab bc ^LongObjectHashMap ad dc] emit]
+  [[^LongObjectHashMap ab bc ^LongObjectHashMap ad dc]
+   ^LongHashSet domain accept? emit]
   (let [starts (.longIterator (.keySet ab))]
     (loop [n 0]
       (if (.hasNext starts)
         (let [a (.next starts)]
           (parallel/check!)
-          (if-let [ds (.get ad a)]
+          (if-let [ds (when (or (nil? domain) (.contains domain a))
+                        (.get ad a))]
             (let [bs (.get ab a)]
               (if emit
-                (do (emit-matches a bs bc ds dc emit) (recur n))
-                (recur (+ n (count-matches bs bc ds dc)))))
+                (do (emit-matches a bs bc ds dc accept? emit) (recur n))
+                (recur (+ n (long (count-matches a bs bc ds dc accept?))))))
             (recur n)))
         n))))

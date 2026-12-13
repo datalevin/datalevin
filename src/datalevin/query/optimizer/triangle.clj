@@ -11,7 +11,11 @@
   "Plan vertex filters, overlapping triangles and four-cycle joins."
   (:require
    [datalevin.db :as db]
-   [datalevin.query.shape :as shape]))
+   [datalevin.query.parallel :as parallel]
+   [datalevin.query.shape :as shape])
+  (:import
+   [org.eclipse.collections.impl.map.mutable.primitive LongObjectHashMap]
+   [org.eclipse.collections.impl.set.mutable.primitive LongHashSet]))
 
 (defn overlap
   "Two triangles with exactly one shared edge have five different
@@ -42,11 +46,12 @@
 
 (defn- selector
   "Only consume a standalone constant or an unprojected numeric leaf.
-  Duplicated proofs of a vertex collapse under the full triangle basis."
+  Duplicated proofs of a vertex collapse under the full assignment basis."
   [database clauses vars]
   (let [[pattern pred] clauses
         [e attr v]     (shape/pattern-form pattern)]
     (when (and (<= (count clauses) 2)
+               (= '$ (shape/clause-source pattern '$))
                (shape/entity-var-eav-pattern? (shape/pattern-form pattern))
                (vars e))
       (let [props (get (db/-schema database) attr)]
@@ -59,9 +64,16 @@
                           (shape/scalar-comparison-predicate? pred)
                           (= #{v} (shape/collect-vars pred))
                           (every? #(or (= v %) (int? %)) (rest (first pred))))
-                     (and (not (symbol? v))
+                     (and (some? v)
+                          (not (coll? v))
+                          (not (symbol? v))
                           (not= :db.type/ref (:db/valueType props)))))
           [e attr])))))
+
+(defn- domain-fits? [database attr choice]
+  (let [size (long (db/-count database [nil attr nil]))]
+    (and (<= size (first (:input-rows (:summary choice))))
+         (<= (* 128 size) (quot (.maxMemory (Runtime/getRuntime)) 8)))))
 
 (defn domain
   "Use a vertex domain where it can skip whole adjacency lists. On a
@@ -76,16 +88,13 @@
               pos     (cols vertex)
               rotate? (and (= :hash access)
                            (= :cycle (:orientation summary))
-                           (apply = attrs))
-              size    (long (db/-count database [nil attr nil]))]
+                           (apply = attrs))]
           (when (and (or rotate?
                          (and (= :hash access)
                               (= 0 pos))
                          (and (= :postings access)
                               (= 1 pos)))
-                     (<= size (first (:input-rows summary)))
-                     (<= (* 128 size)
-                         (quot (.maxMemory (Runtime/getRuntime)) 8)))
+                     (domain-fits? database attr choice))
             (let [order (:symbols output)]
               (-> choice
                   (dissoc :residual)
@@ -121,7 +130,17 @@
             {:columns (mapv {a 0 b 1 c 2 d 3} symbols)
              :paths   (mapv steps [[a b] [b c] [a d] [d c]])}))))))
 
-(defn choose-paths
+(defn- alternate-columns
+  "An alternating self-join can swap the indexes if the other split
+  also satisfies all filters on the first path."
+  [layouts [[label reverse? :as step] next-step ad dc]]
+  (when (and (= step ad)
+             (= next-step dc [label (not reverse?)]))
+    (some (fn [{:keys [paths columns]}]
+            (when (= next-step (first paths)) columns))
+          layouts)))
+
+(defn- choose-paths
   "Prefer the smallest driving relation, then fewer adjacency indexes.
   Budget for distinct directions and one vertex's two-hop groups."
   [layouts sizes]
@@ -134,4 +153,63 @@
     (when (and (<= 256 n)
                (<= (apply max rows) (* 8 n))
                (<= (* 256 cost) (quot (.maxMemory (Runtime/getRuntime)) 8)))
-      (assoc best :summary {:cycle-length 4 :access :hash :input-rows rows}))))
+      (assoc best
+             :alternate-columns (alternate-columns layouts (:paths best))
+             :summary {:cycle-length 4 :access :hash :input-rows rows}))))
+
+(defn cycle-choice
+  "Bind every comparison on the first path, or start both paths at a
+  vertex restricted by an independent indexed attribute."
+  [layouts sizes symbols checks database]
+  (cond
+    (empty? checks)
+    (choose-paths layouts sizes)
+
+    (every? shape/scalar-comparison-predicate? checks)
+    (let [vars   (shape/collect-vars checks)
+          ready? (fn [{:keys [columns]}]
+                   (let [cols (zipmap symbols columns)]
+                     (every? #(contains? #{0 1 2} (cols %)) vars)))]
+      (when (every? #(seq (shape/collect-vars %)) checks)
+        (when-let [options (seq (filter ready? layouts))]
+          (some-> (choose-paths options sizes)
+                  (assoc-in [:summary :path-filters] checks)))))
+
+    database
+    (when-let [[vertex attr] (selector database checks (set symbols))]
+      (let [i      (.indexOf ^java.util.List symbols vertex)
+            starts (filter #(zero? (nth (:columns %) i)) layouts)
+            choice (choose-paths starts sizes)]
+        (when (and choice
+                   (domain-fits? database attr choice))
+          (-> choice
+              (assoc :selector checks)
+              (update :summary assoc :domain-variable vertex
+                      :domain-clauses checks)))))))
+
+(defn- two-hop-count
+  "In an alternating self-join, a middle vertex with degree k connects
+  k squared ordered pairs, including pairs with equal endpoints."
+  ^long [^LongObjectHashMap graph]
+  (let [it (.iterator (.values graph))]
+    (loop [i 0
+           n 0]
+      (if (.hasNext it)
+        (let [k (long (.size ^LongHashSet (.next it)))]
+          (when (zero? (bit-and i 1023)) (parallel/check!))
+          (recur (inc i) (+ n (* k k))))
+        n))))
+
+(defn orient-cycle
+  "After indexing an alternating self-join, either split uses the same
+  two indexes. Rotate the columns with the paths if the other split wins."
+  [{:keys [alternate-columns columns summary]} [ab bc :as graphs]]
+  (if alternate-columns
+    (let [current (two-hop-count bc)
+          other   (two-hop-count ab)
+          report  (assoc summary :path-counts [current other]
+                         :rotated? (< other current))]
+      (if (< other current)
+        [[bc ab bc ab] alternate-columns report]
+        [graphs columns report]))
+    [graphs columns summary]))

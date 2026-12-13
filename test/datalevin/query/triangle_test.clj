@@ -526,7 +526,8 @@
     (doseq [[q input] [[ring (subvec edges 0 7)]
                        [ring (conj edges [:a :a])]
                        [(into '[:find ?b ?c :in $r] (drop 7 ring)) edges]
-                       [(conj ring '[(< ?a ?b)]) edges]]]
+                       [(conj ring '[(< ?a ?b)] '[(< ?c ?d)]) edges]
+                       [(conj ring '[(< ?a ?b)]) (subvec edges 0 7)]]]
       (let [p (d/explain {:run? true} q input)]
         (is (not= :cycle-join (get-in p [:plan :operator])))
         (is (= (ordinary q input) (:result p)))))))
@@ -592,3 +593,71 @@
         plan  (d/explain {:run? true} query edges)]
     (is (= :cycle-count (get-in plan [:plan :operator])))
     (is (= (* n n) (:result plan)))))
+
+(deftest alternating-four-cycle-skew
+  (let [query '[:find ?a ?d ?c ?b :in $r :where
+                [$r ?a ?b] [$r ?c ?b] [$r ?c ?d] [$r ?a ?d]]
+        total (into '[:find (count ?a) . :with ?b ?c ?d :in $r]
+                    (drop 7 query))
+        rows  (pad [[1 9] [2 9] [3 9] [1 9] [2 8]])]
+    (doseq [[edges rotate?] [[rows true] [(mapv (comp vec rseq) rows) false]]]
+      (let [plan (d/explain {:run? true} query edges)
+            nums (d/explain {:run? true} total edges)]
+        (is (= rotate? (get-in plan [:plan :rotated?])))
+        (is (= [262 266] (sort (get-in nums [:plan :path-counts]))))
+        (is (= (ordinary query edges) (:result plan)))
+        (is (= (count (:result plan)) (ordinary total edges)
+               (:result nums)))))
+    (let [edge     (conj query '[(< ?a ?b)])
+          opposite (conj total '[(< ?a ?c)])
+          rotated  (d/explain {:run? true} edge rows)
+          fixed    (d/explain {:run? true} opposite rows)]
+      (is (true? (get-in rotated [:plan :rotated?])))
+      (is (= (ordinary edge rows) (:result rotated)))
+      (is (= :cycle-count (get-in fixed [:plan :operator])))
+      (is (nil? (get-in fixed [:plan :path-counts])))
+      (is (= (ordinary opposite rows) (:result fixed))))))
+
+(deftest four-cycle-path-comparisons
+  (let [rng   (Random. 154)
+        rows  (vec (repeatedly 300
+                               #(vector (.nextInt rng 45) (.nextInt rng 45))))
+        total (into '[:find (count ?c) . :with ?a ?d ?b :in $r]
+                    (drop 7 ring))]
+    (doseq [checks ['[[(< ?a ?b)]] '[[(>= ?b ?d)]]
+                    '[[(not= ?a ?c)] [(< ?c ?b)]]
+                    '[[(< ?c 0)]]]
+            query  [ring total]]
+      (let [form (into query checks)
+            p    (d/explain {:run? true} form rows)]
+        (is (= checks (get-in p [:plan :path-filters])))
+        (is (= (ordinary form rows) (:result p)))))))
+
+(deftest four-cycle-vertex-domains
+  (let [schema {:link many-ref
+                :kind {:db/valueType :db.type/long}
+                :age  {:db/valueType   :db.type/long
+                       :db/cardinality :db.cardinality/many}}
+        edges  '[[?a :link ?b] [?b :link ?c] [?c :link ?d] [?d :link ?a]]
+        query  (into '[:find ?d ?a ?c ?b :where] edges)
+        total  (into '[:find (count ?a) . :with ?b ?c ?d :where] edges)]
+    (with-open [conn (d/create-conn nil schema)]
+      (d/transact!
+        conn
+        (mapv (fn [i]
+                {:db/id i :link [i (inc (mod i 300))]
+                 :kind (mod i 2) :age [i (+ 100 i)]})
+              (range 1 301)))
+      (doseq [[checks vertex size] [['[[?c :kind 1]] '?c 150]
+                                    ['[[?b :age ?v] [(>= ?v 151)]] '?b 250]]
+              head                 [query total]]
+        (let [form (into head checks)
+              p    (d/explain {:run? true} form @conn)]
+          (is (= vertex (get-in p [:plan :domain-variable])))
+          (is (= size (get-in p [:plan :domain-size])))
+          (is (= (ordinary form @conn) (:result p)))))
+      (doseq [form [(conj query '[?c :kind 7])
+                    (conj query '[?c :age ?v] '[(< ?v ?d)])]]
+        (let [p (d/explain {:run? true} form @conn)]
+          (is (nil? (get-in p [:plan :cycle-length])))
+          (is (= (ordinary form @conn) (:result p))))))))

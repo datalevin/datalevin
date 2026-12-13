@@ -15,6 +15,7 @@
    [datalevin.query.shape :as shape]
    [datalevin.relation :as r]
    [datalevin.rules.clause :refer [rule-call?]]
+   [datalevin.timeout :as timeout]
    [datalevin.util :as u :refer [raise]])
   (:import
    [datalevin.utl QueryKey]
@@ -172,6 +173,32 @@
              (recur (unchecked-inc-int i)))
         true))))
 
+(defn- long-column?
+  [^List tuples ^long idx]
+  (let [n (.size tuples)]
+    (loop [i 0]
+      (if (< i n)
+        (do
+          (when (zero? (bit-and i 1023)) (timeout/assert-time-left))
+          (and (instance? Long (aget ^objects (.get tuples i) idx))
+               (recur (inc i))))
+        true))))
+
+(defn- preserves-key?
+  "A retained key proves projection injective. A fixed Long column can
+   also complete a key if its values are all Long. In general constant
+   unification can match distinct keys, such as 1 and 1N."
+  [rel head args]
+  (when (::r/unique-keys (meta rel))
+    (r/unique-on?
+      rel
+      (keep (fn [[v arg]]
+              (when (or (shape/free-var? arg)
+                        (and (instance? Long arg)
+                             (long-column? (:tuples rel) ((:attrs rel) v))))
+                v))
+            (map vector head args)))))
+
 (defn map-rule-result
   "transforms evaluated rule-rel into a result rel tailored to the rule call"
   [rule-rel rule-head-vars call-args]
@@ -198,8 +225,12 @@
           result-attrs
           (let [size (.size tuples)
                 acc  (FastList. size)
-                seen (HashSet. size)
-                key  (r/array-lookup)]
+                seen (when-not (or (< size 2)
+                                   (and (zero? (alength equality-left))
+                                        (preserves-key? rule-rel rule-head-vars
+                                                        call-args)))
+                       (HashSet. size))
+                key  (when seen (r/array-lookup))]
             (dotimes [i size]
               (let [^objects tuple (.get tuples i)]
                 (when (and (const-check const-idxs const-values tuple)
@@ -207,8 +238,10 @@
                   (let [to (object-array n)]
                     (dotimes [j n]
                       (aset to j (aget tuple (aget projection-idxs j))))
-                    (when-not (.contains seen (r/reset-array-lookup! key to))
-                      (.add seen (r/wrap-array to))
+                    (if seen
+                      (when-not (.contains seen (r/reset-array-lookup! key to))
+                        (.add seen (r/wrap-array to))
+                        (.add acc to))
                       (.add acc to))))))
             acc)))
       unique-call-vars)))
@@ -245,41 +278,59 @@
     (assoc acc var (intersect-hash-sets existing values))
     (assoc acc var values)))
 
-(defn extract-delta-bound-values
-  "Pre-extract bounded delta values for vars used as recursive call args.
-   The bound variables must be derived from the branch's rule-call arguments,
-   not from the caller rule's head vars."
-  [context branch]
-  (let [limit (long c/rule-delta-index-threshold)
-        res
+(defn- delta-probes
+  "Only probes preceding a rule call need lookahead. Later probes already
+   have the joined relation. Keep all domains for nested clauses whose
+   evaluation order is opaque here."
+  [context clauses]
+  (loop [remaining (rseq clauses)
+         call?     false
+         probes    #{}]
+    (if-let [clause (first remaining)]
+      (cond
+        (rule-call? context clause) (recur (next remaining) true probes)
+        (shape/list-clause? clause) nil
+        (or (not call?) (shape/call-clause? clause))
+        (recur (next remaining) call? probes)
+        :else
+        (let [[e a v] (shape/pattern-form clause)]
+          (recur (next remaining) call?
+                 (if (and (keyword? a)
+                          (shape/binding-var? e))
+                   (conj probes e v)
+                   probes))))
+      probes)))
+
+(defn- add-delta-domains
+  [context probes acc clause]
+  (let [name         (shape/clause-head clause)
+        rel          (get (:rule-rels context) name)
+        ^List tuples (:tuples rel)
+        limit        (long c/rule-delta-index-threshold)]
+    (if (and tuples
+             (pos? (.size tuples)))
+      (let [head (ffirst (get (:rules context) name))]
         (reduce
-          (fn [acc clause]
-            (if (and (sequential? clause)
-                     (rule-call? context clause))
-              (let [rname        (shape/clause-head clause)
-                    rel          (get (:rule-rels context) rname)
-                    branches     (get (:rules context) rname)
-                    head-vars    (when branches (rest (ffirst branches)))
-                    call-args    (shape/clause-args clause)
-                    ^List tuples (:tuples rel)]
-                (if (and tuples
-                         (pos? (.size tuples))
-                         (seq head-vars))
-                  (reduce
-                    (fn [acc [head-var arg]]
-                      (if (shape/binding-var? arg)
-                        (if-let [idx ((:attrs rel) head-var)]
-                          (if-let [values (delta-values-for-column
-                                            tuples (long idx) limit)]
-                            (merge-delta-bound-set acc arg values)
-                            acc)
-                          acc)
-                        acc))
-                    acc (map vector head-vars call-args))
-                  acc))
+          (fn [acc [var arg]]
+            (if-let [idx (when (and (shape/binding-var? arg)
+                                    (or (nil? probes) (probes arg)))
+                           ((:attrs rel) var))]
+              (if-let [values (delta-values-for-column tuples (long idx) limit)]
+                (merge-delta-bound-set acc arg values)
+                acc)
               acc))
-          {} (rest branch))]
-    (when (seq res) res)))
+          acc (map vector (rest head) (shape/clause-args clause))))
+      acc)))
+
+(defn extract-delta-bound-values
+  "Derive probe domains from rule-call arguments in the chosen clause order."
+  [context clauses]
+  (when (seq (:rule-rels context))
+    (let [probes (delta-probes context clauses)]
+      (when (or (nil? probes) (seq probes))
+        (let [calls (filter #(rule-call? context %) clauses)
+              res   (reduce #(add-delta-domains context probes %1 %2) {} calls)]
+          (when (seq res) res))))))
 
 (defn unique-seeds
   [rel idx]

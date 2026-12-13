@@ -290,6 +290,8 @@ fn dispatch_with_dictionaries(request: &Value, dictionaries: &mut Vec<Dictionary
         | "bits/bitmap64-max"
         | "bits/bitmap64->longs" => bitmap64_operation(operation, arguments),
         "protocol/negotiate-wire-opts" => protocol_negotiate_operation(arguments),
+        "protocol/write-message" => protocol_write_message_operation(arguments),
+        "protocol/read-value" => protocol_read_value_operation(arguments),
         "echo" | "bits/serialize" | "bits/deserialize" | "bits/encode-base64"
         | "bits/decode-base64" | "bits/encode-bigint" | "bits/decode-bigint" => {
             let [argument] = arguments.as_slice() else {
@@ -677,6 +679,98 @@ fn open_compression_operation(arguments: &[Value], dictionaries: &mut Vec<Dictio
 /// `datalevin.protocol/negotiate-wire-opts` (one-arg form), routed
 /// through the production Rust client's negotiation (`frame::negotiate`)
 /// so a production regression fails this compatibility test.
+fn protocol_arg(arguments: &[Value], index: usize) -> Option<Value> {
+    let argument = arguments.get(index)?;
+    if field(argument, "kind") != Some(&keyword("value")) {
+        return None;
+    }
+    field(argument, "value").cloned()
+}
+
+fn protocol_wire_opts(opts: Option<&Value>) -> datalevin_client::frame::WireOpts {
+    let get = |key: &str| opts.and_then(|o| field(o, key));
+    datalevin_client::frame::WireOpts {
+        compression: matches!(get("compression"), Some(Value::Keyword(k)) if &**k == "zstd"),
+        compression_threshold: match get("compression-threshold") {
+            Some(Value::Long(n)) => (*n).max(0) as usize,
+            _ => datalevin_client::frame::WireOpts::default().compression_threshold,
+        },
+        compression_level: match get("compression-level") {
+            Some(Value::Long(n)) => *n as i32,
+            _ => datalevin_client::frame::WireOpts::default().compression_level,
+        },
+        max_message_size: match get("max-message-size") {
+            Some(Value::Long(n)) => (*n).max(0) as usize,
+            _ => datalevin_client::frame::WireOpts::default().max_message_size,
+        },
+        storage_read: false,
+    }
+}
+
+fn protocol_format_byte(value: Option<&Value>) -> Option<u8> {
+    match value {
+        Some(Value::Long(n)) => u8::try_from(*n).ok(),
+        Some(Value::Integer(n)) => u8::try_from(*n).ok(),
+        Some(Value::Byte(b)) => Some(*b as u8),
+        _ => None,
+    }
+}
+
+/// `datalevin.protocol/write-message-bf` equivalent: encode one
+/// frame with the production wire codec and return its header
+/// fields `{format, length, payload}` for assertions.
+fn protocol_write_message_operation(arguments: &[Value]) -> Value {
+    let (Some(value), Some(format), opts) = (
+        protocol_arg(arguments, 0),
+        protocol_arg(arguments, 1),
+        protocol_arg(arguments, 2),
+    ) else {
+        return protocol_error("protocol/write-message requires value, format and opts arguments");
+    };
+    if protocol_format_byte(Some(&format)) != Some(datalevin_client::frame::FORMAT_NIPPY) {
+        return protocol_error("protocol/write-message supports nippy format only");
+    }
+    let wire_opts = protocol_wire_opts(opts.as_ref());
+    let mut framed = Vec::new();
+    if let Err(e) = datalevin_client::frame::write_frame(&mut framed, &value, &wire_opts) {
+        return protocol_error(&e.to_string());
+    }
+    let format_byte = framed[0];
+    let total = u32::from_be_bytes(framed[1..5].try_into().unwrap()) as usize;
+    success(map(vec![
+        ("format", Value::Long(i64::from(format_byte))),
+        ("length", Value::Long(total as i64)),
+        ("payload", Value::Bytes(framed[5..].to_vec())),
+    ]))
+}
+
+/// `datalevin.protocol/read-value` equivalent: decode one frame
+/// payload with the production wire codec.
+fn protocol_read_value_operation(arguments: &[Value]) -> Value {
+    let (Some(format), Some(payload), opts) = (
+        protocol_arg(arguments, 0),
+        protocol_arg(arguments, 1),
+        protocol_arg(arguments, 2),
+    ) else {
+        return protocol_error("protocol/read-value requires format, payload and opts arguments");
+    };
+    let Some(format_byte) = protocol_format_byte(Some(&format)) else {
+        return protocol_error("protocol/read-value requires a numeric format");
+    };
+    let Value::Bytes(payload) = payload else {
+        return protocol_error("protocol/read-value requires byte payload");
+    };
+    let mut framed = vec![format_byte];
+    framed.extend_from_slice(&((payload.len() + 5) as u32).to_be_bytes());
+    framed.extend_from_slice(&payload);
+    let wire_opts = protocol_wire_opts(opts.as_ref());
+    match datalevin_client::frame::read_frame(&mut std::io::Cursor::new(framed), &wire_opts) {
+        Ok(Some(frame)) => success(frame.value),
+        Ok(None) => protocol_error("protocol/read-value: empty frame"),
+        Err(e) => protocol_error(&e.to_string()),
+    }
+}
+
 fn protocol_negotiate_operation(arguments: &[Value]) -> Value {
     let [argument] = arguments else {
         return protocol_error("protocol/negotiate-wire-opts requires exactly one argument");
