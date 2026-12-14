@@ -11,11 +11,12 @@
   "Emit a loop over joined rule tuples. User symbols name local slots only."
   (:require
    [datalevin.built-ins :as built-ins]
-   [datalevin.query.jvm :as jvm :refer [argument local]])
+   [datalevin.query.jvm :as jvm :refer [argument local]]
+   [datalevin.timeout :as timeout])
   (:import
    [clojure.asm ClassWriter Type]
    [clojure.asm.commons GeneratorAdapter Method]
-   [clojure.lang IFn Numbers]
+   [clojure.lang IFn Numbers PersistentArrayMap PersistentHashMap]
    [datalevin.utl GroupedAggregate GroupedAggregate$Group]
    [java.util List]
    [java.util.function BiConsumer]
@@ -40,33 +41,98 @@
 (def ^:private arithmetic
   {'+ GeneratorAdapter/ADD '- GeneratorAdapter/SUB '* GeneratorAdapter/MUL})
 
-(defn- numeric-inputs
-  "Require a double at the first arithmetic step of each call. Later
-  arguments are folded left. Never coerce integer-only operations."
+(defn- numeric-plan
+  "Track input guards and branch types. Arithmetic needs a double in
+  the first pair. Two integers can be compared at full precision."
   [columns ^objects sample captures forms]
   (let [inputs (merge (update-vals columns #(class (aget sample (int %))))
                       (update-vals captures class))]
-    (loop [types inputs
-           used  #{}
-           more  forms]
+    (loop [types    inputs
+           used     #{}
+           branches {}
+           more     forms]
       (if-let [[[op & args] out] (first more)]
-        (if (arithmetic op)
-          (let [kinds (mapv #(if (symbol? %) (types %) (class %)) args)]
+        (let [kinds        (mapv #(if (symbol? %) (types %) (class %)) args)
+              numeric?     (every? #{Long Integer Double} kinds)
+              [table pred] args]
+          (cond
+            (arithmetic op)
             (when (and (<= 2 (count kinds) 8)
                        (some #{Double} (take 2 kinds))
-                       (every? #{Long Integer Double} kinds))
+                       numeric?)
               (recur (assoc types out Double)
-                     (into used (filter inputs) args) (next more))))
-          (when (and (#{'< '<= '> '>= 'get} op)
-                     (= 2 (count args)))
-            (recur types used (next more))))
-        (when (seq used) (select-keys types used))))))
+                     (into used (filter inputs) args) branches (next more)))
+
+            (and jvm/*primitive-comparisons?*
+                 (jvm/reject-when op)
+                 (= 2 (count args))
+                 numeric?)
+            (let [kind (if (some #{Double} kinds) :double :long)]
+              (recur types (into used (filter inputs) args)
+                     (assoc branches out kind) (next more)))
+
+            (and (= 'get op)
+                 (= 2 (count args))
+                 (#{:long :double} (branches pred))
+                 (#{PersistentArrayMap PersistentHashMap} (class table)))
+            ;; Only propagate a type if both arms guarantee it. Keep the
+            ;; actual objects for projection, including false and nil.
+            (let [t (class (get table true))]
+              (recur (if (= t (class (get table false)))
+                       (assoc types out t)
+                       types)
+                     used (assoc branches out :select) (next more)))
+
+            (and (or (jvm/reject-when op) (= 'get op))
+                 (= 2 (count args)))
+            (recur types used branches (next more))))
+        (when (seq used) [(select-keys types used) branches])))))
+
+(defmacro ^:private pack-column
+  "Preserve the exact boxed type on projection. Reject a whole column on
+  the first type mismatch, before emitting any contributions."
+  [rows pos t array-fn coerce]
+  `(let [n# (.size ~rows)
+         a# (~array-fn n#)]
+     (loop [i# 0]
+       (if (= i# n#)
+         a#
+         (do
+           (when (zero? (bit-and i# 4095)) (timeout/assert-time-left))
+           (let [v# (aget ^"[Ljava.lang.Object;" (.get ~rows i#) ~pos)]
+             (when (instance? ~t v#)
+               (aset a# i# (~coerce v#))
+               (recur (inc i#)))))))))
+
+(defn- pack
+  "Transpose only live inputs. An unused uniqueness witness stays in
+  the original rows, which are also available for singleton guard misses."
+  [^List rows columns forms outputs ops]
+  (let [visible (if ops (take (count ops) outputs) outputs)
+        live    (into (set visible) (mapcat (comp rest first)) forms)
+        sample  (first rows)]
+    (loop [vars   (seq (filter live (keys columns)))
+           packed []]
+      (if-let [x (first vars)]
+        (let [i (int (columns x))
+              v (aget ^objects sample i)
+              a (cond
+                  (instance? Long v)
+                  (pack-column rows i Long long-array long)
+                  (instance? Integer v)
+                  (pack-column rows i Integer int-array int)
+                  (instance? Double v)
+                  (pack-column rows i Double double-array double))]
+          (when a
+            (recur (next vars) (conj packed [x a]))))
+        (when (seq packed) packed)))))
 
 (defn- input-slots
   "Load column positions and singleton values once per batch. Both can
   change between rounds."
-  [^GeneratorAdapter gen {:keys [columns captures]}]
-  (let [offsets (argument gen 3 (Type/getType (class (int-array 0))))
+  [^GeneratorAdapter gen {:keys [columns captures packed]}]
+  (let [layout (if packed array-type (Type/getType (class (int-array 0))))
+        offsets (argument gen 3 layout)
         locals
         (reduce-kv
           (fn [slots i var]
@@ -76,13 +142,44 @@
       (fn [slots i var]
         (.loadLocal gen (int offsets))
         (.push gen (int i))
-        (.arrayLoad gen Type/INT_TYPE)
-        (assoc slots var [:input (local gen Type/INT_TYPE)]))
-      locals columns)))
+        (if packed
+          (let [[x a] var
+                t     (Type/getType ^Class (class a))]
+            (.arrayLoad gen object-type)
+            (.checkCast gen t)
+            (assoc slots x [:packed (local gen t) (.getElementType t)]))
+          (do (.arrayLoad gen Type/INT_TYPE)
+              (assoc slots var [:input (local gen Type/INT_TYPE)]))))
+      locals (or packed columns))))
+
+(defn- choose
+  "Branch on a stored comparison result. Materialize a Boolean only
+  when the caller actually consumes the predicate value."
+  [^GeneratorAdapter gen [_ index reject] emit-value]
+  (let [other (.newLabel gen)
+        done  (.newLabel gen)]
+    (.loadLocal gen (int index))
+    (.ifZCmp gen (int reject) other)
+    (emit-value true)
+    (.goTo gen done)
+    (.mark gen other)
+    (emit-value false)
+    (.mark gen done)))
 
 (defn- load-value [^GeneratorAdapter gen tuple slots arg primitive?]
   (let [[kind index source] (slots arg)]
     (case kind
+      :test
+      (do (choose gen (slots arg) #(.push gen (boolean %)))
+          (.valueOf gen Type/BOOLEAN_TYPE))
+      :packed
+      (let [^Type t source]
+        (.loadLocal gen (int index))
+        (.loadLocal gen (int tuple))
+        (.arrayLoad gen t)
+        (if primitive?
+          (.cast gen t Type/DOUBLE_TYPE)
+          (.valueOf gen t)))
       :field
       (do (.loadLocal gen (int source))
           (.push gen (int index))
@@ -93,20 +190,36 @@
           (.arrayLoad gen object-type))
       (.loadLocal gen (int index)))
     (if primitive?
-      (when-not (= kind :double) (.unbox gen Type/DOUBLE_TYPE))
+      (when-not (#{:double :packed} kind) (.unbox gen Type/DOUBLE_TYPE))
       (when (= kind :double) (.valueOf gen Type/DOUBLE_TYPE)))))
 
 (defn- emit-call
-  "Keep intermediate doubles unboxed. Use the engine's comparison and map
-  lookup functions to preserve ordering, ties and missing bindings."
-  [^GeneratorAdapter gen tuple slots [op & args]]
-  (if-let [opcode (arithmetic op)]
+  "Carry doubles and comparison results in primitive locals."
+  [^GeneratorAdapter gen tuple slots [op & args] kind]
+  (cond
+    (arithmetic op)
     (do
       (load-value gen tuple slots (first args) true)
       (doseq [arg (rest args)]
         (load-value gen tuple slots arg true)
-        (.math gen (int opcode) Type/DOUBLE_TYPE))
+        (.math gen (int (arithmetic op)) Type/DOUBLE_TYPE))
       [:double (local gen Type/DOUBLE_TYPE)])
+
+    (= kind :select)
+    (let [[pred yes no] args]
+      (choose gen (slots pred)
+              #(load-value gen tuple slots (if % yes no) false))
+      [:local (local gen object-type)])
+
+    kind
+    (do
+      (doseq [arg args]
+        (load-value gen tuple slots arg (= kind :double))
+        (when (= kind :long) (.unbox gen Type/LONG_TYPE)))
+      (jvm/emit-order gen kind op)
+      [:test (local gen Type/INT_TYPE) (jvm/reject-when op)])
+
+    :else
     (do
       (load-value gen tuple slots op false)
       (doseq [arg args] (load-value gen tuple slots arg false))
@@ -242,10 +355,14 @@
     (.push gen (int (count outputs)))
     (.newArray gen object-type)
     (.storeLocal gen output)
-    (jvm/emit-scan
+    (jvm/emit-indexed-scan
       gen check
-      (fn [tuple skip]
-        (let [slots (if join
+      (fn [rows index skip]
+        (let [tuple (if (:packed inputs)
+                      index
+                      (do (jvm/load-tuple gen rows index)
+                          (local gen array-type)))
+              slots (if join
                       (probe-inputs gen tuple slots join tables skip)
                       (do (guard-inputs gen tuple slots guards miss) slots))
               _     (when (and join
@@ -254,12 +371,12 @@
                                      (first forms) guards skip))
               bound
               (reduce
-                (fn [env [call out]]
+                (fn [env [call out kind]]
                   (let [[_ slot :as dest]
                         (if (and join
                                  (numeric (first call)))
                           (emit-numeric gen tuple env call)
-                          (emit-call gen tuple env call))]
+                          (emit-call gen tuple env call kind))]
                     (when (= 'get (first call))
                       (.loadLocal gen (int slot))
                       (.ifNull gen skip))
@@ -270,7 +387,9 @@
             (.goTo gen skip)
             (.mark gen miss)
             (.loadLocal gen (int slow))
-            (.loadLocal gen (int tuple))
+            (if (:packed inputs)
+              (jvm/load-tuple gen rows index)
+              (.loadLocal gen (int tuple)))
             (.invokeInterface gen fn-type invoke)
             (.pop gen)))))))
 
@@ -282,11 +401,19 @@
                  (vswap! args conj [key value])
                  key)
         lift   (fn [x] (if (symbol? x) x (bind (Object.) x)))
-        calls  (mapv (fn [[[op & xs] out]]
-                       (when-not (numeric op)
-                         (bind op (built-ins/query-fns op)))
-                       [(into [op] (map lift xs)) out])
-                     forms)
+        calls
+        (mapv
+          (fn [[[op & xs] out]]
+            (let [kind (get (:branches inputs) out)]
+              (if (= kind :select)
+                (let [[table pred] xs
+                      arm          #(bind (Object.) (get table %))]
+                  [[op pred (arm true) (arm false)] out :select])
+                (do
+                  (when-not (or kind (numeric op))
+                    (bind op (built-ins/query-fns op)))
+                  [(into [op] (map lift xs)) out kind]))))
+          forms)
         keys   (mapv first @args)
         values (mapv second @args)
         runner (jvm/implementation
@@ -298,14 +425,19 @@
 (defn compile-loop
   "Compile a validated suffix. Constants live in the invocation, outside
   the generated class. Only fixed engine methods are emitted."
-  [columns forms outputs sample & [ops captures]]
-  (when-let [guards (numeric-inputs columns sample captures forms)]
-    (let [inputs {:columns  (vec (keys columns))
-                  :captures (vec (keys captures))}
+  [columns forms outputs sample & [ops captures rows]]
+  (when-let [[guards branches] (numeric-plan columns sample captures forms)]
+    (let [packed (when rows (pack rows columns forms outputs ops))
+          arrays (when packed (object-array (map second packed)))
+          guards (reduce dissoc guards (map first packed))
+          inputs {:columns  (vec (keys columns))
+                  :packed   packed
+                  :captures (vec (keys captures))
+                  :branches branches}
           run    (compile-runner inputs forms outputs guards nil ops)]
       (fn [tuples attrs check sink slow & [values]]
-        (let [offsets (int-array (map attrs (:columns inputs)))
-              env     [check sink slow offsets]]
+        (let [layout (or arrays (int-array (map attrs (:columns inputs))))
+              env    [check sink slow layout]]
           (run tuples (if values
                         (into env (map values) (:captures inputs))
                         env)))))))

@@ -18,6 +18,7 @@
    [datalevin.interface :as i]
    [datalevin.client :as cl]
    [datalevin.client.copy :as file-copy]
+   [datalevin.command :as cmd]
    [datalevin.prepared :as prepared]
    [datalevin.db.tx.wire :as txwire]
    [datalevin.storage.schema :as schema]
@@ -1467,8 +1468,15 @@
   (open-dbi [db dbi-name]
     (.open-dbi db dbi-name nil))
 
+  (open-dbi [_ dbi-name opts]
+    ;; The original handle uses another socket and would wait on its own
+    ;; transaction's slot. The transaction handle would nest native writers.
+    (when (or writing? (cl/ha-write-retry-disabled? tx-client))
+      (let [{:keys [message err-data]} cmd/dbi-open-in-transaction]
+        (throw (ex-info message err-data))))
+    (cl/normal-request client :open-dbi [db-name dbi-name opts] false))
+
   (defremote-forward (cl/normal-request client)
-    (open-dbi [_ dbi-name opts])
     (clear-dbi [_ dbi-name])
     (drop-dbi [_ dbi-name])
     (list-dbis [_]))

@@ -259,8 +259,7 @@
                            (single-attrs? schema attrs-v))
           lookup      (when (and pool
                                  single?
-                                 parallel?
-                                 (seq (:entries @pool)))
+                                 parallel?)
                         (mapv first attrs-v))
           gcounts     (when (and (not presence-only?)
                                  (not single?))
@@ -273,15 +272,28 @@
                                        (long (aget ^ints aids 0)))
             (let [dimensions (EavScanDimensions. (int na) (int nvs)
                                                  (int eid-idx))
+                  read? (and lookup
+                             (not (lmdb/writing? lmdb)))
+                  hit?  (and read?
+                             (seq (:entries @pool)))
+                  watch (when read? columns/*observe-lookup*)
                   scan-chunk
-                  (fn [chunk]
-                    (or (when (and lookup
-                                   (not (lmdb/writing? lmdb)))
+                  (fn [^List chunk]
+                    (or (when hit?
                           (columns/lookup pool lmdb chunk eid-idx lookup
                                           preds fidxs skips nvs))
-                        (eav-scan-v-list-chunk
-                          lmdb chunk dimensions attrs-v single? aids preds
-                          fidxs skips cache-eids? gstarts gcounts)))]
+                        (let [record! (when (and watch
+                                                 (>= (.size chunk) 128))
+                                        (watch pool))
+                              start   (when record! (System/nanoTime))
+                              rows    (eav-scan-v-list-chunk
+                                        lmdb chunk dimensions attrs-v single?
+                                        aids preds fidxs skips cache-eids?
+                                        gstarts gcounts)]
+                          (when record!
+                            (record! lookup chunk eid-idx
+                                     (- (System/nanoTime) (long start))))
+                          rows)))]
               ;; Generated predicates create independent chunk-local instances.
               ;; Opaque predicates stay serial.
               (if parallel?

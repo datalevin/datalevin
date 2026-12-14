@@ -882,23 +882,41 @@ scan can reuse a wider projection if an exact attribute count proves that
 the wider scan omitted no required entities. A query result cache hit can
 avoid the scan altogether.
 
-Two other operations can reuse existing columns without building more.
+For a scalar `sum` or `avg` of a computed double, the planner considers
+reusing columns in a compiled JVM scan when the query retains entity
+identity, the index range is broad and the projection covers most of
+the rows. Selective queries keep the index plan.
 
-- For a scalar `sum` or `avg` of a computed double, the planner considers
-  a compiled JVM scan when the query retains entity identity, the index
-  range is broad and the projection covers most of the rows. Selective
-  queries keep the index plan.
-- A join can look up scalar attributes by entity ID in a sorted batch.
-  The reader checks that the stored IDs are consecutive over the batch
-  and that every requested column is present. If either check fails, it
-  reads the batch from EAV.
+Joins can read scalar attributes from existing columns in sorted batches.
+Each batch requires consecutive entity IDs and all requested attributes
+throughout its range. Otherwise the batch reads from EAV.
 
-The planner considers native scans estimated at 65,536 or more rows over
-cardinality-one longs, references, doubles and short strings with bounded
-dictionaries. The budget charges column blocks, unused capacity and an
-allowance for dictionaries and metadata. Other query workspace and JVM
-overhead can use additional memory. When only part of a range fits, the
-scan reads its stored prefix and continues in EAV at the next entity.
+Repeated joins can also build columns on their own. After at least 65,536
+lookups across multiple queries on the same snapshot, the planner compares
+the expected savings on eight more visits with the cost of scanning the
+observed ID range. Two joins with overlapping attributes and similar
+ranges can share one build. Sparse lookups across a wide range usually
+stay on EAV.
+
+The triggering query pays for the build before it returns. A join uses
+only free space in the shared budget. It skips a build near the query
+deadline and abandons a scan that falls behind its cost estimate or
+encounters missing values. Only complete, dense ranges are published.
+
+For grouped aggregates the planner considers native scans estimated at
+65,536 or more rows over cardinality-one longs, references, doubles and
+short strings with bounded dictionaries. The budget charges column blocks,
+unused capacity and an allowance for dictionaries and metadata. Other
+query workspace and JVM overhead can use additional memory. When only
+part of a range fits, an aggregate scan reads its stored prefix and
+continues in EAV at the next entity.
+
+[Bounded recursive rules](rules.md#bounded-recursive-aggregation) can use
+free capacity for numeric samples shared across rounds. The planner weighs
+the expected number of row visits and arithmetic operations. A query reserves
+room for the sample rows and their primitive columns, then releases it on
+completion or failure.
+If the samples do not fit, the evaluator resolves them each round.
 
 Projections are never written to disk. A new LMDB snapshot cannot use an
 older projection. Readers already using it can finish, and new scans use

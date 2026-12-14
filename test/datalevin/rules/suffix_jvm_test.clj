@@ -1,6 +1,7 @@
 (ns datalevin.rules.suffix-jvm-test
   (:require
    [clojure.test :refer [deftest is testing]]
+   [datalevin.built-ins :as built-ins]
    [datalevin.query.resolve :as resolve]
    [datalevin.relation :as r]
    [datalevin.rules.fusion :as fusion]
@@ -12,6 +13,64 @@
 (defn- sum-by-key []
   (GroupedAggregate. (int-array [0 1])
                      (int-array [GroupedAggregate/KEY GroupedAggregate/SUM])))
+
+(deftest primitive-comparisons
+  (let [attrs '{?x 0 ?y 1}
+        fail  (fn [_] (throw (AssertionError. "unexpected fallback")))]
+    (doseq [op '[< <= > >=]
+            [x y] [[0.0 -0.0] [##NaN 0.0] [1.0 ##NaN] [##Inf ##-Inf]
+                   [9007199254740992 9007199254740993]
+                   [9007199254740993 9007199254740992.0]
+                   [Long/MAX_VALUE Long/MIN_VALUE] [(int -1) 0]
+                   [##NaN (int 2)] [0.5 1]]]
+      (let [forms [[(list op '?x '?y) '?b]
+                   '[(get {true false false :other} ?b) ?key]
+                   '[(get {true 1 false 2} ?b) ?value]]
+            row   (object-array [x y])
+            hit   ((built-ins/query-fns op) x y)
+            run   (jvm/compile-loop attrs forms '[?b ?key ?value] row
+                                    '[nil nil sum])
+            sink  (GroupedAggregate.
+                    (int-array [0 1 2])
+                    (int-array [GroupedAggregate/KEY GroupedAggregate/KEY
+                                GroupedAggregate/SUM]))]
+        (run [row] attrs (constantly nil) sink fail)
+        (is (= [[hit (if hit false :other) (if hit 1 2)]]
+               (mapv vec (.results sink)))
+            (str op " " x " " y))))))
+
+(deftest selection-feeds-arithmetic
+  (let [forms '[[(< ?x 0) ?negative]
+                [(get {true -1.0 false 1.0} ?negative) ?factor]
+                [(* ?factor ?x) ?abs]
+                [(>= ?abs 2) ?large]
+                [(get {true :large false :small} ?large) ?key]]
+        attrs '{?x 0}
+        rows  (mapv object-array [[-3] [2] [1] [-1]])
+        run   (jvm/compile-loop attrs forms '[?key ?abs] (first rows)
+                                '[nil sum])
+        sink  (sum-by-key)]
+    (run rows attrs (constantly nil) sink
+         (fn [_] (throw (AssertionError. "unexpected fallback"))))
+    (is (= #{[:small 2.0] [:large 5.0]} (into #{} (map vec) (.results sink))))))
+
+(deftest guarded-selection
+  (let [forms  '[[(>= ?x ?cutoff) ?large]
+                 [(get {true :yes false nil} ?large) ?key]]
+        attrs  '{?x 0}
+        values '{?cutoff 2}
+        rows   (mapv object-array [[1] [2] [3M] [4]])
+        run    (jvm/compile-loop attrs forms '[?key ?x] (first rows)
+                                 '[nil sum] values)
+        sink   (sum-by-key)
+        misses (volatile! [])
+        slow   #(vswap! misses conj (vec %))]
+    (run rows attrs (constantly nil) sink slow values)
+    (run rows attrs (constantly nil) sink slow '{?cutoff 4})
+    (run [(first rows)] attrs (constantly nil) sink slow '{?cutoff 1.0})
+    (is (= [[3M] [3M] [1]] @misses))
+    (is (= 3 (.inputCount sink)))
+    (is (= [[:yes 10]] (mapv vec (.results sink))))))
 
 (deftest guarded-projection
   (let [forms  '[[(- ?x ?c) ?d]
@@ -194,3 +253,39 @@
     (add right 0.5)
     (add right 1)
     (is (= [[:a 6.0]] (mapv vec (.results right))))))
+
+(deftest packed-singleton-arguments
+  (let [attrs  '{?id 0 ?x 1 ?y 2 ?k 3}
+        forms  '[[(> ?x 9007199254740992) ?large]
+                 [(get {true 2.0 false 1.0} ?large) ?w]
+                 [(* ?w ?y ?c) ?v]]
+        values '{?c 2.0}
+        rows   (mapv object-array
+                     [[1 9007199254740993 1.5 (int 7)]
+                      [2 9007199254740992 2.5 (int 7)]])
+        reads  (volatile! [])
+        batch  (proxy [java.util.AbstractList] []
+                 (size [] (count rows))
+                 (get [i] (vswap! reads conj i) (rows i)))
+        run    (jvm/compile-loop attrs forms '[?k ?v ?id] (first rows)
+                                 '[nil sum] values batch)
+        sink   (sum-by-key)
+        misses (volatile! [])
+        slow   #(vswap! misses conj (vec %))
+        check  (constantly nil)]
+    (vreset! reads [])
+    (run batch attrs check sink slow values)
+    (run batch attrs check sink slow '{?c 1.0})
+    (is (empty? @reads))
+    (is (empty? @misses))
+    (let [[k total] (first (.results sink))]
+      (is (instance? Integer k))
+      (is (= [7 16.5] [k total])))
+    (testing "a changed model type fetches each original row exactly once"
+      (run batch attrs check sink slow '{?c 1})
+      (is (= [0 1] @reads))
+      (is (= (mapv vec rows) @misses))
+      (is (= 4 (.inputCount sink))))
+    (is (thrown? InterruptedException
+                 (run batch attrs #(throw (InterruptedException.))
+                      sink slow values)))))

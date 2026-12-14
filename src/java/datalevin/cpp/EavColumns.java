@@ -82,6 +82,13 @@ public final class EavColumns {
         return metadataBytes(layout) + blockBytes(layout);
     }
 
+    /** Full dense partition including the last partially occupied block. */
+    public static long denseBytes(int[] layout, long rows) {
+        long blocks = 1 + (rows - 1) / ROWS;
+        return Math.addExact(metadataBytes(layout),
+                             Math.multiplyExact(blocks, blockBytes(layout)));
+    }
+
     public EavColumns(int[] layout, AtomicLong remaining) {
         this.layout = layout;
         this.remaining = remaining;

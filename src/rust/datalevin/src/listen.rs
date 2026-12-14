@@ -139,7 +139,6 @@ impl Database {
     where
         F: FnMut(DbEvent) + Send + 'static,
     {
-        self.conn.check_open()?;
         let client = self.conn.one_connection_client(REQUEST_TIMEOUT)?;
         let token = match poll(&client, &self.name, None, 0) {
             Ok((token, _)) => token,

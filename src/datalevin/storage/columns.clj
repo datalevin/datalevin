@@ -18,6 +18,10 @@
    [java.util List]
    [java.util.concurrent.atomic AtomicLong]))
 
+(def ^:dynamic *observe-lookup*
+  "Before a join miss, return the current query's recorder for this pool."
+  nil)
+
 (defn- budget [opts]
   (* 1048576 (long (:columnar-memory-mib opts))))
 
@@ -26,14 +30,33 @@
 
 (defn configure! [pool opts]
   (locking pool
-    (let [{:keys [limit users]} @pool
+    (let [{:keys [limit users reserved]} @pool
           next-limit (budget opts)]
       (when (not= limit next-limit)
         ;; A resize never frees the allowance of a running reader early.
-        (reset! pool {:limit next-limit :users users})))))
+        (reset! pool {:limit next-limit :users users
+                      :reserved reserved})))))
 
 (defn close! [pool]
   (locking pool (reset! pool nil)))
+
+(defn reserve!
+  "Charge invocation-local inputs against unused capacity. A builder may
+  already own all free space while its partitions are still being filled."
+  [pool bytes]
+  (locking pool
+    (let [{:keys [limit users entries reserved] :as state} @pool
+          total (+ (or reserved 0) bytes)]
+      (when (and state
+                 (zero? users)
+                 (<= (+ total (reduce + 0 (map :bytes entries))) limit))
+        (reset! pool (assoc state :reserved total))
+        true))))
+
+(defn unreserve! [pool bytes]
+  (locking pool
+    (when-let [state @pool]
+      (reset! pool (update state :reserved - bytes)))))
 
 (defn layout
   "Choose fixed-width values and short, bounded string dictionaries."
@@ -56,7 +79,8 @@
   "Every complete entity has every requested scalar. Equality with even
   one requested attribute's exact population proves a subset loses no rows."
   [entries store attrs fields ranges]
-  (let [candidates (filter #(and (= ranges (:ranges %))
+  (let [candidates (filter #(and (not (:lookup? %))
+                                 (= ranges (:ranges %))
                                  (every? (:slots %) fields))
                            entries)]
     (or (some #(when (= attrs (:attrs %)) %) candidates)
@@ -72,7 +96,8 @@
   still checks exact population, partition boundaries and snapshot."
   [pool lmdb attrs minimum]
   (let [{:keys [entries version]} @pool]
-    (when (some #(and (enough? % minimum)
+    (when (some #(and (not (:lookup? %))
+                      (enough? % minimum)
                       (every? (:slots %) attrs)) entries)
       (let [rtx (i/get-rtx lmdb)]
         (try
@@ -84,17 +109,24 @@
     entries
     (into [entry] (remove #(identical? entry %)) entries)))
 
+(defn for-snapshot
+  "Discard observations and entries together. A pinned old reader cannot
+  displace a later generation or claim its free space."
+  [{:keys [version limit users reserved] :as current} snapshot]
+  (if (= snapshot version)
+    current
+    (when (and limit
+               (zero? users)
+               (or (nil? version)
+                   (< (long version) (long snapshot))))
+      {:limit limit :users 0 :version snapshot :reserved reserved})))
+
 (defn- acquire!
   [pool snapshot shape hit minimum]
   (locking pool
-    (let [{:keys [limit users version] :as current} @pool
-          state (if (= snapshot version)
-                  current
-                  (when (and limit
-                             (zero? users)
-                             (or (nil? version)
-                                 (< (long version) (long snapshot))))
-                    {:limit limit :users 0 :version snapshot}))
+    (let [{:keys [limit users reserved] :as state}
+          (for-snapshot @pool snapshot)
+          space (when limit (- limit (or reserved 0)))
           {:keys [entries seen]} state]
       (when (and state
                  (pos? limit))
@@ -107,7 +139,7 @@
                                   :entries (promote entries hit)))
               {:mode :reuse :entry hit})
 
-          ;; Lookup and scalar consumers never start or request a build.
+          ;; Readers only take leases. The planner admits builds separately.
           (nil? shape) nil
 
           (not (some #{shape} seen))
@@ -116,11 +148,11 @@
               {:mode :observe})
 
           (and (zero? users)
-               (<= minimum limit)
+               (<= minimum space)
                (not-any? #(= shape (:shape %)) entries))
           ;; One builder shares the remaining budget across all workers.
           ;; Reclaim cold groups only while no reader can still hold them.
-          (let [free (- limit (reduce + 0 (map :bytes entries)))
+          (let [free (- space (reduce + 0 (map :bytes entries)))
                 [kept available]
                 (loop [kept (vec entries)
                        left free]
@@ -185,6 +217,51 @@
                     (finally (release! pool snapshot nil)))))
               (finally (i/return-rtx lmdb rtx)))))))))
 
+(defn- build!
+  [pool snapshot shape attrs fields ranges layout columns available
+   execute bounds]
+  (let [published (volatile! nil)]
+    (try
+      (let [left    (AtomicLong. available)
+            parts   (mapv (fn [_] (EavColumns. layout left)) ranges)
+            results (execute {:parts (zipmap ranges parts) :columns columns})]
+        (when (every? some? results)
+          (when-let [entry (completed parts shape attrs fields ranges
+                                      available left)]
+            (if-let [[low high] bounds]
+              (when (EavColumns/covers (:ordered-parts entry) low high)
+                (vreset! published (assoc entry :lookup? true)))
+              (vreset! published entry))))
+        [results (report :build @published)])
+      (finally (release! pool snapshot @published)))))
+
+(defn build-lookup!
+  "Admit only a complete dense range without evicting scan projections.
+  The lease covers every worker, but no monitor is held during the scan."
+  [pool snapshot attrs ranges layout columns execute]
+  (let [low    (ffirst ranges)
+        high   (dec (second (peek ranges)))
+        bytes  (reduce + (map (fn [[a b]]
+                                (EavColumns/denseBytes layout (- b a)))
+                              ranges))
+        claim?
+        (locking pool
+          (let [{:keys [limit users reserved entries version] :as state} @pool]
+            (when (and (= snapshot version)
+                       (zero? users)
+                       (<= (+ bytes (or reserved 0)
+                              (reduce + 0 (map :bytes entries))) limit)
+                       (not-any? #(and (every? (:slots %) attrs)
+                                       (EavColumns/covers
+                                         (:ordered-parts %) low high))
+                                 entries))
+              (reset! pool (assoc state :users 1))
+              true)))]
+    (when claim?
+      ;; A partial ID interval must never claim an aggregate's scan shape.
+      (second (build! pool snapshot nil attrs attrs ranges layout
+                      columns bytes execute [low high])))))
+
 (defn run
   "Run all partitions under one lease. Publish only complete matching
   snapshots. A failed worker, timeout or concurrent commit discards a build."
@@ -210,18 +287,8 @@
                   scan-columns)]
     (case mode
       :build
-      (let [published (volatile! nil)]
-        (try
-          (let [left    (AtomicLong. available)
-                parts   (mapv (fn [_] (EavColumns. column-layout left)) ranges)
-                results (execute {:parts (zipmap ranges parts)
-                                  :columns columns})]
-            (when (every? some? results)
-              (vreset! published
-                       (completed parts shape attrs fields ranges
-                                  available left)))
-            [results (report mode @published)])
-          (finally (release! pool snapshot @published))))
+      (build! pool snapshot shape attrs fields ranges column-layout
+              columns available execute nil)
 
       :reuse
       (try

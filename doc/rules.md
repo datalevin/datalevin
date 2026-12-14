@@ -142,6 +142,25 @@ The loop is reused across rounds of that query. If a sample has a different
 numeric type, the evaluator processes that sample through the ordinary
 bindings. The same distinctness checks apply to both paths.
 
+For gradient descent and K-means, the evaluator can resolve the sample
+attributes once per invocation. The attributes must be single-valued,
+share an entity variable and be independent of the changing model. The
+evaluator checks that each entity contributes at most one sample. Equal
+samples from distinct entities still count separately with `:with ?id`.
+
+The JVM loop can read the numeric inputs from primitive arrays in the
+original row order. It reloads the model or centers each round. A change
+of LMDB snapshot sends the stage back to ordinary fact resolution. The
+[projection budget](query.md#columnar-projections-for-repeated-scans)
+covers the retained rows and arrays until the invocation finishes.
+
+These loops can also compare two numbers with `<`, `<=`, `>` or `>=` and
+select a value from a literal Boolean map. For example, K-means uses
+`[(< ?right ?left) ?second]` followed by
+`[(get {true 1 false 0} ?second) ?k]` to choose the closer center. The
+compiled branch selects center 0 on a tie. A missing or nil map value
+discards the row, while `false` is a valid result.
+
 For graph queries such as PageRank, the JVM can also look up each source's
 rank and outdegree while iterating over the edges. It sends each quotient
 straight to the destination's sum. This requires one row at most per source

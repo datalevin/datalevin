@@ -5,7 +5,7 @@
 //! and DATALEVIN_TEST_SERVER set to a running JVM server's
 //! host:port (default datalevin/datalevin user).
 
-use datalevin::{Connection, Keyword, Value};
+use datalevin::{Connection, ErrorKind, Keyword, Value};
 use std::time::Duration;
 
 fn live_addr() -> String {
@@ -630,4 +630,116 @@ fn lost_reply_then_error_response_preserves_indeterminate() {
     assert_eq!(count, 1, "write applied exactly once: {rows:?}");
 
     conn.close();
+}
+
+#[test]
+#[ignore = "live JVM server required: DATALEVIN_TEST_SERVER"]
+fn transaction_reports_repeat_no_keys() {
+    fn check(value: &Value) {
+        match value {
+            Value::Map(entries) => {
+                for (i, (key, value)) in entries.iter().enumerate() {
+                    let repeated = entries[..i].iter().any(|(earlier, _)| earlier == key);
+                    assert!(!repeated, "repeated {key:?} in {entries:?}");
+                    check(value);
+                }
+            }
+            Value::Vector(items) | Value::List(items) => items.iter().for_each(check),
+            _ => {}
+        }
+    }
+    fn get<'a>(map: &'a Value, name: &str) -> Option<&'a Value> {
+        match map {
+            Value::Map(entries) => entries
+                .iter()
+                .find(|(key, _)| *key == kw(name))
+                .map(|(_, value)| value),
+            other => panic!("expected a map, got {other:?}"),
+        }
+    }
+    let conn = Connection::connect_remote_with(
+        &live_addr(),
+        Some("datalevin"),
+        Some("datalevin"),
+        Duration::from_secs(30),
+    )
+    .expect("connect");
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let db = conn.database(&format!("report-{nanos}")).expect("open");
+    let add = |name: &str| {
+        Value::Vector(vec![Value::Map(vec![
+            (kw("db/id"), Value::Long(-1)),
+            (kw("name"), Value::String(name.into())),
+        ])])
+    };
+    let check_report = |report: &Value, max_eid: i64| {
+        check(report);
+        let info = get(report, "db-info").expect("db-info");
+        assert_eq!(get(info, "max-eid"), Some(&Value::Long(max_eid)));
+        let tempids = get(report, "tempids").expect("tempids");
+        assert_eq!(get(tempids, "max-eid"), None);
+    };
+    check_report(&db.transact(&add("a")).expect("transact"), 1);
+    let tx = db.open_transaction().expect("open transaction");
+    check_report(&tx.transact(&add("b")).expect("transact in tx"), 2);
+    check_report(&tx.transact(&add("c")).expect("transact in tx"), 3);
+    tx.commit().expect("commit");
+    check_report(&db.transact(&add("d")).expect("transact"), 4);
+}
+
+#[test]
+#[ignore = "live JVM server required: DATALEVIN_TEST_SERVER"]
+fn a_closed_connection_starts_no_transactions() {
+    let connect = || {
+        Connection::connect_remote_with(
+            &live_addr(),
+            Some("datalevin"),
+            Some("datalevin"),
+            Duration::from_secs(30),
+        )
+        .expect("connect")
+    };
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let (db_name, kv_name) = (format!("closed-dl-{nanos}"), format!("closed-kv-{nanos}"));
+    let conn = connect();
+    let db = conn.database(&db_name).expect("open");
+    let kv = conn.kv_database(&kv_name, None).expect("open kv");
+    let open_before = db.open_transaction().expect("open transaction");
+
+    // Closing one clone closes the connection the handles share.
+    conn.clone().close();
+    let error = db.open_transaction().err().expect("datalog refused");
+    assert_eq!(error.kind, ErrorKind::Closed);
+    let error = kv.open_transaction().err().expect("kv refused");
+    assert_eq!(error.kind, ErrorKind::Closed);
+
+    let tx = Value::Vector(vec![Value::Map(vec![
+        (kw("db/id"), Value::Long(1)),
+        (kw("name"), Value::String("kept".into())),
+    ])]);
+    open_before.transact(&tx).expect("write");
+    open_before.commit().expect("commit");
+
+    // The refusals left no writer slot held on either store.
+    let conn = connect();
+    let db = conn.database(&db_name).expect("reopen");
+    assert_eq!(
+        db.query("[:find ?n . :where [1 :name ?n]]").expect("query"),
+        Value::from("kept")
+    );
+    db.open_transaction()
+        .expect("reopen tx")
+        .abort()
+        .expect("abort");
+    let kv = conn.kv_database(&kv_name, None).expect("reopen kv");
+    kv.open_transaction()
+        .expect("reopen tx")
+        .abort()
+        .expect("abort");
 }

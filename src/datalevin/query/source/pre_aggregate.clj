@@ -78,6 +78,23 @@
   (when (inl/implements-protocol? source/IQuerySource provider)
     (try (source/-source-info provider) (catch Exception _ nil))))
 
+(defn- reach
+  "What the rest of the query joins besides the aggregated source: :context
+  for a source in another compute context, :native for native data. Joins
+  within one compute context delegate whole and need neither. A clause
+  without a source reads $."
+  [rest-where sources context-id]
+  (into #{}
+        (keep (fn [src]
+                (when (contains? sources src)
+                  (if-let [d (descriptor (sources src))]
+                    (when (not= context-id (:compute-context-id d))
+                      :context)
+                    :native))))
+        (cond-> (vars-of-sources rest-where)
+          (some #(not (and (sequential? %) (src? (first %)))) rest-where)
+          (conj '$))))
+
 (defn- inputs
   "Argument positions of the :in bindings: sources and scalars."
   [in arguments]
@@ -188,7 +205,9 @@
   query that can aggregate one source's part first, else nil. The outer
   arguments end with the binding for the inner rows; callers append them.
   :probe is the inner query without grouping, and :filtered? tells whether
-  the rest of the query filters its rows."
+  the rest of the query filters its rows. :native-rest? tells that the rest
+  joins only native data and the query has no :having, so a fragment plan
+  may already group the part."
   [query arguments]
   (let [qm (query-map query)]
     (when (and qm
@@ -237,6 +256,8 @@
                 inner-where (filterv #(or (a-clauses %) (own %)) where)
                 rest-where  (filterv #(not (or (a-clauses %) (own %))) where)
                 rest-vars   (vars rest-where)
+                reach       (reach rest-where sources
+                                   (:compute-context-id (:descriptor a)))
                 k           (filterv #(contains? (into rest-vars groups) %)
                                      (sort (disj a-vars entity)))
                 values      (into {} (map (juxt :v :a)) patterns)
@@ -259,22 +280,7 @@
                                  (vars (remove #(or (src? %) (lvar? %)
                                                     (= '% %))
                                                in))))
-                       ;; Joins within one compute context delegate whole.
-                       ;; A join with another context or with native data
-                       ;; reads every row of the part, so it needs the split.
-                       ;; A clause without a source reads $.
-                       (some (fn [src]
-                               (when (contains? sources src)
-                                 (if-let [d (descriptor (sources src))]
-                                   (not= (:compute-context-id d)
-                                         (:compute-context-id
-                                           (:descriptor a)))
-                                   true)))
-                             (cond-> (vars-of-sources rest-where)
-                               (some #(not (and (sequential? %)
-                                                (src? (first %))))
-                                     rest-where)
-                               (conj '$)))
+                       (seq reach)
                        (contains? (into with aggregated) entity)
                        (set/subset? with (conj (set groups) entity))
                        (not (contains? rest-vars entity))
@@ -334,6 +340,11 @@
                  :probe      (-> inner
                                  (dissoc :with)
                                  (assoc :find (conj k entity)))
+                 ;; A fragment plan may group the part itself, unless
+                 ;; :having rules it out.
+                 :native-rest?
+                 (and (not (contains? reach :context))
+                      (empty? (:having qm)))
                  :filtered?  (boolean
                                (some #(or (not (vector? %))
                                           (predicate? %)
@@ -433,6 +444,42 @@
          (= (:entity a) (:entity b))
          (or (seq (set/intersection (present a) (absent b)))
              (seq (set/intersection (absent a) (present b)))))))
+
+(defn rule-unions
+  "For a relation of variables that calls rules with several bodies, the
+  query once per combination of bodies, else nil. Its rows are the set
+  union of theirs, since a rule holds when one of its bodies does."
+  [query arguments]
+  (let [qm (query-map query)]
+    (when (and qm
+               (every? #{:find :in :where :timeout :query-source} (keys qm))
+               (vector? (:find qm))
+               (every? lvar? (:find qm))
+               (vector? (:where qm)))
+      (let [defs (multi-rules (:rules (inputs (or (:in qm) '[$]) arguments)))
+            alts (when (seq defs)
+                   (choices (:where qm) defs (vars qm) 8))]
+        (when alts
+          (mapv #(assoc qm :where %) alts))))))
+
+(defn drops-entity?
+  "Whether a query without aggregates reads one explicit source only, through
+  patterns and predicates, and projects away the entity of one of its
+  patterns, so that its rows can repeat."
+  [query]
+  (when-let [qm (query-map query)]
+    (let [find     (:find qm)
+          where    (:where qm)
+          out      (into (set (:with qm)) (when (vector? find) find))
+          patterns (keep pattern where)]
+      (and (vector? find)
+           (vector? where)
+           (every? lvar? find)
+           (every? #(or (pattern %) (predicate? %)) where)
+           (= 1 (count (into #{} (map :source) patterns)))
+           (some #(and (lvar? (:e %))
+                       (not (contains? out (:e %))))
+                 patterns)))))
 
 (defn variants
   "For a grouped query that calls rules with several bodies, one split

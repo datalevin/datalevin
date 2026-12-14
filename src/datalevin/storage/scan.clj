@@ -1305,10 +1305,11 @@
 
 (defn scan-postings
   "Probe a required sibling posting before expanding the current list.
-  Both seeks share the cursor. Reuse the ordinary per-key result for every
-  occurrence of the input, including misses."
-  [lmdb input index attr aid vt guard-aid]
+  Both seeks share the cursor. Only a shared key makes a failed probe
+  conclusive for every row with the same expansion key."
+  [lmdb input index attr aid vt [guard-aid guard-index]]
   (let [^List rows (sort-tuples-by-val input index vt)
+        separate?  (and guard-aid (not= index guard-index))
         n          (.size rows)
         out        (FastList. (* 2 n))
         seen       (QueryKey$KeyMap. n)]
@@ -1319,10 +1320,12 @@
           (let [^objects tuple (.get rows i)
                 v              (aget tuple index)]
             (if (and guard-aid
-                     (not (.containsKey seen v))
+                     (or separate? (not (.containsKey seen v)))
                      (not (lmdb/seek-key
-                            iter (b/indexable nil guard-aid v vt c/g0) :avg)))
-              (.put seen v :no-result)
+                            iter (b/indexable nil guard-aid
+                                              (aget tuple guard-index) vt c/g0)
+                            :avg)))
+              (when-not separate? (.put seen v :no-result))
               (val-eq-scan-e* lmdb iter out tuple seen aid v vt)))))
       (raise "Fail to val-eq-scan-e-list: " e {:v-idx index :attr attr}))
     out))

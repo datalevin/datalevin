@@ -271,6 +271,47 @@
       (is (= (run trace) (run ordered)))
       (is (= trace (filters/order-filters @conn trace))))))
 
+(deftest probe-an-independent-key-before-expanding-postings
+  (with-open [conn (d/create-conn nil {:edge {:db/valueType :db.type/ref}}
+                                 {:background-sampling? false})]
+    (d/transact! conn (for [id (range 100 132)]
+                        {:db/id id :edge (if (< id 130) 1 2)}))
+    ;; The same expansion key has both hits and misses, in both orders.
+    (let [rows    (mapv object-array
+                        (take 1024 (cycle [[1 3] [1 2] [1 2] [1 4]])))
+          root    (p/map->InitStep {:cols '[?a ?b] :result rows})
+          left    (p/map->LinkStep '{:type :_ref :attr :edge :var ?l
+                                     :cols [?a ?b ?l] :index 0})
+          right   (p/map->LinkStep '{:type :_ref :attr :edge :var ?r
+                                     :cols [?a ?b ?l ?r] :index 1})
+          trace   [(p/->Plan [root] 1 1024 0)
+                   (p/->Plan [left] 1 30720 0)
+                   (p/->Plan [right] 1 30720 0)]
+          ordered (filters/order-filters @conn trace)
+          guarded (get-in ordered [1 :steps 0])
+          run     (fn [stages]
+                    (frequencies
+                      (map vec (:tuples (p/execute-steps
+                                         nil @conn (mapcat :steps stages))))))]
+      (is (= :edge (:posting-guard guarded)))
+      (is (= 1 (:posting-guard-index guarded)))
+      (is (= 15360 (count (p/step-execute guarded @conn rows))))
+      (is (= (run trace) (run ordered)))
+      (is (= 30720 (p/count-steps @conn (vec (mapcat :steps ordered)))))
+      ;; Reject too little saved work and long lists on the surviving rows.
+      (let [sample (fn [keys]
+                     (mapv #(object-array [1 %]) (take 128 (cycle keys))))
+            path   [0 :steps 0 :sample]]
+        (doseq [other [(assoc-in trace path (sample [3 2 2 2]))
+                       (assoc-in trace path (sample [3 1 1]))
+                       (assoc-in trace [0 :steps 0 :cols] '[?a ?different])
+                       (assoc-in trace [2 :steps 0 :index] 2)
+                       (assoc-in trace [2 :steps 0 :index] 0)]]
+          (is (= other (filters/order-filters @conn other)))))
+      (d/transact! conn [{:db/id 132 :edge 3} {:db/id 133 :edge 4}])
+      (is (= trace (filters/order-filters @conn trace)))
+      (is (= 30720 (count (p/step-execute guarded @conn rows)))))))
+
 (deftest correlated-intervals-preserve-branch-conditions
   (let [form  '(or (and (= ?tag "a")
                         (>= ?x 1)

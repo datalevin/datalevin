@@ -61,6 +61,7 @@
    [datalevin.query.optimizer.count-bitmap :as count-bitmap]
    [datalevin.query.optimizer.count-bridge :as count-bridge]
    [datalevin.query.optimizer.grouped-reference :as grouped-reference]
+   [datalevin.query.optimizer.join-columns :as join-columns]
    [datalevin.query.optimizer.terminal-probe :as probe]
    [datalevin.query.optimizer.live-projection :as live-projection]
    [datalevin.query.optimizer.ordered-minimum :as minimum-plan]
@@ -529,6 +530,7 @@
         (-> context
             (dissoc ::shared-neighbor/plan ::triangle/plan :triangle-join-plan
                     :fused-aggregation-plan)
+            (cond-> (:early? (::triangle/plan context)) planning)
             live-projection/plan
             aggregate-plan/plan-local-minima
             execute-materialized-plan))
@@ -697,9 +699,9 @@
         (choose ::factored/plan (factored/plan context))
         (choose ::shared-neighbor/plan (shared-neighbor/plan context)))))
 
-(defn- plan-triangle [context]
-  (when-let [{:keys [summary] :as choice} (triangle/plan context)]
-    (if (#{:triangle-join :cycle-join} (:operator summary))
+(defn- plan-triangle [context choose]
+  (when-let [{:keys [summary] :as choice} (choose context)]
+    (if (#{:triangle-join :generic-join} (:operator summary))
       (assoc context ::triangle/plan choice :triangle-join-plan summary)
       (when qagg/*unique-group-aggregation?*
         (assoc context ::triangle/plan choice
@@ -709,16 +711,23 @@
   [context run?]
   (binding [qu/*implicit-source* (get (:sources context) '$)
             witness/*explain*    qplan/*explain*]
-    (let [{:keys [result-set] :as context}
-          (planning context)
-
-          ordinary?  (and (not= result-set #{})
-                          (nil? (::result-policy context))
+    (let [default?   (and (nil? (::result-policy context))
                           (= *access-methods* default-access-methods))
+          direct     (when (and default?
+                                (nil? (:result-set context)))
+                       (plan-triangle context triangle/indexed-plan))
+          {:keys [result-set] :as context}
+          (if direct
+            (do (build-explain) direct)
+            (planning context))
+          ordinary?  (and default?
+                          (not direct)
+                          (not= result-set #{}))
           context    (or (when (and ordinary?
                                     qagg/*unique-group-aggregation?*)
                            (plan-aggregation context))
-                         (when ordinary? (plan-triangle context))
+                         (when ordinary?
+                           (plan-triangle context triangle/plan))
                          (when (and ordinary?
                                     (nil? result-set))
                            (-> context
@@ -1708,10 +1717,12 @@
                  point-lookup/unsupported)))]
        (if-not (identical? point-lookup/unsupported point-result)
          point-result
-         (or (when (:qlimit parsed-q)
-               (or (try-bound-top-k parsed-q inputs true)
-                   (try-bound-limit parsed-q inputs true)))
-             (execute-with-access-plans parsed-q inputs)))))))
+         (join-columns/execute
+           inputs
+           #(or (when (:qlimit parsed-q)
+                  (or (try-bound-top-k parsed-q inputs true)
+                      (try-bound-limit parsed-q inputs true)))
+                (execute-with-access-plans parsed-q inputs))))))))
 
 (defn query-runner
   "Retain result processing, point projections and simple ordered range plans.
@@ -1778,7 +1789,9 @@
   its final output. Late clauses are applied to bounded batches so generated
   cardinality probes do not retain the complete intermediate relation."
   [parsed-q inputs]
+  ;; This probe consumes the binary steps directly.
   (binding [live-projection/*enabled?* false
+            triangle/*enabled?*        false
             probe/*budget*             (probe/query-budget inputs)
             timeout/*deadline*         (timeout/effective-deadline
                                          (:qtimeout parsed-q))]

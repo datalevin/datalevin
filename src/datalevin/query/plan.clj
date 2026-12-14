@@ -327,14 +327,17 @@
     (cond
       (int? var) (db/-val-eq-scan-e-list db src index attr var)
       fidx       (db/-val-eq-filter-e-list db src index attr fidx)
-      :else      (scan/expand-link db src index attr (:posting-guard this))))
+      :else      (scan/expand-link db src this)))
 
   (-execute-pipe [this db src sink]
     (scan/link-execute-pipe db src sink this))
 
   (-explain [this _]
     (str (when-let [guard (:posting-guard this)]
-           (str "Check for postings of " guard " before expansion. "))
+           (str "Check for postings of " guard
+                (when-let [i (:posting-guard-index this)]
+                  (str " at column " i))
+                " before expansion. "))
          "Obtain " var " by "
          (if (identical? type :_ref) "reverse reference" "equal values")
          " of " attr ".")))

@@ -163,16 +163,26 @@
       (is (nil? (variant #(update % :where
                                   (fn [w] (vec (take 5 w)))))))
       (is (nil? (pre/split spend [txn crm 1]))))
-    (testing "joins that delegate whole or as native fragments"
+    (testing "a join within one compute context delegates whole"
       (is (nil? (pre/split spend [txn (stub :bank {:crm/position [:one :long]
                                                    :crm/income [:one :long]})
-                                  1 2])))
-      (is (nil? (pre/split (assoc spend :in '[$txn $ ?lo ?hi]
-                                  :where (mapv #(if (= '$crm (first %))
-                                                  (vec (cons '$ (rest %)))
-                                                  %)
-                                               (:where spend)))
-                           [txn :native-db 1 2]))))
+                                  1 2]))))
+    (testing "a join with native data splits, marked for the fallback only"
+      (is (false? (:native-rest? (pre/split spend args))))
+      (is (true? (:native-rest?
+                   (pre/split (assoc spend :in '[$txn $ ?lo ?hi]
+                                     :where (mapv #(if (= '$crm (first %))
+                                                     (vec (cons '$ (rest %)))
+                                                     %)
+                                                  (:where spend)))
+                              [txn :native-db 1 2]))))
+      (is (true? (:native-rest?
+                   (pre/split (assoc spend :in '[$txn $ ?lo ?hi]
+                                     :where (mapv #(if (= '$crm (first %))
+                                                     (vec (rest %))
+                                                     %)
+                                                  (:where spend)))
+                              [txn :native-db 1 2])))))
     (testing "bindings that restrict the source's rows"
       (doseq [[binding argument] [['[?ts ...] [1 2]]
                                   ['[?ts ?pos] [1 2]]
@@ -187,3 +197,42 @@
       (is (nil? (binding [*math-context* java.math.MathContext/DECIMAL64]
                   (pre/split spend args)))))
     (is (some? (pre/split spend args)))))
+
+(deftest entity-dropping-projections-of-one-source
+  (let [q '{:find  [?n ?m]
+            :in    [$txn ?lo]
+            :where [[$txn ?t :txn/time ?ts] [(>= ?ts ?lo)]
+                    [$txn ?t :txn/merchant ?n] [$txn ?t :txn/mcc ?m]]}]
+    (is (pre/drops-entity? q))
+    (testing "the entity in the result keeps rows distinct"
+      (is (not (pre/drops-entity? (assoc q :find '[?t ?n]))))
+      (is (not (pre/drops-entity? (assoc q :with '[?t])))))
+    (testing "aggregates, other sources and native data decline"
+      (is (not (pre/drops-entity? (assoc q :find '[?n (count ?m)]))))
+      (is (not (pre/drops-entity?
+                 (update q :where conj '[$crm ?c :crm/zip ?n]))))
+      (is (not (pre/drops-entity?
+                 (update q :where conj '[?p :place/key ?m])))))))
+
+(deftest rule-bodies-of-a-relation-run-apart
+  ;; Any two bodies may match the same row: the relation is their union.
+  (let [rules '[[(home ?t ?c) [$txn ?t :txn/zip ?z] [$crm ?c :crm/zip ?z]]
+                [(home ?t ?c) [$txn ?t :txn/user ?u]
+                 [$crm ?c :crm/position ?u]]]
+        q     '{:find  [?t ?inc]
+                :in    [$txn $crm %]
+                :where [(home ?t ?c) [$crm ?c :crm/income ?inc]]}
+        unions (pre/rule-unions q [txn crm rules])]
+    (is (= '[[[$txn ?t :txn/zip ?__body1_0_z] [$crm ?c :crm/zip ?__body1_0_z]
+              [$crm ?c :crm/income ?inc]]
+             [[$txn ?t :txn/user ?__body2_0_u]
+              [$crm ?c :crm/position ?__body2_0_u]
+              [$crm ?c :crm/income ?inc]]]
+           (mapv :where unions)))
+    (is (every? #(= (dissoc q :where) (dissoc % :where)) unions))
+    (testing "aggregates, :with, windows and single bodies decline"
+      (is (nil? (pre/rule-unions (assoc q :find '[?inc (count ?t)])
+                                 [txn crm rules])))
+      (is (nil? (pre/rule-unions (assoc q :with '[?c]) [txn crm rules])))
+      (is (nil? (pre/rule-unions (assoc q :limit 5) [txn crm rules])))
+      (is (nil? (pre/rule-unions q [txn crm [(first rules)]]))))))

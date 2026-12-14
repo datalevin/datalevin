@@ -10,6 +10,7 @@
    [datalevin.relation :as r]
    [datalevin.rules.clause :as clause]
    [datalevin.rules.edge :as edge]
+   [datalevin.rules.invariant :as invariant]
    [datalevin.timeout :as timeout])
   (:import
    [datalevin.db DB]
@@ -136,20 +137,26 @@
 
 (def ^:private min-loop-bindings 1048576)
 
-(defn- large-loop? [limit forms rel]
+;; A retained relation amortizes validation and avoids a per-round product.
+(def ^:private min-invariant-bindings 32768)
+
+(defn- large-loop? [limit forms rel facts]
   (and (<= 3 (count forms) 32)
-       (<= (inc (quot (dec min-loop-bindings) limit))
-           (* (min 8 (count forms)) (.size ^List (:tuples rel))))))
+       (let [minimum (if (invariant/retained? facts rel)
+                       min-invariant-bindings
+                       min-loop-bindings)]
+         (<= (inc (quot (dec minimum) limit))
+             (* (min 8 (count forms)) (.size ^List (:tuples rel)))))))
 
 (defn- singleton-inputs
   "A product with disjoint one-row relations preserves the driving rows,
   their order and their keys. Project only visible cells of each singleton."
-  [rels limit forms]
+  [rels {:keys [limit facts]} forms]
   (let [one?        #(= 1 (.size ^List (:tuples %)))
         [rel extra] (remove one? rels)]
     (when (and rel
                (nil? extra)
-               (large-loop? limit forms rel))
+               (large-loop? limit forms rel facts))
       (loop [more   (filter one? rels)
              values {}]
         (if-let [{:keys [attrs tuples]} (first more)]
@@ -165,26 +172,29 @@
   evaluations across rounds, crediting at most eight per row so even long
   chains have enough loop iterations for JVM warmup. Check binding identity
   since equal literals can have different numeric types."
-  [limit ops]
+  [limit ops & [facts]]
   (let [stage (volatile! nil)]
     (fn [rel forms outputs captures]
       (let [attrs (:attrs rel)]
-        (when (and (large-loop? limit forms rel)
+        (when (and (large-loop? limit forms rel facts)
                    (<= (count outputs) 64)
                    (<= (+ (count attrs) (count captures)) 64))
           (let [names (set (keys captures))
+                input (when (invariant/retained? facts rel) rel)
                 plan
                 (or @stage
                     (vreset!
                       stage
-                      {:inputs   (keys attrs)
+                      {:input    input
+                       :inputs   (keys attrs)
                        :captures names
                        :forms    forms
                        :outputs  outputs
                        :run      (@compiler attrs forms outputs
                                             (first (:tuples rel))
-                                            ops captures)}))]
-            (when (and (every? attrs (:inputs plan))
+                                            ops captures (:tuples input))}))]
+            (when (and (identical? input (:input plan))
+                       (every? attrs (:inputs plan))
                        (= (:captures plan) names)
                        (= outputs (:outputs plan))
                        (= (count forms) (count (:forms plan)))
@@ -237,7 +247,7 @@
                          choose
                          *compile-singletons?*
                          (next rels))
-                (singleton-inputs rels (:limit (:rule-loop joined)) suffix))
+                (singleton-inputs rels (:rule-loop joined) suffix))
               [(second (context/rel-prod-by-attrs joined vars)) nil]))
         attrs  (:attrs rel)
         inputs (if captures
@@ -279,9 +289,16 @@
         (when-not (and start
                        (edge/try-run! ctx (first (:rels start)) prefix suffix
                                       outputs resolve-fn sink))
-          (let [joined (if start
-                         (reduce resolve-fn start (subvec prefix 1))
-                         (reduce resolve-fn ctx prefix))]
+          (let [slot   (:facts (:rule-loop ctx))
+                joined (cond
+                         start (reduce resolve-fn start (subvec prefix 1))
+                         (and slot
+                              sink
+                              *compile-singletons?*
+                              (<= 3 n 32))
+                         (invariant/resolve-prefix slot ctx prefix outputs
+                                                   resolve-fn)
+                         :else (reduce resolve-fn ctx prefix))]
             (evaluate-suffix joined suffix outputs resolve-fn eval-branch
                              sink edge-key))))
       (eval-branch ctx forms outputs resolve-fn))))

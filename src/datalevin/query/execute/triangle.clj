@@ -10,10 +10,9 @@
 (ns ^:no-doc datalevin.query.execute.triangle
   "Intersect triangle edges and join paths in cyclic queries."
   (:require
-   [datalevin.join :as join]
    [datalevin.parser :as dp]
-   [datalevin.query.execute.cycle :as cycle]
    [datalevin.query.execute.triangle-index :as index]
+   [datalevin.query.optimizer.generic-join :as generic]
    [datalevin.query.optimizer.triangle :as planner]
    [datalevin.query.parallel :as parallel]
    [datalevin.query.resolve :as resolve]
@@ -23,7 +22,9 @@
   (:import
    [clojure.lang IPersistentCollection]
    [datalevin.parser FindRel Variable]
-   [java.util Collection List]
+   [datalevin.utl GenericJoin GenericJoin$Probe]
+   [java.util List]
+   [java.util.function Consumer Predicate]
    [org.eclipse.collections.impl.list.mutable FastList]
    [org.eclipse.collections.impl.map.mutable.primitive LongObjectHashMap]
    [org.eclipse.collections.impl.set.mutable.primitive LongHashSet]))
@@ -33,14 +34,14 @@
 (def ^:dynamic *push-domains?* true)
 
 (defn- output
-  "Require the complete assignment as projection or aggregate identity."
+  "Read the distinct projection or count basis, optionally fixing its width."
   [{:keys [qfind qwith]} width]
   (let [elements (dp/find-elements qfind)
         agg      (first elements)
         arg      (first (:args agg))]
     (cond
       (and (= 1 (count elements))
-           (= width (inc (count qwith)))
+           (or (nil? width) (= width (inc (count qwith))))
            (dp/aggregate? agg)
            (= 'count (get-in agg [:fn :symbol]))
            (= 1 (count (:args agg)))
@@ -50,7 +51,7 @@
 
       (and (instance? FindRel qfind)
            (empty? qwith)
-           (= width (count elements))
+           (or (nil? width) (= width (count elements)))
            (every? #(instance? Variable %) elements))
       {:operator :triangle-join :symbols (mapv :symbol elements)})))
 
@@ -195,109 +196,13 @@
                   (assoc :residual more)
                   (assoc-in [:summary :residual-clauses] (vec more))))))))))
 
-(defn- restrict-shared
-  "A condition on the shared variables needs to hold on just one side."
-  [sources db? shared choice checks]
-  (when (and choice
-             (every? (set shared) (shape/collect-vars checks)))
-    (cond
-      (empty? checks) choice
-
-      (every? shape/scalar-comparison-predicate? checks)
-      (-> choice
-          (assoc :shared-checks checks)
-          (assoc-in [:summary :shared-filters] checks))
-
-      (and db?
-           *push-domains?*)
-      (planner/domain (sources '$) (assoc choice :residual checks)
-                      {:operator :triangle-join :symbols (:symbols choice)}))))
-
-(defn- overlapping-plan
-  [parsed-q sources db? where]
-  (when (<= 5 (count where) 6)
-    (when-let [out (output parsed-q 4)]
-      (let [edge     (if db? db-edge relation-edge)
-            checks   (filterv #(check-clause? db? %) where)
-            patterns (remove (set checks) where)]
-        (when-let [{:keys [shared left right rename]}
-                   (planner/overlap (mapv edge patterns))]
-          (let [vars (shape/collect-vars patterns)
-                side (fn [edges]
-                       (choose sources db?
-                               {:symbols  (vec (shape/collect-vars edges))
-                                :operator :triangle-join}
-                               edges))]
-            (when (= vars (set (:symbols out)))
-              (when-let [a (restrict-shared sources db? shared
-                                            (side left) checks)]
-                (when-let [b (if rename
-                               (update a :symbols #(replace rename %))
-                               (side right))]
-                  (when (= (:revision a) (:revision b))
-                    (-> a
-                        (assoc :other b :projection (:symbols out)
-                               :reuse? (some? rename))
-                        (update :summary assoc :operator (:operator out)
-                                :shared-edge shared :reuse? (some? rename)
-                                :other (:summary b)))))))))))))
-
-(defn- cycle-shape [parsed-q edge where]
-  (if-let [{:keys [symbols] :as out} (or (output parsed-q 4)
-                                        (output parsed-q 5))]
-    (let [vars  (set symbols)
-          link? (fn [clause]
-                  (when-let [[a b] (edge clause)]
-                    (and (vars a)
-                         (vars b))))
-          edges (mapv edge (filter link? where))]
-      (when-let [layouts (planner/cycle-layouts symbols edges)]
-        (assoc out :layouts layouts :labels (mapv peek edges)
-               :checks (filterv (complement link?) where))))
-    (when (= 4 (count where))
-      (when-let [{:keys [symbols] :as out} (or (output parsed-q 2)
-                                              (output parsed-q 3))]
-        (let [edges (mapv edge where)]
-          (when-let [layouts (planner/projected-layouts symbols edges)]
-            (assoc out :layouts layouts :labels (mapv peek edges)
-                   :projection
-                   (if (= 2 (count symbols)) :endpoints :path))))))))
-
-(defn- cycle-plan
-  [parsed-q sources db? where]
-  (when-let [{:keys [operator symbols layouts labels checks projection]}
-             (cycle-shape parsed-q (if db? db-edge relation-edge) where)]
-    (let [choose #(planner/cycle-choice layouts %1 symbols checks %2)
-          choice
-          (if db?
-            (index/reference-plan
-              (sources '$) labels
-              (fn [props sizes]
-                (when (and (not= index/*access* :postings)
-                           (some #(= :db.cardinality/many
-                                     (:db/cardinality %))
-                                 (vals props)))
-                  (choose sizes (when *push-domains?* (sources '$))))))
-            (when-let [sizes (relation-sizes sources labels)]
-              (choose sizes nil)))]
-      (when choice
-        (-> choice
-            (assoc :symbols symbols)
-            (assoc-in [:summary :operator]
-                      (if (= operator :triangle-join)
-                        :cycle-join :cycle-count))
-            (cond-> projection
-              (assoc-in [:summary :projection] projection)))))))
-
 (defn- fragment
   [{:keys [parsed-q sources]} db? where]
-  (or (when-let [choice (subgraph sources db? where)]
-        (or (when (and db?
-                       *push-domains?*)
-              (planner/domain (sources '$) choice (output parsed-q 3)))
-            choice))
-      (overlapping-plan parsed-q sources db? where)
-      (cycle-plan parsed-q sources db? where)))
+  (when-let [choice (subgraph sources db? where)]
+    (or (when (and db?
+                   *push-domains?*)
+          (planner/domain (sources '$) choice (output parsed-q 3)))
+        choice)))
 
 (defn- candidate
   [{:keys [parsed-q sources plan] :as context} db? where]
@@ -312,32 +217,113 @@
           (let [budget (* 8 size)]
             (when (<= index/min-driver-rows budget)
               (when-let [choice (fragment context true where)]
-                (let [sizes (fn [side] (first (:input-rows side)))
-                      info  (:summary choice)]
-                  (when (and (<= (sizes info) budget)
-                             (or (nil? (:other info))
-                                 (<= (sizes (:other info)) budget)))
-                    choice))))))
+                (when (<= (first (:input-rows (:summary choice))) budget)
+                  choice)))))
         (fragment context false where)))))
 
-(defn plan
-  "Choose a triangle, a filtered subgraph, an overlap or a longer cycle."
-  [{:keys [parsed-q sources late-clauses plan rels rules access-plans
-           aggregate-enrichment post-top-k-enrichment] :as context}]
+(defn- generic-inputs
+  [{:keys [sources]} db? labels pattern]
+  (let [large? #(<= index/min-driver-rows (apply min (vals %)))]
+    (if db?
+      (when (not= :postings index/*access*)
+        (index/reference-plan
+          (sources '$) labels
+          (fn [props sizes]
+            (when (large? sizes)
+              (generic/indexed-choice pattern props sizes)))))
+      (when-let [sizes (relation-sizes sources labels)]
+        (when (large? sizes)
+          (generic/choice pattern sizes))))))
+
+(defn- constrained-plan
+  [context db? {:keys [symbols incidence sizes pair?] :as choice} checks]
+  (let [database (get-in context [:sources '$])
+        live     (set symbols)]
+    (cond
+      (empty? checks) choice
+      pair? nil
+
+      (and (every? shape/scalar-comparison-predicate? checks)
+           (every? #(seq (shape/collect-vars %)) checks)
+           (every? live (shape/collect-vars checks)))
+      (assoc-in choice [:summary :path-filters] checks)
+
+      (and db?
+           *push-domains?*
+           (= live (set (keys incidence))))
+      (when-let [[v attr] (planner/selector database checks live)]
+        (when (planner/domain-fits? database attr (apply min (vals sizes)))
+          (-> choice
+              (assoc :selector checks :seed v)
+              (update :summary assoc :domain-variable v
+                      :domain-clauses checks)))))))
+
+(defn- generic-plan
+  [{:keys [parsed-q] :as context} db? where]
+  (when (and (not= :off generic/*strategy*)
+             (every? vector? where))
+    (when-let [{:keys [symbols operator]} (output parsed-q nil)]
+      ;; A leaf can only participate as an independent vertex selector.
+      ;; Keep its clause intact for the same checks as constant selectors.
+      (let [links  (mapv (if db? db-edge relation-edge) where)
+            degree (frequencies (mapcat #(take 2 %) links))
+            core?  (fn [[a b]]
+                     (and (shape/binding-var? a)
+                          (shape/binding-var? b)
+                          (< 1 (degree a))
+                          (< 1 (degree b))))
+            edges  (filterv core? links)
+            kind   (if (= :triangle-join operator)
+                     :generic-join :generic-count)]
+        (when (or (<= 4 (count edges))
+                  (= :force generic/*strategy*))
+          (when-let [pattern (generic/pattern symbols edges)]
+            (let [labels (distinct (map peek edges))
+                  checks (keep-indexed #(when-not (core? %2) (nth where %1))
+                                       links)]
+              (when-let [choice (generic-inputs context db? labels pattern)]
+                (constrained-plan context db?
+                                  (assoc-in choice [:summary :operator] kind)
+                                  (vec checks))))))))))
+
+(defn- eligible?
+  [{:keys [rels rules access-plans aggregate-enrichment post-top-k-enrichment]}]
+  (and *enabled?*
+       (empty? rels)
+       (empty? rules)
+       (empty? access-plans)
+       (not aggregate-enrichment)
+       (not post-top-k-enrichment)))
+
+(defn indexed-plan
+  "Check reference graphs before enumerating binary join orders."
+  [{:keys [parsed-q sources plan] :as context}]
   (let [where (:qorig-where parsed-q)]
-    (when (and *enabled?*
-               (<= 3 (count where) 6)
-               (empty? rels)
-               (empty? rules)
-               (empty? access-plans)
-               (not aggregate-enrichment)
-               (not post-top-k-enrichment))
+    (when (and (or (<= 4 (count where))
+                   (= :force generic/*strategy*))
+               (= 1 (count sources))
+               (= 1 (count (:qin parsed-q)))
+               (or (empty? plan)
+                   (:datalevin.query-optimizer/selective-preplanned? context))
+               (eligible? context))
+      (when-let [choice (generic-plan context true where)]
+        (assoc choice :early? true)))))
+
+(defn plan
+  "Try generic intersection or a triangle with a residual join tree."
+  [{:keys [parsed-q sources late-clauses plan] :as context}]
+  (let [where (:qorig-where parsed-q)]
+    (when (and (<= 3 (count where))
+               (eligible? context))
       (cond
         (and (empty? plan)
              (= (count where) (count late-clauses)))
-        (candidate context false late-clauses)
+        (or (generic-plan context false late-clauses)
+            (when (<= (count where) 6)
+              (candidate context false late-clauses)))
 
-        (and (= 1 (count sources))
+        (and (<= (count where) 6)
+             (= 1 (count sources))
              (= 1 (count (:qin parsed-q)))
              (or (> (count where) 3)
                  (empty? late-clauses)))
@@ -380,36 +366,6 @@
                 (recur (next xs) (inc n) (if new? (inc edges) edges)))))))
       edges)))
 
-(defn- visit-from
-  ^long [^LongObjectHashMap forward ^LongHashSet outgoing candidates emit]
-  (let [bs (.longIterator outgoing)]
-    (loop [i 0
-           n 0]
-      (if (.hasNext bs)
-        (let [b  (.next bs)
-              cs (.get forward b)]
-          (when (== 255 (bit-and i 255)) (parallel/check!))
-          (recur (inc i) (if cs (+ n (cycle/overlap cs candidates b emit)) n)))
-        n))))
-
-(defn- visit-triangles
-  "For each (a,b), count c in out(b) intersected with out(a) or in(a).
-  Each assignment counts once, including assignments with repeated IDs."
-  [^LongObjectHashMap driver ^LongObjectHashMap forward
-   ^LongObjectHashMap closing ^LongHashSet domain emit]
-  (let [nodes (.longIterator (.keySet driver))]
-    (loop [n 0]
-      (if (.hasNext nodes)
-        (let [a (.next nodes)]
-          (parallel/check!)
-          (if-let [candidates (when (or (nil? domain) (.contains domain a))
-                                (.get closing a))]
-            (let [accept (when emit (fn [b c] (emit a b c)))]
-              (recur (+ n (visit-from forward (.get driver a)
-                                      candidates accept))))
-            (recur n)))
-        n))))
-
 (defn- collector
   [^IPersistentCollection rows [i j k]]
   (fn [a b c]
@@ -443,8 +399,19 @@
   (let [[ab bc ac] (or attrs relations)
         steps      [[ab false] [bc false] [ac cycle?]]]
     (when-let [[edges graphs] (build-graphs context plan steps)]
-      (let [[driver forward closing] (mapv graphs steps)]
-        [edges (visit-triangles driver forward closing domain emit)]))))
+      (let [[driver forward closing] (mapv graphs steps)
+            levels [[(GenericJoin$Probe. -1 driver)
+                     (GenericJoin$Probe. -1 closing)]
+                    [(GenericJoin$Probe. 0 driver)]
+                    [(GenericJoin$Probe. 1 forward)
+                     (GenericJoin$Probe. 0 closing)]]
+            sink   (when emit
+                     (reify Consumer
+                       (accept [_ row]
+                         (let [^longs xs row]
+                           (emit (aget xs 0) (aget xs 1) (aget xs 2))))))]
+        [edges (GenericJoin/execute levels 3 sink domain -1 nil
+                                    parallel/check!)]))))
 
 (defn- finish
   "Publish the complete tuple set or the count of distinct assignments."
@@ -462,62 +429,37 @@
                        (resolve/-call-fn context rel f args))]
     (apply every-pred (map compile-pred checks))))
 
-(defn- path-test [context symbols columns checks]
+(defn- path-test [context order checks]
   (when (seq checks)
-    (let [rel     (r/relation! (zipmap symbols columns) [])
-          accept? (comparisons context rel checks)
-          row     (object-array 3)]
-      (fn [a b c]
-        (aset row 0 a)
-        (aset row 1 b)
-        (aset row 2 c)
-        (accept? row)))))
+    (let [cols   (zipmap order (range))
+          depth  (apply max (map cols (shape/collect-vars checks)))
+          accept (comparisons context (r/relation! cols []) checks)
+          row    (object-array (inc depth))]
+      [depth (reify Predicate
+               (test [_ values]
+                 (dotimes [i (alength row)]
+                   (aset row i (aget ^longs values i)))
+                 (boolean (accept row))))])))
 
-(defn- invert-graph
-  "Build the reverse direction from a completed graph on the same snapshot."
-  [^LongObjectHashMap graph]
-  (let [out (LongObjectHashMap.)
-        it  (.longIterator (.keySet graph))]
-    (while (.hasNext it)
-      (parallel/check!)
-      (let [a  (.next it)
-            bs (.longIterator ^LongHashSet (.get graph a))]
-        (loop [i 0]
-          (when (.hasNext bs)
-            (when (== 1023 (bit-and i 1023)) (parallel/check!))
-            (add-edge! out (.next bs) a)
-            (recur (inc i))))))
-    out))
-
-(defn- cycle-collector [^IPersistentCollection rows [i j k l m :as cols]]
-  (case (count cols)
-    2 (if (= i 0)
-        (fn [a _ c] (.cons rows [a c]))
-        (fn [a _ c] (.cons rows [c a])))
-    3 (collector rows cols)
-    4 (fn [a b c d]
-        (let [v [a b c d]]
-          (.cons rows [(v i) (v j) (v k) (v l)])))
-    5 (fn [a b c d e]
-        (let [v [a b c d e]]
-          (.cons rows [(v i) (v j) (v k) (v l) (v m)])))))
-
-(defn- execute-cycle
-  [context {:keys [paths symbols domain] :as plan}]
-  (when-let [[edges indexes] (build-graphs context plan paths)]
-    (let [[graphs columns summary]
-          (planner/orient-cycle plan indexes invert-graph)
-          checks  (:path-filters summary)
-          accept? (path-test context symbols columns checks)
-          rows    (when (= :cycle-join (:operator summary))
-                    (sp/new-spillable-set))
-          emit    (when rows (cycle-collector rows columns))
-          total   (if-let [projection (:projection summary)]
-                    (cycle/project graphs projection emit)
-                    (cycle/execute graphs domain accept? emit))
-          n       (if rows (count rows) total)
-          report  (assoc summary :edge-count edges :assignments n)]
-      (finish context report symbols rows n))))
+(defn- execute-generic
+  [context {:keys [directions symbols summary domain pair?] :as choice}]
+  (when-let [[edges indexes] (build-graphs context choice directions)]
+    (let [{:keys [levels columns order paths]}
+          (generic/prepare choice indexes)
+          rows  (when (= :generic-join (:operator summary))
+                  (sp/new-spillable-set))
+          [depth pred] (path-test context order (:path-filters summary))
+          n     (if paths
+                  (GenericJoin/joinPaths (first paths) (second paths)
+                                         (boolean pair?) rows parallel/check!)
+                  (GenericJoin/execute
+                    levels (count symbols)
+                    (when rows (GenericJoin/project columns rows))
+                    domain (or depth -1) pred parallel/check!))
+          info  (cond-> (assoc summary :edge-count edges :variable-order order
+                               :assignments n)
+                  paths (assoc :path-lengths (mapv count paths)))]
+      (finish context info symbols rows n))))
 
 (defn- subgraph-collector
   "Compile comparisons with the ordinary resolver. Only matching triples
@@ -578,66 +520,18 @@
           (.add ids (long (aget ^objects (.get xs i) col))))))
     ids))
 
-(defn- joined-rows
-  "The hash join appends the single right-only column to the left tuple.
-  Project directly into the spillable result without storing the expansion."
-  [a b projection]
-  (let [attrs (:attrs a)
-        ids   (int-array (map #(get attrs % 3) projection))
-        rows  (sp/new-spillable-set)
-        sink  (reify Collection
-                 (add [_ tuple]
-                   (when (zero? (bit-and (count rows) 4095)) (parallel/check!))
-                   (let [^objects t tuple]
-                     (.cons ^IPersistentCollection rows
-                            [(aget t (aget ids 0)) (aget t (aget ids 1))
-                             (aget t (aget ids 2)) (aget t (aget ids 3))]))
-                   true))]
-    (join/hash-join-into a b sink)
-    rows))
-
-(defn- joined-triangles
-  "Each side has unique triples, so a matching pair identifies one distinct
-  assignment of the four variables. Count joined rows without expanding them."
-  [context {:keys [summary other symbols columns projection]} left right]
-  (let [a      (r/relation! (zipmap symbols columns) left)
-        b      (r/relation! (zipmap (:symbols other) (:columns other)) right)
-        report (assoc summary :side-rows [(count left) (count right)])
-        rows   (when (= :triangle-join (:operator summary))
-                 (joined-rows a b projection))
-        n      (if rows
-                 (count rows)
-                 (join/hash-join-row-count a b parallel/check!))]
-    (finish context (assoc report :assignments n) projection rows n)))
-
-(defn- triangle-rows [context {:keys [symbols columns shared-checks]} visit]
-  (let [rows (sp/new-spillable-vector)
-        rel  (r/relation! (zipmap symbols columns) rows)]
-    (when (visit (subgraph-collector context rel shared-checks))
-      rows)))
-
-(defn- execute-at [context {:keys [residual other selector reuse?] :as plan}]
+(defn- execute-at [context {:keys [residual selector] :as plan}]
   (let [choice (if selector
                  (let [ids (vertex-domain context plan)]
                    (-> plan
                        (assoc :domain ids)
                        (assoc-in [:summary :domain-size]
                                  (.size ^LongHashSet ids))))
-                 plan)
-        visit  (when-not (:paths choice) (visitor context choice))]
+                 plan)]
     (cond
-      (:paths choice) (execute-cycle context choice)
-
-      other
-      (when-let [left (triangle-rows context choice visit)]
-        (when-let [right (if reuse?
-                           left
-                           (triangle-rows context other
-                                          (visitor context other)))]
-          (joined-triangles context choice left right)))
-
-      residual (execute-subgraph context choice visit)
-      :else    (execute-terminal context choice visit))))
+      (:incidence choice) (execute-generic context choice)
+      residual (execute-subgraph context choice (visitor context choice))
+      :else (execute-terminal context choice (visitor context choice)))))
 
 (defn execute [context {:keys [lmdb] :as choice}]
   (parallel/check!)

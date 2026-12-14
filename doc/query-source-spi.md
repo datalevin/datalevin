@@ -1026,8 +1026,11 @@ so a failed one cannot cancel the next, but they share one
 `:external-requests` limit: each new runtime starts with the requests that
 earlier ones sent.
 
-Only joins with another compute context are split; joins within one context
-delegate whole, and native joins delegate grouped fragments. The `$S` patterns
+Joins with another compute context, and joins with native data, are split;
+joins within one context delegate whole. A fragment plan may already group
+a native join's source part, so when the rest joins only native data the
+split runs up front only if the query has `:having`, which fragment plans
+decline; otherwise it is the memory fallback alone. The `$S` patterns
 on `?t`, and the scalar predicates over their variables and scalar inputs, run
 as a child query grouped by K: the variables of that part that the rest of the
 query or the result uses. The child query shares the invocation's control and
@@ -1368,7 +1371,17 @@ disables spilling; a positive quota does not itself provide a spill operator.
 Unsupported retention/spill shapes fail instead of exceeding memory limits.
 
 Limits cover the whole invocation, including provider work, native joins,
-residuals, and final results. Nested work shares the ledger and deadline; it
+residuals, and final results. Each charge lasts as long as what it pays for:
+rows staged for a later step, such as a delegated fragment's rows before
+they are shaped, or union branches before they are merged, release their
+charges once the next step holds its own charged copy, or as its result
+charges those same rows. A plain union of delegated branches keeps their
+rows, charged as results, as its own. A result processor's workspace is
+released after it runs. Rows bound into a lookup
+borrow the immutable values (numbers, strings, keywords, time values and
+custom values) of an earlier step's owned rows without charging them again,
+and a native lookup's keys are charged only while its scan runs. Nested
+work shares the ledger and deadline; it
 cannot reset spent requests or extend its parent. `:external-requests` is
 cumulative and is not refunded. Other ledger categories count live usage.
 Batch/binding caps are checked on each batch, separately from the ledger.
@@ -1507,7 +1520,10 @@ adapters retain the ordinary EAV path. A source opts in by implementing
 
 By default, core considers this path for a flat conjunction whose sources all
 belong to one physical session group, with no rules, scoped branches, or host
-functions. A `:having` predicate can run in core when all its arguments are
+functions. A query over a single entity, without aggregates, runs as fact
+access; when its projection drops the entity and fact access runs out of
+memory, it reruns here, so that the source's DISTINCT returns the repeated
+rows once. A `:having` predicate can run in core when all its arguments are
 constants or projected aggregates and its operator is a supported scalar call.
 The opt-in scalar Boolean extension described below
 also admits completely represented filter branches. Inputs must consist entirely of captured scalar values in a

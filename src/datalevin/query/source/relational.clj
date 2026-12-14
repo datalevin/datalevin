@@ -373,8 +373,11 @@
                                (rest patterns))
                          ;; A projection without the entity can repeat
                          ;; rows: the provider's DISTINCT returns fewer.
+                         ;; The driver asks for it after fact access ran
+                         ;; out of memory.
                          (let [[kind entity] (first terms)]
-                           (and (= :var kind)
+                           (and (:distinct? input)
+                                (= :var kind)
                                 (not-any? #{entity}
                                           (concat
                                             (map :variable elements)
@@ -471,14 +474,33 @@
           (relational-request entries compiled prepared parsed root input
                               elements))))))
 
+(defn- named-entries
+  "Drop native entries the query never names, such as a database passed in
+  but unused, so that they do not keep an external query from delegating."
+  [{:keys [entries compiled] :as compilation}]
+  (let [patterns (mapcat :patterns (:regions compiled))
+        where    (get-in compiled [:parsed :qorig-where])
+        named    (into (set (map :source-symbol patterns))
+                       (filter symbol?)
+                       (flatten (seq where)))]
+    (if (or (not-any? :native entries)
+            (some (comp nil? :source-symbol) patterns))
+      compilation
+      (assoc compilation :entries
+             (filterv #(or (not (:native %)) (named (:symbol %))) entries)))))
+
 (defn plan!
   "Try a pure, owned relational plan before ordinary acquisition. Declining
   incurs no reads and leaves the existing fact-access compiler untouched."
   [runtime compilation input]
-  (let [provider (get-in compilation [:entries 0 :source])]
+  (let [compilation (named-entries compilation)
+        provider    (get-in compilation [:entries 0 :source])]
     (when (or (inl/implements-protocol? source/IRelationalQuerySource provider)
               (inl/implements-protocol? source/IRelationalWindowSource provider))
-      (when-let [request (request compilation input)]
+      (when-let [request (request compilation
+                                  (cond-> input
+                                    (:delegate-distinct? runtime)
+                                    (assoc :distinct? true)))]
         (let [request-token
               (rt/charge-copy! runtime (dissoc request :control))
               _        (retain! runtime request-token)
@@ -583,24 +605,36 @@
 
 (defn- shape-result!
   "Process collected rows and charge and detach each public result. Staging
-  reservations belong to the caller that collected the rows. Internal rows
-  are retained but charge no result quota; with hold!, their reservations go
-  to it rather than to the invocation."
+  reservations belong to the caller that collected the rows; shaped!, when
+  given, receives the count of rows whose charges were just reserved, so
+  the caller can release their staging. Internal rows are retained but
+  charge no result quota; with hold!, their reservations go to it rather
+  than to the invocation."
   ([runtime query vars collected internal?]
-   (shape-result! runtime query vars collected internal? nil))
-  ([runtime query vars collected internal? hold!]
+   (shape-result! runtime query vars collected internal? nil nil))
+  ([runtime query vars collected internal? hold! shaped!]
    (let [check!  #(control/check-active! (:control runtime))
          raw     ((execute/result-processor query {:check! check!})
                    query {:result-set                 collected
                           :terminal-collected-symbols vars})
-         ;; Rows are charged in chunks. A result row whose owned copy is
-         ;; the row itself is retained once.
+         keep!   (or hold! #(retain! runtime %))
+         pending (volatile! 0)
+         ;; Rows are charged in chunks. An internal row retains only its
+         ;; owned copy; a result row whose copy is the row itself is
+         ;; retained once.
          charge! (rt/chunked-charger
-                   (cond-> runtime internal? (assoc :intermediate? true))
-                   (or hold! #(retain! runtime %)))
+                   runtime
+                   (fn [token]
+                     (keep! token)
+                     (when shaped! (shaped! @pending))
+                     (vreset! pending 0)))
          own!    (fn [row]
                    (check!)
-                   (charge! row true))
+                   (vswap! pending inc)
+                   (if internal?
+                     (do (charge! row)
+                         (value/owned-copy row check!))
+                     (charge! row true)))
          find    (:qfind query)]
      (check!)
      (let [result
@@ -620,14 +654,18 @@
   "Shape already collected relational rows. Aggregated rows use synthetic find
   variables; non-aggregate fragments retain the original find/with projection.
   Internal rows, which feed another result, charge no result quota; hold!
-  receives their reservations. The result processor's workspace is held
-  only while it runs: per row, a projected row and its set entry, or the
-  state of an aggregated group."
+  receives their reservations, and shaped! the counts of rows charged, as
+  in shape-result!. The result processor's workspace is held only while it
+  runs: per row, a projected row and its set entry, or the state of an
+  aggregated group."
   ([runtime parsed columns collected aggregated?]
    (finish! runtime parsed columns collected aggregated? false))
   ([runtime parsed columns collected aggregated? internal?]
    (finish! runtime parsed columns collected aggregated? internal? nil))
   ([runtime parsed columns collected aggregated? internal? hold!]
+   (finish! runtime parsed columns collected aggregated? internal? hold!
+            nil))
+  ([runtime parsed columns collected aggregated? internal? hold! shaped!]
    (let [width   (max (count columns)
                       (count (parser/find-vars (:qfind parsed))))
          scratch (control/reserve!
@@ -646,7 +684,8 @@
                        (into (vec (parser/find-vars (:qfind parsed)))
                              (map :symbol)
                              (:qwith parsed)))]
-         (shape-result! runtime query vars collected internal? hold!))
+         (shape-result! runtime query vars collected internal? hold!
+                        shaped!))
        (finally (control/release! scratch))))))
 
 (defn- consume!

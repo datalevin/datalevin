@@ -384,8 +384,8 @@
         plan   (d/explain {:run? true} query edges)
         countq (into '[:find (count ?c) . :with ?d ?a ?b :in $r]
                      (drop 7 query))]
-    (is (true? (get-in plan [:plan :reuse?])))
-    (is (= [7 7] (get-in plan [:plan :side-rows])))
+    (is (= :generic-join (get-in plan [:plan :operator])))
+    (is (= (count edges) (get-in plan [:plan :input-rows])))
     (is (= 9 (get-in plan [:plan :assignments])))
     (is (= (ordinary query edges) (:result plan)))
     (is (= 9 (ordinary countq edges) (d/q countq edges)))
@@ -396,7 +396,7 @@
       (is (= (ordinary window edges) (d/q window edges))))
     (let [short (into '[:find ?a ?b ?c :in $r] (drop 7 query))
           plan  (d/explain {:run? true} short edges)]
-      (is (nil? (get-in plan [:plan :shared-edge])))
+      (is (= 3 (get-in plan [:plan :projected])))
       (is (= (ordinary short edges) (:result plan))))))
 
 (deftest overlapping-distinct-relations
@@ -405,11 +405,11 @@
         r    (pad [[1 2] [2 3] [1 3]])
         s    (pad [[1 4] [2 4] [2 4]])
         plan (d/explain {:run? true} form r s)]
-    (is (false? (get-in plan [:plan :reuse?])))
+    (is (= (+ (count r) (count s)) (get-in plan [:plan :input-rows])))
     (is (= #{[3 1 4 2]} (:result plan)
            (binding [triangle/*enabled?* false] (d/q form r s))))
     (let [plan (d/explain {:run? true} form r (conj s [:x :y]))]
-      (is (nil? (get-in plan [:plan :shared-edge])))
+      (is (nil? (get-in plan [:plan :assignments])))
       (is (= #{[3 1 4 2]} (:result plan))))))
 
 (deftest overlapping-indexed-triangles
@@ -426,8 +426,8 @@
                     '[:find (count ?d) . :with ?a ?b ?c :where]]]
         (let [form (into head (assoc edges 4 end))
               plan (d/explain {:run? true} form @conn)]
-          (is (= (= '?d (first end)) (get-in plan [:plan :reuse?])))
-          (check-access @conn form :hash))))))
+          (is (= :ave (get-in plan [:plan :index])))
+          (is (= (ordinary form @conn) (:result plan))))))))
 
 (deftest restricted-vertex-domains
   (with-open [conn (d/create-conn nil {:edge many-ref
@@ -474,13 +474,13 @@
   (let [rows (pad [[1 2] [2 3] [3 1] [2 4] [4 1] [5 5]])
         form (conj overlapping-cycles '[(< ?a ?b)])
         plan (d/explain {:run? true} form rows)]
-    (is (true? (get-in plan [:plan :reuse?])))
-    (is (= [4 4] (get-in plan [:plan :side-rows])))
+    (is (= :generic-join (get-in plan [:plan :operator])))
+    (is (= '[[(< ?a ?b)]] (get-in plan [:plan :path-filters])))
     (is (= 6 (get-in plan [:plan :assignments])))
     (is (= (ordinary form rows) (:result plan)))
     (let [outside (conj overlapping-cycles '[(< ?c ?d)])
           p       (d/explain {:run? true} outside rows)]
-      (is (nil? (get-in p [:plan :shared-edge])))
+      (is (= :generic-join (get-in p [:plan :operator])))
       (is (= (ordinary outside rows) (:result p)))))
   (with-open [conn (d/create-conn nil {:link many-ref
                                        :kind {:db/valueType :db.type/long}})]
@@ -501,7 +501,7 @@
       (let [mixed (into '[:find ?d ?a ?c ?b :where]
                         (conj (assoc edges 4 '[?a :link ?d]) '[(<= ?a ?b)]))
             p     (d/explain {:run? true} mixed db)]
-        (is (false? (get-in p [:plan :reuse?])))
+        (is (= :generic-join (get-in p [:plan :operator])))
         (is (= (ordinary mixed db) (:result p)))))))
 
 (def ^:private ring
@@ -513,23 +513,28 @@
         form  (into '[:find (count ?a) . :with ?d ?b ?c :in $r]
                     (drop 7 ring))
         plan  (d/explain {:run? true} ring edges)]
-    (is (= :cycle-join (get-in plan [:plan :operator])))
+    (is (= :generic-join (get-in plan [:plan :operator])))
     (is (= 6 (get-in plan [:plan :assignments])))
     (is (= (ordinary ring edges) (:result plan)))
-    (is (= :cycle-count (get-in (d/explain {} form edges) [:plan :operator])))
+    (is (= :generic-count (get-in (d/explain {} form edges) [:plan :operator])))
     (is (= 6 (ordinary form edges) (d/q form edges)))
     (is (nil? (d/q form (pad []))))
     (is (empty? (d/q ring (pad []))))
     (let [window (into ring '[:order-by [0 :asc 1 :asc 2 :asc 3 :asc]
                               :offset 1 :limit 3])]
       (is (= (ordinary window edges) (d/q window edges))))
+    (let [query (conj ring '[(< ?a ?b)] '[(< ?c ?d)])
+          p     (d/explain {:run? true} query edges)]
+      (is (= :generic-join (get-in p [:plan :operator])))
+      (is (= (ordinary query edges) (:result p))))
     (doseq [[q input] [[ring (subvec edges 0 7)]
                        [ring (conj edges [:a :a])]
-                       [(into '[:find ?b ?c :in $r] (drop 7 ring)) edges]
-                       [(conj ring '[(< ?a ?b)] '[(< ?c ?d)]) edges]
+                       [(into '[:find ?b ?c :in $r]
+                              (conj (vec (drop 7 ring)) '[(< ?a ?c)]))
+                        edges]
                        [(conj ring '[(< ?a ?b)]) (subvec edges 0 7)]]]
       (let [p (d/explain {:run? true} q input)]
-        (is (not= :cycle-join (get-in p [:plan :operator])))
+        (is (not= :generic-join (get-in p [:plan :operator])))
         (is (= (ordinary q input) (:result p)))))))
 
 (deftest four-cycle-directions
@@ -544,7 +549,7 @@
                        pairs)
             form     (into '[:find ?b ?a ?d ?c :in $r :where] patterns)
             plan     (d/explain {:run? true} form rows)]
-        (is (= :cycle-join (get-in plan [:plan :operator])))
+        (is (= :generic-join (get-in plan [:plan :operator])))
         (is (= (ordinary form rows) (:result plan)))))))
 
 (deftest indexed-four-cycle
@@ -559,11 +564,11 @@
           form  (into '[:find ?c ?d ?b ?a :where] edges)
           total (into '[:find (count ?d) . :with ?a ?b ?c :where] edges)
           p     (d/explain {:run? true} form @conn)]
-      (is (= :cycle-join (get-in p [:plan :operator])))
+      (is (= :generic-join (get-in p [:plan :operator])))
       (is (= (ordinary form @conn) (:result p)))
       (is (= (count (:result p)) (ordinary total @conn) (d/q total @conn)))
       (d/with-transaction [tx conn]
-        (is (not= :cycle-count (get-in (d/explain {} total @tx)
+        (is (not= :generic-count (get-in (d/explain {} total @tx)
                                        [:plan :operator])))
         (d/abort-transact tx)))))
 
@@ -575,7 +580,7 @@
         dc    (pad [[4 7] [5 7] [4 8]])
         ad    (pad [[1 4] [1 5]])
         plan  (d/explain {:run? true} query ab bc dc ad)]
-    (is (= :cycle-join (get-in plan [:plan :operator])))
+    (is (= :generic-join (get-in plan [:plan :operator])))
     (is (= #{[4 2 1 7] [4 3 1 7] [5 2 1 7] [5 3 1 7] [4 3 1 8]}
            (:result plan)
            (binding [triangle/*enabled?* false]
@@ -583,7 +588,8 @@
     (is (empty? (d/q query ab bc (pad []) ad)))
     (let [reordered (assoc query 1 '?b 2 '?c 3 '?d 4 '?a)
           choice    (:plan (d/explain {} reordered ab bc dc ad))]
-      (is (= (count ad) (first (:input-rows choice)))))))
+      (is (= (+ (count ab) (count bc) (count dc) (count ad))
+             (:input-rows choice))))))
 
 (deftest four-cycle-high-fanout
   (let [n     2048
@@ -591,7 +597,7 @@
         query '[:find (count ?a) . :with ?b ?c ?d :in $r :where
                 [$r ?a ?b] [$r ?b ?c] [$r ?a ?d] [$r ?d ?c]]
         plan  (d/explain {:run? true} query edges)]
-    (is (= :cycle-count (get-in plan [:plan :operator])))
+    (is (= :generic-count (get-in plan [:plan :operator])))
     (is (= (* n n) (:result plan)))))
 
 (deftest alternating-four-cycle-skew
@@ -600,11 +606,12 @@
         total (into '[:find (count ?a) . :with ?b ?c ?d :in $r]
                     (drop 7 query))
         rows  (pad [[1 9] [2 9] [3 9] [1 9] [2 8]])]
-    (doseq [[edges rotate?] [[rows true] [(mapv (comp vec rseq) rows) false]]]
+    (doseq [[edges starts] [[rows '#{?b ?d}]
+                            [(mapv (comp vec rseq) rows) '#{?a ?c}]]]
       (let [plan (d/explain {:run? true} query edges)
             nums (d/explain {:run? true} total edges)]
-        (is (= rotate? (get-in plan [:plan :rotated?])))
-        (is (= [262 266] (sort (get-in nums [:plan :path-counts]))))
+        (is (starts (first (get-in nums [:plan :variable-order]))))
+        (is (= [2 2] (get-in nums [:plan :path-lengths])))
         (is (= (ordinary query edges) (:result plan)))
         (is (= (count (:result plan)) (ordinary total edges)
                (:result nums)))))
@@ -612,10 +619,10 @@
           opposite (conj total '[(< ?a ?c)])
           rotated  (d/explain {:run? true} edge rows)
           fixed    (d/explain {:run? true} opposite rows)]
-      (is (true? (get-in rotated [:plan :rotated?])))
+      (is (= :generic-join (get-in rotated [:plan :operator])))
       (is (= (ordinary edge rows) (:result rotated)))
-      (is (= :cycle-count (get-in fixed [:plan :operator])))
-      (is (nil? (get-in fixed [:plan :path-counts])))
+      (is (= :generic-count (get-in fixed [:plan :operator])))
+      (is (nil? (get-in fixed [:plan :path-lengths])))
       (is (= (ordinary opposite rows) (:result fixed))))))
 
 (deftest four-cycle-path-comparisons
@@ -659,7 +666,7 @@
       (doseq [form [(conj query '[?c :kind 7])
                     (conj query '[?c :age ?v] '[(< ?v ?d)])]]
         (let [p (d/explain {:run? true} form @conn)]
-          (is (nil? (get-in p [:plan :cycle-length])))
+          (is (nil? (get-in p [:plan :domain-variable])))
           (is (= (ordinary form @conn) (:result p))))))))
 
 (deftest two-relation-cycle-skew
@@ -671,7 +678,7 @@
         b     (pad (conj (mapv #(vector % 7) (range 100 210)) [110 8]))]
     (doseq [form [query total (conj query '[(< ?p ?t)])]]
       (let [p (d/explain {:run? true} form a b)]
-        (is (true? (get-in p [:plan :rotated?])))
+        (is (= 4 (get-in p [:plan :patterns])))
         (is (= (binding [triangle/*enabled?* false
                          q/*cache?*          false]
                  (d/q form a b))
@@ -690,7 +697,7 @@
     (is (= 10 (d/q check ab bc)))
     (doseq [form [query check]]
       (let [p (d/explain {:run? true} form ab bc)]
-        (is (= :cycle-count (get-in p [:plan :operator])))
+        (is (= :generic-count (get-in p [:plan :operator])))
         (is (= (binding [triangle/*enabled?* false
                          q/*cache?*          false]
                  (d/q form ab bc))
@@ -705,7 +712,7 @@
         total (into '[:find (count ?a) . :with ?c ?d ?e ?b :in $r]
                     (drop 8 pentagon))
         p     (d/explain {:run? true} pentagon rows)]
-    (is (= 5 (get-in p [:plan :cycle-length])))
+    (is (= 5 (get-in p [:plan :patterns])))
     (is (= 7 (get-in p [:plan :assignments])))
     (is (= (ordinary pentagon rows) (:result p)))
     (is (= 7 (ordinary total rows) (d/q total rows)))
@@ -714,12 +721,14 @@
     (doseq [form [(conj pentagon '[(< ?a ?d)])
                   (conj total '[(not= ?b ?d)])]]
       (let [plan (d/explain {:run? true} form rows)]
-        (is (= 5 (get-in plan [:plan :cycle-length])))
+        (is (= 5 (get-in plan [:plan :patterns])))
         (is (= (ordinary form rows) (:result plan)))))
-    (doseq [form [(into '[:find ?a ?b :in $r] (drop 8 pentagon))
-                  (conj pentagon '[$r ?a ?d])]]
+    (doseq [[form chosen?]
+            [[(into '[:find ?a ?b ?d :in $r] (drop 8 pentagon)) false]
+             [(conj pentagon '[$r ?a ?d]) true]]]
       (let [plan (d/explain {:run? true} form rows)]
-        (is (nil? (get-in plan [:plan :cycle-length])))
+        (is (= chosen?
+               (= :generic-join (get-in plan [:plan :operator]))))
         (is (= (ordinary form rows) (:result plan)))))))
 
 (deftest five-cycle-directions
@@ -734,7 +743,7 @@
                        pairs)
             form     (into '[:find ?c ?a ?e ?b ?d :in $r :where] patterns)
             plan     (d/explain {:run? true} form rows)]
-        (is (= 5 (get-in plan [:plan :cycle-length])))
+        (is (= 5 (get-in plan [:plan :patterns])))
         (is (= (ordinary form rows) (:result plan)))))))
 
 (deftest separate-five-cycle-relations
@@ -744,12 +753,96 @@
               (mapv object-array (pad [[6 4] [7 4] [8 9]]))
               (pad [[1 5]]) (pad [[5 6] [5 7] [5 8]])]
         p    (apply d/explain {:run? true} form args)]
-    (is (= 5 (get-in p [:plan :cycle-length])))
+    (is (= 5 (get-in p [:plan :patterns])))
     (is (= #{[1 2 4 5 6] [1 3 4 5 6] [1 2 4 5 7] [1 3 4 5 7]}
            (:result p)
            (binding [triangle/*enabled?* false
                      q/*cache?*          false]
              (apply d/q form args))))))
+
+(deftest projected-cycle-witnesses
+  (let [rng    (Random. 380)
+        edges  (into [[0 0] [-1 -1] [0 0] [1 2] [2 2]]
+                     (repeatedly 270
+                                 #(vector (.nextInt rng 90)
+                                          (.nextInt rng 90))))
+        square '[:where [$r ?a ?b] [$r ?c ?b] [$r ?c ?d] [$r ?a ?d]]
+        four   (drop 7 ring)
+        five   (drop 8 pentagon)]
+    (doseq [tail [four square five]
+            [head kind] [['[:find ?a] :vertex]
+                         ['[:find (count ?b) .] :vertex]
+                         ['[:find ?b ?a] :edge]
+                         ['[:find (count ?d) . :with ?c] :edge]
+                         ['[:find ?c ?a] :endpoints]
+                         ['[:find (count ?c) . :with ?a] :endpoints]
+                         ['[:find ?b ?c ?a] :path]
+                         ['[:find (count ?c) . :with ?b ?a] :path]
+                         ['[:find ?e ?c ?a ?d] :long-path]
+                         ['[:find (count ?d) . :with ?a ?c ?e] :long-path]]
+            :when (or (= five tail) (not= kind :long-path))]
+      (let [form (into (conj head :in '$r) tail)
+            p    (d/explain {:run? true} form edges)]
+        (is (= ({:vertex 1 :edge 2 :endpoints 2 :path 3 :long-path 4} kind)
+               (get-in p [:plan :projected])) (str form))
+        (is (= (ordinary form edges) (:result p)) (str form))))
+    (let [form (into '[:find (count ?a) . :in $r] five)]
+      (is (nil? (d/q form (pad [])))))))
+
+(deftest independent-five-cycle-splits
+  (let [ids   (range 256)
+        pairs (mapv (juxt identity identity) ids)
+        hub   (mapv #(vector % -1) ids)
+        back  (mapv #(vector -1 %) ids)
+        args  [hub back pairs pairs pairs]
+        tail  '[:in $ab $bc $ad $de $ec :where
+                [$ab ?a ?b] [$bc ?b ?c] [$ad ?a ?d]
+                [$de ?d ?e] [$ec ?e ?c]]
+        full  (into '[:find ?a ?b ?c ?d ?e] tail)
+        total (into '[:find (count ?a) . :with ?b ?c ?d ?e] tail)]
+    (doseq [form [full total (conj full '[(< ?b ?a)])
+                  (into '[:find ?a ?b] tail)]]
+      (let [p (apply d/explain {:run? true} form args)]
+        (is (= 5 (get-in p [:plan :patterns])))
+        (is (= 256 (get-in p [:plan :assignments])))
+        (is (= (binding [triangle/*enabled?* false
+                         q/*cache?*          false]
+                 (apply d/q form args))
+               (:result p)))))
+    (doseq [head ['[:find ?a] '[:find ?c ?a] '[:find ?b ?a ?c]
+                  '[:find (count ?c) . :with ?d ?e ?a]]]
+      (let [form (into head tail)
+            p    (apply d/explain {:run? true} form args)]
+        (is (= 256 (get-in p [:plan :assignments])))
+        (is (= (binding [triangle/*enabled?* false
+                         q/*cache?*          false]
+                 (apply d/q form args))
+               (:result p)))))
+    (let [p (apply d/explain {:run? true} total (repeat 5 pairs))]
+      (is (= [2 3] (get-in p [:plan :path-lengths])))
+      (is (= 256 (:result p))))))
+
+(deftest collapsed-five-cycle-paths
+  ;; Each of 256 left paths matches all 256 right paths. Duplicate
+  ;; closing edges do not introduce new bindings.
+  (let [ids  (range 256)
+        args [(mapv #(vector 0 %) ids) (mapv #(vector % 1) ids)
+              (mapv #(vector 0 %) ids) (mapv #(vector % 2) ids)
+              (vec (repeat 256 [2 1]))]
+        tail '[:in $ab $bc $ad $de $ec :where
+               [$ab ?a ?b] [$bc ?b ?c] [$ad ?a ?d]
+               [$de ?d ?e] [$ec ?e ?c]]]
+    (doseq [[head expected]
+            [['[:find (count ?a) .] 1]
+             ['[:find (count ?a) . :with ?b] 256]
+             ['[:find (count ?a) . :with ?c] 1]
+             ['[:find (count ?a) . :with ?c ?b] 256]
+             ['[:find (count ?a) . :with ?e ?d ?c] 256]
+             ['[:find (count ?a) . :with ?b ?c ?d ?e] 65536]
+             ['[:find ?e ?c ?a ?d] (set (map #(vector 2 1 0 %) ids))]]]
+      (let [p (apply d/explain {:run? true} (into head tail) args)]
+        (is (= 5 (get-in p [:plan :patterns])))
+        (is (= expected (:result p)))))))
 
 (deftest indexed-five-cycle
   (with-open [conn (d/create-conn nil {:link many-ref
@@ -759,13 +852,20 @@
                          {:db/id i :link [i (inc (mod i 300))]
                           :kind (mod i 2)})
                        (range 1 301)))
-    (let [form '[:find (count ?a) . :with ?b ?c ?d ?e :where
-                 [?c :link ?d] [?e :link ?a] [?a :link ?b]
-                 [?d :link ?e] [?b :link ?c] [?d :kind 0]]
-          p    (d/explain {:run? true} form @conn)]
-      (is (= 5 (get-in p [:plan :cycle-length])))
+    (let [edges '[[?c :link ?d] [?e :link ?a] [?a :link ?b]
+                  [?d :link ?e] [?b :link ?c]]
+          form  (into '[:find (count ?a) . :with ?b ?c ?d ?e :where]
+                      (conj edges '[?d :kind 0]))
+          p     (d/explain {:run? true} form @conn)]
+      (is (= 5 (get-in p [:plan :patterns])))
       (is (= 150 (get-in p [:plan :domain-size])))
-      (is (= 150 (ordinary form @conn) (:result p))))))
+      (is (= 150 (ordinary form @conn) (:result p)))
+      (doseq [head ['[:find ?a] '[:find ?b ?a] '[:find ?a ?c]
+                    '[:find ?a ?b ?c] '[:find ?a ?e ?d ?c]]]
+        (let [q (into (conj head :where) edges)
+              p (d/explain {:run? true} q @conn)]
+          (is (= 5 (get-in p [:plan :patterns])))
+          (is (= (ordinary q @conn) (:result p))))))))
 
 (deftest independent-four-cycle-splits
   (let [rows  (fn [start hub]
@@ -774,24 +874,25 @@
         query '[:find ?a ?b ?c ?d :in $ab $cb $ad $cd :where
                 [$ab ?a ?b] [$cb ?c ?b] [$ad ?a ?d] [$cd ?c ?d]]
         total (into '[:find (count ?c) . :with ?d ?b ?a] (drop 5 query))]
-    (doseq [form [query total (conj query '[(< ?a ?b)])]]
+    (doseq [[form n] [[query 16640] [total 16640]
+                      [(conj query '[(< ?a ?b)]) 1024]]]
       (let [p (apply d/explain {:run? true} form args)]
-        (is (true? (get-in p [:plan :rotated?])))
-        (is (= [33280 768] (get-in p [:plan :split-costs])))
+        (is (= 4 (get-in p [:plan :patterns])))
+        (is (= n (get-in p [:plan :assignments])))
         (is (= (binding [triangle/*enabled?* false
                          q/*cache?*          false]
                  (apply d/q form args))
                (:result p)))))
     (let [fixed (conj query '[(< ?a ?c)])
           p     (apply d/explain {:run? true} fixed args)]
-      (is (nil? (get-in p [:plan :split-costs])))
+      (is (seq (get-in p [:plan :path-filters])))
       (is (= 16384 (count (:result p)))))
     (let [disjoint (assoc args 2 (rows 501 9))
           from-a   (apply d/explain {:run? true} query disjoint)
           from-c   (apply d/explain {:run? true} total disjoint)]
       (is (= 256 (count (:result from-a)) (:result from-c)))
-      (is (nil? (get-in from-a [:plan :split-costs])))
-      (is (= [33280 640] (get-in from-c [:plan :split-costs]))))))
+      (is (= 4 (get-in from-a [:plan :patterns])))
+      (is (= [2 2] (get-in from-c [:plan :path-lengths]))))))
 
 (deftest projected-four-cycle
   (let [rng   (Random. 317)
@@ -809,7 +910,7 @@
                          ['[:find (count ?a) . :with ?d ?c] :path]]]
       (let [form (into (conj head :in '$r) tail)
             p    (d/explain {:run? true} form rows)]
-        (is (= kind (get-in p [:plan :projection])))
+        (is (= (if (= kind :endpoints) 2 3) (get-in p [:plan :projected])))
         (is (= (ordinary form rows) (:result p)))))
     (let [form (into '[:find ?a ?c :in $r] other)
           page (into form '[:order-by [0 :asc 1 :desc] :offset 3 :limit 9])]
@@ -848,13 +949,13 @@
             pair  (into '[:find ?d ?b] where)
             path  (into '[:find (count ?b) . :with ?a ?d] where)
             p     (d/explain {:run? true} total @conn)]
-        (is (true? (get-in p [:plan :rotated?])))
+        (is (= [2 2] (get-in p [:plan :path-lengths])))
         (is (= 65536 (:result p)))
         (is (= #{[702 701]} (ordinary pair @conn) (d/q pair @conn)))
         (is (= 256 (ordinary path @conn) (d/q path @conn)))
         (d/with-transaction [tx conn]
           (d/transact! tx [[:db/add 1 :ab 703] [:db/add 301 :cb 703]])
           (let [overlay (d/explain {:run? true} pair @tx)]
-            (is (nil? (get-in overlay [:plan :cycle-length])))
+            (is (not= :generic-join (get-in overlay [:plan :operator])))
             (is (= #{[702 701] [702 703]} (:result overlay))))
           (d/abort-transact tx))))))

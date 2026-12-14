@@ -268,23 +268,24 @@
 
 (defn expand-link
   "Use a shared AVE cursor only for native reference keys in this read view."
-  [db rows index attr guard]
+  [db rows {:keys [index attr posting-guard posting-guard-index]}]
   (let [store (:store db)]
-    (or (when (and guard
+    (or (when (and posting-guard
                    (instance? Store store)
                    (not (db/pending-tx-cache? db)))
           (let [schema (db/-schema db)
                 target (schema attr)
-                check  (schema guard)]
+                check  (schema posting-guard)]
             (when (and (= :db.type/ref (:db/valueType target))
                        (= :db.type/ref (:db/valueType check)))
               (storage-scan/scan-postings
                 (.-lmdb ^Store store) rows index attr (:db/aid target)
-                :db.type/ref (:db/aid check)))))
+                :db.type/ref
+                [(:db/aid check) (or posting-guard-index index)]))))
         (db/-val-eq-scan-e-list db rows index attr))))
 
 (defn link-execute-pipe
-  [db src sink {:keys [index attr var fidx posting-guard]}]
+  [db src sink {:keys [index attr var fidx] :as step}]
   (let [batch-size (long c/query-pipe-batch-size)]
     (if (zero? batch-size)
       (cond
@@ -301,7 +302,7 @@
                          fidx
                          (db/-val-eq-filter-e-list db buffer index attr fidx)
                          :else
-                         (expand-link db buffer index attr posting-guard))))]
+                         (expand-link db buffer step))))]
         (loop []
           (if-let [tuple (p/produce src)]
             (do (.add buffer tuple)

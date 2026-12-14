@@ -10,6 +10,8 @@
 
 ### Fixed
 - [CLI] missing *out* and *in* regression for `exec`.
+- [Server] remote `range-seq` boundary bug.
+- [Server] now reject `open-dbi` within explicit transaction.
 - [Planner] cap cost estimation overflow.
 - [Planner] remove accidental clause order dependencies.
 - [Planner] remote `explain` containing compiled predicates.
@@ -17,7 +19,7 @@
 ### Improved
 - [Datalog] compile eligible physical operations into JVM byte code.
 - [Datalog] budgeted in memory columnar projection replacing eligible repeated
-  EAV scans.
+  EAV/AVE scans.
 - [Planner] support multi-way joins for eligible cases.
 - [Planner] costed choice between scan or lookup of index.
 - [Federation] reduce wasted work in core and adapters.

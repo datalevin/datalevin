@@ -15,7 +15,10 @@
    [datalevin.query.source.pre-aggregate :as pre-aggregate]
    [datalevin.query.source.program :as program]
    [datalevin.query.source.runtime :as rt]
-   [datalevin.timeout :as timeout]))
+   [datalevin.spill :as spill]
+   [datalevin.timeout :as timeout])
+  (:import
+   [clojure.lang IPersistentCollection]))
 
 (defn- structure
   "A generated query as explanations may show it: its shape only. Options
@@ -92,6 +95,28 @@
                               variants)
               :combine-query (structure combine)}))))
 
+(defn- unioned
+  "Run the query once per combination of rule bodies, under one runtime,
+  each charging its rows as results, and return the set union of their
+  rows; a row two variants return is charged twice. An explanation is the
+  first variant's, with each variant's query and plan."
+  [runtime variants arguments options explain-options]
+  (if (nil? explain-options)
+    (let [rows (spill/new-spillable-set
+                 nil {:spill-threshold Long/MAX_VALUE})]
+      (doseq [variant variants
+              row     (program/query! runtime variant arguments options
+                                      nil)]
+        (control/check-active! (:control runtime))
+        (.cons ^IPersistentCollection rows row))
+      rows)
+    (let [plans (mapv #(program/explain! runtime % arguments
+                                         explain-options options)
+                      variants)]
+      (assoc (first plans) :rule-variants
+             (mapv (fn [variant plan] {:query (structure variant) :plan plan})
+                   variants plans)))))
+
 (defn- memory-limit?
   [e]
   (let [{:keys [error category]} (ex-data e)]
@@ -112,8 +137,10 @@
   one-shot sources and rereading others, so such queries keep the placed
   plan. The estimates touch only the aggregated source, in their own
   runtime, and open no cursor; a failure only declines."
-  [attempt {:keys [inner probe inner-args filtered?]}]
-  (when-not filtered?
+  [attempt {:keys [inner probe inner-args filtered? native-rest?]}]
+  ;; A fragment plan groups a native join's part itself when it applies;
+  ;; the split only rescues a plan that ran out of memory.
+  (when-not (or filtered? native-rest?)
     (let [estimate #(try (attempt (fn [runtime]
                                     (program/estimate! runtime % inner-args)))
                          (catch clojure.lang.ExceptionInfo _ nil))
@@ -177,6 +204,9 @@
              split    (when enabled? (pre-aggregate/split query arguments))
              varied   (when (and enabled? (nil? split))
                         (pre-aggregate/variants query arguments))
+             unions   (when (and enabled? (nil? split) (nil? varied)
+                                 (nil? reduction))
+                        (pre-aggregate/rule-unions query arguments))
              ;; The rewritten plan, and whether estimates choose it first.
              [rewrite first?]
              (cond
@@ -184,26 +214,29 @@
                        (split-first? attempt split)]
                varied [#(combined % varied explain-options reduction)
                        (every? #(split-first? attempt %)
-                               (:variants varied))])]
+                               (:variants varied))])
+             ;; Run the plan as placed, and rerun it as f when it ran out
+             ;; of memory, in a fresh runtime. A one-shot source cannot be
+             ;; acquired again; its limit is the failure to report.
+             fallback (fn [f]
+                        (try (attempt whole)
+                             (catch clojure.lang.ExceptionInfo e
+                               (if (memory-limit? e)
+                                 (try (attempt f)
+                                      (catch clojure.lang.ExceptionInfo again
+                                        (throw
+                                          (if (= :query-source/snapshot-lost
+                                                 (:error (ex-data again)))
+                                            e
+                                            again))))
+                                 (throw e)))))]
          (cond
-           (nil? rewrite)
-           (attempt whole)
-
-           first?
-           (attempt rewrite)
-
-           ;; Otherwise run the plan as placed, and rerun it rewritten when
-           ;; it ran out of memory, in a fresh runtime.
-           :else
-           (try (attempt whole)
-                (catch clojure.lang.ExceptionInfo e
-                  (if (memory-limit? e)
-                    ;; A one-shot source cannot be acquired again; its
-                    ;; limit is the failure to report.
-                    (try (attempt rewrite)
-                         (catch clojure.lang.ExceptionInfo again
-                           (throw (if (= :query-source/snapshot-lost
-                                         (:error (ex-data again)))
-                                    e
-                                    again))))
-                    (throw e))))))))))
+           (some? rewrite) (if first? (attempt rewrite) (fallback rewrite))
+           ;; Rule bodies can plan better alone: rerun once per body.
+           (some? unions)
+           (fallback #(unioned % unions arguments options explain-options))
+           ;; A projection without its entity can repeat rows: rerun with
+           ;; the provider's DISTINCT.
+           (pre-aggregate/drops-entity? query)
+           (fallback #(whole (assoc % :delegate-distinct? true)))
+           :else           (attempt whole)))))))

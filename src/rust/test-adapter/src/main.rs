@@ -17,7 +17,6 @@ use datalevin_codec::nippy::{
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::sync::{LazyLock, Mutex};
-use std::time::Duration;
 
 const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
@@ -224,11 +223,17 @@ struct ClientState {
     transactions: HashMap<u64, datalevin::Transaction>,
     kv_databases: HashMap<u64, datalevin::KvDatabase>,
     kv_transactions: HashMap<u64, datalevin::KvTransaction>,
-    prepared: HashMap<u64, datalevin::PreparedQuery>,
-    pull_patterns: HashMap<u64, (u64, datalevin::Value)>,
-    search_engines: HashMap<u64, datalevin::SearchEngine>,
+    // Each of these belongs to the database or KV store whose id it
+    // carries, and goes when that closes.
+    prepared: HashMap<u64, (u64, Prepared)>,
+    search_engines: HashMap<u64, (u64, datalevin::SearchEngine)>,
     clients: HashMap<u64, datalevin_client::Client>,
-    subscriptions: HashMap<u64, client_reads::EventQueue>,
+    subscriptions: HashMap<u64, (u64, client_reads::EventQueue)>,
+}
+
+enum Prepared {
+    Query(datalevin::PreparedQuery),
+    Pull(datalevin::PreparedPull),
 }
 
 static CLIENT_STATE: LazyLock<Mutex<ClientState>> =
@@ -239,6 +244,12 @@ impl ClientState {
         let id = self.next_id + 1;
         self.next_id = id;
         id
+    }
+
+    fn release_database(&mut self, db_id: u64) {
+        self.databases.remove(&db_id);
+        self.prepared.retain(|_, (owner, _)| *owner != db_id);
+        self.subscriptions.retain(|_, (owner, _)| *owner != db_id);
     }
 }
 
@@ -387,13 +398,16 @@ fn client_operation(operation: &str, arguments: &[Value]) -> Option<Value> {
                 },
                 None => None,
             };
-            match datalevin::Connection::connect_with_config(client_reads::client_config(
+            let config = match client_reads::client_config(
                 &addr,
                 username,
                 password,
                 client_opts.as_ref(),
-            ))
-            .and_then(|conn| {
+            ) {
+                Ok(config) => config,
+                Err(error) => return Some(error),
+            };
+            match datalevin::Connection::connect_with_config(config).and_then(|conn| {
                 let db = conn.database_with_schema(&name, schema.as_ref(), opts.as_ref())?;
                 Ok((conn, db))
             }) {
@@ -416,6 +430,9 @@ fn client_operation(operation: &str, arguments: &[Value]) -> Option<Value> {
             };
             if let Some(conn) = state.connections.remove(&conn_id) {
                 conn.close();
+            }
+            if let Some(db_id) = handle_id(handle, "db") {
+                state.release_database(db_id);
             }
             success(Value::Null)
         }
@@ -591,7 +608,9 @@ fn client_operation(operation: &str, arguments: &[Value]) -> Option<Value> {
                 Some(db) => match db.prepare(query) {
                     Ok(prepared) => {
                         let id = state.id();
-                        state.prepared.insert(id, prepared);
+                        state
+                            .prepared
+                            .insert(id, (db_id, Prepared::Query(prepared)));
                         success(map(vec![
                             ("kind", keyword("prepared")),
                             ("id", Value::Long(id as i64)),
@@ -612,22 +631,23 @@ fn client_operation(operation: &str, arguments: &[Value]) -> Option<Value> {
             let Some(db_id) = handle_id(handle, "db") else {
                 return Some(protocol_error("client/prepare-pull has an invalid handle"));
             };
-            if !state.databases.contains_key(&db_id) {
-                return Some(java_error(
-                    "java.lang.IllegalStateException",
-                    "database is closed",
-                ));
-            }
-            match to_public(pattern) {
-                Err(error) => error,
-                Ok(pattern) => {
-                    let id = state.id();
-                    state.pull_patterns.insert(id, (db_id, pattern));
-                    success(map(vec![
-                        ("kind", keyword("prepared-pull")),
-                        ("id", Value::Long(id as i64)),
-                    ]))
-                }
+            let pattern = match to_public(pattern) {
+                Ok(pattern) => pattern,
+                Err(error) => return Some(error),
+            };
+            match state.databases.get(&db_id) {
+                Some(db) => match db.prepare_pull(&pattern) {
+                    Ok(prepared) => {
+                        let id = state.id();
+                        state.prepared.insert(id, (db_id, Prepared::Pull(prepared)));
+                        success(map(vec![
+                            ("kind", keyword("prepared-pull")),
+                            ("id", Value::Long(id as i64)),
+                        ]))
+                    }
+                    Err(error) => facade_error(&error),
+                },
+                None => java_error("java.lang.IllegalStateException", "database is closed"),
             }
         }
         "execute-prepared" => {
@@ -643,34 +663,25 @@ fn client_operation(operation: &str, arguments: &[Value]) -> Option<Value> {
                     "client/execute-prepared has an invalid handle",
                 ));
             };
-            if let Some((db_id, pattern)) = state.pull_patterns.get(&id) {
-                let Some(entity) = inputs.first() else {
-                    return Some(protocol_error("prepared pull requires one entity input"));
-                };
-                let entity = match to_public(entity) {
-                    Ok(entity) => entity,
-                    Err(error) => return Some(error),
-                };
-                return Some(match state.databases.get(db_id) {
-                    Some(db) => match db.pull_value(pattern, &entity) {
+            let inputs = match inputs.iter().map(to_public).collect::<Result<Vec<_>, _>>() {
+                Ok(inputs) => inputs,
+                Err(error) => return Some(error),
+            };
+            match state.prepared.get(&id) {
+                Some((_, Prepared::Query(prepared))) => match prepared.execute_wire(&inputs) {
+                    Ok(rows) => success(rows),
+                    Err(error) => facade_error(&error),
+                },
+                Some((_, Prepared::Pull(prepared))) => {
+                    let [entity] = inputs.as_slice() else {
+                        return Some(protocol_error("prepared pull requires one entity input"));
+                    };
+                    match prepared.execute(entity) {
                         Ok(entity) => match from_public(&entity) {
                             Ok(entity) => success(entity),
                             Err(error) => error,
                         },
                         Err(error) => facade_error(&error),
-                    },
-                    None => java_error("java.lang.IllegalStateException", "database is closed"),
-                });
-            }
-            match state.prepared.get(&id) {
-                Some(prepared) => {
-                    let inputs = inputs.iter().map(to_public).collect::<Result<Vec<_>, _>>();
-                    match inputs {
-                        Err(error) => error,
-                        Ok(inputs) => match prepared.execute_wire(&inputs) {
-                            Ok(rows) => success(rows),
-                            Err(error) => facade_error(&error),
-                        },
                     }
                 }
                 None => java_error(
@@ -751,17 +762,26 @@ fn client_operation(operation: &str, arguments: &[Value]) -> Option<Value> {
             };
             let username = arg_optional_text(arguments, 2);
             let password = arg_optional_text(arguments, 3);
-            let opts = match arg_public(arguments, 4) {
-                Ok(opts) => opts,
+            let (opts, client_opts) =
+                client_reads::split_client_opts(arg_value(arguments, 4).cloned());
+            let opts = match opts.filter(|value| *value != Value::Null) {
+                Some(value) => match to_public(&value) {
+                    Ok(converted) => Some(converted),
+                    Err(error) => return Some(error),
+                },
+                None => None,
+            };
+            let config = match client_reads::client_config(
+                &addr,
+                username,
+                password,
+                client_opts.as_ref(),
+            ) {
+                Ok(config) => config,
                 Err(error) => return Some(error),
             };
-            match datalevin::Connection::connect_remote_with(
-                &addr,
-                username.as_deref(),
-                password.as_deref(),
-                Duration::from_secs(30),
-            )
-            .and_then(|conn| conn.kv_database(&name, opts.as_ref()))
+            match datalevin::Connection::connect_with_config(config)
+                .and_then(|conn| conn.kv_database(&name, opts.as_ref()))
             {
                 Ok(kv) => {
                     let id = state.id();
@@ -781,6 +801,7 @@ fn client_operation(operation: &str, arguments: &[Value]) -> Option<Value> {
             let Some(kv_id) = handle_id(handle, "id") else {
                 return Some(protocol_error("client/close-kv has an invalid handle"));
             };
+            state.search_engines.retain(|_, (owner, _)| *owner != kv_id);
             match state.kv_databases.remove(&kv_id) {
                 Some(kv) => match kv.close() {
                     Ok(_) => success(Value::Null),
@@ -1618,38 +1639,16 @@ fn protocol_receive_messages_operation(arguments: &[Value]) -> Value {
     let Value::Bytes(bytes) = bytes else {
         return protocol_error("protocol/receive-messages requires a bytes argument");
     };
-    // Manual frame walk with the full thaw (legacy cache-carrying
-    // frames included), mirroring `receive-one-message` in a loop.
+    let wire_opts = datalevin_client::frame::WireOpts::default();
+    let mut input = std::io::Cursor::new(bytes);
     let mut values = Vec::new();
-    let mut at = 0usize;
-    while at < bytes.len() {
-        if bytes.len() - at < datalevin_client::frame::HEADER_SIZE {
-            return protocol_error("protocol/receive-messages: truncated header");
-        }
-        let total = u32::from_be_bytes(bytes[at + 1..at + 5].try_into().unwrap()) as usize;
-        if total < datalevin_client::frame::HEADER_SIZE || at + total > bytes.len() {
-            return protocol_error("protocol/receive-messages: truncated frame");
-        }
-        let payload = &bytes[at + datalevin_client::frame::HEADER_SIZE..at + total];
-        // Modern frames are fast-freeze; header-bearing payloads use
-        // the full thaw. Try fast first, then the header format.
-        let decoded = datalevin_codec::nippy::fast_thaw_with_limits(
-            payload,
-            datalevin_codec::nippy::Limits::default(),
-        )
-        .or_else(|_| {
-            datalevin_codec::nippy::thaw_with_limits(
-                payload,
-                datalevin_codec::nippy::Limits::default(),
-            )
-        });
-        match decoded {
-            Ok(v) => values.push(v),
+    loop {
+        match datalevin_client::frame::read_frame(&mut input, &wire_opts) {
+            Ok(Some(frame)) => values.push(frame.value),
+            Ok(None) => return success(Value::Vector(values)),
             Err(e) => return protocol_error(&e.to_string()),
         }
-        at += total;
     }
-    success(Value::Vector(values))
 }
 
 /// Try to decode one frame from `bytes`: incomplete input yields
@@ -1672,10 +1671,10 @@ fn protocol_try_receive_operation(arguments: &[Value]) -> Value {
         return incomplete(bytes);
     }
     let total = u32::from_be_bytes(bytes[1..5].try_into().unwrap()) as usize;
-    if total < datalevin_client::frame::HEADER_SIZE {
-        return protocol_error("protocol/try-receive: invalid frame length");
-    }
-    if bytes.len() < total {
+    // Wait only for a length the codec accepts. It reports any other
+    // from the header alone.
+    let max = datalevin_client::frame::WireOpts::default().max_message_size;
+    if bytes.len() < total && total - datalevin_client::frame::HEADER_SIZE <= max {
         return incomplete(bytes);
     }
     let mut cursor = std::io::Cursor::new(bytes.clone());
@@ -2968,12 +2967,15 @@ fn read_frame(input: &mut impl Read) -> io::Result<FrameRead> {
             "invalid adapter frame size",
         ));
     }
-    // Fill spare capacity directly; no zero-fill pass before read_exact.
+    // Appends into spare capacity, so there is no zero-fill pass.
     let mut bytes = Vec::with_capacity(size);
-    // SAFETY: read_exact writes every byte of the slice before returning
-    // Ok, or the error path discards the buffer unobserved.
-    unsafe { bytes.set_len(size) };
-    input.read_exact(&mut bytes)?;
+    input.by_ref().take(size as u64).read_to_end(&mut bytes)?;
+    if bytes.len() < size {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "truncated adapter frame",
+        ));
+    }
     // Thaw under the same panic guard as dispatch: a decoder panic must
     // surface as a recoverable undecodable frame, not kill the peer.
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fast_thaw(&bytes))) {

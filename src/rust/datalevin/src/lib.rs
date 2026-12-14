@@ -396,6 +396,9 @@ impl KvDatabase {
     /// Open one explicit KV transaction (`:open-transact-kv`) on a
     /// dedicated one-connection client, mirroring the JVM
     /// `dedicated-transaction-client`.
+    ///
+    /// Open the DBIs it needs first. Opening one waits for the write
+    /// slot this transaction holds, even through this `KvDatabase`.
     pub fn open_transaction(&self) -> Result<KvTransaction> {
         #[cfg(feature = "client")]
         {
@@ -430,25 +433,14 @@ pub struct KvTransaction {
 }
 
 impl KvTransaction {
-    /// Open a DBI (`:open-dbi`); mirrors the JVM transaction store,
-    /// which sends this write outside the open transaction.
-    pub fn open_dbi(&self, dbi: &str, opts: Option<&Value>) -> Result<Value> {
-        check_dbi_name(dbi)?;
-        #[cfg(feature = "client")]
-        {
-            let opts = match opts {
-                Some(v) => to_nippy(v)?,
-                None => NippyValue::Null,
-            };
-            let args = NippyValue::Vector(vec![NippyValue::Text(dbi.to_string()), opts]);
-            let req = client_request("open-dbi", &self.store.name, Some(args));
-            self.client.call(&req).map_err(Error::from)
-        }
-        #[cfg(not(feature = "client"))]
-        {
-            let _ = (dbi, opts);
-            Err(Error::unsupported_feature("client feature disabled"))
-        }
+    /// Always refused, without contacting the server: open every DBI
+    /// with [`KvDatabase::open_dbi`] before starting the transaction.
+    /// The server opens a DBI under the database's write slot, which
+    /// this transaction holds, so the request would wait on itself.
+    pub fn open_dbi(&self, _dbi: &str, _opts: Option<&Value>) -> Result<Value> {
+        Err(Error::unsupported_feature(
+            "opening a DBI inside a KV transaction; open it before the transaction starts",
+        ))
     }
 
     /// Read one key through the open transaction.
@@ -1164,36 +1156,44 @@ fn finish_transaction(client: &datalevin_client::Client, ty: &str, db: &str) -> 
     Ok(())
 }
 
-/// Mirror the JVM client's `db/remote-tx-result`: the server keeps
-/// `:max-eid` inside `:tempids`, but a client report moves it into
-/// `:db-info` so the tempid map matches an embedded transaction.
+/// Mirror the JVM client's `db/remote-tx-result`: the server puts
+/// `:max-eid` inside `:tempids`, and a client report takes it out so the
+/// tempid map matches an embedded transaction. `:db-info` usually has a
+/// `:max-eid` too; the one from `:tempids` replaces it, as on the JVM.
 #[cfg(feature = "client")]
-fn normalize_tx_report(report: Value) -> Value {
-    let Value::Map(mut entries) = report else {
+fn normalize_tx_report(mut report: Value) -> Value {
+    let key = |name: &str| Value::Keyword(Keyword::from(name));
+    let max_eid_key = key("max-eid");
+    let Value::Map(entries) = &mut report else {
         return report;
     };
-    let tempids_key = Value::Keyword(Keyword::from("tempids"));
-    let max_eid_key = Value::Keyword(Keyword::from("max-eid"));
-    let db_info_key = Value::Keyword(Keyword::from("db-info"));
-    let Some(index) = entries.iter().position(|(key, _)| *key == tempids_key) else {
-        return Value::Map(entries);
+    let Some(Value::Map(tempids)) = map_entry(entries, &key("tempids")) else {
+        return report;
     };
-    let Value::Map(mut tempids) = entries[index].1.clone() else {
-        return Value::Map(entries);
+    let Some(index) = tempids.iter().position(|(key, _)| *key == max_eid_key) else {
+        return report;
     };
-    let Some(eid_index) = tempids.iter().position(|(key, _)| *key == max_eid_key) else {
-        return Value::Map(entries);
-    };
-    let (_, max_eid) = tempids.remove(eid_index);
-    entries[index].1 = Value::Map(tempids);
-    if let Some(info_index) = entries.iter().position(|(key, _)| *key == db_info_key) {
-        if let Value::Map(info) = &mut entries[info_index].1 {
-            info.push((max_eid_key, max_eid));
-        }
-    } else {
-        entries.push((db_info_key, Value::Map(vec![(max_eid_key, max_eid)])));
+    let (_, max_eid) = tempids.remove(index);
+    if max_eid == Value::Nil {
+        return report;
     }
-    Value::Map(entries)
+    match map_entry(entries, &key("db-info")) {
+        Some(Value::Map(info)) => match map_entry(info, &max_eid_key) {
+            Some(current) => *current = max_eid,
+            None => info.push((max_eid_key, max_eid)),
+        },
+        Some(_) => {}
+        None => entries.push((key("db-info"), Value::Map(vec![(max_eid_key, max_eid)]))),
+    }
+    report
+}
+
+#[cfg(feature = "client")]
+fn map_entry<'a>(entries: &'a mut [(Value, Value)], key: &Value) -> Option<&'a mut Value> {
+    entries
+        .iter_mut()
+        .find(|(entry, _)| entry == key)
+        .map(|(_, value)| value)
 }
 
 /// Build a `:tx-data+db-info` write request with the idempotent-client
@@ -1324,6 +1324,8 @@ impl Connection {
         self.one_connection_client(self.inner.config.timeout)
     }
 
+    /// A new client outside the pool, which `close` does not reach, so
+    /// a closed connection must refuse to make one.
     #[cfg(feature = "client")]
     fn one_connection_client(&self, timeout: Duration) -> Result<datalevin_client::Client> {
         let config = ClientConfig {
@@ -1331,7 +1333,11 @@ impl Connection {
             timeout,
             ..self.inner.config.clone()
         };
-        datalevin_client::Client::connect(config).map_err(Error::from)
+        self.check_open()?;
+        let client = datalevin_client::Client::connect(config)?;
+        // The connection may have closed while this one authenticated.
+        self.check_open().inspect_err(|_| client.close())?;
+        Ok(client)
     }
 
     #[cfg(feature = "client")]
@@ -1428,6 +1434,10 @@ impl Connection {
         }
     }
 
+    /// Close this connection and every clone of it. Its databases and
+    /// stores then fail with [`ErrorKind::Closed`], and refuse to start
+    /// transactions or subscriptions. A transaction already open has a
+    /// connection of its own, and can still commit or abort.
     pub fn close(&self) {
         #[cfg(feature = "client")]
         if let Some(client) = &self.inner.client {
@@ -1511,17 +1521,55 @@ impl PreparedQuery {
     }
 }
 
+/// Queries and pulls share one id space, as the server keeps one table
+/// of handles for each connection.
+#[cfg(feature = "client")]
+fn next_prepared_id() -> i64 {
+    use std::sync::atomic::{AtomicI64, Ordering};
+    static NEXT_ID: AtomicI64 = AtomicI64::new(1);
+    NEXT_ID.fetch_add(1, Ordering::SeqCst)
+}
+
+/// A pull pattern the server parses once for each connection, from
+/// [`Database::prepare_pull`]. Like a [`PreparedQuery`], it stays bound
+/// to its database and pattern.
+#[cfg(feature = "client")]
+pub struct PreparedPull {
+    id: i64,
+    db: Database,
+    pattern: Value,
+}
+
+#[cfg(feature = "client")]
+impl PreparedPull {
+    /// Pull one entity, given its id or a lookup ref.
+    pub fn execute(&self, entity: &Value) -> Result<Value> {
+        let args = pull_args(&self.pattern, entity)?;
+        let req = client_request("pull", &self.db.name, Some(args)).prepared(self.id);
+        self.db.conn.client()?.call(&req).map_err(Error::from)
+    }
+}
+
 impl Database {
+    /// Prepare a pull pattern for repeated execution.
+    #[cfg(feature = "client")]
+    pub fn prepare_pull(&self, pattern: &Value) -> Result<PreparedPull> {
+        to_nippy(pattern)?;
+        Ok(PreparedPull {
+            id: next_prepared_id(),
+            db: self.clone(),
+            pattern: pattern.clone(),
+        })
+    }
+
     /// Parse a query once for repeated prepared execution.
     pub fn prepare(&self, query: &str) -> Result<PreparedQuery> {
         #[cfg(feature = "client")]
         {
-            use std::sync::atomic::{AtomicI64, Ordering};
-            static NEXT_ID: AtomicI64 = AtomicI64::new(1);
             let parsed = datalevin_codec::edn::read_string(query)
                 .map_err(|e| Error::new(ErrorKind::Protocol(e.to_string()), e.to_string()))?;
             Ok(PreparedQuery {
-                id: NEXT_ID.fetch_add(1, Ordering::SeqCst),
+                id: next_prepared_id(),
                 db: self.clone(),
                 query_form: to_nippy(&parsed)?,
             })
@@ -1584,56 +1632,28 @@ mod client_tests {
 
     #[test]
     fn tx_report_moves_max_eid_out_of_tempids() {
-        let report = Value::Map(vec![
-            (
-                Value::Keyword(Keyword::from("tx-data")),
-                Value::Vector(vec![]),
-            ),
-            (
-                Value::Keyword(Keyword::from("tempids")),
-                Value::Map(vec![
-                    (Value::String("temp".into()), Value::Long(1)),
-                    (
-                        Value::Keyword(Keyword::from("db/current-tx")),
-                        Value::Long(2),
-                    ),
-                    (Value::Keyword(Keyword::from("max-eid")), Value::Long(10)),
-                ]),
-            ),
-            (
-                Value::Keyword(Keyword::from("db-info")),
-                Value::Map(vec![(
-                    Value::Keyword(Keyword::from("max-tx")),
-                    Value::Long(2),
-                )]),
-            ),
-        ]);
-        let normalized = normalize_tx_report(report);
-        let get = |value: &Value, name: &str| match value {
-            Value::Map(entries) => entries
-                .iter()
-                .find(|(key, _)| *key == Value::Keyword(Keyword::from(name)))
-                .map(|(_, value)| value.clone()),
-            _ => None,
-        };
-        let tempids = get(&normalized, "tempids").expect("tempids");
-        assert_eq!(
-            tempids,
-            Value::Map(vec![
-                (Value::String("temp".into()), Value::Long(1)),
-                (
-                    Value::Keyword(Keyword::from("db/current-tx")),
-                    Value::Long(2)
-                ),
-            ])
-        );
-        let info = get(&normalized, "db-info").expect("db-info");
-        assert_eq!(
-            info,
-            Value::Map(vec![
-                (Value::Keyword(Keyword::from("max-tx")), Value::Long(2)),
-                (Value::Keyword(Keyword::from("max-eid")), Value::Long(10)),
-            ])
-        );
+        for (db_info, expected) in [
+            // What the server sends, with the key in any position.
+            ("{:max-eid 10 :max-tx 2}", "{:max-eid 10 :max-tx 2}"),
+            ("{:max-tx 2 :max-eid 9}", "{:max-tx 2 :max-eid 10}"),
+            ("{:max-tx 2}", "{:max-tx 2 :max-eid 10}"),
+        ] {
+            let edn = |text: &str| datalevin_codec::edn::read_string(text).expect("edn");
+            let tempids = "{\"temp\" 1 :db/current-tx 2 :max-eid 10}";
+            let report = edn(&format!(
+                "{{:tx-data [] :tempids {tempids} :db-info {db_info}}}"
+            ));
+            let Value::Map(mut report) = normalize_tx_report(report) else {
+                panic!("a report is a map");
+            };
+            let tempids = map_entry(&mut report, &edn(":tempids")).cloned();
+            assert_eq!(tempids, Some(edn("{\"temp\" 1 :db/current-tx 2}")));
+            // Map equality ignores a repeated key, so compare entries.
+            let info = map_entry(&mut report, &edn(":db-info")).cloned();
+            let (Some(Value::Map(info)), Value::Map(expected)) = (info, edn(expected)) else {
+                panic!("db-info is a map");
+            };
+            assert_eq!(info, expected);
+        }
     }
 }

@@ -57,6 +57,12 @@
   ;; Aborts must remain available after demotion to release the transaction.
   (assoc db-write :transaction :abort))
 
+(def dbi-open-in-transaction
+  "A DBI open needs its own native writer, even for an existing DBI."
+  {:type     :error-response
+   :message  "Open DBIs before starting a write transaction"
+   :err-data {:error :dbi/write-transaction-open :retryable? false}})
+
 (def ^:private runtime-managed
   ;; Open/close handlers take the runtime-store write lock themselves. Copy
   ;; holds a narrower read lock only during the snapshot, not file transfer.

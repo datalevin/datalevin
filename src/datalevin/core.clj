@@ -1033,9 +1033,9 @@ Only usable for debug output.
 
    * `:kv-opts`, an option map that will be passed to the underlying kV store
 
-   * `:columnar-memory-mib` limits in-memory columns shared by grouped scans,
-     scalar aggregates and joins per database. The default is 256 MiB.
-     Memory is allocated on demand. Set this to 0 to disable projections.
+   * `:columnar-memory-mib` limits in-memory columns for grouped scans,
+     scalar aggregates, joins and bounded recursive inputs per database.
+     The default is 256 MiB, allocated on demand. Zero disables projections.
 
    * `:wal?`, a boolean, enabling WAL mode for the underlying KV store.
 
@@ -1096,9 +1096,9 @@ Only usable for debug output.
 
    * `:kv-opts`, an option map that will be passed to the underlying kV store
 
-   * `:columnar-memory-mib` limits in-memory columns shared by grouped scans,
-     scalar aggregates and joins per database. The default is 256 MiB.
-     Memory is allocated on demand. Set this to 0 to disable projections.
+   * `:columnar-memory-mib` limits in-memory columns for grouped scans,
+     scalar aggregates, joins and bounded recursive inputs per database.
+     The default is 256 MiB, allocated on demand. Zero disables projections.
 
    * `:wal?`, a boolean, enabling WAL mode for the underlying KV store.
 
@@ -1778,8 +1778,11 @@ Only usable for debug output.
 
 (def ^{:arglists '([db dbi-name]
                    [db dbi-name opts])
-       :doc      "Open a named DBI (i.e. sub-db) in the key-value store. `opts`
-  is an option map that may have the following keys:
+       :doc      "Open a named DBI (i.e. sub-db) in the key-value store.
+  Open all DBIs before starting a write transaction. A remote store rejects
+  DBI opens during its transaction, even for an existing DBI.
+
+  `opts` is an option map that may have the following keys:
 
       * `:validate-data?`, a boolean, instructing the system to validate data
         type during transaction. Default is `false`.
@@ -2651,7 +2654,7 @@ suffix to each of the above, e.g. `:all-back`;
 (def ^{:arglists '([db list-name]
                    [db list-name opts])
        :doc      "Open a special kind of DBI, that permits a list of
-  values for the same key.
+  values for the same key. Open list DBIs before starting a write transaction.
 
   `list-name` is a string, the DBI name. `opts` is the same option map as
   in [[open-dbi]].

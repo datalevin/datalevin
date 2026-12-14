@@ -871,7 +871,9 @@
     (.remove ha-retry-disabled-clients client))
   client)
 
-(defn- ha-write-retry-disabled?
+(defn ^:no-doc ha-write-retry-disabled?
+  "Whether writes are pinned to the current session. On a store's dedicated
+  transaction client this holds from transaction open through cleanup."
   [client]
   (boolean
     (and client

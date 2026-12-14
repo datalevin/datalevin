@@ -58,29 +58,62 @@ pub(super) fn split_client_opts(opts: Option<Value>) -> (Option<Value>, Option<V
     (opts, client_opts)
 }
 
-/// The JVM client's `:pool-size` and `:time-out` (milliseconds).
+/// The JVM client's options. One this client has no setting for is an
+/// error, so that a test cannot pass with its options ignored.
 pub(super) fn client_config(
     addr: &str,
     username: Option<String>,
     password: Option<String>,
     opts: Option<&Value>,
-) -> datalevin::ClientConfig {
-    let number = |name| match opts.and_then(|opts| entry(opts, name)) {
-        Some(Value::Long(n)) => u64::try_from(*n).ok(),
-        Some(Value::Integer(n)) => u64::try_from(*n).ok(),
-        _ => None,
-    };
+) -> Result<datalevin::ClientConfig, Value> {
     let mut config = datalevin::ClientConfig {
         addr: addr.to_string(),
         username,
         password,
-        timeout: Duration::from_millis(number("time-out").unwrap_or(30_000)),
+        timeout: Duration::from_secs(30),
         ..datalevin::ClientConfig::default()
     };
-    if let Some(size) = number("pool-size") {
-        config.pool_size = size as usize;
+    let entries = match opts {
+        None | Some(Value::Null) => return Ok(config),
+        Some(Value::Map(entries)) => entries,
+        Some(_) => return Err(protocol_error("client options must be a map")),
+    };
+    for (key, value) in entries {
+        let Value::Keyword(key) = key else {
+            return Err(protocol_error("client option names must be keywords"));
+        };
+        let refused = || protocol_error(&format!("unsupported client option :{key} {value:?}"));
+        let number = match value {
+            Value::Long(n) => Some(*n),
+            Value::Integer(n) => Some(i64::from(*n)),
+            _ => None,
+        };
+        let size = || {
+            number
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or_else(refused)
+        };
+        match key.as_ref() {
+            "pool-size" => config.pool_size = size()?,
+            "time-out" => config.timeout = Duration::from_millis(size()? as u64),
+            "wire-compression" => {
+                config.wire.compression = match value {
+                    Value::Keyword(kind) if kind.as_ref() == "zstd" => true,
+                    Value::Keyword(kind) if kind.as_ref() == "none" => false,
+                    _ => return Err(refused()),
+                }
+            }
+            "wire-compression-threshold" => config.wire.compression_threshold = size()?,
+            "wire-compression-level" => {
+                config.wire.compression_level = number
+                    .and_then(|n| i32::try_from(n).ok())
+                    .ok_or_else(refused)?
+            }
+            "max-message-size" => config.wire.max_message_size = size()?,
+            _ => return Err(refused()),
+        }
     }
-    config
+    Ok(config)
 }
 
 /// A change subscription, whose events wait here to be asked for.
@@ -109,9 +142,9 @@ fn session(state: &mut ClientState, operation: &str, arguments: &[Value]) -> Res
     };
     Ok(match operation {
         "listen-db" => {
-            let db = arg_value(arguments, 0)
+            let (db_id, db) = arg_value(arguments, 0)
                 .and_then(|handle| handle_id(handle, "db"))
-                .and_then(|id| state.databases.get(&id))
+                .and_then(|id| Some((id, state.databases.get(&id)?)))
                 .ok_or_else(|| closed("database"))?;
             let (sender, events) = channel();
             let subscription = db
@@ -124,11 +157,11 @@ fn session(state: &mut ClientState, operation: &str, arguments: &[Value]) -> Res
                 subscription,
                 events,
             };
-            state.subscriptions.insert(id, queue);
+            state.subscriptions.insert(id, (db_id, queue));
             long(id)
         }
         "next-db-event" => {
-            let queue = state
+            let (_, queue) = state
                 .subscriptions
                 .get(&id)
                 .ok_or_else(|| closed("subscription"))?;
@@ -142,7 +175,7 @@ fn session(state: &mut ClientState, operation: &str, arguments: &[Value]) -> Res
                 .map_or(datalevin::Value::Nil, event_value)))
         }
         "unlisten-db" => {
-            let queue = state
+            let (_, queue) = state
                 .subscriptions
                 .remove(&id)
                 .ok_or_else(|| closed("subscription"))?;
@@ -156,7 +189,7 @@ fn session(state: &mut ClientState, operation: &str, arguments: &[Value]) -> Res
                 arg_text(arguments, 1),
                 arg_text(arguments, 2),
                 arg_value(arguments, 3),
-            );
+            )?;
             let client = datalevin_client::Client::connect(config)
                 .map_err(|error| facade_error(&error.into()))?;
             let id = state.id();
@@ -238,7 +271,7 @@ fn search(state: &ClientState, operation: &str, arguments: &[Value]) -> Result<V
     let id = arg_value(arguments, 0)
         .and_then(|handle| handle_id(handle, "id"))
         .ok_or_else(|| protocol_error("search needs an engine handle"))?;
-    let engine = state
+    let (_, engine) = state
         .search_engines
         .get(&id)
         .ok_or_else(|| closed("search engine"))?;
@@ -408,13 +441,13 @@ fn run(
         })(),
         "new-search-engine" => (|| {
             let opts = arg_public(arguments, 1)?;
-            let store = handle_id(handle, "id")
-                .and_then(|id| state.kv_databases.get(&id))
+            let (kv_id, store) = handle_id(handle, "id")
+                .and_then(|id| Some((id, state.kv_databases.get(&id)?)))
                 .ok_or_else(|| closed("KV store"))?;
             match store.search_engine(opts.as_ref()) {
                 Ok(engine) => {
                     let id = state.id();
-                    state.search_engines.insert(id, engine);
+                    state.search_engines.insert(id, (kv_id, engine));
                     Ok(success(super::map(vec![
                         ("kind", super::keyword("search-engine")),
                         ("id", Value::Long(id as i64)),
@@ -443,4 +476,45 @@ fn run(
 /// Serve one operation, or return `None` when it is not one of these.
 pub fn dispatch(state: &mut ClientState, operation: &str, arguments: &[Value]) -> Option<Value> {
     run(state, operation, arguments).map(|result| result.unwrap_or_else(|error| error))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config(opts: &str) -> Result<datalevin::ClientConfig, Value> {
+        let opts = datalevin_codec::edn::read_string(opts).expect("edn");
+        let opts = Value::try_from(&opts).expect("nippy");
+        client_config("host:1", None, None, Some(&opts))
+    }
+
+    #[test]
+    fn client_options_reach_the_client_or_are_refused() {
+        let set = config(
+            "{:pool-size 1 :time-out 10000 :wire-compression :zstd
+              :wire-compression-threshold 0 :wire-compression-level 5
+              :max-message-size 4096}",
+        )
+        .expect("supported options");
+        assert_eq!(set.pool_size, 1);
+        assert_eq!(set.timeout, Duration::from_secs(10));
+        assert!(set.wire.compression);
+        assert_eq!(set.wire.compression_threshold, 0);
+        assert_eq!(set.wire.compression_level, 5);
+        assert_eq!(set.wire.max_message_size, 4096);
+        assert!(
+            !config("{:wire-compression :none}")
+                .expect("none")
+                .wire
+                .compression
+        );
+        for refused in [
+            "{:read-cache-limit 0}",
+            "{:wire-compression :lz4}",
+            "{:pool-size -1}",
+            "{:time-out \"5\"}",
+        ] {
+            assert!(config(refused).is_err(), "{refused}");
+        }
+    }
 }

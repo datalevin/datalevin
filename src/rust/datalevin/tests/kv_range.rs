@@ -2,7 +2,7 @@
 //! KV range, paging and list operations against a live JVM server; see
 //! `remote.rs` for how to run them.
 
-use datalevin::{Connection, KvDatabase, KvRange, Value};
+use datalevin::{Connection, ErrorKind, KvDatabase, KvRange, Value};
 use std::time::Duration;
 
 fn open(prefix: &str) -> KvDatabase {
@@ -189,4 +189,27 @@ fn a_kv_transaction_ranges_over_its_own_writes() {
         3
     );
     tx.abort().expect("abort");
+}
+
+#[test]
+#[ignore = "live JVM server required: DATALEVIN_TEST_SERVER"]
+fn a_kv_transaction_refuses_to_open_a_dbi_and_stays_usable() {
+    let store = open("tx-open-dbi");
+    fill(&store, 1);
+    let tx = store.open_transaction().expect("open transaction");
+    let put = |key: i64| edn(&format!("[[:put {key} {key}]]"));
+    tx.transact(Some("n"), &put(5), &long(), &long())
+        .expect("write before");
+    for dbi in ["n", "new"] {
+        let error = tx.open_dbi(dbi, None).expect_err("refused");
+        assert!(matches!(error.kind, ErrorKind::UnsupportedFeature { .. }));
+    }
+    tx.transact(Some("n"), &put(6), &long(), &long())
+        .expect("write after");
+    tx.commit().expect("commit");
+    let all = store
+        .key_range("n", &KvRange::all(), &long())
+        .expect("keys");
+    assert_eq!(all, [0, 5, 6].map(Value::Long));
+    assert_eq!(store.list_dbis().expect("list dbis"), ["n"]);
 }

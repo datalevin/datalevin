@@ -2,11 +2,14 @@
   (:require
    [clojure.test :refer [deftest is testing]]
    [datalevin.core :as d]
+   [datalevin.interface :as i]
    [datalevin.query :as query]
    [datalevin.rules :as rules]
    [datalevin.rules.edge :as edge]
    [datalevin.rules.fusion :as fusion]
-   [datalevin.rules.round :as round]))
+   [datalevin.rules.round :as round])
+  (:import
+   [datalevin.storage Store]))
 
 (defn- close?
   [expected actual]
@@ -96,6 +99,71 @@
             (is (every? #(identical? (first @runs) %) @runs))
             (is (= #{(if capture? '#{?id ?x ?y} '#{?id ?x ?y ?p ?t})}
                    @layouts))))))))
+
+(deftest invariant-gradient
+  (let [q       '[:find ?t ?p :in $ % :where (model ?t ?p)]
+        program (assoc-in regression [2 3] '[(< ?t 12)])
+        rows    (mapv (fn [i [x y]]
+                        {:db/id (inc i) :time x :mass y})
+                      (range 1000) (cycle samples))
+        runs    (volatile! [])]
+    (with-open [conn (d/create-conn nil {} {:background-sampling? false
+                                            :columnar-memory-mib 0})]
+      (d/transact! conn rows)
+      (let [^Store store (:store @conn)
+            pool         (.-column-pool store)
+            run          #(d/q q @conn program)]
+        (binding [query/*cache?* false
+                  fusion/*observe-loop*
+                  (fn [_ rel] (vswap! runs conj rel))]
+          (let [expected (run)]
+            (is (empty? @runs))
+            (i/assoc-opt store :columnar-memory-mib 1)
+            (testing "one retained fact relation and fresh slopes"
+              (is (= expected (run)))
+              (is (= 12 (count @runs)))
+              (is (every? #(identical? (first @runs) %) @runs))
+              (is (= 0 (:reserved @pool))))
+            (testing "aborting a loop returns the allowance"
+              (binding [fusion/*observe-loop*
+                        (fn [_ _]
+                          (is (pos? (:reserved @pool)))
+                          (throw (InterruptedException.)))]
+                (is (thrown? InterruptedException (run))))
+              (is (= 0 (:reserved @pool))))
+            (testing "a commit between rounds invalidates the packed input"
+              (vreset! runs [])
+              (binding [round/*observe-round*
+                        (fn [t _ _]
+                          (when (zero? t)
+                            (d/transact! conn [{:db/id 1 :mass 1000}])))]
+                (let [changed (into {} (run))]
+                  (is (= 1 (count @runs)))
+                  (is (= (get (into {} expected) 1) (changed 1)))
+                  (is (not= (get (into {} expected) 2) (changed 2)))))
+              (is (= 0 (:reserved @pool)))
+              (let [fresh (run)]
+                (is (not= expected fresh))
+                (is (= fresh (binding [round/*compile-suffixes?* false]
+                               (run))))))))))))
+
+(deftest multiple-samples-per-entity
+  (let [q       '[:find ?t ?p :in $ % :where (model ?t ?p)]
+        program (assoc-in regression [2 3] '[(< ?t 12)])
+        schema  {:time {:db/cardinality :db.cardinality/many
+                        :db/valueType   :db.type/long}}]
+    (with-open [conn (d/create-conn nil schema {:background-sampling? false})]
+      (d/transact! conn
+                   (mapv #(hash-map :db/id % :time [5 7] :mass 40)
+                         (range 1 501)))
+      (let [pool (.-column-pool ^Store (:store @conn))]
+        (binding [query/*cache?* false]
+          (let [expected (binding [round/*compile-suffixes?* false]
+                           (d/q q @conn program))]
+            (binding [round/*observe-round*
+                      (fn [_ _ _]
+                        (is (zero? (or (:reserved @pool) 0))))]
+              (is (= expected (d/q q @conn program))))))))))
 
 (def ^:private multifeature
   '[[(weight ?t ?f ?w)

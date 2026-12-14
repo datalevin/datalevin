@@ -89,6 +89,15 @@
       (is (= (class expected) (class (aget row 2)))))))
 
 (deftest mixed-comparisons
+  (testing "two longs retain every bit and compare without subtraction"
+    (doseq [op '[< > <= >=]]
+      (let [^ToIntFunction program
+            (row-jvm/compile-program
+              '{?x 0 ?y 1} '{?x :long ?y :long} [[nil nil (list op '?x '?y)]])]
+        (doseq [[x y] [[9007199254740992 9007199254740993]
+                       [Long/MAX_VALUE Long/MIN_VALUE] [0 0]]]
+          (is (= ((built-ins/query-fns op) x y)
+                 (= 1 (.applyAsInt program (object-array [x y])))))))))
   (doseq [op '[< > <= >=]
           bound [0 24 9007199254740993]
           reverse? [true false]]

@@ -60,6 +60,14 @@
   (run! control/release! @stage)
   (vreset! stage []))
 
+(defn- release-staged!
+  "Release the staging of the first n rows of stage: their result rows,
+  the same row objects, now carry their charges."
+  [stage n]
+  (let [k (min (count @stage) (* 2 (long n)))]
+    (run! control/release! (subvec @stage 0 k))
+    (vswap! stage subvec k)))
+
 (defn- vars [node] (into #{} (map :symbol) (parser/collect-vars-distinct node)))
 
 (defn- fresh
@@ -930,7 +938,9 @@
                   collected)
                 (:aggregate? shape)
                 internal?
-                hold!)})
+                hold!
+                (when-not (:aggregate? shape)
+                  #(release-staged! stage %)))})
            (finally (release-stage! stage))))))))
 
 (defn try!
@@ -1055,7 +1065,7 @@
                        (if aggregate?
                          (vec found)
                          (into (vec found) (map parser/->Variable) with)))
-              :qwith (if aggregate? (:qwith parsed) [])
+              :qwith (when aggregate? (:qwith parsed))
               :qlimit nil :qoffset nil :qreturn-map nil)})))
 
 (defn try-union!
@@ -1086,34 +1096,55 @@
                         (vswap! readies conj ready)))
                     shapes)
               (let [groups  (session/acquire! runtime (:prepared compilation))
-                    ;; Branch rows feed the merged result, the only one
-                    ;; charged as a result.
-                    ;; Branch rows are charged until the merged rows hold
-                    ;; them, and those until the result does.
+                    parsed  (get-in compilation [:compiled :parsed])
+                    ;; A plain relation is the set union of its branches'
+                    ;; rows: each branch charges its rows as results, a row
+                    ;; two branches return twice.
+                    direct? (and (not aggregate?)
+                                 (instance? FindRel (:qfind parsed))
+                                 (empty? (:qwith parsed))
+                                 (nil? (:qlimit parsed))
+                                 (nil? (:qoffset parsed))
+                                 (nil? (:qreturn-map parsed)))
+                    ;; Otherwise branch rows are internal, charged until the
+                    ;; result holds them. Plain rows are merged as they
+                    ;; are; tagged partials are charged until merged.
                     branches (volatile! [])
                     merged   (volatile! [])]
                 (try
-                  (let [results
+                  (let [hold!   (when-not direct?
+                                  (fn [token] (vswap! branches conj token)))
+                        results
                         (mapv #(:result (run-prepared!
-                                          runtime %1 %2 groups execute? nil true
-                                          (fn [token]
-                                            (vswap! branches conj token))))
-                              compilations @readies)]
-                    (if-not execute?
+                                          runtime %1 %2 groups execute? nil
+                                          (not direct?) hold!))
+                              compilations @readies)
+                        new-set #(spill/new-spillable-set
+                                   nil {:spill-threshold Long/MAX_VALUE})]
+                    (cond
+                      (not execute?)
                       {:result nil :fragment? true}
-                      (let [collected (spill/new-spillable-set
-                                        nil {:spill-threshold Long/MAX_VALUE})
+                      direct?
+                      (let [collected (new-set)]
+                        (doseq [result results
+                                row    result]
+                          (control/check-active! (:control runtime))
+                          (.cons ^clojure.lang.IPersistentCollection collected
+                                 row))
+                        {:fragment? true :result collected})
+                      :else
+                      (let [collected (new-set)
                             taken     (into (set (:qwith query))
                                             (map :variable) elements)
                             tag       (fresh taken "branch")]
                         (doseq [[i rows] (map-indexed vector results)
                                 row      rows]
                           (control/check-active! (:control runtime))
-                          (let [row (cond-> (vec row) aggregate? (conj i))]
-                            (staged! runtime merged row)
-                            (.cons ^clojure.lang.IPersistentCollection collected
-                                   (value/owned-copy row))))
-                        (release-stage! branches)
+                          (.cons ^clojure.lang.IPersistentCollection collected
+                                 (if aggregate?
+                                   (staged! runtime merged (conj (vec row) i))
+                                   (vec row))))
+                        (when aggregate? (release-stage! branches))
                         {:fragment? true
                          :result
                          (if aggregate?
@@ -1123,7 +1154,7 @@
                            (relational/finish!
                              runtime
                              (grouped-query
-                               (get-in compilation [:compiled :parsed])
+                               parsed
                                {:boundary [tag]
                                 :find     (into [{:kind     :variable
                                                   :variable tag}]
@@ -1138,9 +1169,8 @@
                                              (:variable e))}))
                                       elements)})
                              nil collected false)
-                           (relational/finish!
-                             runtime (get-in compilation [:compiled :parsed])
-                             nil collected false))})))
+                           (relational/finish! runtime parsed nil collected
+                                               false))})))
                 (finally
                   (release-stage! branches)
                   (release-stage! merged)))))

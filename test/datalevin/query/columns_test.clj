@@ -290,3 +290,27 @@
     (is (= :build (:mode (call 2 build))))
     (columns/close! pool)
     (is (nil? @pool))))
+
+(deftest shared-column-budget
+  (let [pool (columns/pool {:columnar-memory-mib 1})
+        plan {:summary {:attributes [:v]}
+              :column-layout (int-array [EavColumns/LONG])
+              :scan-columns (int-array [1])}
+        call #(columns/run pool nil 1 [nil] plan %)
+        skip (constantly [true])]
+    (is (columns/reserve! pool 1048576))
+    (is (not (columns/reserve! pool 1)))
+    (is (= :observe (:mode (second (call skip)))))
+    (is (= :bypass (:mode (second (call skip)))))
+    (columns/configure! pool {:columnar-memory-mib 2})
+    (is (not (columns/reserve! pool 1048577)))
+    (columns/unreserve! pool 1048576)
+    (call skip)
+    (call (fn [p]
+            (is (:parts p))
+            (is (not (columns/reserve! pool 1)))
+            [nil]))
+    (is (columns/reserve! pool 2097152))
+    (columns/close! pool)
+    (columns/unreserve! pool 2097152)
+    (is (nil? @pool))))

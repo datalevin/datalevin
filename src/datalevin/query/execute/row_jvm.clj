@@ -20,9 +20,6 @@
    [java.util.function ToIntBiFunction ToIntFunction]))
 
 (def ^:private arithmetic {'+ "add" '- "minus" '* "multiply"})
-(def ^:private reject-when
-  {'< GeneratorAdapter/GE '<= GeneratorAdapter/GT
-   '> GeneratorAdapter/LE '>= GeneratorAdapter/LT})
 (def ^:private primitive {:long Type/LONG_TYPE :double Type/DOUBLE_TYPE})
 (def ^:private boxed {:long Long :double Double :string String})
 (def ^:private object-type (Type/getType Object))
@@ -56,11 +53,9 @@
         (when-let [expr (expression env call)]
           (recur (assoc env out [(first expr) :slot index])
                  (next forms) (conj ops [:store index expr])))
-        (when (and (reject-when op)
+        (when (and (jvm/reject-when op)
                    (= 2 (count args)))
           (let [[a b] (mapv #(expression env %) args)]
-            ;; Util.compare accepts mixed numeric types. Preserve both
-            ;; operands, including long literals beyond double precision.
             (when (and a
                        (or (= (first a) (first b))
                            (and (primitive (first a))
@@ -98,6 +93,25 @@
           (.invokeStatic gen (Type/getType Numbers)
                          (Method. ^String (arithmetic op) signature)))
         (when box? (.valueOf gen t))))))
+
+(defn- emit-filter
+  [^GeneratorAdapter gen locals op a b reject]
+  (if (and jvm/*primitive-comparisons?*
+           (primitive (first a)))
+    (let [kind (if (= :long (first a) (first b)) :long :double)]
+      (doseq [arg [a b]]
+        (emit-expr gen locals arg false)
+        (when (and (= kind :double)
+                   (= :long (first arg)))
+          (.cast gen Type/LONG_TYPE Type/DOUBLE_TYPE)))
+      (jvm/emit-order gen kind op))
+    (do
+      (emit-expr gen locals a true)
+      (emit-expr gen locals b true)
+      (.invokeStatic
+        gen (Type/getType Util)
+        (Method. "compare" "(Ljava/lang/Object;Ljava/lang/Object;)I"))))
+  (.ifZCmp gen (int (jvm/reject-when op)) reject))
 
 (defn- return-code [^GeneratorAdapter gen n]
   (.push gen (int n))
@@ -186,13 +200,7 @@
               (.push gen (int target))
               (emit-expr gen locals a true)
               (.arrayStore gen object-type)))
-        (do
-          (emit-expr gen locals a true)
-          (emit-expr gen locals b true)
-          (.invokeStatic
-            gen (Type/getType Util)
-            (Method. "compare" "(Ljava/lang/Object;Ljava/lang/Object;)I"))
-          (.ifZCmp gen (int (reject-when target)) reject))))
+        (emit-filter gen locals target a b reject)))
     ;; No group is touched until every guard and filter has passed.
     (when adds (emit-updates gen locals adds))
     (return-code gen 1)

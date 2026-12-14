@@ -8,6 +8,7 @@
    [datalevin.rules.aggregate :as aggregate]
    [datalevin.rules.clause :as clause]
    [datalevin.rules.fusion :as fusion]
+   [datalevin.rules.invariant :as invariant]
    [datalevin.rules.paired :as paired]
    [datalevin.rules.relation :as rel]
    [datalevin.timeout :as timeout]
@@ -253,8 +254,10 @@
 
 (defn- plan-stage [rules limit stage]
   (if-let [plan (clause/aggregate-plan (rules (:name stage)))]
-    (let [ops (when *compile-updates?* (:ops plan))]
-      (assoc stage :rule-loop {:suffix (fusion/loop-planner limit ops)
+    (let [ops   (when *compile-updates?* (:ops plan))
+          facts (volatile! nil)]
+      (assoc stage :rule-loop {:suffix (fusion/loop-planner limit ops facts)
+                               :facts  facts
                                :join   (volatile! nil)
                                :ops    ops
                                :limit  limit}))
@@ -302,39 +305,43 @@
                    stages)
           live   (keys aliases)
           final  (final-stages stages same name)]
-      (loop [t        0
-             previous {}]
-        (timeout/assert-time-left)
-        (let [start (reduce-kv #(assoc %1 %3 (previous %2)) base aliases)
-              phase (if (zero? t) :initial :later)
-              current
-              (reduce
-                (fn [rels {:keys [skip-pair paired] :as stage}]
-                  (let [id (:name stage)]
-                    (if (and skip-pair
-                             (paired/available? rels skip-pair))
-                      (dissoc rels id)
-                      (let [[producer combined] paired
-                            forms (if (and paired
-                                           (not (contains? rels producer)))
-                                    combined
-                                    (phase stage))
-                            ctx   (assoc local :rule-rels rels
-                                         :rule-loop (:rule-loop stage))]
-                        (assoc rels id
-                               (run-stage ctx id forms inputs eval-body
-                                          eval-branch resolve-fn))))))
-                start (if (= t limit) final stages))
-              done? (or (= t limit)
-                        (not-any? #(r/rel-not-empty (current (:name %)))
-                                  stages))
-              carry (when-not done?
-                      (if optimize? (select-keys current live) current))]
-          (when (or (nil? wanted) (contains? wanted t))
-            (.addAll history ^List (:tuples (current name))))
-          (when *observe-round*
-            (*observe-round* t history (when carry (merge base carry))))
-          (if done?
-            (rel/map-rule-result (r/relation! (zipmap columns (range)) history)
-                                 columns args)
-            (recur (inc t) carry)))))))
+      (try
+        (loop [t        0
+               previous {}]
+          (timeout/assert-time-left)
+          (let [start (reduce-kv #(assoc %1 %3 (previous %2)) base aliases)
+                phase (if (zero? t) :initial :later)
+                current
+                (reduce
+                  (fn [rels {:keys [skip-pair paired] :as stage}]
+                    (let [id (:name stage)]
+                      (if (and skip-pair
+                               (paired/available? rels skip-pair))
+                        (dissoc rels id)
+                        (let [[producer combined] paired
+                              forms (if (and paired
+                                             (not (contains? rels producer)))
+                                      combined
+                                      (phase stage))
+                              ctx   (assoc local :rule-rels rels
+                                           :rule-loop (:rule-loop stage))]
+                          (assoc rels id
+                                 (run-stage ctx id forms inputs eval-body
+                                            eval-branch resolve-fn))))))
+                  start (if (= t limit) final stages))
+                done? (or (= t limit)
+                          (not-any? #(r/rel-not-empty (current (:name %)))
+                                    stages))
+                carry (when-not done?
+                        (if optimize? (select-keys current live) current))]
+            (when (or (nil? wanted) (contains? wanted t))
+              (.addAll history ^List (:tuples (current name))))
+            (when *observe-round*
+              (*observe-round* t history (when carry (merge base carry))))
+            (if done?
+              (rel/map-rule-result
+                (r/relation! (zipmap columns (range)) history) columns args)
+              (recur (inc t) carry))))
+        (finally
+          (doseq [stage stages]
+            (invariant/release! (:facts (:rule-loop stage)))))))))

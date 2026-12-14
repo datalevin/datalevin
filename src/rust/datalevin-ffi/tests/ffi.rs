@@ -438,7 +438,9 @@ fn lost_reply_recovery_through_c_abi() {
     assert!(matches!(report, Value::Map(_)), "{report:?}");
     free_bytes(out.ptr, out.len);
 
-    let query = CString::new("[:find ?n :where [_ :user/name ?n]]").unwrap();
+    // Find entities, not names: results are sets, so a second "alice"
+    // from a repeated write would not add a row of names.
+    let query = CString::new("[:find ?e ?n :where [?e :user/name ?n]]").unwrap();
     let mut out = DatalevinBytes {
         ptr: std::ptr::null_mut(),
         len: 0,

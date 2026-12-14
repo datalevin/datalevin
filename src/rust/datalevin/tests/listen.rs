@@ -2,7 +2,7 @@
 //! Change subscriptions against a live JVM server; see `remote.rs` for
 //! how to run them.
 
-use datalevin::{Connection, Database, DbEvent, Subscription, Value};
+use datalevin::{Connection, Database, DbEvent, ErrorKind, Subscription, Value};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -128,5 +128,6 @@ fn dropping_or_closing_ends_a_subscription() {
     conn.close();
     write(&writer, "two");
     assert!(quiet(&events));
-    assert!(reader.on_change(|_| {}).is_err());
+    let error = reader.on_change(|_| {}).err().expect("refused");
+    assert_eq!(error.kind, ErrorKind::Closed);
 }

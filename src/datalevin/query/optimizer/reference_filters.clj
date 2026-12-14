@@ -65,7 +65,7 @@
     (every?
       (fn [index]
         (and (integer? index)
-             (< -1 (long index) (count cols))
+             (< -1 (long index) (min (count cols) (count required)))
              (seq (set/intersection (binding-vars (nth required index))
                                     (binding-vars (nth cols index))))))
       indices)))
@@ -257,33 +257,46 @@
 
 (defn- profitable-probe?
   "Sample only keys already available in the root result. Replaying earlier
-  joins can cost more than the saved expansion. Require broad rejection and
-  at least two avoided postings per extra seek."
+  joins can cost more than the saved expansion. Independent keys need more
+  savings because every row needs a seek, even for repeated expansion keys."
   [store root expansion probe]
   (let [^List rows (or (:sample root) (:result root))
-        index      (:index expansion)]
+        index      (:index expansion)
+        check      (:index probe)]
     (when (and (instance? List rows)
-               (integer? index)
-               (< index (count (:cols root)))
+               (dependencies-ready? expansion root)
+               (dependencies-ready? probe root)
                (>= (.size rows) 32))
-      (let [n (.size rows)
-            k (min n 128)]
-        (loop [i      0
-               misses 0
-               saved  0]
+      (let [n       (.size rows)
+            k       (min n 128)
+            shared? (= index check)
+            minimum (* k (if shared? 2 8))]
+        (loop [i         0
+               misses    0
+               saved     0
+               remaining 0]
           (cond
-            (and (>= (* 4 misses) k)
-                 (>= saved (* 2 k))) true
-            (or (= i k) (< (* 4 (+ misses (- k i))) k)) false
+            (< (* 4 (+ misses (- k i))) k) false
+            ;; A few long second lists can dominate the work even when
+            ;; most probes miss. Their lengths come from the same seeks.
+            (= i k) (>= saved (max minimum remaining))
+            (and shared?
+                 (>= (* 4 misses) k)
+                 (>= saved minimum)) true
             :else
             (let [^objects row (.get rows (quot (* i n) k))
-                  key          (aget row index)]
-              (when (instance? Long key)
-                (if (zero? (long (i/av-size store (:attr probe) key)))
-                  (let [degree (long (i/av-size store (:attr expansion) key))]
-                    (recur (inc i) (if (pos? degree) (inc misses) misses)
-                           (+ saved degree)))
-                  (recur (inc i) misses saved))))))))))
+                  key          (aget row index)
+                  other        (aget row check)]
+              (when (and (instance? Long key)
+                         (instance? Long other))
+                (let [hits (long (i/av-size store (:attr probe) other))]
+                  (if (zero? hits)
+                    (let [attr   (:attr expansion)
+                          degree (long (i/av-size store attr key))]
+                      (recur (inc i) (if (pos? degree) (inc misses) misses)
+                             (+ saved degree) remaining))
+                    (recur (inc i) misses saved
+                           (if shared? 0 (+ remaining hits)))))))))))))
 
 (defn- delay-expansion
   "Split a later independent reverse join into an early existence probe
@@ -298,14 +311,18 @@
                (>= (quot (long (or (:size stage) 0)) 2) size)
                (reverse-link? schema link)
                (reverse-link? schema probe)
-               (= (:index link) (:index probe))
-               (not= (:attr link) (:attr probe))
+               (or (not= (:index link) (:index probe))
+                   (not= (:attr link) (:attr probe)))
+               (dependencies-ready? probe (peek (:steps previous)))
                (every? #(and (nil? (:result %))
                              (safe-merge? schema % true))
                        checks)
                (profitable-probe? (:store db) (peek (:steps (first trace)))
                                   link probe))
-      (assoc-in trace [index :steps 0 :posting-guard] (:attr probe)))))
+      (assoc-in trace [index :steps 0]
+                (cond-> (assoc link :posting-guard (:attr probe))
+                  (not= (:index link) (:index probe))
+                  (assoc :posting-guard-index (:index probe)))))))
 
 (defn- delay-expansions
   [db schema trace]

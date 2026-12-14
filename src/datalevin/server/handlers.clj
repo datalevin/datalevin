@@ -2109,21 +2109,26 @@
         (when-not (auth/has-permission? view-act database-obj target
                                         permissions)
           (raise "Don't have permission to open the database" {}))
-        (let [kv (kv-store deps server skey db-name writing?)]
-          (with-direct-db-transaction-slot
-            deps server db-name writing?
-            (fn []
-              (if (auth/has-permission? alter-act database-obj target
-                                        permissions)
-                (i/open-dbi kv dbi-name opts)
-                (let [installed (i/dbi-opts kv dbi-name)]
-                  (when-not (and installed
-                                 (= installed (merge installed opts)))
-                    (raise "Don't have permission to alter the database" {}))
-                  (i/get-dbi kv dbi-name false))))))
-        ((:update-client deps) server client-id
-         (fn [m] (update-in m [:stores db-name :dbis] conj dbi-name)))
-        (write-complete! deps skey)))))
+        ;; An owner can omit :writing? and wait on its own slot. Reply
+        ;; directly because throwing from the runner aborts the transaction.
+        (if (or writing?
+                (identical? skey (:runner-skey (db-state deps server db-name))))
+          ((:write-message deps) skey cmd/dbi-open-in-transaction)
+          (let [kv (kv-store deps server skey db-name false)]
+            (with-direct-db-transaction-slot
+              deps server db-name false
+              (fn []
+                (if (auth/has-permission? alter-act database-obj target
+                                          permissions)
+                  (i/open-dbi kv dbi-name opts)
+                  (let [installed (i/dbi-opts kv dbi-name)]
+                    (when-not (and installed
+                                   (= installed (merge installed opts)))
+                      (raise "Don't have permission to alter the database" {}))
+                    (i/get-dbi kv dbi-name false)))))
+            ((:update-client deps) server client-id
+             (fn [m] (update-in m [:stores db-name :dbis] conj dbi-name)))
+            (write-complete! deps skey)))))))
 
 (defn list-dbis
   [deps server skey {:keys [args writing?]}]
