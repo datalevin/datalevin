@@ -2,6 +2,7 @@
   (:require
    [clojure.test :refer [deftest is testing]]
    [datalevin.core :as d]
+   [datalevin.query :as query]
    [datalevin.rules :as rules]
    [datalevin.rules.round :as round]))
 
@@ -359,3 +360,66 @@
                             #"Invalid bounded aggregate recursion"
                             (rules/parse-rules program))
           (pr-str program)))))
+
+(def ^:private nearest
+  '[[(seed ?t ?k ?c)
+     [(ground 0) ?t] [(ground [[0 0.0] [1 10.0]]) [[?k ?c]]]]
+    [(score ?t ?id ?k ?sq)
+     (seed ?t ?k ?c) [?id :v ?v]
+     [(- ?v ?c) ?diff] [(* ?diff ?diff) ?sq]]
+    [(means ?t ?k (avg ?v) :with ?id)
+     (score ?t ?id 0 ?a) (score ?t ?id 1 ?b)
+     [(< ?b ?a) ?right] [(get {false 0 true 1} ?right) ?k]
+     [?id :v ?v]]
+    [(seed ?next ?k ?v)
+     (means ?t ?k ?v) [(< ?t 2)] [(inc ?t) ?next]]])
+
+(deftest paired-scalar-rule
+  (let [means '[:find ?t ?k ?v :in $ % :where (means ?t ?k ?v)]
+        score '[:find ?k ?s :in $ % :where (score 0 3 ?k ?s)]
+        opts  {:background-sampling? false}]
+    (with-open [conn (d/create-conn nil {} opts)]
+      (d/transact! conn [{:db/id 1 :v 1} {:db/id 2 :v 1} {:db/id 3 :v 5}])
+      (testing "ties, identical points, then a missing center"
+        (is (= #{[0 0 (double (/ 7 3))]} (d/q means @conn nearest)))
+        (is (= #{[0 25.0] [1 25.0]} (d/q score @conn nearest))))
+      (testing "a third, unrequested score must still be evaluated"
+        (let [extra '[(ground [[0 0.0] [1 10.0] [2 :bad]]) [[?k ?c]]]]
+          (is (thrown? ClassCastException
+                       (d/q means @conn (assoc-in nearest [0 2] extra))))))
+      (d/transact! conn [{:db/id 4 :v 9}])
+      (testing "all rounds agree with materialized scores"
+        (binding [query/*cache?* false]
+          (is (= (binding [rules/*keep-temporal-intermediates* true]
+                   (d/q means @conn nearest))
+                 (d/q means @conn nearest))))))
+    (with-open [conn (d/create-conn nil {:v {:db/cardinality
+                                             :db.cardinality/many}} opts)]
+      (d/transact! conn [{:db/id 1 :v [1 9]}])
+      (testing "an entity can contribute independent scores and values"
+        (is (= #{[0 0 5.0] [0 1 5.0] [1 0 5.0]}
+               (d/q means @conn nearest)))))))
+
+(deftest native-edge-contribution-keys
+  (let [schema  {:edge {:db/valueType :db.type/ref}
+                 :weight {:db/valueType :db.type/long
+                          :db/cardinality :db.cardinality/many}}
+        program '[[(state ?t ?s ?r)
+                   [?s :weight ?r] [(ground 0) ?t]]
+                  [(parts ?t ?d (count ?q) :with ?s)
+                   (state ?t ?s ?r) [?s :edge ?d] [(* ?r 0) ?q]]
+                  [(parts ?t ?d (count ?q) :with ?s)
+                   (state ?t ?d ?v) [(ground :zero) ?s] [(ground 0) ?q]]
+                  [(state ?next ?s ?r)
+                   (parts ?t ?s ?r) [(< ?t 1)] [(inc ?t) ?next]]]
+        query   '[:find ?n . :in $ % :where (parts 0 2 ?n)]]
+    (with-open [conn (d/create-conn nil schema {:background-sampling? false})]
+      (d/transact! conn [{:db/id 1 :edge 2 :weight [7]}
+                         {:db/id 2 :edge 2 :weight [8]}])
+      (is (= 3 (d/q query @conn program)))
+      (testing "a second weight for one source cannot double its contribution"
+        (d/transact! conn [[:db/add 1 :weight 9]])
+        (is (= 3 (d/q query @conn program))))
+      (testing "a numeric witness can overlap the edge branch"
+        (is (= 2 (d/q query @conn
+                      (assoc-in program [2 2] '[(ground 1) ?s]))))))))

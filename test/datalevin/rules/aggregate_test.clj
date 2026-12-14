@@ -157,3 +157,42 @@
                     [[(t (sum ?x)) [?e :v ?x] (not (t ?x))]]]]
     (is (thrown? clojure.lang.ExceptionInfo (rules/parse-rules program))
         (pr-str program))))
+
+(deftest scalar-contributions
+  (let [rows    [[1 :v 1] [1 :v 1] [2 :v 1] [3 :v 3]]
+        program '[[(stats ?k (sum ?x) (avg ?x) (count ?x) :with ?id)
+                   [?id :v ?v]
+                   [(< ?v 2) ?small]
+                   [(get {false :big true :small} ?small) ?k]
+                   [(* ?v ?v) ?x]]
+                  [(only (sum ?x) :with ?id)
+                   [?id :v ?v]
+                   [(< ?v 2) ?small]
+                   [(get {false 2} ?small) ?d]
+                   [(/ ?v ?d) ?x]]
+                  [(unique (sum ?x))
+                   [?id :v ?v] [(* ?v ?v) ?x]]
+                  [(checked (sum ?x) :with ?id)
+                   [?id :v ?v] [(inc ?v) ?u] [(* ?u ?u) ?x]]
+                  [(matched (sum ?v) :with ?id)
+                   [?id :v ?v] [(+ ?v 0) ?same] [(* ?same ?same) ?v]]]]
+    (is (= #{[:small 2 1.0 2] [:big 9 9.0 1]}
+           (d/q '[:find ?k ?s ?a ?n :in $ % :where (stats ?k ?s ?a ?n)]
+                rows program)))
+    (is (= #{[3/2]} (d/q '[:find ?x :in $ % :where (only ?x)] rows program)))
+    (is (= #{[10]} (d/q '[:find ?x :in $ % :where (unique ?x)] rows program)))
+    (is (= #{[2]} (d/q '[:find ?x :in $ % :where (matched ?x)] rows program)))
+    (is (thrown? ArithmeticException
+                 (d/q '[:find ?x :in $ % :where (checked ?x)]
+                      [[1 :v Long/MAX_VALUE]] program)))))
+
+(deftest overlapping-contribution-witnesses
+  (let [program '[[(parts ?dst (count ?q) :with ?src)
+                   [?src :edge ?dst] [?src :value ?v] [(/ ?v 2) ?q]]
+                  [(parts ?to (count ?z) :with ?id)
+                   [?to :node _] [(ground :zero) ?id] [(ground 0) ?z]]]
+        rows    [[:zero :edge 4] [:zero :value 0] [4 :node true]
+                 [1 :edge 4] [1 :edge 4] [1 :value 2]
+                 [2 :edge 4] [2 :value 2]]]
+    (is (= #{[4 3]}
+           (d/q '[:find ?d ?n :in $ % :where (parts ?d ?n)] rows program)))))

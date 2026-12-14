@@ -17,23 +17,55 @@
    [datalevin.query.source.runtime :as rt]
    [datalevin.timeout :as timeout]))
 
+(defn- structure
+  "A generated query as explanations may show it: its shape only. Options
+  such as authorization are dropped, and every constant in a clause becomes
+  _, except attributes of patterns."
+  [query]
+  (let [constant? #(not (or (symbol? %) (coll? %)))
+        clause    (fn clause [form]
+                    (cond
+                      (and (vector? form)
+                           (not (coll? (first form))))
+                      ;; A pattern: [src? e a v], with the attribute kept.
+                      (let [at (if (and (symbol? (first form))
+                                        (.startsWith (name (first form)) "$"))
+                                 2
+                                 1)]
+                        (vec (map-indexed
+                               (fn [i x]
+                                 (cond (and (= i at) (keyword? x)) x
+                                       (constant? x)               '_
+                                       :else                       (clause x)))
+                               form)))
+                      (coll? form)
+                      (into (empty form)
+                            (map #(if (constant? %) '_ (clause %)))
+                            (cond-> form (seq? form) reverse))
+                      :else form))]
+    (cond-> (select-keys query [:find :with :in])
+      (:where query)  (assoc :where (mapv clause (:where query)))
+      (:having query) (assoc :having (mapv clause (:having query))))))
+
 (defn- pre-aggregated
   "Run the source part first, then the rest of the query over its partial
   aggregates, under one runtime and its limits. A plan-only explanation
   plans the rest of the query over no partial rows."
   [runtime {:keys [inner inner-args outer outer-args]} explain-options
    reduction]
-  (let [rows #(program/query! runtime inner inner-args)]
+  (let [;; Partial rows feed the outer query; only its rows are results.
+        staged  (assoc runtime :intermediate? true)
+        rows    #(program/query! staged inner inner-args)]
     (if (nil? explain-options)
       (program/query! runtime outer (conj outer-args (rows)) nil reduction)
-      (let [inner-plan (program/explain! runtime inner inner-args
+      (let [inner-plan (program/explain! staged inner inner-args
                                          explain-options)
             partials   (if (:run? explain-options) (rows) [])]
         (assoc (program/explain! runtime outer (conj outer-args partials)
                                  explain-options)
                :pre-aggregate {:inner       inner-plan
-                               :inner-query inner
-                               :outer-query outer})))))
+                               :inner-query (structure inner)
+                               :outer-query (structure outer)})))))
 
 (defn- memory-limit?
   [e]

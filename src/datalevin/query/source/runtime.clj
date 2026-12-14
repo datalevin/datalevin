@@ -267,9 +267,12 @@
 
 (defn charge-result!
   "Check all output limits while sizing, then atomically reserve one result row
-  and its retained/result bytes. A quota overflow is never a semantic limit."
+  and its retained/result bytes. A quota overflow is never a semantic limit.
+  In an :intermediate? runtime, whose rows feed another query rather than
+  the caller, only retained bytes are charged."
   [runtime row]
-  (charge-value! runtime row value/value-charge 256 1 true))
+  (charge-value! runtime row value/value-charge 256 1
+                 (not (:intermediate? runtime))))
 
 (defn chunked-charger
   "Charge many retained values with the checks of charge-copy! and
@@ -292,6 +295,9 @@
         rows         (volatile! 0)
         result-bytes (volatile! 0)
         charges      (long-array 1)
+        ;; Rows of an :intermediate? runtime feed another query: they are
+        ;; copied and retained like results but not counted as results.
+        final?       (not (:intermediate? runtime))
         maxima       {:retained-bytes (long (:retained-bytes limits))
                       :result-bytes   (long (:result-bytes limits))
                       :result-rows    (long (:result-rows limits))}
@@ -333,7 +339,7 @@
                         (vreset! usage (control/usage control))
                         (check-limit! :retained-bytes
                                       (value/add-charge base (held)))
-                        (when result?
+                        (when (and result? final?)
                           (check-limit! :result-bytes
                                         (value/add-charge base-out @bytes))))
              ;; A zero increment adds no bytes. A size hook that reserves
@@ -346,7 +352,7 @@
                                                                increment))
                               (check!))))]
          (check!)
-         (when result?
+         (when (and result? final?)
            (check-limit! :result-rows (value/add-charge @rows 1)))
          (value/copy-charge x observe!)
          (let [copy (when result?
@@ -356,7 +362,7 @@
                                                (if (identical? copy x)
                                                  @bytes
                                                  (held))))
-           (when result?
+           (when (and result? final?)
              (vreset! rows (value/add-charge @rows 1))
              (vreset! result-bytes (value/add-charge @result-bytes @bytes)))
            (let [n (inc (aget charges 0))]

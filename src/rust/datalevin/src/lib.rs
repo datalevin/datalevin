@@ -504,32 +504,7 @@ impl Database {
     pub fn transact_with_op(&self, tx_data: &Value, client_op_id: [u8; 16]) -> Result<Value> {
         #[cfg(feature = "client")]
         {
-            let nippy_tx = to_nippy(tx_data)?;
-            let simulated = NippyValue::Bool(false);
-            let args = NippyValue::Vector(vec![nippy_tx.clone(), simulated]);
-            // request-hash = hex SHA-256 of the Nippy freeze of
-            // [:tx-data+db-info db-name false txs] (client_op.clj).
-            let payload = NippyValue::Vector(vec![
-                NippyValue::Keyword(Keyword::from("tx-data+db-info")),
-                NippyValue::Text(self.name.clone()),
-                NippyValue::Bool(false),
-                nippy_tx,
-            ]);
-            let frozen = datalevin_codec::nippy::fast_freeze(&payload)
-                .map_err(|e| Error::new(ErrorKind::Protocol(e.to_string()), e.to_string()))?;
-            let hash = {
-                use sha2::Digest as _;
-                let digest = sha2::Sha256::digest(&frozen);
-                format!("{digest:x}")
-            };
-            let req = client_request("tx-data+db-info", &self.name, Some(args))
-                .with("mode", NippyValue::Keyword(Keyword::from("request")))
-                .with("client-op-id", NippyValue::Uuid(client_op_id))
-                .with("client-op-hash", NippyValue::Text(hash))
-                .with(
-                    "client-op-response-kind",
-                    NippyValue::Keyword(Keyword::from("tx-data+db-info")),
-                );
+            let req = build_tx_request(&self.name, tx_data, client_op_id, false)?;
             self.conn.client()?.call(&req).map_err(Error::from)
         }
         #[cfg(not(feature = "client"))]

@@ -262,6 +262,9 @@
                        (empty? (set/intersection aggregated rest-vars))
                        (empty? (set/intersection aggregated (set groups)))
                        (every? single? k)
+                       ;; The partial rows bind K in the outer :in; a scalar
+                       ;; input there would bind its variable twice.
+                       (not-any? #(contains? scalars %) k)
                        (every? (fn [[op v]] (or (= 'count op) (decimal? v)))
                                aggregates))
               (let [taken    (into (vars qm) (keys sources))
@@ -318,7 +321,8 @@
                                      rest-where))
                  :inner-args (into [(sources source)] (map scalars) used)
                  :outer      outer
+                 ;; By binding, not value: nil is a legitimate argument.
                  :outer-args (into []
-                                   (keep (fn [[binding argument]]
-                                           (when (keep-in binding) argument)))
+                                   (comp (filter (comp keep-in first))
+                                         (map second))
                                    (map vector in arguments))}))))))))

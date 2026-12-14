@@ -8,7 +8,7 @@
 ;; You must not remove this notice, or any other, from this software.
 ;;
 (ns ^:no-doc datalevin.query.optimizer.triangle
-  "Plan vertex filters, overlapping triangles and four-cycle joins."
+  "Plan vertex filters, overlapping triangles and short cycle joins."
   (:require
    [datalevin.db :as db]
    [datalevin.query.parallel :as parallel]
@@ -106,56 +106,78 @@
                           :operator (:operator output)
                           :domain-clauses (vec residual))))))))))
 
-(defn four-cycle
-  "Split a simple four-cycle into two paths from a to c. Each step records
-  its relation and whether to traverse that relation in reverse."
+(defn cycle-layouts
+  "A simple graph on four or five vertices of degree two is one cycle.
+  Walk two edges in both directions from each possible start vertex.
+  In a five-cycle the remaining edge connects the two endpoints."
   [symbols edges]
-  (when (and (= 4 (count edges))
-             (every? some? edges))
-    (let [pairs  (mapv #(subvec % 0 2) edges)
-          vars   (set symbols)
-          degree (frequencies (mapcat identity pairs))]
-      (when (and (= 4 (count vars) (count (set (map set pairs))))
-                 (every? shape/binding-var? vars)
-                 (= degree (zipmap vars (repeat 2)))
-                 (every? #(not= (first %) (second %)) pairs))
-        (let [steps (into {} (mapcat (fn [[x y label]]
-                                       [[[x y] [label false]]
-                                        [[y x] [label true]]])
-                                     edges))]
-          (for [a symbols
-                :let [[x y] (filter #(steps [a %]) symbols)
-                      c     (first (disj vars a x y))]
-                [b d] [[x y] [y x]]]
-            {:columns (mapv {a 0 b 1 c 2 d 3} symbols)
-             :paths   (mapv steps [[a b] [b c] [a d] [d c]])}))))))
+  (let [n (count symbols)]
+    (when (and (#{4 5} n)
+               (= n (count edges))
+               (every? some? edges))
+      (let [pairs  (mapv #(subvec % 0 2) edges)
+            vars   (set symbols)
+            degree (frequencies (mapcat identity pairs))]
+        (when (and (= n (count vars) (count (set (map set pairs))))
+                   (every? shape/binding-var? vars)
+                   (= degree (zipmap vars (repeat 2)))
+                   (every? #(not= (first %) (second %)) pairs))
+          (let [steps (into {} (mapcat (fn [[x y label]]
+                                         [[[x y] [label false]]
+                                          [[y x] [label true]]])
+                                       edges))
+                adj   (fn [a] (filter #(steps [a %]) symbols))]
+            (for [a symbols
+                  :let [[x y] (adj a)]
+                  [b d] [[x y] [y x]]
+                  :let [c (first (remove #{a} (adj b)))
+                        e (first (remove #{a} (adj d)))]]
+              {:columns (mapv (zipmap (take n [a b c d e]) (range n)) symbols)
+               :paths   (mapv steps (cond-> [[a b] [b c] [a d] [d e]]
+                                      (= n 5) (conj [e c])))})))))))
 
-(defn- alternate-columns
-  "An alternating self-join can swap the indexes if the other split
-  also satisfies all filters on the first path."
-  [layouts [[label reverse? :as step] next-step ad dc]]
-  (when (and (= step ad)
-             (= next-step dc [label (not reverse?)]))
-    (some (fn [{:keys [paths columns]}]
-            (when (= next-step (first paths)) columns))
-          layouts)))
+(defn- reverse-step [[label backwards?]]
+  [label (not backwards?)])
+
+(defn- alternate-split
+  "When both paths use the same two steps, the other split goes out
+  and back on each relation. Only consider legal filtered layouts."
+  [layouts [ab bc ad dc extra]]
+  (when (and (nil? extra)
+             (= ab ad)
+             (= bc dc)
+             (not= ab bc))
+    (let [ba (reverse-step ab)
+          cb (reverse-step bc)]
+      (some (fn [{:keys [paths] :as layout}]
+              (when (or (= paths [ba ab bc cb])
+                        (= paths [bc cb ba ab]))
+                layout))
+            layouts))))
+
+(defn- fits? [sizes paths]
+  (let [cost (reduce + (map (comp sizes first) (distinct paths)))]
+    (<= (* 256 cost) (quot (.maxMemory (Runtime/getRuntime)) 8))))
 
 (defn- choose-paths
   "Prefer the smallest driving relation, then fewer adjacency indexes.
-  Budget for distinct directions and one vertex's two-hop groups."
+  Include any extra directions needed for a second split in the budget."
   [layouts sizes]
-  (let [rank (fn [{:keys [paths]}]
-               [(sizes (ffirst paths)) (count (distinct paths))])
-        best (first (sort-by rank layouts))
-        rows (mapv (comp sizes first) (:paths best))
-        n    (long (apply min rows))
-        cost (reduce + (map (comp sizes first) (distinct (:paths best))))]
+  (let [rank  (fn [{:keys [paths]}]
+                [(sizes (ffirst paths)) (count (distinct paths))])
+        best  (first (sort-by rank layouts))
+        paths (:paths best)
+        rows  (mapv (comp sizes first) paths)
+        n     (long (apply min rows))]
     (when (and (<= 256 n)
                (<= (apply max rows) (* 8 n))
-               (<= (* 256 cost) (quot (.maxMemory (Runtime/getRuntime)) 8)))
-      (assoc best
-             :alternate-columns (alternate-columns layouts (:paths best))
-             :summary {:cycle-length 4 :access :hash :input-rows rows}))))
+               (fits? sizes paths))
+      (let [other (alternate-split layouts paths)]
+        (cond-> (assoc best :summary {:cycle-length (count paths)
+                                      :access :hash :input-rows rows})
+          (and other
+               (fits? sizes (into paths (:paths other))))
+          (assoc :alternate other))))))
 
 (defn cycle-choice
   "Bind every comparison on the first path, or start both paths at a
@@ -200,16 +222,72 @@
           (recur (inc i) (+ n (* k k))))
         n))))
 
+(defn- path-count
+  "Sum second-hop degrees once per incoming edge, without expanding paths."
+  ^long [^LongObjectHashMap ab ^LongObjectHashMap bc]
+  (let [it (.iterator (.values ab))]
+    (loop [n 0]
+      (if (.hasNext it)
+        (let [bs (.longIterator ^LongHashSet (.next it))]
+          (parallel/check!)
+          (recur
+            (long
+              (loop [sum n
+                     i   0]
+                (if (.hasNext bs)
+                  (let [^LongHashSet cs (.get bc (.next bs))]
+                    (when (== 1023 (bit-and i 1023)) (parallel/check!))
+                    (recur (if cs (+ sum (.size cs)) sum) (inc i)))
+                  sum)))))
+        n))))
+
+(defn- exceeds-degree? [^LongObjectHashMap graph ^long limit]
+  (let [it (.iterator (.values graph))]
+    (loop [i 0]
+      (when (.hasNext it)
+        (when (zero? (bit-and i 1023)) (parallel/check!))
+        (or (> (.size ^LongHashSet (.next it)) limit)
+            (recur (inc i)))))))
+
+(defn- price-splits
+  "Only invert a second relation when expansion can pay for the extra
+  indexes. A repeated count visits the original path once and can use
+  the size of the second list directly for a functional first step."
+  [[ab bc] indexes {:keys [input-rows operator path-filters]} invert]
+  (let [cb     (reverse-step bc)
+        x      (indexes ab)
+        y      (indexes bc)
+        once?  (and (= operator :cycle-count)
+                    (nil? path-filters))
+        copies (if once? 1 2)
+        n      (long (first input-rows))
+        m      (long (second input-rows))
+        budget (* 8 (+ n m))]
+    (if (= ab cb)
+      [(two-hop-count y) (two-hop-count x) indexes]
+      (when (and (or (not once?) (< (.size ^LongObjectHashMap x) n))
+                 (< (.size ^LongObjectHashMap y) m)
+                 (exceeds-degree? y (quot budget (* copies n))))
+        (let [current (* copies (path-count x y))]
+          (when (> current budget)
+            (let [back  (invert y)
+                  other (+ (two-hop-count x) (two-hop-count back))]
+              [current other
+               (if (< other current)
+                 (assoc indexes cb back (reverse-step ab) (invert x))
+                 indexes)])))))))
+
 (defn orient-cycle
-  "After indexing an alternating self-join, either split uses the same
-  two indexes. Rotate the columns with the paths if the other split wins."
-  [{:keys [alternate-columns columns summary]} [ab bc :as graphs]]
-  (if alternate-columns
-    (let [current (two-hop-count bc)
-          other   (two-hop-count ab)
-          report  (assoc summary :path-counts [current other]
-                         :rotated? (< other current))]
-      (if (< other current)
-        [[bc ab bc ab] alternate-columns report]
-        [graphs columns report]))
-    [graphs columns summary]))
+  "Choose the cheaper legal split. Report per-side counts for self-joins."
+  [{:keys [paths alternate columns summary]} indexes invert]
+  (if-let [[current other graphs]
+           (when alternate
+             (price-splits paths indexes summary invert))]
+    (let [rotate? (< (long other) (long current))
+          choice  (when rotate? alternate)
+          key     (if (= (first paths) (reverse-step (second paths)))
+                    :path-counts :split-costs)]
+      [(mapv graphs (:paths choice paths))
+       (:columns choice columns)
+       (assoc summary :rotated? rotate? key [current other])])
+    [(mapv indexes paths) columns summary]))

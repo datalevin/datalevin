@@ -30,3 +30,14 @@
   `datalevin.protocol/read-value`."
   [format payload opts]
   (adapter/call! :protocol/read-value [format payload opts]))
+
+(defn receive-messages
+  "Decode every complete frame in `bytes` on the selected backend."
+  [bytes]
+  (adapter/call! :protocol/receive-messages [bytes]))
+
+(defn try-receive
+  "Try to decode one frame from `bytes` on the selected backend:
+  `{:message value-or-nil :buffer unconsumed-bytes}`."
+  [bytes]
+  (adapter/call! :protocol/try-receive [bytes]))

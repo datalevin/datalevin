@@ -7,6 +7,7 @@
    [datalevin.relation :as r]
    [datalevin.rules.aggregate :as aggregate]
    [datalevin.rules.clause :as clause]
+   [datalevin.rules.paired :as paired]
    [datalevin.rules.relation :as rel]
    [datalevin.timeout :as timeout]
    [datalevin.util :refer [raise]])
@@ -256,8 +257,9 @@
                    (get inputs (second bound))
                    (second bound))
         program  (reduce-kv #(assoc %1 %3 (rules %2)) rules aliases)
-        local    (assoc (select-keys context [:sources :rules-deps])
-                        :rules program)
+        local    (cond-> (assoc (select-keys context [:sources :rules-deps])
+                               :rules program)
+                   optimize? (assoc :rule-call-fn (:rule-call-fn context)))
         history  (FastList.)]
     (when-not (= (count args) (count columns))
       (raise "Arity mismatch for bounded rule " name
@@ -271,6 +273,10 @@
                           (> limit 1))
                    (initial-relations context invariants eval-branch resolve-fn)
                    (:rule-rels context))
+          stages (if (and (:rule-call-fn local)
+                          (empty? inputs))
+                   (paired/plan stages name same aliases)
+                   stages)
           live   (keys aliases)
           final  (final-stages stages same name)]
       (loop [t        0
@@ -280,12 +286,20 @@
               phase (if (zero? t) :initial :later)
               current
               (reduce
-                (fn [rels stage]
-                  (let [id  (:name stage)
-                        ctx (assoc local :rule-rels rels)]
-                    (assoc rels id
-                           (run-stage ctx id (phase stage) inputs eval-body
-                                      eval-branch resolve-fn))))
+                (fn [rels {:keys [skip-pair paired] :as stage}]
+                  (let [id (:name stage)]
+                    (if (and skip-pair
+                             (paired/available? rels skip-pair))
+                      (dissoc rels id)
+                      (let [[producer combined] paired
+                            forms (if (and paired
+                                           (not (contains? rels producer)))
+                                    combined
+                                    (phase stage))
+                            ctx   (assoc local :rule-rels rels)]
+                        (assoc rels id
+                               (run-stage ctx id forms inputs eval-body
+                                          eval-branch resolve-fn))))))
                 start (if (= t limit) final stages))
               done? (or (= t limit)
                         (not-any? #(r/rel-not-empty (current (:name %)))

@@ -22,8 +22,7 @@
    [datalevin.utl GroupedAggregate GroupedAggregate$Result NumberOps]
    [java.util Map Set List]
    [datalevin.utl QueryKey$KeyMap QueryKey$KeySet]
-   [org.eclipse.collections.impl.list.mutable FastList]
-   [org.roaringbitmap RoaringBitmap]))
+   [org.eclipse.collections.impl.list.mutable FastList]))
 
 (def ^:dynamic *keyed-group-reduction?*
   "Whether a terminal high-fanout fragment may feed an exact keyed aggregate
@@ -412,25 +411,6 @@
 
 (def ^:private ^:const ^long min-witness-check-rows 32768)
 
-(defn- distinct-witness?
-  [^List tuples ^long column deadline]
-  (let [first-value (aget ^objects (.get tuples 0) column)]
-    (when (int? first-value)
-      ;; Keep the proof within one bitmap, including for large entity IDs.
-      (let [high-bits (bit-shift-right (long first-value) 32)
-            seen      (RoaringBitmap.)
-            n         (.size tuples)]
-        (loop [i 0]
-          (if (< i n)
-            (let [value (aget ^objects (.get tuples i) column)]
-              (when (zero? (bit-and i 4095))
-                (timeout/assert-time-left deadline))
-              (when (and (int? value)
-                         (= high-bits (bit-shift-right (long value) 32))
-                         (.checkedAdd seen (unchecked-int (long value))))
-                (recur (unchecked-inc-int i))))
-            true))))))
-
 (def ^:private ^:const ^long min-primitive-count-rows 32768)
 
 (defn- reduce-groups
@@ -525,7 +505,8 @@
                  (every? #(contains? attrs %) symbols))
         (let [deadline timeout/*deadline*]
           (when (or known-distinct?
-                    (distinct-witness? tuples (long (attrs witness)) deadline))
+                    (group/distinct-witness? tuples (long (attrs witness))
+                                             deadline))
             (let [result (reduce-groups tuples plans deadline)
                   rows   (.rows result)
                   rows   (if expressions?

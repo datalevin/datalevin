@@ -661,3 +661,108 @@
         (let [p (d/explain {:run? true} form @conn)]
           (is (nil? (get-in p [:plan :cycle-length])))
           (is (= (ordinary form @conn) (:result p))))))))
+
+(deftest two-relation-cycle-skew
+  (let [query '[:find ?p ?u ?f ?t :in $a $b :where
+                [$a ?p ?t] [$b ?f ?t] [$a ?p ?u] [$b ?f ?u]]
+        total (into '[:find (count ?p) . :with ?t ?f ?u :in $a $b]
+                    (drop 8 query))
+        a     (pad (conj (mapv #(vector % 7) (range 100)) [1 7] [1 8]))
+        b     (pad (conj (mapv #(vector % 7) (range 100 210)) [110 8]))]
+    (doseq [form [query total (conj query '[(< ?p ?t)])]]
+      (let [p (d/explain {:run? true} form a b)]
+        (is (true? (get-in p [:plan :rotated?])))
+        (is (= (binding [triangle/*enabled?* false
+                         q/*cache?*          false]
+                 (d/q form a b))
+               (:result p)))))
+    (let [base (pad [])]
+      (is (= 256 (d/q total base base))))))
+
+(deftest repeated-path-counts
+  (let [query '[:find (count ?a) . :with ?b ?c ?d :in $ab $bc :where
+                [$ab ?a ?b] [$bc ?b ?c] [$ab ?a ?d] [$bc ?d ?c]]
+        ab    (pad [[1 2] [1 3] [1 4] [5 2] [6 8]])
+        bc    (pad [[2 0] [2 0] [2 1] [3 0] [4 0] [4 1]])
+        check (conj query '[(< ?b 4)])]
+    ;; Start 1 contributes 3² + 2², start 5 contributes two singletons.
+    (is (= 15 (d/q query ab bc)))
+    (is (= 10 (d/q check ab bc)))
+    (doseq [form [query check]]
+      (let [p (d/explain {:run? true} form ab bc)]
+        (is (= :cycle-count (get-in p [:plan :operator])))
+        (is (= (binding [triangle/*enabled?* false
+                         q/*cache?*          false]
+                 (d/q form ab bc))
+               (:result p)))))))
+
+(def ^:private pentagon
+  '[:find ?d ?c ?e ?b ?a :in $r :where
+    [$r ?c ?d] [$r ?e ?a] [$r ?d ?e] [$r ?a ?b] [$r ?b ?c]])
+
+(deftest five-cycle-bindings
+  (let [rows  (pad [[1 2] [2 3] [3 4] [4 5] [5 1] [1 2] [0 0] [-1 -1]])
+        total (into '[:find (count ?a) . :with ?c ?d ?e ?b :in $r]
+                    (drop 8 pentagon))
+        p     (d/explain {:run? true} pentagon rows)]
+    (is (= 5 (get-in p [:plan :cycle-length])))
+    (is (= 7 (get-in p [:plan :assignments])))
+    (is (= (ordinary pentagon rows) (:result p)))
+    (is (= 7 (ordinary total rows) (d/q total rows)))
+    (is (nil? (d/q total (pad []))))
+    (is (empty? (d/q pentagon (pad []))))
+    (doseq [form [(conj pentagon '[(< ?a ?d)])
+                  (conj total '[(not= ?b ?d)])]]
+      (let [plan (d/explain {:run? true} form rows)]
+        (is (= 5 (get-in plan [:plan :cycle-length])))
+        (is (= (ordinary form rows) (:result plan)))))
+    (doseq [form [(into '[:find ?a ?b :in $r] (drop 8 pentagon))
+                  (conj pentagon '[$r ?a ?d])]]
+      (let [plan (d/explain {:run? true} form rows)]
+        (is (nil? (get-in plan [:plan :cycle-length])))
+        (is (= (ordinary form rows) (:result plan)))))))
+
+(deftest five-cycle-directions
+  (let [rng   (Random. 73)
+        rows  (vec (repeatedly 270
+                               #(vector (.nextInt rng 80) (.nextInt rng 80))))
+        pairs '[[?c ?d] [?a ?b] [?e ?a] [?b ?c] [?d ?e]]]
+    (doseq [mask (range 32)]
+      (let [patterns (map-indexed
+                       (fn [i [a b]]
+                         (if (bit-test mask i) ['$r b a] ['$r a b]))
+                       pairs)
+            form     (into '[:find ?c ?a ?e ?b ?d :in $r :where] patterns)
+            plan     (d/explain {:run? true} form rows)]
+        (is (= 5 (get-in plan [:plan :cycle-length])))
+        (is (= (ordinary form rows) (:result plan)))))))
+
+(deftest separate-five-cycle-relations
+  (let [form '[:find ?a ?b ?c ?d ?e :in $ab $bc $ec $ad $de :where
+               [$ad ?a ?d] [$ab ?a ?b] [$bc ?b ?c] [$ec ?e ?c] [$de ?d ?e]]
+        args [(pad [[1 2] [1 3]]) (pad [[2 4] [3 4]])
+              (mapv object-array (pad [[6 4] [7 4] [8 9]]))
+              (pad [[1 5]]) (pad [[5 6] [5 7] [5 8]])]
+        p    (apply d/explain {:run? true} form args)]
+    (is (= 5 (get-in p [:plan :cycle-length])))
+    (is (= #{[1 2 4 5 6] [1 3 4 5 6] [1 2 4 5 7] [1 3 4 5 7]}
+           (:result p)
+           (binding [triangle/*enabled?* false
+                     q/*cache?*          false]
+             (apply d/q form args))))))
+
+(deftest indexed-five-cycle
+  (with-open [conn (d/create-conn nil {:link many-ref
+                                       :kind {:db/valueType :db.type/long}})]
+    (d/transact! conn
+                 (mapv (fn [i]
+                         {:db/id i :link [i (inc (mod i 300))]
+                          :kind (mod i 2)})
+                       (range 1 301)))
+    (let [form '[:find (count ?a) . :with ?b ?c ?d ?e :where
+                 [?c :link ?d] [?e :link ?a] [?a :link ?b]
+                 [?d :link ?e] [?b :link ?c] [?d :kind 0]]
+          p    (d/explain {:run? true} form @conn)]
+      (is (= 5 (get-in p [:plan :cycle-length])))
+      (is (= 150 (get-in p [:plan :domain-size])))
+      (is (= 150 (ordinary form @conn) (:result p))))))

@@ -56,7 +56,7 @@
    [datalevin.relation Relation]
    [org.eclipse.collections.impl.list.mutable FastList]))
 
-(declare resolve-clause)
+(declare resolve-clause -call-fn)
 
 ;; Retain the existing entry points for query callers.
 (def ^Relation empty-rel binding/empty-rel)
@@ -123,8 +123,15 @@
 
 (defn solve-rule
   [context clause]
-  (let [[rule-name & args] clause]
-    (rules/solve-stratified context rule-name args resolve-clause)))
+  (let [[rule-name & args] clause
+        plan (meta (get (:rules context) rule-name))
+        ctx  (if (and (or (::rule-clause/aggregate plan)
+                          (::rule-clause/rounds plan))
+                      (not (:prepare-call context))
+                      (not (:rule-call-fn context)))
+               (assoc context :rule-call-fn -call-fn)
+               context)]
+    (rules/solve-stratified ctx rule-name args resolve-clause)))
 
 ;; binding
 

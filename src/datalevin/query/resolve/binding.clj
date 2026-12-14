@@ -231,3 +231,19 @@
         (when (tuple-product-match? left-tuple right-tuple product-plan)
           (.add res (r/join-tuples left-tuple left-idxs
                                    right-tuple right-idxs)))))))
+
+(defn project-row!
+  "Run filters and scalar assignments in order on a borrowed row. A nil
+  binding drops the row, while false is a valid scalar value."
+  [^objects operations ^objects row]
+  (let [n (alength operations)]
+    (loop [i 0]
+      (if (= i n)
+        true
+        (let [[index call] (aget operations i)
+              value        (call row)]
+          (if (nil? index)
+            (when value (recur (inc i)))
+            (when-not (nil? value)
+              (aset row (int index) value)
+              (recur (inc i)))))))))

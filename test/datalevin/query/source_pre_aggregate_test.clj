@@ -97,6 +97,12 @@
     (is (= '[$crm ?lo ?hi [?inc ...]] (pop (:in outer))))
     (is (= [crm 1 2 [5 6]] outer-args))))
 
+(deftest nil-arguments-keep-their-place
+  (let [q (assoc spend :in '[$txn ?z $crm ?lo ?hi])
+        {:keys [outer outer-args]} (pre/split q [txn nil crm 1 2])]
+    (is (= '[?z $crm ?lo ?hi] (pop (:in outer))))
+    (is (= [nil crm 1 2] outer-args))))
+
 (deftest unsafe-shapes-are-left-alone
   (let [variant (fn [f] (pre/split (f spend) args))]
     (testing "partials that do not add exactly"
@@ -144,6 +150,8 @@
         (is (nil? (pre/split (update spend :in conj binding)
                              (conj args argument)))
             (pr-str binding))))
+    (testing "a join key given as a scalar input"
+      (is (nil? (pre/split (update spend :in conj '?pos) (conj args 1)))))
     (testing "a decimal context changes decimal addition"
       (is (nil? (binding [*math-context* java.math.MathContext/DECIMAL64]
                   (pre/split spend args)))))

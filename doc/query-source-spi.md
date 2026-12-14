@@ -1020,34 +1020,42 @@ is reported. Estimates, execution and the rerun each get a fresh runtime,
 so a failed one cannot cancel the next, but they share one
 `:external-requests` limit: each new runtime starts with the requests that
 earlier ones sent.
-Only joins with another compute context are split; joins within one
-context delegate whole, and native joins delegate grouped fragments. The `$S` patterns on
-`?t`, and the scalar predicates over their variables and scalar inputs, run
-as a child query grouped by K: the variables of that part that the rest of
-the query or the result uses. The child query shares the invocation's
-control and limits, so a source that delegates whole queries computes the
-groups itself. The rest of the query then reads the partial rows as a
-relation input, with K outside the result in `:with`, and adds the partials.
-Single-body rules are inlined first, so their `$S` patterns can join the part.
+
+Only joins with another compute context are split; joins within one context
+delegate whole, and native joins delegate grouped fragments. The `$S` patterns
+on `?t`, and the scalar predicates over their variables and scalar inputs, run
+as a child query grouped by K: the variables of that part that the rest of the
+query or the result uses. The child query shares the invocation's control and
+limits, so a source that delegates whole queries computes the groups itself.
+The rest of the query then reads the partial rows as a relation input, with K
+outside the result in `:with`, and adds the partials. Partial rows are
+retained like any intermediate rows but are not results: `:result-rows` and
+`:result-bytes` count only the final rows. Single-body rules are inlined
+first, so their `$S` patterns can join the part.
 
 The rewrite applies only when it gives the same answer: `?t` is in `:find`
 or `:with`, the rest of the query does not use `?t` or the aggregated
 variables, every K variable is the value of a cardinality-one attribute of
 `?t`, other `:with` variables are grouping variables, and each aggregate is
 `count` or a `sum` of a `:bigdec` attribute without a bound
-`*math-context*`, and no collection, tuple or relation input binds a
-variable of the `$S` part. The child query takes only sources and scalars,
-so such a binding would restrict rows after grouping; bindings of the
-rest's variables stay in the outer query. Each `?t` then has one K value, and each (K value, group)
+`*math-context*`. Each `?t` then has one K value, and each (K value, group)
 pair contributes once, as each `?t` did. Long sums can overflow at a
 different step, and floating sums depend on order, so they stay unsplit.
+The child query takes only sources and scalars, so a collection, tuple or
+relation input that binds a variable of the `$S` part would restrict rows
+only after grouping; such queries stay unsplit, while bindings of the
+rest's variables stay in the outer query. A K variable given as a scalar
+input also stays unsplit, because the partial rows bind K in the outer
+query.
 `:having` may test the aggregates that `:find` returns; it tests their
 combined values. Queries with ordering, limits, or other find shapes stay
 unsplit. Set `:planning {:pre-aggregate? false}` to disable the rewrite.
 An explanation of a split query adds `:pre-aggregate` with the child
-query's explanation and both generated queries. A plan-only explanation
-plans the outer query over no partial rows; it shows the fallback split
-only when executed.
+query's explanation and the shape of both generated queries: `:find`,
+`:with`, `:in`, and clauses with every constant except pattern attributes
+shown as `_`. Their `:query-source` options, including authorization, are
+not shown. A plan-only explanation plans the outer query over no partial
+rows; it shows the fallback split only when executed.
 
 A nested grouped `q` can use a batched lookup when a mandatory outer EAV
 pattern restricts its single group key by a literal attribute value. The

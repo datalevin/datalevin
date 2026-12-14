@@ -9,7 +9,33 @@
    [datalevin.buffer :as bf]
    [datalevin.constants :as c]
    [datalevin.protocol :as p]
-   [datalevin.test-adapter :as adapter]))
+   [datalevin.test-adapter :as adapter])
+  (:import
+   [java.nio ByteBuffer]
+   [java.util Arrays]))
+
+(defn- try-receive* [^bytes bytes]
+  (let [bb (ByteBuffer/wrap bytes)]
+    (if (or (< (alength bytes) c/message-header-size)
+            (< (alength bytes) (.getInt bb 1)))
+      {:message nil :buffer bytes}
+      (let [fmt (.get bb)
+            length (.getInt bb)
+            payload (byte-array (- length c/message-header-size))]
+        (.get bb payload)
+        {:message (p/read-value fmt payload nil)
+         :buffer (Arrays/copyOfRange bytes length (alength bytes))}))))
+
+(defn- receive-messages* [^bytes bytes]
+  (loop [buffer bytes
+         messages []]
+    (let [{:keys [message buffer]} (try-receive* buffer)]
+      (if (nil? message)
+        (do (when (seq buffer)
+              (throw (ex-info "incomplete trailing frame"
+                              {:remaining (alength buffer)})))
+            messages)
+        (recur buffer (conj messages message))))))
 
 (defrecord ReferenceBackend []
   adapter/Backend
@@ -93,6 +119,12 @@
       :protocol/read-value
       (let [[fmt payload opts] arguments]
         (p/read-value (byte fmt) payload opts))
+      :protocol/receive-messages
+      (let [[bytes] arguments]
+        (receive-messages* bytes))
+      :protocol/try-receive
+      (let [[bytes] arguments]
+        (try-receive* bytes))
       (adapter/unsupported! :adapter operation
                             (clojure.core/str
                               "Operation is not exposed by the reference "

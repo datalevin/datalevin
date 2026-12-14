@@ -21,6 +21,7 @@
    [datalevin.query.optimizer.parallel :as parallel-plan]
    [datalevin.query.parallel :as parallel]
    [datalevin.query.resolve :as resolve]
+   [datalevin.query.resolve.binding :refer [project-row!]]
    [datalevin.query.shape :as shape]
    [datalevin.relation :as relation]
    [datalevin.storage.metadata :as metadata]
@@ -458,20 +459,6 @@
                            (not (db/pending-tx-cache? database))
                            (not (lmdb/writing? (.-lmdb ^Store store))))
                   (plan-scan context database store anchor size))))))))))
-
-(defn- project-row!
-  [^objects operations ^objects row]
-  (let [n (alength operations)]
-    (loop [i 0]
-      (if (= i n)
-        true
-        (let [[index call] (aget operations i)
-              value        (call row)]
-          (if (nil? index)
-            (when value (recur (inc i)))
-            (when-not (nil? value)
-              (aset row (int index) value)
-              (recur (inc i)))))))))
 
 (defn- reduce-range
   [{:keys [database aids scan-columns columns input-columns input-values

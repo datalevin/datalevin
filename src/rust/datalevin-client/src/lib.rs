@@ -93,6 +93,11 @@ impl Client {
         &self.pool
     }
 
+    /// Configured per-request timeout (deadline for one call).
+    pub fn timeout(&self) -> Duration {
+        self.config.timeout
+    }
+
     pub fn close(&self) {
         self.pool.close();
     }

@@ -12,7 +12,7 @@
   (:require
    [datalevin.join :as join]
    [datalevin.parser :as dp]
-   [datalevin.query.execute.four-cycle :as four]
+   [datalevin.query.execute.cycle :as cycle]
    [datalevin.query.execute.triangle-index :as index]
    [datalevin.query.optimizer.triangle :as planner]
    [datalevin.query.parallel :as parallel]
@@ -244,7 +244,8 @@
 
 (defn- cycle-plan
   [parsed-q sources db? where]
-  (when-let [{:keys [operator symbols]} (output parsed-q 4)]
+  (when-let [{:keys [operator symbols]} (or (output parsed-q 4)
+                                           (output parsed-q 5))]
     (let [edge   (if db? db-edge relation-edge)
           vars   (set symbols)
           link?  (fn [clause]
@@ -252,7 +253,7 @@
                      (and (vars a)
                           (vars b))))
           edges  (mapv edge (filter link? where))]
-      (when-let [layouts (planner/four-cycle symbols edges)]
+      (when-let [layouts (planner/cycle-layouts symbols edges)]
         (let [labels (mapv peek edges)
               checks (filterv (complement link?) where)
               choose #(planner/cycle-choice layouts %1 symbols checks %2)
@@ -307,7 +308,7 @@
         (fragment context false where)))))
 
 (defn plan
-  "Choose a triangle, a filtered subgraph, an overlap or a four-cycle."
+  "Choose a triangle, a filtered subgraph, an overlap or a longer cycle."
   [{:keys [parsed-q sources late-clauses plan rels rules access-plans
            aggregate-enrichment post-top-k-enrichment] :as context}]
   (let [where (:qorig-where parsed-q)]
@@ -366,24 +367,6 @@
                 (recur (next xs) (inc n) (if new? (inc edges) edges)))))))
       edges)))
 
-(defn- overlap
-  "Probe the larger set once per neighbor of the smaller endpoint."
-  ^long [^LongHashSet a ^LongHashSet b ^long middle emit]
-  (let [swap?              (> (.size a) (.size b))
-        iter               (.longIterator (if swap? b a))
-        ^LongHashSet other (if swap? a b)]
-    (loop [i 0
-           n 0]
-      (if (.hasNext iter)
-        (let [c   (.next iter)
-              hit (.contains other c)]
-          (when (== 1023 (bit-and i 1023)) (parallel/check!))
-          (when (and hit
-                     emit)
-            (emit middle c))
-          (recur (inc i) (if hit (inc n) n)))
-        n))))
-
 (defn- visit-from
   ^long [^LongObjectHashMap forward ^LongHashSet outgoing candidates emit]
   (let [bs (.longIterator outgoing)]
@@ -393,7 +376,7 @@
         (let [b  (.next bs)
               cs (.get forward b)]
           (when (== 255 (bit-and i 255)) (parallel/check!))
-          (recur (inc i) (if cs (+ n (overlap cs candidates b emit)) n)))
+          (recur (inc i) (if cs (+ n (cycle/overlap cs candidates b emit)) n)))
         n))))
 
 (defn- visit-triangles
@@ -440,15 +423,15 @@
                                       graph inverse))]
           (when n
             (recur (next remaining) (+ edges (long n)))))
-        [edges (mapv graphs steps)]))))
+        [edges graphs]))))
 
 (defn- hash-join
   [context {:keys [attrs relations domain] :as plan} cycle? emit]
   (let [[ab bc ac] (or attrs relations)
         steps      [[ab false] [bc false] [ac cycle?]]]
-    (when-let [[edges [driver forward closing]]
-               (build-graphs context plan steps)]
-      [edges (visit-triangles driver forward closing domain emit)])))
+    (when-let [[edges graphs] (build-graphs context plan steps)]
+      (let [[driver forward closing] (mapv graphs steps)]
+        [edges (visit-triangles driver forward closing domain emit)]))))
 
 (defn- finish
   "Publish the complete tuple set or the count of distinct assignments."
@@ -477,22 +460,44 @@
         (aset row 2 c)
         (accept? row)))))
 
+(defn- invert-graph
+  "Build the reverse direction from a completed graph on the same snapshot."
+  [^LongObjectHashMap graph]
+  (let [out (LongObjectHashMap.)
+        it  (.longIterator (.keySet graph))]
+    (while (.hasNext it)
+      (parallel/check!)
+      (let [a  (.next it)
+            bs (.longIterator ^LongHashSet (.get graph a))]
+        (loop [i 0]
+          (when (.hasNext bs)
+            (when (== 1023 (bit-and i 1023)) (parallel/check!))
+            (add-edge! out (.next bs) a)
+            (recur (inc i))))))
+    out))
+
+(defn- cycle-collector [^IPersistentCollection rows [i j k l m]]
+  (if m
+    (fn [a b c d e]
+      (let [v [a b c d e]]
+        (.cons rows [(v i) (v j) (v k) (v l) (v m)])))
+    (fn [a b c d]
+      (let [v [a b c d]]
+        (.cons rows [(v i) (v j) (v k) (v l)])))))
+
 (defn- execute-cycle
   [context {:keys [paths symbols domain] :as plan}]
   (when-let [[edges indexes] (build-graphs context plan paths)]
-    (let [[graphs columns summary] (planner/orient-cycle plan indexes)
-          [i j k l] columns
-          accept?   (path-test context symbols columns (:path-filters summary))
-          rows      (when (= :cycle-join (:operator summary))
-                      (sp/new-spillable-set))
-          emit      (when rows
-                      (fn [a b c d]
-                        (let [v [a b c d]]
-                          (.cons ^IPersistentCollection rows
-                                 [(v i) (v j) (v k) (v l)]))))
-          total     (four/execute graphs domain accept? emit)
-          n         (if rows (count rows) total)
-          report    (assoc summary :edge-count edges :assignments n)]
+    (let [[graphs columns summary]
+          (planner/orient-cycle plan indexes invert-graph)
+          checks  (:path-filters summary)
+          accept? (path-test context symbols columns checks)
+          rows    (when (= :cycle-join (:operator summary))
+                    (sp/new-spillable-set))
+          emit    (when rows (cycle-collector rows columns))
+          total   (cycle/execute graphs domain accept? emit)
+          n       (if rows (count rows) total)
+          report  (assoc summary :edge-count edges :assignments n)]
       (finish context report symbols rows n))))
 
 (defn- subgraph-collector

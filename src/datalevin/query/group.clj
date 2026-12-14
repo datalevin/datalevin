@@ -8,13 +8,15 @@
 ;; You must not remove this notice, or any other, from this software.
 ;;
 (ns ^:no-doc datalevin.query.group
-  "Batch grouping and reduction shared by query results and rule heads."
+  "Query result grouping and shared contribution key checks."
   (:require
    [datalevin.built-ins :as built-ins]
-   [datalevin.relation :as r])
+   [datalevin.relation :as r]
+   [datalevin.timeout :as timeout])
   (:import
    [datalevin.utl QueryKey$KeyMap]
-   [java.util Map]
+   [java.util List Map]
+   [org.roaringbitmap RoaringBitmap]
    [org.eclipse.collections.impl.list.mutable FastList]))
 
 (defn- checked-map
@@ -90,3 +92,23 @@
         groups (group-tuples rows indices)]
     (if check! (checked-map reduce-group check! groups)
         (map reduce-group groups))))
+
+(defn distinct-witness?
+  "Prove a column is an integer key on a nonempty input."
+  [^List tuples ^long column deadline]
+  (let [first-value (aget ^objects (.get tuples 0) column)]
+    (when (int? first-value)
+      ;; Keep the proof within one bitmap, including for large entity IDs.
+      (let [high-bits (bit-shift-right (long first-value) 32)
+            seen      (RoaringBitmap.)
+            n         (.size tuples)]
+        (loop [i 0]
+          (if (< i n)
+            (let [value (aget ^objects (.get tuples i) column)]
+              (when (zero? (bit-and i 4095))
+                (timeout/assert-time-left deadline))
+              (when (and (int? value)
+                         (= high-bits (bit-shift-right (long value) 32))
+                         (.checkedAdd seen (unchecked-int (long value))))
+                (recur (unchecked-inc-int i))))
+            true))))))

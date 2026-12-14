@@ -1,17 +1,17 @@
 (ns ^:no-doc datalevin.rules.aggregate
   "Normalize and reduce completed groups in batch queries and rule rounds."
   (:require
-   [datalevin.built-ins :as built-ins]
    [datalevin.parser :as dp]
-   [datalevin.query.group :as group]
    [datalevin.query.shape :as shape]
    [datalevin.relation :as r]
    [datalevin.rules.clause :as clause]
+   [datalevin.rules.fusion :as fusion]
    [datalevin.rules.order :as order]
+   [datalevin.rules.paired :as paired]
    [datalevin.rules.relation :as rel]
    [datalevin.timeout :as timeout])
   (:import
-   [datalevin.utl QueryKey$KeySet]
+   [datalevin.utl GroupedAggregate QueryKey$KeySet]
    [org.eclipse.collections.impl.list.mutable FastList]))
 
 (defn- inputs
@@ -57,33 +57,54 @@
                   (rel/rename-rel-attrs projection (map first bound))))))))
       (:rels context))))
 
-(defn- contributions
-  [context branches args inputs eval-branch resolve-fn]
+(def ^:private operations
+  {nil GroupedAggregate/KEY
+   'sum GroupedAggregate/SUM
+   'avg GroupedAggregate/AVG
+   'count GroupedAggregate/COUNT})
+
+(defn- contribute!
+  "Branch results are distinct. Check the full aligned projection, including
+  witnesses, when two branches could contribute the same row."
+  [rel projection ^QueryKey$KeySet seen ^GroupedAggregate groups]
+  (let [idxs  (int-array (map (:attrs rel) projection))
+        width (alength idxs)
+        copy? (not= (seq idxs) (range width))]
+    (doseq [^objects tuple (:tuples rel)]
+      (timeout/assert-time-left)
+      (let [row (if copy?
+                  (fusion/project! tuple idxs (object-array width))
+                  tuple)]
+        (when (or (nil? seen) (.add seen (r/wrap-array row)))
+          (.add groups row))))))
+
+(defn- add-branches!
+  [context branches args inputs eval-branch resolve-fn groups]
   (let [n     (clause/required-count branches)
-        rows  (FastList.)
-        ;; eval-branch already projects a distinct relation. Only the union
-        ;; can introduce duplicate contributions.
-        seen  (when (next branches) (QueryKey$KeySet.))
-        local (select-keys context [:sources :rules :rules-deps :rule-rels])]
-    (doseq [[[_ & body] projection] (map vector branches inputs)]
-      (let [seeds (if (pos? n)
-                    (required-seeds context args (take n projection))
-                    [])
-            ctx   (assoc local :rels seeds)
-            vars  (vec (distinct projection))
-            rel   (eval-branch ctx (order/reorder-clauses body ctx)
-                               vars resolve-fn)
-            idxs  (int-array (map (:attrs rel) projection))
-            width (alength idxs)]
-        (doseq [^objects tuple (:tuples rel)]
-          (timeout/assert-time-left)
-          (let [row (object-array width)]
-            (dotimes [i width]
-              (aset row i (aget tuple (aget idxs i))))
-            (when (or (nil? seen)
-                      (.add ^QueryKey$KeySet seen (r/wrap-array row)))
-              (.add rows row))))))
-    rows))
+        local (select-keys context [:sources :rules :rules-deps :rule-rels
+                                    :rule-call-fn])
+        keys  (when (zero? n)
+                (fusion/edge-keys local branches inputs))
+        seen  (when (and (next branches)
+                         (not (fusion/disjoint? branches inputs keys)))
+                (QueryKey$KeySet.))]
+    (dotimes [i (count branches)]
+      (let [body       (rest (branches i))
+            projection (inputs i)
+            seeds      (if (pos? n)
+                         (required-seeds context args (take n projection))
+                         [])
+            ctx        (assoc local :rels seeds)
+            vars       (vec (distinct projection))
+            forms      (if (::paired/ordered (meta branches))
+                         (vec body)
+                         (order/reorder-clauses body ctx))
+            sink       (when (and (nil? seen)
+                                  (= vars projection))
+                         [groups (get keys i)])
+            rel
+            (fusion/evaluate ctx forms vars resolve-fn eval-branch sink)]
+        (when rel (contribute! rel projection seen groups))))))
 
 (defn evaluate
   "Union distinct contributions before grouping. Apply constants, repeated
@@ -91,22 +112,12 @@
   [context branches args eval-branch resolve-fn]
   (let [{:keys [ops inputs]} (clause/aggregate-plan branches)
         columns (rest (ffirst branches))
-        rows    (contributions context branches args inputs eval-branch
-                               resolve-fn)
-        check!  (when timeout/*deadline* timeout/assert-time-left)
-        plans   (mapv #(when % [(built-ins/aggregates %) [] check!]) ops)
-        keys    (int-array (keep-indexed #(when-not %2 %1) ops))
-        output  (FastList.)
-        finish
-        (fn [bucket]
-          (let [row (object-array (count ops))]
-            (dotimes [i (count ops)]
-              (aset row i
-                    (if-let [plan (plans i)]
-                      (group/compute-aggregate plan bucket i)
-                      (aget ^objects (first bucket) i))))
-            row))]
-    (doseq [row (group/reduce-groups rows keys check! finish)]
+        groups  (GroupedAggregate. (int-array (range (count ops)))
+                                   (int-array (map operations ops)))
+        output  (FastList.)]
+    (add-branches! context branches args inputs eval-branch resolve-fn groups)
+    (doseq [row (.results groups)]
+      (timeout/assert-time-left)
       (.add output row))
     (rel/map-rule-result (r/relation! (zipmap columns (range)) output)
                          columns args)))

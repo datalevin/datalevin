@@ -29,6 +29,7 @@
             recursive-branch? rename-rule rule-call? stable-head-idxs]]
    [datalevin.rules.eav :refer [eval-linear-eav-branch-with-dedup]]
    [datalevin.rules.fixed-point :as fixed-point]
+   [datalevin.rules.fusion :as fusion]
    [datalevin.rules.eav-specialize
     :refer [add-bound-transitive-tuple!
             bound-transitive-full-scan-min-observations
@@ -297,9 +298,9 @@
               branch-context         (cond-> context
                                        delta-bounds
                                        (assoc :delta-bound-values delta-bounds))
-              projected-rel          (eval-rule-branch branch-context
-                                                       ordered-clauses args
-                                                       resolve-fn)]
+              projected-rel
+              (fusion/evaluate branch-context ordered-clauses args
+                               resolve-fn eval-rule-branch nil)]
           (r/sum-rel-dedupe rel projected-rel)))
       (empty-rel-for-rule rule-name (:rules context))
       rule-branches)))

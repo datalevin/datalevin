@@ -292,6 +292,8 @@ fn dispatch_with_dictionaries(request: &Value, dictionaries: &mut Vec<Dictionary
         "protocol/negotiate-wire-opts" => protocol_negotiate_operation(arguments),
         "protocol/write-message" => protocol_write_message_operation(arguments),
         "protocol/read-value" => protocol_read_value_operation(arguments),
+        "protocol/receive-messages" => protocol_receive_messages_operation(arguments),
+        "protocol/try-receive" => protocol_try_receive_operation(arguments),
         "echo" | "bits/serialize" | "bits/deserialize" | "bits/encode-base64"
         | "bits/decode-base64" | "bits/encode-bigint" | "bits/decode-bigint" => {
             let [argument] = arguments.as_slice() else {
@@ -767,6 +769,91 @@ fn protocol_read_value_operation(arguments: &[Value]) -> Value {
     match datalevin_client::frame::read_frame(&mut std::io::Cursor::new(framed), &wire_opts) {
         Ok(Some(frame)) => success(frame.value),
         Ok(None) => protocol_error("protocol/read-value: empty frame"),
+        Err(e) => protocol_error(&e.to_string()),
+    }
+}
+
+/// Decode every complete frame in `bytes` (production frame codec).
+fn protocol_receive_messages_operation(arguments: &[Value]) -> Value {
+    let Some(bytes) = protocol_arg(arguments, 0) else {
+        return protocol_error("protocol/receive-messages requires a bytes argument");
+    };
+    let Value::Bytes(bytes) = bytes else {
+        return protocol_error("protocol/receive-messages requires a bytes argument");
+    };
+    // Manual frame walk with the full thaw (legacy cache-carrying
+    // frames included), mirroring `receive-one-message` in a loop.
+    let mut values = Vec::new();
+    let mut at = 0usize;
+    while at < bytes.len() {
+        if bytes.len() - at < datalevin_client::frame::HEADER_SIZE {
+            return protocol_error("protocol/receive-messages: truncated header");
+        }
+        let total = u32::from_be_bytes(bytes[at + 1..at + 5].try_into().unwrap()) as usize;
+        if total < datalevin_client::frame::HEADER_SIZE || at + total > bytes.len() {
+            return protocol_error("protocol/receive-messages: truncated frame");
+        }
+        let payload = &bytes[at + datalevin_client::frame::HEADER_SIZE..at + total];
+        // Modern frames are fast-freeze; header-bearing payloads use
+        // the full thaw. Try fast first, then the header format.
+        let decoded = datalevin_codec::nippy::fast_thaw_with_limits(
+            payload,
+            datalevin_codec::nippy::Limits::default(),
+        )
+        .or_else(|_| {
+            datalevin_codec::nippy::thaw_with_limits(
+                payload,
+                datalevin_codec::nippy::Limits::default(),
+            )
+        });
+        match decoded {
+            Ok(v) => values.push(v),
+            Err(e) => return protocol_error(&e.to_string()),
+        }
+        at += total;
+    }
+    success(Value::Vector(values))
+}
+
+/// Try to decode one frame from `bytes`: incomplete input yields
+/// `{:message nil :buffer bytes}` (retained, unconsumed); a complete
+/// frame yields `{:message v :buffer <trailing bytes>}`.
+fn protocol_try_receive_operation(arguments: &[Value]) -> Value {
+    let Some(bytes) = protocol_arg(arguments, 0) else {
+        return protocol_error("protocol/try-receive requires a bytes argument");
+    };
+    let Value::Bytes(bytes) = bytes else {
+        return protocol_error("protocol/try-receive requires a bytes argument");
+    };
+    let incomplete = |bytes: Vec<u8>| {
+        success(map(vec![
+            ("message", Value::Null),
+            ("buffer", Value::Bytes(bytes)),
+        ]))
+    };
+    if bytes.len() < datalevin_client::frame::HEADER_SIZE {
+        return incomplete(bytes);
+    }
+    let total = u32::from_be_bytes(bytes[1..5].try_into().unwrap()) as usize;
+    if total < datalevin_client::frame::HEADER_SIZE {
+        return protocol_error("protocol/try-receive: invalid frame length");
+    }
+    if bytes.len() < total {
+        return incomplete(bytes);
+    }
+    let mut cursor = std::io::Cursor::new(bytes.clone());
+    match datalevin_client::frame::read_frame(
+        &mut cursor,
+        &datalevin_client::frame::WireOpts::default(),
+    ) {
+        Ok(Some(frame)) => {
+            let at = cursor.position() as usize;
+            success(map(vec![
+                ("message", frame.value),
+                ("buffer", Value::Bytes(bytes[at..].to_vec())),
+            ]))
+        }
+        Ok(None) => incomplete(bytes),
         Err(e) => protocol_error(&e.to_string()),
     }
 }
