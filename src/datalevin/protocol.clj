@@ -555,6 +555,18 @@
                     (.isOpen ch))
            (.configureBlocking ch true)))))))
 
+(defn- minimal-error-response
+  "Keep the original message and error tags if exception data cannot be
+  encoded. Nippy reports the offending Java Class in :type."
+  [{:keys [message err-data]}]
+  (let [{:keys [error type]} err-data]
+    {:type     :error-response
+     :message  message
+     :err-data (cond-> {}
+                 (keyword? error) (assoc :error error)
+                 (keyword? type) (assoc :type type)
+                 (class? type) (assoc :type (.getName ^Class type)))}))
+
 (defn write-message-owned
   "Write using an exclusively owned buffer. The caller supplies
   synchronization."
@@ -563,7 +575,15 @@
    (write-message-owned ch bf msg wire-opts timeout-ms nil))
   ([^SocketChannel ch ^ByteBuffer bf msg wire-opts timeout-ms before-send!]
    (.clear bf)
-   (write-message-bf bf msg c/message-format-nippy wire-opts)
+   ;; Only retry encoding. Admission and socket writes must run at most once.
+   (try
+     (write-message-bf bf msg c/message-format-nippy wire-opts)
+     (catch BufferOverflowException e (throw e))
+     (catch Exception e
+       (if (= :error-response (:type msg))
+         (write-message-bf bf (minimal-error-response msg)
+                           c/message-format-nippy wire-opts)
+         (throw e))))
    (when before-send! (before-send!))
    ;; Encoding and custom codecs are synchronous. Their elapsed time consumes
    ;; the budget, and an overrun must never be followed by a socket write.

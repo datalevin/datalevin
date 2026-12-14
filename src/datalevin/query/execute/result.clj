@@ -18,6 +18,7 @@
    [datalevin.query-optimizer :as qo]
    [datalevin.query.access :as qaccess]
    [datalevin.query.aggregate :as qagg]
+   [datalevin.query.optimizer.range :as qor]
    [datalevin.query.plan :as qplan]
    [datalevin.relation :as r]
    [datalevin.spill :as sp]
@@ -231,6 +232,17 @@
       (vec find-elements))
     []))
 
+(defn- explain-graph
+  "Show residual expressions without exposing scan closures or their factories."
+  [graph]
+  (w/postwalk
+    (fn [x]
+      (cond
+        (fn? x) (or (::qor/residuals (meta x)) :opaque-predicate)
+        (map? x) (apply dissoc x (for [[k v] x :when (nil? v)] k))
+        :else x))
+    graph))
+
 (defn result-explain
   ([context result]
    (if *deferred-result-explain*
@@ -309,13 +321,7 @@
                :prepare-time (format "%.3f" ppt)
                :execution-time (format "%.3f" et)
                :opt-clauses opt-clauses
-               :query-graph (w/postwalk
-                              (fn [e]
-                                (if (map? e)
-                                  (apply dissoc e
-                                         (for [[k v] e
-                                               :when (nil? v)] k))
-                                  e)) graph)
+               :query-graph (explain-graph graph)
                :plan explained-plan
                :deferred-base-samples deferred-base-samples
                :attribute-group-planning attribute-group-planning

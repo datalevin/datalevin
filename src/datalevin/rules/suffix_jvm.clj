@@ -44,9 +44,10 @@
 (defn- numeric-inputs
   "Require a double at the first arithmetic step of each call. Later
   arguments are folded left. Never coerce integer-only operations."
-  [columns ^objects sample forms]
-  (let [types (update-vals columns #(class (aget sample (int %))))]
-    (loop [types types
+  [columns ^objects sample captures forms]
+  (let [inputs (merge (update-vals columns #(class (aget sample (int %))))
+                      (update-vals captures class))]
+    (loop [types inputs
            used  #{}
            more  forms]
       (if-let [[[op & args] out] (first more)]
@@ -56,7 +57,7 @@
                        (some #{Double} (take 2 kinds))
                        (every? #{Long Integer Double} kinds))
               (recur (assoc types out Double)
-                     (into used (filter columns) args) (next more))))
+                     (into used (filter inputs) args) (next more))))
           (when (and (#{'< '<= '> '>= 'get} op)
                      (= 2 (count args)))
             (recur types used (next more))))
@@ -75,16 +76,22 @@
   (local gen t))
 
 (defn- input-slots
-  "Join order can change every round. Load column positions once per batch."
-  [^GeneratorAdapter gen inputs]
-  (let [offsets (argument gen 3 (Type/getType (class (int-array 0))))]
+  "Load column positions and singleton values once per batch. Both can
+  change between rounds."
+  [^GeneratorAdapter gen {:keys [columns captures]}]
+  (let [offsets (argument gen 3 (Type/getType (class (int-array 0))))
+        locals
+        (reduce-kv
+          (fn [slots i var]
+            (assoc slots var [:local (argument gen (+ 4 i) object-type)]))
+          {} captures)]
     (reduce-kv
       (fn [slots i var]
         (.loadLocal gen (int offsets))
         (.push gen (int i))
         (.arrayLoad gen Type/INT_TYPE)
         (assoc slots var [:input (local gen Type/INT_TYPE)]))
-      {} inputs)))
+      locals columns)))
 
 (defn- load-value [^GeneratorAdapter gen tuple slots arg primitive?]
   (let [[kind index source] (slots arg)]
@@ -246,7 +253,9 @@
           tables (when join
                    (mapv #(argument gen (+ 2 %) table-type)
                          (range (dec (count (:layouts join))))))
-          base   (if join (+ 2 (count tables)) 4)
+          base   (if join
+                   (+ 2 (count tables))
+                   (+ 4 (count (:captures inputs))))
           slots  (reduce-kv
                    (fn [s i x]
                      (let [t (if (symbol? x) fn-type object-type)]
@@ -331,12 +340,17 @@
 (defn compile-loop
   "Compile a validated suffix. Constants live in the invocation, outside
   the generated class. Only fixed engine methods are emitted."
-  [columns forms outputs sample & [ops]]
-  (when-let [guards (numeric-inputs columns sample forms)]
-    (let [inputs (vec (keys columns))
+  [columns forms outputs sample & [ops captures]]
+  (when-let [guards (numeric-inputs columns sample captures forms)]
+    (let [inputs {:columns  (vec (keys columns))
+                  :captures (vec (keys captures))}
           run    (compile-runner inputs forms outputs guards nil ops)]
-      (fn [tuples attrs check sink slow]
-        (run tuples [check sink slow (int-array (map attrs inputs))])))))
+      (fn [tuples attrs check sink slow & [values]]
+        (let [offsets (int-array (map attrs (:columns inputs)))
+              env     [check sink slow offsets]]
+          (run tuples (if values
+                        (into env (map values) (:captures inputs))
+                        env)))))))
 
 (defn compile-join
   "Compile a validated join, scalar program and projection into one loop."

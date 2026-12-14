@@ -241,6 +241,30 @@
     (implConfigureBlocking [_])
     (implCloseSelectableChannel [])))
 
+(deftest unencodable-error-data-still-produces-one-reply
+  (doseq [opts [nil {:compression :zstd :compression-threshold 0}]]
+    (let [bf      (ByteBuffer/allocate 4096)
+          sent    (atom 0)
+          failure (try
+                    (p/write-message-bf bf {:type :command-complete
+                                            :result (fn [] nil)})
+                    nil
+                    (catch Exception e e))
+          reply   {:type :error-response
+                   :message (ex-message failure)
+                   :err-data (ex-data failure)}]
+      (is (class? (:type (ex-data failure))))
+      (with-open [ch (sink-channel sent)]
+        (p/write-message-owned ch bf reply opts)
+        (is (= @sent (.position bf)))
+        (is (= (assoc reply :err-data
+                      {:type (.getName ^Class (:type (ex-data failure)))})
+               (first (p/receive-one-message bf opts))))
+        (let [normal {:type :error-response :message "busy"
+                      :err-data {:error :server/busy :retryable? true}}]
+          (p/write-message-owned ch bf normal opts)
+          (is (= normal (first (p/receive-one-message bf opts)))))))))
+
 (deftest oversized-wire-writes-release-on-success-and-serialization-error
   (let [value    (apply str (repeat (* 2 bf/max-retained-buffer-capacity) "x"))
         buffer-v (volatile! (bf/allocate-buffer c/+buffer-size+))

@@ -134,8 +134,10 @@ the slope. The sample ID keeps equal gradients from distinct samples.
   counts over plain data patterns with no required inputs.
 
 For larger inputs on the JVM, the evaluator can compile the arithmetic
-in `gradient` into one loop over the joined samples. It keeps the prediction
-and error in double locals and sends the gradient to the average reducer.
+in `gradient` into one loop over the samples. When the model has a single
+row, the loop reads the current slope once per round and avoids copying it
+into every sample. It keeps the prediction and error in double locals and
+sends the gradient to the average reducer.
 The loop is reused across rounds of that query. If a sample has a different
 numeric type, the evaluator processes that sample through the ordinary
 bindings. The same distinctness checks apply to both paths.

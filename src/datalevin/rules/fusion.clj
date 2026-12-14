@@ -130,7 +130,35 @@
   "Optional diagnostic for each batch executed by a compiled suffix."
   nil)
 
+(def ^:dynamic *compile-singletons?*
+  "Pass singleton inputs to grouped scalar loops as batch arguments."
+  true)
+
 (def ^:private min-loop-bindings 1048576)
+
+(defn- large-loop? [limit forms rel]
+  (and (<= 3 (count forms) 32)
+       (<= (inc (quot (dec min-loop-bindings) limit))
+           (* (min 8 (count forms)) (.size ^List (:tuples rel))))))
+
+(defn- singleton-inputs
+  "A product with disjoint one-row relations preserves the driving rows,
+  their order and their keys. Project only visible cells of each singleton."
+  [rels limit forms]
+  (let [one?        #(= 1 (.size ^List (:tuples %)))
+        [rel extra] (remove one? rels)]
+    (when (and rel
+               (nil? extra)
+               (large-loop? limit forms rel))
+      (loop [more   (filter one? rels)
+             values {}]
+        (if-let [{:keys [attrs tuples]} (first more)]
+          (when (and (not-any? (:attrs rel) (keys attrs))
+                     (not-any? #(contains? values %) (keys attrs)))
+            (let [^objects row (first tuples)]
+              (recur (next more)
+                     (into values (update-vals attrs #(aget row (int %)))))))
+          [rel values])))))
 
 (defn loop-planner
   "Compile at most once per stage in a bounded invocation. Estimate binding
@@ -138,24 +166,26 @@
   chains have enough loop iterations for JVM warmup. Check binding identity
   since equal literals can have different numeric types."
   [limit ops]
-  (let [per-round (inc (quot (dec min-loop-bindings) limit))
-        stage     (volatile! nil)]
-    (fn [rel forms outputs]
+  (let [stage (volatile! nil)]
+    (fn [rel forms outputs captures]
       (let [attrs (:attrs rel)]
-        (when (and (<= 3 (count forms) 32)
+        (when (and (large-loop? limit forms rel)
                    (<= (count outputs) 64)
-                   (<= (count attrs) 64)
-                   (<= per-round (* (min 8 (count forms))
-                                    (.size ^List (:tuples rel)))))
-          (let [plan
+                   (<= (+ (count attrs) (count captures)) 64))
+          (let [names (set (keys captures))
+                plan
                 (or @stage
-                    (vreset! stage
-                             {:inputs  (keys attrs)
-                              :forms   forms
-                              :outputs outputs
-                              :run     (@compiler attrs forms outputs
-                                                  (first (:tuples rel)) ops)}))]
+                    (vreset!
+                      stage
+                      {:inputs   (keys attrs)
+                       :captures names
+                       :forms    forms
+                       :outputs  outputs
+                       :run      (@compiler attrs forms outputs
+                                            (first (:tuples rel))
+                                            ops captures)}))]
             (when (and (every? attrs (:inputs plan))
+                       (= (:captures plan) names)
                        (= outputs (:outputs plan))
                        (= (count forms) (count (:forms plan)))
                        (every? true? (map identical? forms (:forms plan))))
@@ -163,9 +193,9 @@
 
 (defn- run-rows!
   [rel inputs outputs [^objects operations ^ints indexes]
-   ^GroupedAggregate sink run]
+   ^GroupedAggregate sink run captures]
   (let [^List tuples (:tuples rel)
-        columns      (int-array (map (:attrs rel) inputs))
+        columns      (int-array (vals (:attrs rel)))
         row          (object-array (+ (count inputs) (alength operations)))
         width        (alength indexes)
         borrowed     (when sink (object-array width))
@@ -181,11 +211,15 @@
               (let [out (project! row indexes (object-array width))]
                 (when (.add seen (r/wrap-array out))
                   (.add rows out))))))]
+    ;; Guard misses see the same batch values as the compiled loop.
+    (when captures
+      (doseq [i (range (alength columns) (count inputs))]
+        (aset row i (captures (nth inputs i)))))
     (if run
       (do
         (when *observe-loop* (*observe-loop* run rel))
         (run tuples (:attrs rel) #(timeout/assert-time-left deadline)
-             sink step))
+             sink step captures))
       (dotimes [i (.size tuples)]
         (timeout/assert-time-left deadline)
         (step (.get tuples i))))
@@ -196,21 +230,30 @@
   [joined suffix outputs resolve-fn eval-branch sink edge-key]
   (let [vars   (shape/collect-fn-arg-vars (rest (ffirst suffix)))
         rels   (:rels joined)
-        rel    (when (every? #(some (:attrs %) vars) rels)
-                 (second (context/rel-prod-by-attrs joined vars)))
-        inputs (keys (:attrs rel))
+        choose (:suffix (:rule-loop joined))
+        [rel captures]
+        (when (every? #(some (:attrs %) vars) rels)
+          (or (when (and sink
+                         choose
+                         *compile-singletons?*
+                         (next rels))
+                (singleton-inputs rels (:limit (:rule-loop joined)) suffix))
+              [(second (context/rel-prod-by-attrs joined vars)) nil]))
+        attrs  (:attrs rel)
+        inputs (if captures
+                 (into (vec (keys attrs)) (keys captures))
+                 (keys attrs))
         plan   (when rel (program joined inputs suffix outputs))]
     (if plan
       (let [target (when (and sink
                               (or edge-key
-                                  (r/unique-on? rel outputs)
+                                  (r/unique-on? rel (filter attrs outputs))
                                   (integer-key? rel (last outputs))))
                      sink)
-            choose (:suffix (:rule-loop joined))
             run    (when (and target
                               choose)
-                     (choose rel suffix outputs))]
-        (run-rows! rel inputs outputs plan target run))
+                     (choose rel suffix outputs captures))]
+        (run-rows! rel inputs outputs plan target run captures))
       (eval-branch joined suffix outputs resolve-fn))))
 
 (defn evaluate

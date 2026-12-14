@@ -28,6 +28,15 @@ pub use datalevin_codec::value::{
 };
 pub use datalevin_codec::value::{ValueError, fast_freeze, fast_thaw};
 
+#[cfg(feature = "client")]
+mod scan;
+#[cfg(feature = "client")]
+mod search;
+#[cfg(feature = "client")]
+pub use scan::Index;
+#[cfg(feature = "client")]
+pub use search::SearchEngine;
+
 use datalevin_codec::nippy::Value as NippyValue;
 use std::fmt;
 use std::time::Duration;
@@ -358,6 +367,7 @@ impl KvDatabase {
 /// the dedicated client instead of the store's ordinary pool.
 pub struct KvTransaction {
     store: KvDatabase,
+    #[cfg(feature = "client")]
     client: datalevin_client::Client,
 }
 
@@ -456,13 +466,27 @@ impl KvTransaction {
     /// Commit the transaction (`:close-transact-kv`) and release the
     /// dedicated client.
     pub fn commit(self) -> Result<()> {
-        finish_transaction(&self.client, "close-transact-kv", &self.store.name)
+        #[cfg(feature = "client")]
+        {
+            finish_transaction(&self.client, "close-transact-kv", &self.store.name)
+        }
+        #[cfg(not(feature = "client"))]
+        {
+            Err(Error::unsupported_feature("client feature disabled"))
+        }
     }
 
     /// Abort the transaction (`:abort-transact-kv`). The handle stays
     /// usable for the idempotent close that follows an explicit abort.
     pub fn abort(&self) -> Result<()> {
-        finish_transaction(&self.client, "abort-transact-kv", &self.store.name)
+        #[cfg(feature = "client")]
+        {
+            finish_transaction(&self.client, "abort-transact-kv", &self.store.name)
+        }
+        #[cfg(not(feature = "client"))]
+        {
+            Err(Error::unsupported_feature("client feature disabled"))
+        }
     }
 }
 
@@ -632,7 +656,7 @@ impl Database {
         }
         #[cfg(not(feature = "client"))]
         {
-            let _ = op;
+            let _ = (op, rest);
             Err(Error::unsupported_feature("client feature disabled"))
         }
     }
@@ -699,9 +723,11 @@ impl Database {
 
     /// Server-side `explain`: `:args [db-name opts query inputs]`
     /// with the db input replaced by `:remote-db-placeholder`.
-    /// The server answers with a JVM plan object, which is outside
-    /// the public data model: this currently fails with a named
-    /// `UnsupportedValue` refusal until a plan value shape lands.
+    /// The result is the server's explain map (`:plan`,
+    /// `:query-graph`, timings, and with `{:run? true}` also
+    /// `:result` and `:actual-result-size`). The map is a description
+    /// to read, so plan records, which the data model refuses
+    /// elsewhere, appear here as maps of their fields.
     pub fn explain(&self, query: &str, opts: &Value) -> Result<Value> {
         #[cfg(feature = "client")]
         {
@@ -712,7 +738,16 @@ impl Database {
             ))]);
             let args = NippyValue::Vector(vec![to_nippy(opts)?, to_nippy(&parsed)?, inputs]);
             let req = client_request("explain", &self.name, Some(args));
-            self.conn.client()?.call(&req).map_err(Error::from)
+            match self.conn.client()?.request(&req).map_err(Error::from)? {
+                datalevin_client::Response::Complete(value) => {
+                    Value::try_from(records_as_maps(value)).map_err(Error::from)
+                }
+                datalevin_client::Response::Error(error) => Err(error.into()),
+                other => Err(Error::new(
+                    ErrorKind::Protocol(format!("unexpected explain response {other:?}")),
+                    "Unexpected explain response",
+                )),
+            }
         }
         #[cfg(not(feature = "client"))]
         {
@@ -809,6 +844,7 @@ impl Database {
 /// runner; commit or abort releases the client.
 pub struct Transaction {
     db: Database,
+    #[cfg(feature = "client")]
     client: datalevin_client::Client,
 }
 
@@ -885,13 +921,27 @@ impl Transaction {
     /// Commit the transaction (`:close-transact`) and release the
     /// dedicated client.
     pub fn commit(self) -> Result<()> {
-        finish_transaction(&self.client, "close-transact", &self.db.name)
+        #[cfg(feature = "client")]
+        {
+            finish_transaction(&self.client, "close-transact", &self.db.name)
+        }
+        #[cfg(not(feature = "client"))]
+        {
+            Err(Error::unsupported_feature("client feature disabled"))
+        }
     }
 
     /// Abort the transaction (`:abort-transact`). The handle stays
     /// usable for the idempotent close that follows an explicit abort.
     pub fn abort(&self) -> Result<()> {
-        finish_transaction(&self.client, "abort-transact", &self.db.name)
+        #[cfg(feature = "client")]
+        {
+            finish_transaction(&self.client, "abort-transact", &self.db.name)
+        }
+        #[cfg(not(feature = "client"))]
+        {
+            Err(Error::unsupported_feature("client feature disabled"))
+        }
     }
 }
 
@@ -988,6 +1038,28 @@ fn query_wire_args(query: &str, inputs: &[Value]) -> Result<NippyValue> {
         bound.push(to_nippy(input)?);
     }
     Ok(NippyValue::Vector(vec![nippy_q, NippyValue::Vector(bound)]))
+}
+
+/// Replace each JVM record in a decoded value with its field map.
+#[cfg(feature = "client")]
+fn records_as_maps(value: NippyValue) -> NippyValue {
+    use NippyValue as N;
+    let all = |items: Vec<N>| items.into_iter().map(records_as_maps).collect();
+    match value {
+        N::Record { fields, .. } => records_as_maps(*fields),
+        N::Meta { value, .. } => records_as_maps(*value),
+        N::Vector(items) => N::Vector(all(items)),
+        N::List(items) => N::List(all(items)),
+        N::Seq(items) => N::Seq(all(items)),
+        N::Set(items) => N::Set(all(items)),
+        N::Map(entries) => N::Map(
+            entries
+                .into_iter()
+                .map(|(k, v)| (records_as_maps(k), records_as_maps(v)))
+                .collect(),
+        ),
+        other => other,
+    }
 }
 
 /// Pull arguments in the JVM `:pull` wire shape.

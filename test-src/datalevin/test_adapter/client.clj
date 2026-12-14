@@ -92,9 +92,15 @@
     (adapter/call! :client/close [(handle conn)])
     (core/close conn)))
 
-(defn transact! [conn tx-data]
+(defn transact!
+  "A Rust report carries the new `:max-eid` and `:max-tx` in `:db-info`,
+  where the JVM client builds a `:db-after` from them."
+  [conn tx-data]
   (if (remote? conn)
-    (adapter/call! :client/transact [(handle conn) tx-data])
+    (let [report (adapter/call! :client/transact [(handle conn) tx-data])]
+      (if (contains? report :db-after)
+        report
+        (assoc report :db-after (:db-info report))))
     (core/transact! conn tx-data)))
 
 (defn q
@@ -126,12 +132,9 @@
 
 (defn pull-many [db pattern eids]
   (if (remote? db)
-    (mapv #(adapter/call! :client/pull [(handle db) pattern %]) eids)
+    (adapter/call! :client/pull-many [(handle db) pattern (vec eids)])
     (core/pull-many db pattern eids)))
 
-;; Datom index reads are not client-side operations yet: a routed test
-;; that calls them receives an explicit unsupported refusal from the
-;; selected backend, never a reference-engine fallback.
 (defn index-range [db attr start end]
   (if (remote? db)
     (adapter/call! :client/index-range [(handle db) attr start end])
@@ -146,6 +149,11 @@
   (if (remote? db)
     (adapter/call! :client/seek-datoms (into [(handle db) index] components))
     (apply core/seek-datoms db index components)))
+
+(defn rseek-datoms [db index & components]
+  (if (remote? db)
+    (adapter/call! :client/rseek-datoms (into [(handle db) index] components))
+    (apply core/rseek-datoms db index components)))
 
 (defn entid [db ident]
   (if (remote? db)
@@ -298,3 +306,50 @@
              (throw error#))
            (finally
              (close-kv-transaction tx#)))))))
+
+;; Full-text search over a remote KV store
+
+(deftype RemoteSearch [handle])
+
+(defn- search-call [^RemoteSearch engine operation & args]
+  (adapter/call! operation (into [(.-handle engine)] args)))
+
+(defn new-search-engine
+  ([kv] (new-search-engine kv nil))
+  ([kv opts]
+   (if (remote-kv? kv)
+     (RemoteSearch. (adapter/call! :client/new-search-engine
+                                   [(kv-handle kv) opts]))
+     (core/new-search-engine kv opts))))
+
+(defn add-doc [engine doc-ref doc-text]
+  (if (instance? RemoteSearch engine)
+    (search-call engine :client/search-add-doc doc-ref doc-text)
+    (core/add-doc engine doc-ref doc-text)))
+
+(defn remove-doc [engine doc-ref]
+  (if (instance? RemoteSearch engine)
+    (search-call engine :client/search-remove-doc doc-ref)
+    (core/remove-doc engine doc-ref)))
+
+(defn clear-docs [engine]
+  (if (instance? RemoteSearch engine)
+    (search-call engine :client/search-clear-docs)
+    (core/clear-docs engine)))
+
+(defn doc-indexed? [engine doc-ref]
+  (if (instance? RemoteSearch engine)
+    (search-call engine :client/search-doc-indexed doc-ref)
+    (core/doc-indexed? engine doc-ref)))
+
+(defn doc-count [engine]
+  (if (instance? RemoteSearch engine)
+    (search-call engine :client/search-doc-count)
+    (core/doc-count engine)))
+
+(defn search
+  ([engine query] (search engine query {}))
+  ([engine query opts]
+   (if (instance? RemoteSearch engine)
+     (search-call engine :client/search query opts)
+     (core/search engine query opts))))

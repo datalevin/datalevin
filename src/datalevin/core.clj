@@ -748,7 +748,9 @@ Only usable for debug output.
     processed afterwards.
   * `:query-graph` is a graph data structure parsed from the query, annotated
     with `:count`, i.e. estimated number of datoms matching a query clause. The
-    optimizer builds its plan using this graph.
+    optimizer builds its plan using this graph. A scan's `:pred` shows its
+    residual expressions in evaluation order, or `:opaque-predicate` when
+    the expressions are unavailable.
   * `:plan` are grouped by data sources, then by the connected component of the
     query graph.
       - `:steps` are the descriptions of the processing steps planned.

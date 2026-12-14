@@ -1,6 +1,9 @@
 (ns datalevin.rules.suffix-jvm-test
   (:require
    [clojure.test :refer [deftest is testing]]
+   [datalevin.query.resolve :as resolve]
+   [datalevin.relation :as r]
+   [datalevin.rules.fusion :as fusion]
    [datalevin.rules.suffix-jvm :as jvm])
   (:import
    [datalevin.utl GroupedAggregate]
@@ -38,6 +41,60 @@
                    (run [row] attrs #(throw (InterruptedException.))
                         sink slow)))
       (is (= 1 (count @misses))))))
+
+(deftest singleton-arguments
+  (let [attrs  '{?x 1}
+        forms  '[[(- ?x ?c) ?d] [(* ?d ?d) ?s] [(+ ?s 0.5) ?v]]
+        row    (object-array [:hidden 3])
+        values '{?c 1.0 ?k false}
+        run    (jvm/compile-loop attrs forms '[?k ?v] row '[nil sum] values)
+        sink   (sum-by-key)
+        misses (volatile! [])
+        slow   #(vswap! misses conj (vec %))
+        check  (constantly nil)]
+    (run [row] attrs check sink slow values)
+    (testing "the same loop reloads keys, coefficients and column offsets"
+      (run [(object-array [3]) (object-array [3M])] '{?x 0}
+           check sink slow '{?k :new ?c 2.0})
+      (is (= #{[false 4.5] [:new 1.5]} (into #{} (map vec) (.results sink))))
+      (is (= [[3M]] @misses)))
+    (testing "a changed coefficient type falls back before contributing"
+      (run [row] attrs check sink slow '{?c 2 ?k :new})
+      (is (= [[3M] [:hidden 3]] @misses))
+      (is (= 2 (.inputCount sink))))))
+
+(deftest changing-singleton-cardinality
+  (let [forms   '[[:inputs]
+                  [(+ ?x ?a ?b) ?p]
+                  [(* ?p 2.0) ?q]
+                  [(- ?q 1.0) ?v]]
+        limit   200000
+        ctx     {:rule-call-fn resolve/-call-fn
+                 :rule-loop    {:limit  limit
+                                :suffix (fusion/loop-planner limit '[nil sum])}}
+        samples (r/relation! '{?x 2 ?id 0}
+                             (mapv object-array [[1 :hidden 3] [2 :hidden 4]]))
+        offset  (r/relation! '{?b 1} [(object-array [:hidden 1])])
+        sink    (sum-by-key)
+        runs    (volatile! [])
+        batch
+        (fn [values]
+          (let [model (r/relation! '{?a 0} (mapv #(object-array [%]) values))
+                start (fn [ctx _] (assoc ctx :rels [offset samples model]))]
+            (fusion/evaluate ctx forms '[?b ?v ?id] start nil [sink nil])))]
+    (binding [fusion/*observe-loop* (fn [run _] (vswap! runs conj run))]
+      (is (nil? (batch [1.0])))
+      (testing "a second multi-row input requires the full product"
+        (is (= #{[1 9.0 1] [1 11.0 2] [1 11.0 1] [1 13.0 2]}
+               (into #{} (map vec) (:tuples (batch [1.0 2.0]))))))
+      (testing "an empty input contributes nothing"
+        (batch [])
+        (is (= 2 (.inputCount sink))))
+      (testing "the original loop can resume with fresh values"
+        (is (nil? (batch [2.0])))
+        (is (= 2 (count @runs)))
+        (is (identical? (first @runs) (last @runs)))
+        (is (= [[1 44.0]] (mapv vec (.results sink))))))))
 
 (deftest preserve-numeric-tower
   (let [compile! #(jvm/compile-loop '{?x 0} % '[?v] (object-array [1]))]

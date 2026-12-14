@@ -1,6 +1,8 @@
 //! Test-driver transport and adapters for the existing Rust codec. Database
 //! calls remain explicitly unsupported until a Rust engine is connected.
 
+mod client_reads;
+
 use datalevin_codec::bits::{
     self, AvgMode, AvgResult, AvgValue, BigIntegerError, DecimalError, IndexError, IndexInput,
     IntegerWidth, ScalarError, ScalarType, ScalarValue, TupleElement, TupleError, TupleRead,
@@ -224,6 +226,7 @@ struct ClientState {
     kv_transactions: HashMap<u64, datalevin::KvTransaction>,
     prepared: HashMap<u64, datalevin::PreparedQuery>,
     pull_patterns: HashMap<u64, (u64, datalevin::Value)>,
+    search_engines: HashMap<u64, datalevin::SearchEngine>,
 }
 
 static CLIENT_STATE: LazyLock<Mutex<ClientState>> =
@@ -1031,10 +1034,7 @@ fn client_operation(operation: &str, arguments: &[Value]) -> Option<Value> {
                 ),
             }
         }
-        _ => {
-            drop(state);
-            return None;
-        }
+        _ => return client_reads::dispatch(&mut state, rest, arguments),
     };
     Some(result)
 }

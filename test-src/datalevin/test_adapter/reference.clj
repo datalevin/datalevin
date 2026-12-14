@@ -39,7 +39,7 @@
         (recur buffer (conj messages message))))))
 
 (defonce ^:private client-state
-  (atom {:next 0 :conns {} :kvs {} :prepared {}}))
+  (atom {:next 0 :conns {} :kvs {} :prepared {} :engines {}}))
 
 (defn- next-handle-id []
   (swap! client-state update :next inc))
@@ -107,6 +107,18 @@
 
 (defn- client-explain [handle opts query]
   (d/explain opts (edn/read-string query) @(conn-by-handle handle)))
+
+(defn- client-read [f [handle & args]]
+  (apply f @(conn-by-handle handle) args))
+
+(defn- client-new-search-engine [[handle opts]]
+  (let [engine (d/new-search-engine (kv-by-handle handle) opts)
+        id     (next-handle-id)]
+    (swap! client-state assoc-in [:engines id] engine)
+    {:kind :search-engine :id id}))
+
+(defn- client-search [f [handle & args]]
+  (apply f (get-in @client-state [:engines (:id handle)]) args))
 
 (defrecord ReferenceBackend []
   adapter/Backend
@@ -220,6 +232,19 @@
       :client/execute-prepared
       (execute-prepared! (first arguments) (second arguments))
       :client/explain (apply client-explain arguments)
+      :client/datoms (client-read d/datoms arguments)
+      :client/seek-datoms (client-read d/seek-datoms arguments)
+      :client/rseek-datoms (client-read d/rseek-datoms arguments)
+      :client/index-range (client-read d/index-range arguments)
+      :client/entid (client-read d/entid arguments)
+      :client/pull-many (client-read d/pull-many arguments)
+      :client/new-search-engine (client-new-search-engine arguments)
+      :client/search-add-doc (client-search d/add-doc arguments)
+      :client/search-remove-doc (client-search d/remove-doc arguments)
+      :client/search-clear-docs (client-search d/clear-docs arguments)
+      :client/search-doc-indexed (client-search d/doc-indexed? arguments)
+      :client/search-doc-count (client-search d/doc-count arguments)
+      :client/search (client-search d/search arguments)
       :client/raw-conn (raw-handle (first arguments))
       :client/open-kv (client-open-kv! arguments)
       :client/close-kv (client-close-kv! (first arguments))

@@ -65,17 +65,21 @@
         (is (every? #(close? (states %) (actual %)) (keys states)))))))
 
 (deftest compiled-gradient
-  (let [q    '[:find ?t ?p :in $ % :where (model ?t ?p)]
-        rows (mapv (fn [i [x y]]
-                     {:db/id (inc i)
-                      :time  (if (zero? (mod i 17)) (double x) x)
-                      :mass  y})
-                   (range 4000) (cycle samples))
-        runs (volatile! [])]
+  (let [q       '[:find ?t ?p :in $ % :where (model ?t ?p)]
+        rows    (mapv (fn [i [x y]]
+                        {:db/id (inc i)
+                         :time  (if (zero? (mod i 17)) (double x) x)
+                         :mass  y})
+                      (range 4000) (cycle samples))
+        runs    (volatile! [])
+        layouts (volatile! #{})]
     (with-open [conn (d/create-conn nil {} {:background-sampling? false})]
       (d/transact! conn rows)
       (binding [query/*cache?* false
-                fusion/*observe-loop* (fn [run _] (vswap! runs conj run))]
+                fusion/*observe-loop*
+                (fn [run rel]
+                  (vswap! layouts conj (set (keys (:attrs rel))))
+                  (vswap! runs conj run))]
         (testing "a short run cannot amortize compilation"
           (let [short (assoc-in regression [2 3] '[(< ?t 2)])]
             (is (= 3 (count (d/q q @conn short))))
@@ -83,9 +87,15 @@
         (let [expected (binding [round/*compile-suffixes?* false]
                          (d/q q @conn regression))]
           (is (empty? @runs))
-          (is (= expected (d/q q @conn regression)))
-          (is (= 100 (count @runs)))
-          (is (every? #(identical? (first @runs) %) @runs)))))))
+          (doseq [capture? [false true]]
+            (vreset! runs [])
+            (vreset! layouts #{})
+            (binding [fusion/*compile-singletons?* capture?]
+              (is (= expected (d/q q @conn regression))))
+            (is (= 100 (count @runs)))
+            (is (every? #(identical? (first @runs) %) @runs))
+            (is (= #{(if capture? '#{?id ?x ?y} '#{?id ?x ?y ?p ?t})}
+                   @layouts))))))))
 
 (def ^:private multifeature
   '[[(weight ?t ?f ?w)

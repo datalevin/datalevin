@@ -384,14 +384,6 @@
         (control/release! token)
         (throw e)))))
 
-(defn- binding-keys!
-  "Collect lookup keys whose reservation lasts through the invocation."
-  [runtime check! entity v mode input-cols tuples]
-  (let [[keys token]
-        (scan-keys! runtime check! entity v mode input-cols tuples)]
-    (rt/own! runtime #(control/release! token))
-    keys))
-
 (defrecord ^:private NativeStep [in cols run]
   plan/IStep
   (-type [_] :native-controlled)
