@@ -201,6 +201,7 @@ dependencies = [
 name = "datalevin-test-adapter"
 version = "0.1.0"
 dependencies = [
+ "datalevin",
  "datalevin-client",
  "datalevin-codec",
 ]

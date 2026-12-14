@@ -24,6 +24,7 @@
    [datalevin.query.resolve.binding :refer [project-row!]]
    [datalevin.query.shape :as shape]
    [datalevin.relation :as relation]
+   [datalevin.storage.columns :as columns]
    [datalevin.storage.metadata :as metadata]
    [datalevin.storage.scan :as scan]
    [datalevin.util :as u])
@@ -64,6 +65,10 @@
 (def ^:dynamic *primitive-inputs?*
   "Decode projected non-key doubles into worker-local primitive cells."
   true)
+
+(def ^:dynamic *columnar-min-input*
+  "Avoid building retained column groups for small inputs."
+  65536)
 
 (def ^:dynamic *max-groups*
   "Conservative product of grouping attribute domains admitted by this scan."
@@ -400,6 +405,16 @@
                              :ordered-aggregation     ordered
                              :materialization         materialization
                              :string-cache-capacities (:capacities string-cache)
+                             :column-layout
+                             (when (and (not ordered)
+                                        (<= (long *columnar-min-input*)
+                                            (double size))
+                                        (#{:full :selective}
+                                          (:mode materialization)))
+                               (columns/layout
+                                 schema (mapv :attr fields)
+                                 (:capacities string-cache)
+                                 (:entity-value? aggregate)))
                              :schema-revision         (:revision snapshot)
                              :scan-columns
                              (int-array (map columns (map :variable fields)))
@@ -464,7 +479,7 @@
   [{:keys [database aids scan-columns columns input-columns input-values
            aggregate-columns aggregate-operations operations projector
            double-inputs schema-revision entity-value? materialization
-           string-cache-capacities]}
+           string-cache-capacities projection]}
    entity-range]
   (let [accumulator (GroupedAggregate. aggregate-columns aggregate-operations)
         row         (object-array (count columns))
@@ -498,10 +513,17 @@
       (aset row (aget ^ints input-columns i) (nth input-values i)))
     (when (binding [scan/*selective-materialization?*
                     (= :selective (:mode materialization))]
-            (scan/fold-entity-rows
-              (.-lmdb ^Store (.-store ^DB database)) aids scan-columns row
-              consume! parallel/check! schema-revision (boolean entity-value?)
-              string-cache-capacities entity-range))
+            (let [lmdb  (.-lmdb ^Store (.-store ^DB database))
+                  read! (fn [bounds consume ids?]
+                          (scan/fold-entity-rows
+                            lmdb aids scan-columns row consume parallel/check!
+                            schema-revision ids? string-cache-capacities
+                            bounds))
+                  ids?  (boolean entity-value?)]
+              (if projection
+                (columns/fold projection entity-range row consume!
+                              parallel/check! ids? read!)
+                (read! entity-range consume! ids?))))
       accumulator)))
 
 (defn- reduce-ordered-range
@@ -591,10 +613,55 @@
       (catch OrderedAggregate$OrderViolation _ {:fallback :unordered-input})
       (finally (i/return-rtx lmdb rtx)))))
 
+(defn- scan-ranges
+  [context {:keys [database program-clauses program-columns column-layout
+                   schema-revision] :as plan} participants]
+  (let [store    (.-store ^DB database)
+        lmdb     (.-lmdb ^Store store)
+        pool     (.-column-pool ^Store store)
+        parallel? (< 1 (long participants))
+        enabled? (and column-layout
+                      (pos? (long (or (:limit @pool) 0)))
+                      (not (lmdb/writing? lmdb))
+                      (not (db/pending-tx-cache? database)))]
+    (if (or parallel? enabled?)
+      (let [rtx (i/get-rtx lmdb)]
+        (try
+          (let [snapshot (parallel/snapshot-id rtx)
+                ranges   (if parallel?
+                           (scan/entity-ranges lmdb participants)
+                           [nil])
+                run
+                (fn [projection]
+                  (let [plan (assoc plan :projection projection)]
+                    (if parallel?
+                      (parallel/map-read
+                        lmdb snapshot
+                        (fn [bounds]
+                          (let [program (row-program program-clauses
+                                                     program-columns context)]
+                            (reduce-range
+                              (assoc plan :operations (:operations program))
+                              bounds)))
+                        ranges)
+                      [(reduce-range plan nil)])))
+                [partials report]
+                (if (and enabled?
+                         (= schema-revision (metadata/schema-revision lmdb)))
+                  (columns/run pool store snapshot ranges plan run)
+                  [(run nil)])]
+            (if (and (seq partials)
+                     (every? some? partials))
+              [partials report]
+              ;; Workers can race with a commit. Retry on the pinned reader.
+              [[(reduce-range plan nil)]]))
+          (finally (i/return-rtx lmdb rtx))))
+      [[(reduce-range plan nil)]])))
+
 (defn execute
   "Consume borrowed rows into private aggregate states, then combine them.
   Snapshot mismatches fall back to a single scan; schema mismatches return nil."
-  [context {:keys [database summary parallel? program-clauses program-columns]
+  [context {:keys [summary parallel?]
             :as   plan}]
   (if (:ordered-aggregation plan)
     (execute-ordered context plan)
@@ -610,24 +677,8 @@
             (parallel-plan/participants
               (:estimated-input summary) parallel-plan/*scan-rows-per-worker*)
             1)
-          lmdb     (.-lmdb ^Store (.-store ^DB database))
-          partials
-          (when (< 1 participants)
-            (let [rtx (i/get-rtx lmdb)]
-              (try
-                (parallel/map-read
-                  lmdb (parallel/snapshot-id rtx)
-                  (fn [entity-range]
-                    (let [program (row-program
-                                    program-clauses program-columns context)]
-                      (reduce-range
-                        (assoc plan :operations (:operations program))
-                        entity-range)))
-                  (scan/entity-ranges lmdb participants))
-                (finally (i/return-rtx lmdb rtx)))))
-          partials (if (and (seq partials)
-                            (every? some? partials))
-                     partials [(reduce-range plan nil)])]
+          [partials report] (scan-ranges context plan participants)
+          summary (cond-> summary report (assoc :columnar report))]
       (when (every? some? partials)
         (let [^GroupedAggregate accumulator (first partials)
               _      (doseq [part (rest partials)] (.merge accumulator part))

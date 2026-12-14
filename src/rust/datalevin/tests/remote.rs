@@ -187,8 +187,9 @@ fn remote_facade_end_to_end() {
         }
         other => panic!("expected tx report map, got {other:?}"),
     };
-    // tempids also carries :db/current-tx and :max-eid entries.
-    assert_eq!((tx_len, tempid_len), (1050, 1052));
+    // tempids carries the extra :db/current-tx entry; the server's
+    // :max-eid moves into :db-info as on the JVM client.
+    assert_eq!((tx_len, tempid_len), (1050, 1051));
 
     let all = db
         .query("[:find ?e ?n :where [?e :user/name ?n]]")

@@ -67,6 +67,31 @@
                                :inner-query (structure inner)
                                :outer-query (structure outer)})))))
 
+(defn- combined
+  "Run each body variant split, as intermediate rows tagged with its index,
+  then add their aggregates per group. A plan-only explanation plans the
+  combining query over no rows."
+  [runtime {:keys [variants combine]} explain-options reduction]
+  (let [staged (assoc runtime :intermediate? true)
+        rows   #(into []
+                      (comp (map-indexed
+                              (fn [i part]
+                                (map (fn [row] (conj (vec row) i))
+                                     (pre-aggregated staged part nil nil))))
+                            cat)
+                      variants)]
+    (if (nil? explain-options)
+      (program/query! runtime combine [(rows)] nil reduction)
+      (assoc (program/explain! runtime combine
+                               [(if (:run? explain-options) (rows) [])]
+                               explain-options)
+             :pre-aggregate
+             {:variants (mapv (fn [{:keys [inner outer]}]
+                                {:inner-query (structure inner)
+                                 :outer-query (structure outer)})
+                              variants)
+              :combine-query (structure combine)}))))
+
 (defn- memory-limit?
   [e]
   (let [{:keys [error category]} (ex-data e)]
@@ -148,26 +173,34 @@
                                           reduction)
                           (program/explain!
                             runtime query arguments explain-options options)))
-             split    (when (get-in options [:planning :pre-aggregate?]
-                                    true)
-                        (pre-aggregate/split query arguments))]
+             enabled? (get-in options [:planning :pre-aggregate?] true)
+             split    (when enabled? (pre-aggregate/split query arguments))
+             varied   (when (and enabled? (nil? split))
+                        (pre-aggregate/variants query arguments))
+             ;; The rewritten plan, and whether estimates choose it first.
+             [rewrite first?]
+             (cond
+               split  [#(pre-aggregated % split explain-options reduction)
+                       (split-first? attempt split)]
+               varied [#(combined % varied explain-options reduction)
+                       (every? #(split-first? attempt %)
+                               (:variants varied))])]
          (cond
-           (nil? split)
+           (nil? rewrite)
            (attempt whole)
 
-           (split-first? attempt split)
-           (attempt #(pre-aggregated % split explain-options reduction))
+           first?
+           (attempt rewrite)
 
-           ;; Otherwise run the plan as placed, and rerun split a plan that
-           ;; ran out of memory, in a fresh runtime.
+           ;; Otherwise run the plan as placed, and rerun it rewritten when
+           ;; it ran out of memory, in a fresh runtime.
            :else
            (try (attempt whole)
                 (catch clojure.lang.ExceptionInfo e
                   (if (memory-limit? e)
                     ;; A one-shot source cannot be acquired again; its
                     ;; limit is the failure to report.
-                    (try (attempt #(pre-aggregated % split explain-options
-                                                   reduction))
+                    (try (attempt rewrite)
                          (catch clojure.lang.ExceptionInfo again
                            (throw (if (= :query-source/snapshot-lost
                                          (:error (ex-data again)))

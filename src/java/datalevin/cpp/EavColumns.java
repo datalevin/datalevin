@@ -1,0 +1,211 @@
+/*
+ * Copyright (c) Huahai Yang. All rights reserved.
+ * The use and distribution terms for this software are covered by the
+ * Eclipse Public License 2.0 (https://opensource.org/license/epl-2-0)
+ * which can be found in the file LICENSE at the root of this distribution.
+ * By using this software in any fashion, you are agreeing to be bound by
+ * the terms of this license.
+ * You must not remove this notice.
+ */
+package datalevin.cpp;
+
+import clojure.lang.AFn;
+import clojure.lang.IFn;
+import datalevin.cpp.EavProjection.DoubleCell;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.concurrent.atomic.AtomicLong;
+
+/**
+ * One ordered prefix of a scalar EAV scan. A single writer copies values
+ * before the consumer sees the borrowed row. After sealing, all cursors and
+ * scratch cells belong to the readers. No LMDB buffers survive the scan.
+ */
+public final class EavColumns {
+    public static final int LONG = -1;
+    public static final int DOUBLE = -2;
+    // Positive layout entries give a bounded string dictionary capacity.
+    private static final int ROWS = 4096;
+    private static final int MAX_CHARS = EavStringCache.MAX_KEY_BYTES;
+
+    private static final class Codes {
+        final HashMap<String, Integer> codes = new HashMap<>();
+    }
+
+    private final int[] layout;
+    private final ArrayList<Object[]> blocks = new ArrayList<>();
+    private final String[][] strings;
+    private Codes[] writers;
+    private final long blockBytes;
+    private final AtomicLong remaining;
+    private boolean valid = true;
+    private boolean full;
+    private long count;
+    private long size;
+    private long last;
+
+    /** Reserve before allocating. Charge arrays, references and headers. */
+    private boolean reserve(long bytes) {
+        long left;
+        do {
+            left = remaining.get();
+            if (left < bytes) return false;
+        } while (!remaining.compareAndSet(left, left - bytes));
+        return true;
+    }
+
+    private static long metadataBytes(int[] layout) {
+        long metadata = 1024L + 128L * layout.length;
+        for (int kind : layout) {
+            // Allow for the string, backing array, reference, map and code.
+            if (kind > 0) metadata += 256L * kind;
+        }
+        return metadata;
+    }
+
+    private static long blockBytes(int[] layout) {
+        long width = 0;
+        for (int kind : layout)
+            width += kind < 0 ? 8 : kind <= 256 ? 1 : 2;
+        return ROWS * width + 128L + 64L * layout.length;
+    }
+
+    /** Cost of one usable range including dictionary and one block. */
+    public static long minimumBytes(int[] layout) {
+        return metadataBytes(layout) + blockBytes(layout);
+    }
+
+    public EavColumns(int[] layout, AtomicLong remaining) {
+        this.layout = layout;
+        this.remaining = remaining;
+        blockBytes = blockBytes(layout);
+        strings = new String[layout.length][];
+        writers = new Codes[layout.length];
+        if (!reserve(metadataBytes(layout))) {
+            valid = false;
+            return;
+        }
+        for (int c = 0; c < layout.length; c++) {
+            if (layout[c] > 0) {
+                writers[c] = new Codes();
+                strings[c] = new String[layout[c]];
+            }
+        }
+    }
+
+    private boolean allocate() {
+        if (!reserve(blockBytes)) return false;
+        Object[] block = new Object[layout.length];
+        for (int c = 0; c < layout.length; c++) {
+            int kind = layout[c];
+            block[c] = switch (kind) {
+                case LONG -> new long[ROWS];
+                case DOUBLE -> new double[ROWS];
+                default -> kind <= 256 ? new byte[ROWS] : new short[ROWS];
+            };
+        }
+        blocks.add(block);
+        return true;
+    }
+
+    private boolean add(Object[] row, int[] columns) {
+        count++;
+        if (full) return true;
+        int i = (int) (size % ROWS);
+        if (i == 0 && !allocate()) {
+            full = true;
+            return true;
+        }
+        Object[] block = blocks.get(blocks.size() - 1);
+        for (int c = 0; c < layout.length; c++) {
+            Object value = row[columns[c]];
+            int kind = layout[c];
+            if (kind == LONG) {
+                if (!(value instanceof Long v)) return false;
+                ((long[]) block[c])[i] = v;
+            } else if (kind == DOUBLE) {
+                if (value instanceof DoubleCell cell) {
+                    ((double[]) block[c])[i] = cell.value;
+                } else if (value instanceof Double v) {
+                    ((double[]) block[c])[i] = v;
+                } else return false;
+            } else {
+                if (!(value instanceof String s) || s.length() > MAX_CHARS)
+                    return false;
+                HashMap<String, Integer> codes = writers[c].codes;
+                Integer id = codes.get(s);
+                if (id == null) {
+                    if (codes.size() >= kind) return false;
+                    id = codes.size();
+                    codes.put(s, id);
+                    strings[c][id] = s;
+                }
+                if (kind <= 256) ((byte[]) block[c])[i] = id.byteValue();
+                else ((short[]) block[c])[i] = id.shortValue();
+            }
+        }
+        last = row[0] instanceof EavProjection.EntityCell cell
+            ? cell.value : (Long) row[0];
+        size++;
+        return true;
+    }
+
+    /** A runtime type or dictionary miss abandons only the projection. */
+    public IFn recorder(int[] columns, IFn consume) {
+        return new AFn() {
+            @Override public Object invoke(Object tuple) {
+                if (valid) valid = add((Object[]) tuple, columns);
+                return consume.invoke(tuple);
+            }
+        };
+    }
+
+    public boolean seal() {
+        writers = null;
+        return valid;
+    }
+
+    public long count() { return count; }
+    public long size() { return size; }
+    public long lastId() { return last; }
+
+    /** Replay only the requested source slots, in original entity order. */
+    public void fold(int[] sources, int[] columns, Object[] row, IFn consume,
+                     IFn check) {
+        DoubleCell[] cells = new DoubleCell[sources.length];
+        for (int j = 0; j < sources.length; j++) {
+            if (row[columns[j]] instanceof DoubleCell cell) cells[j] = cell;
+        }
+        long left = size;
+        for (Object[] block : blocks) {
+            check.invoke();
+            int n = (int) Math.min(left, ROWS);
+            for (int i = 0; i < n; i++) {
+                for (int j = 0; j < sources.length; j++) {
+                    int c = sources[j];
+                    int dest = columns[j];
+                    int kind = layout[c];
+                    if (kind == DOUBLE) {
+                        double v = ((double[]) block[c])[i];
+                        DoubleCell cell = cells[j];
+                        if (cell == null) row[dest] = v;
+                        else {
+                            cell.value = v;
+                            row[dest] = cell;
+                        }
+                    } else if (kind == LONG) {
+                        row[dest] = ((long[]) block[c])[i];
+                    } else {
+                        int code = kind <= 256
+                            ? ((byte[]) block[c])[i] & 255
+                            : ((short[]) block[c])[i] & 65535;
+                        row[dest] = strings[c][code];
+                    }
+                }
+                consume.invoke(row);
+            }
+            left -= n;
+        }
+        check.invoke();
+    }
+}

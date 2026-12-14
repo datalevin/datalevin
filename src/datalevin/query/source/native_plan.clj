@@ -106,13 +106,17 @@
               (not= (:symbol entity) (:symbol v)))
          (conj {:variable (:symbol v) :type type :nullable? false}))})))
 
+(def ^:private indexed-type?
+  "Value types whose bound values have an index range."
+  #{:db.type/boolean :db.type/long :db.type/ref :db.type/float
+    :db.type/double :db.type/uuid :db.type/instant :db.type/string
+    :db.type/keyword :db.type/symbol :db.type/bytes})
+
 (defn- bound-value
   [props x literal?]
   (let [type    (:db/valueType props)
         logical (if (= type :db.type/ref) :long (some-> type name keyword))]
-    (when (and (#{:db.type/boolean :db.type/long :db.type/ref :db.type/float
-                  :db.type/double :db.type/uuid :db.type/instant :db.type/string
-                  :db.type/keyword :db.type/symbol :db.type/bytes} type)
+    (when (and (indexed-type? type)
                (some? x)
                (not (and (or (instance? Float x) (instance? Double x))
                          (Double/isNaN (double x)))))
@@ -349,31 +353,35 @@
                                (not value?))
                         (min 1 (.size tuples))
                         (.size tuples)))
+        ;; The keys live only for the scan: the caller releases the token.
         token   (control/reserve! (:control runtime) {:retained-bytes
                                                       (+ 2048 (* 512 n))})
-        _       (rt/own! runtime #(control/release! token))
         seen    (QueryKey$KeySet.)
         keys    (FastList.)
         e-index (.indexOf ^List input-cols (:symbol entity))
         v-index (.indexOf ^List input-cols (:symbol v))]
-    (dotimes [i n]
-      (check!)
-      (let [e     (when entity?
-                    (if fixed?
-                      (constant-entity (:value entity))
-                      (aget ^objects (.get tuples i) e-index)))
-            value (when value?
-                    (aget ^objects (.get tuples i) v-index))
-            key   (cond-> []
-                    entity? (conj e)
-                    value?  (conj value))]
-        ;; Native IDs accept the fixed-width boxed integers admitted by :long.
-        ;; A literal additionally uses predicate/constant numeric equality.
-        (when (and (or (not entity?) (int? e))
-                   (or (not value?) (some? value))
-                   (.add seen key))
-          (.add keys (object-array key)))))
-    keys))
+    (try
+      (dotimes [i n]
+        (check!)
+        (let [e     (when entity?
+                      (if fixed?
+                        (constant-entity (:value entity))
+                        (aget ^objects (.get tuples i) e-index)))
+              value (when value?
+                      (aget ^objects (.get tuples i) v-index))
+              key   (cond-> []
+                      entity? (conj e)
+                      value?  (conj value))]
+          ;; Native IDs accept the fixed-width boxed integers admitted by :long.
+          ;; A literal additionally uses predicate/constant numeric equality.
+          (when (and (or (not entity?) (int? e))
+                     (or (not value?) (some? value))
+                     (.add seen key))
+            (.add keys (object-array key)))))
+      [keys token]
+      (catch Throwable e
+        (control/release! token)
+        (throw e)))))
 
 (defrecord ^:private NativeStep [in cols run]
   plan/IStep
@@ -440,9 +448,16 @@
                (let [lookup?      (or (instance? Constant e)
                                       (and (instance? Variable e)
                                            (some #{entity} input-cols)))
+                     ;; Keys of an untyped attribute have no index range:
+                     ;; each would scan the attribute. One scan, joined
+                     ;; with the input rows below, replaces them.
                      value-bound? (and (instance? Variable v)
                                        (not repeated?)
-                                       (some #{value-var} input-cols))
+                                       (some #{value-var} input-cols)
+                                       (indexed-type?
+                                         (get-in snapshot
+                                                 [:schema (:value attribute)
+                                                  :db/valueType])))
                      mode         (cond
                                     (and lookup?
                                          value-bound?) :entity-value
@@ -469,14 +484,17 @@
                        (fn [runtime]
                          (check!)
                          (native/check-view! (:control runtime) snapshot)
-                         (let [keys
+                         (let [[keys token]
                                (when mode
                                  (binding-keys!
                                    runtime check! e v mode input-cols tuples))
                                scanned
-                               (controlled!
-                                 runtime check! snapshot database step keys mode
-                                 v value-type constraints)
+                               (try
+                                 (controlled!
+                                   runtime check! snapshot database step keys
+                                   mode v value-type constraints)
+                                 (finally
+                                   (when token (control/release! token))))
                                rows
                                (if repeated?
                                  (let [result (FastList.)
@@ -506,6 +524,14 @@
                                (seq constraints))
            :binding-enumerate?
            (get-in snapshot [:schema (:value attribute) :db/noindex])
+           ;; Advisory rows per value of the attribute, for ordering reads
+           ;; keyed by bound values: the most selective runs first.
+           :binding-fanout
+           (when (and (instance? Variable v)
+                      (get-in snapshot [:schema (:value attribute)]))
+             (try (double (i/default-ratio (.-store ^DB database)
+                                           (:value attribute)))
+                  (catch Exception _ nil)))
            ;; Advisory output size when the value is known before execution:
            ;; a constant or a captured scalar. Nil when it must enumerate.
            :binding-rows

@@ -12,8 +12,10 @@ use datalevin_codec::hu::{Dictionary, DictionaryError, KeyError};
 use datalevin_codec::nippy::{
     Decoder, Error, ErrorKind, Limits, Value, fast_freeze, fast_thaw, thaw_with_limits,
 };
+use std::collections::HashMap;
 use std::io::{self, Read, Write};
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
+use std::time::Duration;
 
 const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
@@ -209,6 +211,447 @@ fn integer_operation(operation: &str, arguments: &[Value]) -> Value {
     }
 }
 
+/// Handles for remote client objects owned by the peer. The host side
+/// keeps only ids, so no connection, database or prepared handle crosses
+/// the process boundary.
+#[derive(Default)]
+struct ClientState {
+    next_id: u64,
+    connections: HashMap<u64, datalevin::Connection>,
+    databases: HashMap<u64, datalevin::Database>,
+    transactions: HashMap<u64, datalevin::Transaction>,
+    kv_databases: HashMap<u64, datalevin::KvDatabase>,
+    kv_transactions: HashMap<u64, datalevin::KvTransaction>,
+    prepared: HashMap<u64, datalevin::PreparedQuery>,
+    pull_patterns: HashMap<u64, (u64, datalevin::Value)>,
+}
+
+static CLIENT_STATE: LazyLock<Mutex<ClientState>> =
+    LazyLock::new(|| Mutex::new(ClientState::default()));
+
+impl ClientState {
+    fn id(&mut self) -> u64 {
+        let id = self.next_id + 1;
+        self.next_id = id;
+        id
+    }
+}
+
+/// Convert a wire value to the public facade model, reporting a protocol
+/// error (never a panic) when the value is outside that model.
+fn to_public(value: &Value) -> Result<datalevin::Value, Value> {
+    datalevin::Value::try_from(value.clone())
+        .map_err(|error| java_error("java.lang.IllegalArgumentException", &error.to_string()))
+}
+
+fn from_public(value: &datalevin::Value) -> Result<Value, Value> {
+    Value::try_from(value)
+        .map_err(|error| java_error("java.lang.IllegalArgumentException", &error.to_string()))
+}
+
+fn arg_value<'a>(arguments: &'a [Value], index: usize) -> Option<&'a Value> {
+    arguments.get(index).and_then(value_argument)
+}
+
+fn arg_text(arguments: &[Value], index: usize) -> Option<String> {
+    match arg_value(arguments, index) {
+        Some(Value::Text(value)) => Some(value.clone()),
+        _ => None,
+    }
+}
+
+fn arg_optional_text(arguments: &[Value], index: usize) -> Option<String> {
+    match arg_value(arguments, index) {
+        Some(Value::Text(value)) => Some(value.clone()),
+        Some(Value::Null) | None => None,
+        Some(other) => {
+            let _ = other;
+            None
+        }
+    }
+}
+
+fn handle_id(handle: &Value, key: &str) -> Option<u64> {
+    match handle {
+        Value::Map(entries) => entries.iter().find_map(|(k, v)| {
+            if matches!(k, Value::Keyword(name) if &**name == key) {
+                if let Value::Long(id) = v {
+                    Some(*id as u64)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }),
+        _ => None,
+    }
+}
+
+fn handle_kind<'a>(handle: &'a Value, kind: &str) -> bool {
+    matches!(
+        handle,
+        Value::Map(entries)
+            if entries.iter().any(
+                |(k, v)| matches!(k, Value::Keyword(name) if &**name == "kind")
+                    && matches!(v, Value::Keyword(name) if &**name == kind))
+    )
+}
+
+fn facade_error(error: &datalevin::Error) -> Value {
+    map(vec![
+        ("status", keyword("error")),
+        (
+            "error",
+            map(vec![
+                ("class", text("clojure.lang.ExceptionInfo")),
+                ("message", text(&error.message)),
+                (
+                    "data",
+                    Value::Map(
+                        error
+                            .data
+                            .iter()
+                            .filter_map(|(key, value)| {
+                                from_public(value)
+                                    .ok()
+                                    .map(|converted| (Value::Keyword(key.clone()), converted))
+                            })
+                            .collect(),
+                    ),
+                ),
+            ]),
+        ),
+    ])
+}
+
+fn conn_handle(conn_id: u64, db_id: u64) -> Value {
+    map(vec![
+        ("kind", keyword("conn")),
+        ("id", Value::Long(conn_id as i64)),
+        ("db", Value::Long(db_id as i64)),
+    ])
+}
+
+/// Remote client operations used by the shared client-bundle tests. Each
+/// call goes through the public `datalevin` facade against the JVM server
+/// started by the Clojure fixture; the store never falls back to a Rust
+/// reimplementation for the operation under test.
+fn client_operation(operation: &str, arguments: &[Value]) -> Option<Value> {
+    let Some(rest) = operation.strip_prefix("client/") else {
+        return None;
+    };
+    let mut state = CLIENT_STATE.lock().unwrap_or_else(|error| error.into_inner());
+    let result = match rest {
+        "open" => {
+            let (Some(addr), Some(name)) = (arg_text(arguments, 0), arg_text(arguments, 1)) else {
+                return Some(protocol_error("client/open requires address and database name"));
+            };
+            let username = arg_optional_text(arguments, 2);
+            let password = arg_optional_text(arguments, 3);
+            let schema = arg_value(arguments, 4).cloned();
+            let opts = arg_value(arguments, 5).cloned();
+            let schema = match schema.filter(|value| *value != Value::Null) {
+                Some(value) => match to_public(&value) {
+                    Ok(converted) => Some(converted),
+                    Err(error) => return Some(error),
+                },
+                None => None,
+            };
+            let opts = match opts.filter(|value| *value != Value::Null) {
+                Some(value) => match to_public(&value) {
+                    Ok(converted) => Some(converted),
+                    Err(error) => return Some(error),
+                },
+                None => None,
+            };
+            match datalevin::Connection::connect_remote_with(
+                &addr,
+                username.as_deref(),
+                password.as_deref(),
+                Duration::from_secs(30),
+            )
+            .and_then(|conn| {
+                let db = conn.database_with_schema(&name, schema.as_ref(), opts.as_ref())?;
+                Ok((conn, db))
+            }) {
+                Ok((conn, db)) => {
+                    let conn_id = state.id();
+                    let db_id = state.id();
+                    state.connections.insert(conn_id, conn);
+                    state.databases.insert(db_id, db);
+                    success(conn_handle(conn_id, db_id))
+                }
+                Err(error) => facade_error(&error),
+            }
+        }
+        "close" => {
+            let Some(handle) = arg_value(arguments, 0) else {
+                return Some(protocol_error("client/close requires a connection handle"));
+            };
+            let Some(conn_id) = handle_id(handle, "id") else {
+                return Some(protocol_error("client/close has an invalid handle"));
+            };
+            if let Some(conn) = state.connections.remove(&conn_id) {
+                conn.close();
+            }
+            success(Value::Null)
+        }
+        "db" => {
+            let Some(handle) = arg_value(arguments, 0) else {
+                return Some(protocol_error("client/db requires a connection handle"));
+            };
+            let Some(db_id) = handle_id(handle, "db") else {
+                return Some(protocol_error("client/db has an invalid handle"));
+            };
+            match state.databases.get(&db_id) {
+                Some(_) => success(conn_handle(
+                    handle_id(handle, "id").unwrap_or(db_id),
+                    db_id,
+                )),
+                None => java_error("java.lang.IllegalStateException", "database is closed"),
+            }
+        }
+        "transact" => {
+            let (Some(handle), Some(tx)) =
+                (arg_value(arguments, 0), arg_value(arguments, 1))
+            else {
+                return Some(protocol_error(
+                    "client/transact requires a connection handle and tx data",
+                ));
+            };
+            let tx = match to_public(tx) {
+                Ok(tx) => tx,
+                Err(error) => return Some(error),
+            };
+            let outcome = if handle_kind(handle, "txn") {
+                let Some(tx_id) = handle_id(handle, "id") else {
+                    return Some(protocol_error(
+                        "client/transact has an invalid transaction handle",
+                    ));
+                };
+                match state.transactions.get(&tx_id) {
+                    Some(tx) => tx.transact(&tx),
+                    None => {
+                        return Some(java_error(
+                            "java.lang.IllegalStateException",
+                            "transaction is closed",
+                        ))
+                    }
+                }
+            } else {
+                let Some(db_id) = handle_id(handle, "db") else {
+                    return Some(protocol_error(
+                        "client/transact has an invalid handle",
+                    ));
+                };
+                match state.databases.get(&db_id) {
+                    Some(db) => db.transact(&tx),
+                    None => {
+                        return Some(java_error(
+                            "java.lang.IllegalStateException",
+                            "database is closed",
+                        ))
+                    }
+                }
+            };
+            match outcome {
+                Ok(report) => match from_public(&report) {
+                    Ok(report) => success(report),
+                    Err(error) => error,
+                },
+                Err(error) => facade_error(&error),
+            }
+        }
+        "q" => {
+            let (Some(handle), Some(Value::Text(query)), Some(Value::Vector(inputs))) =
+                (arg_value(arguments, 0), arg_value(arguments, 1), arg_value(arguments, 2))
+            else {
+                return Some(protocol_error(
+                    "client/q requires a handle, query text and input vector",
+                ));
+            };
+            let inputs = match inputs
+                .iter()
+                .map(to_public)
+                .collect::<Result<Vec<_>, _>>()
+            {
+                Ok(inputs) => inputs,
+                Err(error) => return Some(error),
+            };
+            let outcome = if handle_kind(handle, "txn") {
+                let Some(tx_id) = handle_id(handle, "id") else {
+                    return Some(protocol_error("client/q has an invalid transaction handle"));
+                };
+                match state.transactions.get(&tx_id) {
+                    Some(tx) => tx.query_wire(query, &inputs),
+                    None => {
+                        return Some(java_error(
+                            "java.lang.IllegalStateException",
+                            "transaction is closed",
+                        ))
+                    }
+                }
+            } else {
+                let Some(db_id) = handle_id(handle, "db") else {
+                    return Some(protocol_error("client/q has an invalid handle"));
+                };
+                match state.databases.get(&db_id) {
+                    Some(db) => db.query_wire(query, &inputs),
+                    None => {
+                        return Some(java_error(
+                            "java.lang.IllegalStateException",
+                            "database is closed",
+                        ))
+                    }
+                }
+            };
+            match outcome {
+                Ok(rows) => success(rows),
+                Err(error) => facade_error(&error),
+            }
+        }
+        "pull" => {
+            let (Some(handle), Some(pattern), Some(entity)) =
+                (arg_value(arguments, 0), arg_value(arguments, 1), arg_value(arguments, 2))
+            else {
+                return Some(protocol_error(
+                    "client/pull requires a handle, pattern and entity",
+                ));
+            };
+            let Some(db_id) = handle_id(handle, "db") else {
+                return Some(protocol_error("client/pull has an invalid handle"));
+            };
+            match state.databases.get(&db_id) {
+                Some(db) => match (to_public(pattern), to_public(entity)) {
+                    (Err(error), _) | (_, Err(error)) => error,
+                    (Ok(pattern), Ok(entity)) => match db.pull_value(&pattern, &entity) {
+                        Ok(entity) => match from_public(&entity) {
+                            Ok(entity) => success(entity),
+                            Err(error) => error,
+                        },
+                        Err(error) => facade_error(&error),
+                    },
+                },
+                None => java_error("java.lang.IllegalStateException", "database is closed"),
+            }
+        }
+        "prepare-q" => {
+            let (Some(handle), Some(Value::Text(query))) =
+                (arg_value(arguments, 0), arg_value(arguments, 1))
+            else {
+                return Some(protocol_error(
+                    "client/prepare-q requires a handle and query text",
+                ));
+            };
+            let Some(db_id) = handle_id(handle, "db") else {
+                return Some(protocol_error("client/prepare-q has an invalid handle"));
+            };
+            match state.databases.get(&db_id) {
+                Some(db) => match db.prepare(query) {
+                    Ok(prepared) => {
+                        let id = state.id();
+                        state.prepared.insert(id, prepared);
+                        success(map(vec![
+                            ("kind", keyword("prepared")),
+                            ("id", Value::Long(id as i64)),
+                        ]))
+                    }
+                    Err(error) => facade_error(&error),
+                },
+                None => java_error("java.lang.IllegalStateException", "database is closed"),
+            }
+        }
+        "prepare-pull" => {
+            let (Some(handle), Some(pattern)) =
+                (arg_value(arguments, 0), arg_value(arguments, 1))
+            else {
+                return Some(protocol_error(
+                    "client/prepare-pull requires a handle and pattern",
+                ));
+            };
+            let Some(db_id) = handle_id(handle, "db") else {
+                return Some(protocol_error("client/prepare-pull has an invalid handle"));
+            };
+            if !state.databases.contains_key(&db_id) {
+                return Some(java_error(
+                    "java.lang.IllegalStateException",
+                    "database is closed",
+                ));
+            }
+            match to_public(pattern) {
+                Err(error) => error,
+                Ok(pattern) => {
+                    let id = state.id();
+                    state.pull_patterns.insert(id, (db_id, pattern));
+                    success(map(vec![
+                        ("kind", keyword("prepared-pull")),
+                        ("id", Value::Long(id as i64)),
+                    ]))
+                }
+            }
+        }
+        "execute-prepared" => {
+            let (Some(handle), Some(Value::Vector(inputs))) =
+                (arg_value(arguments, 0), arg_value(arguments, 1))
+            else {
+                return Some(protocol_error(
+                    "client/execute-prepared requires a prepared handle and inputs",
+                ));
+            };
+            let Some(id) = handle_id(handle, "id") else {
+                return Some(protocol_error("client/execute-prepared has an invalid handle"));
+            };
+            if let Some((db_id, pattern)) = state.pull_patterns.get(&id) {
+                let Some(entity) = inputs.first() else {
+                    return Some(protocol_error("prepared pull requires one entity input"));
+                };
+                let entity = match to_public(entity) {
+                    Ok(entity) => entity,
+                    Err(error) => return Some(error),
+                };
+                return Some(match state.databases.get(db_id) {
+                    Some(db) => match db.pull_value(pattern, &entity) {
+                        Ok(entity) => match from_public(&entity) {
+                            Ok(entity) => success(entity),
+                            Err(error) => error,
+                        },
+                        Err(error) => facade_error(&error),
+                    },
+                    None => java_error(
+                        "java.lang.IllegalStateException",
+                        "database is closed",
+                    ),
+                });
+            }
+            match state.prepared.get(&id) {
+                Some(prepared) => {
+                    let inputs = inputs
+                        .iter()
+                        .map(to_public)
+                        .collect::<Result<Vec<_>, _>>();
+                    match inputs {
+                        Err(error) => error,
+                        Ok(inputs) => match prepared.execute_wire(&inputs) {
+                            Ok(rows) => success(rows),
+                            Err(error) => facade_error(&error),
+                        },
+                    }
+                }
+                None => java_error(
+                    "java.lang.IllegalStateException",
+                    "prepared query is closed",
+                ),
+            }
+        }
+        _ => {
+            drop(state);
+            return None;
+        }
+    };
+    Some(result)
+}
+
 /// Database operations the Rust engine will serve (plan section 2: the
 /// pilot's `empty-db`, `db-with`, `q`, `close-db`). Returns `Some` for a
 /// known database operation; milestones R2–R5 replace the explicit
@@ -352,12 +795,14 @@ fn dispatch_with_dictionaries(request: &Value, dictionaries: &mut Vec<Dictionary
                 _ => protocol_error("Codec operation requires exactly one value argument"),
             }
         }
-        _ => database_operation(operation).unwrap_or_else(|| {
-            unsupported(
-                operation,
-                &format!("Rust operation is not implemented: {operation}"),
-            )
-        }),
+        _ => client_operation(operation, arguments)
+            .or_else(|| database_operation(operation))
+            .unwrap_or_else(|| {
+                unsupported(
+                    operation,
+                    &format!("Rust operation is not implemented: {operation}"),
+                )
+            }),
     }
 }
 

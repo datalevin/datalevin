@@ -228,6 +228,14 @@
     (ensure! (compare-and-set! state :captured :planning))
     (try
       (let [live           (filterv :live? (:regions compiled))
+            ;; The root region's input row count, when several: reads that
+            ;; share none of its variables then wait for keys.
+            rows           (:root-input-rows compilation)
+            planning       (cond-> (:planning prepared)
+                             (and rows (< 1 (long rows)))
+                             (assoc :seed-rows
+                                    {(:region-id (first (:regions compiled)))
+                                     rows}))
             interfaces     (interfaces! runtime compiled)
 
             _              (ensure!
@@ -385,9 +393,9 @@
                             + (/ (double (:provider-planning-ns w))
                                  1000000.0))))
               (if (scopes/needed? work)
-                (scopes/select! runtime work (:planning prepared))
+                (scopes/select! runtime work planning)
                 (unions/select!
-                  runtime work (:planning prepared)
+                  runtime work planning
                   (when (= 1 (:root-input-rows compilation))
                     {:compiled compiled :groups groups}))) work)
             demand         (some :key-demand schedules)

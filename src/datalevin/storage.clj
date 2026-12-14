@@ -49,6 +49,7 @@
    [datalevin.scan :as scan]
    [datalevin.search :as search]
    [datalevin.secondary-index :as si]
+   [datalevin.storage.columns :as columns]
    [datalevin.storage.entity :as entity]
    [datalevin.storage.domains
     :refer [embedding-attr-domains ensure-embedding-vector!
@@ -434,6 +435,7 @@
                 ^:volatile-mutable idoc-indices
                 embedding-providers
                 ^ConcurrentHashMap counts   ; aid -> touched times
+                column-pool
                 ^:volatile-mutable opts
                 ^:volatile-mutable schema
                 ^:volatile-mutable rschema
@@ -518,6 +520,8 @@
         (do
           (set! opts new-opts)
           (let [res (transact-opts lmdb new-opts)]
+            (when (= k' :columnar-memory-mib)
+              (columns/configure! column-pool new-opts))
             (when (contains? async-secondary-index-option-keys k')
               (enqueue-secondary-index-work! this)
               nil)
@@ -531,6 +535,8 @@
         (do
           (set! opts new-opts)
           (let [res (transact-opts lmdb new-opts)]
+            (when (contains? kvs :columnar-memory-mib)
+              (columns/configure! column-pool new-opts))
             (when (some async-secondary-index-option-keys
                         (map c/canonical-wal-option-key (keys kvs)))
               (enqueue-secondary-index-work! this))
@@ -1327,13 +1333,15 @@
   (assert (map? fields) "make-store requires a literal field map")
   (let [{:keys [lmdb index-lmdb writer-indexes
                search-engines vector-indices embedding-indices idoc-indices
-               embedding-providers counts opts schema rschema attrs max-aid
+               embedding-providers counts column-pool opts schema rschema
+               attrs max-aid
                 max-gt
                max-tx state-sync-ms scheduled-sampling write-txn sampling-lock
                local-closed? shared-dir-key]} fields]
     `(Store. ~lmdb ~(or index-lmdb lmdb) ~writer-indexes
              ~search-engines ~vector-indices ~embedding-indices ~idoc-indices
-             ~embedding-providers ~counts ~opts ~schema ~rschema ~attrs ~max-aid
+             ~embedding-providers ~counts ~column-pool ~opts ~schema ~rschema
+             ~attrs ~max-aid
              ~max-gt nil ~max-tx ~state-sync-ms ~scheduled-sampling ~write-txn
              ~sampling-lock ~local-closed? ~shared-dir-key)))
 
@@ -3931,6 +3939,7 @@
                          (assoc :search-engines
                                 (init-engines lmdb s-domains
                                               runtime-opts))))]
+    (columns/configure! (.-column-pool ^Store shared-store) store-opts)
     (when dir-key
       (locking shared-local-stores
         (swap! shared-local-stores
@@ -3957,6 +3966,7 @@
                        :idoc-indices (init-idoc-indices lmdb i-domains)
                        :embedding-providers e-providers
                        :counts (ConcurrentHashMap.)
+                       :column-pool (columns/pool store-opts)
                        :opts store-opts
                        :schema schema
                        :rschema (schema->rschema schema)
@@ -4142,6 +4152,9 @@
        :idoc-indices idoc-indices
        :embedding-providers (.-embedding-providers old)
        :counts (.-counts old)
+       :column-pool (if same-index-lmdb?
+                      (.-column-pool old)
+                      (columns/pool opts*))
        :opts opts*
        :schema schema*
        :rschema (if reuse-derived-schema-state?
@@ -4226,6 +4239,7 @@
          :embedding-providers (or embedding-providers
                                   (.-embedding-providers old))
          :counts (.-counts old)
+         :column-pool (.-column-pool old)
          :opts new-opts*
          :schema schema*
          :rschema (schema->rschema schema*)
@@ -4262,6 +4276,7 @@
         (close-kv (.-lmdb this)))
       (finally
         (try
+          (columns/close! (.-column-pool this))
           (plan-cache/evict-store! this)
           (finally (.unlock wlock)))))))
 

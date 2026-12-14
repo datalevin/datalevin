@@ -140,6 +140,13 @@ The loop is reused across rounds of that query. If a sample has a different
 numeric type, the evaluator processes that sample through the ordinary
 bindings. The same distinctness checks apply to both paths.
 
+For graph queries such as PageRank, the JVM can also look up each source's
+rank and outdegree while iterating over the edges. It sends each quotient
+straight to the destination's sum. This requires one row at most per source
+in each lookup and a proof that the joins preserve the order of contributions.
+Missing lookups skip that edge. If a later round loses either guarantee,
+the evaluator uses ordinary joins for that round.
+
 ## Rule Evaluation Algorithm
 
 The new rule engine uses a bottom-up Datalog evaluation strategy. It handles

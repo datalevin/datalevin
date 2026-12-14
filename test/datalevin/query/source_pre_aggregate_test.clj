@@ -22,10 +22,12 @@
 (def txn
   (stub :bank {:txn/time [:one :instant] :txn/amount [:one :bigdec]
          :txn/user [:one :long] :txn/rate [:one :double]
-         :txn/units [:one :long] :txn/tag [:many :long]}))
+         :txn/units [:one :long] :txn/tag [:many :long]
+         :txn/zip [:one :long]}))
 
 (def crm
-  (stub :crm {:crm/position [:one :long] :crm/income [:one :long]}))
+  (stub :crm {:crm/position [:one :long] :crm/income [:one :long]
+              :crm/zip [:one :long]}))
 
 (def spend
   '{:find  [?pos (sum ?amt) ?inc]
@@ -89,6 +91,35 @@
     ;; A rule with two bodies stays a call, and it uses ?t.
     (is (nil? (pre/split (update q :where conj '(placed ?t ?p))
                          [txn crm rules])))))
+
+(deftest disjoint-rule-bodies-split-and-add
+  ;; A transaction with a zip matches the first body only; one without, the
+  ;; second only. Each body splits, and their counts add per group.
+  (let [rules '[[(home ?t ?c) [$txn ?t :txn/zip ?z] [$crm ?c :crm/zip ?z]]
+                [(home ?t ?c) (not [$txn ?t :txn/zip _])
+                 [$txn ?t :txn/user ?u] [$crm ?c :crm/position ?u]]]
+        q     '{:find   [?inc (count ?t)]
+                :in     [$txn $crm %]
+                :where  [(home ?t ?c) [$crm ?c :crm/income ?inc]]
+                :having [[(> (count ?t) 1)]]}
+        {:keys [variants combine]} (pre/variants q [txn crm rules])]
+    (is (= 2 (count variants)))
+    (is (= '[[$txn ?t :txn/zip ?__body1_0_z]]
+           (:where (:inner (first variants)))))
+    (is (= '[(not [$txn ?t :txn/zip _]) [$txn ?t :txn/user ?__body2_0_u]]
+           (:where (:inner (second variants)))))
+    (is (not-any? #(contains? (:outer %) :having) variants))
+    (is (= '{:find   [?inc (sum ?__total1_0)]
+             :with   [?__variant0]
+             :in     [[[?inc ?__total1_0 ?__variant0]]]
+             :where  []
+             :having [[(> (sum ?__total1_0) 1)]]}
+           combine))
+    (testing "bodies that can match the same transaction stay unsplit"
+      (is (nil? (pre/variants
+                  q [txn crm (assoc-in rules [1 1] '[$txn ?t :txn/units _])]))))
+    (testing "a single-body rule is inlined by split instead"
+      (is (nil? (pre/variants q [txn crm [(first rules)]]))))))
 
 (deftest bindings-of-the-rest-stay-outside
   (let [q (update spend :in conj '[?inc ...])

@@ -1031,6 +1031,10 @@ Only usable for debug output.
 
    * `:kv-opts`, an option map that will be passed to the underlying kV store
 
+   * `:columnar-memory-mib` limits in-memory columns shared by repeated
+     grouped scans of a database. The default is 256 MiB. Memory is allocated
+     on demand. Set this to 0 to disable columnar projections.
+
    * `:wal?`, a boolean, enabling WAL mode for the underlying KV store.
 
    * `:wal-durability-profile`, one of `:strict`, `:relaxed`, or `:extra`.
@@ -1089,6 +1093,10 @@ Only usable for debug output.
      `:idoc-domains` does not override them.
 
    * `:kv-opts`, an option map that will be passed to the underlying kV store
+
+   * `:columnar-memory-mib` limits in-memory columns shared by repeated
+     grouped scans of a database. The default is 256 MiB. Memory is allocated
+     on demand. Set this to 0 to disable columnar projections.
 
    * `:wal?`, a boolean, enabling WAL mode for the underlying KV store.
 

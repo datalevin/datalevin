@@ -15,16 +15,24 @@
   (:import
    [clojure.asm ClassWriter Opcodes Type]
    [clojure.asm.commons GeneratorAdapter Method]
-   [clojure.lang IFn]
-   [datalevin.utl GroupedAggregate]
+   [clojure.lang IFn Numbers]
+   [datalevin.utl GroupedAggregate GroupedAggregate$Group]
    [java.util List]
-   [java.util.function BiConsumer]))
+   [java.util.function BiConsumer]
+   [org.eclipse.collections.impl.map.mutable.primitive LongObjectHashMap]))
 
 (def ^:private object-type (Type/getType Object))
 (def ^:private array-type (Type/getType (class (object-array 0))))
 (def ^:private list-type (Type/getType List))
 (def ^:private fn-type (Type/getType IFn))
 (def ^:private sink-type (Type/getType GroupedAggregate))
+(def ^:private group-type (Type/getType GroupedAggregate$Group))
+(def ^:private table-type (Type/getType LongObjectHashMap))
+(def ^:private probe (Method. "get" "(J)Ljava/lang/Object;"))
+(def ^:private numeric
+  {'+ "add" '- "minus" '* "multiply" '/ "divide"})
+(def ^:private begin-row
+  (Method. "beginRow" (str "([Ljava/lang/Object;)" group-type)))
 (def ^:private invoke
   (Method. "invoke" "(Ljava/lang/Object;)Ljava/lang/Object;"))
 (def ^:private binary
@@ -79,8 +87,13 @@
       {} inputs)))
 
 (defn- load-value [^GeneratorAdapter gen tuple slots arg primitive?]
-  (let [[kind index] (slots arg)]
-    (if (= kind :input)
+  (let [[kind index source] (slots arg)]
+    (case kind
+      :field
+      (do (.loadLocal gen (int source))
+          (.push gen (int index))
+          (.arrayLoad gen object-type))
+      :input
       (do (.loadLocal gen (int tuple))
           (.loadLocal gen (int index))
           (.arrayLoad gen object-type))
@@ -106,6 +119,41 @@
       (.invokeInterface gen fn-type binary)
       [:local (local gen object-type)])))
 
+(defn- emit-numeric
+  "Use Clojure's numeric tower for a joined pair, including exact division."
+  [^GeneratorAdapter gen tuple slots [op a b]]
+  (load-value gen tuple slots a false)
+  (load-value gen tuple slots b false)
+  (.invokeStatic gen (Type/getType Numbers)
+                 (Method. ^String (numeric op)
+                          (str "(Ljava/lang/Object;Ljava/lang/Object;)"
+                               "Ljava/lang/Number;")))
+  [:local (local gen object-type)])
+
+(defn- fields [slots attrs tuple]
+  (reduce-kv (fn [s var i] (assoc s var [:field i tuple])) slots attrs))
+
+(defn- probe-inputs
+  "The planner proves one row per source in each table. A missing key
+  skips the edge before evaluating any scalar expression."
+  [^GeneratorAdapter gen tuple slots {:keys [entity layouts]} tables skip]
+  (let [edge  (first layouts)
+        slots (fields slots edge tuple)]
+    (load-value gen tuple slots entity false)
+    (.unbox gen Type/LONG_TYPE)
+    (let [key (local gen Type/LONG_TYPE)]
+      (reduce-kv
+        (fn [env i table]
+          (.loadLocal gen (int table))
+          (.loadLocal gen key)
+          (.invokeVirtual gen table-type probe)
+          (.checkCast gen array-type)
+          (let [row (local gen array-type)]
+            (.loadLocal gen row)
+            (.ifNull gen skip)
+            (fields env (dissoc (layouts (inc i)) entity) row)))
+        slots tables))))
+
 (defn- guard-inputs
   "Test every speculative type before evaluating a binding. A miss sends
   only the current tuple through the ordinary program and the same reducer."
@@ -115,8 +163,71 @@
     (.instanceOf gen (Type/getType ^Class t))
     (.ifZCmp gen GeneratorAdapter/EQ fallback)))
 
+(defn- emit-contribution
+  "Only keys need a row for direct updates. Count each accepted row once,
+  then apply sums and averages in head order. Witnesses have already served
+  their purpose in the uniqueness proof."
+  [^GeneratorAdapter gen tuple slots sink output outputs ops]
+  (doseq [[i var] (map-indexed vector outputs)
+          :when (or (nil? ops)
+                    (and (< i (count ops))
+                         (nil? (ops i))))]
+    (.loadLocal gen (int output))
+    (.push gen (int i))
+    (load-value gen tuple slots var false)
+    (.arrayStore gen object-type))
+  (.loadLocal gen (int sink))
+  (.loadLocal gen (int output))
+  (if ops
+    (do
+      (.invokeVirtual gen sink-type begin-row)
+      (doseq [[i op] (map-indexed vector ops)
+              :when (#{'sum 'avg} op)]
+        (let [var (outputs i)
+              dbl (= :double (first (slots var)))]
+          (.dup gen)
+          (.push gen (int i))
+          (load-value gen tuple slots var dbl)
+          (.invokeVirtual gen group-type
+                          (if dbl
+                            (Method. "addDouble" "(ID)V")
+                            (Method. "addValue" "(ILjava/lang/Object;)V")))))
+      (.pop gen))
+    (.invokeVirtual gen sink-type (Method. "add" "([Ljava/lang/Object;)V"))))
+
+(defn- quotient-guards
+  "A double divided by a count can feed an aggregate without boxing.
+  Require both inputs to be variables and the quotient to be consumed."
+  [forms ^List outputs ops]
+  (let [[[[op x y] out]] forms]
+    (when (and (= 1 (count forms))
+               (= op '/)
+               (symbol? x)
+               (symbol? y)
+               (not= x y)
+               (#{'sum 'avg} (get ops (.indexOf outputs out))))
+      {x Double y Integer})))
+
+(defn- emit-quotient
+  "On a type mismatch or zero divisor, fall through to Numbers.divide
+  before modifying the group. This preserves ratios and exceptions."
+  [^GeneratorAdapter gen tuple slots sink output outputs ops
+   [[_ x y] out] guards skip]
+  (let [slow (.newLabel gen)]
+    (guard-inputs gen tuple slots guards slow)
+    (load-value gen tuple slots y false)
+    (.unbox gen Type/INT_TYPE)
+    (.ifZCmp gen GeneratorAdapter/EQ slow)
+    (load-value gen tuple slots x true)
+    (load-value gen tuple slots y true)
+    (.math gen GeneratorAdapter/DIV Type/DOUBLE_TYPE)
+    (let [bound (assoc slots out [:double (local gen Type/DOUBLE_TYPE)])]
+      (emit-contribution gen tuple bound sink output outputs ops))
+    (.goTo gen skip)
+    (.mark gen slow)))
+
 (defn- emit-loop
-  [^ClassWriter writer inputs forms outputs constants guards]
+  [^ClassWriter writer inputs forms outputs constants guards join ops]
   (let [method (Method. "accept" "(Ljava/lang/Object;Ljava/lang/Object;)V")
         gen    (GeneratorAdapter. Opcodes/ACC_PUBLIC method nil nil writer)
         done   (.newLabel gen)
@@ -131,12 +242,16 @@
     (let [rows   (local gen list-type)
           check  (argument gen 0 fn-type)
           sink   (argument gen 1 sink-type)
-          slow   (argument gen 2 fn-type)
+          slow   (when-not join (argument gen 2 fn-type))
+          tables (when join
+                   (mapv #(argument gen (+ 2 %) table-type)
+                         (range (dec (count (:layouts join))))))
+          base   (if join (+ 2 (count tables)) 4)
           slots  (reduce-kv
                    (fn [s i x]
                      (let [t (if (symbol? x) fn-type object-type)]
-                       (assoc s x [:local (argument gen (+ 4 i) t)])))
-                   (input-slots gen inputs) constants)
+                       (assoc s x [:local (argument gen (+ base i) t)])))
+                   (if join {} (input-slots gen inputs)) constants)
           output (.newLocal gen array-type)
           index  (.newLocal gen Type/INT_TYPE)]
       (.push gen (int (count outputs)))
@@ -157,31 +272,34 @@
         (.invokeInterface gen list-type (Method. "get" "(I)Ljava/lang/Object;"))
         (.checkCast gen array-type)
         (let [tuple (local gen array-type)
-              _     (guard-inputs gen tuple slots guards miss)
+              slots (if join
+                      (probe-inputs gen tuple slots join tables skip)
+                      (do (guard-inputs gen tuple slots guards miss) slots))
+              _     (when (and join
+                               guards)
+                      (emit-quotient gen tuple slots sink output outputs ops
+                                     (first forms) guards skip))
               bound
               (reduce
                 (fn [env [call out]]
-                  (let [[_ slot :as dest] (emit-call gen tuple env call)]
+                  (let [[_ slot :as dest]
+                        (if (and join
+                                 (numeric (first call)))
+                          (emit-numeric gen tuple env call)
+                          (emit-call gen tuple env call))]
                     (when (= 'get (first call))
                       (.loadLocal gen (int slot))
                       (.ifNull gen skip))
                     (assoc env out dest)))
                 slots forms)]
-          (doseq [[i var] (map-indexed vector outputs)]
-            (.loadLocal gen output)
-            (.push gen (int i))
-            (load-value gen tuple bound var false)
-            (.arrayStore gen object-type))
-          (.loadLocal gen sink)
-          (.loadLocal gen output)
-          (.invokeVirtual gen sink-type
-                          (Method. "add" "([Ljava/lang/Object;)V"))
-          (.goTo gen skip)
-          (.mark gen miss)
-          (.loadLocal gen slow)
-          (.loadLocal gen tuple)
-          (.invokeInterface gen fn-type invoke)
-          (.pop gen))
+          (emit-contribution gen tuple bound sink output outputs ops)
+          (when-not join
+            (.goTo gen skip)
+            (.mark gen miss)
+            (.loadLocal gen (int slow))
+            (.loadLocal gen tuple)
+            (.invokeInterface gen fn-type invoke)
+            (.pop gen)))
         (.mark gen skip)
         (.iinc gen index 1)
         (.goTo gen top)))
@@ -189,29 +307,46 @@
     (.returnValue gen)
     (.endMethod gen)))
 
+(defn- compile-runner
+  [inputs forms outputs guards join ops]
+  ;; Lift each literal separately to preserve its numeric type.
+  (let [args   (volatile! [])
+        bind   (fn [key value]
+                 (vswap! args conj [key value])
+                 key)
+        lift   (fn [x] (if (symbol? x) x (bind (Object.) x)))
+        calls  (mapv (fn [[[op & xs] out]]
+                       (when-not (numeric op)
+                         (bind op (built-ins/query-fns op)))
+                       [(into [op] (map lift xs)) out])
+                     forms)
+        keys   (mapv first @args)
+        values (mapv second @args)
+        runner (jvm/implementation
+                 BiConsumer
+                 #(emit-loop % inputs calls outputs keys guards join ops))]
+    (fn [tuples env]
+      (.accept ^BiConsumer runner tuples (object-array (into env values))))))
+
 (defn compile-loop
   "Compile a validated suffix. Constants live in the invocation, outside
   the generated class. Only fixed engine methods are emitted."
-  [columns forms outputs sample]
+  [columns forms outputs sample & [ops]]
   (when-let [guards (numeric-inputs columns sample forms)]
-    ;; Lift each literal separately to preserve its numeric type.
     (let [inputs (vec (keys columns))
-          args   (volatile! [])
-          bind   (fn [key value]
-                   (vswap! args conj [key value])
-                   key)
-          lift   (fn [x] (if (symbol? x) x (bind (Object.) x)))
-          calls  (mapv (fn [[[op & xs] out]]
-                         (when-not (arithmetic op)
-                           (bind op (built-ins/query-fns op)))
-                         [(into [op] (map lift xs)) out])
-                       forms)
-          keys   (mapv first @args)
-          values (mapv second @args)
-          runner (jvm/implementation
-                   BiConsumer
-                   #(emit-loop % inputs calls outputs keys guards))]
+          run    (compile-runner inputs forms outputs guards nil ops)]
       (fn [tuples attrs check sink slow]
-        (let [offsets (int-array (map attrs inputs))
-              env     (into [check sink slow offsets] values)]
-          (.accept ^BiConsumer runner tuples (object-array env)))))))
+        (run tuples [check sink slow (int-array (map attrs inputs))])))))
+
+(defn compile-join
+  "Compile a validated join, scalar program and projection into one loop."
+  [join forms outputs]
+  (when (every? (fn [[[op & args]]]
+                  (and (= 2 (count args))
+                       (or (numeric op) (#{'< '<= '> '>= 'get} op))))
+                forms)
+    (let [ops    (:ops join)
+          guards (when ops (quotient-guards forms outputs ops))
+          run    (compile-runner nil forms outputs guards join ops)]
+      (fn [tuples tables check sink]
+        (run tuples (into [check sink] tables))))))

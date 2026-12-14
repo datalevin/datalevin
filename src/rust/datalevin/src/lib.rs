@@ -228,18 +228,43 @@ impl KvDatabase {
     /// `open_dbi`), with `:data` key/value types as the JVM
     /// batch-get sends.
     pub fn get(&self, dbi: &str, key: &Value) -> Result<Option<Value>> {
+        self.get_value(
+            dbi,
+            key,
+            &Value::Keyword(Keyword::from("data")),
+            &Value::Keyword(Keyword::from("data")),
+            true,
+        )
+    }
+
+    /// Read one key with explicit key/value types and the JVM
+    /// `ignore-key?` flag.
+    pub fn get_value(
+        &self,
+        dbi: &str,
+        key: &Value,
+        k_type: &Value,
+        v_type: &Value,
+        ignore_key: bool,
+    ) -> Result<Option<Value>> {
         check_dbi_name(dbi)?;
         #[cfg(feature = "client")]
         {
-            let key = to_nippy(key)?;
-            self.conn
-                .client()?
-                .kv_get(&self.name, dbi, &key)
-                .map_err(Error::from)
+            let client = self.conn.client()?;
+            kv_get_value(
+                client,
+                &self.name,
+                dbi,
+                key,
+                k_type,
+                v_type,
+                ignore_key,
+                false,
+            )
         }
         #[cfg(not(feature = "client"))]
         {
-            let _ = (dbi, key);
+            let _ = (dbi, key, k_type, v_type, ignore_key);
             Err(Error::unsupported_feature("client feature disabled"))
         }
     }
@@ -249,29 +274,260 @@ impl KvDatabase {
     /// Returns the server result value.
     pub fn put(&self, dbi: &str, key: &Value, value: &Value) -> Result<Value> {
         check_dbi_name(dbi)?;
+        let tx = Value::Vector(vec![
+            Value::Keyword(Keyword::from("put")),
+            key.clone(),
+            value.clone(),
+        ]);
+        self.transact(
+            Some(dbi),
+            &Value::Vector(vec![tx]),
+            &Value::Keyword(Keyword::from("data")),
+            &Value::Keyword(Keyword::from("data")),
+        )
+    }
+
+    /// Run KV transactions (`:transact-kv`, request mode) against a
+    /// named DBI. `dbi` is `None` when each tx vector names its own
+    /// DBI, matching the JVM argument shape.
+    pub fn transact(
+        &self,
+        dbi: Option<&str>,
+        txs: &Value,
+        k_type: &Value,
+        v_type: &Value,
+    ) -> Result<Value> {
+        if let Some(dbi) = dbi {
+            check_dbi_name(dbi)?;
+        }
         #[cfg(feature = "client")]
         {
-            let txs = NippyValue::Vector(vec![NippyValue::Vector(vec![
-                NippyValue::Keyword(Keyword::from("put")),
-                to_nippy(key)?,
-                to_nippy(value)?,
-            ])]);
-            let args = NippyValue::Vector(vec![
-                NippyValue::Text(dbi.to_string()),
+            kv_transact(
+                self.conn.client()?,
+                &self.name,
+                dbi,
                 txs,
-                NippyValue::Keyword(Keyword::from("data")),
-                NippyValue::Keyword(Keyword::from("data")),
-            ]);
-            let req = client_request("transact-kv", &self.name, Some(args))
-                .with("mode", NippyValue::Keyword(Keyword::from("request")));
+                k_type,
+                v_type,
+                false,
+            )
+        }
+        #[cfg(not(feature = "client"))]
+        {
+            let _ = (dbi, txs, k_type, v_type);
+            Err(Error::unsupported_feature("client feature disabled"))
+        }
+    }
+
+    /// Close this remote KV store (`:close-kv`). The underlying
+    /// connection stays open for other handles.
+    pub fn close(&self) -> Result<Value> {
+        #[cfg(feature = "client")]
+        {
+            let req = client_request("close-kv", &self.name, None);
             self.conn.client()?.call(&req).map_err(Error::from)
         }
         #[cfg(not(feature = "client"))]
         {
-            let _ = (dbi, key, value);
             Err(Error::unsupported_feature("client feature disabled"))
         }
     }
+
+    /// Open one explicit KV transaction (`:open-transact-kv`) on a
+    /// dedicated one-connection client, mirroring the JVM
+    /// `dedicated-transaction-client`.
+    pub fn open_transaction(&self) -> Result<KvTransaction> {
+        #[cfg(feature = "client")]
+        {
+            let client = self.conn.dedicated_client()?;
+            let req = transaction_request("open-transact-kv", &self.name);
+            match client.request(&req).map_err(Error::from)? {
+                datalevin_client::Response::Complete(_) => Ok(KvTransaction {
+                    store: self.clone(),
+                    client,
+                }),
+                datalevin_client::Response::Error(error) => Err(error.into()),
+                other => Err(Error::new(
+                    ErrorKind::Protocol(format!(
+                        "unexpected open-transact-kv response {other:?}"
+                    )),
+                    format!("Unable to open KV transaction: {}", self.name),
+                )),
+            }
+        }
+        #[cfg(not(feature = "client"))]
+        {
+            Err(Error::unsupported_feature("client feature disabled"))
+        }
+    }
+}
+
+/// One explicit KV transaction on a dedicated client. The server pins
+/// the transaction to that client's socket, so every call here uses
+/// the dedicated client instead of the store's ordinary pool.
+pub struct KvTransaction {
+    store: KvDatabase,
+    client: datalevin_client::Client,
+}
+
+impl KvTransaction {
+    pub fn store(&self) -> &KvDatabase {
+        &self.store
+    }
+
+    /// Open a DBI (`:open-dbi`); mirrors the JVM transaction store,
+    /// which sends this write outside the open transaction.
+    pub fn open_dbi(&self, dbi: &str, opts: Option<&Value>) -> Result<Value> {
+        check_dbi_name(dbi)?;
+        #[cfg(feature = "client")]
+        {
+            let opts = match opts {
+                Some(v) => to_nippy(v)?,
+                None => NippyValue::Null,
+            };
+            let args = NippyValue::Vector(vec![NippyValue::Text(dbi.to_string()), opts]);
+            let req = client_request("open-dbi", &self.store.name, Some(args));
+            self.client.call(&req).map_err(Error::from)
+        }
+        #[cfg(not(feature = "client"))]
+        {
+            let _ = (dbi, opts);
+            Err(Error::unsupported_feature("client feature disabled"))
+        }
+    }
+
+    /// Read one key through the open transaction.
+    pub fn get(&self, dbi: &str, key: &Value) -> Result<Option<Value>> {
+        self.get_value(
+            dbi,
+            key,
+            &Value::Keyword(Keyword::from("data")),
+            &Value::Keyword(Keyword::from("data")),
+            true,
+        )
+    }
+
+    pub fn get_value(
+        &self,
+        dbi: &str,
+        key: &Value,
+        k_type: &Value,
+        v_type: &Value,
+        ignore_key: bool,
+    ) -> Result<Option<Value>> {
+        check_dbi_name(dbi)?;
+        #[cfg(feature = "client")]
+        {
+            kv_get_value(
+                &self.client,
+                &self.store.name,
+                dbi,
+                key,
+                k_type,
+                v_type,
+                ignore_key,
+                true,
+            )
+        }
+        #[cfg(not(feature = "client"))]
+        {
+            let _ = (dbi, key, k_type, v_type, ignore_key);
+            Err(Error::unsupported_feature("client feature disabled"))
+        }
+    }
+
+    /// Run KV writes through the open transaction.
+    pub fn transact(
+        &self,
+        dbi: Option<&str>,
+        txs: &Value,
+        k_type: &Value,
+        v_type: &Value,
+    ) -> Result<Value> {
+        if let Some(dbi) = dbi {
+            check_dbi_name(dbi)?;
+        }
+        #[cfg(feature = "client")]
+        {
+            kv_transact(
+                &self.client,
+                &self.store.name,
+                dbi,
+                txs,
+                k_type,
+                v_type,
+                true,
+            )
+        }
+        #[cfg(not(feature = "client"))]
+        {
+            let _ = (dbi, txs, k_type, v_type);
+            Err(Error::unsupported_feature("client feature disabled"))
+        }
+    }
+
+    /// Commit the transaction (`:close-transact-kv`) and release the
+    /// dedicated client.
+    pub fn commit(self) -> Result<()> {
+        finish_transaction(&self.client, "close-transact-kv", &self.store.name)
+    }
+
+    /// Abort the transaction (`:abort-transact-kv`). The handle stays
+    /// usable for the idempotent close that follows an explicit abort.
+    pub fn abort(&self) -> Result<()> {
+        finish_transaction(&self.client, "abort-transact-kv", &self.store.name)
+    }
+}
+
+#[cfg(feature = "client")]
+fn kv_get_value(
+    client: &datalevin_client::Client,
+    db: &str,
+    dbi: &str,
+    key: &Value,
+    k_type: &Value,
+    v_type: &Value,
+    ignore_key: bool,
+    writing: bool,
+) -> Result<Option<Value>> {
+    let args = NippyValue::Vector(vec![
+        NippyValue::Text(dbi.to_string()),
+        to_nippy(key)?,
+        to_nippy(k_type)?,
+        to_nippy(v_type)?,
+        NippyValue::Bool(ignore_key),
+    ]);
+    let req = client_request("get-value", db, Some(args)).writing(writing);
+    match client.call(&req).map_err(Error::from)? {
+        Value::Nil => Ok(None),
+        value => Ok(Some(value)),
+    }
+}
+
+#[cfg(feature = "client")]
+fn kv_transact(
+    client: &datalevin_client::Client,
+    db: &str,
+    dbi: Option<&str>,
+    txs: &Value,
+    k_type: &Value,
+    v_type: &Value,
+    writing: bool,
+) -> Result<Value> {
+    let dbi = match dbi {
+        Some(dbi) => NippyValue::Text(dbi.to_string()),
+        None => NippyValue::Null,
+    };
+    let args = NippyValue::Vector(vec![
+        dbi,
+        to_nippy(txs)?,
+        to_nippy(k_type)?,
+        to_nippy(v_type)?,
+    ]);
+    let req = client_request("transact-kv", db, Some(args))
+        .with("mode", NippyValue::Keyword(Keyword::from("request")))
+        .writing(writing);
+    client.call(&req).map_err(Error::from)
 }
 
 /// A database handle: a named remote database on one connection.
@@ -427,24 +683,30 @@ impl Database {
     pub fn query_with_inputs(&self, query: &str, inputs: &[Value]) -> Result<Value> {
         #[cfg(feature = "client")]
         {
-            let parsed = datalevin_codec::edn::read_string(query)
-                .map_err(|e| Error::new(ErrorKind::Protocol(e.to_string()), e.to_string()))?;
-            let nippy_q = to_nippy(&parsed)?;
-            let mut bound = vec![NippyValue::Keyword(Keyword::from(
-                "remote-db-placeholder",
-            ))];
-            for input in inputs {
-                bound.push(to_nippy(input)?);
-            }
-            let inputs = NippyValue::Vector(bound);
-            let args = NippyValue::Vector(vec![nippy_q, inputs]);
-            let req = client_request("q", &self.name, Some(args));
-            self.conn.client()?.call(&req).map_err(Error::from)
+            let wire = self.query_wire(query, inputs)?;
+            Value::try_from(wire).map_err(Error::from)
         }
         #[cfg(not(feature = "client"))]
         {
             let _ = (query, inputs);
             Err(Error::unsupported_feature("client feature disabled"))
+        }
+    }
+
+    /// Query result as the server encoded it, before the public value
+    /// model normalizes wire integers to `Long`. Used by callers that
+    /// must preserve the JVM's numeric tags (the shared parity tests).
+    #[cfg(feature = "client")]
+    pub fn query_wire(&self, query: &str, inputs: &[Value]) -> Result<NippyValue> {
+        let args = query_wire_args(query, inputs)?;
+        let req = client_request("q", &self.name, Some(args));
+        match self.conn.client()?.request(&req).map_err(Error::from)? {
+            datalevin_client::Response::Complete(value) => Ok(value),
+            datalevin_client::Response::Error(error) => Err(error.into()),
+            other => Err(Error::new(
+                ErrorKind::Protocol(format!("unexpected query response {other:?}")),
+                "Unexpected query response",
+            )),
         }
     }
 
@@ -474,22 +736,22 @@ impl Database {
 
     /// Server-side pull of one entity.
     pub fn pull(&self, pattern: &Value, entity: i64) -> Result<Value> {
-        #[cfg(feature = "client")]
-        {
-            let nippy_pattern = to_nippy(pattern)?;
-            let args = NippyValue::Vector(vec![
-                nippy_pattern,
-                NippyValue::Long(entity),
-                NippyValue::Null,
-            ]);
-            let req = client_request("pull", &self.name, Some(args));
-            self.conn.client()?.call(&req).map_err(Error::from)
-        }
-        #[cfg(not(feature = "client"))]
-        {
-            let _ = (pattern, entity);
-            Err(Error::unsupported_feature("client feature disabled"))
-        }
+        self.pull_value(pattern, &Value::Long(entity))
+    }
+
+    /// Server-side pull whose entity may be a lookup ref as well as a
+    /// number, matching the JVM `:pull` wire shape.
+    #[cfg(feature = "client")]
+    pub fn pull_value(&self, pattern: &Value, entity: &Value) -> Result<Value> {
+        let args = pull_args(pattern, entity)?;
+        let req = client_request("pull", &self.name, Some(args));
+        self.conn.client()?.call(&req).map_err(Error::from)
+    }
+
+    #[cfg(not(feature = "client"))]
+    pub fn pull_value(&self, pattern: &Value, entity: &Value) -> Result<Value> {
+        let _ = (pattern, entity);
+        Err(Error::unsupported_feature("client feature disabled"))
     }
 
     /// Transact tx-data (server-executed), with a fresh client
@@ -516,13 +778,139 @@ impl Database {
         #[cfg(feature = "client")]
         {
             let req = build_tx_request(&self.name, tx_data, client_op_id, false)?;
-            self.conn.client()?.call(&req).map_err(Error::from)
+            let report = self.conn.client()?.call(&req).map_err(Error::from)?;
+            Ok(normalize_tx_report(report))
         }
         #[cfg(not(feature = "client"))]
         {
             let _ = (tx_data, client_op_id);
             Err(Error::unsupported_feature("client feature disabled"))
         }
+    }
+
+    /// Open one explicit Datalog transaction (`:open-transact`) on a
+    /// dedicated one-connection client, mirroring the JVM
+    /// `dedicated-transaction-client`. The server pins the transaction
+    /// to that client's socket; every call on the returned
+    /// [`Transaction`] uses it until commit or abort.
+    pub fn open_transaction(&self) -> Result<Transaction> {
+        #[cfg(feature = "client")]
+        {
+            let client = self.conn.dedicated_client()?;
+            let req = transaction_request("open-transact", &self.name);
+            match client.request(&req).map_err(Error::from)? {
+                datalevin_client::Response::Complete(_) => Ok(Transaction {
+                    db: self.clone(),
+                    client,
+                }),
+                datalevin_client::Response::Error(error) => Err(error.into()),
+                other => Err(Error::new(
+                    ErrorKind::Protocol(format!(
+                        "unexpected open-transact response {other:?}"
+                    )),
+                    format!("Unable to open transaction on database: {}", self.name),
+                )),
+            }
+        }
+        #[cfg(not(feature = "client"))]
+        {
+            Err(Error::unsupported_feature("client feature disabled"))
+        }
+    }
+}
+
+/// One explicit Datalog transaction on a dedicated client. Queries,
+/// pulls and writes are routed to the server's open transaction
+/// runner; commit or abort releases the client.
+pub struct Transaction {
+    db: Database,
+    client: datalevin_client::Client,
+}
+
+impl Transaction {
+    pub fn database(&self) -> &Database {
+        &self.db
+    }
+
+    /// Query with this transaction's database as the only source.
+    pub fn query(&self, query: &str) -> Result<Value> {
+        self.query_with_inputs(query, &[])
+    }
+
+    pub fn query_with_inputs(&self, query: &str, inputs: &[Value]) -> Result<Value> {
+        #[cfg(feature = "client")]
+        {
+            let wire = self.query_wire(query, inputs)?;
+            Value::try_from(wire).map_err(Error::from)
+        }
+        #[cfg(not(feature = "client"))]
+        {
+            let _ = (query, inputs);
+            Err(Error::unsupported_feature("client feature disabled"))
+        }
+    }
+
+    #[cfg(feature = "client")]
+    pub fn query_wire(&self, query: &str, inputs: &[Value]) -> Result<NippyValue> {
+        let args = query_wire_args(query, inputs)?;
+        let req = tx_client_request("q", &self.db.name, Some(args));
+        match self.client.request(&req).map_err(Error::from)? {
+            datalevin_client::Response::Complete(value) => Ok(value),
+            datalevin_client::Response::Error(error) => Err(error.into()),
+            other => Err(Error::new(
+                ErrorKind::Protocol(format!("unexpected query response {other:?}")),
+                "Unexpected query response",
+            )),
+        }
+    }
+
+    /// Pull one entity through the open transaction.
+    pub fn pull(&self, pattern: &Value, entity: i64) -> Result<Value> {
+        self.pull_value(pattern, &Value::Long(entity))
+    }
+
+    pub fn pull_value(&self, pattern: &Value, entity: &Value) -> Result<Value> {
+        #[cfg(feature = "client")]
+        {
+            let args = pull_args(pattern, entity)?;
+            let req = tx_client_request("pull", &self.db.name, Some(args));
+            self.client.call(&req).map_err(Error::from)
+        }
+        #[cfg(not(feature = "client"))]
+        {
+            let _ = (pattern, entity);
+            Err(Error::unsupported_feature("client feature disabled"))
+        }
+    }
+
+    /// Transact tx-data inside the open transaction, mirroring the JVM
+    /// transaction store's `:tx-data+db-info` request with `:writing?`
+    /// set.
+    pub fn transact(&self, tx_data: &Value) -> Result<Value> {
+        #[cfg(feature = "client")]
+        {
+            let req = build_tx_request(&self.db.name, tx_data, new_uuid_bytes(), false)?
+                .writing(true);
+            let report = self.client.call(&req).map_err(Error::from)?;
+            Ok(normalize_tx_report(report))
+        }
+        #[cfg(not(feature = "client"))]
+        {
+            let _ = tx_data;
+            Err(Error::unsupported_feature("client feature disabled"))
+        }
+    }
+
+    /// Commit the transaction (`:close-transact`) and release the
+    /// dedicated client.
+    pub fn commit(self) -> Result<()> {
+        finish_transaction(&self.client, "close-transact", &self.db.name)
+    }
+
+    /// Abort the transaction (`:abort-transact`). The handle stays
+    /// usable for the idempotent close that follows an explicit abort.
+    pub fn abort(&self) -> Result<()> {
+        finish_transaction(&self.client, "abort-transact", &self.db.name)
     }
 }
 
@@ -591,6 +979,101 @@ fn client_request(ty: &str, db: &str, args: Option<NippyValue>) -> datalevin_cli
     datalevin_client::Request::new(ty).with("args", argv)
 }
 
+/// The JVM transaction-store shape: same arguments as
+/// [`client_request`], but `:writing? true` selects the server's open
+/// transaction runner.
+#[cfg(feature = "client")]
+fn tx_client_request(
+    ty: &str,
+    db: &str,
+    args: Option<NippyValue>,
+) -> datalevin_client::Request {
+    client_request(ty, db, args).writing(true)
+}
+
+/// A transaction control request (`:open-transact`,
+/// `:close-transact`, `:abort-transact`, and the KV variants). The JVM
+/// sends the database name as the only argument.
+#[cfg(feature = "client")]
+fn transaction_request(ty: &str, db: &str) -> datalevin_client::Request {
+    client_request(ty, db, None)
+}
+
+/// Query arguments with the database source replaced by
+/// `:remote-db-placeholder`, matching the JVM store.
+#[cfg(feature = "client")]
+fn query_wire_args(query: &str, inputs: &[Value]) -> Result<NippyValue> {
+    let parsed = datalevin_codec::edn::read_string(query)
+        .map_err(|e| Error::new(ErrorKind::Protocol(e.to_string()), e.to_string()))?;
+    let nippy_q = to_nippy(&parsed)?;
+    let mut bound = vec![NippyValue::Keyword(Keyword::from(
+        "remote-db-placeholder",
+    ))];
+    for input in inputs {
+        bound.push(to_nippy(input)?);
+    }
+    Ok(NippyValue::Vector(vec![
+        nippy_q,
+        NippyValue::Vector(bound),
+    ]))
+}
+
+/// Pull arguments in the JVM `:pull` wire shape.
+#[cfg(feature = "client")]
+fn pull_args(pattern: &Value, entity: &Value) -> Result<NippyValue> {
+    Ok(NippyValue::Vector(vec![
+        to_nippy(pattern)?,
+        to_nippy(entity)?,
+        NippyValue::Null,
+    ]))
+}
+
+/// Commit or abort one explicit transaction. Both control messages
+/// answer with `:command-complete`; an abort marks the following close
+/// idempotent server-side.
+#[cfg(feature = "client")]
+fn finish_transaction(
+    client: &datalevin_client::Client,
+    ty: &str,
+    db: &str,
+) -> Result<()> {
+    let req = tx_client_request(ty, db, None);
+    client.call(&req).map_err(Error::from)?;
+    Ok(())
+}
+
+/// Mirror the JVM client's `db/remote-tx-result`: the server keeps
+/// `:max-eid` inside `:tempids`, but a client report moves it into
+/// `:db-info` so the tempid map matches an embedded transaction.
+#[cfg(feature = "client")]
+fn normalize_tx_report(report: Value) -> Value {
+    let Value::Map(mut entries) = report else {
+        return report;
+    };
+    let tempids_key = Value::Keyword(Keyword::from("tempids"));
+    let max_eid_key = Value::Keyword(Keyword::from("max-eid"));
+    let db_info_key = Value::Keyword(Keyword::from("db-info"));
+    let Some(index) = entries.iter().position(|(key, _)| *key == tempids_key) else {
+        return Value::Map(entries);
+    };
+    let Value::Map(mut tempids) = entries[index].1.clone() else {
+        return Value::Map(entries);
+    };
+    let Some(eid_index) = tempids.iter().position(|(key, _)| *key == max_eid_key) else {
+        return Value::Map(entries);
+    };
+    let (_, max_eid) = tempids.remove(eid_index);
+    entries[index].1 = Value::Map(tempids);
+    if let Some(info_index) = entries.iter().position(|(key, _)| *key == db_info_key) {
+        if let Value::Map(info) = &mut entries[info_index].1 {
+            info.push((max_eid_key, max_eid));
+        }
+    } else {
+        entries.push((db_info_key, Value::Map(vec![(max_eid_key, max_eid)])));
+    }
+    Value::Map(entries)
+}
+
 /// Build a `:tx-data+db-info` write request with the idempotent-client
 /// metadata the JVM store uses to deduplicate retries. The wire shape
 /// mirrors `remote.clj`'s `call-with-request` and the hash mirrors
@@ -638,6 +1121,8 @@ pub struct Connection {
 struct ConnectionInner {
     #[cfg(feature = "client")]
     client: Option<datalevin_client::Client>,
+    #[cfg(feature = "client")]
+    config: datalevin_client::ClientConfig,
     addr: String,
 }
 
@@ -675,10 +1160,11 @@ impl Connection {
             timeout,
             ..datalevin_client::ClientConfig::default()
         };
-        let client = datalevin_client::Client::connect(config)?;
+        let client = datalevin_client::Client::connect(config.clone())?;
         Ok(Self {
             inner: std::sync::Arc::new(ConnectionInner {
                 client: Some(client),
+                config,
                 addr: addr.to_string(),
             }),
         })
@@ -698,6 +1184,16 @@ impl Connection {
             .client
             .as_ref()
             .ok_or_else(|| Error::unsupported_feature("client feature disabled"))
+    }
+
+    /// One freshly authenticated, one-connection client for an
+    /// explicit transaction. The server pins the transaction to this
+    /// client's socket, so it must not share the ordinary pool.
+    #[cfg(feature = "client")]
+    fn dedicated_client(&self) -> Result<datalevin_client::Client> {
+        let mut config = self.inner.config.clone();
+        config.pool_size = 1;
+        datalevin_client::Client::connect(config).map_err(Error::from)
     }
 
     /// Handle for one named remote database: sends `:open` with
@@ -824,25 +1320,40 @@ impl PreparedQuery {
     pub fn execute(&self, inputs: &[Value]) -> Result<Value> {
         #[cfg(feature = "client")]
         {
-            // The server replaces args[2] wholesale on execute, so the
-            // bound inputs must start with the db placeholder (the
-            // registered args[2] shape), followed by caller inputs.
-            let mut bound: Vec<NippyValue> = Vec::with_capacity(inputs.len() + 1);
-            bound.push(NippyValue::Keyword(Keyword::from("remote-db-placeholder")));
-            for input in inputs {
-                bound.push(to_nippy(input)?);
-            }
-            let bound_vec = NippyValue::Vector(bound);
-            let args = NippyValue::Vector(vec![self.query_form.clone(), bound_vec.clone()]);
-            let req = client_request("q", &self.db.name, Some(args))
-                .with("value", bound_vec)
-                .prepared(self.id);
-            self.db.conn.client()?.call(&req).map_err(Error::from)
+            let wire = self.execute_wire(inputs)?;
+            Value::try_from(wire).map_err(Error::from)
         }
         #[cfg(not(feature = "client"))]
         {
             let _ = inputs;
             Err(Error::unsupported_feature("client feature disabled"))
+        }
+    }
+
+    /// Prepared result before the public value model normalizes wire
+    /// integer tags (see `Database::query_wire`).
+    #[cfg(feature = "client")]
+    pub fn execute_wire(&self, inputs: &[Value]) -> Result<NippyValue> {
+        // The server replaces args[2] wholesale on execute, so the
+        // bound inputs must start with the db placeholder (the
+        // registered args[2] shape), followed by caller inputs.
+        let mut bound: Vec<NippyValue> = Vec::with_capacity(inputs.len() + 1);
+        bound.push(NippyValue::Keyword(Keyword::from("remote-db-placeholder")));
+        for input in inputs {
+            bound.push(to_nippy(input)?);
+        }
+        let bound_vec = NippyValue::Vector(bound);
+        let args = NippyValue::Vector(vec![self.query_form.clone(), bound_vec.clone()]);
+        let req = client_request("q", &self.db.name, Some(args))
+            .with("value", bound_vec)
+            .prepared(self.id);
+        match self.db.conn.client()?.request(&req).map_err(Error::from)? {
+            datalevin_client::Response::Complete(value) => Ok(value),
+            datalevin_client::Response::Error(error) => Err(error.into()),
+            other => Err(Error::new(
+                ErrorKind::Protocol(format!("unexpected prepared response {other:?}")),
+                "Unexpected prepared response",
+            )),
         }
     }
 }
@@ -867,5 +1378,91 @@ impl Database {
             let _ = query;
             Err(Error::unsupported_feature("client feature disabled"))
         }
+    }
+}
+
+#[cfg(all(test, feature = "client"))]
+mod client_tests {
+    use super::*;
+
+    #[test]
+    fn tx_request_carries_jvm_write_metadata() {
+        let tx = Value::Vector(vec![Value::Map(vec![(
+            Value::Keyword(Keyword::from("db/id")),
+            Value::Long(-1),
+        )])]);
+        let req = build_tx_request("mydb", &tx, [7u8; 16], false).expect("request");
+        let field = |name: &str| req.field(name).expect(name).clone();
+        assert!(matches!(
+            field("client-op-id"),
+            NippyValue::Uuid([7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7])
+        ));
+        assert!(matches!(field("mode"), NippyValue::Keyword(k) if k.as_ref() == "request"));
+        assert!(
+            matches!(field("client-op-response-kind"), NippyValue::Keyword(k) if k.as_ref() == "tx-data+db-info")
+        );
+        assert!(matches!(field("client-op-hash"), NippyValue::Text(_)));
+        let NippyValue::Vector(args) = field("args") else {
+            panic!("args must be a vector");
+        };
+        assert_eq!(args.len(), 3);
+        assert_eq!(args[0], NippyValue::Text("mydb".into()));
+        assert_eq!(args[2], NippyValue::Bool(false));
+    }
+
+    #[test]
+    fn transaction_requests_pin_writing_and_database_name() {
+        let open = transaction_request("open-transact", "mydb");
+        assert!(open.writing);
+        assert_eq!(open.ty.as_ref(), "open-transact");
+        let Some(NippyValue::Vector(args)) = open.field("args") else {
+            panic!("open-transact args must be a vector");
+        };
+        assert_eq!(args, &vec![NippyValue::Text("mydb".into())]);
+
+        let query = tx_client_request(
+            "q",
+            "mydb",
+            Some(query_wire_args("[:find ?e . :where [?e :x]]", &[]).expect("query")),
+        );
+        assert!(query.writing);
+        assert_eq!(query.ty.as_ref(), "q");
+    }
+
+    #[test]
+    fn tx_report_moves_max_eid_out_of_tempids() {
+        let report = Value::Map(vec![
+            (Value::Keyword(Keyword::from("tx-data")), Value::Vector(vec![])),
+            (
+                Value::Keyword(Keyword::from("tempids")),
+                Value::Map(vec![
+                    (Value::String("temp".into()), Value::Long(1)),
+                    (Value::Keyword(Keyword::from("db/current-tx")), Value::Long(2)),
+                    (Value::Keyword(Keyword::from("max-eid")), Value::Long(10)),
+                ]),
+            ),
+            (
+                Value::Keyword(Keyword::from("db-info")),
+                Value::Map(vec![(Value::Keyword(Keyword::from("max-tx")), Value::Long(2))]),
+            ),
+        ]);
+        let normalized = normalize_tx_report(report);
+        let get = |value: &Value, name: &str| match value {
+            Value::Map(entries) => entries
+                .iter()
+                .find(|(key, _)| *key == Value::Keyword(Keyword::from(name)))
+                .map(|(_, value)| value.clone()),
+            _ => None,
+        };
+        let tempids = get(&normalized, "tempids").expect("tempids");
+        assert_eq!(tempids, Value::Map(vec![
+            (Value::String("temp".into()), Value::Long(1)),
+            (Value::Keyword(Keyword::from("db/current-tx")), Value::Long(2)),
+        ]));
+        let info = get(&normalized, "db-info").expect("db-info");
+        assert_eq!(info, Value::Map(vec![
+            (Value::Keyword(Keyword::from("max-tx")), Value::Long(2)),
+            (Value::Keyword(Keyword::from("max-eid")), Value::Long(10)),
+        ]));
     }
 }

@@ -332,7 +332,10 @@
                                        (aget ^objects tuple (long i))
                                        (nth tuple i))))
                   (transient {}) columns))
-              owned-token (rt/charge-copy! runtime bindings)]
+              ;; The keys are the plan's column symbols, shared by every
+              ;; binding, so only the map's entries and values are charged.
+              owned-token (rt/charge-copy! runtime (vec (vals bindings))
+                                           (+ 256 96 (* 64 (long n))))]
           (try {:token    owned-token
                 :bindings (value/owned-copy bindings check!)}
                (catch Throwable e

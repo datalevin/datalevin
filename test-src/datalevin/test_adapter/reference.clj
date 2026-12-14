@@ -1,5 +1,6 @@
 (ns ^:no-doc datalevin.test-adapter.reference
   (:require
+   [clojure.edn :as edn]
    [datalevin.bits :as bits]
    [datalevin.compress :as compress]
    [datalevin.interface :as i]
@@ -36,6 +37,44 @@
                               {:remaining (alength buffer)})))
             messages)
         (recur buffer (conj messages message))))))
+
+(defonce ^:private client-state
+  (atom {:next 0 :conns {} :prepared {}}))
+
+(defn- next-handle-id []
+  (swap! client-state update :next inc))
+
+(defn- conn-by-handle [handle]
+  (get-in @client-state [:conns (:id handle)]))
+
+(defn- prepared-by-handle [handle]
+  (get-in @client-state [:prepared (:id handle)]))
+
+(defn- execute-prepared! [handle inputs]
+  (let [{:keys [reader pull?]} (prepared-by-handle handle)]
+    (if pull? (apply reader inputs) (reader inputs))))
+
+(defn- client-open! [[address name username password schema opts]]
+  (let [uri  (str "dtlv://" username ":" password "@" address "/" name)
+        conn (d/create-conn uri schema opts)
+        id   (next-handle-id)]
+    (swap! client-state assoc-in [:conns id] conn)
+    {:kind :conn :id id :db id}))
+
+(defn- client-close! [handle]
+  (when-let [conn (conn-by-handle handle)]
+    (d/close conn))
+  (swap! client-state update :conns dissoc (:id handle))
+  nil)
+
+(defn- client-q [handle query inputs]
+  (apply d/q (edn/read-string query) @(conn-by-handle handle) inputs))
+
+(defn- client-pull [handle pattern entity]
+  (d/pull @(conn-by-handle handle) pattern entity))
+
+(defn- client-explain [handle opts query]
+  (d/explain opts (edn/read-string query) @(conn-by-handle handle)))
 
 (defrecord ReferenceBackend []
   adapter/Backend
@@ -125,6 +164,30 @@
       :protocol/try-receive
       (let [[bytes] arguments]
         (try-receive* bytes))
+      :client/open (client-open! arguments)
+      :client/close (client-close! (first arguments))
+      :client/db (first arguments)
+      :client/transact
+      (d/transact! (conn-by-handle (first arguments)) (second arguments))
+      :client/q (apply client-q arguments)
+      :client/pull (apply client-pull arguments)
+      :client/prepare-q
+      (let [[handle query] arguments
+            reader (d/prepare-q @(conn-by-handle handle) (edn/read-string query))
+            id     (next-handle-id)]
+        (swap! client-state assoc-in [:prepared id]
+               {:reader reader :pull? false})
+        {:kind :prepared :id id})
+      :client/prepare-pull
+      (let [[handle pattern] arguments
+            reader (d/prepare-pull @(conn-by-handle handle) pattern)
+            id     (next-handle-id)]
+        (swap! client-state assoc-in [:prepared id]
+               {:reader reader :pull? true})
+        {:kind :prepared-pull :id id})
+      :client/execute-prepared
+      (execute-prepared! (first arguments) (second arguments))
+      :client/explain (apply client-explain arguments)
       (adapter/unsupported! :adapter operation
                             (clojure.core/str
                               "Operation is not exposed by the reference "

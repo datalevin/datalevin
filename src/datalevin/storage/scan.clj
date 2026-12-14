@@ -37,7 +37,8 @@
    [org.eclipse.collections.impl.list.mutable FastList]
    [org.eclipse.collections.impl.map.mutable.primitive LongObjectHashMap]
    [datalevin.bits Indexable Retrieved]
-   [datalevin.cpp Cursor EavProjection EavProjection$DoubleCell EavStringCache]))
+   [datalevin.cpp Cursor EavProjection EavProjection$DoubleCell
+    EavProjection$EntityCell EavStringCache]))
 
 (defn e-aid-v->datom
   [store e-aid-v]
@@ -797,6 +798,12 @@
      :estimated-row-values width :sampled-entities (count widths)
      :decision (if auto? :estimated :override)}))
 
+(defn- put-entity! [^objects row ^EavProjection projection]
+  (let [cell (aget row 0)]
+    (if (instance? EavProjection$EntityCell cell)
+      (set! (.-value ^EavProjection$EntityCell cell) (.entity projection))
+      (aset row 0 (Long/valueOf (.entity projection))))))
+
 (defn- fold-projected-uncached-rows
   [^EavProjection projection lmdb ^ints columns ^objects row consume! check!
    entity-value?]
@@ -808,8 +815,7 @@
           (do (check!) true)
           (do
             (when (pos? status)
-              (when entity-value?
-                (aset row 0 (Long/valueOf (.entity projection))))
+              (when entity-value? (put-entity! row projection))
               (dotimes [i n]
                 (aset row (aget columns i)
                       (idx/avg-buffer->v lmdb (.value projection i))))
@@ -831,8 +837,7 @@
               (do (check!) true)
               (do
                 (when (pos? status)
-                  (when entity-value?
-                    (aset row 0 (Long/valueOf (.entity projection))))
+                  (when entity-value? (put-entity! row projection))
                   (dotimes [i n]
                     (let [value   (.value projection i)
                           decoder (aget decoders i)]
@@ -943,6 +948,7 @@
   an invocation-local cancellation check. Return true on completion, or nil
   before delivering any rows if the optional schema revision has changed.
   Set entity-value? false only when the consumer does not read column zero.
+  An EntityCell in slot zero borrows the projected entity ID unboxed.
   A compiled consumer can initialize a column with a borrowed DoubleCell.
   Projection mutates the cell only for inline doubles. Other values and
   ordinary scans use boxed cells, which the consumer must handle.

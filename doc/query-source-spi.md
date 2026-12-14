@@ -939,10 +939,15 @@ including custom ones, are not counted, so planning never calls user code. A
 counted provider scan of at most 256 rows runs before native reads only
 when it is smaller than every counted native read. A dependent lookup with
 an unknown count whose keys all come from native reads that run first ranks
-as if it returned one row per key of the smallest counted read. These are
-advisory: the scheduler still proves every dependency. Explanations report
-`:selection :cardinality` when qualifying counts rank candidates, otherwise
-`:selection :structural`. Fresh time hints additionally guide complete-path
+as if it returned one row per key of the smallest counted read. When the
+query's input relation has several rows, a native read that shares none of
+its variables waits for keys rather than multiplying the rows. Native reads
+keyed by input values run in order of the attribute's rows per value,
+fewest first. A read of an untyped attribute keyed by bound values scans
+the attribute once and joins it by hash, since such values have no index
+range. These are advisory: the scheduler still proves every dependency.
+Explanations report `:selection :cardinality` when qualifying counts rank
+candidates, otherwise `:selection :structural`. Fresh time hints additionally guide complete-path
 lookahead as described below. Transfer-byte fields remain diagnostic. A
 statistical zero is still executed and
 cannot prove an access empty, supply a dependency, or change coverage checks.
@@ -1031,7 +1036,16 @@ The rest of the query then reads the partial rows as a relation input, with K
 outside the result in `:with`, and adds the partials. Partial rows are
 retained like any intermediate rows but are not results: `:result-rows` and
 `:result-bytes` count only the final rows. Single-body rules are inlined
-first, so their `$S` patterns can join the part.
+first, so their `$S` patterns can join the part. An absence on `?t`, such as
+`(not [$S ?t :a _])`, joins the part as a column test.
+
+A call to a rule with several bodies, none of which calls a rule, expands
+into one query per combination of bodies (at most eight). When each splits,
+and every two of them are disjoint on `?t` (one requires an attribute of
+`?t` whose absence the other requires), each runs split without `:having`,
+and a final query adds their aggregates per group, with the original
+`:having`. Disjointness makes the sum exact: no `?t` contributes to two
+variants.
 
 The rewrite applies only when it gives the same answer: `?t` is in `:find`
 or `:with`, the rest of the query does not use `?t` or the aggregated

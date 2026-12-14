@@ -457,7 +457,10 @@
         db-identity (or (:db-identity opts2)
                         (:db-name opts2)
                         (str (UUID/randomUUID)))
-        opts3       (assoc opts2 :db-identity db-identity)]
+        opts3       (merge {:columnar-memory-mib 256}
+                           opts2 {:db-identity db-identity})]
+    (vld/validate-option-mutation :columnar-memory-mib
+                                  (:columnar-memory-mib opts3))
     (vld/validate-ha-store-opts opts3)
     (vld/validate-secondary-index-worker-options opts3)
     (vld/validate-search-options opts3)

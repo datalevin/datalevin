@@ -860,6 +860,43 @@ Large distinct inputs with one group key and a single count can use a primitive
 long-to-int map. If the reducer sees a key of another type, it carries the
 existing counts into the general group map and resumes at that row.
 
+### Columnar projections for repeated scans
+
+Datalevin can retain columns from broad EAV scans in memory. Each open
+database has a **256 MiB** budget shared by its workers and queries. Memory
+is allocated on demand. Set `:columnar-memory-mib` to a nonnegative whole
+number when opening the database. Zero disables projections.
+
+```clojure
+(def conn (d/get-conn "/tmp/datalevin-analytics" nil
+                      {:columnar-memory-mib 128}))
+```
+
+An eligible fused hash aggregate first scans EAV normally. A repeat on the
+same LMDB snapshot can build columns while executing the query. Later scans
+can reuse them with different filters, expressions or aggregates. A narrower
+scan can reuse a wider projection if an exact attribute count proves that
+the wider scan omitted no required entities. A query result cache hit can
+avoid the scan altogether.
+
+The planner considers native scans estimated at 65,536 or more rows over
+cardinality-one longs, references, doubles and short strings with bounded
+dictionaries. The budget charges column blocks, unused capacity and an
+allowance for dictionaries and metadata. Other query workspace and JVM
+overhead can use additional memory. When only part of a range fits, the
+scan reads its stored prefix and continues in EAV at the next entity.
+
+Projections are never written to disk. A new LMDB snapshot cannot use an
+older projection. Readers already using it can finish, and new scans use
+EAV until the old readers release their budget. Write transactions bypass
+projections.
+
+In `(d/explain {:run? true} query db)`, look under
+`[:fused-aggregation :columnar]` for `:mode` (`:observe`, `:build`, `:reuse`
+or `:bypass`). For a built or reused group, `:rows` counts stored entities,
+`:total` counts complete entities before filtering, and `:bytes` reports
+the group's charge against the budget.
+
 ### Numeric aggregate contract
 
 This contract covers native JVM execution, federated queries and the planned

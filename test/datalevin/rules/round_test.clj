@@ -4,6 +4,7 @@
    [datalevin.core :as d]
    [datalevin.query :as query]
    [datalevin.rules :as rules]
+   [datalevin.rules.edge :as edge]
    [datalevin.rules.fusion :as fusion]
    [datalevin.rules.round :as round]))
 
@@ -220,6 +221,38 @@
         (is (= 84 (count result)))
         (doseq [[t v r] result]
           (is (close? (get-in states [t v]) r)))))))
+
+(deftest compiled-pagerank
+  (let [schema {:edge/to {:db/valueType :db.type/ref
+                          :db/cardinality :db.cardinality/many}}
+        rows   (mapv (fn [i]
+                       {:db/id   (inc i)
+                        :node/id (inc i)
+                        :edge/to (mapv #(inc (mod (+ i %) 256)) (range 24))})
+                     (range 256))
+        runs   (volatile! [])
+        q      '[:find ?t ?v ?r :in $ % :where (rank ?t ?v ?r)]]
+    (with-open [conn (d/create-conn nil schema {:background-sampling? false})]
+      ;; This edge has no rank. The missing key must skip the contribution.
+      (d/transact! conn (conj rows {:db/id 300 :edge/to [1]}))
+      (binding [query/*cache?* false
+                edge/*observe-join* (fn [run _] (vswap! runs conj run))]
+        (let [expected (binding [edge/*compile-joins?* false]
+                         (d/q q @conn pagerank))]
+          (is (empty? @runs))
+          (is (= expected (d/q q @conn pagerank)))
+          (is (= 20 (count @runs)))
+          (is (every? #(identical? (first @runs) %) @runs)))
+        (testing "a selective first join reverses the second probe order"
+          ;; Only 24 edges survive the first rank lookup. Degree has 257
+          ;; rows, so the ordinary second join drives from degree instead.
+          (d/transact! conn (mapv (fn [i] [:db/retract i :node/id i])
+                                  (range 2 257)))
+          (vreset! runs [])
+          (is (= (binding [edge/*compile-joins?* false]
+                   (d/q q @conn pagerank))
+                 (d/q q @conn pagerank)))
+          (is (= 19 (count @runs))))))))
 
 (def ^:private bounded
   '[[(state [?n] ?t ?x) [(ground 0) ?t] [(ground 1) ?x]]
@@ -447,3 +480,39 @@
       (testing "a numeric witness can overlap the edge branch"
         (is (= 2 (d/q query @conn
                       (assoc-in program [2 2] '[(ground 1) ?s]))))))))
+
+(deftest compiled-edge-weights
+  (let [schema  {:edge {:db/valueType :db.type/ref
+                        :db/cardinality :db.cardinality/many}
+                 :weight {:db/cardinality :db.cardinality/many}}
+        program '[[(state ?t ?s ?x)
+                   [?s :weight ?x] [(ground 0) ?t]]
+                  [(mix ?t ?dst (sum ?part) :with ?s)
+                   (state ?t ?s ?x)
+                   [?s :edge ?dst]
+                   [(+ ?x 1) ?y]
+                   [(/ ?y 3) ?part]]
+                  [(state ?next ?s ?x)
+                   (mix ?t ?s ?x) [(< ?t 8)] [(inc ?t) ?next]]]
+        q       '[:find ?t ?s ?x :in $ % :where (state ?t ?s ?x)]
+        rows    (mapv (fn [i]
+                        {:db/id i :weight [1]
+                         :edge (mapv #(inc (mod (+ i %) 256)) (range 32))})
+                      (range 1 257))
+        runs    (volatile! [])]
+    (with-open [conn (d/create-conn nil schema {:background-sampling? false})]
+      (d/transact! conn rows)
+      (binding [query/*cache?* false
+                edge/*observe-join* (fn [_ n] (vswap! runs conj n))]
+        (let [expected (binding [edge/*compile-joins?* false]
+                         (d/q q @conn program))]
+          (is (= expected (d/q q @conn program)))
+          (is (contains? expected [1 1 64/3]))
+          (is (= (repeat 8 8192) @runs)))
+        (testing "duplicate source keys prevent fusion in the first round"
+          (d/transact! conn [[:db/add 1 :weight 2]])
+          (vreset! runs [])
+          (is (= (binding [edge/*compile-joins?* false]
+                   (d/q q @conn program))
+                 (d/q q @conn program)))
+          (is (= 7 (count @runs))))))))

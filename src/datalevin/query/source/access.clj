@@ -800,7 +800,13 @@
                      outputs (set (map :variable (:columns operator)))]
                  (or (empty? keys)
                      (seq (set/intersection keys seeded))
+                     ;; With several input rows bound, a read that shares
+                     ;; none of their variables would multiply them: it
+                     ;; waits for keys instead.
                      (and (nil? driver)
+                          (not (< 1 (long (get-in planning
+                                                  [:seed-rows region-id]
+                                                  1))))
                           (not small-seed?)
                           (or (:binding-bound? (:step operator))
                               ;; A native producer can enable a dependent
@@ -924,7 +930,23 @@
                               :columns   (:columns operator)
                               :after     (:after operator)
                               :resources #{}})
-             ordered-core  (sort-by :id operators)
+             ;; Native reads keyed by input values run most selective
+             ;; first: fewest rows per value. The others keep their order.
+             keyed?        #(and (:binding-fanout (:step %))
+                                 (seq (set/intersection
+                                        (set (:binding-inputs (:step %)))
+                                        seeded)))
+             by-id         (vec (sort-by :id operators))
+             slots         (filterv #(keyed? (by-id %))
+                                    (range (count by-id)))
+             ordered-core  (reduce (fn [v [slot operator]]
+                                     (assoc v slot operator))
+                                   by-id
+                                   (map vector slots
+                                        (sort-by
+                                          (juxt #(:binding-fanout (:step %))
+                                                :id)
+                                          (map by-id slots))))
              alternatives  #(or (:scope-alternatives %) (:union-alternatives %))
              conditional   (filterv alternatives ordered-core)
              ordinary      (remove alternatives ordered-core)

@@ -151,9 +151,7 @@ public final class GroupedAggregate {
                     // boxing deferred until output or a numeric-tower change.
                     group.sums[i] += number.doubleValue();
                 } else {
-                    Object previous = group.doubles != null && group.doubles[i]
-                        ? Double.valueOf(group.sums[i]) : group.values[i];
-                    Object sum = Numbers.add(previous, value);
+                    Object sum = Numbers.add(group.value(i), value);
                     // Small groups keep the compact boxed state. Allocate
                     // primitive storage only when a group repeatedly adds.
                     if (sum instanceof Double number && group.count >= 32) {
@@ -221,9 +219,7 @@ public final class GroupedAggregate {
                 Group group = (Group) iterator.next();
                 Object[] row = group.values.clone();
                 for (int i = 0; i < operations.length; i++) {
-                    if (group.doubles != null && group.doubles[i]) {
-                        row[i] = Double.valueOf(group.sums[i]);
-                    }
+                    row[i] = group.value(i);
                     if (operations[i] == COUNT) row[i] = Math.toIntExact(group.count);
                     else if (operations[i] == AVG) {
                         row[i] = ((Number) Numbers.divide(row[i],
@@ -245,7 +241,36 @@ public final class GroupedAggregate {
             values = new Object[width];
         }
 
-        /** Compiled plans have bounded groups and verified double inputs. */
+        // Keep a checked total in the existing value slot. No extra
+        // per-group state is needed for other aggregate types.
+        private static final class LongSum {
+            long sum;
+            LongSum(long first) { sum = first; }
+        }
+
+        /** Apply one compiled update, retaining mixed numeric semantics. */
+        public void addValue(int i, Object input) {
+            if (input instanceof Double number) {
+                addDouble(i, number.doubleValue());
+                return;
+            }
+            if ((input instanceof Long || input instanceof Integer)
+                    && (doubles == null || !doubles[i])) {
+                long n = ((Number) input).longValue();
+                if (values[i] instanceof LongSum total) {
+                    total.sum = Numbers.add(total.sum, n);
+                    return;
+                }
+                if (count == 1) {
+                    values[i] = new LongSum(n);
+                    return;
+                }
+            }
+            values[i] = Numbers.add(value(i), input);
+            if (doubles != null) doubles[i] = false;
+        }
+
+        /** Compiled plans with verified double inputs. */
         public void addDouble(int i, double input) {
             if (doubles == null) {
                 doubles = new boolean[values.length];
@@ -254,13 +279,15 @@ public final class GroupedAggregate {
             if (doubles[i]) {
                 sums[i] += input;
             } else {
-                sums[i] = Numbers.add(values[i], input);
+                sums[i] = Numbers.add(value(i), input);
                 doubles[i] = true;
             }
         }
 
         private Object value(int i) {
-            return doubles != null && doubles[i] ? Double.valueOf(sums[i]) : values[i];
+            if (doubles != null && doubles[i]) return Double.valueOf(sums[i]);
+            if (values[i] instanceof LongSum total) return total.sum;
+            return values[i];
         }
     }
 

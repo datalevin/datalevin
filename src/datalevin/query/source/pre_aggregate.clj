@@ -217,12 +217,23 @@
                                         where))
                 a-vars     (vars (vec a-clauses))
                 own        (fn [clause]
-                             (and (predicate? clause)
-                                  (seq (set/intersection (vars clause)
-                                                         a-vars))
-                                  (set/subset? (vars clause)
-                                               (into a-vars
-                                                     (keys scalars)))))
+                             (or (and (predicate? clause)
+                                      (seq (set/intersection (vars clause)
+                                                             a-vars))
+                                      (set/subset? (vars clause)
+                                                   (into a-vars
+                                                         (keys scalars))))
+                                 ;; An absence on the entity, such as
+                                 ;; (not [$S ?t :a _]): a column test the
+                                 ;; source evaluates with the part.
+                                 (and (seq? clause)
+                                      (= 'not (first clause))
+                                      (seq (rest clause))
+                                      (every? #(when-let [p (pattern %)]
+                                                 (and (= source (:source p))
+                                                      (= entity (:e p))))
+                                              (rest clause))
+                                      (= #{entity} (vars clause)))))
                 inner-where (filterv #(or (a-clauses %) (own %)) where)
                 rest-where  (filterv #(not (or (a-clauses %) (own %))) where)
                 rest-vars   (vars rest-where)
@@ -309,6 +320,8 @@
                                       (narrow (:query-source qm)
                                               #(dissoc % source))))]
                 {:inner      inner
+                 :source     source
+                 :entity     entity
                  ;; The same rows ungrouped: what an unsplit plan reads.
                  :probe      (-> inner
                                  (dissoc :with)
@@ -326,3 +339,154 @@
                                    (comp (filter (comp keep-in first))
                                          (map second))
                                    (map vector in arguments))}))))))))
+
+(defn- multi-rules
+  "Rules with several bodies, none of which calls a rule, by name."
+  [rules]
+  (when (and (vector? rules) (every? vector? rules))
+    (into {}
+          (keep (fn [[name branches]]
+                  (let [heads (map first branches)
+                        n     (count (rest (first heads)))]
+                    (when (and (< 1 (count branches))
+                               (every? #(and (seq? %)
+                                             (every? lvar? (rest %))
+                                             (= n (count (rest %))))
+                                       heads)
+                               (not-any? #(or (rule-call? %)
+                                              (some rule-call?
+                                                    (when (seq? %) %)))
+                                         (mapcat rest branches)))
+                      [name (mapv (fn [[head & body]]
+                                    {:params (vec (rest head))
+                                     :body   (vec body)})
+                                  branches)]))))
+          (group-by ffirst rules))))
+
+(defn- choices
+  "Each combination of bodies for the calls, as where vectors: at most
+  limit, else nil."
+  [where defs taken limit]
+  (let [calls (filterv #(and (rule-call? %)
+                             (when-let [bodies (defs (first %))]
+                               (= (count (:params (first bodies)))
+                                  (count (rest %)))))
+                       where)
+        total (reduce * 1 (map #(count (defs (first %))) calls))]
+    (when (and (seq calls) (<= total limit))
+      (let [n      (volatile! 0)
+            rename (fn [clause {:keys [params body]}]
+                     (let [i       (vswap! n inc)
+                           private (remove (set params) (vars body))
+                           renamed
+                           (zipmap private
+                                   (map #(first
+                                           (remove
+                                             taken
+                                             (map (fn [j]
+                                                    (symbol
+                                                      (str "?__body" i "_" j
+                                                           "_"
+                                                           (subs (name %) 1))))
+                                                  (range))))
+                                        private))]
+                       (walk/postwalk-replace
+                         (merge renamed (zipmap params (rest clause)))
+                         body)))]
+        (reduce (fn [alternatives clause]
+                  (if (some #{clause} calls)
+                    (vec (for [where  alternatives
+                               branch (defs (first clause))]
+                           (into where (rename clause branch))))
+                    (mapv #(conj % clause) alternatives)))
+                [[]]
+                where)))))
+
+(defn- disjoint?
+  "Whether no entity of the aggregated source satisfies both inner parts:
+  one requires an attribute of the entity that the other's absence denies."
+  [a b]
+  (let [present (fn [{:keys [inner source entity]}]
+                  (set (keep #(when-let [p (pattern %)]
+                                (when (and (= source (:source p))
+                                           (= entity (:e p)))
+                                  (:a p)))
+                             (:where inner))))
+        absent  (fn [{:keys [inner source entity]}]
+                  (set (keep #(when (and (seq? %)
+                                         (= 'not (first %))
+                                         (= 2 (count %)))
+                                (when-let [p (pattern (second %))]
+                                  (when (and (= source (:source p))
+                                             (= entity (:e p)))
+                                    (:a p))))
+                             (:where inner))))]
+    (and (= (:source a) (:source b))
+         (= (:entity a) (:entity b))
+         (or (seq (set/intersection (present a) (absent b)))
+             (seq (set/intersection (absent a) (present b)))))))
+
+(defn variants
+  "For a grouped query that calls rules with several bodies, one split
+  query per combination of bodies, and the query that adds their results:
+  {:variants [split ...] :combine q}, else nil. Each variant runs without
+  :having and returns rows in :find order; :combine takes them as its last
+  input, each row ending with its variant's index. Adding is exact only
+  because every pair of variants is disjoint on the aggregated entity."
+  [query arguments]
+  (let [qm (query-map query)]
+    (when (and qm
+               (vector? (:where qm))
+               (vector? (:find qm))
+               (some aggregate (:find qm))
+               (every? (set (:find qm)) (having-aggregates (:having qm))))
+      (let [in    (or (:in qm) '[$])
+            defs  (multi-rules (:rules (inputs in arguments)))
+            alts  (when (seq defs)
+                    (choices (:where qm) defs (vars qm) 8))
+            parts (when alts
+                    (mapv #(split (-> qm
+                                      (assoc :where %)
+                                      (dissoc :having))
+                                  arguments)
+                          alts))]
+        (when (and parts
+                   (every? some? parts)
+                   (every? (fn [[i j]]
+                             (disjoint? (parts i) (parts j)))
+                           (for [i (range (count parts))
+                                 j (range (inc i) (count parts))]
+                             [i j])))
+          (let [elements (:find qm)
+                taken    (vars qm)
+                fresh-of (vec (map-indexed
+                                (fn [i e]
+                                  (if (aggregate e)
+                                    (first (remove taken
+                                                   (map #(symbol
+                                                           (str "?__total" i
+                                                                "_" %))
+                                                        (range))))
+                                    e))
+                                elements))
+                variant  (first (remove taken
+                                        (map #(symbol (str "?__variant" %))
+                                             (range))))
+                by-agg   (into {}
+                               (keep (fn [[e v]]
+                                       (when-let [ag (aggregate e)]
+                                         [ag v])))
+                               (map vector elements fresh-of))
+                combined (fn [form]
+                           (if-let [ag (aggregate form)]
+                             (list 'sum (by-agg ag))
+                             form))]
+            {:variants parts
+             :combine  (cond-> {:find  (mapv combined elements)
+                                :with  [variant]
+                                :in    [[(conj fresh-of variant)]]
+                                :where []}
+                         (:having qm)
+                         (assoc :having (walk/prewalk combined (:having qm)))
+                         (:timeout qm)
+                         (assoc :timeout (:timeout qm)))}))))))

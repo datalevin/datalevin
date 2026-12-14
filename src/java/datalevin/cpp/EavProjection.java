@@ -12,6 +12,11 @@ import org.bytedeco.javacpp.PointerPointer;
 
 /** Borrow one entity's projected EAV values until the next cursor advance. */
 public final class EavProjection implements AutoCloseable {
+    /** Borrowed entity ID for a consumer that does not need a boxed key. */
+    public static final class EntityCell {
+        public long value;
+    }
+
     /** Borrowed numeric input for a consumer that accepts primitive doubles. */
     public static final class DoubleCell {
         public double value;

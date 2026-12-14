@@ -261,9 +261,11 @@
     [token (when-not @custom? @size)]))
 
 (defn charge-copy!
-  "Reserve before owned-copy, which detaches vector views from their parents."
-  [runtime x]
-  (charge-value! runtime x value/copy-charge 256 1 false))
+  "Reserve before owned-copy, which detaches vector views from their parents.
+  The overhead defaults to 256 bytes."
+  ([runtime x] (charge-copy! runtime x 256))
+  ([runtime x overhead]
+   (charge-value! runtime x value/copy-charge overhead 1 false)))
 
 (defn charge-result!
   "Check all output limits while sizing, then atomically reserve one result row

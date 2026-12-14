@@ -885,6 +885,13 @@
         (raise "Option " k " expects a boolean, got " v
                {:option k :value v}))
 
+      (= k :columnar-memory-mib)
+      (when-not (and (integer? v)
+                     (<= 0 v (quot Long/MAX_VALUE 1048576)))
+        (raise "Option :columnar-memory-mib expects a non-negative integer "
+               "that fits in a signed long when converted to bytes"
+               {:option k :value v}))
+
       (= k :write-batch-delay-us)
       (when-not (and (integer? v)
                      (<= 0 (long v) 1000000))

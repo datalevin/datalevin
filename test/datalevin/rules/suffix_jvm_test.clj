@@ -3,7 +3,8 @@
    [clojure.test :refer [deftest is testing]]
    [datalevin.rules.suffix-jvm :as jvm])
   (:import
-   [datalevin.utl GroupedAggregate]))
+   [datalevin.utl GroupedAggregate]
+   [org.eclipse.collections.impl.map.mutable.primitive LongObjectHashMap]))
 
 (defn- sum-by-key []
   (GroupedAggregate. (int-array [0 1])
@@ -47,3 +48,32 @@
                    '[[(- ?x) ?v]]
                    '[[(< ?x 3) ?b] [(get {true 1} ?b) ?a] [(+ ?a 1.0) ?v]]]]
       (is (nil? (compile! forms))))))
+
+(deftest joined-scalar-bindings
+  (let [join   '{:entity ?id
+                 :layouts [{?dst 0 ?id 1} {?x 0 ?id 1} {?id 0 ?y 1}]}
+        forms  '[[(/ ?x ?y) ?part]
+                 [(< ?part 1) ?small]
+                 [(get {true false} ?small) ?key]]
+        run    (jvm/compile-join join forms '[?key ?part ?dst ?id])
+        left   (doto (LongObjectHashMap.)
+                 (.put 1 (object-array [1 1]))
+                 (.put 2 (object-array [3 2]))
+                 (.put 3 (object-array [7 3])))
+        right  (doto (LongObjectHashMap.)
+                 (.put 1 (object-array [1 3]))
+                 (.put 2 (object-array [2 2])))
+        rows   (mapv object-array [[5 1] [6 1] [5 2] [5 3] [5 4]])
+        sink   (sum-by-key)
+        checks (volatile! 0)]
+    (run rows [left right] #(vswap! checks inc) sink)
+    (is (= 5 @checks))
+    (is (= [[false 2/3]] (mapv vec (.results sink))))
+    (testing "only a complete match can raise an arithmetic error"
+      (.put right 3 (object-array [3 0]))
+      (is (thrown? ArithmeticException
+                   (run rows [left right] (constantly nil) (sum-by-key)))))
+    (is (thrown? InterruptedException
+                 (run rows [left right] #(throw (InterruptedException.))
+                      (sum-by-key))))
+    (is (nil? (jvm/compile-join join '[[(* ?x 2 ?y) ?z]] '[?z])))))

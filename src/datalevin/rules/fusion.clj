@@ -9,6 +9,7 @@
    [datalevin.query-util :as qu]
    [datalevin.relation :as r]
    [datalevin.rules.clause :as clause]
+   [datalevin.rules.edge :as edge]
    [datalevin.timeout :as timeout])
   (:import
    [datalevin.db DB]
@@ -136,7 +137,7 @@
   evaluations across rounds, crediting at most eight per row so even long
   chains have enough loop iterations for JVM warmup. Check binding identity
   since equal literals can have different numeric types."
-  [limit]
+  [limit ops]
   (let [per-round (inc (quot (dec min-loop-bindings) limit))
         stage     (volatile! nil)]
     (fn [rel forms outputs]
@@ -153,7 +154,7 @@
                               :forms   forms
                               :outputs outputs
                               :run     (@compiler attrs forms outputs
-                                                  (first (:tuples rel)))}))]
+                                                  (first (:tuples rel)) ops)}))]
             (when (and (every? attrs (:inputs plan))
                        (= outputs (:outputs plan))
                        (= (count forms) (count (:forms plan)))
@@ -191,6 +192,27 @@
     (when rows
       (r/with-unique-key (r/relation! (zipmap outputs (range)) rows) outputs))))
 
+(defn- evaluate-suffix
+  [joined suffix outputs resolve-fn eval-branch sink edge-key]
+  (let [vars   (shape/collect-fn-arg-vars (rest (ffirst suffix)))
+        rels   (:rels joined)
+        rel    (when (every? #(some (:attrs %) vars) rels)
+                 (second (context/rel-prod-by-attrs joined vars)))
+        inputs (keys (:attrs rel))
+        plan   (when rel (program joined inputs suffix outputs))]
+    (if plan
+      (let [target (when (and sink
+                              (or edge-key
+                                  (r/unique-on? rel outputs)
+                                  (integer-key? rel (last outputs))))
+                     sink)
+            choose (:suffix (:rule-loop joined))
+            run    (when (and target
+                              choose)
+                     (choose rel suffix outputs))]
+        (run-rows! rel inputs outputs plan target run))
+      (eval-branch joined suffix outputs resolve-fn))))
+
 (defn evaluate
   "Only fuse fresh bindings when the first call consumes all relations.
   Resume the ordinary evaluator at the suffix if the layout is unsuitable.
@@ -207,23 +229,16 @@
       (let [split  (- (count forms) n)
             prefix (subvec forms 0 split)
             suffix (subvec forms split)
-            joined (reduce resolve-fn ctx prefix)
-            vars   (shape/collect-fn-arg-vars (rest (ffirst suffix)))
-            rels   (:rels joined)
-            rel    (when (every? #(some (:attrs %) vars) rels)
-                     (second (context/rel-prod-by-attrs joined vars)))
-            inputs (keys (:attrs rel))
-            plan   (when rel (program joined inputs suffix outputs))]
-        (if plan
-          (let [target (when (and sink
-                                  (or edge-key
-                                      (r/unique-on? rel outputs)
-                                      (integer-key? rel (last outputs))))
-                         sink)
-                choose (:rule-loop ctx)
-                run    (when (and target
-                                  choose)
-                         (choose rel suffix outputs))]
-            (run-rows! rel inputs outputs plan target run))
-          (eval-branch joined suffix outputs resolve-fn)))
+            inputs (when edge-key (edge/inputs ctx prefix suffix outputs))
+            start  (when (and inputs
+                              (program ctx inputs suffix outputs))
+                     (resolve-fn ctx (first prefix)))]
+        (when-not (and start
+                       (edge/try-run! ctx (first (:rels start)) prefix suffix
+                                      outputs resolve-fn sink))
+          (let [joined (if start
+                         (reduce resolve-fn start (subvec prefix 1))
+                         (reduce resolve-fn ctx prefix))]
+            (evaluate-suffix joined suffix outputs resolve-fn eval-branch
+                             sink edge-key))))
       (eval-branch ctx forms outputs resolve-fn))))

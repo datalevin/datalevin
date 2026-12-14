@@ -136,22 +136,54 @@
           _     (containers! runtime 0 (count columns))
           rows  (FastList.)
           attrs (zipmap columns (range))]
-      (loop []
-        (check!)
-        (when-let [[item] (read!)]
-          ;; Complete and own the child before pulling a producer's next item.
-          ;; A nested binding can itself expand into several correlated rows.
-          (let [rel          (binding! runtime check! join! child item)
-                ^List tuples (:tuples rel)
-                n            (.size tuples)]
-            (when (> (+ (long (.size rows)) (long n)) Integer/MAX_VALUE)
-              (fail! :query-source/limit :inputs))
-            (containers! runtime n (count columns))
-            (dotimes [i n]
-              (check!)
-              (.add rows (.get tuples i))))
-          (recur)))
-      (relation/relation! attrs rows))
+      (if (or (= :scalar (:kind child)) (:flat? child))
+        ;; Scalars and flat tuples become rows directly. Each row is charged
+        ;; once, as the owned copy of its values; the copy's container
+        ;; charge covers the row array and its list slot.
+        (let [charge! (rt/chunked-charger runtime #(retain! runtime %))
+              kinds   (if (= :scalar (:kind child))
+                        [:scalar]
+                        (mapv :kind (:children child)))]
+          (loop []
+            (check!)
+            (when-let [[item] (read!)]
+              (let [values (if (= :scalar (:kind child))
+                             [item]
+                             (let [read-value! (inputs/item-reader item)]
+                               (reduce (fn [values kind]
+                                         (check!)
+                                         (if-let [[x] (read-value!)]
+                                           (if (= :ignore kind) values
+                                               (conj values x))
+                                           (fail! :query-source/invalid
+                                                  :inputs)))
+                                       [] kinds)))]
+                (when (= (.size rows) Integer/MAX_VALUE)
+                  (fail! :query-source/limit :inputs))
+                (charge! values)
+                (run! #(value/execution-value! % check!) values)
+                (.add rows (object-array (value/owned-copy values check!))))
+              (recur)))
+          (charge!)
+          (relation/relation! attrs rows))
+        (do
+          (loop []
+            (check!)
+            (when-let [[item] (read!)]
+              ;; Complete and own the child before pulling a producer's next
+              ;; item. A nested binding can itself expand into several
+              ;; correlated rows.
+              (let [rel          (binding! runtime check! join! child item)
+                    ^List tuples (:tuples rel)
+                    n            (.size tuples)]
+                (when (> (+ (long (.size rows)) (long n)) Integer/MAX_VALUE)
+                  (fail! :query-source/limit :inputs))
+                (containers! runtime n (count columns))
+                (dotimes [i n]
+                  (check!)
+                  (.add rows (.get tuples i))))
+              (recur)))
+          (relation/relation! attrs rows))))
     (fail! :query-source/unsupported :inputs)))
 
 (defn- window!

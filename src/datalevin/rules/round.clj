@@ -20,6 +20,10 @@
   "Compile eligible grouped scalar bindings across rounds on the JVM."
   true)
 
+(def ^:dynamic *compile-updates?*
+  "Emit group updates inside compiled rule loops."
+  true)
+
 (def ^:dynamic *observe-round*
   "Optional diagnostic receiving the round, output list and relations
   retained for the next update. The output list is mutable."
@@ -247,6 +251,15 @@
         rels invariants)
       rels)))
 
+(defn- plan-stage [rules limit stage]
+  (if-let [plan (clause/aggregate-plan (rules (:name stage)))]
+    (let [ops (when *compile-updates?* (:ops plan))]
+      (assoc stage :rule-loop {:suffix (fusion/loop-planner limit ops)
+                               :join   (volatile! nil)
+                               :ops    ops
+                               :limit  limit}))
+    stage))
+
 (defn evaluate
   "Only advancing calls read across a round boundary. Keep those inputs
   complete even when the caller asks for just one row of one round."
@@ -285,8 +298,7 @@
                           *compile-suffixes?*
                           (> limit 1)
                           (not (u/graal?)))
-                   (mapv #(assoc % :rule-loop (fusion/loop-planner limit))
-                         stages)
+                   (mapv #(plan-stage rules limit %) stages)
                    stages)
           live   (keys aliases)
           final  (final-stages stages same name)]
