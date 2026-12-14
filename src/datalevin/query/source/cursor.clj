@@ -309,40 +309,6 @@
                 (finally
                   (control/release! scratch))))))))))
 
-(defn- tuple-bindings!
-  [runtime columns tuple]
-  (let [array? (instance? object-array-class tuple)
-        n      (if array?
-                 (alength ^objects tuple)
-                 (when (vector? tuple) (count tuple)))]
-    (ensure! (= (count columns) n) :execution)
-    ;; Reserve before allocating the map, then detach mutable leaves before an
-    ;; upstream iterator can advance/reuse its tuple or value buffers.
-    (let [token (control/reserve!
-                  (:control runtime)
-                  {:retained-bytes (+ 256 (* 64 (long n)))})]
-      (try
-        (let [check!      #(control/check-active! (:control runtime))
-              bindings
-              (persistent!
-                (reduce-kv
-                  (fn [m i column]
-                    (check!)
-                    (assoc! m column (if array?
-                                       (aget ^objects tuple (long i))
-                                       (nth tuple i))))
-                  (transient {}) columns))
-              ;; The keys are the plan's column symbols, shared by every
-              ;; binding, so only the map's entries and values are charged.
-              owned-token (rt/charge-copy! runtime (vec (vals bindings))
-                                           (+ 256 96 (* 64 (long n))))]
-          (try {:token    owned-token
-                :bindings (value/owned-copy bindings check!)}
-               (catch Throwable e
-                 (control/release! owned-token)
-                 (throw e))))
-        (finally (control/release! token))))))
-
 (defn- execute-shared!
   [runtime group path demand bounds work ids input-cols output-cols tuples]
   (let [ctl        (:control runtime)
@@ -374,10 +340,10 @@
       (let [capture         (captured! runtime group path dependent?)
             _               (own! (control/reserve! ctl {:retained-bytes 2048}))
             output          (FastList.)
-            input-tokens    (volatile! [])
-            ;; Realize maps once under admission, including a streaming/reused
-            ;; input tuple. Collector deduplication never reads a mutable outer
-            ;; tuple again. Input-free cross products also keep owned witnesses.
+            ;; Own input rows once under admission, including a
+            ;; streaming/reused input tuple. Collector deduplication never
+            ;; reads a mutable outer tuple again. Input-free cross products
+            ;; also keep owned witnesses.
             outer-input?    (or (seq input-cols) (some? tuples))
             unit-input?     (and (empty? input-cols)
                                  (instance? List tuples)
@@ -391,16 +357,6 @@
                                       (and (vector? tuple)
                                            (empty? tuple))) :execution)))
 
-            outers
-            (when outer-input?
-              (eduction
-                (map
-                  (fn [tuple]
-                    (let [{:keys [bindings token]}
-                          (tuple-bindings! runtime input-cols tuple)]
-                      (vswap! input-tokens conj token)
-                      bindings)))
-                tuples))
             input-positions (zipmap input-cols (range))
             returned-positions
             (zipmap (map :variable columns) (range))
@@ -454,88 +410,103 @@
                     (charge! values)
                     (.add output
                           (object-array
-                            (value/owned-copy values check!)))))))]
-        (try
-          (let [result
-                (cond
-                  dependent?
-                  (do (lookup-keys!
-                        runtime group capture ids
-                        (partial collect-tuples! input-cols tuples)
-                        save-tuple!)
-                      output)
-                  unit-input?
-                  (do (scan-captured! runtime group capture #(save-tuple! [] %))
-                      output)
-                  outer-input?
-                  (let [owned (into [] outers)]
-                    (if (empty? owned) output
-                        (let [left-rows  (FastList.)
-                              right-rows (FastList.)
-                              right-cols (mapv :variable columns)]
-                          (own!
-                            (control/reserve!
-                              ctl
-                              {:retained-bytes
-                               (value/add-charge
-                                 2048
-                                 (value/multiply-charge
-                                   (count owned)
-                                   (+ 128 (* 16 (count input-cols)))))}))
-                          (doseq [outer owned]
-                            (check!)
-                            (.add left-rows
-                                  (object-array (mapv outer input-cols))))
-                          ;; The shared join borrows these detached values. Keep
-                          ;; their reservations through the invocation,
-                          ;; including
-                          ;; after the provider releases its final batch.
-                          (doseq [token @input-tokens] (own! token))
-                          (vreset! input-tokens [])
-                          (scan-captured!
-                            runtime group capture
-                            (fn [row]
-                              (charge! row)
-                              (.add right-rows
-                                    (object-array
-                                      (value/owned-copy row check!)))))
-                          ;; Reserve the right rows before the join retains
-                          ;; them.
-                          (charge!)
-                          (let [joined
-                                (join/hash-join-bounded
-                                  (relation/relation!
-                                    (zipmap input-cols (range))
-                                    left-rows)
-                                  (relation/relation!
-                                    (zipmap right-cols (range))
-                                    right-rows)
-                                  {:check!  check!
-                                   :reserve!
-                                   (fn [^long rows bytes]
-                                     (when (> rows Integer/MAX_VALUE)
-                                       (fail! :query-source/limit :reserve))
-                                     (control/reserve!
-                                       ctl {:retained-bytes bytes}))
-                                   :retain! own! :release! control/release!})]
-                            (ensure!
-                              (= output-cols (mapv key
-                                                   (sort-by
-                                                     val (:attrs joined))))
-                              :execution)
-                            (:tuples joined)))))
-                  :else (do (scan-captured! runtime group capture #(save! {} %))
-                          output))]
-            (charge!)
-            (check!)
-            (let [held @tokens]
-              ;; Shared operators may retain these tuples after cursor/session
-              ;; close. Their independent reservations last through invocation.
-              (rt/own! runtime #(doseq [token held] (control/release! token))))
-            (vreset! success? true)
-            result)
-          (finally
-            (doseq [token @input-tokens] (control/release! token)))))
+                            (value/owned-copy values check!)))))))
+            result
+            (cond
+              dependent?
+              (do (lookup-keys!
+                    runtime group capture ids
+                    (partial collect-tuples! input-cols tuples)
+                    save-tuple!)
+                  output)
+              unit-input?
+              (do (scan-captured! runtime group capture #(save-tuple! [] %))
+                  output)
+              outer-input?
+              (let [left-rows  (FastList.)
+                    right-rows (FastList.)
+                    right-cols (mapv :variable columns)
+                    width      (count input-cols)
+                    ;; The rows of an earlier step are owned and charged
+                    ;; through the invocation: their immutable values are
+                    ;; borrowed. Other input, such as a reused tuple,
+                    ;; charges every value it holds.
+                    borrowed?  (instance? List tuples)
+                    row-bytes  (+ 128 (* 16 width))
+                    reserved   (volatile! 0)
+                    ^Iterator iterator (clojure.lang.RT/iter tuples)]
+                (own! (control/reserve! ctl {:retained-bytes 2048}))
+                ;; Own each input row once, before the provider runs.
+                (while (.hasNext iterator)
+                  (check!)
+                  (let [tuple  (.next iterator)
+                        array? (instance? object-array-class tuple)]
+                    (ensure! (= width (if array?
+                                        (alength ^objects tuple)
+                                        (when (vector? tuple)
+                                          (count tuple))))
+                             :execution)
+                    ;; Row containers are reserved in chunks that grow with
+                    ;; the rows held: 16 rows, then up to 1024.
+                    (when (= (.size left-rows) @reserved)
+                      (let [n (min 1024 (max 16 (.size left-rows)))]
+                        (own! (control/reserve!
+                                ctl {:retained-bytes (* n row-bytes)}))
+                        (vswap! reserved + n)))
+                    (let [values (if array? (vec tuple) tuple)
+                          held   (if borrowed?
+                                   (filterv
+                                     #(not (value/immutable-leaf? %))
+                                     values)
+                                   values)]
+                      (when (seq held) (charge! held))
+                      (.add left-rows
+                            (object-array
+                              (value/owned-copy values check!))))))
+                (if (.isEmpty left-rows) output
+                    (do
+                      (scan-captured!
+                        runtime group capture
+                        (fn [row]
+                          (charge! row)
+                          (.add right-rows
+                                (object-array
+                                  (value/owned-copy row check!)))))
+                      ;; Reserve the right rows before the join retains
+                      ;; them.
+                      (charge!)
+                      (let [joined
+                            (join/hash-join-bounded
+                              (relation/relation!
+                                (zipmap input-cols (range))
+                                left-rows)
+                              (relation/relation!
+                                (zipmap right-cols (range))
+                                right-rows)
+                              {:check!  check!
+                               :reserve!
+                               (fn [^long rows bytes]
+                                 (when (> rows Integer/MAX_VALUE)
+                                   (fail! :query-source/limit :reserve))
+                                 (control/reserve!
+                                   ctl {:retained-bytes bytes}))
+                               :retain! own! :release! control/release!})]
+                        (ensure!
+                          (= output-cols (mapv key
+                                               (sort-by
+                                                 val (:attrs joined))))
+                          :execution)
+                        (:tuples joined)))))
+              :else (do (scan-captured! runtime group capture #(save! {} %))
+                      output))]
+        (charge!)
+        (check!)
+        (let [held @tokens]
+          ;; Shared operators may retain these tuples after cursor/session
+          ;; close. Their independent reservations last through invocation.
+          (rt/own! runtime #(doseq [token held] (control/release! token))))
+        (vreset! success? true)
+        result)
       (finally
         (when-not @success?
           (doseq [token @tokens] (control/release! token)))))))

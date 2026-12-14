@@ -344,7 +344,9 @@
                (finally (when scratch (control/release! scratch))))))}]
     (plan/-execute-controlled step database keys policy)))
 
-(defn- binding-keys!
+(defn- scan-keys!
+  "Collect the distinct lookup keys of the input tuples. Returns the keys
+  and their reservation, which the caller releases after the scan."
   [runtime check! entity v mode input-cols ^List tuples]
   (let [entity? (not= mode :value)
         value?  (#{:value :entity-value} mode)
@@ -353,7 +355,6 @@
                                (not value?))
                         (min 1 (.size tuples))
                         (.size tuples)))
-        ;; The keys live only for the scan: the caller releases the token.
         token   (control/reserve! (:control runtime) {:retained-bytes
                                                       (+ 2048 (* 512 n))})
         seen    (QueryKey$KeySet.)
@@ -382,6 +383,14 @@
       (catch Throwable e
         (control/release! token)
         (throw e)))))
+
+(defn- binding-keys!
+  "Collect lookup keys whose reservation lasts through the invocation."
+  [runtime check! entity v mode input-cols tuples]
+  (let [[keys token]
+        (scan-keys! runtime check! entity v mode input-cols tuples)]
+    (rt/own! runtime #(control/release! token))
+    keys))
 
 (defrecord ^:private NativeStep [in cols run]
   plan/IStep
@@ -486,7 +495,7 @@
                          (native/check-view! (:control runtime) snapshot)
                          (let [[keys token]
                                (when mode
-                                 (binding-keys!
+                                 (scan-keys!
                                    runtime check! e v mode input-cols tuples))
                                scanned
                                (try

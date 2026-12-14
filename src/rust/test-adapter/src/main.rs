@@ -271,6 +271,16 @@ fn arg_optional_text(arguments: &[Value], index: usize) -> Option<String> {
     }
 }
 
+fn arg_public(
+    arguments: &[Value],
+    index: usize,
+) -> std::result::Result<Option<datalevin::Value>, Value> {
+    match arg_value(arguments, index) {
+        Some(Value::Null) | None => Ok(None),
+        Some(value) => to_public(value).map(Some),
+    }
+}
+
 fn handle_id(handle: &Value, key: &str) -> Option<u64> {
     match handle {
         Value::Map(entries) => entries.iter().find_map(|(k, v)| {
@@ -341,11 +351,15 @@ fn client_operation(operation: &str, arguments: &[Value]) -> Option<Value> {
     let Some(rest) = operation.strip_prefix("client/") else {
         return None;
     };
-    let mut state = CLIENT_STATE.lock().unwrap_or_else(|error| error.into_inner());
+    let mut state = CLIENT_STATE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
     let result = match rest {
         "open" => {
             let (Some(addr), Some(name)) = (arg_text(arguments, 0), arg_text(arguments, 1)) else {
-                return Some(protocol_error("client/open requires address and database name"));
+                return Some(protocol_error(
+                    "client/open requires address and database name",
+                ));
             };
             let username = arg_optional_text(arguments, 2);
             let password = arg_optional_text(arguments, 3);
@@ -405,23 +419,19 @@ fn client_operation(operation: &str, arguments: &[Value]) -> Option<Value> {
                 return Some(protocol_error("client/db has an invalid handle"));
             };
             match state.databases.get(&db_id) {
-                Some(_) => success(conn_handle(
-                    handle_id(handle, "id").unwrap_or(db_id),
-                    db_id,
-                )),
+                Some(_) => success(conn_handle(handle_id(handle, "id").unwrap_or(db_id), db_id)),
                 None => java_error("java.lang.IllegalStateException", "database is closed"),
             }
         }
         "transact" => {
-            let (Some(handle), Some(tx)) =
-                (arg_value(arguments, 0), arg_value(arguments, 1))
+            let (Some(handle), Some(tx)) = (arg_value(arguments, 0), arg_value(arguments, 1))
             else {
                 return Some(protocol_error(
                     "client/transact requires a connection handle and tx data",
                 ));
             };
-            let tx = match to_public(tx) {
-                Ok(tx) => tx,
+            let tx_data = match to_public(tx) {
+                Ok(tx_data) => tx_data,
                 Err(error) => return Some(error),
             };
             let outcome = if handle_kind(handle, "txn") {
@@ -431,27 +441,25 @@ fn client_operation(operation: &str, arguments: &[Value]) -> Option<Value> {
                     ));
                 };
                 match state.transactions.get(&tx_id) {
-                    Some(tx) => tx.transact(&tx),
+                    Some(tx) => tx.transact(&tx_data),
                     None => {
                         return Some(java_error(
                             "java.lang.IllegalStateException",
                             "transaction is closed",
-                        ))
+                        ));
                     }
                 }
             } else {
                 let Some(db_id) = handle_id(handle, "db") else {
-                    return Some(protocol_error(
-                        "client/transact has an invalid handle",
-                    ));
+                    return Some(protocol_error("client/transact has an invalid handle"));
                 };
                 match state.databases.get(&db_id) {
-                    Some(db) => db.transact(&tx),
+                    Some(db) => db.transact(&tx_data),
                     None => {
                         return Some(java_error(
                             "java.lang.IllegalStateException",
                             "database is closed",
-                        ))
+                        ));
                     }
                 }
             };
@@ -464,18 +472,16 @@ fn client_operation(operation: &str, arguments: &[Value]) -> Option<Value> {
             }
         }
         "q" => {
-            let (Some(handle), Some(Value::Text(query)), Some(Value::Vector(inputs))) =
-                (arg_value(arguments, 0), arg_value(arguments, 1), arg_value(arguments, 2))
-            else {
+            let (Some(handle), Some(Value::Text(query)), Some(Value::Vector(inputs))) = (
+                arg_value(arguments, 0),
+                arg_value(arguments, 1),
+                arg_value(arguments, 2),
+            ) else {
                 return Some(protocol_error(
                     "client/q requires a handle, query text and input vector",
                 ));
             };
-            let inputs = match inputs
-                .iter()
-                .map(to_public)
-                .collect::<Result<Vec<_>, _>>()
-            {
+            let inputs = match inputs.iter().map(to_public).collect::<Result<Vec<_>, _>>() {
                 Ok(inputs) => inputs,
                 Err(error) => return Some(error),
             };
@@ -489,7 +495,7 @@ fn client_operation(operation: &str, arguments: &[Value]) -> Option<Value> {
                         return Some(java_error(
                             "java.lang.IllegalStateException",
                             "transaction is closed",
-                        ))
+                        ));
                     }
                 }
             } else {
@@ -502,7 +508,7 @@ fn client_operation(operation: &str, arguments: &[Value]) -> Option<Value> {
                         return Some(java_error(
                             "java.lang.IllegalStateException",
                             "database is closed",
-                        ))
+                        ));
                     }
                 }
             };
@@ -512,28 +518,54 @@ fn client_operation(operation: &str, arguments: &[Value]) -> Option<Value> {
             }
         }
         "pull" => {
-            let (Some(handle), Some(pattern), Some(entity)) =
-                (arg_value(arguments, 0), arg_value(arguments, 1), arg_value(arguments, 2))
-            else {
+            let (Some(handle), Some(pattern), Some(entity)) = (
+                arg_value(arguments, 0),
+                arg_value(arguments, 1),
+                arg_value(arguments, 2),
+            ) else {
                 return Some(protocol_error(
                     "client/pull requires a handle, pattern and entity",
                 ));
             };
-            let Some(db_id) = handle_id(handle, "db") else {
-                return Some(protocol_error("client/pull has an invalid handle"));
+            let (pattern, entity) = match (to_public(pattern), to_public(entity)) {
+                (Ok(pattern), Ok(entity)) => (pattern, entity),
+                (Err(error), _) | (_, Err(error)) => return Some(error),
             };
-            match state.databases.get(&db_id) {
-                Some(db) => match (to_public(pattern), to_public(entity)) {
-                    (Err(error), _) | (_, Err(error)) => error,
-                    (Ok(pattern), Ok(entity)) => match db.pull_value(&pattern, &entity) {
-                        Ok(entity) => match from_public(&entity) {
-                            Ok(entity) => success(entity),
-                            Err(error) => error,
-                        },
-                        Err(error) => facade_error(&error),
-                    },
+            let outcome = if handle_kind(handle, "txn") {
+                let Some(tx_id) = handle_id(handle, "id") else {
+                    return Some(protocol_error(
+                        "client/pull has an invalid transaction handle",
+                    ));
+                };
+                match state.transactions.get(&tx_id) {
+                    Some(tx) => tx.pull_value(&pattern, &entity),
+                    None => {
+                        return Some(java_error(
+                            "java.lang.IllegalStateException",
+                            "transaction is closed",
+                        ));
+                    }
+                }
+            } else {
+                let Some(db_id) = handle_id(handle, "db") else {
+                    return Some(protocol_error("client/pull has an invalid handle"));
+                };
+                match state.databases.get(&db_id) {
+                    Some(db) => db.pull_value(&pattern, &entity),
+                    None => {
+                        return Some(java_error(
+                            "java.lang.IllegalStateException",
+                            "database is closed",
+                        ));
+                    }
+                }
+            };
+            match outcome {
+                Ok(entity) => match from_public(&entity) {
+                    Ok(entity) => success(entity),
+                    Err(error) => error,
                 },
-                None => java_error("java.lang.IllegalStateException", "database is closed"),
+                Err(error) => facade_error(&error),
             }
         }
         "prepare-q" => {
@@ -563,8 +595,7 @@ fn client_operation(operation: &str, arguments: &[Value]) -> Option<Value> {
             }
         }
         "prepare-pull" => {
-            let (Some(handle), Some(pattern)) =
-                (arg_value(arguments, 0), arg_value(arguments, 1))
+            let (Some(handle), Some(pattern)) = (arg_value(arguments, 0), arg_value(arguments, 1))
             else {
                 return Some(protocol_error(
                     "client/prepare-pull requires a handle and pattern",
@@ -600,7 +631,9 @@ fn client_operation(operation: &str, arguments: &[Value]) -> Option<Value> {
                 ));
             };
             let Some(id) = handle_id(handle, "id") else {
-                return Some(protocol_error("client/execute-prepared has an invalid handle"));
+                return Some(protocol_error(
+                    "client/execute-prepared has an invalid handle",
+                ));
             };
             if let Some((db_id, pattern)) = state.pull_patterns.get(&id) {
                 let Some(entity) = inputs.first() else {
@@ -618,18 +651,12 @@ fn client_operation(operation: &str, arguments: &[Value]) -> Option<Value> {
                         },
                         Err(error) => facade_error(&error),
                     },
-                    None => java_error(
-                        "java.lang.IllegalStateException",
-                        "database is closed",
-                    ),
+                    None => java_error("java.lang.IllegalStateException", "database is closed"),
                 });
             }
             match state.prepared.get(&id) {
                 Some(prepared) => {
-                    let inputs = inputs
-                        .iter()
-                        .map(to_public)
-                        .collect::<Result<Vec<_>, _>>();
+                    let inputs = inputs.iter().map(to_public).collect::<Result<Vec<_>, _>>();
                     match inputs {
                         Err(error) => error,
                         Ok(inputs) => match prepared.execute_wire(&inputs) {
@@ -641,6 +668,366 @@ fn client_operation(operation: &str, arguments: &[Value]) -> Option<Value> {
                 None => java_error(
                     "java.lang.IllegalStateException",
                     "prepared query is closed",
+                ),
+            }
+        }
+        "open-transact" => {
+            let Some(handle) = arg_value(arguments, 0) else {
+                return Some(protocol_error(
+                    "client/open-transact requires a database handle",
+                ));
+            };
+            let Some(db_id) = handle_id(handle, "db") else {
+                return Some(protocol_error("client/open-transact has an invalid handle"));
+            };
+            let opened = match state.databases.get(&db_id) {
+                Some(db) => db.open_transaction(),
+                None => {
+                    return Some(java_error(
+                        "java.lang.IllegalStateException",
+                        "database is closed",
+                    ));
+                }
+            };
+            match opened {
+                Ok(tx) => {
+                    let id = state.id();
+                    state.transactions.insert(id, tx);
+                    success(map(vec![
+                        ("kind", keyword("txn")),
+                        ("id", Value::Long(id as i64)),
+                    ]))
+                }
+                Err(error) => facade_error(&error),
+            }
+        }
+        "tx-close" => {
+            let Some(handle) = arg_value(arguments, 0) else {
+                return Some(protocol_error(
+                    "client/tx-close requires a transaction handle",
+                ));
+            };
+            let Some(tx_id) = handle_id(handle, "id") else {
+                return Some(protocol_error("client/tx-close has an invalid handle"));
+            };
+            match state.transactions.remove(&tx_id) {
+                Some(tx) => match tx.commit() {
+                    Ok(()) => success(Value::Null),
+                    Err(error) => facade_error(&error),
+                },
+                None => java_error("java.lang.IllegalStateException", "transaction is closed"),
+            }
+        }
+        "tx-abort" => {
+            let Some(handle) = arg_value(arguments, 0) else {
+                return Some(protocol_error(
+                    "client/tx-abort requires a transaction handle",
+                ));
+            };
+            let Some(tx_id) = handle_id(handle, "id") else {
+                return Some(protocol_error("client/tx-abort has an invalid handle"));
+            };
+            match state.transactions.get(&tx_id) {
+                Some(tx) => match tx.abort() {
+                    Ok(()) => success(Value::Null),
+                    Err(error) => facade_error(&error),
+                },
+                None => java_error("java.lang.IllegalStateException", "transaction is closed"),
+            }
+        }
+        "open-kv" => {
+            let (Some(addr), Some(name)) = (arg_text(arguments, 0), arg_text(arguments, 1)) else {
+                return Some(protocol_error(
+                    "client/open-kv requires address and database name",
+                ));
+            };
+            let username = arg_optional_text(arguments, 2);
+            let password = arg_optional_text(arguments, 3);
+            let opts = match arg_public(arguments, 4) {
+                Ok(opts) => opts,
+                Err(error) => return Some(error),
+            };
+            match datalevin::Connection::connect_remote_with(
+                &addr,
+                username.as_deref(),
+                password.as_deref(),
+                Duration::from_secs(30),
+            )
+            .and_then(|conn| conn.kv_database(&name, opts.as_ref()))
+            {
+                Ok(kv) => {
+                    let id = state.id();
+                    state.kv_databases.insert(id, kv);
+                    success(map(vec![
+                        ("kind", keyword("kv")),
+                        ("id", Value::Long(id as i64)),
+                    ]))
+                }
+                Err(error) => facade_error(&error),
+            }
+        }
+        "close-kv" => {
+            let Some(handle) = arg_value(arguments, 0) else {
+                return Some(protocol_error("client/close-kv requires a KV handle"));
+            };
+            let Some(kv_id) = handle_id(handle, "id") else {
+                return Some(protocol_error("client/close-kv has an invalid handle"));
+            };
+            match state.kv_databases.remove(&kv_id) {
+                Some(kv) => match kv.close() {
+                    Ok(_) => success(Value::Null),
+                    Err(error) => facade_error(&error),
+                },
+                None => java_error("java.lang.IllegalStateException", "KV store is closed"),
+            }
+        }
+        "kv-open-dbi" => {
+            let (Some(handle), Some(dbi)) = (arg_value(arguments, 0), arg_text(arguments, 1))
+            else {
+                return Some(protocol_error(
+                    "client/kv-open-dbi requires a handle and DBI name",
+                ));
+            };
+            let opts = match arg_public(arguments, 2) {
+                Ok(opts) => opts,
+                Err(error) => return Some(error),
+            };
+            let outcome = if handle_kind(handle, "kv-txn") {
+                let Some(tx_id) = handle_id(handle, "id") else {
+                    return Some(protocol_error(
+                        "client/kv-open-dbi has an invalid transaction handle",
+                    ));
+                };
+                match state.kv_transactions.get(&tx_id) {
+                    Some(tx) => tx.open_dbi(&dbi, opts.as_ref()),
+                    None => {
+                        return Some(java_error(
+                            "java.lang.IllegalStateException",
+                            "KV transaction is closed",
+                        ));
+                    }
+                }
+            } else {
+                let Some(kv_id) = handle_id(handle, "id") else {
+                    return Some(protocol_error("client/kv-open-dbi has an invalid handle"));
+                };
+                match state.kv_databases.get(&kv_id) {
+                    Some(kv) => kv.open_dbi(&dbi, opts.as_ref()),
+                    None => {
+                        return Some(java_error(
+                            "java.lang.IllegalStateException",
+                            "KV store is closed",
+                        ));
+                    }
+                }
+            };
+            match outcome {
+                Ok(result) => match from_public(&result) {
+                    Ok(result) => success(result),
+                    Err(error) => error,
+                },
+                Err(error) => facade_error(&error),
+            }
+        }
+        "kv-get" => {
+            let (Some(handle), Some(dbi), Some(key)) = (
+                arg_value(arguments, 0),
+                arg_text(arguments, 1),
+                arg_value(arguments, 2),
+            ) else {
+                return Some(protocol_error(
+                    "client/kv-get requires a handle, DBI name and key",
+                ));
+            };
+            let key = match to_public(key) {
+                Ok(key) => key,
+                Err(error) => return Some(error),
+            };
+            let k_type = match arg_public(arguments, 3) {
+                Ok(Some(k_type)) => k_type,
+                Ok(None) => datalevin::Value::Keyword("data".into()),
+                Err(error) => return Some(error),
+            };
+            let v_type = match arg_public(arguments, 4) {
+                Ok(Some(v_type)) => v_type,
+                Ok(None) => datalevin::Value::Keyword("data".into()),
+                Err(error) => return Some(error),
+            };
+            let ignore = match arg_value(arguments, 5) {
+                Some(Value::Bool(ignore)) => *ignore,
+                Some(Value::Null) | None => true,
+                _ => {
+                    return Some(protocol_error(
+                        "client/kv-get ignore-key? must be a boolean",
+                    ));
+                }
+            };
+            let outcome = if handle_kind(handle, "kv-txn") {
+                let Some(tx_id) = handle_id(handle, "id") else {
+                    return Some(protocol_error(
+                        "client/kv-get has an invalid transaction handle",
+                    ));
+                };
+                match state.kv_transactions.get(&tx_id) {
+                    Some(tx) => tx.get_value(&dbi, &key, &k_type, &v_type, ignore),
+                    None => {
+                        return Some(java_error(
+                            "java.lang.IllegalStateException",
+                            "KV transaction is closed",
+                        ));
+                    }
+                }
+            } else {
+                let Some(kv_id) = handle_id(handle, "id") else {
+                    return Some(protocol_error("client/kv-get has an invalid handle"));
+                };
+                match state.kv_databases.get(&kv_id) {
+                    Some(kv) => kv.get_value(&dbi, &key, &k_type, &v_type, ignore),
+                    None => {
+                        return Some(java_error(
+                            "java.lang.IllegalStateException",
+                            "KV store is closed",
+                        ));
+                    }
+                }
+            };
+            match outcome {
+                Ok(Some(value)) => match from_public(&value) {
+                    Ok(value) => success(value),
+                    Err(error) => error,
+                },
+                Ok(None) => success(Value::Null),
+                Err(error) => facade_error(&error),
+            }
+        }
+        "kv-transact" => {
+            let (Some(handle), Some(txs)) = (arg_value(arguments, 0), arg_value(arguments, 2))
+            else {
+                return Some(protocol_error(
+                    "client/kv-transact requires a handle and txs",
+                ));
+            };
+            let dbi = arg_optional_text(arguments, 1);
+            let txs = match to_public(txs) {
+                Ok(txs) => txs,
+                Err(error) => return Some(error),
+            };
+            let k_type = match arg_public(arguments, 3) {
+                Ok(Some(k_type)) => k_type,
+                Ok(None) => datalevin::Value::Keyword("data".into()),
+                Err(error) => return Some(error),
+            };
+            let v_type = match arg_public(arguments, 4) {
+                Ok(Some(v_type)) => v_type,
+                Ok(None) => datalevin::Value::Keyword("data".into()),
+                Err(error) => return Some(error),
+            };
+            let outcome = if handle_kind(handle, "kv-txn") {
+                let Some(tx_id) = handle_id(handle, "id") else {
+                    return Some(protocol_error(
+                        "client/kv-transact has an invalid transaction handle",
+                    ));
+                };
+                match state.kv_transactions.get(&tx_id) {
+                    Some(tx) => tx.transact(dbi.as_deref(), &txs, &k_type, &v_type),
+                    None => {
+                        return Some(java_error(
+                            "java.lang.IllegalStateException",
+                            "KV transaction is closed",
+                        ));
+                    }
+                }
+            } else {
+                let Some(kv_id) = handle_id(handle, "id") else {
+                    return Some(protocol_error("client/kv-transact has an invalid handle"));
+                };
+                match state.kv_databases.get(&kv_id) {
+                    Some(kv) => kv.transact(dbi.as_deref(), &txs, &k_type, &v_type),
+                    None => {
+                        return Some(java_error(
+                            "java.lang.IllegalStateException",
+                            "KV store is closed",
+                        ));
+                    }
+                }
+            };
+            match outcome {
+                Ok(result) => match from_public(&result) {
+                    Ok(result) => success(result),
+                    Err(error) => error,
+                },
+                Err(error) => facade_error(&error),
+            }
+        }
+        "open-transact-kv" => {
+            let Some(handle) = arg_value(arguments, 0) else {
+                return Some(protocol_error(
+                    "client/open-transact-kv requires a KV handle",
+                ));
+            };
+            let Some(kv_id) = handle_id(handle, "id") else {
+                return Some(protocol_error(
+                    "client/open-transact-kv has an invalid handle",
+                ));
+            };
+            let opened = match state.kv_databases.get(&kv_id) {
+                Some(kv) => kv.open_transaction(),
+                None => {
+                    return Some(java_error(
+                        "java.lang.IllegalStateException",
+                        "KV store is closed",
+                    ));
+                }
+            };
+            match opened {
+                Ok(tx) => {
+                    let id = state.id();
+                    state.kv_transactions.insert(id, tx);
+                    success(map(vec![
+                        ("kind", keyword("kv-txn")),
+                        ("id", Value::Long(id as i64)),
+                    ]))
+                }
+                Err(error) => facade_error(&error),
+            }
+        }
+        "kv-tx-close" => {
+            let Some(handle) = arg_value(arguments, 0) else {
+                return Some(protocol_error(
+                    "client/kv-tx-close requires a transaction handle",
+                ));
+            };
+            let Some(tx_id) = handle_id(handle, "id") else {
+                return Some(protocol_error("client/kv-tx-close has an invalid handle"));
+            };
+            match state.kv_transactions.remove(&tx_id) {
+                Some(tx) => match tx.commit() {
+                    Ok(()) => success(Value::Null),
+                    Err(error) => facade_error(&error),
+                },
+                None => java_error(
+                    "java.lang.IllegalStateException",
+                    "KV transaction is closed",
+                ),
+            }
+        }
+        "kv-tx-abort" => {
+            let Some(handle) = arg_value(arguments, 0) else {
+                return Some(protocol_error(
+                    "client/kv-tx-abort requires a transaction handle",
+                ));
+            };
+            let Some(tx_id) = handle_id(handle, "id") else {
+                return Some(protocol_error("client/kv-tx-abort has an invalid handle"));
+            };
+            match state.kv_transactions.get(&tx_id) {
+                Some(tx) => match tx.abort() {
+                    Ok(()) => success(Value::Null),
+                    Err(error) => facade_error(&error),
+                },
+                None => java_error(
+                    "java.lang.IllegalStateException",
+                    "KV transaction is closed",
                 ),
             }
         }

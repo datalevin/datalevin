@@ -39,13 +39,19 @@
         (recur buffer (conj messages message))))))
 
 (defonce ^:private client-state
-  (atom {:next 0 :conns {} :prepared {}}))
+  (atom {:next 0 :conns {} :kvs {} :prepared {}}))
 
 (defn- next-handle-id []
   (swap! client-state update :next inc))
 
 (defn- conn-by-handle [handle]
   (get-in @client-state [:conns (:id handle)]))
+
+(defn- kv-by-handle [handle]
+  (get-in @client-state [:kvs (:id handle)]))
+
+(defn- raw-handle [handle]
+  (or (conn-by-handle handle) (kv-by-handle handle)))
 
 (defn- prepared-by-handle [handle]
   (get-in @client-state [:prepared (:id handle)]))
@@ -66,6 +72,32 @@
     (d/close conn))
   (swap! client-state update :conns dissoc (:id handle))
   nil)
+
+(defn- client-open-kv!
+  [[address name username password opts]]
+  (let [uri (str "dtlv://" username ":" password "@" address "/" name)
+        kv  (d/open-kv uri opts)
+        id  (next-handle-id)]
+    (swap! client-state assoc-in [:kvs id] kv)
+    {:kind :kv :id id}))
+
+(defn- client-close-kv! [handle]
+  (when-let [kv (kv-by-handle handle)]
+    (d/close-kv kv))
+  (swap! client-state update :kvs dissoc (:id handle))
+  nil)
+
+(defn- client-kv-open-dbi [[handle dbi opts]]
+  (let [kv (kv-by-handle handle)]
+    (if (nil? opts)
+      (d/open-dbi kv dbi)
+      (d/open-dbi kv dbi opts))))
+
+(defn- client-kv-get [[handle dbi k k-type v-type ignore-key?]]
+  (d/get-value (kv-by-handle handle) dbi k k-type v-type ignore-key?))
+
+(defn- client-kv-transact [[handle dbi txs k-type v-type]]
+  (d/transact-kv (kv-by-handle handle) dbi txs k-type v-type))
 
 (defn- client-q [handle query inputs]
   (apply d/q (edn/read-string query) @(conn-by-handle handle) inputs))
@@ -188,6 +220,12 @@
       :client/execute-prepared
       (execute-prepared! (first arguments) (second arguments))
       :client/explain (apply client-explain arguments)
+      :client/raw-conn (raw-handle (first arguments))
+      :client/open-kv (client-open-kv! arguments)
+      :client/close-kv (client-close-kv! (first arguments))
+      :client/kv-open-dbi (client-kv-open-dbi arguments)
+      :client/kv-get (client-kv-get arguments)
+      :client/kv-transact (client-kv-transact arguments)
       (adapter/unsupported! :adapter operation
                             (clojure.core/str
                               "Operation is not exposed by the reference "

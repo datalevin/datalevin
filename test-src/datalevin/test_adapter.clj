@@ -32,6 +32,15 @@
         (when *on-unsupported* (*on-unsupported* data)))
       (throw error))))
 
+(defn reference-backend?
+  "True when calls run through the Clojure reference backend, including
+  the unbound default. Used by shims that must keep native Clojure
+  objects (transaction handles) rather than peer handles."
+  []
+  (let [backend *backend*]
+    (or (nil? backend)
+        (= :reference (:backend (backend-info backend))))))
+
 (defn empty-db
   ([] (call! :empty-db []))
   ([dir] (call! :empty-db [dir]))

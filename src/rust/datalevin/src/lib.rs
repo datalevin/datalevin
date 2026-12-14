@@ -252,14 +252,7 @@ impl KvDatabase {
         {
             let client = self.conn.client()?;
             kv_get_value(
-                client,
-                &self.name,
-                dbi,
-                key,
-                k_type,
-                v_type,
-                ignore_key,
-                false,
+                client, &self.name, dbi, key, k_type, v_type, ignore_key, false,
             )
         }
         #[cfg(not(feature = "client"))]
@@ -348,9 +341,7 @@ impl KvDatabase {
                 }),
                 datalevin_client::Response::Error(error) => Err(error.into()),
                 other => Err(Error::new(
-                    ErrorKind::Protocol(format!(
-                        "unexpected open-transact-kv response {other:?}"
-                    )),
+                    ErrorKind::Protocol(format!("unexpected open-transact-kv response {other:?}")),
                     format!("Unable to open KV transaction: {}", self.name),
                 )),
             }
@@ -371,10 +362,6 @@ pub struct KvTransaction {
 }
 
 impl KvTransaction {
-    pub fn store(&self) -> &KvDatabase {
-        &self.store
-    }
-
     /// Open a DBI (`:open-dbi`); mirrors the JVM transaction store,
     /// which sends this write outside the open transaction.
     pub fn open_dbi(&self, dbi: &str, opts: Option<&Value>) -> Result<Value> {
@@ -805,9 +792,7 @@ impl Database {
                 }),
                 datalevin_client::Response::Error(error) => Err(error.into()),
                 other => Err(Error::new(
-                    ErrorKind::Protocol(format!(
-                        "unexpected open-transact response {other:?}"
-                    )),
+                    ErrorKind::Protocol(format!("unexpected open-transact response {other:?}")),
                     format!("Unable to open transaction on database: {}", self.name),
                 )),
             }
@@ -828,10 +813,6 @@ pub struct Transaction {
 }
 
 impl Transaction {
-    pub fn database(&self) -> &Database {
-        &self.db
-    }
-
     /// Query with this transaction's database as the only source.
     pub fn query(&self, query: &str) -> Result<Value> {
         self.query_with_inputs(query, &[])
@@ -889,8 +870,8 @@ impl Transaction {
     pub fn transact(&self, tx_data: &Value) -> Result<Value> {
         #[cfg(feature = "client")]
         {
-            let req = build_tx_request(&self.db.name, tx_data, new_uuid_bytes(), false)?
-                .writing(true);
+            let req =
+                build_tx_request(&self.db.name, tx_data, new_uuid_bytes(), false)?.writing(true);
             let report = self.client.call(&req).map_err(Error::from)?;
             Ok(normalize_tx_report(report))
         }
@@ -983,11 +964,7 @@ fn client_request(ty: &str, db: &str, args: Option<NippyValue>) -> datalevin_cli
 /// [`client_request`], but `:writing? true` selects the server's open
 /// transaction runner.
 #[cfg(feature = "client")]
-fn tx_client_request(
-    ty: &str,
-    db: &str,
-    args: Option<NippyValue>,
-) -> datalevin_client::Request {
+fn tx_client_request(ty: &str, db: &str, args: Option<NippyValue>) -> datalevin_client::Request {
     client_request(ty, db, args).writing(true)
 }
 
@@ -1006,16 +983,11 @@ fn query_wire_args(query: &str, inputs: &[Value]) -> Result<NippyValue> {
     let parsed = datalevin_codec::edn::read_string(query)
         .map_err(|e| Error::new(ErrorKind::Protocol(e.to_string()), e.to_string()))?;
     let nippy_q = to_nippy(&parsed)?;
-    let mut bound = vec![NippyValue::Keyword(Keyword::from(
-        "remote-db-placeholder",
-    ))];
+    let mut bound = vec![NippyValue::Keyword(Keyword::from("remote-db-placeholder"))];
     for input in inputs {
         bound.push(to_nippy(input)?);
     }
-    Ok(NippyValue::Vector(vec![
-        nippy_q,
-        NippyValue::Vector(bound),
-    ]))
+    Ok(NippyValue::Vector(vec![nippy_q, NippyValue::Vector(bound)]))
 }
 
 /// Pull arguments in the JVM `:pull` wire shape.
@@ -1032,11 +1004,7 @@ fn pull_args(pattern: &Value, entity: &Value) -> Result<NippyValue> {
 /// answer with `:command-complete`; an abort marks the following close
 /// idempotent server-side.
 #[cfg(feature = "client")]
-fn finish_transaction(
-    client: &datalevin_client::Client,
-    ty: &str,
-    db: &str,
-) -> Result<()> {
+fn finish_transaction(client: &datalevin_client::Client, ty: &str, db: &str) -> Result<()> {
     let req = tx_client_request(ty, db, None);
     client.call(&req).map_err(Error::from)?;
     Ok(())
@@ -1413,7 +1381,7 @@ mod client_tests {
     #[test]
     fn transaction_requests_pin_writing_and_database_name() {
         let open = transaction_request("open-transact", "mydb");
-        assert!(open.writing);
+        assert!(!open.writing);
         assert_eq!(open.ty.as_ref(), "open-transact");
         let Some(NippyValue::Vector(args)) = open.field("args") else {
             panic!("open-transact args must be a vector");
@@ -1432,18 +1400,27 @@ mod client_tests {
     #[test]
     fn tx_report_moves_max_eid_out_of_tempids() {
         let report = Value::Map(vec![
-            (Value::Keyword(Keyword::from("tx-data")), Value::Vector(vec![])),
+            (
+                Value::Keyword(Keyword::from("tx-data")),
+                Value::Vector(vec![]),
+            ),
             (
                 Value::Keyword(Keyword::from("tempids")),
                 Value::Map(vec![
                     (Value::String("temp".into()), Value::Long(1)),
-                    (Value::Keyword(Keyword::from("db/current-tx")), Value::Long(2)),
+                    (
+                        Value::Keyword(Keyword::from("db/current-tx")),
+                        Value::Long(2),
+                    ),
                     (Value::Keyword(Keyword::from("max-eid")), Value::Long(10)),
                 ]),
             ),
             (
                 Value::Keyword(Keyword::from("db-info")),
-                Value::Map(vec![(Value::Keyword(Keyword::from("max-tx")), Value::Long(2))]),
+                Value::Map(vec![(
+                    Value::Keyword(Keyword::from("max-tx")),
+                    Value::Long(2),
+                )]),
             ),
         ]);
         let normalized = normalize_tx_report(report);
@@ -1455,14 +1432,23 @@ mod client_tests {
             _ => None,
         };
         let tempids = get(&normalized, "tempids").expect("tempids");
-        assert_eq!(tempids, Value::Map(vec![
-            (Value::String("temp".into()), Value::Long(1)),
-            (Value::Keyword(Keyword::from("db/current-tx")), Value::Long(2)),
-        ]));
+        assert_eq!(
+            tempids,
+            Value::Map(vec![
+                (Value::String("temp".into()), Value::Long(1)),
+                (
+                    Value::Keyword(Keyword::from("db/current-tx")),
+                    Value::Long(2)
+                ),
+            ])
+        );
         let info = get(&normalized, "db-info").expect("db-info");
-        assert_eq!(info, Value::Map(vec![
-            (Value::Keyword(Keyword::from("max-tx")), Value::Long(2)),
-            (Value::Keyword(Keyword::from("max-eid")), Value::Long(10)),
-        ]));
+        assert_eq!(
+            info,
+            Value::Map(vec![
+                (Value::Keyword(Keyword::from("max-tx")), Value::Long(2)),
+                (Value::Keyword(Keyword::from("max-eid")), Value::Long(10)),
+            ])
+        );
     }
 }

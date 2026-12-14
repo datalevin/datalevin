@@ -134,6 +134,39 @@
           (if (identical? (meta copy) copied) copy (with-meta copy copied)))
         copy))))
 
+(defn immutable-leaf?
+  "True for a value that owned-copy returns as itself and that cannot change:
+  nil, booleans, characters, built-in numbers, strings, keywords and symbols
+  without metadata, UUIDs, immutable time values, and custom values, which
+  are immutable by contract. Borrowing one from an owned row adds no
+  retained storage."
+  [x]
+  (or (nil? x)
+      (custom-value? x)
+      (boolean? x)
+      (char? x)
+      (string? x)
+      (instance? Long x)
+      (instance? Integer x)
+      (instance? Short x)
+      (instance? Byte x)
+      (instance? Double x)
+      (instance? Float x)
+      (instance? BigInteger x)
+      (instance? BigInt x)
+      (instance? BigDecimal x)
+      (instance? Ratio x)
+      (instance? UUID x)
+      (instance? Instant x)
+      (instance? Duration x)
+      (instance? Period x)
+      (instance? LocalDate x)
+      (instance? LocalTime x)
+      (instance? LocalDateTime x)
+      (instance? OffsetTime x)
+      (and (or (keyword? x) (symbol? x))
+           (nil? (meta x)))))
+
 (defn owned-copy
   "Detach mutable leaves and vector views, including in metadata. Share
   unchanged
