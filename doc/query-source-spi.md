@@ -1050,6 +1050,13 @@ and a final query adds their aggregates per group, with the original
 `:having`. Disjointness makes the sum exact: no `?t` contributes to two
 variants.
 
+A relation of variables, without aggregates, `:with` or a result window,
+that calls such rules is the set union of its variants, disjoint or not.
+When the query as placed runs out of memory, it reruns once per variant,
+since a body alone can plan better, for example as one relational query.
+Each variant charges its rows as results; a row two variants return is
+charged twice.
+
 The rewrite applies only when it gives the same answer: `?t` is in `:find`
 or `:with`, the rest of the query does not use `?t` or the aggregated
 variables, every K variable is the value of a cardinality-one attribute of
@@ -1520,11 +1527,13 @@ adapters retain the ordinary EAV path. A source opts in by implementing
 
 By default, core considers this path for a flat conjunction whose sources all
 belong to one physical session group, with no rules, scoped branches, or host
-functions. A query over a single entity, without aggregates, runs as fact
-access; when its projection drops the entity and fact access runs out of
-memory, it reruns here, so that the source's DISTINCT returns the repeated
-rows once. A `:having` predicate can run in core when all its arguments are
-constants or projected aggregates and its operator is a supported scalar call.
+functions. A native database passed in but never named by the query does
+not count as a source. A query over a single entity, without aggregates,
+runs as fact access; when its projection drops the entity and fact access
+runs out of memory, it reruns here, so that the source's DISTINCT returns
+the repeated rows once. A `:having` predicate can run in core when all its
+arguments are constants or projected aggregates and its operator is a
+supported scalar call.
 The opt-in scalar Boolean extension described below
 also admits completely represented filter branches. Inputs must consist entirely of captured scalar values in a
 single input tuple. A source may decline any shape by returning `nil`, before

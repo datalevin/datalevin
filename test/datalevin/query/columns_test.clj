@@ -3,15 +3,19 @@
    [clojure.test :refer [deftest is testing]]
    [datalevin.core :as d]
    [datalevin.interface :as i]
+   [datalevin.pipe :as pipe]
    [datalevin.query :as q]
    [datalevin.query.cache :as cache]
    [datalevin.query.execute.fused-aggregate :as fused]
    [datalevin.query.optimizer.parallel :as parallel]
+   [datalevin.query.plan :as plan]
+   [datalevin.query.plan.hash-join :as hash-join]
    [datalevin.query.predicate :as pred]
    [datalevin.storage.columns :as columns])
   (:import
-   [datalevin.cpp EavColumns]
+   [datalevin.cpp ColumnFilter ColumnInput EavColumns]
    [datalevin.storage Store]
+   [java.util ArrayList]
    [java.util.concurrent.atomic AtomicLong]))
 
 (def schema
@@ -239,6 +243,16 @@
         (is (= :reuse (:mode (run @conn wide))))
         (is (= :reuse (:mode (run @conn scalar))))
         (is (= (double n) (d/q scalar @conn)))
+        (let [^Store store (:store @conn)
+              filtered
+              '[:find ?g (sum ?x) (count ?e)
+                :where [?e :group ?g] [?e :v ?v] [?e :price ?p]
+                [(>= ?v 2)] [(< ?p 1.0)] [(* ?p ?v) ?x]]]
+          (is (= 2 (:filters (run @conn filtered))))
+          (is (= #{["a" (double n) n]} (set (d/q filtered @conn))))
+          (is (nil? (columns/with-input
+                      (.-column-pool store) store (.-lmdb store)
+                      [:v :group] (constantly :unexpected)))))
         (is (= #{["a" (double n) n]} (set (d/q wide @conn))))
         (is (= #{["a" (* 0.5 n) n]} (set (d/q narrow @conn))))))))
 
@@ -314,3 +328,145 @@
     (columns/close! pool)
     (columns/unreserve! pool 2097152)
     (is (nil? @pool))))
+
+(deftest sealed-column-input
+  (let [part   (EavColumns. (int-array [300 ColumnInput/LONG
+                                        ColumnInput/DOUBLE])
+                            (AtomicLong. 1048576))
+        record (.recorder part (int-array [1 2 3]) identity)
+        base   9007199254740992
+        tuple  (fn [i]
+                 (object-array [(inc i) (str (mod (+ 100 i) 300)) (+ base i)
+                                (case i 4096 ##NaN 4097 -0.0 0.0)]))]
+    (dotimes [i 4098] (record (tuple i)))
+    (is (thrown? IllegalStateException (.block part 0)))
+    (is (.seal part))
+    (is (thrown? IllegalStateException (record (tuple 4098))))
+    (is (= 2 (.blockCount part)))
+    (let [block (.block part 1)]
+      (is (= 2 (.-size block)))
+      (is (= 4097 (.longValue block ColumnInput/ENTITY 0)))
+      (is (= "296" (.value block 0 0)))
+      (is (thrown? IndexOutOfBoundsException (.longValue block 1 2))))
+    (doseq [[op expected] [["<" []] [">" []] ["<=" [4097 4098]]
+                           [">=" [4097 4098]]]]
+      (let [seen (atom [])
+            tests
+            (into-array ColumnFilter
+                        [(ColumnFilter. 0 ">" (+ base 4095))
+                         (ColumnFilter. 1 ">=" "296")
+                         (ColumnFilter. 2 op 0.0)])]
+        (.fold part (int-array [1 0 2 ColumnInput/ENTITY])
+               (int-array [0 1 2 3]) (object-array 4)
+               #(swap! seen conj (aget ^objects % 3)) (fn []) tests)
+        (is (= expected @seen))))))
+
+(deftest compiled-column-filters
+  (with-scans [conn {}]
+    (d/transact! conn [{:group "a" :v 4 :price 2.0}
+                       {:group "b" :v 3 :price 1.5}
+                       {:group "c" :v 2 :price 2.0}
+                       {:group "c" :v 5 :price 2.5}])
+    (let [query '[:find ?g (sum ?x) (count ?e)
+                  :where [?e :group ?g] [?e :price ?p] [?e :v ?v]
+                  [(>= ?g "b")] [(< ?p 2.5)] [(> ?v 1)]
+                  [(* ?p ?v) ?x]]
+          result #{["b" 4.5 1] ["c" 4.0 1]}]
+      (is (= result (set (d/q query @conn))))
+      (is (= :build (:mode (run @conn query))))
+      (is (= 3 (:filters (run @conn query))))
+      (is (= result (set (d/q query @conn))))
+      (is (= #{["a" 8.0 1] ["b" 4.5 1] ["c" 16.5 2]}
+             (set (d/q wide @conn))))
+      (binding [fused/*compile-rows?* false]
+        (is (nil? (:filters (run @conn query))))
+        (is (= result (set (d/q query @conn))))))))
+
+(def ^:private target-steps
+  [(plan/map->InitStep {:attr :v :vars '[?e ?v] :mcount 3
+                        :cols '[?e #{:v ?v}]})
+   (plan/map->MergeScanStep
+     {:index 0 :attrs-v [[:group {:skip? false}]] :vars '[?g]
+      :cols '[?e #{:v ?v} #{:group ?g}]})])
+
+(deftest column-hash-input
+  (with-scans [conn {}]
+    (d/transact! conn [{:db/id 1 :group "a" :v 3 :price 1.5}
+                       {:db/id 2 :group "b" :v 2 :price 2.0}
+                       {:db/id 3 :group "c" :v 3 :price 3.0}])
+    (let [db     @conn
+          pool   (.-column-pool ^Store (:store db))
+          cols   '[?label ?v]
+          rows   (plan/execute-steps nil db target-steps)
+          target #(plan/column-hash-target db cols %)]
+      (is (nil? (target target-steps)))
+      (dotimes [_ 2] (run db wide))
+      (doseq [input [[[:x 3] [:y 3]]
+                     [[:x 3] [:y 3] [:z 2]]
+                     [[:z 2] [:a 0] [:x 3] [:y 3]]]]
+        (let [tuples   (mapv object-array input)
+              expected (mapv vec (plan/hash-join-execute-into
+                                   cols rows tuples (ArrayList.)))
+              out      (ArrayList.)
+              pipeline (ArrayList.)]
+          (is (true? (hash-join/column-join-into (target target-steps)
+                                                 tuples out)))
+          (is (= expected (mapv vec out)))
+          (is (= expected (mapv vec (plan/hash-join-execute
+                                      db cols target-steps tuples))))
+          (plan/normal-hash-join-execute-pipe
+            db cols target-steps (pipe/list-tuple-pipe tuples) pipeline)
+          (is (= expected (mapv vec pipeline)))))
+      (is (nil? (target (assoc-in target-steps [0 :range] [:bounded]))))
+      (is (nil? (target (assoc-in target-steps [1 :attrs-v 0 1 :pred] odd?))))
+      (is (nil? (plan/column-hash-target db '[?v ?g] target-steps)))
+      (let [out (ArrayList.)
+            bad (mapv object-array [[:x 3] [:y 3.5]])]
+        (is (not (hash-join/column-join-into (target target-steps) bad out)))
+        (is (.isEmpty out)))
+      (is (thrown? UnsupportedOperationException
+                   (hash-join/column-join-into
+                     (target target-steps) [(object-array [:x 3])] [])))
+      (is (zero? (:users @pool)))
+      (d/transact! conn [[:db/add 1 :v 4]])
+      (let [input [(object-array [:x 3])]]
+        (is (not (hash-join/column-join-into
+                   (target target-steps) input (ArrayList.))))
+        (is (= [[:x 3 3 "c"]]
+               (mapv vec (plan/hash-join-execute
+                           @conn cols target-steps input))))))))
+
+(deftest column-hash-coverage
+  (with-scans [conn {}]
+    (d/transact! conn [{:db/id 1 :group "z" :v 3 :price 1.5}
+                       {:db/id 4 :group "a" :v 2 :price 2.0}
+                       {:db/id 5 :v 1}])
+    (let [db      @conn
+          input   (mapv object-array [[4] [1] [5]])
+          steps   [(first target-steps)]
+          attempt (fn [steps tuples]
+                    (let [sink   (ArrayList.)
+                          target (plan/column-hash-target db '[?e] steps)]
+                      (when (hash-join/column-join-into target tuples sink)
+                        (mapv vec sink))))
+          by-id   '[:find ?g (sum ?e) :with ?v
+                    :where [?e :group ?g] [?e :v ?v]]]
+      (dotimes [_ 2] (run db wide))
+      (testing "implicit entity offsets cannot cross gaps"
+        (is (nil? (attempt target-steps input))))
+      (dotimes [_ 2] (run db by-id))
+      (testing "explicit entity IDs cover exactly the conjunction"
+        (is (= [[4 2 "a"] [1 3 "z"]] (attempt target-steps input))))
+      (testing "the extra group attribute excludes a required entity"
+        (is (nil? (attempt steps input)))
+        (is (= [[4 2] [1 3] [5 1]]
+               (mapv vec (plan/hash-join-execute db '[?e] steps input)))))
+      (let [priority [(plan/map->InitStep
+                        {:attr :group :mcount 2 :vars '[?e ?g]
+                         :cols '[?e #{:group ?g}]})]]
+        (testing "a single AVE scan is safe only as a unique build"
+          (is (= [[4 "a"] [1 "z"]] (attempt priority input)))
+          (is (nil? (attempt priority [(object-array [1])])))))
+      (d/with-transaction [tx conn]
+        (is (nil? (plan/column-hash-target @tx '[?e] target-steps)))
+        (d/abort-transact tx)))))

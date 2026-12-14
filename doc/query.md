@@ -669,14 +669,15 @@ without building those pairs. A person missing either attribute contributes
 no row. Using the same attribute twice with independent variables counts
 ordered pairs, including a value paired with itself.
 
-The planner requires two indexed, many-valued patterns on one local
-entity variable and a single `count`. The group, counted variable and
-`:with` must together retain the entity and both values. For a global
-count, `:find (count ?p) . :with ?interest ?language` also qualifies.
+The planner accepts two or more indexed, many-valued patterns on one
+local entity variable. Each must bind a separate value variable. The
+group, aggregate inputs and `:with` must together retain the entity
+and every value variable. For a global count,
+`:find (count ?p) . :with ?interest ?language` also qualifies.
 Dropping `?p` from the aggregate input would merge identical pairs across
 people. Such queries use ordinary execution.
 
-An indexed third attribute can restrict the people by equality, such as
+Another indexed attribute can restrict the people by equality, such as
 `[?p :person/browserUsed "Safari"]`, or by a range of longs or instants.
 For example, add these clauses to count pairs for people born in 1980
 or 1981.
@@ -693,20 +694,20 @@ person qualifies once even if several values match. Including the filter
 variable in `:with` makes those values part of the count and uses ordinary
 execution.
 
-Datalevin reads the matching entity IDs first. It can look up both counts in one
-EAV walk per person or scan the two AVE indexes and count only selected
+Datalevin reads the matching entity IDs first. It can look up all counts in
+one EAV walk per person or scan each AVE index and count only selected
 people. It estimates the cost of lookups from the number of people and
 the width of up to eight sample entities, including unrelated attributes.
 
 An executed `explain` reports `:factored-count` under `:fused-aggregation`,
-with the two index sizes, matching entities and logical input tuple count.
+with the branch sizes, matching entities and logical input tuple count.
 For filtered counts, `:filter-size` counts matching index entries,
 `:selected` counts distinct qualifying entities and `:access` reports
 `:probe` or `:scan`. A range filter also reports its bounds in `:filter-range`.
 
 ### Summing pairs of many-valued attributes
 
-The same optimization applies to a single `sum` when the aggregate input
+The same optimization applies to `sum` when the aggregate input
 retains the entity and both values. For example, this query sums each
 order's adjustments once per tag, within a date range.
 
@@ -736,6 +737,40 @@ An executed `explain` reports `:operator :factored-sum` and the
 `:sum-attribute` under `:fused-aggregation`. If the overflow check
 requires ordinary execution, `:fused-aggregation-fallback` reports
 `:sum-overflow-risk`.
+
+### Combining aggregates over independent branches
+
+One query can compute several aggregates over the same combinations.
+For example, an order with two adjustments, three tags and four regions
+contributes 24 tuples to this query.
+
+```clojure
+[:find ?e (count ?tag) (sum ?amount) (avg ?amount)
+       (min ?amount) (max ?amount) (count-distinct ?region)
+ :where [?e :order/adjustment ?amount]
+        [?e :order/tag ?tag]
+        [?e :order/region ?region]]
+```
+
+For adjustments of −2 and 5, the result is `[?e 24 36 1.5 -2 5 4]`
+with the order ID in the first position. Each adjustment contributes
+12 times. A missing branch excludes the order. Reusing an attribute
+with a fresh variable contributes another factor but requires only one
+index scan for that attribute.
+
+The planner supports unary `count`, `sum`, `avg`, `min` and `max`, grouped
+by entity or across all matching entities. The last four require long
+values, reference IDs or the entity ID. A global average divides the
+weighted sum by the total number of combinations. It follows the same
+overflow rules as `sum`. A grouped `count-distinct` reads the branch count
+directly. A global `count-distinct` qualifies only for the entity ID,
+since the same branch value can occur on different entities.
+
+For multiple aggregates, an executed `explain` reports
+`:operator :factored-aggregate` and `:aggregates` under
+`:fused-aggregation`. Single aggregates use the corresponding operator,
+such as `:factored-avg`. See the
+[measurements](measurements/factored-count/branches.md) for examples.
 
 ### Terminal keyed grouped reduction
 
@@ -887,6 +922,19 @@ reusing columns in a compiled JVM scan when the query retains entity
 identity, the index range is broad and the projection covers most of
 the rows. Selective queries keep the index plan.
 
+A compiled aggregate scan can check leading range comparisons on two
+or more columns before assembling rows. Each partition compares strings
+once per dictionary entry and keeps matching row positions in block
+order. The original row program runs on the survivors. A build still
+records every complete entity, so later queries can change the bounds.
+
+An ordinary hash join can borrow a complete, unfiltered scalar input
+from the same columns. It reads a single long, reference or entity key
+directly on either the build or probe side and fetches payload values
+only for matches. Entity IDs must be stored or consecutive within each
+partition. A partial input, unsupported key or incompatible scan order
+keeps the ordinary row path. The join never builds a projection itself.
+
 Joins can read scalar attributes from existing columns in sorted batches.
 Each batch requires consecutive entity IDs and all requested attributes
 throughout its range. Otherwise the batch reads from EAV.
@@ -927,7 +975,8 @@ In `(d/explain {:run? true} query db)`, look under
 `[:fused-aggregation :columnar]` for `:mode` (`:observe`, `:build`, `:reuse`
 or `:bypass`). For a built or reused group, `:rows` counts stored entities,
 `:total` counts complete entities before filtering, and `:bytes` reports
-the group's charge against the budget.
+the group's charge against the budget. On reuse, `:filters` counts the
+comparisons applied to column blocks before row assembly.
 
 ### Numeric aggregate contract
 

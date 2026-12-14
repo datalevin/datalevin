@@ -2,7 +2,8 @@
 //! KV range, paging and list operations against a live JVM server; see
 //! `remote.rs` for how to run them.
 
-use datalevin::{Connection, ErrorKind, KvDatabase, KvRange, Value};
+use datalevin::{ClientConfig, Connection, ErrorKind, KvDatabase, KvRange, Value, WireOpts};
+use datalevin_codec::nippy::Value as Nippy;
 use std::time::Duration;
 
 fn open(prefix: &str) -> KvDatabase {
@@ -212,4 +213,125 @@ fn a_kv_transaction_refuses_to_open_a_dbi_and_stays_usable() {
         .expect("keys");
     assert_eq!(all, [0, 5, 6].map(Value::Long));
     assert_eq!(store.list_dbis().expect("list dbis"), ["n"]);
+}
+
+/// Write `[key value]` pairs with the key types the JVM would send,
+/// which the facade's `Value` cannot express.
+fn put_wire_keys(store: &KvDatabase, keys: &[Nippy]) {
+    let kw = |name: &str| Nippy::Keyword(datalevin::Keyword::from(name));
+    let client = datalevin_client::Client::connect(datalevin::ClientConfig {
+        addr: std::env::var("DATALEVIN_TEST_SERVER").expect("address"),
+        username: Some("datalevin".into()),
+        password: Some("datalevin".into()),
+        ..datalevin::ClientConfig::default()
+    })
+    .expect("client");
+    let txs = keys
+        .iter()
+        .enumerate()
+        .map(|(i, key)| Nippy::Vector(vec![kw("put"), key.clone(), Nippy::Long(i as i64)]))
+        .collect();
+    let request = datalevin_client::Request::new("transact-kv")
+        .with("mode", kw("request"))
+        .with(
+            "args",
+            Nippy::Vector(vec![
+                Nippy::Text(store.name().to_string()),
+                Nippy::Text("d".into()),
+                Nippy::Vector(txs),
+                kw("data"),
+                kw("data"),
+            ]),
+        );
+    client.call(&request).expect("write keys");
+}
+
+#[test]
+#[ignore = "live JVM server required: DATALEVIN_TEST_SERVER"]
+fn pages_resume_at_the_stored_type_of_a_key() {
+    use Nippy::{Integer, Long, Short};
+    let data = edn(":data");
+    for keys in [
+        vec![
+            Integer(1),
+            Integer(2),
+            Integer(3),
+            Integer(4),
+            Long(5),
+            Long(6),
+            Long(7),
+        ],
+        // Different keys that decode to the same `Value`.
+        vec![Integer(1), Long(1), Short(1), Integer(2), Long(2), Short(2)],
+        // Keys that contain the integers, instead of being one.
+        (0..6)
+            .map(|i| Nippy::Vector(vec![Integer(i), Long(i.into())]))
+            .collect(),
+    ] {
+        let store = open("range-types");
+        store.open_dbi("d", None).expect("open dbi");
+        put_wire_keys(&store, &keys);
+        for range in [KvRange::all(), KvRange::all().backward()] {
+            let whole = store.range("d", &range, &data, &data).expect("range");
+            assert_eq!(whole.len(), keys.len());
+            for size in [1, 2, 3, 100] {
+                // Bounded, because a wrong resume key can loop forever.
+                let paged = store
+                    .range_iter("d", range.clone(), &data, &data)
+                    .expect("iterator")
+                    .batch_size(size)
+                    .take(50)
+                    .collect::<datalevin::Result<Vec<_>>>()
+                    .expect("pages");
+                assert_eq!(paged, whole, "{keys:?} by {size}");
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "live JVM server required: DATALEVIN_TEST_SERVER"]
+fn pages_of_a_long_list_stay_within_the_message_limit() {
+    let store = open("range-long-list");
+    let string = edn(":string");
+    store.open_list_dbi("l").expect("open list dbi");
+    for (key, count) in [("a", 3), ("b", 2000), ("c", 8), ("d", 9), ("e", 1)] {
+        let values: Vec<Value> = (0..count).map(Value::Long).collect();
+        store
+            .put_list_items("l", &key.into(), &values, &string, &long())
+            .expect("put list");
+    }
+    let small = Connection::connect_with_config(ClientConfig {
+        addr: std::env::var("DATALEVIN_TEST_SERVER").expect("address"),
+        username: Some("datalevin".into()),
+        password: Some("datalevin".into()),
+        wire: WireOpts {
+            max_message_size: 4096,
+            ..WireOpts::default()
+        },
+        ..ClientConfig::default()
+    })
+    .expect("connect");
+    let small = small
+        .kv_database(store.name(), None)
+        .expect("open kv with a small limit");
+    let range = KvRange::all();
+    assert!(small.range("l", &range, &string, &long()).is_err());
+    for range in [range.clone(), range.backward()] {
+        for v_type in [long(), edn(":ignore")] {
+            let whole = store.range("l", &range, &string, &v_type).expect("range");
+            assert_eq!(whole.len(), 2021);
+            // Page ends fall inside, at the end of, and between lists.
+            for size in [1, 3, 8, 9] {
+                let paged = small
+                    .range_iter("l", range.clone(), &string, &v_type)
+                    .expect("iterator")
+                    .batch_size(size)
+                    .take(3000)
+                    .collect::<datalevin::Result<Vec<_>>>()
+                    .expect("pages");
+                assert!(paged == whole, "{range:?} {v_type:?} by {size}");
+            }
+        }
+    }
 }

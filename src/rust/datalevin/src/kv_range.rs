@@ -55,40 +55,37 @@ impl KvRange {
 
     /// The JVM's range vector. A backward one names its high key first.
     pub fn form(&self) -> Value {
-        use Bound::{Excluded, Included, Unbounded};
-        let (start, stop) = if self.backward {
-            (&self.high, &self.low)
-        } else {
-            (&self.low, &self.high)
-        };
-        let (name, keys) = match (&self.low, &self.high) {
-            (Unbounded, Unbounded) => ("all", vec![]),
-            (Included(k), Unbounded) => ("at-least", vec![k]),
-            (Excluded(k), Unbounded) => ("greater-than", vec![k]),
-            (Unbounded, Included(k)) => ("at-most", vec![k]),
-            (Unbounded, Excluded(k)) => ("less-than", vec![k]),
-            _ => match (start, stop) {
-                (Included(a), Included(b)) => ("closed", vec![a, b]),
-                (Included(a), Excluded(b)) => ("closed-open", vec![a, b]),
-                (Excluded(a), Included(b)) => ("open-closed", vec![a, b]),
-                (Excluded(a), Excluded(b)) => ("open", vec![a, b]),
-                _ => unreachable!("one-sided ranges are matched above"),
-            },
-        };
-        let name = format!("{name}{}", if self.backward { "-back" } else { "" });
+        let (name, keys) = range_parts(&self.low, &self.high, self.backward);
         let mut form = vec![Value::Keyword(Keyword::from(name.as_str()))];
         form.extend(keys.into_iter().cloned());
         Value::Vector(form)
     }
+}
 
-    /// Continue a read from `key`, which has been seen.
-    fn resume_at(&mut self, key: Value) {
-        if self.backward {
-            self.high = Bound::Included(key);
-        } else {
-            self.low = Bound::Included(key);
-        }
-    }
+/// The type name and keys of the JVM's range vector.
+fn range_parts<'a, K>(
+    low: &'a Bound<K>,
+    high: &'a Bound<K>,
+    backward: bool,
+) -> (String, Vec<&'a K>) {
+    use Bound::{Excluded, Included, Unbounded};
+    let (start, stop) = if backward { (high, low) } else { (low, high) };
+    let (name, keys) = match (low, high) {
+        (Unbounded, Unbounded) => ("all", vec![]),
+        (Included(k), Unbounded) => ("at-least", vec![k]),
+        (Excluded(k), Unbounded) => ("greater-than", vec![k]),
+        (Unbounded, Included(k)) => ("at-most", vec![k]),
+        (Unbounded, Excluded(k)) => ("less-than", vec![k]),
+        _ => match (start, stop) {
+            (Included(a), Included(b)) => ("closed", vec![a, b]),
+            (Included(a), Excluded(b)) => ("closed-open", vec![a, b]),
+            (Excluded(a), Included(b)) => ("open-closed", vec![a, b]),
+            (Excluded(a), Excluded(b)) => ("open", vec![a, b]),
+            _ => unreachable!("one-sided ranges are matched above"),
+        },
+    };
+    let suffix = if backward { "-back" } else { "" };
+    (format!("{name}{suffix}"), keys)
 }
 
 impl TryFrom<&Value> for KvRange {
@@ -159,6 +156,16 @@ impl Reader<'_> {
         self.client.call(&req).map_err(Error::from)
     }
 
+    /// `call`, with a result and arguments in their exact wire types.
+    fn call_wire(&self, op: &str, args: Vec<NippyValue>) -> Result<NippyValue> {
+        let req = client_request(op, self.db, Some(NippyValue::Vector(args))).writing(self.writing);
+        match self.client.request(&req)? {
+            datalevin_client::Response::Complete(value) => Ok(value),
+            datalevin_client::Response::Error(error) => Err(error.into()),
+            other => Err(unexpected(op, &other)),
+        }
+    }
+
     fn first_n(
         &self,
         dbi: &str,
@@ -224,18 +231,36 @@ impl Reader<'_> {
 /// Each page is its own read, so writes made during the iteration can
 /// show up in later pages. Use a transaction's `range_iter`, or `range`,
 /// when the whole range must come from one snapshot.
+///
+/// Pages stay in wire form until each pair is returned. A `Value` does
+/// not say which integer type a JVM key has, and `:data` keys of
+/// different types sort apart, so a page that started at a key converted
+/// to a `Value` and back would start in the wrong place.
 pub struct RangeIter<'a> {
     reader: Reader<'a>,
     dbi: String,
-    range: KvRange,
-    k_type: Value,
-    v_type: Value,
+    low: Bound<NippyValue>,
+    high: Bound<NippyValue>,
+    backward: bool,
+    k_type: NippyValue,
+    v_type: NippyValue,
     batch_size: usize,
-    page: std::vec::IntoIter<(Value, Value)>,
-    /// The last pair read, and how many pairs with its key came before
-    /// it, itself included. A list DBI repeats a key for each value.
-    last: Option<((Value, Value), usize)>,
-    done: bool,
+    page: std::vec::IntoIter<WirePair>,
+    next: NextPage,
+}
+
+type WirePair = (NippyValue, NippyValue);
+
+/// What to read when the current page runs out.
+enum NextPage {
+    /// Keys between `low` and `high`, which exclude the keys read.
+    Keys,
+    /// The rest of a list: this key's values after this one.
+    Values(WirePair),
+    /// The rest of a list whose values are ignored: this many more
+    /// pairs, all the same.
+    Repeats(WirePair, u64),
+    Done,
 }
 
 impl RangeIter<'_> {
@@ -246,41 +271,143 @@ impl RangeIter<'_> {
     }
 
     fn fetch(&mut self) -> Result<()> {
-        // A later page starts at the last key read, so it repeats that
-        // key's pairs. Ask for that many more, then drop them.
-        let seen = self.last.as_ref().map_or(0, |(_, seen)| *seen);
-        let n = seen.saturating_add(self.batch_size);
-        let mut page =
-            self.reader
-                .first_n(&self.dbi, n, &self.range, &self.k_type, &self.v_type)?;
-        self.done = page.len() < n;
-        let read = match &self.last {
-            None => 0,
-            Some((last, seen)) => already_read(&page, last, *seen),
+        // An error leaves nothing to resume.
+        let page = match std::mem::replace(&mut self.next, NextPage::Done) {
+            NextPage::Done => return Ok(()),
+            NextPage::Keys => self.key_page()?,
+            NextPage::Values(last) => self.value_page(last)?,
+            NextPage::Repeats(pair, left) => self.repeat_page(pair, left),
         };
-        if let Some(pair) = page.last() {
-            let same_key = page.iter().rev().take_while(|p| p.0 == pair.0).count();
-            self.last = Some((pair.clone(), same_key));
-            self.range.resume_at(pair.0.clone());
-        }
-        self.page = page.split_off(read).into_iter();
+        self.page = page.into_iter();
         Ok(())
+    }
+
+    /// Read one pair more than a page holds. It shows whether the last
+    /// key of the page has more values, which only a list DBI can have.
+    fn key_page(&mut self) -> Result<Vec<WirePair>> {
+        let range = wire_range(&self.low, &self.high, self.backward);
+        let mut page = wire_pairs(self.reader.call_wire(
+            "get-first-n",
+            vec![
+                NippyValue::Text(self.dbi.clone()),
+                self.page_limit(),
+                range,
+                self.k_type.clone(),
+                self.v_type.clone(),
+                NippyValue::Bool(false),
+            ],
+        )?)?;
+        if let (Some((key, _)), Bound::Excluded(bound)) = (page.first(), self.start()) {
+            check_progress(key, bound)?;
+        }
+        let Some((extra, _)) = page.get(self.batch_size) else {
+            return Ok(page);
+        };
+        let last = page[self.batch_size - 1].clone();
+        self.next = if *extra != last.0 {
+            self.skip_key(last.0);
+            NextPage::Keys
+        } else if self.v_type == NippyValue::Keyword(Keyword::from("ignore")) {
+            let read = page[..self.batch_size]
+                .iter()
+                .rev()
+                .take_while(|pair| pair.0 == last.0)
+                .count() as u64;
+            let count = self.reader.call_wire(
+                "list-count",
+                vec![
+                    NippyValue::Text(self.dbi.clone()),
+                    last.0.clone(),
+                    self.k_type.clone(),
+                ],
+            )?;
+            let count = count_result("list-count", Value::try_from(count)?)?;
+            NextPage::Repeats(last, count.saturating_sub(read))
+        } else {
+            NextPage::Values(last)
+        };
+        page.truncate(self.batch_size);
+        Ok(page)
+    }
+
+    fn value_page(&mut self, (key, value): WirePair) -> Result<Vec<WirePair>> {
+        let only_key = Bound::Included(key.clone());
+        let after = Bound::Excluded(value);
+        let mut page = wire_pairs(self.reader.call_wire(
+            "list-range-first-n",
+            vec![
+                NippyValue::Text(self.dbi.clone()),
+                self.page_limit(),
+                wire_range(&only_key, &only_key, false),
+                self.k_type.clone(),
+                // A key's values ascend in a backward range too.
+                wire_range(&after, &Bound::Unbounded, false),
+                self.v_type.clone(),
+            ],
+        )?)?;
+        if let (Some((_, first)), Bound::Excluded(last)) = (page.first(), &after) {
+            check_progress(first, last)?;
+        }
+        self.next = if page.len() > self.batch_size {
+            page.truncate(self.batch_size);
+            NextPage::Values(page[self.batch_size - 1].clone())
+        } else {
+            self.skip_key(key);
+            NextPage::Keys
+        };
+        Ok(page)
+    }
+
+    fn repeat_page(&mut self, pair: WirePair, left: u64) -> Vec<WirePair> {
+        let size = usize::try_from(left).map_or(self.batch_size, |left| left.min(self.batch_size));
+        let page = vec![pair.clone(); size];
+        let left = left - size as u64;
+        self.next = if left > 0 {
+            NextPage::Repeats(pair, left)
+        } else {
+            self.skip_key(pair.0);
+            NextPage::Keys
+        };
+        page
+    }
+
+    fn page_limit(&self) -> NippyValue {
+        NippyValue::Long(i64::try_from(self.batch_size).map_or(i64::MAX, |n| n.saturating_add(1)))
+    }
+
+    /// The bound the next page of keys starts from.
+    fn start(&self) -> &Bound<NippyValue> {
+        if self.backward { &self.high } else { &self.low }
+    }
+
+    fn skip_key(&mut self, key: NippyValue) {
+        let start = if self.backward {
+            &mut self.high
+        } else {
+            &mut self.low
+        };
+        *start = Bound::Excluded(key);
     }
 }
 
-/// How many leading pairs of a page were in the page before, which
-/// ended at `last`, the `seen`th pair of its key. The pairs move when
-/// another writer changes the key's list between pages, so look for
-/// `last` itself when it is not where it was.
-fn already_read(page: &[(Value, Value)], last: &(Value, Value), seen: usize) -> usize {
-    if page.get(seen - 1) == Some(last) {
-        return seen;
+/// A page starts after `last`. Reading it again means the server stored
+/// it in a form that this one does not encode to, and paging on could
+/// skip pairs or never end.
+fn check_progress(first: &NippyValue, last: &NippyValue) -> Result<()> {
+    if first != last {
+        return Ok(());
     }
-    let same_key = page.iter().take_while(|pair| pair.0 == last.0).count();
-    match page[..same_key].iter().position(|pair| pair == last) {
-        Some(at) => at + 1,
-        None => same_key.min(seen - 1),
-    }
+    Err(Error::new(
+        ErrorKind::Protocol(format!("range did not move past {last:?}")),
+        "Unable to page over this range; read it with range instead",
+    ))
+}
+
+fn wire_range(low: &Bound<NippyValue>, high: &Bound<NippyValue>, backward: bool) -> NippyValue {
+    let (name, keys) = range_parts(low, high, backward);
+    let mut range = vec![NippyValue::Keyword(Keyword::from(name.as_str()))];
+    range.extend(keys.into_iter().cloned());
+    NippyValue::Vector(range)
 }
 
 impl Iterator for RangeIter<'_> {
@@ -288,25 +415,33 @@ impl Iterator for RangeIter<'_> {
 
     fn next(&mut self) -> Option<Self::Item> {
         loop {
-            if let Some(pair) = self.page.next() {
-                return Some(Ok(pair));
+            if let Some((key, value)) = self.page.next() {
+                let decode = |value| Value::try_from(value).map_err(Error::from);
+                return Some(decode(key).and_then(|key| Ok((key, decode(value)?))));
             }
-            if self.done {
+            if matches!(self.next, NextPage::Done) {
                 return None;
             }
             if let Err(error) = self.fetch() {
-                self.done = true;
                 return Some(Err(error));
             }
         }
     }
 }
 
+fn wire_bound(bound: Bound<Value>) -> Result<Bound<NippyValue>> {
+    Ok(match bound {
+        Bound::Included(key) => Bound::Included(to_nippy(&key)?),
+        Bound::Excluded(key) => Bound::Excluded(to_nippy(&key)?),
+        Bound::Unbounded => Bound::Unbounded,
+    })
+}
+
 fn count_arg(n: usize) -> Value {
     Value::Long(i64::try_from(n).unwrap_or(i64::MAX))
 }
 
-fn unexpected(op: &str, value: &Value) -> Error {
+fn unexpected(op: &str, value: &impl std::fmt::Debug) -> Error {
     Error::new(
         ErrorKind::Protocol(format!("unexpected {op} result {value:?}")),
         format!("Unexpected {op} result"),
@@ -334,11 +469,32 @@ fn pair(value: Value) -> Result<(Value, Value)> {
     }
 }
 
+fn wire_items(value: NippyValue) -> Result<Vec<NippyValue>> {
+    use NippyValue::{List, MapEntry, Null, Seq, SpillableVector, Vector};
+    match value {
+        Null => Ok(Vec::new()),
+        Vector(items) | SpillableVector(items) | List(items) | Seq(items) => Ok(items),
+        MapEntry(pair) => Ok(vec![pair.0, pair.1]),
+        other => Err(unexpected("range", &other)),
+    }
+}
+
+fn wire_pairs(value: NippyValue) -> Result<Vec<WirePair>> {
+    wire_items(value)?
+        .into_iter()
+        .map(|item| {
+            <[NippyValue; 2]>::try_from(wire_items(item)?)
+                .map(|[key, value]| (key, value))
+                .map_err(|items| unexpected("range", &items))
+        })
+        .collect()
+}
+
 fn pairs(value: Value) -> Result<Vec<(Value, Value)>> {
     items(value)?.into_iter().map(pair).collect()
 }
 
-fn count(op: &str, value: Value) -> Result<u64> {
+fn count_result(op: &str, value: Value) -> Result<u64> {
     match value {
         Value::Long(n) if n >= 0 => Ok(n as u64),
         Value::Nil => Ok(0),
@@ -414,13 +570,14 @@ macro_rules! range_reads {
                 Ok(RangeIter {
                     reader: self.reader()?,
                     dbi: dbi.to_string(),
-                    range,
-                    k_type: k_type.clone(),
-                    v_type: v_type.clone(),
+                    low: wire_bound(range.low)?,
+                    high: wire_bound(range.high)?,
+                    backward: range.backward,
+                    k_type: to_nippy(k_type)?,
+                    v_type: to_nippy(v_type)?,
                     batch_size: 100,
                     page: Vec::new().into_iter(),
-                    last: None,
-                    done: false,
+                    next: NextPage::Keys,
                 })
             }
 
@@ -458,20 +615,20 @@ macro_rules! range_reads {
                 k_type: &Value,
             ) -> Result<u64> {
                 let op = "key-range-count";
-                count(op, self.reader()?.call(op, dbi, &[&range.form(), k_type])?)
+                count_result(op, self.reader()?.call(op, dbi, &[&range.form(), k_type])?)
             }
 
             /// Number of pairs in a key range.
             pub fn range_count(&self, dbi: &str, range: &KvRange, k_type: &Value) -> Result<u64> {
                 let op = "range-count";
-                count(op, self.reader()?.call(op, dbi, &[&range.form(), k_type])?)
+                count_result(op, self.reader()?.call(op, dbi, &[&range.form(), k_type])?)
             }
 
             /// Position of a key in key order, from 0.
             pub fn rank(&self, dbi: &str, key: &Value, k_type: &Value) -> Result<Option<u64>> {
                 match self.reader()?.call("get-rank", dbi, &[key, k_type])? {
                     Value::Nil => Ok(None),
-                    rank => count("get-rank", rank).map(Some),
+                    rank => count_result("get-rank", rank).map(Some),
                 }
             }
 
@@ -537,7 +694,7 @@ macro_rules! range_reads {
             /// Number of values of one key in a list DBI.
             pub fn list_count(&self, dbi: &str, key: &Value, k_type: &Value) -> Result<u64> {
                 let op = "list-count";
-                count(op, self.reader()?.call(op, dbi, &[key, k_type])?)
+                count_result(op, self.reader()?.call(op, dbi, &[key, k_type])?)
             }
 
             /// Whether a key of a list DBI has a value.
@@ -586,7 +743,7 @@ macro_rules! range_reads {
 
             /// Number of pairs in a DBI.
             pub fn entries(&self, dbi: &str) -> Result<u64> {
-                count("entries", self.reader()?.call("entries", dbi, &[])?)
+                count_result("entries", self.reader()?.call("entries", dbi, &[])?)
             }
         }
     };
@@ -650,21 +807,5 @@ mod tests {
         assert_eq!(range.low, Bound::Excluded(Value::Long(2)));
         assert_eq!(range.high, Bound::Included(Value::Long(5)));
         assert!(KvRange::try_from(&Value::Vector(vec![])).is_err());
-    }
-
-    #[test]
-    fn a_page_drops_what_the_one_before_returned() {
-        let page = |values: &[i64]| -> Vec<(Value, Value)> {
-            values
-                .iter()
-                .map(|v| (Value::Long(1), Value::Long(*v)))
-                .collect()
-        };
-        let last = (Value::Long(1), Value::Long(3));
-        assert_eq!(already_read(&page(&[1, 2, 3, 4]), &last, 3), 3);
-        // Another writer added 0, removed 1, or removed 3 itself.
-        assert_eq!(already_read(&page(&[0, 1, 2, 3, 4]), &last, 3), 4);
-        assert_eq!(already_read(&page(&[2, 3, 4]), &last, 3), 2);
-        assert_eq!(already_read(&page(&[1, 2, 4]), &last, 3), 2);
     }
 }

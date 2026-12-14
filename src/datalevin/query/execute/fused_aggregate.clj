@@ -29,7 +29,7 @@
    [datalevin.storage.scan :as scan]
    [datalevin.util :as u])
   (:import
-   [datalevin.cpp EavProjection$DoubleCell]
+   [datalevin.cpp ColumnFilter EavProjection$DoubleCell]
    [datalevin.db DB]
    [datalevin.storage Store]
    [datalevin.parser Aggregate BindScalar Constant DefaultSrc FindRel FindScalar
@@ -208,6 +208,37 @@
               direct (when *direct-updates?* (assoc plan :double-inputs inputs))
               prog   (@row-compiler program-columns program-types forms direct)]
           [prog (when (instance? ToIntBiFunction prog) inputs)])))))
+
+(defn- column-comparison
+  [{:keys [program-columns program-types entity-value? scan-columns]} clause]
+  (let [op                   (get-in clause [:fn :symbol])
+        [v literal :as args] (expression-arguments clause)
+        index                (program-columns v)]
+    (when (and (instance? Predicate clause)
+               (#{'< '<= '> '>=} op)
+               (= 2 (count args))
+               index
+               (<= 1 index (alength ^ints scan-columns)))
+      (when-some [bound
+                  (case (program-types v)
+                    :long   (when (int? literal) (long literal))
+                    :double (when (or (double? literal) (int? literal))
+                              (double literal))
+                    :string (when (string? literal) literal)
+                    nil)]
+        (ColumnFilter. (if entity-value? index (dec index)) (name op) bound)))))
+
+(defn- column-filters
+  "Only prefilter a total prefix of a compiled program. Leave single-column
+  scans alone and check cheap dictionary codes before numeric bounds."
+  [{:keys [program-clauses] :as plan}]
+  (let [tests (->> program-clauses
+                   (map #(column-comparison plan %))
+                   (take-while some?))]
+    (when (< 1 (count (set (map #(.position ^ColumnFilter %) tests))))
+      (into-array ColumnFilter
+                  (sort-by #(if (string? (.bound ^ColumnFilter %)) 0 1)
+                           tests)))))
 
 (defn- aggregate-plan
   [parsed columns entity]
@@ -708,7 +739,11 @@
   (if (:ordered-aggregation plan)
     (execute-ordered context plan)
     (let [[projector inputs] (compile-rows plan context)
-          plan      (assoc plan :projector projector :double-inputs inputs)
+          plan      (cond-> (assoc plan :projector projector
+                                   :double-inputs inputs)
+                      (and projector
+                           (:column-layout plan))
+                      (assoc :column-filters (column-filters plan)))
           summary   (cond-> summary
                       projector (assoc :row-execution :jvm)
                       inputs (assoc :primitive-inputs (count inputs))

@@ -1,0 +1,89 @@
+/*
+ * Copyright (c) Huahai Yang. All rights reserved.
+ * The use and distribution terms for this software are covered by the
+ * Eclipse Public License 2.0 (https://opensource.org/license/epl-2-0)
+ * which can be found in the file LICENSE at the root of this distribution.
+ * By using this software in any fashion, you are agreeing to be bound by
+ * the terms of this license.
+ * You must not remove this notice.
+ */
+package datalevin.cpp;
+
+import static datalevin.cpp.ColumnInput.*;
+
+/** A total comparison against a literal, indexed by logical input position. */
+public record ColumnFilter(int position, String op, Object bound) {
+    private boolean accepts(int order) {
+        return switch (op) {
+            case "<" -> order < 0;
+            case "<=" -> order <= 0;
+            case ">" -> order > 0;
+            case ">=" -> order >= 0;
+            default -> throw new IllegalArgumentException(op);
+        };
+    }
+
+    /** Bind dictionaries once per partition. Compact offsets in scan order. */
+    static final class Selection {
+        final int[] rows = new int[ROWS];
+        private final int[] slots;
+        private final ColumnFilter[] tests;
+        private final boolean[][] masks;
+
+        Selection(ColumnInput input, int[] sources, ColumnFilter[] tests) {
+            this.tests = tests;
+            slots = new int[tests.length];
+            masks = new boolean[tests.length][];
+            for (int j = 0; j < tests.length; j++) {
+                ColumnFilter test = tests[j];
+                int slot = slots[j] = sources[test.position];
+                int capacity = input.kind(slot);
+                if (capacity <= 0) continue;
+                boolean[] mask = new boolean[capacity];
+                masks[j] = mask;
+                for (int k = 0; k < capacity; k++) {
+                    String value = input.dictionaryValue(slot, k);
+                    if (value == null) break;
+                    int cmp = value.compareTo((String) test.bound);
+                    mask[k] = test.accepts(cmp);
+                }
+            }
+        }
+
+        int select(Block block) {
+            int n = block.size;
+            for (int j = 0; j < tests.length && n > 0; j++) {
+                int slot = slots[j];
+                ColumnFilter test = tests[j];
+                int m = 0;
+                if (masks[j] != null) {
+                    boolean[] mask = masks[j];
+                    for (int k = 0; k < n; k++) {
+                        int i = j == 0 ? k : rows[k];
+                        rows[m] = i;
+                        m += mask[block.code(slot, i)] ? 1 : 0;
+                    }
+                } else if (test.bound instanceof Long v) {
+                    for (int k = 0; k < n; k++) {
+                        int i = j == 0 ? k : rows[k];
+                        rows[m] = i;
+                        int cmp = Long.compare(block.longValue(slot, i), v);
+                        m += test.accepts(cmp) ? 1 : 0;
+                    }
+                } else {
+                    double v = (double) test.bound;
+                    for (int k = 0; k < n; k++) {
+                        int i = j == 0 ? k : rows[k];
+                        double x = block.doubleValue(slot, i);
+                        rows[m] = i;
+                        // The JVM row program treats NaN and signed zero
+                        // as ties for the four order comparisons.
+                        m += test.accepts(x < v ? -1 : x > v ? 1 : 0) ? 1 : 0;
+                    }
+                }
+                n = m;
+            }
+            return n;
+        }
+    }
+}

@@ -228,8 +228,12 @@
              [[$txn ?t :txn/user ?__body2_0_u]
               [$crm ?c :crm/position ?__body2_0_u]
               [$crm ?c :crm/income ?inc]]]
-           (mapv :where unions)))
-    (is (every? #(= (dissoc q :where) (dissoc % :where)) unions))
+           (mapv (comp :where :query) unions)))
+    (testing "variants that call no rule take no rules"
+      (is (every? #(= '{:find [?t ?inc] :in [$txn $crm]}
+                      (dissoc (:query %) :where))
+                  unions))
+      (is (every? #(= [txn crm] (:arguments %)) unions)))
     (testing "aggregates, :with, windows and single bodies decline"
       (is (nil? (pre/rule-unions (assoc q :find '[?inc (count ?t)])
                                  [txn crm rules])))

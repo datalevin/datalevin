@@ -912,6 +912,20 @@
     (scoped-plan! runtime group request parsed
                   #(source/-plan-relational provider request))))
 
+(defn branch-plan!
+  "Negotiate a union branch as one whole relational query, without opening
+  a session, for its caller to run on the sessions it acquires: nil unless
+  the branch delegates whole without native extrema."
+  [runtime compilation input]
+  (let [compilation (named-entries compilation)
+        provider    (get-in compilation [:entries 0 :source])
+        group       (get-in compilation [:prepared :groups 0])]
+    (when (and group
+               (empty? (get-in compilation [:prepared :native-extrema])))
+      (when-let [request (request compilation input)]
+        (local-plan! runtime group provider request
+                     (get-in compilation [:compiled :parsed]))))))
+
 (defn- valid-stage? [stage request]
   (and (value/plain-map? stage)
        (case (:kind stage)

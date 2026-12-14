@@ -83,25 +83,52 @@
           (assoc :directions steps :sizes sizes)
           (assoc-in [:summary :input-rows] (reduce + (vals sizes)))))))
 
-(defn- functional-seed
-  "An edge entity with two single-valued references determines both
-  endpoints. Bind it before expanding either endpoint's other neighbors."
-  [{:keys [incidence symbols]} many? sizes]
-  (let [live  (set symbols)
-        links (fn [v]
-                ;; The incoming probe is reversed for an outgoing reference.
-                (for [[u [attr back?]] (incidence v)
-                      :when (and back?
-                                 (live u)
-                                 (not (many? attr)))]
-                  [u attr]))]
+(defn- functional-order
+  "A source and its single-valued references may cover every edge. Then
+  all remaining variables are independent and the order is known before
+  the scan. Otherwise prefer a source that binds multiple endpoints."
+  [{:keys [incidence symbols ring? checks]} many? sizes]
+  (let [live   (set symbols)
+        full?  (and (not ring?)
+                    (empty? checks)
+                    (= (count symbols) (count incidence)))
+        links  (fn [v]
+                 (for [[u [attr back?]] (incidence v)
+                       :when (and back?
+                                  (live u)
+                                  (not (many? attr)))]
+                   [u attr]))]
     (->> (for [v symbols
                :let [refs (links v)]
-               :when (and (< 1 (count (set (map first refs))))
-                          (< 1 (count (set (map second refs)))))]
-           [v (apply min (map (comp sizes second) refs))])
-         (sort-by second)
-         ffirst)))
+               :when (seq refs)
+               :let [prefix (into [v] (distinct) (map first refs))
+                     bound  (set prefix)
+                     tail   (remove bound symbols)
+                     fixed? (and full?
+                                 (every? (fn [x]
+                                           (every? (comp bound first)
+                                                   (incidence x)))
+                                         tail))]
+               :when (or fixed?
+                         (and (< 2 (count prefix))
+                              (< 1 (count (set (map second refs))))))]
+           [(if fixed? 0 1) (apply min (map (comp sizes second) refs))
+            (if fixed? (into prefix tail) [v])])
+         (sort-by #(subvec % 0 2))
+         first
+         peek)))
+
+(defn- orient
+  "For a fixed order, only the earlier-to-later adjacency is probed."
+  [{:keys [incidence] :as pattern} order]
+  (if (next order)
+    (let [pos   (zipmap order (range))
+          steps (for [[v links] incidence
+                      [u step] links
+                      :when (< (pos u) (pos v))]
+                  step)]
+      (assoc pattern :fixed-order order :directions (vec (distinct steps))))
+    (assoc pattern :seed (first order))))
 
 (defn indexed-choice
   "Leave functional chains and highly asymmetric inputs to indexed probes."
@@ -113,7 +140,7 @@
                    (some many? (keys sizes))))
       (when-let [selected (choice pattern sizes)]
         (-> selected
-            (assoc :seed (functional-seed pattern many? sizes))
+            (orient (functional-order pattern many? sizes))
             (update :summary assoc :index :ave
                     :attributes (vec (keys sizes))))))))
 
@@ -165,13 +192,15 @@
   (let [^LongObjectHashMap xs (indexes (reverse-step a))
         ^LongObjectHashMap ys (indexes (reverse-step b))
         it (.longIterator (.keySet xs))]
-    (loop [cost 0]
+    (loop [cost 0
+           i    0]
       (if (.hasNext it)
         (let [k (.next it)
               ^LongHashSet left  (.get xs k)
               ^LongHashSet right (.get ys k)]
-          (parallel/check!)
-          (recur (if right (+ cost (* (.size left) (.size right))) cost)))
+          (when (zero? (bit-and i 1023)) (parallel/check!))
+          (recur (if right (+ cost (* (.size left) (.size right))) cost)
+                 (inc i)))
         cost))))
 
 (defn- walk
@@ -188,9 +217,8 @@
         [order steps]
         (recur v u order steps)))))
 
-(defn- cycle-start [incidence symbols indexes]
-  (let [cost (update-vals incidence #(path-work indexes %))
-        size (fn [[_ step]]
+(defn- cycle-start [incidence symbols indexes cost]
+  (let [size (fn [[_ step]]
                (.size ^LongObjectHashMap (indexes (reverse-step step))))
         rank (fn [v]
                (let [links (incidence v)]
@@ -199,23 +227,30 @@
     (first (sort-by rank symbols))))
 
 (defn- split-paths
-  [{:keys [symbols incidence pair?]} indexes]
+  "For odd cycles, meet at the more expensive of the two midpoints.
+  That variable is intersected instead of expanding paths through it."
+  [{:keys [symbols incidence pair?]} indexes cost]
   (let [start (if pair?
                 (first symbols)
-                (cycle-start incidence symbols indexes))
+                (cycle-start incidence symbols indexes cost))
         [order steps] (walk incidence start)
+        n     (count steps)
         split (if pair?
                 (.indexOf ^java.util.List order (second symbols))
-                (quot (count steps) 2))
+                (quot n 2))
+        flip? (and (not pair?)
+                   (odd? n)
+                   (< (cost (order split)) (cost (order (inc split)))))
+        steps (if flip? (map reverse-step (rseq steps)) steps)
         [a b] (split-at split steps)]
-    {:order order
+    {:order (if flip? (into [start] (reverse (next order))) order)
      :paths [(mapv indexes a)
              (mapv (comp indexes reverse-step) (reverse b))]}))
 
 (defn- variable-plan
   "Choose the order once the actual index cardinalities are known. Bind all
   output variables first so hidden completions need only a single witness."
-  [{:keys [symbols incidence sizes seed]} indexes]
+  [{:keys [symbols incidence sizes seed fixed-order]} indexes]
   (let [domains (update-vals indexes #(.size ^LongObjectHashMap %))
         degrees (into {} (for [[step n] domains]
                            [step (/ (double (sizes (first step))) (max 1 n))]))
@@ -226,10 +261,11 @@
            levels    []]
       (parallel/check!)
       (if (seq pending)
-        (let [v     (or (when (empty? order) seed)
+        (let [depth (count order)
+              v     (or (get fixed-order depth)
+                        (when (zero? depth) seed)
                         (next-variable pending incidence positions
-                                       degrees domains))
-              depth (count order)]
+                                       degrees domains))]
           (recur (if (= (inc depth) (count symbols))
                    hidden
                    (filterv #(not= v %) pending))
@@ -241,21 +277,30 @@
          :columns (int-array (map positions symbols))}))))
 
 (defn prepare
-  "Only independent paths may collapse intermediate assignments. Keep
-  filters and projected interiors in the ordinary intersection loop."
-  [{:keys [pair? ring? summary selector incidence symbols] :as choice} indexes]
-  (if (or pair?
-          (and ring?
-               (<= 4 (count incidence))
-               (not selector)
-               (empty? (:path-filters summary))
-               (= :generic-count (:operator summary))
-               (= (count incidence) (count symbols))))
-    (split-paths choice indexes)
-    (variable-plan
-      (cond-> choice
-        (and ring?
-             (not (:seed choice))
-             (= (count symbols) (count incidence)))
-        (assoc :seed (cycle-start incidence symbols indexes)))
-      indexes)))
+  "Collapse independent paths when there is fanout to reduce. One-to-one
+  inputs can follow the ordinary intersection order without pricing splits
+  or accumulating path multiplicities."
+  [{:keys [pair? ring? summary selector incidence symbols sizes]
+    :as choice} indexes]
+  (parallel/check!)
+  (let [branch? (and ring?
+                     (= (count symbols) (count incidence))
+                     (some (fn [[[label _] graph]]
+                             (< (.size ^LongObjectHashMap graph)
+                                (sizes label)))
+                           indexes))
+        cost    (when branch?
+                  (update-vals incidence #(path-work indexes %)))]
+    (if (or pair?
+            (and branch?
+                 (<= 4 (count incidence))
+                 (not selector)
+                 (empty? (:path-filters summary))
+                 (= :generic-count (:operator summary))))
+      (split-paths choice indexes cost)
+      (variable-plan
+        (cond-> choice
+          (and branch?
+               (not (:seed choice)))
+          (assoc :seed (cycle-start incidence symbols indexes cost)))
+        indexes))))

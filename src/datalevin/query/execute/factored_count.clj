@@ -8,7 +8,7 @@
 ;; You must not remove this notice, or any other, from this software.
 ;;
 (ns ^:no-doc datalevin.query.execute.factored-count
-  "Count or sum pairs of independent many-valued attributes by entity."
+  "Aggregate products of independent many-valued attributes by entity."
   (:require
    [datalevin.bits :as bits]
    [datalevin.constants :as c]
@@ -24,21 +24,22 @@
    [datalevin.storage.metadata :as metadata]
    [datalevin.storage.scan :as scan])
   (:import
+   [clojure.lang LazilyPersistentVector]
    [datalevin.binding.cpp CppLMDB]
    [datalevin.db DB]
    [datalevin.parser Constant FindRel Pattern PlainSymbol Predicate Variable]
    [java.lang AutoCloseable]
    [java.nio ByteBuffer]
-   [java.util Date]
+   [java.util ArrayList Arrays Date]
+   [org.eclipse.collections.api.block.procedure.primitive LongObjectProcedure]
    [org.eclipse.collections.impl.list.mutable.primitive LongArrayList]
-   [org.eclipse.collections.impl.map.mutable.primitive LongLongHashMap]
    [org.eclipse.collections.impl.map.mutable.primitive LongObjectHashMap]
    [org.eclipse.collections.impl.set.mutable.primitive LongHashSet]))
 
 (def ^:dynamic *enabled?* true)
 
 (def ^:dynamic *filter-access*
-  "Force :probe or :scan for comparisons on filtered counts and sums."
+  "Force :probe or :scan for comparisons on filtered aggregates."
   nil)
 
 (defn- entity-pattern? [{:keys [source pattern] :as clause}]
@@ -51,49 +52,55 @@
          (or (instance? Variable v)
              (instance? Constant v)))))
 
+(defn- column [entity sources grouped? element]
+  (if (= entity element)
+    [:entity :db/id]
+    (let [op   (get-in element [:fn :symbol])
+          args (:args element)
+          attr (sources (first args))]
+      (when (and (dp/aggregate? element)
+                 (instance? PlainSymbol (:fn element))
+                 (= 1 (count args))
+                 attr
+                 (or (#{'count 'sum 'avg 'min 'max} op)
+                     (and (= op 'count-distinct)
+                          (or grouped? (= attr :db/id)))))
+        [op attr]))))
+
 (defn- layout
-  "A stored pair has one proof per (entity, left, right). Dropping even
-  the entity from the aggregate basis can collapse two such proofs."
+  "One proof per entity and combination of independent values. Dropping
+  any variable from the aggregate basis can merge proofs."
   [{:keys [qwhere qfind qwith]}]
   (when (every? entity-pattern? qwhere)
-    (let [patterns     (map :pattern qwhere)
-          branches     (filter #(instance? Variable (nth % 2)) patterns)
-          [[e a x] [other b y]] branches
-          selector     (some #(when (instance? Constant (nth % 2)) %)
-                             patterns)
-          [owner k v]  selector
-          elements     (dp/find-elements qfind)
-          grouped?     (= 2 (count elements))
-          first-group? (instance? Variable (first elements))
-          [agg group]  (if first-group? (reverse elements) elements)
-          op           (get-in agg [:fn :symbol])
-          arg          (first (:args agg))
-          basis        (into (set (dp/find-vars qfind)) (map :symbol) qwith)]
-      (when (and (= 2 (count branches))
-                 (= e other)
-                 (or (nil? selector)
-                     (and (= owner e)
-                          (not= k a)
-                          (not= k b)))
-                 (distinct? e x y)
-                 (= basis (set (map :symbol [e x y])))
-                 (or (= 1 (count elements))
-                     (and grouped?
-                          (instance? FindRel qfind)
-                          (= group e)))
-                 (dp/aggregate? agg)
-                 (instance? PlainSymbol (:fn agg))
-                 (#{'count 'sum} op)
-                 (= 1 (count (:args agg)))
-                 (instance? Variable arg))
-        {:attrs [(:value a) (:value b)]
-         :sum (when (= op 'sum)
-                (cond
-                  (= arg x) (:value a)
-                  (= arg y) (:value b)
-                  :else :db/id))
-         :selector (when selector {:attr (:value k) :value (:value v)})
-         :grouped? grouped? :entity-first? first-group?}))))
+    (let [patterns (mapv :pattern qwhere)
+          [e]      (first patterns)
+          branches (filterv #(instance? Variable (nth % 2)) patterns)
+          values   (mapv #(nth % 2) branches)
+          attrs    (mapv #(-> % second :value) branches)
+          sources  (assoc (zipmap values attrs) e :db/id)
+          filters  (remove #(instance? Variable (nth % 2)) patterns)
+          [_ k v]  (first filters)
+          elements (dp/find-elements qfind)
+          groups   (filter #(instance? Variable %) elements)
+          grouped? (boolean (seq groups))
+          basis    (into (set (dp/find-vars qfind)) (map :symbol) qwith)]
+      (when (and (<= 2 (count branches))
+                 (every? #(= e (first %)) patterns)
+                 (= (inc (count branches)) (count sources))
+                 (= basis (set (map :symbol (keys sources))))
+                 (or (empty? filters)
+                     (and (= 1 (count filters))
+                          (not-any? #{(:value k)} attrs)))
+                 (or (not grouped?)
+                     (and (instance? FindRel qfind)
+                          (= [e] groups))))
+        (let [columns (mapv #(column e sources grouped? %) elements)
+              aggs    (filterv #(not= :entity (first %)) columns)]
+          (when (and (every? some? columns)
+                     (seq aggs))
+            {:attrs attrs :columns columns :aggregates aggs
+             :selector (when k {:attr (:value k) :value (:value v)})
+             :grouped? grouped?}))))))
 
 (defn- comparison?
   "Only inequalities on the same variable can be discharged by one range."
@@ -107,12 +114,12 @@
        (= [variable] (remove #(instance? Constant %) args))))
 
 (defn- range-layout
-  "Reuse a fully pushed range. Its variable must be absent from both
+  "Reuse a fully pushed range. Its variable must be absent from all
   counted branches and from the aggregate identity."
   [{:keys [qwhere] :as parsed} graph]
   (let [patterns (filterv #(instance? Pattern %) qwhere)
         tests    (remove #(instance? Pattern %) qwhere)]
-    (when (and (= 3 (count patterns))
+    (when (and (<= 3 (count patterns))
                (every? entity-pattern? patterns)
                (seq tests))
       (let [variable (some #(when (instance? Variable %) %)
@@ -126,7 +133,7 @@
             ranges   (:range field)
             bounds   (remove #{variable} (mapcat :args tests))]
         (when (and variable
-                   (= 2 (count branches))
+                   (= (inc (count branches)) (count patterns))
                    (not= e variable)
                    (every? #(= e (first (:pattern %))) branches)
                    (every? #(comparison? variable %) tests)
@@ -146,10 +153,9 @@
        (not (:db/noindex props))
        (aggregate/exact-count-types (:db/valueType props))))
 
-(defn- supported? [schema {:keys [attrs selector sum]}]
-  (and (or (nil? sum)
-           (= sum :db/id)
-           (#{:db.type/long :db.type/ref} (:db/valueType (schema sum))))
+(defn- supported? [schema {:keys [attrs selector numeric]}]
+  (and (every? #(#{:db.type/long :db.type/ref} (:db/valueType (schema %)))
+               numeric)
        (every? #(let [props (schema %)]
                   (and (exact-index? props)
                        (= :db.cardinality/many (:db/cardinality props))))
@@ -175,41 +181,68 @@
                             (scan/ave-key-range aid valueType window) :avg)
     (i/av-size store attr value)))
 
+(defn- branch-layout
+  "Assign one count slot per physical attribute. Numeric inputs also
+  keep positive and negative sums and both extrema."
+  [attrs numeric]
+  (loop [offset 0
+         todo   (seq attrs)
+         slots  {}]
+    (if-let [a (first todo)]
+      (recur (+ offset (if (numeric a) 5 1))
+             (next todo) (assoc slots a offset))
+      {:width offset :slots slots})))
+
 (defn- price-plan
-  "Build counters on the smaller index. Avoid scanning a much larger
-  second index when the conventional plan can probe it selectively."
-  [store lmdb schema {:keys [attrs selector sum] :as spec}]
-  (let [[a b] attrs
-        na    (long (i/a-size store a))
-        nb    (if (= a b) na (long (i/a-size store b)))
-        n     (min na nb)
-        props (when selector (schema (:attr selector)))
-        size  (when selector (filter-size store lmdb props selector))
-        heap  (.maxMemory (Runtime/getRuntime))
-        bytes (+ (if selector 256 192) (if sum 128 0))
-        cap   (quot heap (* 8 bytes))]
-    ;; Filtered counters contain only selected entities. Include room for
-    ;; the filter domain and map growth during rehash.
+  "Start with the smallest index. Limit the size of the entity table
+  and avoid full scans of disproportionately large branches."
+  [store lmdb schema {:keys [attrs selector numeric aggregates] :as spec}]
+  (let [sizes  (into {} (map (fn [a] [a (i/a-size store a)]))
+                     (distinct attrs))
+        order  (sort-by sizes (keys sizes))
+        n      (long (sizes (first order)))
+        props  (when selector (schema (:attr selector)))
+        size   (when selector (filter-size store lmdb props selector))
+        heap   (.maxMemory (Runtime/getRuntime))
+        layout (branch-layout order numeric)
+        bytes  (+ (if selector 256 192) (* 8 (long (:width layout))))
+        cap    (quot heap (* 8 bytes))
+        [op a] (first aggregates)
+        multi? (< 1 (count aggregates))]
     (when (and (pos? n)
                (if selector
                  (<= (long size) cap)
-                 (and (<= (max na nb) (* 32 n))
+                 (and (<= (long (sizes (last order))) (* 32 n))
                       (<= n cap))))
       (assoc spec
-             :branches (mapv schema (if (< nb na) [b a] attrs))
+             :initial-size (min 65536 n)
+             :width (:width layout)
+             :offsets (long-array (map (:slots layout) attrs))
+             :columns (mapv (fn [[f attr]]
+                              [f (get (:slots layout) attr -1)])
+                            (:columns spec))
+             :branches (mapv #(assoc (schema %)
+                                     :offset ((:slots layout) %)
+                                     :numeric? (boolean (numeric %)))
+                             order)
+             :scan-size (reduce + (vals sizes))
              :filter-props props
-             :sum-aid (get-in schema [sum :db/aid])
-             :summary (cond-> {:operator (if sum :factored-sum :factored-count)
-                               :attributes attrs
-                               :branch-sizes [na nb]}
-                        sum (assoc :sum-attribute sum)
-                        selector (assoc :filter-attribute (:attr selector)
-                                        :filter-size size)
-                        (:window selector)
-                        (assoc :filter-range (:window selector)))))))
+             :summary
+             (cond-> {:operator (if multi?
+                                  :factored-aggregate
+                                  (keyword (str "factored-" op)))
+                      :attributes attrs
+                      :branch-sizes (mapv sizes attrs)}
+               multi? (assoc :aggregates aggregates)
+               (and (not multi?)
+                    (= op 'sum)) (assoc :sum-attribute a)
+               selector (assoc :filter-attribute (:attr selector)
+                               :filter-size size)
+               (:window selector)
+               (assoc :filter-range (:window selector)))))))
 
 (defn- plan-at
-  "Read just the two or three schema records and their revision together."
+  "Read the relevant schema records and their revision together."
   [^DB database lmdb {:keys [attrs selector] :as spec}]
   (let [rtx (i/get-rtx lmdb)]
     (try
@@ -224,11 +257,13 @@
       (finally (i/return-rtx lmdb rtx)))))
 
 (defn plan
-  "Require a standalone reader with nested snapshot reuse for both scans."
+  "Require a standalone reader with nested snapshot reuse for all scans."
   [{:keys [parsed-q graph sources rules rels late-clauses access-plans]}]
   (when (and *enabled?*
-             (seq (:qwith parsed-q))
-             (<= 2 (count (:qwhere parsed-q)) 5)
+             (<= 2 (count (:qwhere parsed-q)))
+             (or (seq (:qwith parsed-q))
+                 (<= 3 (count (dp/find-elements (:qfind parsed-q)))))
+             (some dp/aggregate? (dp/find-elements (:qfind parsed-q)))
              (= 1 (count (:qin parsed-q)))
              (= 1 (count sources))
              (empty? rels)
@@ -237,55 +272,71 @@
              (empty? access-plans)
              (instance? DB (sources '$))
              (not (.isVirtual (Thread/currentThread))))
-    (when-let [spec (if (> (count (:qwhere parsed-q)) 3)
+    (when-let [spec (if (some #(instance? Predicate %) (:qwhere parsed-q))
                       (range-layout parsed-q graph)
                       (layout parsed-q))]
       (let [^DB database (sources '$)
-            lmdb         (db/standalone-local-kv database)]
+            lmdb         (db/standalone-local-kv database)
+            numeric
+            (into #{} (keep (fn [[op attr]]
+                              (when (and (#{'sum 'avg 'min 'max} op)
+                                         (not= :db/id attr))
+                                attr)))
+                  (:aggregates spec))]
         (when (and lmdb
                    (instance? CppLMDB (kv/raw-lmdb lmdb))
                    (not (db/pending-tx-cache? database)))
-          (plan-at database lmdb spec))))))
+          (plan-at database lmdb (assoc spec :numeric numeric)))))))
 
 (def ^:private all-values [[[:closed c/v0] [:closed c/vmax]]])
 
-(defn- add-value!
-  "Keep the two signed subtotals and the unweighted branch count. A
-  negative count requests ordinary evaluation if the entity joins."
-  [^LongObjectHashMap sums ^long e ^ByteBuffer buffer]
-  (let [^longs state (or (.get sums e)
-                         (let [v (long-array 3)]
-                           (.put sums e v)
-                           v))
-        n            (aget state 2)]
-    (when-not (neg? n)
-      (let [x (long (bits/avg->inline-value buffer))
-            i (if (neg? x) 1 0)]
-        (try
-          (aset state i (Math/addExact (aget state i) x))
-          (aset state 2 (inc n))
-          (catch ArithmeticException _
-            (aset state 2 -1)))))))
+(defn- add-number!
+  "Mark overflow with -1 in the nonnegative subtotal. Only a sum or
+  average of a complete group needs to check this marker."
+  [^longs state ^long offset ^ByteBuffer buffer]
+  (let [x      (long (bits/avg->inline-value buffer))
+        first? (= 1 (aget state offset))
+        hi     (inc offset)
+        i      (if (neg? x) (+ offset 2) hi)
+        lo     (+ offset 3)
+        up     (+ offset 4)]
+    (when-not (neg? (aget state hi))
+      (try
+        (aset state i (Math/addExact (aget state i) x))
+        (catch ArithmeticException _
+          (aset state hi -1))))
+    (when (or first? (< x (aget state lo))) (aset state lo x))
+    (when (or first? (> x (aget state up))) (aset state up x))
+    nil))
 
-(defn- counts
-  "Each AVE entry contributes one, or the number of matching left values.
-  Decode values only on the summed branch."
-  ^LongLongHashMap
-  [lmdb {:keys [db/aid db/valueType]} ^LongLongHashMap left sums]
-  (let [out     (LongLongHashMap.)
-        visited (long-array 1)]
-    (scan/ave-tuples-scan*
-      lmdb aid valueType all-values nil
-      (fn [entry]
-        (let [pos (aget visited 0)
-              e   (.getLong ^ByteBuffer (lmdb/v entry) 0)
-              n   (if left (.get left e) 1)]
-          (when (zero? (bit-and pos 4095)) (parallel/check!))
-          (aset-long visited 0 (inc pos))
-          (when (pos? n)
-            (when sums (add-value! sums e (lmdb/k entry)))
-            (.put out e (Math/addExact (.get out e) n))))))
-    out))
+(defn- scan-branches
+  "Allocate state only for the smallest index or selected entities.
+  A repeated attribute shares its count and numeric slots."
+  [lmdb ^LongArrayList ids ^LongObjectHashMap table branches width]
+  (when ids
+    (dotimes [j (.size ids)]
+      (when (zero? (bit-and j 4095)) (parallel/check!))
+      (.put table (.get ids j) (long-array width))))
+  (doseq [{:keys [db/aid db/valueType offset numeric?]} branches]
+    (let [visited (long-array 1)
+          slot    (long offset)
+          first?  (and (nil? ids)
+                       (zero? slot))]
+      (scan/ave-tuples-scan*
+        lmdb aid valueType all-values nil
+        (fn [entry]
+          (let [pos (aget visited 0)
+                e   (.getLong ^ByteBuffer (lmdb/v entry) 0)]
+            (when (zero? (bit-and pos 4095)) (parallel/check!))
+            (aset-long visited 0 (inc pos))
+            (when-let [^longs state
+                       (or (.get table e)
+                           (when first?
+                             (let [v (long-array width)]
+                               (.put table e v)
+                               v)))]
+              (aset state slot (inc (aget state slot)))
+              (when numeric? (add-number! state slot (lmdb/k entry))))))))))
 
 (defn- selected-ids
   "A matching filter value is evidence of membership, never a weight.
@@ -309,51 +360,49 @@
             (.add ids eid)))))
     ids))
 
-(defn- probe-count
-  "Count both attributes in one walk of an entity's sorted EAV entries."
-  ^long [iter ^long eid ^longs aids sums]
-  (let [a   (aget aids 0)
-        b   (aget aids 1)
-        src (aget aids 2)]
-    (loop [more? (lmdb/seek-key iter eid :id)
-           na    0
-           nb    0
-           seen  0]
-      (if more?
-        (let [^ByteBuffer value (lmdb/next-val iter)
-              aid               (.getInt value 0)]
-          (when (= 4095 (bit-and seen 4095)) (parallel/check!))
-          (when (= aid src) (add-value! sums eid value))
-          (if (> aid (max a b))
-            (Math/multiplyExact na nb)
-            (recur (lmdb/has-next-val iter)
-                   (if (= aid a) (inc na) na)
-                   (if (= aid b) (inc nb) nb)
-                   (inc seen))))
-        (Math/multiplyExact na nb)))))
+(defn- entity-reader
+  "Merge sorted branch IDs with each entity's sorted EAV entries.
+  The reducer consumes the result before the next seek."
+  [branches width]
+  (let [state   (long-array width)
+        order   (sort-by :db/aid branches)
+        aids    (long-array (map :db/aid order))
+        slots   (long-array (map :offset order))
+        numeric (boolean-array (map :numeric? order))
+        last-i  (dec (alength aids))]
+    (fn [iter ^long e]
+      (Arrays/fill state (long 0))
+      (loop [more? (lmdb/seek-key iter e :id)
+             i     0
+             seen  0]
+        (when more?
+          (let [^ByteBuffer value (lmdb/next-val iter)
+                aid               (.getInt value 0)
+                k                 (if (> aid (aget aids i)) (inc i) i)]
+            (when (= 4095 (bit-and seen 4095)) (parallel/check!))
+            ;; Stop if we passed a required attribute without seeing it.
+            (when (and (<= k last-i)
+                       (or (= k i)
+                           (pos? (aget state (aget slots i)))))
+              (when (= aid (aget aids k))
+                (let [slot (aget slots k)]
+                  (aset state slot (inc (aget state slot)))
+                  (when (aget numeric k)
+                    (add-number! state slot value))))
+              (recur (lmdb/has-next-val iter) k (inc seen))))))
+      state)))
 
-(defn- probe-totals
-  ^LongLongHashMap [lmdb ^LongArrayList ids a b sum-aid sums]
-  (let [out  (LongLongHashMap.)
-        aids (long-array [(:db/aid a) (:db/aid b) (or sum-aid -1)])]
+(defn- probe-branches
+  [lmdb ^LongArrayList ids ^LongObjectProcedure emit! branches width]
+  (let [read! (entity-reader branches width)]
     (cursor/scan lmdb c/eav
       (with-open [^AutoCloseable iter
                   (lmdb/val-iterator (lmdb/iterate-list-val-full dbi rtx cur))]
         (dotimes [j (.size ids)]
           (when (zero? (bit-and j 255)) (parallel/check!))
-          (let [e (.get ids j)
-                n (probe-count iter e aids sums)]
-            (when (pos? n) (.put out e n)))))
-      (throw e))
-    out))
-
-(defn- domain [^LongArrayList ids]
-  (when ids
-    (let [weights (LongLongHashMap. (.size ids))]
-      (dotimes [j (.size ids)]
-        (when (zero? (bit-and j 4095)) (parallel/check!))
-        (.put weights (.get ids j) 1))
-      weights)))
+          (let [e (.get ids j)]
+            (.value emit! e (read! iter e)))))
+      (throw e))))
 
 (defn- probe-work
   "Estimate work in AVE entries. A seek costs about four counter updates.
@@ -372,93 +421,152 @@
 
 (defn- filtered-access [lmdb ids scan-size]
   (let [work (probe-work lmdb ids)]
-    {:access     (or *filter-access* (if (<= work scan-size) :probe :scan))
+    {:access     (or *filter-access*
+                     (if (<= work (long scan-size)) :probe :scan))
      :selected   (.size ^LongArrayList ids)
      :probe-work work
      :scan-work  scan-size}))
 
+(defn- multiplicity
+  "Check for missing branches before multiplying, even for large powers."
+  ^long [^longs state ^longs offsets]
+  (let [n (alength offsets)]
+    (loop [i 0]
+      (cond
+        (= i n)
+        (loop [j 0
+               m 1]
+          (if (< j n)
+            (recur (inc j) (Math/multiplyExact m (aget state (aget offsets j))))
+            m))
+        (zero? (aget state (aget offsets i))) 0
+        :else (recur (inc i))))))
+
 (defn- weighted-sum!
-  "Every prefix lies between the negative and positive subtotals. Check
-  both after weighting, including across entities for a global sum."
-  ^long [^longs group ^LongObjectHashMap sums ^long e ^long pairs]
-  (let [^longs state (when sums (.get sums e))
-        n            (if sums (aget state 2) 1)]
-    (when (neg? n) (throw (ArithmeticException.)))
-    (let [weight (quot pairs n)
-          pos    (if sums (aget state 0) e)
-          neg    (if sums (aget state 1) 0)
+  "Keep both signs separate across entities as well as within a branch."
+  ^long [^longs state ^long offset ^long n ^longs group]
+  (let [pos (aget state (inc offset))
+        neg (aget state (+ offset 2))]
+    (when (neg? pos) (throw (ArithmeticException.)))
+    (let [weight (quot n (aget state offset))
           hi     (Math/multiplyExact pos weight)
           lo     (Math/multiplyExact neg weight)]
-      (when group
-        (aset group 0 (Math/addExact (aget group 0) hi))
-        (aset group 1 (Math/addExact (aget group 1) lo)))
-      (+ hi lo))))
+      (if group
+        (do (aset group 0 (Math/addExact (aget group 0) hi))
+            (aset group 1 (Math/addExact (aget group 1) lo))
+            (+ (aget group 0) (aget group 1)))
+        (+ hi lo)))))
 
-(defn- reduce-counts
-  [^LongLongHashMap totals square? sums {:keys [grouped? entity-first? sum]}]
-  (let [ids   (.longIterator (.keySet totals))
-        group (when (and sum
-                         (not grouped?))
-                (long-array 2))]
-    (loop [rows  (transient [])
-           total 0
-           i     0]
-      (when (zero? (bit-and i 4095)) (parallel/check!))
-      (if (.hasNext ids)
-        (let [e (.next ids)
-              m (.get totals e)
-              n (if square? (Math/multiplyExact m m) m)
-              v (if sum (weighted-sum! group sums e n) n)]
-          (recur (if grouped?
-                   (conj! rows (if entity-first? [e v] [v e]))
-                   rows)
-                 (Math/addExact total n)
-                 (inc i)))
-        {:input-tuples total
-         :rows (cond
-                 grouped? (persistent! rows)
-                 (zero? total) []
-                 group [[(+ (aget group 0) (aget group 1))]]
-                 :else [[total]])}))))
+(defn- output-column
+  "Read a per-entity statistic, optionally accumulating across entities.
+  The global row is finalized after the last entity."
+  [grouped? [op slot]]
+  (let [offset (long slot)
+        group  (when-not grouped? (long-array 2))]
+    (case op
+      :entity (fn [_ e _] e)
+      count (fn [_ _ n] n)
+      count-distinct
+      (if (neg? offset)
+        (fn [state _ _]
+          (if group
+            (if state
+              (aset group 0 (inc (aget group 0)))
+              (aget group 0))
+            1))
+        (fn [^longs state _ _] (aget state offset)))
+      (sum avg)
+      (fn [^longs state ^long e ^long n]
+        (let [v (cond
+                  (nil? state) (+ (aget group 0) (aget group 1))
+                  (neg? offset)
+                  (let [x (Math/multiplyExact e n)]
+                    (if group
+                      (aset group 0 (Math/addExact (aget group 0) x))
+                      x))
+                  :else (weighted-sum! state offset n group))]
+          (if (and (= op 'avg)
+                   (or grouped? (nil? state)))
+            ;; Divide exactly before converting, as in aggregate-avg.
+            (double (/ (long v) n))
+            v)))
+      (min max)
+      (let [min? (= 'min op)
+            i    (+ offset (if min? 3 4))]
+        (fn [^longs state ^long e _]
+          (if state
+            (let [v (if (neg? offset) e (aget state i))]
+              (when (and group
+                         (or (zero? (aget group 1))
+                             (if min?
+                               (< v (aget group 0))
+                               (> v (aget group 0)))))
+                (aset group 0 v)
+                (aset group 1 1))
+              v)
+            (aget group 0)))))))
+
+(defn- output-row [^objects ops state ^long e ^long n]
+  (let [row (object-array (alength ops))]
+    (dotimes [i (alength ops)]
+      (aset row i ((aget ops i) state e n)))
+    (LazilyPersistentVector/createOwning row)))
+
+(defn- reduce-branches
+  "Both access paths deliver one state per entity. Probes reuse their
+  state as soon as the reducer has consumed it."
+  [{:keys [lmdb branches width grouped? columns offsets initial-size]}
+   ids access]
+  (let [ops    (object-array (map #(output-column grouped? %) columns))
+        rows   (ArrayList.)
+        totals (long-array 3)
+        emit!
+        (reify LongObjectProcedure
+          (value [_ e state]
+            (let [i (aget totals 2)
+                  n (multiplicity state offsets)]
+              (when (zero? (bit-and i 4095)) (parallel/check!))
+              (aset totals 2 (inc i))
+              (when (pos? n)
+                (aset totals 0 (Math/addExact (aget totals 0) n))
+                (aset totals 1 (inc (aget totals 1)))
+                (if grouped?
+                  (.add rows (output-row ops state e n))
+                  (dotimes [j (alength ops)]
+                    ((aget ops j) state e n)))))))]
+    (if (= (:access access) :probe)
+      (probe-branches lmdb ids emit! branches width)
+      (let [size  (if ids (.size ^LongArrayList ids) initial-size)
+            table (LongObjectHashMap. (int size))]
+        (scan-branches lmdb ids table branches width)
+        (.forEachKeyValue table emit!)))
+    (let [n (aget totals 0)]
+      {:input-tuples n
+       :entities (aget totals 1)
+       :rows (cond
+               grouped? (vec rows)
+               (zero? n) []
+               :else [(output-row ops nil 0 n)])})))
 
 (defn execute
   "Pin selection and counting to one reader. Replan on a schema change."
-  [context {:keys [lmdb schema-revision branches summary] :as choice}]
+  [context {:keys [lmdb schema-revision summary scan-size] :as choice}]
   (let [rtx (i/get-rtx lmdb)]
     (try
       (when (= (long schema-revision) (metadata/schema-revision lmdb))
-        (let [[a b]    branches
-              [na nb]  (:branch-sizes summary)
-              ids      (when-let [selector (:selector choice)]
-                         (selected-ids lmdb (:filter-props choice) selector))
-              access   (when ids
-                         (filtered-access lmdb ids (if (= a b) na (+ na nb))))
-              probe?   (= (:access access) :probe)
-              square?  (and (not probe?)
-                            (= a b))
-              sum-aid  (:sum-aid choice)
-              sums     (when sum-aid (LongObjectHashMap.))
-              totals
-              (if probe?
-                (probe-totals lmdb ids a b sum-aid sums)
-                (let [left (counts lmdb a (domain ids)
-                                   (when (= sum-aid (:db/aid a)) sums))]
-                  (if square?
-                    left
-                    (counts lmdb b left (when (= sum-aid (:db/aid b)) sums)))))
-              result
-              (try
-                (reduce-counts totals square? sums choice)
-                (catch ArithmeticException err
-                  ;; A different order could still succeed. Replay the
-                  ;; original aggregate before publishing any groups.
-                  (when-not (:sum choice) (throw err))))]
-          (if-not result
-            {:fallback :sum-overflow-risk}
-            (assoc context :rels [] :late-clauses []
-                   :fused-aggregation result
-                   :fused-aggregation-plan
-                   (assoc (if access (merge summary access) summary)
-                          :entities (.size totals)
-                          :input-tuples (:input-tuples result))))))
+        (let [ids    (when-let [selector (:selector choice)]
+                       (selected-ids lmdb (:filter-props choice) selector))
+              access (when ids (filtered-access lmdb ids scan-size))]
+          (try
+            (let [result (reduce-branches choice ids access)]
+              (assoc context :rels [] :late-clauses []
+                     :fused-aggregation result
+                     :fused-aggregation-plan
+                     (merge summary access (dissoc result :rows))))
+            (catch ArithmeticException err
+              ;; Replay before publishing any groups. Another order may
+              ;; still produce a representable sum.
+              (if (some #(#{'sum 'avg} (first %)) (:aggregates choice))
+                {:fallback :sum-overflow-risk}
+                (throw err))))))
       (finally (i/return-rtx lmdb rtx)))))

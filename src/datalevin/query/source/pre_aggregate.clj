@@ -447,8 +447,9 @@
 
 (defn rule-unions
   "For a relation of variables that calls rules with several bodies, the
-  query once per combination of bodies, else nil. Its rows are the set
-  union of theirs, since a rule holds when one of its bodies does."
+  query once per combination of bodies, as [{:query :arguments}], else nil.
+  Its rows are the set union of theirs, since a rule holds when one of its
+  bodies does. A variant that calls no rule takes no rules."
   [query arguments]
   (let [qm (query-map query)]
     (when (and qm
@@ -456,11 +457,25 @@
                (vector? (:find qm))
                (every? lvar? (:find qm))
                (vector? (:where qm)))
-      (let [defs (multi-rules (:rules (inputs (or (:in qm) '[$]) arguments)))
-            alts (when (seq defs)
-                   (choices (:where qm) defs (vars qm) 8))]
+      (let [in    (or (:in qm) '[$])
+            rules (:rules (inputs in arguments))
+            defs  (multi-rules rules)
+            alts  (when (seq defs)
+                    (choices (:where qm) defs (vars qm) 8))
+            names (set (map ffirst rules))
+            calls (fn [where]
+                    (some #(and (seq? %) (contains? names (first %)))
+                          (tree-seq coll? seq where)))
+            kept  (keep-indexed (fn [i binding] (when-not (= '% binding) i))
+                                in)]
         (when alts
-          (mapv #(assoc qm :where %) alts))))))
+          (mapv (fn [where]
+                  (if (calls where)
+                    {:query (assoc qm :where where) :arguments arguments}
+                    {:query     (assoc qm :where where
+                                       :in (mapv in kept))
+                     :arguments (mapv (vec arguments) kept)}))
+                alts))))))
 
 (defn drops-entity?
   "Whether a query without aggregates reads one explicit source only, through

@@ -58,13 +58,10 @@
                      (or [?e :b ?b] [?e :b ?b])]]
           (is (= 12 (ordinary form db) (d/q form db)))
           (is (not= :factored-count (operator db form)))))
-      (testing "filters, shared variables and other aggregates"
+      (testing "filters, shared variables and incomplete identity"
         (doseq [form [(into grouped '[[(< ?a ?b)]])
                       '[:find ?e (count ?a) :where [?e :a ?a] [?e :b ?a]]
-                      '[:find ?e (count ?a) :where [?e :a ?a] [?e :b ?b]]
-                      '[:find ?e (avg ?a) :with ?b :where [?e :a ?a] [?e :b ?b]]
-                      '[:find ?e (count-distinct ?a) :with ?b
-                        :where [?e :a ?a] [?e :b ?b]]]]
+                      '[:find ?e (count ?a) :where [?e :a ?a] [?e :b ?b]]]]
           (is (not= :factored-count (operator db form)))
           (is (= (set (ordinary form db)) (set (d/q form db)))))))))
 
@@ -419,3 +416,123 @@
         (let [plan (d/explain {:run? true} query db lo hi)]
           (is (= :factored-sum (get-in plan [:fused-aggregation :operator])))
           (is (= expected (run [lo hi]) (:result plan))))))))
+
+(def ^:private product
+  '[:find (count ?e) . :with ?a ?b ?c
+    :where [?e :a ?a] [?e :b ?b] [?e :c ?c]])
+
+(def ^:private statistics
+  '[:find ?e (count ?a) (sum ?a) (avg ?b) (min ?a) (max ?b)
+          (count-distinct ?c)
+    :where [?e :a ?a] [?e :b ?b] [?e :c ?c]])
+
+(defn- check-product [db form op]
+  (let [want (ordinary form db)
+        plan (d/explain {:run? true} form db)
+        norm (if (and (seq? want)
+                      (not-any? #{:order-by} form))
+               set identity)]
+    (is (= op (get-in plan [:fused-aggregation :operator])) (pr-str form))
+    (is (= (norm want) (norm (:result plan))) (pr-str form))))
+
+(deftest independent-branches
+  (with-open [conn (d/create-conn nil {:a many :b many :c many :d many})]
+    (d/transact! conn [{:db/id 1 :a [-3 1] :b [1 3 4] :c [5 6] :d [7]}
+                       {:db/id 2 :a [0 1] :b [-5] :c [6] :d [7 8 9]}
+                       {:db/id 3 :a [1] :b [4] :d [7]}
+                       {:db/id 4 :b [1] :c [5]}
+                       {:db/id 5 :a [0] :c [5]}])
+    (let [db     @conn
+          global '[:find [(avg ?a) (avg ?e) (sum ?b) (sum ?e)
+                          (min ?a) (max ?c) (count-distinct ?e) (count ?a)]
+                   :where [?e :a ?a] [?e :b ?b] [?e :c ?c]]
+          fourth '[:find (sum ?a) . :with ?e ?b ?c ?d
+                   :where [?e :a ?a] [?e :b ?b] [?e :c ?c] [?e :d ?d]]]
+      (is (= 14 (d/q product db)))
+      (is (= -9 (d/q fourth db)))
+      (is (= #{[1 12 -12 (double 8/3) -3 4 2] [2 2 1 -5.0 0 -5 1]}
+             (set (d/q statistics db))))
+      (is (= [(double -11/14) (double 8/7) 22 16 -3 6 2 14]
+             (d/q global db)))
+      (doseq [[form op] [[product :factored-count]
+                         [fourth :factored-sum]
+                         [global :factored-aggregate]
+                         [statistics :factored-aggregate]
+                         [(assoc product 1 '(avg ?e)) :factored-avg]
+                         [(assoc grouped 2 '(avg ?a)) :factored-avg]
+                         [(assoc grouped 2 '(count-distinct ?a))
+                          :factored-count-distinct]
+                         [(assoc grouped 2 '(max ?a)) :factored-max]
+                         [(assoc grouped 2 '(min ?a)) :factored-min]]]
+        (check-product db form op))
+      (let [form (into statistics '[:having [(> (count ?a) 2)]
+                                    :order-by [?e :desc] :limit 1])]
+        (check-product db form :factored-aggregate)
+        (is (= [1] (mapv first (d/q form db)))))
+      (testing "independent variables can read the same attribute"
+        (let [form '[:find (sum ?x) ?e (count-distinct ?z) :with ?y ?w
+                     :where [?e :a ?x] [?e :a ?y] [?e :b ?z] [?e :a ?w]]]
+          (check-product db form :factored-aggregate)
+          (is (= #{[-24 1 3] [4 2 1] [1 3 1]} (set (d/q form db))))))
+
+      (testing "incomplete identity, correlated branches and global distinct"
+        (doseq [form ['[:find (count ?a) . :with ?e ?b
+                        :where [?e :a ?a] [?e :b ?b] [?e :c ?c]]
+                      '[:find (count ?e) . :with ?a ?b
+                        :where [?e :a ?a] [?e :b ?b] [?e :c ?a]]
+                      '[:find (count-distinct ?c) . :with ?e ?a ?b
+                        :where [?e :a ?a] [?e :b ?b] [?e :c ?c]]
+                      '[:find (min 2 ?a) . :with ?e ?b ?c
+                        :where [?e :a ?a] [?e :b ?b] [?e :c ?c]]]]
+          (is (not (contains? #{:factored-count :factored-min
+                                :factored-count-distinct}
+                              (operator db form))))
+          (is (= (ordinary form db) (d/q form db))))))))
+
+(deftest sparse-branch-statistics
+  (with-open [conn (d/create-conn nil (array-map :c many :k many
+                                                 :a many :b many))]
+    (let [rng  (Random. 396)
+          draw #(vec (repeatedly (.nextInt rng 7)
+                                 (fn [] (- (.nextInt rng 11) 5))))]
+      (d/transact! conn (for [e (range 1 129)]
+                          {:db/id e :a (draw) :b (draw) :c (draw) :k (draw)})))
+    (d/transact! conn [{:db/id 130 :k [12]} {:db/id 131 :k [12]}])
+    (doseq [form [(conj statistics '[?e :k -1])
+                  (into statistics '[[?e :k ?k] [(<= -2 ?k)] [(< ?k 4)]])
+                  (conj statistics '[?e :k 12])
+                  (conj product '[?e :k 3])]
+            access [:scan :probe]]
+      (binding [factored/*filter-access* access]
+        (let [db   @conn
+              plan (d/explain {:run? true} form db)
+              norm (if (= (second form) '?e) set identity)]
+          (is (= access (get-in plan [:fused-aggregation :access]))
+              (pr-str form))
+          (is (= (norm (ordinary form db)) (norm (:result plan)))))))))
+
+(deftest large-product
+  (with-open [conn (d/create-conn nil {:a many})]
+    (d/transact! conn [{:db/id 1 :a (vec (range 100))}])
+    (let [form    '[:find (count ?e) . :with ?a ?b ?c ?d ?f ?g
+                    :where [?e :a ?a] [?e :a ?b] [?e :a ?c]
+                           [?e :a ?d] [?e :a ?f] [?e :a ?g]]
+          context (execute/plan-context* (cache/parsed-q form) [@conn])
+          plan    (::factored/plan context)]
+      ;; Avoid materializing a trillion rows if plan selection regresses.
+      (when (is (= :factored-count (get-in plan [:summary :operator])))
+        (is (= [[1000000000000]]
+               (get-in (factored/execute context plan)
+                       [:fused-aggregation :rows])))))))
+
+(deftest multi-aggregate-overflow
+  (with-open [conn (d/create-conn nil {:a many :b many :c many})]
+    (d/transact! conn [{:db/id 1 :a [1 Long/MAX_VALUE] :b [1]}
+                       {:db/id 2 :a [-1 2] :b [3] :c [4 5]}])
+    (check-product @conn statistics :factored-aggregate)
+    (d/transact! conn [[:db/add 1 :c 10]])
+    (let [form '[:find (avg ?a) . :with ?b ?c ?e
+                 :where [?e :a ?a] [?e :b ?b] [?e :c ?c]]]
+      (is (thrown? ArithmeticException (ordinary form @conn)))
+      (is (thrown? ArithmeticException (d/q form @conn))))
+    (check-product @conn (assoc grouped 2 '(max ?a)) :factored-max)))

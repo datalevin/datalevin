@@ -819,7 +819,8 @@
                  (apply d/q form args))
                (:result p)))))
     (let [p (apply d/explain {:run? true} total (repeat 5 pairs))]
-      (is (= [2 3] (get-in p [:plan :path-lengths])))
+      (is (= :generic-count (get-in p [:plan :operator])))
+      (is (nil? (get-in p [:plan :path-lengths])))
       (is (= 256 (:result p))))))
 
 (deftest collapsed-five-cycle-paths

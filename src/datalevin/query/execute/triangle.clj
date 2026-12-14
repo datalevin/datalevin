@@ -11,6 +11,7 @@
   "Intersect triangle edges and join paths in cyclic queries."
   (:require
    [datalevin.parser :as dp]
+   [datalevin.query.execute.result :as result]
    [datalevin.query.execute.triangle-index :as index]
    [datalevin.query.optimizer.generic-join :as generic]
    [datalevin.query.optimizer.triangle :as planner]
@@ -236,7 +237,7 @@
           (generic/choice pattern sizes))))))
 
 (defn- constrained-plan
-  [context db? {:keys [symbols incidence sizes pair?] :as choice} checks]
+  [context db? {:keys [symbols incidence sizes pair? checks] :as choice}]
   (let [database (get-in context [:sources '$])
         live     (set symbols)]
     (cond
@@ -278,13 +279,14 @@
         (when (or (<= 4 (count edges))
                   (= :force generic/*strategy*))
           (when-let [pattern (generic/pattern symbols edges)]
-            (let [labels (distinct (map peek edges))
-                  checks (keep-indexed #(when-not (core? %2) (nth where %1))
-                                       links)]
+            (let [labels  (distinct (map peek edges))
+                  checks  (keep-indexed #(when-not (core? %2) (nth where %1))
+                                        links)
+                  pattern (-> pattern
+                              (assoc :checks (vec checks))
+                              (assoc-in [:summary :operator] kind))]
               (when-let [choice (generic-inputs context db? labels pattern)]
-                (constrained-plan context db?
-                                  (assoc-in choice [:summary :operator] kind)
-                                  (vec checks))))))))))
+                (constrained-plan context db? choice)))))))))
 
 (defn- eligible?
   [{:keys [rels rules access-plans aggregate-enrichment post-top-k-enrichment]}]
@@ -370,13 +372,15 @@
   [^IPersistentCollection rows [i j k]]
   (fn [a b c]
     (let [values [a b c]]
-      (.cons rows [(values i) (values j) (values k)]))))
+      (.cons rows (object-array [(values i) (values j) (values k)])))))
 
 (defn- build-graphs
   "Scan each relation once, building only the requested directions."
-  [context {:keys [lmdb aids]} steps]
-  (let [graphs (into {} (map #(vector % (LongObjectHashMap.)))
-                     (distinct steps))]
+  [context {:keys [lmdb aids sizes]} steps]
+  ;; Limit initial allocation when many edges may share one key.
+  (let [graphs (into {} (for [[label :as step] (distinct steps)
+                              :let [n (min 16384 (get sizes label 0))]]
+                          [step (LongObjectHashMap. (int n))]))]
     (loop [remaining (distinct (map first steps))
            edges     0]
       (if-let [label (first remaining)]
@@ -418,7 +422,9 @@
   [context report symbols rows n]
   (let [done (assoc context :rels [] :late-clauses [])]
     (if rows
-      (assoc done :result-set rows :terminal-collected-symbols symbols
+      ;; Both traversals emit exactly one tuple per visible assignment.
+      (assoc done :result-set (result/indexed-unique-result-set rows)
+             :terminal-collected-symbols symbols
              :triangle-join-plan report)
       (assoc done :fused-aggregation-plan report
              :fused-aggregation
@@ -447,7 +453,7 @@
     (let [{:keys [levels columns order paths]}
           (generic/prepare choice indexes)
           rows  (when (= :generic-join (:operator summary))
-                  (sp/new-spillable-set))
+                  (sp/new-spillable-vector))
           [depth pred] (path-test context order (:path-filters summary))
           n     (if paths
                   (GenericJoin/joinPaths (first paths) (second paths)
@@ -457,7 +463,8 @@
                     (when rows (GenericJoin/project columns rows))
                     domain (or depth -1) pred parallel/check!))
           info  (cond-> (assoc summary :edge-count edges :variable-order order
-                               :assignments n)
+                               :assignments n
+                               :adjacency-count (count indexes))
                   paths (assoc :path-lengths (mapv count paths)))]
       (finish context info symbols rows n))))
 
@@ -494,7 +501,7 @@
 (defn- execute-terminal
   [context {:keys [summary symbols columns]} visit]
   (let [out  (when (= :triangle-join (:operator summary))
-               (sp/new-spillable-set))
+               (sp/new-spillable-vector))
         emit (when out (collector out columns))]
     (when-let [[edges n] (visit emit)]
       (let [report (assoc summary :edge-count edges :triangles n)]

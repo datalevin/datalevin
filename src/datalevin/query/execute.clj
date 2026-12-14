@@ -536,11 +536,11 @@
             execute-materialized-plan))
 
     (or (::plan-grouped-reference/plan context) (::factored/plan context))
-    (let [pair-plan (::factored/plan context)
-          plan      (or pair-plan (::plan-grouped-reference/plan context))
-          result    (if pair-plan
-                      (factored/execute context plan)
-                      (plan-grouped-reference/execute context plan))]
+    (let [product (::factored/plan context)
+          plan    (or product (::plan-grouped-reference/plan context))
+          result  (if product
+                    (factored/execute context plan)
+                    (plan-grouped-reference/execute context plan))]
       (cond
         (:fallback result)
         (-> context

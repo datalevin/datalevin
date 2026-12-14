@@ -100,21 +100,22 @@
   each charging its rows as results, and return the set union of their
   rows; a row two variants return is charged twice. An explanation is the
   first variant's, with each variant's query and plan."
-  [runtime variants arguments options explain-options]
+  [runtime variants options explain-options]
   (if (nil? explain-options)
     (let [rows (spill/new-spillable-set
                  nil {:spill-threshold Long/MAX_VALUE})]
-      (doseq [variant variants
-              row     (program/query! runtime variant arguments options
-                                      nil)]
+      (doseq [{:keys [query arguments]} variants
+              row (program/query! runtime query arguments options nil)]
         (control/check-active! (:control runtime))
         (.cons ^IPersistentCollection rows row))
       rows)
-    (let [plans (mapv #(program/explain! runtime % arguments
-                                         explain-options options)
+    (let [plans (mapv (fn [{:keys [query arguments]}]
+                        (program/explain! runtime query arguments
+                                          explain-options options))
                       variants)]
       (assoc (first plans) :rule-variants
-             (mapv (fn [variant plan] {:query (structure variant) :plan plan})
+             (mapv (fn [{:keys [query]} plan]
+                     {:query (structure query) :plan plan})
                    variants plans)))))
 
 (defn- memory-limit?
@@ -234,7 +235,7 @@
            (some? rewrite) (if first? (attempt rewrite) (fallback rewrite))
            ;; Rule bodies can plan better alone: rerun once per body.
            (some? unions)
-           (fallback #(unioned % unions arguments options explain-options))
+           (fallback #(unioned % unions options explain-options))
            ;; A projection without its entity can repeat rows: rerun with
            ;; the provider's DISTINCT.
            (pre-aggregate/drops-entity? query)

@@ -1071,8 +1071,10 @@
 (defn try-union!
   "Run a `where` that is one `or-join` of whole conjunctions as one fragment
   per branch, on sessions acquired once: each branch reads the same
-  snapshots and plans like the query with that body alone. Return nil
-  before acquisition unless every branch runs as a fragment."
+  snapshots and plans like the query with that body alone. A branch of a
+  relation that is not a fragment can run as one whole relational query
+  instead. Return nil before acquisition unless every branch runs one of
+  these ways."
   [runtime compilation input execute? compile-prefix compile-branch]
   (when-let [{:keys [elements aggregate? branches query]}
              (union-shape compilation input)]
@@ -1084,17 +1086,28 @@
                                    :qorig-where %
                                    :qwhere (parser/parse-where %)))))
                 branches)
-          shapes (mapv #(plan! runtime % input) compilations)]
-      (when (every? some? shapes)
+          shapes (mapv #(plan! runtime % input) compilations)
+          ;; Partial aggregates come from fragments only.
+          plans  (mapv (fn [shape branch]
+                         (when (and (nil? shape) (not aggregate?))
+                           (relational/branch-plan! runtime branch input)))
+                       shapes compilations)]
+      (when (every? some? (map #(or %1 %2) shapes plans))
         (let [readies (volatile! [])
               primary (volatile! nil)]
           (try
-            (when (every?
-                    (fn [shape]
-                      (when-let [ready (prepare-run! runtime shape input
-                                                     execute? compile-prefix)]
-                        (vswap! readies conj ready)))
-                    shapes)
+            (when-let [prepared
+                       (reduce
+                         (fn [out shape]
+                           (if (nil? shape)
+                             (conj out nil)
+                             (if-let [ready (prepare-run! runtime shape input
+                                                          execute?
+                                                          compile-prefix)]
+                               (do (vswap! readies conj ready)
+                                   (conj out ready))
+                               (reduced nil))))
+                         [] shapes)]
               (let [groups  (session/acquire! runtime (:prepared compilation))
                     parsed  (get-in compilation [:compiled :parsed])
                     ;; A plain relation is the set union of its branches'
@@ -1115,10 +1128,17 @@
                   (let [hold!   (when-not direct?
                                   (fn [token] (vswap! branches conj token)))
                         results
-                        (mapv #(:result (run-prepared!
-                                          runtime %1 %2 groups execute? nil
-                                          (not direct?) hold!))
-                              compilations @readies)
+                        (mapv (fn [branch ready plan]
+                                (cond
+                                  ready
+                                  (:result (run-prepared!
+                                             runtime branch ready groups
+                                             execute? nil (not direct?)
+                                             hold!))
+                                  execute?
+                                  ((if direct? relational/run! relational/rows!)
+                                   runtime (assoc plan :group (first groups)))))
+                              compilations prepared plans)
                         new-set #(spill/new-spillable-set
                                    nil {:spill-threshold Long/MAX_VALUE})]
                     (cond

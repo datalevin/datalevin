@@ -20,12 +20,16 @@
    [datalevin.join :as j]
    [datalevin.pipe :as p]
    [datalevin.query.optimizer.range :as qor]
+   [datalevin.query.parallel :as parallel]
    [datalevin.query.plan.columns :as cols]
    [datalevin.query.predicate :as qpred]
    [datalevin.relation :as r]
+   [datalevin.storage.columns :as columns]
    [datalevin.timeout :as timeout])
   (:import
-   [java.util List]
+   [datalevin.cpp ColumnHashJoin]
+   [datalevin.storage Store]
+   [java.util Collection List]
    [java.util.concurrent CompletableFuture ConcurrentHashMap]
    [datalevin.db DB]
    [org.eclipse.collections.impl.list.mutable FastList]))
@@ -56,19 +60,35 @@
 (declare hash-join-execute-into)
 
 (defn hash-join-execute
-  [db in-cols tgt-steps ^List tuples execute-steps]
+  [db in-cols tgt-steps ^List tuples execute-steps target]
   (let [out (FastList. (.size tuples))]
-    (hash-join-execute-into db in-cols tgt-steps tuples out execute-steps)
+    (hash-join-execute-into db in-cols tgt-steps tuples out
+                            execute-steps target)
     out))
 
 (defrecord HashJoinCountSink [total])
 
+(defn column-join-into
+  "Return true only after a complete join. Never retry after a sink error."
+  [{:keys [^Store store attrs width left-key right-key]} ^List tuples sink]
+  (when (and store
+             (instance? Collection sink))
+    (columns/with-input
+      (.-column-pool store) store (.-lmdb store) attrs
+      (fn [parts slots rows]
+        (when (or (< 1 (count attrs))
+                  (<= rows (.size tuples)))
+          (ColumnHashJoin/join tuples width left-key parts slots right-key
+                               sink parallel/check!))))))
+
 (defn hash-join-execute-into
-  ([db in-cols tgt-steps tuples sink execute-steps]
+  ([db in-cols tgt-steps tuples sink execute-steps target]
    (when (and tuples
               (pos? (.size ^List tuples)))
-     (let [tgt-rel (execute-steps nil db tgt-steps)]
-       (hash-join-execute-into in-cols tgt-rel tuples sink))))
+     (if (column-join-into target tuples sink)
+       sink
+       (let [tgt-rel (execute-steps nil db tgt-steps)]
+         (hash-join-execute-into in-cols tgt-rel tuples sink)))))
   ([in-cols tgt-rel tuples sink]
    (when (and tuples
               (pos? (.size ^List tuples)))
@@ -80,15 +100,19 @@
          (j/hash-join-into in-rel tgt-rel sink))))))
 
 (defn normal-hash-join-execute-pipe
-  [db in-cols tgt-steps src sink execute-steps]
-  (let [tgt-rel (execute-steps nil db tgt-steps)
+  [db in-cols tgt-steps src sink execute-steps target]
+  ;; Do not hold a lease while waiting on an upstream producer.
+  (let [tgt-rel (when-not target (execute-steps nil db tgt-steps))
         input   (FastList.)]
     (when src
       (loop []
         (when-let [tuple (p/produce src)]
           (.add input tuple)
           (recur))))
-    (hash-join-execute-into in-cols tgt-rel input sink)))
+    (if target
+      (hash-join-execute-into db in-cols tgt-steps input sink execute-steps
+                              target)
+      (hash-join-execute-into in-cols tgt-rel input sink))))
 
 (defn- sip-target-attr
   [link]

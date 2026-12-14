@@ -298,3 +298,81 @@
                    (form '[:find ?b ?c ?a] edges)
                    (form '[:find (count ?a) . :with ?b] edges)]]
       (is (= (ordinary query rows) (d/q query rows))))))
+
+(deftest skewed-cycle-midpoint
+  ;; Starting at ?a, either ?c or ?d can close this cycle. Expanding
+  ;; through ?d would pair every incoming edge with 128 outgoing edges.
+  (let [ids    (range 256)
+        pairs  (mapv (juxt identity identity) ids)
+        inputs [(mapv #(vector -1 %) ids)
+                pairs
+                (mapv #(vector % (mod % 2)) ids)
+                (mapv #(vector (mod % 2) %) ids)
+                (mapv #(vector % -1) ids)]
+        head   '[:find (count ?a) . :with ?b ?c ?d ?e
+                 :in $ab $bc $cd $de $ea :where]
+        edges  '[[$ab ?a ?b] [$bc ?b ?c] [$cd ?c ?d]
+                 [$de ?d ?e] [$ea ?e ?a]]]
+    (doseq [order [edges (reverse edges)]]
+      (let [form (into head order)
+            p    (apply d/explain {:run? true} form inputs)]
+        (is (= [2 3] (get-in p [:plan :path-lengths])))
+        (is (= '[?a ?e ?d ?c ?b] (get-in p [:plan :variable-order])))
+        (is (= 32768 (:result p) (apply ordinary form inputs)))))))
+
+(deftest distinct-cycle-output
+  (let [rows (padded [[-1 0] [0 -1] [1 0] [0 1] [0 0] [0 1]])]
+    (doseq [n [4 5 8]
+            :let [edges (ring n)
+                  pair  (form '[:find ?x2 ?x0] edges)
+                  total (form '[:find (count ?x2) . :with ?x0] edges)
+                  value (d/q pair rows)]]
+      (is (= (ordinary pair rows) value))
+      (is (= (count value) (d/q total rows)))
+      (is (contains? value [0 0])))
+    ;; Exercise result vectors beyond the width of a single vector tail.
+    (let [edges (ring 33)
+          query (form (into [:find] (map second edges)) edges)
+          data  (mapv (juxt identity identity) (range 256))
+          value (d/q query data)]
+      (is (= (set (for [i (range 256)] (vec (repeat 33 i)))) value)))))
+
+(deftest independent-counts-respect-edge-sources
+  ;; The first two extensions share both inputs. The third has its own
+  ;; endpoint domain even when it is bound from the same variables.
+  (let [rows  (padded [[1 2] [1 3] [1 4] [1 5] [2 3] [2 4] [2 5]])
+        other (padded [[1 6] [2 6] [1 7] [2 7]])
+        form  '[:find (count ?a) . :with ?b ?c ?d ?e :in $r $s
+                :where [$r ?a ?b] [$r ?a ?c] [$r ?b ?c]
+                [$r ?a ?d] [$r ?b ?d] [$s ?a ?e] [$s ?b ?e]]]
+    (is (= 18 (ordinary form rows other) (d/q form rows other)))
+    (is (nil? (d/q form rows (padded []))))
+    (let [filtered (conj form '[(< ?c ?d)])]
+      (is (= 6 (ordinary filtered rows other) (d/q filtered rows other))))))
+
+(deftest functional-prefix-directs-index-builds
+  (let [schema {:moderator {:db/valueType :db.type/ref}
+                :tag       many-ref
+                :interest  many-ref}
+        edges  '[:where [?p :interest ?x] [?f :tag ?y]
+                 [?f :moderator ?p] [?f :tag ?x] [?p :interest ?y]]
+        full   (into '[:find ?y ?p ?x ?f] edges)
+        total  (into '[:find (count ?x) . :with ?y ?p ?f] edges)
+        part   (into '[:find ?p ?x] edges)]
+    (with-open [conn (d/create-conn nil schema)]
+      (d/transact! conn
+                   (vec (mapcat (fn [i]
+                                  [{:db/id i :interest [901 902]}
+                                   {:db/id (+ 300 i) :moderator i
+                                    :tag [901 902]}])
+                                (range 1 257))))
+      (doseq [form [full total]]
+        (let [p (d/explain {:run? true} form @conn)]
+          (is (= '[?f ?p] (take 2 (get-in p [:plan :variable-order]))))
+          (is (= 3 (get-in p [:plan :adjacency-count])))
+          (is (= 1024 (get-in p [:plan :assignments])))
+          (is (= (ordinary form @conn) (:result p)))))
+      (let [p (d/explain {:run? true} part @conn)]
+        (is (= 6 (get-in p [:plan :adjacency-count])))
+        (is (= 512 (count (:result p))))
+        (is (= (ordinary part @conn) (:result p)))))))

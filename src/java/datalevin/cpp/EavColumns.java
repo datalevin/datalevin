@@ -26,11 +26,8 @@ import org.eclipse.collections.impl.list.mutable.FastList;
  * before the consumer sees the borrowed row. After sealing, all cursors and
  * scratch cells belong to the readers. No LMDB buffers survive the scan.
  */
-public final class EavColumns {
-    public static final int LONG = -1;
-    public static final int DOUBLE = -2;
+public final class EavColumns implements ColumnInput {
     // Positive layout entries give a bounded string dictionary capacity.
-    private static final int ROWS = 4096;
     private static final int MAX_CHARS = EavStringCache.MAX_KEY_BYTES;
 
     private static final class Codes {
@@ -90,7 +87,7 @@ public final class EavColumns {
     }
 
     public EavColumns(int[] layout, AtomicLong remaining) {
-        this.layout = layout;
+        this.layout = layout.clone();
         this.remaining = remaining;
         blockBytes = blockBytes(layout);
         strings = new String[layout.length][];
@@ -123,6 +120,7 @@ public final class EavColumns {
     }
 
     private boolean add(Object[] row, int[] columns) {
+        if (writers == null) throw new IllegalStateException("Sealed");
         count++;
         if (full) return true;
         int i = (int) (size % ROWS);
@@ -246,9 +244,32 @@ public final class EavColumns {
         return out;
     }
 
-    /** Replay only the requested source slots, in original entity order. */
-    public void fold(int[] sources, int[] columns, Object[] row, IFn consume,
-                     IFn check) {
+    public boolean dense() { return dense; }
+    public int blockCount() { return blocks.size(); }
+    public int kind(int slot) { return slot == ENTITY ? LONG : layout[slot]; }
+
+    private void requireSealed() {
+        if (writers != null || !valid)
+            throw new IllegalStateException("Unpublished columns");
+    }
+
+    public String dictionaryValue(int slot, int code) {
+        requireSealed();
+        return strings[slot][code];
+    }
+
+    public Block block(int index) {
+        requireSealed();
+        long start = (long) index * ROWS;
+        return new Block(layout, strings, blocks.get(index), dense,
+                         first + start,
+                         (int) Math.min(ROWS, size - start));
+    }
+
+    /** Unfiltered replay of stored slots. Keep selection out of this loop. */
+    public void fold(int[] sources, int[] columns, Object[] row,
+                     IFn consume, IFn check) {
+        requireSealed();
         DoubleCell[] cells = new DoubleCell[sources.length];
         for (int j = 0; j < sources.length; j++) {
             if (row[columns[j]] instanceof DoubleCell cell) cells[j] = cell;

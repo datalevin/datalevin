@@ -10,7 +10,6 @@
 package datalevin.utl;
 
 import clojure.lang.IPersistentCollection;
-import clojure.lang.PersistentVector;
 import org.eclipse.collections.api.iterator.LongIterator;
 import org.eclipse.collections.api.set.primitive.LongSet;
 import org.eclipse.collections.impl.map.mutable.primitive.LongLongHashMap;
@@ -33,6 +32,7 @@ public final class GenericJoin {
         final LongSet[] sets;
         LongIterator candidates;
         int driver;
+        boolean repeated;
 
         Level(List<Probe> constraints, LongSet domain) {
             probes = constraints.toArray(Probe[]::new);
@@ -64,6 +64,15 @@ public final class GenericJoin {
             return true;
         }
 
+        boolean sameInputs(Level other) {
+            if (probes.length != other.probes.length) return false;
+            for (int i = 0; i < probes.length; i++) {
+                Probe a = probes[i], b = other.probes[i];
+                if (a.parent != b.parent || a.graph != b.graph) return false;
+            }
+            return true;
+        }
+
         long count(long[] row, Runnable check) {
             if (!open(row)) return 0;
             if (sets.length == 1) return sets[0].size();
@@ -78,44 +87,34 @@ public final class GenericJoin {
     }
 
     /**
-     * Propagate path counts one hop at a time. The first adjacency list
-     * already contains distinct neighbors with multiplicity one. On the
-     * last hop, intersect with the other arm's endpoints when available.
+     * Propagate multiplicities up to the last hop. The first adjacency
+     * list already has distinct neighbors with multiplicity one.
      */
-    private static LongLongHashMap endpoints(
-            LongSet sources, List<LongObjectHashMap<LongHashSet>> path,
-            boolean distinct, LongSet ends, Runnable check) {
-        LongLongHashMap counts = null;
+    private static LongLongHashMap extend(
+            LongSet sources, LongLongHashMap weights,
+            LongObjectHashMap<LongHashSet> graph, boolean distinct,
+            Runnable check) {
+        var next = new LongLongHashMap();
         int steps = 0;
-        for (int i = 1; i < path.size() && !sources.isEmpty(); i++) {
-            var graph = path.get(i);
-            var next = new LongLongHashMap();
-            LongSet allowed = i == path.size() - 1 ? ends : null;
-            for (var it = sources.longIterator(); it.hasNext();) {
+        for (var it = sources.longIterator(); it.hasNext();) {
+            if ((++steps & 4095) == 0) check.run();
+            long x = it.next();
+            LongSet ys = graph.get(x);
+            if (ys == null) continue;
+            long n = weights == null ? 1 : weights.get(x);
+            for (var dest = ys.longIterator(); dest.hasNext();) {
                 if ((++steps & 4095) == 0) check.run();
-                long x = it.next();
-                LongSet ys = graph.get(x);
-                if (ys == null) continue;
-                long n = counts == null ? 1 : counts.get(x);
-                boolean swap = allowed != null && allowed.size() < ys.size();
-                LongSet other = swap ? ys : allowed;
-                var candidates = (swap ? allowed : ys).longIterator();
-                while (candidates.hasNext()) {
-                    if ((++steps & 4095) == 0) check.run();
-                    long y = candidates.next();
-                    if (other != null && !other.contains(y)) continue;
-                    next.put(y, distinct ? 1 : Math.addExact(next.get(y), n));
-                }
+                long y = dest.next();
+                next.put(y, distinct ? 1 : Math.addExact(next.get(y), n));
             }
-            counts = next;
-            sources = counts.keySet();
         }
-        return counts;
+        return next;
     }
 
     /**
-     * Both arcs have at least two edges. Multiply their multiplicities
-     * for a full count, or emit each pair of endpoints only once.
+     * Advance the first path fully. Fold the second path's last hop
+     * directly into the result instead of building another endpoint map.
+     * Each path has at least two edges.
      */
     public static long joinPaths(
             List<LongObjectHashMap<LongHashSet>> left,
@@ -127,23 +126,54 @@ public final class GenericJoin {
         }
         long total = 0;
         var starts = left.get(0).keySet().longIterator();
+        var closing = right.get(right.size() - 1);
+        int steps = 0;
         while (starts.hasNext()) {
             check.run();
             long x = starts.next();
-            var neighbors = right.get(0).get(x);
-            if (neighbors == null) continue;
-            var a = endpoints(left.get(0).get(x), left, distinct, null, check);
-            if (a.isEmpty()) continue;
-            var b = same ? a :
-                endpoints(neighbors, right, distinct, a.keySet(), check);
-            var it = b.keySet().longIterator();
-            int steps = 0;
-            while (it.hasNext()) {
+            LongSet bs = right.get(0).get(x);
+            if (bs == null) continue;
+            LongSet as = left.get(0).get(x);
+            LongLongHashMap a = null;
+            for (int i = 1; i < left.size() && !as.isEmpty(); i++) {
+                a = extend(as, a, left.get(i), distinct, check);
+                as = a.keySet();
+            }
+            if (as.isEmpty()) continue;
+            if (same) {
+                for (var it = as.longIterator(); it.hasNext();) {
+                    if ((++steps & 4095) == 0) check.run();
+                    long y = it.next();
+                    if (rows != null) rows.cons(new Object[]{x, y});
+                    long n = a.get(y);
+                    total = Math.addExact(total, Math.multiplyExact(n, n));
+                }
+                continue;
+            }
+            LongLongHashMap b = null;
+            for (int i = 1; i < right.size() - 1 && !bs.isEmpty(); i++) {
+                b = extend(bs, b, right.get(i), distinct, check);
+                bs = b.keySet();
+            }
+            for (var it = bs.longIterator(); it.hasNext();) {
                 if ((++steps & 4095) == 0) check.run();
-                long y = it.next();
-                if (rows != null) rows.cons(PersistentVector.create(x, y));
-                total = Math.addExact(total, Math.multiplyExact(a.get(y),
-                                                                b.get(y)));
+                long z = it.next();
+                LongSet ends = closing.get(z);
+                if (ends == null) continue;
+                long n = b == null ? 1 : b.get(z);
+                boolean swap = as.size() < ends.size();
+                var candidates = (swap ? as : ends).longIterator();
+                while (candidates.hasNext()) {
+                    if ((++steps & 4095) == 0) check.run();
+                    long y = candidates.next();
+                    if (swap && !ends.contains(y)) continue;
+                    long m = a.get(y);
+                    if (m == 0) continue;
+                    // Zero preserves the iterator while consuming this pair.
+                    if (distinct) a.put(y, 0);
+                    if (rows != null) rows.cons(new Object[]{x, y});
+                    total = Math.addExact(total, Math.multiplyExact(n, m));
+                }
             }
         }
         return total;
@@ -157,7 +187,7 @@ public final class GenericJoin {
             for (int i = 0; i < columns.length; i++) {
                 tuple[i] = row[columns[i]];
             }
-            sink.cons(PersistentVector.create(tuple));
+            sink.cons(tuple);
         };
     }
 
@@ -181,6 +211,13 @@ public final class GenericJoin {
         // Once every parent is bound, the remaining choices are independent.
         int split = sink == null && width == levels.length &&
                     lastParent < width - 2 ? lastParent : -1;
+        // Adjacent independent variables with the same inputs have the
+        // same number of choices for every prefix.
+        if (split >= 0) {
+            for (int i = split + 2; i < width; i++) {
+                levels[i].repeated = levels[i].sameInputs(levels[i - 1]);
+            }
+        }
         long[] row = new long[levels.length];
         long count = 0;
         int steps = 0;
@@ -199,8 +236,12 @@ public final class GenericJoin {
             if (depth == filterDepth && !filter.test(row)) continue;
             if (depth == split) {
                 long n = 1;
+                long choices = 0;
                 for (int i = depth + 1; i < width && n != 0; i++) {
-                    n = Math.multiplyExact(n, levels[i].count(row, check));
+                    if (!levels[i].repeated) {
+                        choices = levels[i].count(row, check);
+                    }
+                    n = Math.multiplyExact(n, choices);
                 }
                 count = Math.addExact(count, n);
                 continue;

@@ -16,6 +16,7 @@
    [datalevin.db :as db]
    [datalevin.inline :as inl :refer [assoc]]
    [datalevin.join :as j]
+   [datalevin.lmdb :as lmdb]
    [datalevin.pipe :as p]
    [datalevin.query.access :as qaccess]
    [datalevin.query.optimizer.count :as count-optimizer]
@@ -377,22 +378,6 @@
     "Carry a linked entity without scanning properties."))
 
 
-(defn hash-join-execute
-  [db in-cols tgt-steps ^List tuples]
-  (hash-join/hash-join-execute db in-cols tgt-steps tuples execute-steps))
-
-(defn hash-join-execute-into
-  ([db in-cols tgt-steps tuples sink]
-   (hash-join/hash-join-execute-into db in-cols tgt-steps tuples sink
-                                     execute-steps))
-  ([in-cols tgt-rel tuples sink]
-   (hash-join/hash-join-execute-into in-cols tgt-rel tuples sink)))
-
-(defn normal-hash-join-execute-pipe
-  [db in-cols tgt-steps src sink]
-  (hash-join/normal-hash-join-execute-pipe
-    db in-cols tgt-steps src sink execute-steps))
-
 (defn reusable-sip-bitmap
   [step]
   (hash-join/reusable-sip-bitmap step *sip-domains* *explain*))
@@ -419,6 +404,71 @@
   "Return the bound value variable of a full [entity value] initialization."
   [init]
   (when-not (:range init) (projected-init-key init)))
+
+(defn- full-merge? [init step]
+  (and (instance? MergeScanStep step)
+       (= 0 (:index step))
+       (nil? (:result step))
+       (seq (:attrs-v step))
+       (= (count (:attrs-v step)) (count (:vars step)))
+       (every? (fn [[_ {:keys [skip? pred fidx]}]]
+                 (not (or skip? pred fidx)))
+               (:attrs-v step))
+       (= (:cols step)
+          (into (:cols init)
+                (map (fn [[attr _] v] #{attr v})
+                     (:attrs-v step) (:vars step))))))
+
+(defn column-hash-target
+  "An ordinary hash join can borrow an unfiltered scalar scan. A merge
+  sorts by entity. A lone AVE scan needs a unique build key to make its
+  different input order unobservable."
+  [database in-cols steps]
+  (when (and (<= 1 (count steps) 2)
+             (instance? DB database)
+             (instance? Store (.-store ^DB database)))
+    (let [store ^Store (.-store ^DB database)
+          pool  (.-column-pool store)
+          init  (first steps)
+          step  (second steps)]
+      (when (and (seq (:entries @pool))
+                 (probe-init-key init)
+                 (or (nil? step) (full-merge? init step))
+                 (not (db/pending-tx-cache? database))
+                 (not (lmdb/writing? (.-lmdb store))))
+        (let [left   (cols->attrs in-cols)
+              right  (cols->attrs (:cols (or step init)))
+              attrs  (into [(:attr init)] (map first (:attrs-v step)))
+              [key & others] (filter left (keys right))]
+          (when (and key
+                     (empty? others)
+                     (or step (zero? (right key)))
+                     (= (count left) (count in-cols))
+                     (= (count right) (inc (count attrs)))
+                     (every? symbol? (keys right))
+                     (every? keyword? attrs)
+                     (apply distinct? attrs))
+            {:store store :attrs attrs :width (count left)
+             :left-key (left key) :right-key (right key)}))))))
+
+(defn hash-join-execute
+  [db in-cols tgt-steps ^List tuples]
+  (hash-join/hash-join-execute db in-cols tgt-steps tuples execute-steps
+                               (column-hash-target db in-cols tgt-steps)))
+
+(defn hash-join-execute-into
+  ([db in-cols tgt-steps tuples sink]
+   (hash-join/hash-join-execute-into
+     db in-cols tgt-steps tuples sink execute-steps
+     (column-hash-target db in-cols tgt-steps)))
+  ([in-cols tgt-rel tuples sink]
+   (hash-join/hash-join-execute-into in-cols tgt-rel tuples sink)))
+
+(defn normal-hash-join-execute-pipe
+  [db in-cols tgt-steps src sink]
+  (hash-join/normal-hash-join-execute-pipe
+    db in-cols tgt-steps src sink execute-steps
+    (column-hash-target db in-cols tgt-steps)))
 
 (defn- multi-key-probe-index [in-cols target-cols key]
   (let [input-vars (cols->attrs in-cols)]
