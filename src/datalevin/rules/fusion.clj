@@ -122,9 +122,47 @@
       (when (every? columns outputs)
         [(object-array ops) (int-array (map columns outputs))]))))
 
+(def ^:private compiler
+  (delay (requiring-resolve 'datalevin.rules.suffix-jvm/compile-loop)))
+
+(def ^:dynamic *observe-loop*
+  "Optional diagnostic for each batch executed by a compiled suffix."
+  nil)
+
+(def ^:private min-loop-bindings 1048576)
+
+(defn loop-planner
+  "Compile at most once per stage in a bounded invocation. Estimate binding
+  evaluations across rounds, crediting at most eight per row so even long
+  chains have enough loop iterations for JVM warmup. Check binding identity
+  since equal literals can have different numeric types."
+  [limit]
+  (let [per-round (inc (quot (dec min-loop-bindings) limit))
+        stage     (volatile! nil)]
+    (fn [rel forms outputs]
+      (let [attrs (:attrs rel)]
+        (when (and (<= 3 (count forms) 32)
+                   (<= (count outputs) 64)
+                   (<= (count attrs) 64)
+                   (<= per-round (* (min 8 (count forms))
+                                    (.size ^List (:tuples rel)))))
+          (let [plan
+                (or @stage
+                    (vreset! stage
+                             {:inputs  (keys attrs)
+                              :forms   forms
+                              :outputs outputs
+                              :run     (@compiler attrs forms outputs
+                                                  (first (:tuples rel)))}))]
+            (when (and (every? attrs (:inputs plan))
+                       (= outputs (:outputs plan))
+                       (= (count forms) (count (:forms plan)))
+                       (every? true? (map identical? forms (:forms plan))))
+              (:run plan))))))))
+
 (defn- run-rows!
   [rel inputs outputs [^objects operations ^ints indexes]
-   ^GroupedAggregate sink]
+   ^GroupedAggregate sink run]
   (let [^List tuples (:tuples rel)
         columns      (int-array (map (:attrs rel) inputs))
         row          (object-array (+ (count inputs) (alength operations)))
@@ -132,16 +170,24 @@
         borrowed     (when sink (object-array width))
         seen         (when-not sink (QueryKey$KeySet.))
         rows         (when-not sink (FastList.))
-        deadline     timeout/*deadline*]
-    (dotimes [i (.size tuples)]
-      (timeout/assert-time-left deadline)
-      (project! (.get tuples i) columns row)
-      (when (binding/project-row! operations row)
-        (if sink
-          (.add sink (project! row indexes borrowed))
-          (let [out (project! row indexes (object-array width))]
-            (when (.add seen (r/wrap-array out))
-              (.add rows out))))))
+        deadline     timeout/*deadline*
+        step
+        (fn [tuple]
+          (project! tuple columns row)
+          (when (binding/project-row! operations row)
+            (if sink
+              (.add sink (project! row indexes borrowed))
+              (let [out (project! row indexes (object-array width))]
+                (when (.add seen (r/wrap-array out))
+                  (.add rows out))))))]
+    (if run
+      (do
+        (when *observe-loop* (*observe-loop* run rel))
+        (run tuples (:attrs rel) #(timeout/assert-time-left deadline)
+             sink step))
+      (dotimes [i (.size tuples)]
+        (timeout/assert-time-left deadline)
+        (step (.get tuples i))))
     (when rows
       (r/with-unique-key (r/relation! (zipmap outputs (range)) rows) outputs))))
 
@@ -169,12 +215,15 @@
             inputs (keys (:attrs rel))
             plan   (when rel (program joined inputs suffix outputs))]
         (if plan
-          (run-rows!
-            rel inputs outputs plan
-            (when (and sink
-                       (or edge-key
-                           (r/unique-on? rel outputs)
-                           (integer-key? rel (last outputs))))
-              sink))
+          (let [target (when (and sink
+                                  (or edge-key
+                                      (r/unique-on? rel outputs)
+                                      (integer-key? rel (last outputs))))
+                         sink)
+                choose (:rule-loop ctx)
+                run    (when (and target
+                                  choose)
+                         (choose rel suffix outputs))]
+            (run-rows! rel inputs outputs plan target run))
           (eval-branch joined suffix outputs resolve-fn)))
       (eval-branch ctx forms outputs resolve-fn))))

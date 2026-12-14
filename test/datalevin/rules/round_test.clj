@@ -4,6 +4,7 @@
    [datalevin.core :as d]
    [datalevin.query :as query]
    [datalevin.rules :as rules]
+   [datalevin.rules.fusion :as fusion]
    [datalevin.rules.round :as round]))
 
 (defn- close?
@@ -61,6 +62,29 @@
       (let [actual (into {} (d/q q @conn regression))]
         (is (= (set (keys states)) (set (keys actual))))
         (is (every? #(close? (states %) (actual %)) (keys states)))))))
+
+(deftest compiled-gradient
+  (let [q    '[:find ?t ?p :in $ % :where (model ?t ?p)]
+        rows (mapv (fn [i [x y]]
+                     {:db/id (inc i)
+                      :time  (if (zero? (mod i 17)) (double x) x)
+                      :mass  y})
+                   (range 4000) (cycle samples))
+        runs (volatile! [])]
+    (with-open [conn (d/create-conn nil {} {:background-sampling? false})]
+      (d/transact! conn rows)
+      (binding [query/*cache?* false
+                fusion/*observe-loop* (fn [run _] (vswap! runs conj run))]
+        (testing "a short run cannot amortize compilation"
+          (let [short (assoc-in regression [2 3] '[(< ?t 2)])]
+            (is (= 3 (count (d/q q @conn short))))
+            (is (empty? @runs))))
+        (let [expected (binding [round/*compile-suffixes?* false]
+                         (d/q q @conn regression))]
+          (is (empty? @runs))
+          (is (= expected (d/q q @conn regression)))
+          (is (= 100 (count @runs)))
+          (is (every? #(identical? (first @runs) %) @runs)))))))
 
 (def ^:private multifeature
   '[[(weight ?t ?f ?w)

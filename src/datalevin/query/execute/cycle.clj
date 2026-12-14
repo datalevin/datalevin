@@ -135,6 +135,46 @@
                      (when (== 4095 (bit-and i 4095)) (parallel/check!))
                      (emit a (.get bucket i) c d)))))))))
 
+(defn- reachable
+  "Collapse all two-hop witnesses for one start to distinct endpoints."
+  ^LongHashSet [middle next-hop]
+  (let [ends (LongHashSet.)]
+    (paths middle next-hop
+           (reify LongLongProcedure
+             (value [_ _ c] (.add ends c))))
+    ends))
+
+(defn- projected-visitor [a ^LongHashSet ends same? pair? emit ^longs total]
+  (reify LongLongProcedure
+    (value [_ b c]
+      (when (cond
+              same? (or (not pair?) (.add ends c))
+              pair? (.remove ends c)
+              :else (.contains ends c))
+        (if emit
+          (emit a b c)
+          (aset-long total 0 (inc (aget total 0))))))))
+
+(defn project
+  "A matching endpoint witnesses every projected path to it. Remove
+  that endpoint after its first match when the middle is hidden too."
+  [[^LongObjectHashMap ab bc ^LongObjectHashMap ad dc] projection emit]
+  (let [same?  (and (identical? ab ad)
+                    (identical? bc dc))
+        pair?  (= :endpoints projection)
+        starts (.longIterator (.keySet ab))
+        total  (long-array 1)]
+    (while (.hasNext starts)
+      (parallel/check!)
+      (let [a (.next starts)]
+        (when-let [ds (.get ad a)]
+          (let [^LongHashSet ends
+                (if same? (when pair? (LongHashSet.)) (reachable ds dc))]
+            (when (or same? (not (.isEmpty ends)))
+              (paths (.get ab a) bc
+                     (projected-visitor a ends same? pair? emit total)))))))
+    (aget total 0)))
+
 (defn execute
   "Match a-b-c with a-d-c or a-d-e-c. Count or emit full assignments."
   [[^LongObjectHashMap ab bc ^LongObjectHashMap ad de ec]

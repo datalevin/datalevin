@@ -7,13 +7,18 @@
    [datalevin.relation :as r]
    [datalevin.rules.aggregate :as aggregate]
    [datalevin.rules.clause :as clause]
+   [datalevin.rules.fusion :as fusion]
    [datalevin.rules.paired :as paired]
    [datalevin.rules.relation :as rel]
    [datalevin.timeout :as timeout]
-   [datalevin.util :refer [raise]])
+   [datalevin.util :as u :refer [raise]])
   (:import
    [java.util List]
    [org.eclipse.collections.impl.list.mutable FastList]))
+
+(def ^:dynamic *compile-suffixes?*
+  "Compile eligible grouped scalar bindings across rounds on the JVM."
+  true)
 
 (def ^:dynamic *observe-round*
   "Optional diagnostic receiving the round, output list and relations
@@ -273,9 +278,15 @@
                           (> limit 1))
                    (initial-relations context invariants eval-branch resolve-fn)
                    (:rule-rels context))
-          stages (if (and (:rule-call-fn local)
-                          (empty? inputs))
-                   (paired/plan stages name same aliases)
+          fuse?  (and (:rule-call-fn local)
+                      (empty? inputs))
+          stages (if fuse? (paired/plan stages name same aliases) stages)
+          stages (if (and fuse?
+                          *compile-suffixes?*
+                          (> limit 1)
+                          (not (u/graal?)))
+                   (mapv #(assoc % :rule-loop (fusion/loop-planner limit))
+                         stages)
                    stages)
           live   (keys aliases)
           final  (final-stages stages same name)]
@@ -296,7 +307,8 @@
                                            (not (contains? rels producer)))
                                     combined
                                     (phase stage))
-                            ctx   (assoc local :rule-rels rels)]
+                            ctx   (assoc local :rule-rels rels
+                                         :rule-loop (:rule-loop stage))]
                         (assoc rels id
                                (run-stage ctx id forms inputs eval-body
                                           eval-branch resolve-fn))))))

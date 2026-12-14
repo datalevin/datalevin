@@ -418,21 +418,32 @@ impl Database {
     /// Wire shape mirrors the JVM store: `:args [db-name query inputs]`
     /// with the db input replaced by `:remote-db-placeholder`.
     pub fn query(&self, query: &str) -> Result<Value> {
+        self.query_with_inputs(query, &[])
+    }
+
+    /// Server-side query with this database as the first input and
+    /// caller-supplied values for the remaining `:in` slots. The db
+    /// source is replaced by `:remote-db-placeholder`, as in `query`.
+    pub fn query_with_inputs(&self, query: &str, inputs: &[Value]) -> Result<Value> {
         #[cfg(feature = "client")]
         {
             let parsed = datalevin_codec::edn::read_string(query)
                 .map_err(|e| Error::new(ErrorKind::Protocol(e.to_string()), e.to_string()))?;
             let nippy_q = to_nippy(&parsed)?;
-            let inputs = NippyValue::Vector(vec![NippyValue::Keyword(Keyword::from(
+            let mut bound = vec![NippyValue::Keyword(Keyword::from(
                 "remote-db-placeholder",
-            ))]);
+            ))];
+            for input in inputs {
+                bound.push(to_nippy(input)?);
+            }
+            let inputs = NippyValue::Vector(bound);
             let args = NippyValue::Vector(vec![nippy_q, inputs]);
             let req = client_request("q", &self.name, Some(args));
             self.conn.client()?.call(&req).map_err(Error::from)
         }
         #[cfg(not(feature = "client"))]
         {
-            let _ = query;
+            let _ = (query, inputs);
             Err(Error::unsupported_feature("client feature disabled"))
         }
     }
@@ -578,6 +589,44 @@ fn client_request(ty: &str, db: &str, args: Option<NippyValue>) -> datalevin_cli
         None => NippyValue::Vector(vec![NippyValue::Text(db.to_string())]),
     };
     datalevin_client::Request::new(ty).with("args", argv)
+}
+
+/// Build a `:tx-data+db-info` write request with the idempotent-client
+/// metadata the JVM store uses to deduplicate retries. The wire shape
+/// mirrors `remote.clj`'s `call-with-request` and the hash mirrors
+/// `client_op.clj/request-hash`: the lower-case hex SHA-256 of the
+/// Nippy freeze of `[:tx-data+db-info db-name simulated? txs]`.
+#[cfg(feature = "client")]
+fn build_tx_request(
+    db: &str,
+    tx_data: &Value,
+    client_op_id: [u8; 16],
+    simulated: bool,
+) -> Result<datalevin_client::Request> {
+    let nippy_tx = to_nippy(tx_data)?;
+    let simulated = NippyValue::Bool(simulated);
+    let args = NippyValue::Vector(vec![nippy_tx.clone(), simulated.clone()]);
+    let payload = NippyValue::Vector(vec![
+        NippyValue::Keyword(Keyword::from("tx-data+db-info")),
+        NippyValue::Text(db.to_string()),
+        simulated,
+        nippy_tx,
+    ]);
+    let frozen = datalevin_codec::nippy::fast_freeze(&payload)
+        .map_err(|e| Error::new(ErrorKind::Protocol(e.to_string()), e.to_string()))?;
+    let hash = {
+        use sha2::Digest as _;
+        let digest = sha2::Sha256::digest(&frozen);
+        format!("{digest:x}")
+    };
+    Ok(client_request("tx-data+db-info", db, Some(args))
+        .with("mode", NippyValue::Keyword(Keyword::from("request")))
+        .with("client-op-id", NippyValue::Uuid(client_op_id))
+        .with("client-op-hash", NippyValue::Text(hash))
+        .with(
+            "client-op-response-kind",
+            NippyValue::Keyword(Keyword::from("tx-data+db-info")),
+        ))
 }
 
 /// Shared connection handle. Cheap to clone; `Send + Sync`.

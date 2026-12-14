@@ -242,39 +242,52 @@
                                 :shared-edge shared :reuse? (some? rename)
                                 :other (:summary b)))))))))))))
 
+(defn- cycle-shape [parsed-q edge where]
+  (if-let [{:keys [symbols] :as out} (or (output parsed-q 4)
+                                        (output parsed-q 5))]
+    (let [vars  (set symbols)
+          link? (fn [clause]
+                  (when-let [[a b] (edge clause)]
+                    (and (vars a)
+                         (vars b))))
+          edges (mapv edge (filter link? where))]
+      (when-let [layouts (planner/cycle-layouts symbols edges)]
+        (assoc out :layouts layouts :labels (mapv peek edges)
+               :checks (filterv (complement link?) where))))
+    (when (= 4 (count where))
+      (when-let [{:keys [symbols] :as out} (or (output parsed-q 2)
+                                              (output parsed-q 3))]
+        (let [edges (mapv edge where)]
+          (when-let [layouts (planner/projected-layouts symbols edges)]
+            (assoc out :layouts layouts :labels (mapv peek edges)
+                   :projection
+                   (if (= 2 (count symbols)) :endpoints :path))))))))
+
 (defn- cycle-plan
   [parsed-q sources db? where]
-  (when-let [{:keys [operator symbols]} (or (output parsed-q 4)
-                                           (output parsed-q 5))]
-    (let [edge   (if db? db-edge relation-edge)
-          vars   (set symbols)
-          link?  (fn [clause]
-                   (when-let [[a b] (edge clause)]
-                     (and (vars a)
-                          (vars b))))
-          edges  (mapv edge (filter link? where))]
-      (when-let [layouts (planner/cycle-layouts symbols edges)]
-        (let [labels (mapv peek edges)
-              checks (filterv (complement link?) where)
-              choose #(planner/cycle-choice layouts %1 symbols checks %2)
-              choice
-              (if db?
-                (index/reference-plan
-                  (sources '$) labels
-                  (fn [props sizes]
-                    (when (and (not= index/*access* :postings)
-                               (some #(= :db.cardinality/many
-                                         (:db/cardinality %))
-                                     (vals props)))
-                      (choose sizes (when *push-domains?* (sources '$))))))
-                (when-let [sizes (relation-sizes sources labels)]
-                  (choose sizes nil)))]
-          (when choice
-            (-> choice
-                (assoc :symbols symbols)
-                (assoc-in [:summary :operator]
-                          (if (= operator :triangle-join)
-                            :cycle-join :cycle-count)))))))))
+  (when-let [{:keys [operator symbols layouts labels checks projection]}
+             (cycle-shape parsed-q (if db? db-edge relation-edge) where)]
+    (let [choose #(planner/cycle-choice layouts %1 symbols checks %2)
+          choice
+          (if db?
+            (index/reference-plan
+              (sources '$) labels
+              (fn [props sizes]
+                (when (and (not= index/*access* :postings)
+                           (some #(= :db.cardinality/many
+                                     (:db/cardinality %))
+                                 (vals props)))
+                  (choose sizes (when *push-domains?* (sources '$))))))
+            (when-let [sizes (relation-sizes sources labels)]
+              (choose sizes nil)))]
+      (when choice
+        (-> choice
+            (assoc :symbols symbols)
+            (assoc-in [:summary :operator]
+                      (if (= operator :triangle-join)
+                        :cycle-join :cycle-count))
+            (cond-> projection
+              (assoc-in [:summary :projection] projection)))))))
 
 (defn- fragment
   [{:keys [parsed-q sources]} db? where]
@@ -476,14 +489,18 @@
             (recur (inc i))))))
     out))
 
-(defn- cycle-collector [^IPersistentCollection rows [i j k l m]]
-  (if m
-    (fn [a b c d e]
-      (let [v [a b c d e]]
-        (.cons rows [(v i) (v j) (v k) (v l) (v m)])))
-    (fn [a b c d]
-      (let [v [a b c d]]
-        (.cons rows [(v i) (v j) (v k) (v l)])))))
+(defn- cycle-collector [^IPersistentCollection rows [i j k l m :as cols]]
+  (case (count cols)
+    2 (if (= i 0)
+        (fn [a _ c] (.cons rows [a c]))
+        (fn [a _ c] (.cons rows [c a])))
+    3 (collector rows cols)
+    4 (fn [a b c d]
+        (let [v [a b c d]]
+          (.cons rows [(v i) (v j) (v k) (v l)])))
+    5 (fn [a b c d e]
+        (let [v [a b c d e]]
+          (.cons rows [(v i) (v j) (v k) (v l) (v m)])))))
 
 (defn- execute-cycle
   [context {:keys [paths symbols domain] :as plan}]
@@ -495,7 +512,9 @@
           rows    (when (= :cycle-join (:operator summary))
                     (sp/new-spillable-set))
           emit    (when rows (cycle-collector rows columns))
-          total   (cycle/execute graphs domain accept? emit)
+          total   (if-let [projection (:projection summary)]
+                    (cycle/project graphs projection emit)
+                    (cycle/execute graphs domain accept? emit))
           n       (if rows (count rows) total)
           report  (assoc summary :edge-count edges :assignments n)]
       (finish context report symbols rows n))))

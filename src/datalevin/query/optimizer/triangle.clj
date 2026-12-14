@@ -139,21 +139,40 @@
 (defn- reverse-step [[label backwards?]]
   [label (not backwards?)])
 
+(defn projected-layouts
+  "A projected four-cycle can keep the opposite endpoints or one
+  complete two-hop path. The second path is only an existence check."
+  [symbols edges]
+  (when (and (= 4 (count edges))
+             (every? some? edges)
+             (= (count symbols) (count (set symbols))))
+    (let [vars (vec (distinct (mapcat #(subvec % 0 2) edges)))
+          live (if (= 2 (count symbols)) #{0 2} #{0 1 2})]
+      (seq
+        (for [{:keys [columns] :as layout} (cycle-layouts vars edges)
+              :let [cols (mapv (zipmap vars columns) symbols)]
+              :when (= live (set cols))]
+          (assoc layout :columns cols))))))
+
 (defn- alternate-split
-  "When both paths use the same two steps, the other split goes out
-  and back on each relation. Only consider legal filtered layouts."
+  "Swap endpoints and middle vertices. Only consider legal layouts."
   [layouts [ab bc ad dc extra]]
-  (when (and (nil? extra)
-             (= ab ad)
-             (= bc dc)
-             (not= ab bc))
-    (let [ba (reverse-step ab)
-          cb (reverse-step bc)]
-      (some (fn [{:keys [paths] :as layout}]
-              (when (or (= paths [ba ab bc cb])
-                        (= paths [bc cb ba ab]))
-                layout))
-            layouts))))
+  (when-not extra
+    (cond
+      (and (= ab ad)
+           (= bc dc)
+           (not= ab bc))
+      (let [ba (reverse-step ab)
+            cb (reverse-step bc)]
+        (some (fn [{:keys [paths] :as layout}]
+                (when (or (= paths [ba ab bc cb])
+                          (= paths [bc cb ba ab]))
+                  layout))
+              layouts))
+
+      (= 4 (count (set (map first [ab bc ad dc]))))
+      (let [starts #{(reverse-step ab) (reverse-step ad) bc dc}]
+        (first (filter #(starts (first (:paths %))) layouts))))))
 
 (defn- fits? [sizes paths]
   (let [cost (reduce + (map (comp sizes first) (distinct paths)))]
@@ -224,21 +243,23 @@
 
 (defn- path-count
   "Sum second-hop degrees once per incoming edge, without expanding paths."
-  ^long [^LongObjectHashMap ab ^LongObjectHashMap bc]
-  (let [it (.iterator (.values ab))]
+  ^long [^LongObjectHashMap ab ^LongObjectHashMap bc ^LongObjectHashMap ad]
+  (let [it (.longIterator (.keySet ab))]
     (loop [n 0]
       (if (.hasNext it)
-        (let [bs (.longIterator ^LongHashSet (.next it))]
+        (let [a (.next it)]
           (parallel/check!)
-          (recur
-            (long
-              (loop [sum n
-                     i   0]
-                (if (.hasNext bs)
-                  (let [^LongHashSet cs (.get bc (.next bs))]
-                    (when (== 1023 (bit-and i 1023)) (parallel/check!))
-                    (recur (if cs (+ sum (.size cs)) sum) (inc i)))
-                  sum)))))
+          (if (or (identical? ab ad) (.containsKey ad a))
+            (let [bs (.longIterator ^LongHashSet (.get ab a))
+                  m  (loop [sum n
+                            i   0]
+                       (if (.hasNext bs)
+                         (let [^LongHashSet cs (.get bc (.next bs))]
+                           (when (== 1023 (bit-and i 1023)) (parallel/check!))
+                           (recur (if cs (+ sum (.size cs)) sum) (inc i)))
+                         sum))]
+              (recur (long m)))
+            (recur n)))
         n))))
 
 (defn- exceeds-degree? [^LongObjectHashMap graph ^long limit]
@@ -249,7 +270,7 @@
         (or (> (.size ^LongHashSet (.next it)) limit)
             (recur (inc i)))))))
 
-(defn- price-splits
+(defn- price-repeated
   "Only invert a second relation when expansion can pay for the extra
   indexes. A repeated count visits the original path once and can use
   the size of the second list directly for a functional first step."
@@ -268,7 +289,7 @@
       (when (and (or (not once?) (< (.size ^LongObjectHashMap x) n))
                  (< (.size ^LongObjectHashMap y) m)
                  (exceeds-degree? y (quot budget (* copies n))))
-        (let [current (* copies (path-count x y))]
+        (let [current (* copies (path-count x y x))]
           (when (> current budget)
             (let [back  (invert y)
                   other (+ (two-hop-count x) (two-hop-count back))]
@@ -277,12 +298,43 @@
                  (assoc indexes cb back (reverse-step ab) (invert x))
                  indexes)])))))))
 
+(defn- split-work
+  "Both paths start at a key shared by the two driving indexes."
+  ^long [[ab bc ad dc]]
+  (+ (path-count ab bc ad) (path-count ad dc ab)))
+
+(defn- price-independent
+  "Compare independent edges only when large second hops can repay
+  inverting two indexes. Account for skipped starts on both splits."
+  [paths alternate indexes rows invert]
+  (let [[n m k l] rows
+        budget    (* 8 (reduce + rows))
+        limit     (quot budget (+ n k))
+        [_ bc _ dc :as graphs] (mapv indexes paths)]
+    (when (or (and (< (.size ^LongObjectHashMap bc) m)
+                   (exceeds-degree? bc limit))
+              (and (< (.size ^LongObjectHashMap dc) l)
+                   (exceeds-degree? dc limit)))
+      (let [current (split-work graphs)]
+        (when (> current budget)
+          (let [add-step (fn [idx step]
+                           (if (idx step)
+                             idx
+                             (let [graph (idx (reverse-step step))]
+                               (assoc idx step (invert graph)))))
+                expanded (reduce add-step indexes alternate)
+                other    (split-work (mapv expanded alternate))]
+            [current other expanded]))))))
+
 (defn orient-cycle
   "Choose the cheaper legal split. Report per-side counts for self-joins."
   [{:keys [paths alternate columns summary]} indexes invert]
   (if-let [[current other graphs]
            (when alternate
-             (price-splits paths indexes summary invert))]
+             (if (= (first paths) (nth paths 2))
+               (price-repeated paths indexes summary invert)
+               (price-independent paths (:paths alternate) indexes
+                                  (:input-rows summary) invert)))]
     (let [rotate? (< (long other) (long current))
           choice  (when rotate? alternate)
           key     (if (= (first paths) (reverse-step (second paths)))

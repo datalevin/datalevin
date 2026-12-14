@@ -82,7 +82,7 @@
   [context branches args inputs eval-branch resolve-fn groups]
   (let [n     (clause/required-count branches)
         local (select-keys context [:sources :rules :rules-deps :rule-rels
-                                    :rule-call-fn])
+                                    :rule-call-fn :rule-loop])
         keys  (when (zero? n)
                 (fusion/edge-keys local branches inputs))
         seen  (when (and (next branches)

@@ -766,3 +766,95 @@
       (is (= 5 (get-in p [:plan :cycle-length])))
       (is (= 150 (get-in p [:plan :domain-size])))
       (is (= 150 (ordinary form @conn) (:result p))))))
+
+(deftest independent-four-cycle-splits
+  (let [rows  (fn [start hub]
+                (pad (mapv #(vector (+ start %) hub) (range 128))))
+        args  [(rows 1 7) (rows 201 7) (rows 1 9) (rows 201 9)]
+        query '[:find ?a ?b ?c ?d :in $ab $cb $ad $cd :where
+                [$ab ?a ?b] [$cb ?c ?b] [$ad ?a ?d] [$cd ?c ?d]]
+        total (into '[:find (count ?c) . :with ?d ?b ?a] (drop 5 query))]
+    (doseq [form [query total (conj query '[(< ?a ?b)])]]
+      (let [p (apply d/explain {:run? true} form args)]
+        (is (true? (get-in p [:plan :rotated?])))
+        (is (= [33280 768] (get-in p [:plan :split-costs])))
+        (is (= (binding [triangle/*enabled?* false
+                         q/*cache?*          false]
+                 (apply d/q form args))
+               (:result p)))))
+    (let [fixed (conj query '[(< ?a ?c)])
+          p     (apply d/explain {:run? true} fixed args)]
+      (is (nil? (get-in p [:plan :split-costs])))
+      (is (= 16384 (count (:result p)))))
+    (let [disjoint (assoc args 2 (rows 501 9))
+          from-a   (apply d/explain {:run? true} query disjoint)
+          from-c   (apply d/explain {:run? true} total disjoint)]
+      (is (= 256 (count (:result from-a)) (:result from-c)))
+      (is (nil? (get-in from-a [:plan :split-costs])))
+      (is (= [33280 640] (get-in from-c [:plan :split-costs]))))))
+
+(deftest projected-four-cycle
+  (let [rng   (Random. 317)
+        rows  (into [[0 0] [-1 -1] [0 0]]
+                    (repeatedly 290
+                                #(vector (.nextInt rng 60)
+                                         (.nextInt rng 60))))
+        other '[:where [$r ?a ?b] [$r ?c ?b] [$r ?c ?d] [$r ?a ?d]]]
+    (doseq [tail [(drop 7 ring) other]
+            [head kind] [['[:find ?a ?c] :endpoints]
+                         ['[:find ?d ?b] :endpoints]
+                         ['[:find ?b ?a ?c] :path]
+                         ['[:find ?c ?a ?d] :path]
+                         ['[:find (count ?c) . :with ?a] :endpoints]
+                         ['[:find (count ?a) . :with ?d ?c] :path]]]
+      (let [form (into (conj head :in '$r) tail)
+            p    (d/explain {:run? true} form rows)]
+        (is (= kind (get-in p [:plan :projection])))
+        (is (= (ordinary form rows) (:result p)))))
+    (let [form (into '[:find ?a ?c :in $r] other)
+          page (into form '[:order-by [0 :asc 1 :desc] :offset 3 :limit 9])]
+      (is (= (ordinary page rows) (d/q page rows))))))
+
+(deftest projected-separate-paths
+  (let [args [(pad [[1 2] [1 3] [1 3] [1 9]])
+              (pad [[2 5] [3 5] [3 6] [9 7]])
+              (pad [[1 4] [1 8]])
+              (mapv object-array (pad [[4 5] [8 5] [8 6]]))]
+        tail '[:in $ab $bc $ad $dc :where
+               [$ab ?a ?b] [$bc ?b ?c] [$ad ?a ?d] [$dc ?d ?c]]]
+    (doseq [[head expected] [['[:find ?c ?a] #{[5 1] [6 1]}]
+                             ['[:find ?b ?c ?a] #{[2 5 1] [3 5 1] [3 6 1]}]
+                             ['[:find (count ?c) . :with ?a] 2]
+                             ['[:find (count ?a) . :with ?b ?c] 3]]]
+      (let [form (into head tail)
+            p    (apply d/explain {:run? true} form args)]
+        (is (= expected (:result p)))
+        (is (= (if (number? expected) expected (count expected))
+               (get-in p [:plan :assignments])))))
+    (let [total (into '[:find (count ?a) . :with ?c] tail)]
+      (is (nil? (apply d/q total (assoc args 2 (pad []))))))))
+
+(deftest indexed-independent-cycle
+  (let [attrs [:ab :cb :ad :cd]]
+    (with-open [conn (d/create-conn nil (zipmap attrs (repeat many-ref)))]
+      (d/transact!
+        conn
+        (vec (for [[attr base hub] [[:ab 1 701] [:cb 301 701]
+                                    [:ad 1 702] [:cd 301 702]]
+                   i (range 256)]
+               [:db/add (+ base i) attr hub])))
+      (let [where '[:where [?a :ab ?b] [?c :cb ?b] [?a :ad ?d] [?c :cd ?d]]
+            total (into '[:find (count ?a) . :with ?b ?c ?d] where)
+            pair  (into '[:find ?d ?b] where)
+            path  (into '[:find (count ?b) . :with ?a ?d] where)
+            p     (d/explain {:run? true} total @conn)]
+        (is (true? (get-in p [:plan :rotated?])))
+        (is (= 65536 (:result p)))
+        (is (= #{[702 701]} (ordinary pair @conn) (d/q pair @conn)))
+        (is (= 256 (ordinary path @conn) (d/q path @conn)))
+        (d/with-transaction [tx conn]
+          (d/transact! tx [[:db/add 1 :ab 703] [:db/add 301 :cb 703]])
+          (let [overlay (d/explain {:run? true} pair @tx)]
+            (is (nil? (get-in overlay [:plan :cycle-length])))
+            (is (= #{[702 701] [702 703]} (:result overlay))))
+          (d/abort-transact tx))))))
