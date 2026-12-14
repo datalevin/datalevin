@@ -556,16 +556,15 @@
            (.configureBlocking ch true)))))))
 
 (defn- minimal-error-response
-  "Keep the original message and error tags if exception data cannot be
-  encoded. Nippy reports the offending Java Class in :type."
+  "Keep the message and error tags when exception data includes the very
+  value that failed to serialize."
   [{:keys [message err-data]}]
   (let [{:keys [error type]} err-data]
     {:type     :error-response
      :message  message
      :err-data (cond-> {}
                  (keyword? error) (assoc :error error)
-                 (keyword? type) (assoc :type type)
-                 (class? type) (assoc :type (.getName ^Class type)))}))
+                 (keyword? type) (assoc :type type))}))
 
 (defn write-message-owned
   "Write using an exclusively owned buffer. The caller supplies

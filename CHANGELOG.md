@@ -12,11 +12,14 @@
 - [CLI] missing *out* and *in* regression for `exec`.
 - [Planner] cap cost estimation overflow.
 - [Planner] remove accidental clause order dependencies.
+- [Planner] remote `explain` containing compiled predicates.
 
 ### Improved
 - [Datalog] compile eligible physical operations into JVM byte code.
-- [Planner] costed choice between scan or lookup of index.
+- [Datalog] budgeted in memory columnar projection replacing eligible repeated
+  EAV scans.
 - [Planner] support multi-way joins for eligible cases.
+- [Planner] costed choice between scan or lookup of index.
 - [Federation] reduce wasted work in core and adapters.
 - [Bench] add LDBC-SNB-BI, temporel and Pokec benchmarks.
 - deps update.

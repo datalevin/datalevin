@@ -22,6 +22,8 @@
    datalevin.compression-test/with-kv hooks.datalevin/with-binding
    datalevin.compression-test/with-directory hooks.datalevin/with-binding
    pod.huahaiy.datalevin/defpodfn hooks.datalevin/defpodfn
+   datalevin.test-adapter.client/with-transaction hooks.datalevin/with-binding
+   datalevin.test-adapter.client/with-transaction-kv hooks.datalevin/with-binding
    pod.huahaiy.datalevin/with-transaction hooks.datalevin/with-binding
    pod.huahaiy.datalevin/with-transaction-kv hooks.datalevin/with-binding
    taoensso.nippy/extend-freeze hooks.datalevin/extend-freeze

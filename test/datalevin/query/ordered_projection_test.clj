@@ -3,6 +3,7 @@
    [clojure.test :refer [deftest is]]
    [datalevin.core :as d]
    [datalevin.query :as query]
+   [datalevin.query.cache :as cache]
    [datalevin.query.execute.fused-aggregate :as fused]
    [datalevin.query.optimizer.parallel :as parallel]))
 
@@ -29,13 +30,21 @@
                                                       amount}) amounts))
                                (map-indexed vector groups)))
       (binding [query/*cache?*                  false
+                cache/*cache?*                  false
                 fused/*min-input*               0
+                fused/*columnar-min-input*      0
                 fused/*min-scan-fraction*       0
                 fused/*max-groups*              1
                 parallel/*max-workers*          4
                 parallel/*scan-rows-per-worker* 1]
-        (let [plan (d/explain {:run? true} q @conn)]
+        (let [run! #(get (d/explain {:run? true} q @conn) :fused-aggregation)]
+          (is (= :observe (get-in (run!) [:columnar :mode])))
+          (is (= :build (get-in (run!) [:columnar :mode])))
+          (let [plan (run!)]
+            (is (= :reuse (get-in plan [:columnar :mode])))
+            (is (:order-verified plan))
+            (is (= :ordered (:aggregation plan)))
+            (is (< 1 (long (:partitions plan)))))
           (is (= expected (d/q q @conn)))
-          (is (= expected (binding [fused/*enabled?* false] (d/q q @conn))))
-          (is (= :ordered (get-in plan [:fused-aggregation :aggregation])))
-          (is (< 1 (long (get-in plan [:fused-aggregation :partitions])))))))))
+          (is (= expected (binding [fused/*enabled?* false]
+                            (d/q q @conn)))))))))

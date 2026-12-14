@@ -1136,6 +1136,8 @@
     range-type))
 
 (defn- k-range->interval
+  "A two-sided range type names the bound the scan starts from first, which
+  is the upper one when backward. See `datalevin.lmdb/range-table`."
   [[range-type k1 k2 :as k-range]]
   (let [back? (backward-range-type? range-type)
         base  (base-range-type range-type)]
@@ -1149,14 +1151,14 @@
                     :lower {:v (if back? k2 k1) :incl? true}
                     :upper {:v (if back? k1 k2) :incl? true}}
       :closed-open {:back? back?
-                    :lower {:v (if back? k2 k1) :incl? true}
-                    :upper {:v (if back? k1 k2) :incl? false}}
+                    :lower {:v (if back? k2 k1) :incl? (not back?)}
+                    :upper {:v (if back? k1 k2) :incl? back?}}
       :open        {:back? back?
                     :lower {:v (if back? k2 k1) :incl? false}
                     :upper {:v (if back? k1 k2) :incl? false}}
       :open-closed {:back? back?
-                    :lower {:v (if back? k2 k1) :incl? false}
-                    :upper {:v (if back? k1 k2) :incl? true}}
+                    :lower {:v (if back? k2 k1) :incl? back?}
+                    :upper {:v (if back? k1 k2) :incl? (not back?)}}
       (raise "Unsupported key range type for remote range-seq"
                {:k-range k-range}))))
 
@@ -1177,14 +1179,12 @@
 
                      (and lower
                           upper)
-                     (cond
-                       (and (:incl? lower)
-                            (:incl? upper))  :closed
-                       (and (:incl? lower)
-                            (not (:incl? upper))) :closed-open
-                       (and (not (:incl? lower))
-                            (not (:incl? upper))) :open
-                       :else :open-closed))
+                     (let [[start stop] (if back?
+                                          [upper lower]
+                                          [lower upper])]
+                       (if (:incl? start)
+                         (if (:incl? stop) :closed :closed-open)
+                         (if (:incl? stop) :open-closed :open))))
         range-type (if back?
                      (keyword (str (name base) "-back"))
                      base)]

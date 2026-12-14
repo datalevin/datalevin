@@ -7,6 +7,7 @@
    [datalevin.query.cache :as cache]
    [datalevin.query.execute.fused-aggregate :as fused]
    [datalevin.query.optimizer.parallel :as parallel]
+   [datalevin.query.predicate :as pred]
    [datalevin.storage.columns :as columns])
   (:import
    [datalevin.cpp EavColumns]
@@ -109,6 +110,121 @@
       (is (= :reuse (:mode (run @conn by-id))))
       (is (= #{["a" 29.0]} (set (d/q by-id @conn)))))))
 
+(def scalar
+  '[:find (sum ?x) . :with ?e
+    :where [?e :price ?p] [?e :v ?v] [(< ?p 24)] [(* ?p ?v) ?x]])
+
+(deftest scalar-reuse
+  (with-scans [conn {}]
+    (d/transact! conn [{:group "a" :v 2 :price 1.5}
+                       {:group "a" :v 2 :price 1.5}
+                       {:group "b" :v 3 :price 24.0}])
+    (dotimes [_ 2] (is (nil? (run @conn scalar))))
+    (is (= :observe (:mode (run @conn wide))))
+    (is (= :build (:mode (run @conn wide))))
+    (let [plan (:fused-aggregation (d/explain {:run? true} scalar @conn))]
+      (is (= :reuse (get-in plan [:columnar :mode])))
+      (is (= :jvm (:row-execution plan)))
+      (is (= 6.0 (d/q scalar @conn))))
+    (let [average (assoc scalar 1 '(avg ?x))]
+      (is (= :reuse (:mode (run @conn average))))
+      (is (= 3.0 (d/q average @conn))))
+    (let [distinct-sum '[:find (sum ?x) .
+                         :where [?e :price ?p] [?e :v ?v]
+                         [(< ?p 24)] [(* ?p ?v) ?x]]]
+      (is (nil? (run @conn distinct-sum)))
+      (is (= 3.0 (d/q distinct-sum @conn))))
+    (testing "a new snapshot with an extra qualifying entity"
+      (d/transact! conn [{:price 4.0 :v 2}])
+      (is (nil? (run @conn scalar)))
+      (is (= 14.0 (d/q scalar @conn)))
+      (dotimes [_ 2] (run @conn wide))
+      (is (nil? (run @conn scalar)))
+      (is (= 14.0 (d/q scalar @conn))))))
+
+(deftest selective-scalar
+  (with-scans [conn {}]
+    (d/transact! conn (mapv (fn [n] {:group "a" :v 1 :price (double n)})
+                            (range 1000)))
+    (dotimes [_ 2] (run @conn wide))
+    (is (nil? (run @conn scalar)))
+    (is (= 276.0 (d/q scalar @conn)))))
+
+(deftest dense-join
+  (with-scans [conn {}]
+    (d/transact! conn [{:db/id 1 :group "a" :v 2 :price 1.5}
+                       {:db/id 2 :group "b" :v 3 :price 2.0}
+                       {:db/id 3 :group "c" :v 4 :price 3.0}])
+    (let [^Store store (:store @conn)
+          pool         (.-column-pool store)
+          lmdb         (.-lmdb store)
+          active       (atom [])
+          check        (pred/shareable-predicate
+                         (fn [x]
+                           (swap! active conj (:users @pool))
+                           (< x 3.0)))
+          batch        (mapv object-array [[2 3] [1 2] [1 0] [1 2] [3 4]])
+          read!        (fn [s]
+                         (mapv vec (i/eav-scan-v-list
+                                     s batch 0
+                                     [[:price {:pred check :skip? false}]
+                                      [:v {:fidx 1 :skip? true}]])))
+          expected     (read! store)]
+      (is (= [[1 2 1.5] [1 2 1.5] [2 3 2.0]] expected))
+      (dotimes [_ 2] (run @conn wide))
+      (reset! active [])
+      (is (= expected (read! store)))
+      (is (= #{1} (set @active)))
+      (let [fail (pred/shareable-predicate
+                   (fn [_] (throw (ex-info "predicate failed" {}))))]
+        (is (thrown? Exception
+                     (i/eav-scan-v-list store batch 0
+                                        [[:v {:pred fail :skip? true}]]))))
+      (is (zero? (:users @pool)))
+      (d/with-transaction [tx conn]
+        (d/transact! tx [[:db/add 2 :price 2.5]])
+        (is (= [2 3 2.5] (last (read! (:store @tx)))))
+        (d/abort-transact tx))
+      (let [rtx (i/get-rtx lmdb)]
+        (try
+          (d/transact! conn [[:db/add 2 :price 2.75]])
+          (is (= expected (read! store)))
+          (finally (i/return-rtx lmdb rtx))))
+      (reset! active [])
+      (is (= [2 3 2.75] (last (read! store))))
+      (is (= #{0} (set @active))))))
+
+(deftest sparse-join
+  (with-scans [conn {}]
+    (d/transact! conn [{:db/id 1 :group "a" :v 2 :price 1.5}
+                       {:db/id 2 :price 8.0}
+                       {:db/id 4 :group "b" :v 3 :price 2.0}])
+    (dotimes [_ 2] (run @conn wide))
+    (let [rows (fn [ids]
+                 (mapv vec (i/eav-scan-v-list
+                             (:store @conn) (mapv object-array ids) 0
+                             [[:price {:skip? false}]])))]
+      (is (= [[1 1.5] [2 8.0] [4 2.0]] (rows [[4] [2] [3] [1]])))
+      (is (= [[4 2.0]] (rows [[4] [5]]))))))
+
+(deftest join-coverage-across-partitions
+  (let [layout (int-array [EavColumns/LONG])
+        part   (fn [ids]
+                 (let [limit (AtomicLong. (EavColumns/minimumBytes layout))
+                       block (EavColumns. layout limit)
+                       feed  (.recorder block (int-array [1]) identity)]
+                   (doseq [id ids] (feed (object-array [id id])))
+                   (is (.seal block))
+                   block))
+        prefix (part (range 1 4098))
+        parts  (into-array EavColumns
+                           [prefix (part []) (part [4098 4099]) (part [4100])])]
+    (is (= 4096 (.size ^EavColumns prefix)))
+    (is (EavColumns/covers parts 1 4096))
+    (is (not (EavColumns/covers parts 4096 4098)))
+    (is (EavColumns/covers parts 4098 4100))
+    (is (not (EavColumns/covers parts 4100 4101)))))
+
 (deftest parallel-prefix
   (with-scans [conn {:columnar-memory-mib 1}]
     (binding [parallel/*scan-rows-per-worker* 1]
@@ -121,6 +237,8 @@
           (is (= n (:total built)))
           (is (<= (:bytes built) 1048576)))
         (is (= :reuse (:mode (run @conn wide))))
+        (is (= :reuse (:mode (run @conn scalar))))
+        (is (= (double n) (d/q scalar @conn)))
         (is (= #{["a" (double n) n]} (set (d/q wide @conn))))
         (is (= #{["a" (* 0.5 n) n]} (set (d/q narrow @conn))))))))
 

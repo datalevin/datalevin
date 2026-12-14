@@ -11,9 +11,9 @@
   "Emit a loop over joined rule tuples. User symbols name local slots only."
   (:require
    [datalevin.built-ins :as built-ins]
-   [datalevin.query.jvm :as jvm])
+   [datalevin.query.jvm :as jvm :refer [argument local]])
   (:import
-   [clojure.asm ClassWriter Opcodes Type]
+   [clojure.asm ClassWriter Type]
    [clojure.asm.commons GeneratorAdapter Method]
    [clojure.lang IFn Numbers]
    [datalevin.utl GroupedAggregate GroupedAggregate$Group]
@@ -23,7 +23,6 @@
 
 (def ^:private object-type (Type/getType Object))
 (def ^:private array-type (Type/getType (class (object-array 0))))
-(def ^:private list-type (Type/getType List))
 (def ^:private fn-type (Type/getType IFn))
 (def ^:private sink-type (Type/getType GroupedAggregate))
 (def ^:private group-type (Type/getType GroupedAggregate$Group))
@@ -62,18 +61,6 @@
                      (= 2 (count args)))
             (recur types used (next more))))
         (when (seq used) (select-keys types used))))))
-
-(defn- local [^GeneratorAdapter gen ^Type t]
-  (let [slot (.newLocal gen t)]
-    (.storeLocal gen slot)
-    slot))
-
-(defn- argument [^GeneratorAdapter gen i ^Type t]
-  (.loadArg gen 1)
-  (.push gen (int i))
-  (.arrayLoad gen object-type)
-  (.checkCast gen t)
-  (local gen t))
 
 (defn- input-slots
   "Load column positions and singleton values once per batch. Both can
@@ -235,53 +222,30 @@
 
 (defn- emit-loop
   [^ClassWriter writer inputs forms outputs constants guards join ops]
-  (let [method (Method. "accept" "(Ljava/lang/Object;Ljava/lang/Object;)V")
-        gen    (GeneratorAdapter. Opcodes/ACC_PUBLIC method nil nil writer)
-        done   (.newLabel gen)
+  (let [gen    (jvm/batch-method writer)
         miss   (.newLabel gen)
-        skip   (.newLabel gen)]
-    (.visitCode gen)
-    (.loadArg gen 1)
-    (.checkCast gen array-type)
-    (.storeArg gen 1)
-    (.loadArg gen 0)
-    (.checkCast gen list-type)
-    (let [rows   (local gen list-type)
-          check  (argument gen 0 fn-type)
-          sink   (argument gen 1 sink-type)
-          slow   (when-not join (argument gen 2 fn-type))
-          tables (when join
-                   (mapv #(argument gen (+ 2 %) table-type)
-                         (range (dec (count (:layouts join))))))
-          base   (if join
-                   (+ 2 (count tables))
-                   (+ 4 (count (:captures inputs))))
-          slots  (reduce-kv
-                   (fn [s i x]
-                     (let [t (if (symbol? x) fn-type object-type)]
-                       (assoc s x [:local (argument gen (+ base i) t)])))
-                   (if join {} (input-slots gen inputs)) constants)
-          output (.newLocal gen array-type)
-          index  (.newLocal gen Type/INT_TYPE)]
-      (.push gen (int (count outputs)))
-      (.newArray gen object-type)
-      (.storeLocal gen output)
-      (.push gen (int 0))
-      (.storeLocal gen index)
-      (let [top (.mark gen)]
-        (.loadLocal gen index)
-        (.loadLocal gen rows)
-        (.invokeInterface gen list-type (Method. "size" "()I"))
-        (.ifICmp gen GeneratorAdapter/GE done)
-        (.loadLocal gen check)
-        (.invokeInterface gen fn-type (Method. "invoke" "()Ljava/lang/Object;"))
-        (.pop gen)
-        (.loadLocal gen rows)
-        (.loadLocal gen index)
-        (.invokeInterface gen list-type (Method. "get" "(I)Ljava/lang/Object;"))
-        (.checkCast gen array-type)
-        (let [tuple (local gen array-type)
-              slots (if join
+        check  (argument gen 0 fn-type)
+        sink   (argument gen 1 sink-type)
+        slow   (when-not join (argument gen 2 fn-type))
+        tables (when join
+                 (mapv #(argument gen (+ 2 %) table-type)
+                       (range (dec (count (:layouts join))))))
+        base   (if join
+                 (+ 2 (count tables))
+                 (+ 4 (count (:captures inputs))))
+        slots  (reduce-kv
+                 (fn [s i x]
+                   (let [t (if (symbol? x) fn-type object-type)]
+                     (assoc s x [:local (argument gen (+ base i) t)])))
+                 (if join {} (input-slots gen inputs)) constants)
+        output (.newLocal gen array-type)]
+    (.push gen (int (count outputs)))
+    (.newArray gen object-type)
+    (.storeLocal gen output)
+    (jvm/emit-scan
+      gen check
+      (fn [tuple skip]
+        (let [slots (if join
                       (probe-inputs gen tuple slots join tables skip)
                       (do (guard-inputs gen tuple slots guards miss) slots))
               _     (when (and join
@@ -306,15 +270,9 @@
             (.goTo gen skip)
             (.mark gen miss)
             (.loadLocal gen (int slow))
-            (.loadLocal gen tuple)
+            (.loadLocal gen (int tuple))
             (.invokeInterface gen fn-type invoke)
-            (.pop gen)))
-        (.mark gen skip)
-        (.iinc gen index 1)
-        (.goTo gen top)))
-    (.mark gen done)
-    (.returnValue gen)
-    (.endMethod gen)))
+            (.pop gen)))))))
 
 (defn- compile-runner
   [inputs forms outputs guards join ops]

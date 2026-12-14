@@ -205,10 +205,18 @@ When a rule branch ends in another rule call, the engine uses a fused hash join,
 head projection, and distinct sink. It emits only previously unseen head tuples
 without first materializing the complete proof relation. The same sink can be
 pushed into a terminal EAV lookup, so duplicate scan and join results are
-discarded as they are produced. For relation-composition shapes whose projected
-variables are split across the two inputs, the operator tracks the projected
-value domain for each output group and stops probing a group once that domain
-is complete. Dense binary compositions receive a bounded reuse sample followed
+discarded as they are produced.
+
+On the JVM, a large join can compile the projection and distinct check
+into the probe loop. This requires either a unique build key or an output
+drawn entirely from the scanned rows. In the latter case a single match
+proves membership, regardless of how many rows share that key. The loop
+preserves the first matching row and the original values of lookup refs.
+
+For relation compositions that drop a join key and project values from
+both inputs, the operator can track the projected value domain for each
+output group and stop probing a group once that domain is complete.
+Dense binary compositions receive a bounded reuse sample followed
 by exact domain and proof-pair costing. If the projected domains are compact,
 the proof-pair fanout is high enough, and a bounded memory estimate passes,
 join-key adjacency and per-group results are represented as bitsets. The join

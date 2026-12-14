@@ -11,10 +11,15 @@ package datalevin.cpp;
 
 import clojure.lang.AFn;
 import clojure.lang.IFn;
+import clojure.lang.RT;
 import datalevin.cpp.EavProjection.DoubleCell;
+import datalevin.utl.QueryKey;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
+import java.util.List;
 import java.util.concurrent.atomic.AtomicLong;
+import org.eclipse.collections.impl.list.mutable.FastList;
 
 /**
  * One ordered prefix of a scalar EAV scan. A single writer copies values
@@ -42,7 +47,9 @@ public final class EavColumns {
     private boolean full;
     private long count;
     private long size;
+    private long first;
     private long last;
+    private boolean dense = true;
 
     /** Reserve before allocating. Charge arrays, references and headers. */
     private boolean reserve(long bytes) {
@@ -146,6 +153,8 @@ public final class EavColumns {
         }
         last = row[0] instanceof EavProjection.EntityCell cell
             ? cell.value : (Long) row[0];
+        if (size == 0) first = last;
+        else if (last != first + size) dense = false;
         size++;
         return true;
     }
@@ -168,6 +177,67 @@ public final class EavColumns {
     public long count() { return count; }
     public long size() { return size; }
     public long lastId() { return last; }
+
+    /**
+     * Prove coverage of the entire sorted batch before invoking predicates.
+     * A partial prefix is usable, but no gap may intersect the interval.
+     */
+    public static boolean covers(EavColumns[] parts, long low, long high) {
+        long next = low;
+        for (EavColumns part : parts) {
+            if (part.size == 0 || part.last < next) continue;
+            if (!part.dense || part.first > next) return false;
+            if (part.last >= high) return true;
+            next = part.last + 1;
+        }
+        return false;
+    }
+
+    private Object value(long id, int c) {
+        long pos = id - first;
+        Object vector = blocks.get((int) (pos / ROWS))[c];
+        int i = (int) (pos % ROWS);
+        int kind = layout[c];
+        if (kind == DOUBLE) return ((double[]) vector)[i];
+        if (kind == LONG) return ((long[]) vector)[i];
+        int code = kind <= 256
+            ? ((byte[]) vector)[i] & 255 : ((short[]) vector)[i] & 65535;
+        return strings[c][code];
+    }
+
+    /** Join a covered, sorted batch in input order, retaining duplicates. */
+    public static List<Object[]> join(EavColumns[] parts, List<?> tuples,
+            int key, int[] sources, Object[] predicates, Object[] equal,
+            boolean[] skips, int width, IFn check) {
+        FastList<Object[]> out = new FastList<>(tuples.size());
+        int range = 0;
+        EavColumns part = parts[0];
+        rows:
+        for (int n = 0; n < tuples.size(); n++) {
+            if (n % ROWS == 0) check.invoke();
+            Object[] row = (Object[]) tuples.get(n);
+            long id = RT.longCast(row[key]);
+            while (part.size == 0 || id > part.last) part = parts[++range];
+            Object[] joined = width == 0
+                ? row : Arrays.copyOf(row, row.length + width, Object[].class);
+            int col = row.length;
+            for (int j = 0; j < sources.length; j++) {
+                if (skips[j] && predicates[j] == null && equal[j] == null)
+                    continue;
+                Object value = part.value(id, sources[j]);
+                if (predicates[j] instanceof IFn test) {
+                    Object ok = test.invoke(value);
+                    if (ok == null || Boolean.FALSE.equals(ok)) continue rows;
+                }
+                if (equal[j] instanceof Number index &&
+                    !QueryKey.equiv(value, row[index.intValue()]))
+                    continue rows;
+                if (!skips[j]) joined[col++] = value;
+            }
+            out.add(joined);
+        }
+        return out;
+    }
 
     /** Replay only the requested source slots, in original entity order. */
     public void fold(int[] sources, int[] columns, Object[] row, IFn consume,

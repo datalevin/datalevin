@@ -872,12 +872,26 @@ number when opening the database. Zero disables projections.
                       {:columnar-memory-mib 128}))
 ```
 
-An eligible fused hash aggregate first scans EAV normally. A repeat on the
-same LMDB snapshot can build columns while executing the query. Later scans
-can reuse them with different filters, expressions or aggregates. A narrower
+An eligible grouped aggregate first scans EAV normally. A repeat on the
+same LMDB snapshot can build columns while executing the query. Both hash
+and ordered aggregation can build columns. Ordered aggregation still
+checks group order and partition boundaries on every scan.
+
+Later scans can use different filters, expressions or aggregates. A narrower
 scan can reuse a wider projection if an exact attribute count proves that
 the wider scan omitted no required entities. A query result cache hit can
 avoid the scan altogether.
+
+Two other operations can reuse existing columns without building more.
+
+- For a scalar `sum` or `avg` of a computed double, the planner considers
+  a compiled JVM scan when the query retains entity identity, the index
+  range is broad and the projection covers most of the rows. Selective
+  queries keep the index plan.
+- A join can look up scalar attributes by entity ID in a sorted batch.
+  The reader checks that the stored IDs are consecutive over the batch
+  and that every requested column is present. If either check fails, it
+  reads the batch from EAV.
 
 The planner considers native scans estimated at 65,536 or more rows over
 cardinality-one longs, references, doubles and short strings with bounded

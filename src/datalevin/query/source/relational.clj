@@ -368,9 +368,18 @@
                (or (:reduce? input) (seq absences) (seq optionals)
                    (some #(= :aggregate (:kind %)) elements)
                    (let [{:keys [source-symbol terms]} (first patterns)]
-                     (some #(or (not= source-symbol (:source-symbol %))
-                                (not= (first terms) (first (:terms %))))
-                           (rest patterns)))
+                     (or (some #(or (not= source-symbol (:source-symbol %))
+                                    (not= (first terms) (first (:terms %))))
+                               (rest patterns))
+                         ;; A projection without the entity can repeat
+                         ;; rows: the provider's DISTINCT returns fewer.
+                         (let [[kind entity] (first terms)]
+                           (and (= :var kind)
+                                (not-any? #{entity}
+                                          (concat
+                                            (map :variable elements)
+                                            (map :symbol
+                                                 (:qwith parsed))))))))
                    (window/specification parsed)))
       ;; Every scalar operator must be represented. A function, ternary
       ;; predicate, scoped body, or unknown operator keeps the core path.
@@ -575,45 +584,70 @@
 (defn- shape-result!
   "Process collected rows and charge and detach each public result. Staging
   reservations belong to the caller that collected the rows. Internal rows
-  are retained but charge no result quota."
-  [runtime query vars collected internal?]
-  (let [check! #(control/check-active! (:control runtime))
-        raw    ((execute/result-processor query {:check! check!})
-                 query {:result-set collected :terminal-collected-symbols vars})
-        own!   (fn [row]
-                 (check!)
-                 (when-not internal?
-                   (retain! runtime (rt/charge-result! runtime row)))
-                 (retain! runtime (rt/charge-copy! runtime row))
-                 (value/owned-copy row check!))
-        find   (:qfind query)]
-    (check!)
-    (cond
-      (instance? FindScalar find) (when (seq collected) (first (own! [raw])))
-      (instance? FindTuple find) (when (some? raw) (own! raw))
-      (instance? FindColl find) (mapv #(first (own! [%])) raw)
-      (set? raw) (into (spill/new-spillable-set
-                         nil {:spill-threshold Long/MAX_VALUE}) (map own!) raw)
-      :else (mapv own! raw))))
+  are retained but charge no result quota; with hold!, their reservations go
+  to it rather than to the invocation."
+  ([runtime query vars collected internal?]
+   (shape-result! runtime query vars collected internal? nil))
+  ([runtime query vars collected internal? hold!]
+   (let [check!  #(control/check-active! (:control runtime))
+         raw     ((execute/result-processor query {:check! check!})
+                   query {:result-set                 collected
+                          :terminal-collected-symbols vars})
+         ;; Rows are charged in chunks. A result row whose owned copy is
+         ;; the row itself is retained once.
+         charge! (rt/chunked-charger
+                   (cond-> runtime internal? (assoc :intermediate? true))
+                   (or hold! #(retain! runtime %)))
+         own!    (fn [row]
+                   (check!)
+                   (charge! row true))
+         find    (:qfind query)]
+     (check!)
+     (let [result
+           (cond
+             (instance? FindScalar find)
+             (when (seq collected) (first (own! [raw])))
+             (instance? FindTuple find) (when (some? raw) (own! raw))
+             (instance? FindColl find) (mapv #(first (own! [%])) raw)
+             (set? raw) (into (spill/new-spillable-set
+                                nil {:spill-threshold Long/MAX_VALUE})
+                              (map own!) raw)
+             :else (mapv own! raw))]
+       (charge!)
+       result))))
 
 (defn finish!
   "Shape already collected relational rows. Aggregated rows use synthetic find
   variables; non-aggregate fragments retain the original find/with projection.
-  Internal rows, which feed another result, charge no result quota."
+  Internal rows, which feed another result, charge no result quota; hold!
+  receives their reservations. The result processor's workspace is held
+  only while it runs: per row, a projected row and its set entry, or the
+  state of an aggregated group."
   ([runtime parsed columns collected aggregated?]
    (finish! runtime parsed columns collected aggregated? false))
   ([runtime parsed columns collected aggregated? internal?]
-   (retain! runtime (control/reserve! (:control runtime)
-                      {:retained-bytes (+ 8192 (* 512 (count columns))
-                                          (* (count collected)
-                                             (+ 4096
-                                                (* 128 (count columns)))))}))
-   (let [query (if aggregated? (result-query parsed columns) parsed)
-         vars  (if aggregated? (mapv :variable columns)
-                   (into (vec (parser/find-vars (:qfind parsed)))
-                         (map :symbol)
-                         (:qwith parsed)))]
-     (shape-result! runtime query vars collected internal?))))
+   (finish! runtime parsed columns collected aggregated? internal? nil))
+  ([runtime parsed columns collected aggregated? internal? hold!]
+   (let [width   (max (count columns)
+                      (count (parser/find-vars (:qfind parsed))))
+         scratch (control/reserve!
+                   (:control runtime)
+                   {:retained-bytes
+                    (value/add-charge
+                      (+ 8192 (* 512 width))
+                      (value/multiply-charge
+                        (count collected)
+                        (if aggregated?
+                          (+ 4096 (* 128 width))
+                          (+ 256 (* 32 width)))))})]
+     (try
+       (let [query (if aggregated? (result-query parsed columns) parsed)
+             vars  (if aggregated? (mapv :variable columns)
+                       (into (vec (parser/find-vars (:qfind parsed)))
+                             (map :symbol)
+                             (:qwith parsed)))]
+         (shape-result! runtime query vars collected internal? hold!))
+       (finally (control/release! scratch))))))
 
 (defn- consume!
   "Consume an exact relational cursor, enforce batch/result quotas, and use

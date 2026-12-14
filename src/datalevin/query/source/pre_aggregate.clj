@@ -259,14 +259,22 @@
                                  (vars (remove #(or (src? %) (lvar? %)
                                                     (= '% %))
                                                in))))
-                       ;; Joins within one compute context delegate whole,
-                       ;; and native data joins delegate grouped fragments.
-                       ;; Only a join with another context needs the split.
+                       ;; Joins within one compute context delegate whole.
+                       ;; A join with another context or with native data
+                       ;; reads every row of the part, so it needs the split.
+                       ;; A clause without a source reads $.
                        (some (fn [src]
-                               (when-let [d (descriptor (sources src))]
-                                 (not= (:compute-context-id d)
-                                       (:compute-context-id (:descriptor a)))))
-                             (vars-of-sources rest-where))
+                               (when (contains? sources src)
+                                 (if-let [d (descriptor (sources src))]
+                                   (not= (:compute-context-id d)
+                                         (:compute-context-id
+                                           (:descriptor a)))
+                                   true)))
+                             (cond-> (vars-of-sources rest-where)
+                               (some #(not (and (sequential? %)
+                                                (src? (first %))))
+                                     rest-where)
+                               (conj '$)))
                        (contains? (into with aggregated) entity)
                        (set/subset? with (conj (set groups) entity))
                        (not (contains? rest-vars entity))

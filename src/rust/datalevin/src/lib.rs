@@ -29,9 +29,19 @@ pub use datalevin_codec::value::{
 pub use datalevin_codec::value::{ValueError, fast_freeze, fast_thaw};
 
 #[cfg(feature = "client")]
+mod kv_range;
+#[cfg(feature = "client")]
+mod listen;
+#[cfg(feature = "client")]
 mod scan;
 #[cfg(feature = "client")]
 mod search;
+#[cfg(feature = "client")]
+pub use datalevin_client::{ClientConfig, WireOpts};
+#[cfg(feature = "client")]
+pub use kv_range::{KvRange, RangeIter};
+#[cfg(feature = "client")]
+pub use listen::{DbEvent, Subscription};
 #[cfg(feature = "client")]
 pub use scan::Index;
 #[cfg(feature = "client")]
@@ -231,6 +241,54 @@ impl KvDatabase {
             let _ = (dbi, opts);
             Err(Error::unsupported_feature("client feature disabled"))
         }
+    }
+
+    /// Open a list DBI, whose keys each hold a sorted list of values
+    /// (LMDB's `:dupsort`). Values are limited to a key's size.
+    #[cfg(feature = "client")]
+    pub fn open_list_dbi(&self, dbi: &str) -> Result<()> {
+        self.open_dbi(dbi, Some(&list_dbi_opts())).map(|_| ())
+    }
+
+    /// Names of the DBIs in this store.
+    #[cfg(feature = "client")]
+    pub fn list_dbis(&self) -> Result<Vec<String>> {
+        let req = client_request("list-dbis", &self.name, None);
+        let names = match self.conn.client()?.call(&req).map_err(Error::from)? {
+            Value::Nil => Vec::new(),
+            Value::Vector(names) | Value::List(names) | Value::Set(names) => names,
+            other => {
+                return Err(Error::new(
+                    ErrorKind::Protocol(format!("unexpected list-dbis result {other:?}")),
+                    "Unexpected list-dbis result",
+                ));
+            }
+        };
+        names
+            .iter()
+            .map(|name| String::try_from(name).map_err(Error::from))
+            .collect()
+    }
+
+    /// Remove every pair of a DBI.
+    #[cfg(feature = "client")]
+    pub fn clear_dbi(&self, dbi: &str) -> Result<()> {
+        self.dbi_command("clear-dbi", dbi)
+    }
+
+    /// Remove a DBI and its contents.
+    #[cfg(feature = "client")]
+    pub fn drop_dbi(&self, dbi: &str) -> Result<()> {
+        self.dbi_command("drop-dbi", dbi)
+    }
+
+    #[cfg(feature = "client")]
+    fn dbi_command(&self, op: &str, dbi: &str) -> Result<()> {
+        check_dbi_name(dbi)?;
+        let args = NippyValue::Vector(vec![NippyValue::Text(dbi.to_string())]);
+        let req = client_request(op, &self.name, Some(args));
+        self.conn.client()?.call(&req).map_err(Error::from)?;
+        Ok(())
     }
 
     /// Read one key from a named DBI (open it first with
@@ -664,7 +722,9 @@ impl Database {
     /// One `:db-changes` long-poll round. Pass the `:token` from the
     /// previous result (or `None` initially) and a timeout in
     /// milliseconds (the server caps it at 1000). The result is a map
-    /// carrying the next token and the new db state.
+    /// of the next `:token`, `:changed?` and `:db-name`. This holds one
+    /// pooled connection while it waits; `on_change` does the polling
+    /// on a connection of its own.
     pub fn listen(&self, token: Option<[u8; 16]>, timeout_ms: u64) -> Result<Value> {
         #[cfg(feature = "client")]
         {
@@ -731,28 +791,32 @@ impl Database {
     pub fn explain(&self, query: &str, opts: &Value) -> Result<Value> {
         #[cfg(feature = "client")]
         {
-            let parsed = datalevin_codec::edn::read_string(query)
-                .map_err(|e| Error::new(ErrorKind::Protocol(e.to_string()), e.to_string()))?;
-            let inputs = NippyValue::Vector(vec![NippyValue::Keyword(Keyword::from(
-                "remote-db-placeholder",
-            ))]);
-            let args = NippyValue::Vector(vec![to_nippy(opts)?, to_nippy(&parsed)?, inputs]);
-            let req = client_request("explain", &self.name, Some(args));
-            match self.conn.client()?.request(&req).map_err(Error::from)? {
-                datalevin_client::Response::Complete(value) => {
-                    Value::try_from(records_as_maps(value)).map_err(Error::from)
-                }
-                datalevin_client::Response::Error(error) => Err(error.into()),
-                other => Err(Error::new(
-                    ErrorKind::Protocol(format!("unexpected explain response {other:?}")),
-                    "Unexpected explain response",
-                )),
-            }
+            let wire = self.explain_wire(query, opts)?;
+            Value::try_from(wire).map_err(Error::from)
         }
         #[cfg(not(feature = "client"))]
         {
             let _ = (query, opts);
             Err(Error::unsupported_feature("client feature disabled"))
+        }
+    }
+
+    /// Explain result before the public value model normalizes wire
+    /// integer tags (see `query_wire`). Records are already maps.
+    #[cfg(feature = "client")]
+    pub fn explain_wire(&self, query: &str, opts: &Value) -> Result<NippyValue> {
+        let NippyValue::Vector(mut args) = query_wire_args(query, &[])? else {
+            unreachable!("query arguments are a vector");
+        };
+        args.insert(0, to_nippy(opts)?);
+        let req = client_request("explain", &self.name, Some(NippyValue::Vector(args)));
+        match self.conn.client()?.request(&req).map_err(Error::from)? {
+            datalevin_client::Response::Complete(value) => Ok(records_as_maps(value)),
+            datalevin_client::Response::Error(error) => Err(error.into()),
+            other => Err(Error::new(
+                ErrorKind::Protocol(format!("unexpected explain response {other:?}")),
+                "Unexpected explain response",
+            )),
         }
     }
 
@@ -993,6 +1057,24 @@ fn datom_vec(value: Value) -> Result<Vec<Datom>> {
     }
 }
 
+/// The JVM's `open-list-dbi` defaults.
+#[cfg(feature = "client")]
+fn list_dbi_opts() -> Value {
+    let kw = |name: &str| Value::Keyword(Keyword::from(name));
+    Value::Map(vec![
+        (kw("key-size"), Value::Long(511)),
+        (kw("val-size"), Value::Long(511)),
+        (
+            kw("flags"),
+            Value::Set(
+                ["create", "counted", "prefix-compression", "dupsort"]
+                    .map(kw)
+                    .to_vec(),
+            ),
+        ),
+    ])
+}
+
 /// Build a store request in the JVM wire shape: `{:type op
 /// :args [db-name <rest...>] :writing? false}`. Every store handler
 /// reads the db name from `args[0]`.
@@ -1117,7 +1199,7 @@ fn normalize_tx_report(report: Value) -> Value {
 /// Build a `:tx-data+db-info` write request with the idempotent-client
 /// metadata the JVM store uses to deduplicate retries. The wire shape
 /// mirrors `remote.clj`'s `call-with-request` and the hash mirrors
-/// `client_op.clj/request-hash`: the lower-case hex SHA-256 of the
+/// `client_op.clj/request-hash`: the upper-case hex SHA-256 of the
 /// Nippy freeze of `[:tx-data+db-info db-name simulated? txs]`.
 #[cfg(feature = "client")]
 fn build_tx_request(
@@ -1140,7 +1222,7 @@ fn build_tx_request(
     let hash = {
         use sha2::Digest as _;
         let digest = sha2::Sha256::digest(&frozen);
-        format!("{digest:x}")
+        format!("{digest:X}")
     };
     Ok(client_request("tx-data+db-info", db, Some(args))
         .with("mode", NippyValue::Keyword(Keyword::from("request")))
@@ -1163,6 +1245,8 @@ struct ConnectionInner {
     client: Option<datalevin_client::Client>,
     #[cfg(feature = "client")]
     config: datalevin_client::ClientConfig,
+    #[cfg(feature = "client")]
+    closed: std::sync::atomic::AtomicBool,
     addr: String,
 }
 
@@ -1193,19 +1277,25 @@ impl Connection {
         password: Option<&str>,
         timeout: Duration,
     ) -> Result<Self> {
-        let config = datalevin_client::ClientConfig {
+        Self::connect_with_config(ClientConfig {
             addr: addr.to_string(),
             username: username.map(str::to_string),
             password: password.map(str::to_string),
             timeout,
-            ..datalevin_client::ClientConfig::default()
-        };
+            ..ClientConfig::default()
+        })
+    }
+
+    /// Connect with every client setting, such as the pool size.
+    #[cfg(feature = "client")]
+    pub fn connect_with_config(config: ClientConfig) -> Result<Self> {
         let client = datalevin_client::Client::connect(config.clone())?;
         Ok(Self {
             inner: std::sync::Arc::new(ConnectionInner {
                 client: Some(client),
+                addr: config.addr.clone(),
                 config,
-                addr: addr.to_string(),
+                closed: std::sync::atomic::AtomicBool::new(false),
             }),
         })
     }
@@ -1231,9 +1321,30 @@ impl Connection {
     /// client's socket, so it must not share the ordinary pool.
     #[cfg(feature = "client")]
     fn dedicated_client(&self) -> Result<datalevin_client::Client> {
-        let mut config = self.inner.config.clone();
-        config.pool_size = 1;
+        self.one_connection_client(self.inner.config.timeout)
+    }
+
+    #[cfg(feature = "client")]
+    fn one_connection_client(&self, timeout: Duration) -> Result<datalevin_client::Client> {
+        let config = ClientConfig {
+            pool_size: 1,
+            timeout,
+            ..self.inner.config.clone()
+        };
         datalevin_client::Client::connect(config).map_err(Error::from)
+    }
+
+    #[cfg(feature = "client")]
+    fn is_closed(&self) -> bool {
+        self.inner.closed.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    #[cfg(feature = "client")]
+    fn check_open(&self) -> Result<()> {
+        if self.is_closed() {
+            return Err(Error::new(ErrorKind::Closed, "This client is closed"));
+        }
+        Ok(())
     }
 
     /// Handle for one named remote database: sends `:open` with
@@ -1320,6 +1431,8 @@ impl Connection {
     pub fn close(&self) {
         #[cfg(feature = "client")]
         if let Some(client) = &self.inner.client {
+            let closed = &self.inner.closed;
+            closed.store(true, std::sync::atomic::Ordering::SeqCst);
             client.close();
         }
     }

@@ -47,6 +47,19 @@
   (let [token (control/reserve! (:control runtime) {:retained-bytes bytes})]
     (rt/own! runtime #(control/release! token))))
 
+(defn- staged!
+  "Reserve the copy of a staged row in stage, a volatile vector of tokens.
+  A stage lives until the next one holds its own charged copies."
+  [runtime stage row]
+  (vswap! stage conj
+          (rt/charge-copy! runtime row)
+          (control/reserve! (:control runtime) {:retained-bytes 192}))
+  row)
+
+(defn- release-stage! [stage]
+  (run! control/release! @stage)
+  (vreset! stage []))
+
 (defn- vars [node] (into #{} (map :symbol) (parser/collect-vars-distinct node)))
 
 (defn- fresh
@@ -801,117 +814,124 @@
   its source. A reduction {:rf :init} receives each result row as it arrives
   when the rows are distinct result rows; the result is then the reduced
   value, marked :streamed. An internal result feeds another result and
-  charges no result quota."
-  [runtime compilation {:keys [shape groups batches grouped?]} sessions
-   execute? reduction internal?]
-  (let [session (first sessions)]
-    (ensure!
-      (inl/implements-protocol? source/IRelationalFragmentSession
-                  (:session session)))
-    (describe! runtime compilation shape sessions)
-    (cond
-      (not execute?)
-      {:result nil :fragment? true}
-      grouped?
-      (let [parsed (get-in compilation [:compiled :parsed])
-            query  (grouped-query parsed (:grouped shape))]
-        {:fragment? true
-         :result
-         (relational/finish!
-           runtime query nil
-           (grouped-rows! runtime shape session groups query)
-           false internal?)})
-      :else
-      (let [parsed  (get-in compilation [:compiled :parsed])
-            ;; Streamed rows are owned copies charged to no result quota.
-            stream  (when (and reduction
-                               (:distinct-rows? shape)
-                               (relational/streamable-find? parsed))
-                      (volatile! (:init reduction)))
-            coll?   (instance? FindColl (:qfind parsed))
-            done?   #(boolean (and stream (reduced? @stream)))
-            bounded (when-not stream
-                      (window/collector! runtime parsed))
-            collected
-            (when-not (or stream bounded)
-              (spill/new-spillable-set
-                nil {:spill-threshold Long/MAX_VALUE}))
-            elements (:elements shape)
-            remote-positions
-            (into {}
-                  (map-indexed
-                    (fn [i e]
-                      [(if (= :variable (:kind e))
-                         (:variable e)
-                         e)
-                       i]))
-                  (get-in shape [:request :find]))
-            all-vars
-            (into (vec (parser/find-vars
-                         (:qfind (get-in compilation
-                                         [:compiled :parsed]))))
-                  (map :symbol)
-                  (get-in compilation [:compiled :parsed :qwith]))
-            emit!
-            (fn [row]
-              (let [id (first row)]
-                (ensure!
-                  (and (integer? id)
-                       (not (neg? (compare id 0)))
-                       (value/at-most? id (dec (count groups)))))
-                (let [host (:host (nth groups (int id)))
-                      output
-                      (if (:aggregate? shape)
-                        (mapv
-                          (fn [e]
-                            (if (and (= :variable (:kind e))
-                                     ((:native-vars shape)
-                                      (:variable e)))
-                              (get host (:variable e))
-                              (nth row (remote-positions
-                                         (if (= :variable
-                                                (:kind e))
-                                           (:variable e)
-                                           e)))))
-                          elements)
-                        (mapv
-                          #(if ((:native-vars shape) %)
-                             (get host %)
-                             (nth row (remote-positions %)))
-                          all-vars))]
-                  (cond
-                    stream
-                    (let [row (value/owned-copy output)]
-                      (vswap! stream (:rf reduction)
-                              (if coll? (first row) row)))
-                    bounded
-                    ((:add! bounded) output)
-                    :else
-                    (do
-                      (retain! runtime output)
-                      (reserve! runtime 192)
-                      (.cons
-                        ^clojure.lang.IPersistentCollection
-                        collected
-                        (value/owned-copy output)))))))]
-        (doseq [bindings batches
-                :while    (not (done?))]
-          (consume! runtime shape session bindings emit! done?))
-        (if stream
-          {:fragment? true :streamed true :result (unreduced @stream)}
-          {:fragment? true
-           :result
-           (relational/finish!
-             runtime parsed
-             (mapv
-               #(hash-map :variable
-                          (symbol (str "?fragment_final_" %)))
-               (range (count elements)))
-             (if bounded
-               ((:rows bounded))
-               collected)
-             (:aggregate? shape)
-             internal?)})))))
+  charges no result quota; hold! receives its rows' reservations."
+  ([runtime compilation prepared sessions execute? reduction internal?]
+   (run-prepared! runtime compilation prepared sessions execute? reduction
+                  internal? nil))
+  ([runtime compilation {:keys [shape groups batches grouped?]} sessions
+    execute? reduction internal? hold!]
+   (let [session (first sessions)]
+     (ensure!
+       (inl/implements-protocol? source/IRelationalFragmentSession
+                   (:session session)))
+     (describe! runtime compilation shape sessions)
+     (cond
+       (not execute?)
+       {:result nil :fragment? true}
+       grouped?
+       (let [parsed (get-in compilation [:compiled :parsed])
+             query  (grouped-query parsed (:grouped shape))]
+         {:fragment? true
+          :result
+          (relational/finish!
+            runtime query nil
+            (grouped-rows! runtime shape session groups query)
+            false internal? hold!)})
+       :else
+       (let [parsed  (get-in compilation [:compiled :parsed])
+             ;; Streamed rows are owned copies charged to no result quota.
+             stream  (when (and reduction
+                                (:distinct-rows? shape)
+                                (relational/streamable-find? parsed))
+                       (volatile! (:init reduction)))
+             coll?   (instance? FindColl (:qfind parsed))
+             done?   #(boolean (and stream (reduced? @stream)))
+             bounded (when-not stream
+                       (window/collector! runtime parsed))
+             collected
+             (when-not (or stream bounded)
+               (spill/new-spillable-set
+                 nil {:spill-threshold Long/MAX_VALUE}))
+             ;; Collected rows are charged until the result holds them.
+             stage   (volatile! [])
+             elements (:elements shape)
+             remote-positions
+             (into {}
+                   (map-indexed
+                     (fn [i e]
+                       [(if (= :variable (:kind e))
+                          (:variable e)
+                          e)
+                        i]))
+                   (get-in shape [:request :find]))
+             all-vars
+             (into (vec (parser/find-vars
+                          (:qfind (get-in compilation
+                                          [:compiled :parsed]))))
+                   (map :symbol)
+                   (get-in compilation [:compiled :parsed :qwith]))
+             emit!
+             (fn [row]
+               (let [id (first row)]
+                 (ensure!
+                   (and (integer? id)
+                        (not (neg? (compare id 0)))
+                        (value/at-most? id (dec (count groups)))))
+                 (let [host (:host (nth groups (int id)))
+                       output
+                       (if (:aggregate? shape)
+                         (mapv
+                           (fn [e]
+                             (if (and (= :variable (:kind e))
+                                      ((:native-vars shape)
+                                       (:variable e)))
+                               (get host (:variable e))
+                               (nth row (remote-positions
+                                          (if (= :variable
+                                                 (:kind e))
+                                            (:variable e)
+                                            e)))))
+                           elements)
+                         (mapv
+                           #(if ((:native-vars shape) %)
+                              (get host %)
+                              (nth row (remote-positions %)))
+                           all-vars))]
+                   (cond
+                     stream
+                     (let [row (value/owned-copy output)]
+                       (vswap! stream (:rf reduction)
+                               (if coll? (first row) row)))
+                     bounded
+                     ((:add! bounded) output)
+                     :else
+                     (do
+                       (staged! runtime stage output)
+                       (.cons
+                         ^clojure.lang.IPersistentCollection
+                         collected
+                         (value/owned-copy output)))))))]
+         (try
+           (doseq [bindings batches
+                   :while    (not (done?))]
+             (consume! runtime shape session bindings emit! done?))
+           (if stream
+             {:fragment? true :streamed true :result (unreduced @stream)}
+             {:fragment? true
+              :result
+              (relational/finish!
+                runtime parsed
+                (mapv
+                  #(hash-map :variable
+                             (symbol (str "?fragment_final_" %)))
+                  (range (count elements)))
+                (if bounded
+                  ((:rows bounded))
+                  collected)
+                (:aggregate? shape)
+                internal?
+                hold!)})
+           (finally (release-stage! stage))))))))
 
 (defn try!
   "Compile the native prefix through the shared compiler. Return nil before
@@ -1068,49 +1088,62 @@
               (let [groups  (session/acquire! runtime (:prepared compilation))
                     ;; Branch rows feed the merged result, the only one
                     ;; charged as a result.
-                    results (mapv #(:result (run-prepared! runtime %1 %2 groups
-                                                           execute? nil true))
-                                  compilations @readies)]
-                (if-not execute?
-                  {:result nil :fragment? true}
-                  (let [collected (spill/new-spillable-set
-                                    nil {:spill-threshold Long/MAX_VALUE})
-                        taken     (into (set (:qwith query))
-                                        (map :variable) elements)
-                        tag       (fresh taken "branch")]
-                    (doseq [[i rows] (map-indexed vector results)
-                            row      rows]
-                      (control/check-active! (:control runtime))
-                      (let [row (cond-> (vec row) aggregate? (conj i))]
-                        (retain! runtime row)
-                        (reserve! runtime 192)
-                        (.cons ^clojure.lang.IPersistentCollection collected
-                               (value/owned-copy row))))
-                    {:fragment? true
-                     :result
-                     (if aggregate?
-                       ;; Disjoint branches: each count is the sum of theirs.
-                       ;; The tag keeps equal partials of two branches apart.
-                       (relational/finish!
-                         runtime
-                         (grouped-query
-                           (get-in compilation [:compiled :parsed])
-                           {:boundary [tag]
-                            :find     (into [{:kind :variable :variable tag}]
-                                            elements)
-                            :columns
-                            (into [{:variable tag}]
-                                  (map-indexed
-                                    (fn [i e]
-                                      {:variable
-                                       (if (= :aggregate (:kind e))
-                                         (fresh taken (str "partial" i))
-                                         (:variable e))}))
-                                  elements)})
-                         nil collected false)
-                       (relational/finish!
-                         runtime (get-in compilation [:compiled :parsed])
-                         nil collected false))}))))
+                    ;; Branch rows are charged until the merged rows hold
+                    ;; them, and those until the result does.
+                    branches (volatile! [])
+                    merged   (volatile! [])]
+                (try
+                  (let [results
+                        (mapv #(:result (run-prepared!
+                                          runtime %1 %2 groups execute? nil true
+                                          (fn [token]
+                                            (vswap! branches conj token))))
+                              compilations @readies)]
+                    (if-not execute?
+                      {:result nil :fragment? true}
+                      (let [collected (spill/new-spillable-set
+                                        nil {:spill-threshold Long/MAX_VALUE})
+                            taken     (into (set (:qwith query))
+                                            (map :variable) elements)
+                            tag       (fresh taken "branch")]
+                        (doseq [[i rows] (map-indexed vector results)
+                                row      rows]
+                          (control/check-active! (:control runtime))
+                          (let [row (cond-> (vec row) aggregate? (conj i))]
+                            (staged! runtime merged row)
+                            (.cons ^clojure.lang.IPersistentCollection collected
+                                   (value/owned-copy row))))
+                        (release-stage! branches)
+                        {:fragment? true
+                         :result
+                         (if aggregate?
+                           ;; Disjoint branches: each count is the sum of
+                           ;; theirs. The tag keeps equal partials of two
+                           ;; branches apart.
+                           (relational/finish!
+                             runtime
+                             (grouped-query
+                               (get-in compilation [:compiled :parsed])
+                               {:boundary [tag]
+                                :find     (into [{:kind     :variable
+                                                  :variable tag}]
+                                                elements)
+                                :columns
+                                (into [{:variable tag}]
+                                      (map-indexed
+                                        (fn [i e]
+                                          {:variable
+                                           (if (= :aggregate (:kind e))
+                                             (fresh taken (str "partial" i))
+                                             (:variable e))}))
+                                      elements)})
+                             nil collected false)
+                           (relational/finish!
+                             runtime (get-in compilation [:compiled :parsed])
+                             nil collected false))})))
+                (finally
+                  (release-stage! branches)
+                  (release-stage! merged)))))
             (catch Throwable e
               (vreset! primary e)
               (throw e))

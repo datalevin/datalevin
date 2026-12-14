@@ -227,6 +227,8 @@ struct ClientState {
     prepared: HashMap<u64, datalevin::PreparedQuery>,
     pull_patterns: HashMap<u64, (u64, datalevin::Value)>,
     search_engines: HashMap<u64, datalevin::SearchEngine>,
+    clients: HashMap<u64, datalevin_client::Client>,
+    subscriptions: HashMap<u64, client_reads::EventQueue>,
 }
 
 static CLIENT_STATE: LazyLock<Mutex<ClientState>> =
@@ -375,6 +377,9 @@ fn client_operation(operation: &str, arguments: &[Value]) -> Option<Value> {
                 },
                 None => None,
             };
+            // `:client-opts` configures the client and never reaches the
+            // server, as in the JVM's `open-database`.
+            let (opts, client_opts) = client_reads::split_client_opts(opts);
             let opts = match opts.filter(|value| *value != Value::Null) {
                 Some(value) => match to_public(&value) {
                     Ok(converted) => Some(converted),
@@ -382,12 +387,12 @@ fn client_operation(operation: &str, arguments: &[Value]) -> Option<Value> {
                 },
                 None => None,
             };
-            match datalevin::Connection::connect_remote_with(
+            match datalevin::Connection::connect_with_config(client_reads::client_config(
                 &addr,
-                username.as_deref(),
-                password.as_deref(),
-                Duration::from_secs(30),
-            )
+                username,
+                password,
+                client_opts.as_ref(),
+            ))
             .and_then(|conn| {
                 let db = conn.database_with_schema(&name, schema.as_ref(), opts.as_ref())?;
                 Ok((conn, db))
@@ -1786,10 +1791,10 @@ fn csv_operation(operation: &str, arguments: &[Value]) -> Value {
         // Identity: separator/quote + length + full-content hash of
         // `seen`. A tail-only check can merge distinct streams sharing
         // a suffix; the hash covers every unit fed so far.
-        let reuse = session.as_ref().is_some_and(|(seen, _, sep, quote, hash)| {
+        let reuse = session.as_ref().is_some_and(|(seen, _, sep, quot, hash)| {
             !seen.is_empty()
                 && *sep == *separator
-                && *quote == *quote
+                && *quot == *quote
                 && seen.len() <= slice.len()
                 && csv_hash(&slice[..seen.len()]) == *hash
         });

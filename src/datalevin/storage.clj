@@ -224,11 +224,8 @@
 (defn- scan-attrs-known? [schema attrs-v]
   (every? #(some? (:db/aid (schema (first %)))) attrs-v))
 
-(defn prepare-eav-scan-v-list
-  "Compile schema-dependent EAV scan metadata. The returned reader accepts
-  [lmdb tuples entity-column]; snapshots, cursors and predicate state remain
-  execution-local. Rebuild this reader when the schema changes."
-  [schema attrs-v]
+(defn- prepare-eav-reader
+  [schema attrs-v pool]
   (cond
     (empty? attrs-v) nil
     ;; Every requested attribute is required by this scan's conjunction. A
@@ -260,6 +257,11 @@
                (nil? (aget ^objects fidxs 0)))
           single?     (and (not presence-only?)
                            (single-attrs? schema attrs-v))
+          lookup      (when (and pool
+                                 single?
+                                 parallel?
+                                 (seq (:entries @pool)))
+                        (mapv first attrs-v))
           gcounts     (when (and (not presence-only?)
                                  (not single?))
                         (int-array (group-counts aids)))
@@ -269,17 +271,28 @@
           (if presence-only?
             (eav-filter-presence-list* lmdb in eid-idx
                                        (long (aget ^ints aids 0)))
-            (let [dimensions (EavScanDimensions. (int na) (int nvs) (int eid-idx))
+            (let [dimensions (EavScanDimensions. (int na) (int nvs)
+                                                 (int eid-idx))
                   scan-chunk
                   (fn [chunk]
-                    (eav-scan-v-list-chunk
-                      lmdb chunk dimensions attrs-v single? aids preds fidxs
-                      skips cache-eids? gstarts gcounts))]
+                    (or (when (and lookup
+                                   (not (lmdb/writing? lmdb)))
+                          (columns/lookup pool lmdb chunk eid-idx lookup
+                                          preds fidxs skips nvs))
+                        (eav-scan-v-list-chunk
+                          lmdb chunk dimensions attrs-v single? aids preds
+                          fidxs skips cache-eids? gstarts gcounts)))]
               ;; Generated predicates create independent chunk-local instances.
               ;; Opaque predicates stay serial.
               (if parallel?
                 (scan-list-in-chunks lmdb in scan-chunk)
                 (scan-chunk in)))))))))
+
+(defn prepare-eav-scan-v-list
+  "Compile schema-dependent EAV scan metadata. The returned reader accepts
+  [lmdb tuples entity-column]. Rebuild it when the schema changes."
+  [schema attrs-v]
+  (prepare-eav-reader schema attrs-v nil))
 
 (defn- parallel-ave-tuples
   "Scan a large AVE range in parallel chunks, passing their tuples to emit in
@@ -1239,7 +1252,7 @@
           (recur)))))
 
   (eav-scan-v-list [_ in eid-idx attrs-v]
-    (when-let [reader (prepare-eav-scan-v-list schema attrs-v)]
+    (when-let [reader (prepare-eav-reader schema attrs-v column-pool)]
       (reader lmdb in eid-idx)))
 
   (val-eq-scan-e [_ in out v-idx attr]

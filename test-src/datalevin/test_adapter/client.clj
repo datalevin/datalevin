@@ -92,6 +92,37 @@
     (adapter/call! :client/close [(handle conn)])
     (core/close conn)))
 
+;; Change subscriptions, polled by the test instead of calling back
+
+(defn listen-db
+  "Subscribe to an adapter connection. Return a subscription id."
+  [conn]
+  (adapter/call! :client/listen-db [(handle conn)]))
+
+(defn next-db-event
+  "Wait up to `ms` for the next event; nil if there is none."
+  [subscription ms]
+  (adapter/call! :client/next-db-event [subscription ms]))
+
+(defn unlisten-db [subscription]
+  (adapter/call! :client/unlisten-db [subscription]))
+
+;; A bare client, with no store opened
+
+(defn new-client
+  "Connect as the user of a `dtlv://` URI, with the JVM's client options."
+  [^String uri client-opts]
+  (let [[username password] (str/split (.getUserInfo (URI. uri)) #":" 2)
+        port                (var-get #'cl/*default-port*)]
+    (adapter/call! :client/new-client
+                   [(str "127.0.0.1:" port) username password client-opts])))
+
+(defn normal-request [client type args]
+  (adapter/call! :client/normal-request [client type args]))
+
+(defn disconnect [client]
+  (adapter/call! :client/disconnect [client]))
+
 (defn transact!
   "A Rust report carries the new `:max-eid` and `:max-tx` in `:db-info`,
   where the JVM client builds a `:db-after` from them."
@@ -263,6 +294,110 @@
      (adapter/call! :client/kv-transact
                     [(kv-handle kv) dbi txs k-type v-type])
      (core/transact-kv kv dbi txs k-type v-type))))
+
+;; Range and list operations on a KV store or KV transaction
+
+(defn- kv-call [kv operation & args]
+  (adapter/call! operation (into [(kv-handle kv)] args)))
+
+(defn- project [pairs ignore-key?]
+  (if ignore-key? (mapv second pairs) pairs))
+
+(defn open-list-dbi [kv dbi]
+  (if (remote-kv? kv)
+    (kv-call kv :client/kv-open-list-dbi dbi)
+    (core/open-list-dbi kv dbi)))
+
+(defn put-list-items [kv dbi k vs k-type v-type]
+  (if (remote-kv? kv)
+    (kv-call kv :client/kv-put-list-items dbi k (vec vs) k-type v-type)
+    (core/put-list-items kv dbi k vs k-type v-type)))
+
+(defn del-list-items
+  ([kv dbi k k-type]
+   (if (remote-kv? kv)
+     (transact-kv kv [[:del dbi k k-type]])
+     (core/del-list-items kv dbi k k-type)))
+  ([kv dbi k vs k-type v-type]
+   (if (remote-kv? kv)
+     (kv-call kv :client/kv-del-list-items dbi k (vec vs) k-type v-type)
+     (core/del-list-items kv dbi k vs k-type v-type))))
+
+(defn get-range
+  ([kv dbi k-range] (get-range kv dbi k-range :data :data false))
+  ([kv dbi k-range k-type] (get-range kv dbi k-range k-type :data false))
+  ([kv dbi k-range k-type v-type]
+   (get-range kv dbi k-range k-type v-type false))
+  ([kv dbi k-range k-type v-type ignore-key?]
+   (if (remote-kv? kv)
+     (project (kv-call kv :client/kv-get-range dbi k-range k-type v-type)
+              ignore-key?)
+     (core/get-range kv dbi k-range k-type v-type ignore-key?))))
+
+(defn range-seq
+  "Read the whole range eagerly, in pages of `:batch-size`."
+  [kv dbi k-range k-type v-type ignore-key? {:keys [batch-size] :as opts}]
+  (if (remote-kv? kv)
+    (project (kv-call kv :client/kv-range-seq dbi k-range k-type v-type
+                      batch-size)
+             ignore-key?)
+    (with-open [^java.lang.AutoCloseable pairs
+                (core/range-seq kv dbi k-range k-type v-type ignore-key? opts)]
+      (vec (seq pairs)))))
+
+(defn get-first-n [kv dbi n k-range k-type v-type]
+  (if (remote-kv? kv)
+    (kv-call kv :client/kv-get-first-n dbi n k-range k-type v-type)
+    (core/get-first-n kv dbi n k-range k-type v-type)))
+
+(defn get-first [kv dbi k-range k-type v-type]
+  (first (get-first-n kv dbi 1 k-range k-type v-type)))
+
+(defn key-range [kv dbi k-range k-type]
+  (if (remote-kv? kv)
+    (kv-call kv :client/kv-key-range dbi k-range k-type)
+    (core/key-range kv dbi k-range k-type)))
+
+(defn key-range-count [kv dbi k-range k-type]
+  (if (remote-kv? kv)
+    (kv-call kv :client/kv-key-range-count dbi k-range k-type)
+    (core/key-range-count kv dbi k-range k-type)))
+
+(defn range-count [kv dbi k-range k-type]
+  (if (remote-kv? kv)
+    (kv-call kv :client/kv-range-count dbi k-range k-type)
+    (core/range-count kv dbi k-range k-type)))
+
+(defn entries [kv dbi]
+  (if (remote-kv? kv)
+    (kv-call kv :client/kv-entries dbi)
+    (core/entries kv dbi)))
+
+(defn get-list [kv dbi k k-type v-type]
+  (if (remote-kv? kv)
+    (kv-call kv :client/kv-get-list dbi k k-type v-type)
+    (core/get-list kv dbi k k-type v-type)))
+
+(defn list-count [kv dbi k k-type]
+  (if (remote-kv? kv)
+    (kv-call kv :client/kv-list-count dbi k k-type)
+    (core/list-count kv dbi k k-type)))
+
+(defn in-list? [kv dbi k v k-type v-type]
+  (if (remote-kv? kv)
+    (kv-call kv :client/kv-in-list dbi k v k-type v-type)
+    (core/in-list? kv dbi k v k-type v-type)))
+
+(defn list-range [kv dbi k-range k-type v-range v-type]
+  (if (remote-kv? kv)
+    (kv-call kv :client/kv-list-range dbi k-range k-type v-range v-type)
+    (core/list-range kv dbi k-range k-type v-range v-type)))
+
+(defn list-range-first-n [kv dbi n k-range k-type v-range v-type]
+  (if (remote-kv? kv)
+    (kv-call kv :client/kv-list-range-first-n dbi n k-range k-type v-range
+             v-type)
+    (core/list-range-first-n kv dbi n k-range k-type v-range v-type)))
 
 (defn abort-transact-kv
   "Roll back the transaction bound by `with-transaction-kv`."

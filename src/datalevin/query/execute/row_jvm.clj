@@ -59,8 +59,12 @@
         (when (and (reject-when op)
                    (= 2 (count args)))
           (let [[a b] (mapv #(expression env %) args)]
+            ;; Util.compare accepts mixed numeric types. Preserve both
+            ;; operands, including long literals beyond double precision.
             (when (and a
-                       (= (first a) (first b)))
+                       (or (= (first a) (first b))
+                           (and (primitive (first a))
+                                (primitive (first b)))))
               (recur env (next forms) (conj ops [:filter op a b]))))))
       ops)))
 

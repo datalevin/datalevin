@@ -8,12 +8,14 @@
    [datalevin.core :as d]
    [datalevin.csv :as csv]
    [datalevin.buffer :as bf]
+   [datalevin.client :as cl]
    [datalevin.constants :as c]
    [datalevin.protocol :as p]
    [datalevin.test-adapter :as adapter])
   (:import
    [java.nio ByteBuffer]
-   [java.util Arrays]))
+   [java.util Arrays]
+   [java.util.concurrent LinkedBlockingQueue TimeUnit]))
 
 (defn- try-receive* [^bytes bytes]
   (let [bb (ByteBuffer/wrap bytes)]
@@ -39,7 +41,8 @@
         (recur buffer (conj messages message))))))
 
 (defonce ^:private client-state
-  (atom {:next 0 :conns {} :kvs {} :prepared {} :engines {}}))
+  (atom {:next 0 :conns {} :kvs {} :prepared {} :engines {} :clients {}
+         :subscriptions {}}))
 
 (defn- next-handle-id []
   (swap! client-state update :next inc))
@@ -111,6 +114,15 @@
 (defn- client-read [f [handle & args]]
   (apply f @(conn-by-handle handle) args))
 
+(defn- client-kv [f [handle & args]]
+  (apply f (kv-by-handle handle) args))
+
+(defn- client-kv-range-seq [[handle dbi k-range k-type v-type batch-size]]
+  (with-open [^java.lang.AutoCloseable pairs
+              (d/range-seq (kv-by-handle handle) dbi k-range k-type v-type false
+                           {:batch-size batch-size})]
+    (vec (seq pairs))))
+
 (defn- client-new-search-engine [[handle opts]]
   (let [engine (d/new-search-engine (kv-by-handle handle) opts)
         id     (next-handle-id)]
@@ -119,6 +131,37 @@
 
 (defn- client-search [f [handle & args]]
   (apply f (get-in @client-state [:engines (:id handle)]) args))
+
+(defn- client-listen-db! [handle]
+  (let [id     (next-handle-id)
+        conn   (conn-by-handle handle)
+        events (LinkedBlockingQueue.)]
+    (d/listen-db! conn id #(.offer events (select-keys % [:type :db-name])))
+    (swap! client-state assoc-in [:subscriptions id] [conn events])
+    id))
+
+(defn- client-next-db-event [[id ms]]
+  (let [[_ ^LinkedBlockingQueue events] (get-in @client-state
+                                                [:subscriptions id])]
+    (.poll events (long ms) TimeUnit/MILLISECONDS)))
+
+(defn- client-unlisten-db! [id]
+  (let [[conn _] (get-in @client-state [:subscriptions id])]
+    (d/unlisten-db! conn id)
+    (swap! client-state update :subscriptions dissoc id)
+    nil))
+
+(defn- client-new-client! [[address username password client-opts]]
+  (let [id  (next-handle-id)
+        uri (str "dtlv://" username ":" password "@" address)]
+    (swap! client-state assoc-in [:clients id]
+           (cl/new-client uri client-opts))
+    id))
+
+(defn- client-disconnect! [id]
+  (cl/disconnect (get-in @client-state [:clients id]))
+  (swap! client-state update :clients dissoc id)
+  nil)
 
 (defrecord ReferenceBackend []
   adapter/Backend
@@ -238,6 +281,30 @@
       :client/index-range (client-read d/index-range arguments)
       :client/entid (client-read d/entid arguments)
       :client/pull-many (client-read d/pull-many arguments)
+      :client/listen-db (client-listen-db! (first arguments))
+      :client/next-db-event (client-next-db-event arguments)
+      :client/unlisten-db (client-unlisten-db! (first arguments))
+      :client/new-client (client-new-client! arguments)
+      :client/normal-request
+      (let [[id type args] arguments]
+        (cl/normal-request (get-in @client-state [:clients id]) type args
+                           false))
+      :client/disconnect (client-disconnect! (first arguments))
+      :client/kv-open-list-dbi (client-kv d/open-list-dbi arguments)
+      :client/kv-put-list-items (client-kv d/put-list-items arguments)
+      :client/kv-del-list-items (client-kv d/del-list-items arguments)
+      :client/kv-get-range (client-kv d/get-range arguments)
+      :client/kv-range-seq (client-kv-range-seq arguments)
+      :client/kv-get-first-n (client-kv d/get-first-n arguments)
+      :client/kv-key-range (client-kv d/key-range arguments)
+      :client/kv-key-range-count (client-kv d/key-range-count arguments)
+      :client/kv-range-count (client-kv d/range-count arguments)
+      :client/kv-entries (client-kv d/entries arguments)
+      :client/kv-get-list (client-kv d/get-list arguments)
+      :client/kv-list-count (client-kv d/list-count arguments)
+      :client/kv-in-list (client-kv d/in-list? arguments)
+      :client/kv-list-range (client-kv d/list-range arguments)
+      :client/kv-list-range-first-n (client-kv d/list-range-first-n arguments)
       :client/new-search-engine (client-new-search-engine arguments)
       :client/search-add-doc (client-search d/add-doc arguments)
       :client/search-remove-doc (client-search d/remove-doc arguments)

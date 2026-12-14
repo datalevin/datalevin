@@ -392,4 +392,48 @@ public final class QueryKey {
         public KeySet() { super(STRATEGY); }
         public KeySet(int capacity) { super(STRATEGY, capacity); }
     }
+
+    private static final HashingStrategy<Object[]> ROWS =
+            new HashingStrategy<>() {
+                private static final long serialVersionUID = 1L;
+
+                @Override public int computeHashCode(Object[] row) {
+                    return ArrayUtil.hashObjectArray(row);
+                }
+
+                @Override public boolean equals(Object[] a, Object[] b) {
+                    return arrayEquals(a, b);
+                }
+            };
+
+    /** Distinct projected rows. Only accepted rows must remain stable. */
+    public static final class RowSet {
+        private final int capacity;
+        private LongHashSet pairs;
+        private UnifiedSetWithHashingStrategy<Object[]> rows;
+
+        public RowSet(int capacity) {
+            this.capacity = capacity;
+        }
+
+        private static boolean fitsInt(Object value) {
+            if (value instanceof Long n) return n.longValue() == n.intValue();
+            return smallInteger(value);
+        }
+
+        public boolean add(Object[] row) {
+            // Equal fixed-width integers always take the same path. Packing
+            // is lossless, including negative values and mixed box types.
+            if (row.length == 2 && fitsInt(row[0]) && fitsInt(row[1])) {
+                long a = ((Number) row[0]).longValue();
+                long b = ((Number) row[1]).longValue();
+                if (pairs == null) pairs = new LongHashSet(capacity);
+                return pairs.add((a << 32) | (b & 0xffffffffL));
+            }
+            if (rows == null) {
+                rows = new UnifiedSetWithHashingStrategy<>(ROWS, capacity);
+            }
+            return rows.add(row);
+        }
+    }
 }

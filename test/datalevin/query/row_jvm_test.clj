@@ -88,6 +88,18 @@
       (is (= expected (aget row 2)))
       (is (= (class expected) (class (aget row 2)))))))
 
+(deftest mixed-comparisons
+  (doseq [op '[< > <= >=]
+          bound [0 24 9007199254740993]
+          reverse? [true false]]
+    (let [args (if reverse? #(list op bound %) #(list op % bound))
+          ^ToIntFunction program
+          (row-jvm/compile-program
+            '{?x 0} '{?x :double} [[nil nil (args '?x)]])]
+      (doseq [x [##NaN ##Inf ##-Inf -0.0 0.0 23.9 24.0 9007199254740992.0]]
+        (is (= (apply (built-ins/query-fns op) (rest (args x)))
+               (= 1 (.applyAsInt program (object-array [x])))))))))
+
 (deftest double-order-and-signed-zero
   (doseq [op '[< > <= >=]]
     (let [^ToIntFunction program

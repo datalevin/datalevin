@@ -699,6 +699,24 @@
                        :memory-limit   dense-composition-max-bitset-bytes
                        :memory-upper-bound bitset-bytes}))))))))))
 
+(def ^:dynamic *projection-compile-threshold*
+  "Minimum scan rows for a compiled distinct join. Nil disables compilation."
+  65536)
+
+(def ^:private project!
+  (delay (requiring-resolve 'datalevin.query.join-jvm/project!)))
+
+(defn- compile-projection?
+  "The hash table proves uniqueness on the actual join keys, including
+  resolved references. A scan-only output needs just a membership test."
+  [^List rows plan build-side key-count build-count]
+  (and *projection-compile-threshold*
+       (>= (.size rows) (long *projection-compile-threshold*))
+       (<= 1 (count plan) 32)
+       (or (= key-count build-count)
+           (not-any? #(= build-side (first %)) plan))
+       (not (u/graal?))))
+
 (defn hash-join-project-distinct
   "Hash-join two relations while retaining only distinct `vars`, without
    accumulating the complete proof relation. If projected columns split across
@@ -758,6 +776,7 @@
                                         [1 (int (attrs2 var))]))
                                     vars)
                   output-width    (count output-plan)
+                  build-side      (if hash-first? 0 1)
                   output-scratch  (object-array output-width)
                   emit!
                   (fn [^objects tuple1 ^objects tuple2]
@@ -767,7 +786,22 @@
                               (aget (if (zero? ^long side) tuple1 tuple2)
                                     ^long idx))))
                     (.add output (aclone output-scratch)))]
-              (if composition?
+              (cond
+                ;; Keep grouped domain pruning when several join keys
+                ;; can reach the same projected pair.
+                (and (or (not composition?)
+                         (every? output-attrs common-attrs))
+                     (compile-projection?
+                       scan-tuples output-plan build-side
+                       (if lhash (.size lhash) (.size hash))
+                       (.size hash-input-tuples)))
+                (@project! scan-tuples
+                           (if lhash
+                             #(long-bucket lhash (scan-key-fn %))
+                             #(.get hash (scan-key-fn %)))
+                           output-plan build-side output)
+
+                composition?
                 (let [value-key    (projection-key-fn hash-attrs value-vars)
                       anchor-key   (projection-key-fn scan-attrs anchor-vars)
                       value-domain (QueryKey$KeySet.)
@@ -807,6 +841,7 @@
                                         (accept! (.get bucket j))
                                         (recur
                                           (unchecked-inc-int j))))))))))))))
+                :else
                 (let [seen   (QueryKey$KeySet.)
                       lookup (r/array-lookup)]
                   (dotimes [i (.size scan-tuples)]

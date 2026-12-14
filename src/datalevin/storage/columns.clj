@@ -10,9 +10,12 @@
 (ns ^:no-doc datalevin.storage.columns
   "Store-local, snapshot-bound column groups for broad scalar scans."
   (:require
-   [datalevin.interface :as i])
+   [datalevin.interface :as i]
+   [datalevin.query.parallel :as parallel]
+   [datalevin.query.predicate :as pred])
   (:import
    [datalevin.cpp EavColumns EavProjection$EntityCell]
+   [java.util List]
    [java.util.concurrent.atomic AtomicLong]))
 
 (defn- budget [opts]
@@ -61,8 +64,25 @@
           (let [n (i/a-size store (first attrs))]
             (some #(when (= n (:total %)) %) candidates))))))
 
+(defn- enough? [{:keys [rows total]} minimum]
+  (<= (* minimum total) rows))
+
+(defn available?
+  "Cheap planning hint. Avoid compiling against a stale group. The reader
+  still checks exact population, partition boundaries and snapshot."
+  [pool lmdb attrs minimum]
+  (let [{:keys [entries version]} @pool]
+    (when (some #(and (enough? % minimum)
+                      (every? (:slots %) attrs)) entries)
+      (let [rtx (i/get-rtx lmdb)]
+        (try
+          (= version (parallel/snapshot-id rtx))
+          (finally (i/return-rtx lmdb rtx)))))))
+
 (defn- promote [entries entry]
-  (cons entry (remove #(identical? entry %) entries)))
+  (if (identical? (first entries) entry)
+    entries
+    (into [entry] (remove #(identical? entry %)) entries)))
 
 (defn- acquire!
   [pool snapshot shape hit minimum]
@@ -84,8 +104,11 @@
           (and hit
                (some #(identical? hit %) entries))
           (do (reset! pool (assoc state :users (inc users)
-                                  :entries (vec (promote entries hit))))
+                                  :entries (promote entries hit)))
               {:mode :reuse :entry hit})
+
+          ;; Lookup and scalar consumers never start or request a build.
+          (nil? shape) nil
 
           (not (some #{shape} seen))
           (do (reset! pool (assoc state :seen
@@ -124,6 +147,7 @@
                (every? #(.seal ^EavColumns %) parts))
       {:shape shape :attrs attrs :slots (zipmap fields (range))
        :ranges ranges :parts (zipmap ranges parts)
+       :ordered-parts (into-array EavColumns parts)
        :rows rows :total (reduce + (map #(.count ^EavColumns %) parts))
        :bytes (- available (.get remaining))})))
 
@@ -132,21 +156,55 @@
     (assoc (select-keys entry [:rows :total :bytes]) :mode mode)
     {:mode :bypass}))
 
+(defn lookup
+  "Serve a sorted batch only if every requested ID has every column.
+  Validate and lease the group on the calling worker's read snapshot."
+  [pool lmdb ^List batch key attrs predicates equal skips width]
+  (let [entries (:entries @pool)
+        n       (.size batch)]
+    (when (and (pos? n)
+               (seq entries))
+      (let [low  (long (aget ^objects (.get batch 0) (int key)))
+            high (long (aget ^objects (.get batch (dec n)) (int key)))
+            hit  (some #(when (and (every? (:slots %) attrs)
+                                   (EavColumns/covers
+                                     (:ordered-parts %) low high))
+                          %)
+                       entries)]
+        (when hit
+          (let [rtx (i/get-rtx lmdb)]
+            (try
+              (let [snapshot (parallel/snapshot-id rtx)]
+                (when (acquire! pool snapshot nil hit nil)
+                  (try
+                    (EavColumns/join
+                      (:ordered-parts hit) batch key
+                      (int-array (map (:slots hit) attrs))
+                      (pred/fork-predicates predicates) equal skips width
+                      parallel/check!)
+                    (finally (release! pool snapshot nil)))))
+              (finally (i/return-rtx lmdb rtx)))))))))
+
 (defn run
   "Run all partitions under one lease. Publish only complete matching
   snapshots. A failed worker, timeout or concurrent commit discards a build."
   [pool store snapshot ranges
-   {:keys [column-layout scan-columns entity-value? summary]} execute]
+   {:keys [column-layout scan-columns entity-value? summary min-coverage]}
+   execute]
   (let [attrs   (:attributes summary)
         ;; The entity slot cannot collide with any attribute keyword.
         fields  (if entity-value? (into [nil] attrs) attrs)
         shape   [fields ranges]
         state   @pool
+        entries (:entries state)
         hit     (when (= snapshot (:version state))
-                  (covering (:entries state) store attrs fields ranges))
+                  (covering (if min-coverage
+                              (filter #(enough? % min-coverage) entries)
+                              entries)
+                            store attrs fields ranges))
         minimum (* (count ranges) (EavColumns/minimumBytes column-layout))
         {:keys [mode entry available]}
-        (acquire! pool snapshot shape hit minimum)
+        (acquire! pool snapshot (when-not min-coverage shape) hit minimum)
         columns (if entity-value?
                   (int-array (cons 0 scan-columns))
                   scan-columns)]
@@ -172,7 +230,8 @@
          (report mode entry)]
         (finally (release! pool snapshot nil)))
 
-      [(execute nil) {:mode (or mode :bypass)}])))
+      (when-not min-coverage
+        [(execute nil) {:mode (or mode :bypass)}]))))
 
 (defn fold
   "Supply the projected prefix and resume EAV at the next entity when needed."

@@ -1033,9 +1033,9 @@ Only usable for debug output.
 
    * `:kv-opts`, an option map that will be passed to the underlying kV store
 
-   * `:columnar-memory-mib` limits in-memory columns shared by repeated
-     grouped scans of a database. The default is 256 MiB. Memory is allocated
-     on demand. Set this to 0 to disable columnar projections.
+   * `:columnar-memory-mib` limits in-memory columns shared by grouped scans,
+     scalar aggregates and joins per database. The default is 256 MiB.
+     Memory is allocated on demand. Set this to 0 to disable projections.
 
    * `:wal?`, a boolean, enabling WAL mode for the underlying KV store.
 
@@ -1096,9 +1096,9 @@ Only usable for debug output.
 
    * `:kv-opts`, an option map that will be passed to the underlying kV store
 
-   * `:columnar-memory-mib` limits in-memory columns shared by repeated
-     grouped scans of a database. The default is 256 MiB. Memory is allocated
-     on demand. Set this to 0 to disable columnar projections.
+   * `:columnar-memory-mib` limits in-memory columns shared by grouped scans,
+     scalar aggregates and joins per database. The default is 256 MiB.
+     Memory is allocated on demand. Set this to 0 to disable projections.
 
    * `:wal?`, a boolean, enabling WAL mode for the underlying KV store.
 
