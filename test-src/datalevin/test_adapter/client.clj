@@ -64,13 +64,20 @@
 (defn connection-handle [conn] (handle conn))
 (defn kv-connection-handle [kv] (kv-handle kv))
 
-(defn- uri-parts [^String uri]
+(defn- uri-parts
+  "A URI that names no port means the loopback server the fixtures start,
+  as in the JVM client."
+  [^String uri]
   (let [parsed (URI. uri)
         name   (subs (.getPath parsed) 1)
-        user   (some-> (.getUserInfo parsed) (str/split #":" 2))]
+        user   (some-> (.getUserInfo parsed) (str/split #":" 2))
+        port   (.getPort parsed)]
     {:name     name
      :username (first user)
-     :password (second user)}))
+     :password (second user)
+     :address  (if (pos? port)
+                 (str (.getHost parsed) ":" port)
+                 (str "127.0.0.1:" (var-get #'cl/*default-port*)))}))
 
 (defn create-conn
   "Open a remote database through the selected backend for `dtlv://`
@@ -79,11 +86,10 @@
   ([uri schema] (create-conn uri schema nil))
   ([uri schema opts]
    (if (.startsWith ^String uri "dtlv://")
-     (let [{:keys [name username password]} (uri-parts uri)
-           port    (var-get #'cl/*default-port*)
-           address (str "127.0.0.1:" port)
-           result  (adapter/call! :client/open
-                                  [address name username password schema opts])]
+     (let [{:keys [name username password address]} (uri-parts uri)
+           result (adapter/call! :client/open
+                                 [address name username password schema
+                                  opts])]
        (RemoteConn. result))
      (core/create-conn uri schema opts))))
 
@@ -253,11 +259,9 @@
   ([uri] (open-kv uri nil))
   ([uri opts]
    (if (and (string? uri) (.startsWith ^String uri "dtlv://"))
-     (let [{:keys [name username password]} (uri-parts uri)
-           port    (var-get #'cl/*default-port*)
-           address (str "127.0.0.1:" port)
-           result  (adapter/call! :client/open-kv
-                                  [address name username password opts])]
+     (let [{:keys [name username password address]} (uri-parts uri)
+           result (adapter/call! :client/open-kv
+                                 [address name username password opts])]
        (RemoteKv. result))
      (core/open-kv uri opts))))
 

@@ -628,7 +628,12 @@ regions. Predicate inputs must be supplied by the declared outer interface or
 facts in that negative body. Absence means no complete qualifying match;
 incomplete reads and qualification errors propagate. Negative bodies share the
 parent's captured sessions and use bounded subtraction to preserve surviving
-outer witnesses. Recursive external rules, nested external negative operators,
+outer witnesses. A body is tested against each distinct value of the
+variables it shares with its parent, except when the shared variables no
+fact in it binds are all single-valued inputs, such as a window's bounds,
+and those facts bind the rest. Then it runs once, seeded by those inputs,
+and its rows are subtracted on all shared variables. Recursive external
+rules, nested external negative operators,
 binding-producing functions inside external negation, and broader delegation
 require capabilities beyond this contract. Unsupported queries fail rather
 than being approximated.

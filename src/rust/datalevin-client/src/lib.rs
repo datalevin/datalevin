@@ -10,12 +10,14 @@
 pub mod connection;
 pub mod error;
 pub mod frame;
+mod ha;
 pub mod message;
 pub mod session;
 
 pub use connection::Connection;
 pub use error::{Error, ErrorKind, Result};
 pub use frame::{Capabilities, WireOpts};
+pub use ha::{is_retryable_read_reject, is_retryable_write_reject};
 pub use message::{Request, Response};
 pub use session::Pool;
 
@@ -33,6 +35,13 @@ pub struct ClientConfig {
     pub wire: WireOpts,
     pub timeout: Duration,
     pub pool_size: usize,
+    /// How long a request may keep trying the members of an HA
+    /// database after one refuses it or cannot be reached. `None`
+    /// takes the JVM's default for `timeout`; zero turns failover off.
+    pub ha_retry_timeout: Option<Duration>,
+    /// The pause between rounds of HA retries, unless the server asks
+    /// for a longer one.
+    pub ha_retry_delay: Duration,
 }
 
 impl Default for ClientConfig {
@@ -44,15 +53,20 @@ impl Default for ClientConfig {
             wire: WireOpts::default(),
             timeout: Duration::from_secs(120),
             pool_size: 8,
+            ha_retry_timeout: None,
+            ha_retry_delay: ha::DEFAULT_RETRY_DELAY,
         }
     }
 }
 
-/// A connected client: owns one pool. Cheap to clone (the pool is
-/// shared); `Send + Sync`.
+/// A connected client: owns one pool, and the pools of the other
+/// members of an HA database, made when a request has to go there (see
+/// the `ha` module). Cheap to clone (the pools are shared); `Send +
+/// Sync`.
 #[derive(Clone)]
 pub struct Client {
     pool: Arc<Pool>,
+    router: Arc<ha::Router>,
     config: ClientConfig,
 }
 
@@ -80,7 +94,22 @@ impl Client {
             config.wire,
             config.pool_size,
         ));
-        Ok(Self { pool, config })
+        let router = Arc::new(ha::Router::new(
+            config.addr.clone(),
+            config.username.clone(),
+            config.password.clone(),
+            config.wire,
+            config.pool_size,
+            config
+                .ha_retry_timeout
+                .unwrap_or_else(|| ha::default_retry_timeout(config.timeout)),
+            config.ha_retry_delay,
+        ));
+        Ok(Self {
+            pool,
+            router,
+            config,
+        })
     }
 
     /// Current pool session client-id (changes after renewal).
@@ -93,6 +122,17 @@ impl Client {
         &self.pool
     }
 
+    /// The HA member writes go to first, when it is not this client's
+    /// own server: the one that last admitted a write.
+    pub fn preferred_write_endpoint(&self) -> Option<String> {
+        self.router.write_endpoint()
+    }
+
+    /// The HA members this client knows of for a database.
+    pub fn known_endpoints(&self, db_name: &str) -> Vec<String> {
+        self.router.members(db_name)
+    }
+
     /// Configured per-request timeout (deadline for one call).
     pub fn timeout(&self) -> Duration {
         self.config.timeout
@@ -100,13 +140,15 @@ impl Client {
 
     pub fn close(&self) {
         self.pool.close();
+        self.router.close();
     }
 
-    /// Send one request with the session retry contract and return the
-    /// raw response (Complete/Error/Reopen/Reconnect/...).
+    /// Send one request with the session retry contract and HA
+    /// routing, and return the raw response
+    /// (Complete/Error/Reopen/Reconnect/...).
     pub fn request(&self, req: &Request) -> Result<Response> {
         let deadline = Instant::now() + self.config.timeout;
-        self.pool.request(req, deadline)
+        self.router.request(&self.pool, req, deadline)
     }
 
     /// Send a request expecting `:command-complete`; returns the result

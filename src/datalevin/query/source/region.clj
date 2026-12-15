@@ -614,18 +614,48 @@
                                                    (expression/flat-scalar? %)))
                                               (:clauses node))
                                     (fail! :query-source/unsupported :clauses))
-                                  (let [child (body! (:clauses node)
-                                                     (conj location :negative)
-                                                    source inputs inputs
-                                                     (select-keys
-                                                       bindings inputs)
-                                                    (set/intersection
-                                                      literals inputs) stack
-                                                     (inc (long depth)))]
-                                    (site! {:kind :negation :path location
-                                            :node node :parent-region id
-                                            :exports inputs :required-inputs
-                                              inputs :branches [child]})))
+                                  (let [;; Shared variables no fact binds
+                                        ;; are parameters. When they are all
+                                        ;; single-valued inputs, the body
+                                        ;; runs once, seeded by them, and its
+                                        ;; facts bind the other shared
+                                        ;; variables, rather than once per
+                                        ;; outer key.
+                                        facts  (into #{}
+                                                     (comp
+                                                       (filter
+                                                         #(instance? Pattern
+                                                                     %))
+                                                       (mapcat node-vars))
+                                                     (:clauses node))
+                                        params (set/difference inputs facts)
+                                        once?  (and (seq params)
+                                                    (not= params inputs)
+                                                    (every?
+                                                      #(contains? bindings %)
+                                                      params)
+                                                    (not-any?
+                                                      #(contains? bindings %)
+                                                      (set/difference
+                                                        inputs params)))
+                                        seeds  (if once? params inputs)
+                                        child  (body! (:clauses node)
+                                                      (conj location
+                                                            :negative)
+                                                      source seeds inputs
+                                                      (select-keys
+                                                        bindings seeds)
+                                                      (set/intersection
+                                                        literals seeds)
+                                                      stack
+                                                      (inc (long depth)))]
+                                    (site! (cond->
+                                             {:kind :negation :path location
+                                              :node node :parent-region id
+                                              :exports inputs
+                                              :required-inputs inputs
+                                              :branches [child]}
+                                             once? (assoc :once? true)))))
                                 (add-core! id
                                            (vary-meta node assoc
                                                       ::negation-inputs inputs

@@ -51,7 +51,9 @@ pub struct Pool {
     /// this pool, by store and kind, sent again when the server asks
     /// for a store to be reopened. The server refuses to open an engine
     /// with options that differ from those of the live one.
-    index_opts: Mutex<HashMap<(String, &'static str), N>>,
+    /// Shared with the pools of the other members of an HA database,
+    /// which reopen the same stores.
+    index_opts: Arc<Mutex<HashMap<(String, &'static str), N>>>,
 }
 
 /// Single-flight renewal coordination (guards no pool state; the
@@ -87,8 +89,20 @@ impl Pool {
             condvar: Condvar::new(),
             renewal: Mutex::new(RenewalState::default()),
             renewal_condvar: Condvar::new(),
-            index_opts: Mutex::new(HashMap::new()),
+            index_opts: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Share the engine and index options `other` remembers, so this
+    /// pool reopens those stores with them too.
+    pub(crate) fn sharing_index_opts(mut self, other: &Pool) -> Self {
+        self.index_opts = other.index_opts.clone();
+        self
+    }
+
+    /// The server address this pool connects to.
+    pub fn addr(&self) -> &str {
+        &self.addr
     }
 
     /// Keep the options of an engine or index that `req` opened.

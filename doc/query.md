@@ -480,6 +480,10 @@ or `:bypass`. For a build or reuse, `:rows` counts stored entities.
 The build report also gives the number of complete entities before
 filtering in `:total` and the charge against the budget in `:bytes`.
 
+For a top-k query using existing projections, look for `:column-top-k`
+in the execution report. With `:run? true`, `:matched` counts rows passing
+the filters and `:decoded` counts rows materialized for the requested page.
+
 For [distinct and grouped counts][counts],
 look for `:operator :counts` under `:fused-aggregation`. The engine can
 count directly from the AVE index (`:access :ave`) or reuse complete

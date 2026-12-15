@@ -1195,11 +1195,11 @@
   "Write common typed storage values directly into an owned AVG row.
   Preserve the ordinary inline, giant and Indexable fallback protocol."
   [aid value vt ^ByteBuffer buffer utf8-context]
-  (case vt
-    :db.type/string
+  (cond
+    (identical? vt :db.type/string)
     (when (string? value) (string-avg aid value buffer utf8-context))
 
-    (:db.type/long :db.type/ref)
+    (or (identical? vt :db.type/long) (identical? vt :db.type/ref))
     (if (and (instance? Long value)
              (identical? ByteOrder/BIG_ENDIAN (.order buffer)))
       (BufOps/longAvg (int aid) (if (identical? vt :db.type/ref)
@@ -1207,17 +1207,18 @@
                       (long value) c/separator c/false-value)
       (fixed-avg aid value vt buffer))
 
-    :db.type/double
+    (identical? vt :db.type/double)
     (if (and (instance? Double value)
              (identical? ByteOrder/BIG_ENDIAN (.order buffer)))
       (BufOps/longAvg (int aid) c/type-double (encode-double value)
                       c/separator c/false-value)
       (fixed-avg aid value vt buffer))
 
-    (:db.type/instant :db.type/uuid :db.type/boolean :db.type/float)
+    (or (identical? vt :db.type/instant) (identical? vt :db.type/uuid)
+        (identical? vt :db.type/boolean) (identical? vt :db.type/float))
     (fixed-avg aid value vt buffer)
 
-    (encode-avg aid value vt buffer utf8-context)))
+    :else (encode-avg aid value vt buffer utf8-context)))
 
 (defn- put-utf8-prefix
   [^ByteBuffer buffer ^String value]

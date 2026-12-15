@@ -63,6 +63,7 @@ fn connect(addr: String, wire: WireOpts) -> Connection {
         timeout: Duration::from_secs(30),
         pool_size: 1,
         wire,
+        ..ClientConfig::default()
     })
     .expect("connect")
 }

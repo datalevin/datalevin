@@ -28,6 +28,7 @@
    [datalevin.query.execute.bound-limit :as bound-limit]
    [datalevin.query.execute.bound-top-k :as bound-top-k]
    [datalevin.query.execute.column-scan :as column-scan]
+   [datalevin.query.execute.column-top-k :as column-top-k]
    [datalevin.query.execute.counts :as counts]
    [datalevin.query.execute.factored-count :as factored]
    [datalevin.query.execute.fused-aggregate :as fused]
@@ -1728,13 +1729,15 @@
                         :result result))))
           (if run? result trial))))))
 
-(defn- try-bound-top-k [parsed inputs run?]
+(defn- try-top-k [parsed inputs run?]
   (when (and (:qlimit parsed)
              (seq (:qorder parsed))
              (= default-access-methods *access-methods*))
     (let [explain  qplan/*explain*
           planned! (when explain #(do (vswap! explain assoc :building-time 0)
                                    (plan-explain)))
+          column?  (= 1 (count inputs))
+          kind     (if column? :column-top-k :bound-top-k)
           finish!  (fn [query db rows]
                      (binding [qplan/*explain* nil
                                *deferred-result-explain* nil]
@@ -1742,12 +1745,14 @@
                          (assoc (qplan/make-context query true)
                                 :sources {'$ db} :rels [rows]))))]
       (when-let [{:keys [result] :as trial}
-                 (bound-top-k/attempt parsed inputs run? finish! planned!)]
+                 (if column?
+                   (column-top-k/attempt parsed inputs run? planned!)
+                   (bound-top-k/attempt parsed inputs run? finish! planned!))]
         (let [summary (dissoc trial :result)]
-          (when explain (vswap! explain assoc :bound-top-k summary))
+          (when explain (vswap! explain assoc kind summary))
           (when (or result (not run?))
             (when explain
-              (let [selected {:kind :bound-top-k}]
+              (let [selected {:kind kind}]
                 (result-explain {:run? run? :graph {}
                                  :explain-actual-result-size (count result)})
                 (vswap! explain assoc :plan summary
@@ -1824,7 +1829,7 @@
          (join-columns/execute
            inputs
            #(or (when (:qlimit parsed-q)
-                  (or (try-bound-top-k parsed-q inputs true)
+                  (or (try-top-k parsed-q inputs true)
                       (try-bound-limit parsed-q inputs true)))
                 (execute-with-access-plans parsed-q inputs))))))))
 
@@ -1875,7 +1880,7 @@
       (binding [timeout/*deadline* (timeout/effective-deadline
                                      (:qtimeout parsed-q))]
         (let [parsed-q (resolve-window parsed-q inputs)]
-          (or (try-bound-top-k parsed-q inputs false)
+          (or (try-top-k parsed-q inputs false)
               (try-bound-limit parsed-q inputs false)
               (try-ordered-minimum parsed-q inputs false)
               (result-explain (plan-context* parsed-q inputs))))))))

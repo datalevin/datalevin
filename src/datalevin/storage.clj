@@ -3212,6 +3212,17 @@
                                     :long)]))
         modified-ms))))
 
+(deftype ^:no-doc EncodedInserts [schema datoms ^FastList rows])
+
+(defn ^:no-doc prepared-insert-data
+  "Only a conditional write of the original report can use its encoded rows."
+  [datoms ^EncodedInserts inserts]
+  (if (and *enforce-blind-unique-inserts?*
+           inserts
+           (identical? datoms (.-datoms inserts)))
+    inserts
+    datoms))
+
 (defn load-datoms-with-plan!
   ([^Store store datoms]
    ;; Raw bulk input can add an already stored fact before retracting it.
@@ -3627,8 +3638,20 @@
          native-write    (when (cd/custom-schema? store-schema)
                            (lmdb/write-txn (.-lmdb store)))
          descriptor-txn  (when native-write (volatile! @native-write))
+         ^EncodedInserts inserts
+         (when (instance? EncodedInserts datoms) datoms)
+         encoded         (when (and inserts
+                                    enforce-unique?
+                                    (identical? store-schema (.-schema inserts))
+                                    ;; A previous attempt may have appended
+                                    ;; metadata to this mutable list.
+                                    (= (count (.-datoms inserts))
+                                       (.size ^FastList (.-rows inserts))))
+                           (.-rows inserts))
+         datoms          (when-not encoded
+                           (if inserts (.-datoms inserts) datoms))
          n               (count datoms)
-         txs             (FastList. (+ 2 n (count extra-kv-txs)))
+         ^FastList txs   (or encoded (FastList. (+ 2 n (count extra-kv-txs))))
          unindexed-txs   (when (seq (:db/noindex (rschema store))) (FastList.))
          discover?       (and (identical? ::discover-embedding embedding-plan)
                               (seq (.-embedding-indices store)))
@@ -3638,7 +3661,7 @@
          ;; Bulk rows amortize a JDK encoder and its bounded character scratch.
          ;; The encoder itself is allocated only for a short typed text value.
          utf8-context    (when (>= n 32) (object-array 1))
-         avg-bf          (bf/get-array-buffer)]
+         avg-bf          (when-not encoded (bf/get-array-buffer))]
      (try
        ;; Carry the next ID through the plan; only new giant rows advance it.
        (reduce
@@ -3688,7 +3711,7 @@
                      max-gt)))))
          nil datoms)
        (finally
-         (bf/return-array-buffer avg-bf)))
+         (when avg-bf (bf/return-array-buffer avg-bf))))
      (let [^objects work
            (aget state work-slot)
            _       (when work (finish-embedding-work! store work))

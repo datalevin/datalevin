@@ -1,19 +1,40 @@
 (ns datalevin.tx-storage-proof-test
   (:require
    [clojure.test :refer [deftest is]]
+   [datalevin.bits :as bits]
+   [datalevin.constants :as c]
    [datalevin.datom :as datom]
    [datalevin.db :as db]
    [datalevin.db.tx.compile :as compile]
    [datalevin.index :as idx]
    [datalevin.interface :as i]
+   [datalevin.lmdb :as lmdb]
    [datalevin.prepare :as prepare]
    [datalevin.storage :as storage])
   (:import
    [datalevin.db.tx.plan MixedOperands]
-   [java.util HashMap]))
+   [datalevin.lmdb KVTxData]
+   [java.util Arrays HashMap]))
 
 (def schema {:value {:db/aid 1 :db/valueType :db.type/long}
              :text {:db/aid 2 :db/valueType :db.type/string :db/noindex true}})
+
+(deftest grouped-storage-preserves-index-participation-and-retractions
+  (doseq [add? [true false]]
+    (let [input [(datom/datom 7 :text "plain" 1 add?)
+                 (datom/datom 7 :value -9 1 add?)]
+          rows  (storage/encode-group-storage-datoms schema input)
+          ops   (lmdb/expand-datom-kv-txs rows)
+          key   (bits/indexable-bytes
+                  (bits/indexable nil 1 -9 :db.type/long c/g0))
+          text  (bits/indexable-bytes
+                  (bits/indexable nil 2 "plain" :db.type/string c/g0))
+          value (fn [^KVTxData tx] (if add? (.-v tx) (first (.-v tx))))]
+      (is (= [c/ave c/eav c/eav] (mapv #(.-dbi-name ^KVTxData %) ops)))
+      (is (every? #(= (if add? :put :del-list) (.-op ^KVTxData %)) ops))
+      (is (Arrays/equals ^bytes key ^bytes (.-k ^KVTxData (first ops))))
+      (is (Arrays/equals ^bytes key ^bytes (value (second ops))))
+      (is (Arrays/equals ^bytes text ^bytes (value (last ops)))))))
 
 (deftest resolved-independence-belongs-to-one-trace-and-schema
   (let [epoch  (atom schema)

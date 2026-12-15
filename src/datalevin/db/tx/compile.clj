@@ -17,10 +17,12 @@
    [datalevin.db.tx.plan :as plan]
    [datalevin.index :as idx]
    [datalevin.prepare :as prepare
-    :refer [canonical-scalar-value? inert-scalar-value?]])
+    :refer [canonical-scalar-value? inert-scalar-value?]]
+   [datalevin.validate :as vld])
   (:import
    [datalevin.datom Datom]
-   [datalevin.db.tx.plan AttrInfo BlindEntity BlindSource BlindTemplate
+   [datalevin.db.tx.plan AttrInfo BlindEntity BlindField BlindRows
+    BlindSource BlindTemplate
     MixedInsert MixedOperands MixedUpdate ScalarEntityRead ScalarSequence]
    [datalevin.utl QueryKey$EquivSet QueryKey$KeySet]
    [clojure.lang MapEntry]
@@ -1099,30 +1101,31 @@
   "Finalize all blind plans from the same normalized operands and AV proof."
   ([ctx infos entities avs has-many? fuse?]
    (finish-blind-plan ctx infos entities avs has-many? fuse? nil))
-  ([ctx ^java.util.Map infos ^FastList entities ^FastList avs has-many? fuse?
+  ([ctx ^java.util.Map infos entities ^FastList avs has-many? fuse?
     layout]
-   (let [schema      #(.-props ^AttrInfo (.get infos %))
+   (let [n           (count entities)
+         schema      #(.-props ^AttrInfo (.get infos %))
          auto-time?  (boolean (:auto-entity-time? (:opts ctx)))
          has-unique? (boolean (and avs
                                    (not (.isEmpty avs))))
          identity-av (when (and has-unique?
                                 (not auto-time?)
-                                (= 1 (.size entities)))
+                                (= 1 n))
                        (if layout
                          (when (:identity-attrs layout) (.get avs 0))
-                         (blind-identity-upsert-av schema (.get entities 0))))
+                         (blind-identity-upsert-av schema (first entities))))
          independent-identities?
          (boolean
            (and has-unique?
                 (not auto-time?)
                 (not has-many?)
-                (= (.size entities) (.size avs))
+                (= n (.size avs))
                 (if layout
                   (some? (:identity-attrs layout))
-                  (if (= 1 (.size entities)) (some? identity-av)
+                  (if (= 1 n) (some? identity-av)
                       (every? #(blind-identity-upsert-av schema %)
                               entities)))))]
-     (when-let [distinctness (when-not (.isEmpty entities)
+     (when-let [distinctness (when (pos? n)
                                (blind-av-distinctness avs true))]
        ;; Each binder transfers its private list here. Only its read-only view
        ;; escapes, and each pair is an immutable vector or MapEntry.
@@ -2561,7 +2564,14 @@
                                  (:db/cardinality (.-props info))))))
          fields)))
 
-(deftype ^:private BlindField [attr read info ^Class guard ^boolean unique?])
+(defn- inline-column?
+  [[_ _ ^AttrInfo info]]
+  (let [props (.-props info)]
+    (and (.-fuse-blind? info)
+         (:db/aid props)
+         (not (vld/definition? props))
+         (#{:db.type/string :db.type/long :db.type/boolean :db.type/uuid
+            :db.type/float :db.type/double} (.-storage-type info)))))
 
 (defn- blind-field
   "Compile the canonical case once. Only a sufficient type proof can skip
@@ -2575,7 +2585,8 @@
                 :db.type/uuid    java.util.UUID
                 :db.type/bytes   (class (byte-array 0))
                 nil)]
-    (BlindField. attr read info guard (some? (:db/unique (.-props info))))))
+    (BlindField. attr read info guard (some? (:db/unique (.-props info)))
+                 (:db/aid (.-props info)))))
 
 (defn canonical-blind-layout
   "Prove a fixed row's identity and read layout once, independently of values.
@@ -2592,6 +2603,8 @@
               (when (identical? :db.unique/identity (:db/unique (.-props info)))
                 attr)))]
       {:fields        (object-array (map blind-field fields))
+       :inline?       (and identity-attr
+                           (every? inline-column? fields))
        :identity-attr identity-attr
        :entity-read
        (when identity-attr
@@ -2600,9 +2613,9 @@
            (into [] (comp (map first) (remove #{identity-attr})) fields)))})))
 
 (defn- bound-blind-attrs
-  [ctx row ^objects fields avs fuse?]
-  (let [size  (alength fields)
-        attrs (FastList. (int (* 2 size)))]
+  [ctx row ^objects fields avs fuse? flat]
+  (let [size            (alength fields)
+        ^FastList attrs (or flat (FastList. (int (* 2 size))))]
     (loop [i 0]
       (if (< i size)
         (let [^BlindField field (aget fields i)
@@ -2618,7 +2631,7 @@
                      (or (not (.-unique? field))
                          (collect-blind-unique-value!
                            avs nil 0 fuse? info attr value)))
-            (.add attrs attr)
+            (when-not flat (.add attrs attr))
             (.add attrs value)
             (recur (unchecked-inc i))))
         attrs))))
@@ -2633,8 +2646,16 @@
         entity    (:entity op)
         explicit? (contains? (:source op) :db/id)
         tempids   (when explicit? (HashSet.))
-        entities  (FastList. (count rows))
-        avs       (FastList.)
+        n         (count rows)
+        ;; Reserve two slots for storage metadata after the encoded rows.
+        cells     (* n (alength ^objects fields))
+        flat      (when (and (:inline? layout)
+                             (not explicit?)
+                             (>= n 8)
+                             (<= cells (- Integer/MAX_VALUE 2)))
+                    (FastList. (int cells)))
+        entities  (when-not flat (FastList. n))
+        avs       (if flat (FastList. n) (FastList.))
         fuse?     (volatile! (:fuse? template))]
     (when (reduce
             (fn [_ row]
@@ -2643,14 +2664,15 @@
                       attrs (when (or (not explicit?)
                                       (when-let [key (literal-tempid-key e)]
                                         (.add tempids key)))
-                              (bound-blind-attrs ctx row fields avs fuse?))]
+                              (bound-blind-attrs ctx row fields avs
+                                                 fuse? flat))]
                   (if attrs
-                    (do (.add entities (BlindEntity. e attrs)) true)
+                    (or flat (.add ^FastList entities (BlindEntity. e attrs)))
                     (reduced false)))
                 (reduced false)))
             true rows)
       (finish-blind-plan
-        ctx (:infos template) entities
+        ctx (:infos template) (if flat (BlindRows. fields flat n) entities)
         (when-not (.isEmpty avs) avs) false @fuse? layout))))
 
 (defn bind-prepared-blind-rows
@@ -2683,7 +2705,7 @@
                                                           (.add tempids key)))
                                              (bound-blind-attrs
                                                ctx row (nth fields op-index)
-                                               avs fuse?))]
+                                               avs fuse? nil))]
                             (.add entities (BlindEntity. e attrs))
                             (recur (unchecked-inc op-index))))
                         true))

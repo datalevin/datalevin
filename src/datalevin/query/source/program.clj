@@ -210,8 +210,11 @@
                                 (mapv key (sort-by val (:attrs result)))))
                     (:tuples result))))))))))
 
-(defn- negation-factory [runtime check! {:keys [requires program]}]
-  (let [variables (mapv :variable requires)]
+(defn- negation-factory [runtime check! {:keys [requires seeds program]}]
+  ;; The body runs over the distinct seeds, by default the shared variables,
+  ;; and its rows are subtracted on the shared variables.
+  (let [variables (mapv :variable requires)
+        seeds     (or seeds variables)]
     (->StepFactory (set variables) []
       (fn [input-cols]
         (->MaterializedStep (set input-cols) input-cols
@@ -234,7 +237,7 @@
                                     input (relation/project-distinct
                                             (assoc outer :tuples
                                                    (checked-list check! tuples))
-                                            variables)
+                                            seeds)
                                     body  ((:run! program) input)
                                     ;; A not-join local may have the same
                                     ;; spelling
@@ -858,8 +861,13 @@
                                (relation/relation! (zipmap variables (range))
                                                    (FastList.))
                                (run-region (:region-id branch) input)))}]
-      (negation-factory runtime check! {:requires (:inputs boundary)
-                                        :program program}))
+      ;; A body seeded by parameters alone still binds every shared
+      ;; variable: subtract on them all.
+      (negation-factory runtime check!
+                        {:requires (mapv #(hash-map :variable %)
+                                         (:public-projection boundary))
+                         :seeds    (mapv :variable (:inputs boundary))
+                         :program  program}))
     (scope-factory runtime check! boundary run-region)))
 
 (defn- caller-bindings? [compiled]
@@ -1457,7 +1465,16 @@
                                                              :live?])]
                                         (region! (:region-id branch)
                                                  (:inputs branch)))
-                                      (add! (:path site) (:inputs boundary)
+                                      (add! (:path site)
+                                            ;; A body run once still
+                                            ;; subtracts on every shared
+                                            ;; variable.
+                                            (if (:once? site)
+                                              (filterv
+                                                #(contains? (:exports site)
+                                                            (:variable %))
+                                                parent)
+                                              (:inputs boundary))
                                             (if (= :negation (:kind site)) []
                                               (:columns boundary))
                                             (cond->

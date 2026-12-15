@@ -54,7 +54,7 @@
             max-tx abort-transact-kv]])
   (:import
    [datalevin.datom Datom]
-   [datalevin.db.tx.plan TxPlan MixedOperands BlindTemplate]
+   [datalevin.db.tx.plan TxPlan MixedOperands BlindTemplate BlindRows]
    [datalevin.interface IStore]
    [datalevin.storage Store WriteGroup]
    [datalevin.utl LRUCache QueryKey]
@@ -1392,7 +1392,11 @@
                                     (fn [modified-ms]
                                       [(committed-client-op-response
                                          report modified-ms)])))]
-                       (s/load-prepared-datoms! store tx-data commit-opts))))]
+                       (s/load-prepared-datoms!
+                         store
+                         (s/prepared-insert-data
+                           tx-data (::txexec/encoded-inserts report))
+                         commit-opts))))]
            (when ensures
              (txcommon/flush-batch-prepare!)
              (run-report-ensures! (transfer (:db-after report) store)
@@ -1478,14 +1482,15 @@
 (defn- stamp-blind-inserts
   [db prepared tx-meta]
   (let [report (txexec/execute-blind-inserts
-                 (->TxReport db db [] {} tx-meta) (:entries prepared)
+                 (->TxReport db db [] {} tx-meta)
+                 (txplan/blind-entities (:entries prepared))
                  (:auto-entity-time? prepared))]
     (observe-tx-compiler! :execute-blind prepared)
     report))
 
 (defn- stamp-blind-upserts
   [^DB db prepared tx-meta first-owner]
-  (let [^FastList entities (:entries prepared)
+  (let [^FastList entities (txplan/blind-entities (:entries prepared))
         bound?             (::bound-operands? prepared)
         identity-avs       (when (:independent-identity-upserts? prepared)
                              (:unique-avs prepared))]
@@ -1660,7 +1665,14 @@
   (when (and (blind-local-tx-valid? db prepared)
              (or fused?
                  (nil? (txexec/first-blind-owner db (:unique-avs prepared)))))
-    (stamp-blind-inserts db prepared tx-meta)))
+    (or (when (and fused?
+                   (instance? BlindRows (:entries prepared)))
+          (when-let [report (txexec/execute-inline-inserts
+                              (->TxReport db db [] {} tx-meta)
+                              (:entries prepared) (:schema (:ctx prepared)))]
+            (observe-tx-compiler! :execute-blind prepared)
+            report))
+        (stamp-blind-inserts db prepared tx-meta))))
 
 (defn ^:no-doc stamp-prepared-request
   "Execute shared scalar/blind/patch operands against the current writer

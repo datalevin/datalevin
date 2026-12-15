@@ -174,6 +174,32 @@
      ordered-tuple-types
      ^boolean ordered-homogeneous-tuple?])
 
+(deftype BlindField [attr read info ^Class guard ^boolean unique? aid])
+
+;; Only implicit, single-operation inserts share the field layout. Values
+;; are normalized and owned by this request before it enters the writer.
+(deftype BlindRows [^objects fields ^FastList values ^long size]
+  clojure.lang.Counted
+  (count [_] (int size)))
+
+(defn blind-entities
+  "Expand flat operands only when an upsert or ordinary executor needs them."
+  ^FastList [entries]
+  (if (instance? BlindRows entries)
+    (let [^BlindRows rows  entries
+          ^objects fields  (.-fields rows)
+          ^FastList values (.-values rows)
+          width            (alength fields)
+          entities         (FastList. (count rows))]
+      (dotimes [i (count rows)]
+        (let [attrs (FastList. (int (* 2 width)))]
+          (dotimes [j width]
+            (.add attrs (.-attr ^BlindField (aget fields j)))
+            (.add attrs (.get values (+ (* i width) j))))
+          (.add entities (BlindEntity. nil attrs))))
+      entities)
+    entries))
+
 (deftype MixedInsert [tempid ^objects attrs])
 
 (deftype MixedUpdate [^long e attr value])

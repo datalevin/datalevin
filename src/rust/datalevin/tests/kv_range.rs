@@ -124,6 +124,29 @@ fn pages_cross_long_lists_and_survive_removals() {
         .expect("delete");
     seen.extend(pages.map(|p| p.expect("pair").1));
     assert_eq!(seen, values);
+
+    // Remove pairs returned before, the last one among them: the values
+    // after them are all still read.
+    let values: Vec<Value> = (0..12).map(Value::Long).collect();
+    store
+        .put_list_items("l", &"c".into(), &values, &string, &long())
+        .expect("put list");
+    let mut pages = store
+        .range_iter("l", KvRange::only("c"), &string, &long())
+        .expect("iterator")
+        .batch_size(4);
+    let mut seen: Vec<Value> = (&mut pages).take(4).map(|p| p.expect("pair").1).collect();
+    store
+        .del_list_items(
+            "l",
+            &"c".into(),
+            &[Value::Long(0), Value::Long(3)],
+            &string,
+            &long(),
+        )
+        .expect("delete");
+    seen.extend(pages.map(|p| p.expect("pair").1));
+    assert_eq!(seen, values);
 }
 
 #[test]
@@ -417,4 +440,18 @@ fn pages_cross_custom_keys_and_values_that_tie() {
             }
         }
     }
+
+    // Remove pairs returned before, the last one among them, while the
+    // values tie: the values after them are all still read.
+    let mut pages = store
+        .range_iter("l", KvRange::only(Value::Long(1)), &long(), &custom)
+        .expect("iterator")
+        .batch_size(4);
+    let mut seen: Vec<Value> = (&mut pages).take(4).map(|p| p.expect("pair").1).collect();
+    let gone = [Value::Long(10), Value::Long(13)];
+    store
+        .del_list_items("l", &Value::Long(1), &gone, &long(), &custom)
+        .expect("delete");
+    seen.extend(pages.take(100).map(|p| p.expect("pair").1));
+    assert_eq!(seen, items);
 }

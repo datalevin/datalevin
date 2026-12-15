@@ -88,7 +88,9 @@
                   (sort-by #(if (string? (.bound ^ColumnFilter %)) 0 1)
                            tests)))))
 
-(defn- projection
+(defn scalar-input
+  "Recognize one row per entity with distinct scalar fields. Consumers
+  must prove uniqueness of the projected result and check all clauses."
   [{:keys [qfind qwhere]} schema]
   (let [fields (mapv #(scan-field schema %)
                      (filter #(instance? Pattern %) qwhere))
@@ -102,16 +104,22 @@
                (apply distinct? attrs)
                (apply distinct? vars)
                (every? #(instance? Variable %) (parser/find-elements qfind))
-               (some #{entity} output)
                (every? (set vars) output)
                (or (resolve/server-safe-resolver?)
                    (not-any? #(some? (resolve/resolve-sym %)) vars)))
-      (let [positions (zipmap vars (range))
-            kinds     {:db.type/long :long :db.type/double :double
-                       :db.type/string :string}
-            types     (zipmap (rest vars)
-                              (map #(kinds (:db/valueType (schema %))) attrs))
-            clauses   (remove #(instance? Pattern %) qwhere)]
+      (let [kinds {:db.type/long :long :db.type/double :double
+                   :db.type/string :string}
+            types (zipmap (rest vars)
+                          (map #(kinds (:db/valueType (schema %))) attrs))]
+        {:attrs attrs :entity entity :vars vars :types types :output output
+         :clauses (remove #(instance? Pattern %) qwhere)}))))
+
+(defn- projection
+  [{:keys [qfind] :as parsed} schema]
+  (when-let [{:keys [attrs entity vars types output clauses]}
+             (scalar-input parsed schema)]
+    (when (some #{entity} output)
+      (let [positions (zipmap vars (range))]
         (when-let [tests (filters positions types clauses true)]
           {:attrs attrs :filters tests :symbols output
            :projection (when (instance? FindRel qfind)

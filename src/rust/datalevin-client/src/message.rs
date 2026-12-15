@@ -132,7 +132,13 @@ impl Request {
     }
 
     pub fn is_write(&self) -> bool {
-        self.writing || WRITE_COMMANDS.contains(&self.ty.as_ref())
+        self.writing || self.ha_write()
+    }
+
+    /// Mirrors `command.clj ha-write?`: only the leader of an HA
+    /// database admits this command.
+    pub fn ha_write(&self) -> bool {
+        HA_WRITE_COMMANDS.contains(&self.ty.as_ref())
     }
 }
 
@@ -265,28 +271,48 @@ pub static CLIENT_OP_COMMANDS: &[&str] = &[
     "update-kv",
 ];
 
-/// Write commands in the R1a surface (mirrors `command.clj` db-write /
-/// client-op-write classifications).
-pub static WRITE_COMMANDS: &[&str] = &[
-    "tx-data",
-    "tx-data+db-info",
-    "tx-data-prepared",
-    "tx-data-ack",
+/// Commands that need HA write admission (`command.clj` `:ha-write?
+/// true`). Only the leader of an HA database admits them.
+pub static HA_WRITE_COMMANDS: &[&str] = &[
     "set-schema",
     "index-attr",
+    "datalog-register-type",
     "swap-attr",
     "del-attr",
     "rename-attr",
     "load-datoms",
-    "transact-kv",
-    "update-kv",
+    "tx-data",
+    "tx-data+db-info",
+    "tx-data-prepared",
+    "tx-data-ack",
+    "open-transact",
+    "close-transact",
+    "abort-transact",
     "set-env-flags",
+    "analyze",
     "open-dbi",
     "register-type",
     "clear-dbi",
     "drop-dbi",
-    "analyze",
-    "datalog-register-type",
+    "open-transact-kv",
+    "close-transact-kv",
+    "abort-transact-kv",
+    "transact-kv",
+    "update-kv",
+    "new-search-engine",
+    "add-doc",
+    "remove-doc",
+    "clear-docs",
+    "search-re-index",
+    "new-vector-index",
+    "add-vec",
+    "remove-vec",
+    "persist-vecs",
+    "close-vecs",
+    "clear-vecs",
+    "vec-re-index",
+    "kv-re-index",
+    "datalog-re-index",
 ];
 
 /// A server response map.

@@ -574,4 +574,11 @@
            (when (get-in snapshot [:schema (:value attribute)])
              (cond-> #{}
                (instance? Variable e) (conj (:symbol e))
-               (instance? Variable v) (conj (:symbol v)))))))
+               (instance? Variable v) (conj (:symbol v))))
+           ;; Advisory, for pricing: the entity variable, and the attribute's
+           ;; estimated datoms, the rows of a read that knows neither key.
+           :binding-entity (when (instance? Variable e) (:symbol e))
+           :binding-total
+           (when (get-in snapshot [:schema (:value attribute)])
+             (try (long (i/a-size (.-store ^DB database) (:value attribute)))
+                  (catch Exception _ nil))))))

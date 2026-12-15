@@ -23,6 +23,22 @@
        (Double/isFinite (double n))
        (not (neg? (compare n 0)))))
 
+(defn- large-probe
+  "The estimated time of the cheapest probe of a relation over 64 fetch
+  batches, or nil. Probing its filters costs less than misjudging how to
+  read it."
+  [infos]
+  (some->> infos
+           (filter #(and (some? (:relation-rows %))
+                         (some? (:batch-rows %))
+                         (some? (:estimated-ns %))
+                         (pos? (long (:probe-requests % 0)))
+                         (> (double (:relation-rows %))
+                            (* 64.0 (double (:batch-rows %))))))
+           (map #(long (:estimated-ns %)))
+           seq
+           (reduce min)))
+
 (defn work-budget
   "Spend at most one eighth of the cheapest independent access's estimated
   fetch work among substantial relations when base sizes are supplied. Tiny
@@ -178,7 +194,20 @@
                                      (quote!
                                        runtime (:source entry) (:session group)
                                        request))})) requests)
-                            allowance (work-budget (mapv :info quotes))
+                            infos     (mapv :info quotes)
+                            ;; The cheapest probe of a large relation stays
+                            ;; affordable after the time quoting took, with
+                            ;; as much again to spare.
+                            allowance (let [work  (work-budget infos)
+                                            floor (when (every? some? infos)
+                                                    (some->
+                                                      (large-probe infos)
+                                                      (* 2)
+                                                      (+ (- (System/nanoTime)
+                                                            begin))))]
+                                        (if (and work floor)
+                                          (max (long work) (long floor))
+                                          (or work floor)))
                             baseline  (when (every? #(some? (:info %)) quotes)
                                         (some->>
                                           quotes

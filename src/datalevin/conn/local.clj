@@ -134,9 +134,9 @@
         ;; Subsequent simple requests can read LMDB without rebuilding hashes.
         (txcommon/discard-scalar-pending! preparation)))
     (when observe! (observe! path))
-    (if (identical? (:db-before report) db)
-      report
-      (assoc report :db-before db))))
+    (cond-> report
+      (::txexec/encoded-inserts report) (dissoc ::txexec/encoded-inserts)
+      (not (identical? (:db-before report) db)) (assoc :db-before db))))
 
 (defn- with-direct-writer
   "Pass write! the published DB, the current writer DB, and a function to

@@ -137,6 +137,20 @@
          :estimated-ns       (when (some? access)
                                (finite-cost (+ (double access) local)))}))))
 
+(defn- native-rows
+  "Advisory rows a native read returns per input tuple, or nil: one when
+  its entity is known, its fanout when its value is, else its count with a
+  constant value, or the attribute's datoms."
+  [step known]
+  (when (contains? step :binding-inputs)
+    (let [entity (:binding-entity step)
+          keys   (set/intersection (set (:binding-inputs step)) known)]
+      (cond
+        (and entity (contains? known entity)) 1.0
+        (seq keys)                (some-> (:binding-fanout step) double)
+        (:binding-rows step)      (double (:binding-rows step))
+        (:binding-total step)     (double (:binding-total step))))))
+
 (defn price
   "Estimate returned-row work along a complete path or explicitly fenced prefix.
   Counts are advisory and floor the propagated tuple count at one; a zero never
@@ -157,8 +171,36 @@
            (assoc state :cost-scope :mandatory-prefix)
            (= :mandatory-prefix (:cost-scope state)) nil
            (= kind :core)
-           (if (:union-estimate value)
+           (cond
+             (:union-estimate value)
              (union-price state choice model)
+
+             ;; A native read that binds new columns, priced as local work
+             ;; over the rows its counts predict.
+             (and (not (set/subset? (set (map :variable columns)) known))
+                  (native-rows (:step value) known))
+             (let [returned (max 1.0
+                                 (min Double/MAX_VALUE
+                                      (* (double tuples)
+                                         (double (native-rows (:step value)
+                                                              known)))))
+                   local    (finite-cost
+                              (+ (double local-ns)
+                                 (* (finite-cost (+ (double tuples) returned))
+                                    (double (get model :local-row-ns 0)))))]
+               (assoc state
+                      :known (into known (map :variable columns))
+                      :tuples returned
+                      :work-rows (min Double/MAX_VALUE
+                                      (+ (double work-rows) (double tuples)
+                                         returned))
+                      :peak-rows (max (double peak-rows) returned)
+                      :local-ns local
+                      :estimated-ns (when (some? access-ns)
+                                      (finite-cost
+                                        (+ (double access-ns) local)))))
+
+             :else
              (when (or (= :at-most-one (get-in value [:step :scalar-estimate]))
                        (set/subset? (set (map :variable columns)) known))
                (let [local
@@ -407,7 +449,13 @@
              _               (when-not (pos? maximum)
                                (throw (IllegalArgumentException.
                                         "invalid search bound")))]
-         (loop [pending     (seq roots)
+         ;; Each root also starts ahead of the leading native reads, which
+         ;; then join its rows by their keys. The baseline already starts
+         ;; with those reads, so that order is tried first.
+         (loop [pending     (seq (mapcat #(if (seq early)
+                                            [[% true] [% false]]
+                                            [[% false]])
+                                         roots))
                 best        baseline
                 best-price  initial
                 best-prefix initial-prefix
@@ -438,7 +486,7 @@
                      :max-states           maximum
                      :qualification-prefix best-prefix
                      :elapsed-ns           (- (System/nanoTime) started)})
-             (let [root             (first pending)
+             (let [[root ahead?]    (first pending)
                    allowance        (max 1
                                          (quot (- maximum (long @checks))
                                                (count pending)))
@@ -447,16 +495,17 @@
                    ;; Qualify an already bound entity before following another
                    ;; expanding edge. The typed scheduler still supplies every
                    ;; input and preserves all work, fences and resource rules.
+                   rest-ordered
+                   (concat
+                     (filter qualification? remaining)
+                     (filter #(and (seq (:requires %))
+                                   (not (qualification? %)))
+                             remaining)
+                     (remove #(seq (:requires %)) remaining))
                    ordered
-                   (into early
-                         (cons
-                           root
-                           (concat
-                             (filter qualification? remaining)
-                             (filter #(and (seq (:requires %))
-                                           (not (qualification? %)))
-                                     remaining)
-                             (remove #(seq (:requires %)) remaining))))
+                   (if ahead?
+                     (into [root] (concat early rest-ordered))
+                     (into early (cons root rest-ordered)))
                    attempt
                    (try
                      (dependency/schedule
@@ -514,8 +563,9 @@
                       (inc evaluated)
                       (conj starts
                             (merge
-                              {:covers (:covers root)
-                               :status (:status attempt)}
+                              (cond-> {:covers (:covers root)
+                                       :status (:status attempt)}
+                                ahead? (assoc :ahead-of-native? true))
                               (select-keys
                                 priced [:work-rows :peak-rows :access-ns
                                         :local-ns :estimated-ns

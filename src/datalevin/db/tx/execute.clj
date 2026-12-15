@@ -13,6 +13,8 @@
   Raw-form binding lives in tx.bind; ordered/dynamic attempts live in
   tx.dynamic."
   (:require
+   [datalevin.bits :as b]
+   [datalevin.buffer :as bf]
    [datalevin.constants :as c]
    [datalevin.datom :as d :refer [datom]]
    [datalevin.db.tx.compile :as compile]
@@ -23,11 +25,13 @@
    [datalevin.idoc :as idoc]
    [datalevin.index :as idx]
    [datalevin.interface :refer [opts]]
+   [datalevin.lmdb :as lmdb]
    [datalevin.prepare :as coreprep]
    [datalevin.validate :as vld])
   (:import
    [datalevin.datom Datom]
-   [datalevin.db.tx.plan BlindEntity ScalarEidBound ScalarEntityRead
+   [datalevin.db.tx.plan AttrInfo BlindEntity BlindField BlindRows
+    ScalarEidBound ScalarEntityRead
     ScalarMapRows ScalarSequence]
    [datalevin.utl QueryKey$EquivSet]
    [clojure.lang LazilyPersistentVector]
@@ -482,6 +486,44 @@
                                  tx-id slots bases))
             (scalar-map-datoms db rows eids attributes size projected read-old
                                tx-id nil nil)))))))
+
+(defn execute-inline-inserts
+  "After writer validation, stamp the report and conditional index rows in
+  one pass. An oversized value declines before publishing either result."
+  [report ^BlindRows rows schema]
+  (let [db               (:db-after report)
+        base             (long (:max-eid db))
+        tx-id            (inc (long (:max-tx db)))
+        ^objects fields  (.-fields rows)
+        width            (alength fields)
+        ^FastList values (.-values rows)
+        n                (.size values)
+        txs              (FastList. (int (+ n 2)))
+        context          (when (>= n 32) (object-array 1))
+        buffer           (bf/get-array-buffer)]
+    (try
+      (loop [i    0
+             col  0
+             eid  (unchecked-inc base)
+             out  (transient [])]
+        (if (< i n)
+          (let [^BlindField field (aget fields col)
+                ^AttrInfo info    (.-info field)
+                v                 (.get values i)
+                avg               (b/encode-storage-avg
+                                    (.-aid field) v (.-storage-type info)
+                                    buffer context)
+                end?              (== width (unchecked-inc col))]
+            (when (bytes? avg)
+              (.add txs (lmdb/datom-kv-tx eid avg true (.-unique? field) false))
+              (recur (unchecked-inc i) (if end? 0 (unchecked-inc col))
+                     (if end? (unchecked-inc eid) eid)
+                     (conj! out (Datom. eid (.-attr field) v tx-id 0 nil)))))
+          (let [datoms (persistent! out)
+                after  (assoc db :max-eid (unchecked-dec eid))]
+            (assoc (txcommon/stamped-report report after tx-id datoms)
+                   ::encoded-inserts (s/->EncodedInserts schema datoms txs)))))
+      (finally (bf/return-array-buffer buffer)))))
 
 (defn execute-blind-inserts
   "Bind normalized new-entity operands and emit datoms without reading raw
