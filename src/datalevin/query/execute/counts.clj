@@ -16,6 +16,7 @@
    [datalevin.index :as idx]
    [datalevin.interface :as i]
    [datalevin.parser :as dp]
+   [datalevin.query.execute.column-join :as join]
    [datalevin.query.execute.column-scan :as scan]
    [datalevin.query.parallel :as parallel]
    [datalevin.query.plan.columns :as cols]
@@ -127,22 +128,25 @@
                (empty? access-plans)
                (nil? prepare-call)
                (not (db/pending-tx-cache? database)))
-      (let [anchor   (some #(first (:steps %)) (ffirst (vals plan)))
-            estimate (:mcount anchor)]
-        (when (and (number? estimate)
-                   (<= 4096 estimate)
-                   (db/standalone-local-kv database))
-          (let [store  ^Store (:store database)
-                schema (db/-schema database)]
-            (when-let [p (shape parsed-q (vec elements) schema)]
-              (when-let [path (access store schema p estimate)]
-                (let [snapshot (i/schema-snapshot store)]
-                  (when (= schema (:schema snapshot))
-                    (assoc p :database database :schema schema
-                           :revision (:revision snapshot)
-                           :summary {:operator :counts :access path
-                                     :attributes (:attrs p)
-                                     :estimated-input estimate})))))))))))
+      (when (db/standalone-local-kv database)
+        (let [anchor   (some #(first (:steps %)) (ffirst (vals plan)))
+              estimate (:mcount anchor)
+              store    ^Store (:store database)
+              schema   (db/-schema database)]
+          (or (when (instance? FindRel qfind)
+                (join/count-plan database schema parsed-q elements
+                                 *max-entries*))
+              (when (and (number? estimate)
+                         (<= 4096 estimate))
+                (when-let [p (shape parsed-q (vec elements) schema)]
+                  (when-let [path (access store schema p estimate)]
+                    (let [snapshot (i/schema-snapshot store)]
+                      (when (= schema (:schema snapshot))
+                        (assoc p :database database :schema schema
+                               :revision (:revision snapshot)
+                               :summary {:operator :counts :access path
+                                         :attributes (:attrs p)
+                                         :estimated-input estimate}))))))))))))
 
 (defn- projected
   [^Store store lmdb {:keys [attrs groups distinct tests revision summary]}]
@@ -214,6 +218,7 @@
       (let [store (:store database)]
         (when-let [result (case (:access summary)
                             :ave (indexed store lmdb plan)
+                            :column-join (join/count-rows plan)
                             :columns (projected store lmdb plan))]
           (assoc context :rels [] :late-clauses []
                  :fused-aggregation result

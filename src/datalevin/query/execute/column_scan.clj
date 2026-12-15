@@ -14,6 +14,8 @@
    [datalevin.interface :as i]
    [datalevin.lmdb :as lmdb]
    [datalevin.parser :as parser]
+   [datalevin.query.optimizer.plan-cost :as cost]
+   [datalevin.query.optimizer.range :as ranges]
    [datalevin.query.plan.columns :as cols]
    [datalevin.query.resolve :as resolve]
    [datalevin.storage.columns :as columns]
@@ -72,6 +74,32 @@
                       :string (when (string? literal) literal)
                       nil)]
           (ColumnFilter. index (name op) bound))))))
+
+(defn- range-size
+  "Combine both ends before pricing an indexed range. The counted AVE
+  range includes its endpoints, so subtract any excluded values."
+  [database attr tests]
+  (let [interval #(ranges/constant-predicate-ranges
+                    (symbol (.op ^ColumnFilter %)) '?v
+                    (.bound ^ColumnFilter %) true)
+        bounds   (apply ranges/intersect-ranges (map interval tests))]
+    (if bounds
+      (let [total (cost/fast-clause-count database nil
+                                          {:attr attr :range bounds}
+                                          Long/MAX_VALUE)]
+        (reduce (fn [n [edge v]]
+                  (if (= :open edge)
+                    (- n (i/av-size (:store database) attr v))
+                    n))
+                total (first bounds)))
+      0)))
+
+(defn broad? [database {:keys [entity? attrs filters]} rows]
+  (let [fields (if entity? (cons nil attrs) attrs)]
+    (every? (fn [[pos tests]]
+              (let [visits (range-size database (nth fields pos) tests)]
+                (cols/broad-scan? rows visits)))
+            (group-by #(.position ^ColumnFilter %) filters))))
 
 (defn filters
   "A terminal scan must prove every predicate. A compiled row program

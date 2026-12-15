@@ -29,34 +29,44 @@
       index)))
 
 (defn- projected-entity
-  [lmdb iter eid ^objects names ^longs aids id? decode deadline]
+  [lmdb iter eid ^objects names ^longs aids id? decode deadline ^ints slots]
   (timeout/assert-time-left deadline)
   (when-some [eid eid]
     (let [n (alength names)]
       (loop [index  0
              next?  (and (pos? n) (l/seek-key iter eid :id))
-             entity (transient (if id? {:db/id eid} {}))]
+             entity (if slots
+                      (object-array n)
+                      (transient (if id? {:db/id eid} {})))]
         (if (and next? (< index n))
           (let [buffer (l/next-val iter)
                 aid    (b/avg->aid buffer)
                 index  (advance-aid-index aids index n aid)
                 match? (and (< index n) (= aid (aget aids index)))
-                entity (if match?
-                         (assoc! entity (aget names index) (decode lmdb buffer))
-                         entity)
+                entity
+                (if match?
+                  (let [value (decode lmdb buffer)]
+                    (if slots
+                      (do (aset ^objects entity (aget slots index) value)
+                          entity)
+                      (assoc! entity (aget names index) value)))
+                  entity)
                 index  (if match? (inc index) index)]
             (recur index (and (< index n) (l/has-next-val iter)) entity))
-          (let [result (not-empty (persistent! entity))]
+          (let [result (if slots entity (not-empty (persistent! entity)))]
             (timeout/assert-time-left deadline)
             result))))))
 
 (defn select-entities
   "Project scalar attributes for resolved IDs with one reusable EAV cursor.
   Names and aids are parallel arrays ordered by aid. Preserve order, duplicates
-  and nil lookup results, including pull's :db/id behavior for missing IDs."
+  and nil lookup results, including pull's :db/id behavior for missing IDs.
+  With slots, scatter values into an array in the caller's field order."
   ([lmdb ids names aids id?]
    (select-entities lmdb ids names aids id? idx/avg-buffer->v))
   ([lmdb ids names aids id? decode]
+   (select-entities lmdb ids names aids id? decode nil))
+  ([lmdb ids names aids id? decode slots]
    (if (seq ids)
      (let [deadline timeout/*deadline*]
        (cd/with-snapshot lmdb
@@ -64,7 +74,7 @@
            (with-open [^AutoCloseable iter
                        (l/val-iterator (l/iterate-list-val-full dbi rtx cur))]
              (mapv #(projected-entity lmdb iter % names aids id? decode
-                                      deadline)
+                                      deadline slots)
                    ids))
            (throw e))))
      [])))

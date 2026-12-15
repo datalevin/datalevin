@@ -1,0 +1,17 @@
+[package]
+name = "datalevin-bindings"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+description = "Input rules shared by the Datalevin Python and JavaScript native backends"
+repository = "https://github.com/datalevin/datalevin"
+license.workspace = true
+publish = false
+
+[lib]
+name = "datalevin_bindings"
+path = "src/lib.rs"
+
+[dependencies]
+datalevin = { path = "../datalevin" }
+datalevin-codec = { path = ".." }

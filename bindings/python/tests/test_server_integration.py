@@ -48,6 +48,20 @@ def test_remote_bulk_load(live_server) -> None:
         assert reopened.query(query) == 1006
 
 
+def test_remote_bulk_load_corrects_values_by_schema(live_server) -> None:
+    uri = live_server.database_uri(f"py-bulk-typed-{uuid.uuid4().hex}")
+    schema = {
+        ":ratio": {":db/valueType": ":db.type/double"},
+        ":tag": {":db/valueType": ":db.type/keyword"},
+    }
+    with init_db([(1, ":ratio", 2), (1, ":tag", "red")], dir=uri, schema=schema) as conn:
+        fill_db(conn, [(2, ":ratio", 3)])
+        ratios = conn.query("[:find [?r ...] :where [_ :ratio ?r]]")
+        assert sorted(ratios) == [2.0, 3.0]
+        assert all(isinstance(r, float) for r in ratios)
+        assert conn.query("[:find ?e . :where [?e :tag :red]]") == 1
+
+
 def _wait_for(predicate, timeout: float = 5.0, interval: float = 0.05) -> bool:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:

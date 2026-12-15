@@ -12,19 +12,19 @@
   (:require
    [datalevin.db :as db]
    [datalevin.interface :as i]
+   [datalevin.query.execute.column-join :as join]
    [datalevin.query.execute.column-scan :as scan]
    [datalevin.query.execute.result :as result]
    [datalevin.query.optimizer.parallel :as workers]
-   [datalevin.query.optimizer.plan-cost :as cost]
-   [datalevin.query.optimizer.range :as ranges]
    [datalevin.query.parallel :as parallel]
-   [datalevin.query.plan.columns :as cols]
    [datalevin.storage.columns :as columns])
   (:import
-   [datalevin.cpp ColumnFilter ColumnInput ColumnTopKHeap]
+   [datalevin.cpp ColumnFilter ColumnInput ColumnInput$Batch
+    ColumnLookupJoin ColumnTopKHeap]
    [datalevin.db DB]
    [datalevin.parser BindScalar SrcVar]
-   [datalevin.storage Store]))
+   [datalevin.storage Store]
+   [java.util.function Predicate]))
 
 (def ^:dynamic *enabled?* true)
 
@@ -34,8 +34,9 @@
 (def ^:private max-window 65536)
 
 (defn- shape [{:keys [qorder] :as parsed} schema]
-  (when-let [{:keys [attrs entity vars types output clauses]}
-             (scan/scalar-input parsed schema)]
+  (when-let [{:keys [attrs entity vars types output clauses join]}
+             (or (scan/scalar-input parsed schema)
+                 (join/input parsed schema))]
     (let [[a dir b dir2] qorder
           key-var  #(if (integer? %) (get output %) %)
           primary  (key-var a)
@@ -46,7 +47,9 @@
           by-var   (zipmap (rest vars) attrs)
           kind     (assoc types entity :long)]
       ;; The projected final key proves both set uniqueness and total order.
-      (when (and (some #{primary} output)
+      (when (and (every? slots output)
+                 (or (nil? join) (some #{(:payload join)} output))
+                 (some #{primary} output)
                  (some #{tie} output)
                  (#{:long :double} (kind primary))
                  (= :long (kind tie))
@@ -55,35 +58,10 @@
         (let [tests (mapv #(scan/comparison slots types %) clauses)]
           (when (every? some? tests)
             {:attrs attrs :entity? entity? :output (mapv slots output)
+             :join (when join (assoc join :slot (slots (:key join))))
              :primary (slots primary) :tie (slots tie)
              :desc (= :desc dir) :reverse (= :desc (or dir2 dir))
              :filters (into-array ColumnFilter tests)}))))))
-
-(defn- range-size
-  "Combine both ends before pricing an indexed range. The counted AVE
-  range includes its endpoints, so subtract any excluded values."
-  [database attr tests]
-  (let [interval #(ranges/constant-predicate-ranges
-                    (symbol (.op ^ColumnFilter %)) '?v
-                    (.bound ^ColumnFilter %) true)
-        bounds   (apply ranges/intersect-ranges (map interval tests))]
-    (if bounds
-      (let [total (cost/fast-clause-count database nil
-                                          {:attr attr :range bounds}
-                                          Long/MAX_VALUE)]
-        (reduce (fn [n [edge v]]
-                  (if (= :open edge)
-                    (- n (i/av-size (:store database) attr v))
-                    n))
-                total (first bounds)))
-      0)))
-
-(defn- broad? [database {:keys [entity? attrs filters]} rows]
-  (let [fields (if entity? (cons nil attrs) attrs)]
-    (every? (fn [[pos tests]]
-              (let [visits (range-size database (nth fields pos) tests)]
-                (cols/broad-scan? rows visits)))
-            (group-by #(.position ^ColumnFilter %) filters))))
 
 (defn- block-ranges
   "Divide the concatenated blocks evenly, including skewed partitions.
@@ -127,6 +105,33 @@
                :decoded (alength page)
                :result (mapv result/tuple->persistent-vector page))))))
 
+(defn- execute-join
+  [database version parts ^ints slots
+   {:keys [join primary tie desc reverse output filters]} summary offset]
+  (when-let [^ColumnLookupJoin lookup
+             (join/build database version join)]
+    (let [heap     (ColumnTopKHeap. (:window summary))
+          physical #(aget slots (int %))
+          key-slot (physical primary)
+          tie-slot (physical tie)
+          double?  (= ColumnInput/DOUBLE
+                      (.kind ^ColumnInput (first parts) key-slot))
+          width    (some (fn [^ColumnInput part]
+                           (when (pos? (.blockCount part))
+                             (.width (.block part 0))))
+                         parts)
+          sink     (reify Predicate
+                     (test [_ batch]
+                       (.scan heap ^ColumnInput$Batch batch key-slot tie-slot
+                              double? desc reverse)))]
+      (when (.batches lookup parts slots (physical (:slot join)) filters
+                      sink parallel/check!)
+        (let [slot #(if (= % (alength slots)) width (physical %))
+              dest (int-array (map slot output))
+              page (ColumnTopKHeap/finish [heap] dest offset parallel/check!)]
+          (assoc summary :matched (.matches lookup) :decoded (alength page)
+                 :result (mapv result/tuple->persistent-vector page)))))))
+
 (defn- attempt-local
   [database parsed window offset run? planned!]
   (let [store  ^Store (:store database)
@@ -134,24 +139,30 @@
         lmdb   (.-lmdb store)
         schema (db/-schema database)]
     (when (seq (:entries @pool))
-      (when-let [{:keys [attrs entity?] :as plan} (shape parsed schema)]
+      (when-let [{:keys [attrs entity? join] :as plan} (shape parsed schema)]
         (columns/with-input
           pool store lmdb attrs entity?
           (fn [parts slots rows version]
             ;; Avoid decoding the full schema on a miss or selective range.
             ;; Confirm the shape before any worker reads the projection.
             (when (and (< window rows)
-                       (broad? database plan rows)
+                       (or (nil? join) (join/worthwhile? database join rows))
+                       (scan/broad? database plan rows)
                        (= schema (:schema (i/schema-snapshot store))))
               (let [n       (workers/participants
                               rows workers/*scan-rows-per-worker*)
-                    workers (min n (dec (quot max-entries window)))
-                    summary {:attributes attrs :rows rows :window window
-                             :workers workers}]
+                    workers (if join 1 (min n (dec (quot max-entries window))))
+                    summary (cond-> {:attributes attrs :rows rows
+                                     :window window :workers workers}
+                              join (assoc :access :column-join
+                                          :build-path (:path join)))]
                 (when planned! (planned!))
-                (if run?
-                  (execute lmdb version parts slots plan summary offset)
-                  summary)))))))))
+                (cond
+                  (not run?) summary
+                  join (execute-join database version parts slots plan
+                                     summary offset)
+                  :else (execute lmdb version parts slots plan
+                                 summary offset))))))))))
 
 (defn attempt
   "Borrow a snapshot for planning and execution. Never build on demand."

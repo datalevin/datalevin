@@ -90,22 +90,36 @@ public final class ColumnTopKHeap {
             check.invoke();
             Block block = part.block(b);
             int n = select == null ? block.size : select.select(block);
-            matches += n;
-            for (int j = 0; j < n; j++) {
-                int i = select == null ? j : select.rows[j];
-                long key;
-                if (floating) {
-                    double x = block.doubleValue(primary, i);
-                    if (Double.isNaN(x)) return false;
-                    // Signed zeros compare equal. Flip the magnitude bits
-                    // of negatives to order doubles as signed longs.
-                    long bits = Double.doubleToRawLongBits(x == 0 ? 0 : x);
-                    key = bits ^ ((bits >> 63) & Long.MAX_VALUE);
-                } else key = block.longValue(primary, i);
-                long t = block.longValue(tie, i);
-                // Complement to reverse order even at Long.MIN_VALUE.
-                offer(desc ? ~key : key, reverse ? ~t : t, block, i);
-            }
+            if (!scan(block, select == null ? null : select.rows, n,
+                      primary, tie, floating, desc, reverse)) return false;
+        }
+        return true;
+    }
+
+    /** Rank selected rows directly, keeping only winning block locations. */
+    public boolean scan(ColumnInput.Batch batch, int primary, int tie,
+                        boolean floating, boolean desc, boolean reverse) {
+        return scan(batch.block(), batch.rows(), batch.size(), primary, tie,
+                    floating, desc, reverse);
+    }
+
+    private boolean scan(Block block, int[] rows, int n, int primary, int tie,
+                         boolean floating, boolean desc, boolean reverse) {
+        matches += n;
+        for (int j = 0; j < n; j++) {
+            int i = rows == null ? j : rows[j];
+            long key;
+            if (floating) {
+                double x = block.doubleValue(primary, i);
+                if (Double.isNaN(x)) return false;
+                // Signed zeros compare equal. Flip the magnitude bits
+                // of negatives to order doubles as signed longs.
+                long bits = Double.doubleToRawLongBits(x == 0 ? 0 : x);
+                key = bits ^ ((bits >> 63) & Long.MAX_VALUE);
+            } else key = block.longValue(primary, i);
+            long t = block.longValue(tie, i);
+            // Complement to reverse order even at Long.MIN_VALUE.
+            offer(desc ? ~key : key, reverse ? ~t : t, block, i);
         }
         return true;
     }

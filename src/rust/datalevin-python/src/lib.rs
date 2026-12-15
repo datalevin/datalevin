@@ -1,0 +1,547 @@
+//! `datalevin._rust`: the native backend of the Python binding. It runs
+//! remote operations through the `datalevin` facade, with no JVM.
+//!
+//! Host values convert structurally: a Python string stays a string,
+//! and only a `datalevin.Keyword` or `Symbol` object becomes one. The
+//! rules in `datalevin-bindings` then decide, by position, which strings
+//! name keywords, as the JVM backend does. Results come back as the JVM
+//! backend returns them: keywords as `":ns/name"` strings, datoms as
+//! maps with `:e`, `:a`, `:v`, `:tx` and `:added`.
+//!
+//! Every call that talks to the server releases the GIL.
+
+use datalevin::{ClientConfig, Connection, Database, Error, ErrorKind, Value};
+use datalevin_bindings as forms;
+use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
+use pyo3::prelude::*;
+use pyo3::sync::PyOnceLock;
+use pyo3::types::{
+    PyBool, PyBytes, PyDict, PyFloat, PyFrozenSet, PyInt, PyList, PySet, PyString, PyTuple,
+};
+use std::time::Duration;
+
+/// The binding's classes that convert to more than their structure.
+struct HostClasses {
+    keyword: Py<PyAny>,
+    symbol: Py<PyAny>,
+    edn_list: Py<PyAny>,
+    form: Py<PyAny>,
+    uuid: Py<PyAny>,
+    datetime: Py<PyAny>,
+    timezone_utc: Py<PyAny>,
+    decimal: Py<PyAny>,
+}
+
+static HOST: PyOnceLock<HostClasses> = PyOnceLock::new();
+
+fn host(py: Python<'_>) -> PyResult<&HostClasses> {
+    HOST.get_or_try_init(py, || {
+        let forms = py.import("datalevin._forms")?;
+        let datetime = py.import("datetime")?;
+        Ok(HostClasses {
+            keyword: forms.getattr("Keyword")?.unbind(),
+            symbol: forms.getattr("Symbol")?.unbind(),
+            edn_list: forms.getattr("EdnList")?.unbind(),
+            form: forms.getattr("Form")?.unbind(),
+            uuid: py.import("uuid")?.getattr("UUID")?.unbind(),
+            datetime: datetime.getattr("datetime")?.unbind(),
+            timezone_utc: datetime.getattr("timezone")?.getattr("utc")?.unbind(),
+            decimal: py.import("decimal")?.getattr("Decimal")?.unbind(),
+        })
+    })
+}
+
+/// A Python value as a Datalevin value, by structure only.
+fn to_value(obj: &Bound<'_, PyAny>) -> PyResult<Value> {
+    let py = obj.py();
+    let classes = host(py)?;
+    if obj.is_none() {
+        return Ok(Value::Nil);
+    }
+    if let Ok(b) = obj.cast::<PyBool>() {
+        return Ok(Value::Bool(b.is_true()));
+    }
+    if let Ok(i) = obj.cast::<PyInt>() {
+        return match i.extract::<i64>() {
+            Ok(n) => Ok(Value::Long(n)),
+            Err(_) => {
+                let text = i.str()?.to_string();
+                datalevin_bindings::read_edn(&format!("{text}N"))
+                    .map_err(|e| PyValueError::new_err(format!("integer {text}: {e}")))
+            }
+        };
+    }
+    if let Ok(f) = obj.cast::<PyFloat>() {
+        return Ok(Value::Double(f.value()));
+    }
+    if let Ok(s) = obj.cast::<PyString>() {
+        return Ok(Value::String(s.to_str()?.to_string()));
+    }
+    if let Ok(b) = obj.cast::<PyBytes>() {
+        return Ok(Value::Bytes(b.as_bytes().to_vec()));
+    }
+    if obj.is_instance(classes.keyword.bind(py))? {
+        let name: String = obj.getattr("name")?.extract()?;
+        return Ok(forms::keyword(&name));
+    }
+    if obj.is_instance(classes.symbol.bind(py))? {
+        let name: String = obj.getattr("name")?.extract()?;
+        return Ok(Value::Symbol(name.as_str().into()));
+    }
+    if obj.is_instance(classes.edn_list.bind(py))? {
+        let items = obj.getattr("items")?;
+        return Ok(Value::List(sequence(&items)?));
+    }
+    if obj.is_instance(classes.form.bind(py))? {
+        return to_value(&obj.call_method0("to_form")?);
+    }
+    if obj.is_instance(classes.uuid.bind(py))? {
+        let bytes: Vec<u8> = obj.getattr("bytes")?.extract()?;
+        let bytes: [u8; 16] = bytes
+            .try_into()
+            .map_err(|_| PyValueError::new_err("a UUID has 16 bytes"))?;
+        return Ok(Value::Uuid(bytes));
+    }
+    if obj.is_instance(classes.datetime.bind(py))? {
+        let aware = if obj.getattr("tzinfo")?.is_none() {
+            let kwargs = PyDict::new(py);
+            kwargs.set_item("tzinfo", classes.timezone_utc.bind(py))?;
+            obj.call_method("replace", (), Some(&kwargs))?
+        } else {
+            obj.clone()
+        };
+        let seconds: f64 = aware.call_method0("timestamp")?.extract()?;
+        return Ok(Value::Instant((seconds * 1000.0).round() as i64));
+    }
+    if obj.is_instance(classes.decimal.bind(py))? {
+        let text = obj.str()?.to_string();
+        return datalevin_bindings::read_edn(&format!("{text}M"))
+            .map_err(|e| PyValueError::new_err(format!("decimal {text}: {e}")));
+    }
+    if let Ok(dict) = obj.cast::<PyDict>() {
+        let mut entries = Vec::with_capacity(dict.len());
+        for (k, v) in dict.iter() {
+            entries.push((to_value(&k)?, to_value(&v)?));
+        }
+        return Ok(Value::Map(entries));
+    }
+    if obj.cast::<PySet>().is_ok() || obj.cast::<PyFrozenSet>().is_ok() {
+        return Ok(Value::Set(sequence(obj)?));
+    }
+    if obj.cast::<PyList>().is_ok() || obj.cast::<PyTuple>().is_ok() {
+        return Ok(Value::Vector(sequence(obj)?));
+    }
+    if obj.hasattr("items")? && obj.hasattr("keys")? {
+        // Other mappings, such as the binding's FrozenMap.
+        let mut entries = Vec::new();
+        for item in obj.call_method0("items")?.try_iter()? {
+            let (k, v): (Bound<'_, PyAny>, Bound<'_, PyAny>) = item?.extract()?;
+            entries.push((to_value(&k)?, to_value(&v)?));
+        }
+        return Ok(Value::Map(entries));
+    }
+    Err(PyTypeError::new_err(format!(
+        "cannot send a {} to Datalevin",
+        obj.get_type().name()?
+    )))
+}
+
+fn sequence(obj: &Bound<'_, PyAny>) -> PyResult<Vec<Value>> {
+    obj.try_iter()?.map(|item| to_value(&item?)).collect()
+}
+
+/// A Datalevin value as a Python value, as the JVM backend returns it.
+fn to_python(py: Python<'_>, value: &Value) -> PyResult<Py<PyAny>> {
+    let classes = host(py)?;
+    Ok(match value {
+        Value::Nil => py.None(),
+        Value::Bool(b) => PyBool::new(py, *b).to_owned().into_any().unbind(),
+        Value::Long(n) => n.into_pyobject(py)?.into_any().unbind(),
+        Value::Double(f) => f.into_pyobject(py)?.into_any().unbind(),
+        Value::Float(f) => f64::from(*f).into_pyobject(py)?.into_any().unbind(),
+        Value::String(s) => s.into_pyobject(py)?.into_any().unbind(),
+        Value::Char(c) => c.to_string().into_pyobject(py)?.into_any().unbind(),
+        Value::Keyword(k) => format!(":{k}").into_pyobject(py)?.into_any().unbind(),
+        Value::Symbol(s) => s.as_str().into_pyobject(py)?.into_any().unbind(),
+        Value::Uuid(bytes) => {
+            let kwargs = PyDict::new(py);
+            kwargs.set_item("bytes", PyBytes::new(py, bytes))?;
+            classes.uuid.bind(py).call((), Some(&kwargs))?.unbind()
+        }
+        Value::Instant(ms) => classes
+            .datetime
+            .bind(py)
+            .call_method1(
+                "fromtimestamp",
+                (*ms as f64 / 1000.0, classes.timezone_utc.bind(py)),
+            )?
+            .unbind(),
+        Value::Bytes(b) => PyBytes::new(py, b).into_any().unbind(),
+        Value::BigInt(_) | Value::Ratio(..) => {
+            let text = datalevin_bindings::write_edn(value);
+            let digits = text.trim_end_matches('N');
+            py.import("builtins")?
+                .getattr("int")?
+                .call1((digits,))?
+                .unbind()
+        }
+        Value::BigDec(_) => {
+            let text = datalevin_bindings::write_edn(value);
+            classes
+                .decimal
+                .bind(py)
+                .call1((text.trim_end_matches('M'),))?
+                .unbind()
+        }
+        Value::Vector(items) | Value::List(items) => {
+            let list = PyList::empty(py);
+            for item in items {
+                list.append(to_python(py, item)?)?;
+            }
+            list.into_any().unbind()
+        }
+        Value::Set(items) => {
+            let converted = items
+                .iter()
+                .map(|item| to_python(py, item))
+                .collect::<PyResult<Vec<_>>>()?;
+            match PySet::new(py, &converted) {
+                Ok(set) => set.into_any().unbind(),
+                // Rows of a relation are lists, which a set cannot hold.
+                Err(_) => PyList::new(py, converted)?.into_any().unbind(),
+            }
+        }
+        Value::Map(entries) => {
+            let dict = PyDict::new(py);
+            for (k, v) in entries {
+                let key = to_python(py, k)?;
+                let key = hashable(py, key.bind(py))?;
+                dict.set_item(key, to_python(py, v)?)?;
+            }
+            dict.into_any().unbind()
+        }
+        Value::Datom(datom) => {
+            let dict = PyDict::new(py);
+            dict.set_item(":e", datom.entity)?;
+            dict.set_item(":a", to_python(py, &datom.attribute)?)?;
+            dict.set_item(":v", to_python(py, &datom.value)?)?;
+            dict.set_item(":tx", datom.tx.abs())?;
+            dict.set_item(":added", datom.tx >= 0)?;
+            dict.into_any().unbind()
+        }
+        other => datalevin_bindings::write_edn(other)
+            .into_pyobject(py)?
+            .into_any()
+            .unbind(),
+    })
+}
+
+/// Map keys must hash: lists become tuples, maps and sets frozensets.
+fn hashable(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+    if obj.hash().is_ok() {
+        return Ok(obj.clone().unbind());
+    }
+    if let Ok(list) = obj.cast::<PyList>() {
+        let items = list
+            .iter()
+            .map(|item| hashable(py, &item))
+            .collect::<PyResult<Vec<_>>>()?;
+        return Ok(PyTuple::new(py, items)?.into_any().unbind());
+    }
+    if let Ok(dict) = obj.cast::<PyDict>() {
+        let mut pairs = Vec::new();
+        for (k, v) in dict.iter() {
+            let pair = PyTuple::new(py, [hashable(py, &k)?, hashable(py, &v)?])?;
+            pairs.push(pair.into_any().unbind());
+        }
+        return Ok(PyFrozenSet::new(py, &pairs)?.into_any().unbind());
+    }
+    if let Ok(set) = obj.cast::<PySet>() {
+        let items = set
+            .iter()
+            .map(|item| hashable(py, &item))
+            .collect::<PyResult<Vec<_>>>()?;
+        return Ok(PyFrozenSet::new(py, &items)?.into_any().unbind());
+    }
+    Ok(obj.clone().unbind())
+}
+
+/// A facade error as the binding's exception: a server refusal is a
+/// `DatalevinJavaError`, as on the JVM backend, whose `type_name` is the
+/// `:error` keyword and `data` the rest of the server's error data.
+fn py_error(py: Python<'_>, error: Error) -> PyErr {
+    if matches!(error.kind, ErrorKind::Closed) {
+        return PyRuntimeError::new_err(error.message);
+    }
+    let build = || -> PyResult<PyErr> {
+        let errors = py.import("datalevin.errors")?;
+        let class = errors.getattr("DatalevinJavaError")?;
+        let kwargs = PyDict::new(py);
+        if let Some(keyword) = error.kind.keyword() {
+            kwargs.set_item("type_name", format!(":{keyword}"))?;
+        }
+        let data = PyDict::new(py);
+        for (k, v) in &error.data {
+            data.set_item(format!(":{k}"), to_python(py, v)?)?;
+        }
+        kwargs.set_item("data", data)?;
+        let exception = class.call((error.message.clone(),), Some(&kwargs))?;
+        Ok(PyErr::from_value(exception))
+    };
+    build().unwrap_or_else(|e| e)
+}
+
+fn invalid(error: forms::InvalidInput) -> PyErr {
+    PyValueError::new_err(error.0)
+}
+
+/// Read client options as the JVM client does (`:pool-size`,
+/// `:time-out`, `:ha-write-retry-timeout-ms`, `:ha-write-retry-delay-ms`).
+fn client_config(
+    addr: String,
+    username: Option<String>,
+    password: Option<String>,
+    opts: &Value,
+) -> PyResult<ClientConfig> {
+    let mut config = ClientConfig {
+        addr,
+        username,
+        password,
+        ..ClientConfig::default()
+    };
+    let Value::Map(entries) = forms::options(opts.clone()) else {
+        return Ok(config);
+    };
+    for (key, value) in entries {
+        let Value::Keyword(key) = key else { continue };
+        let number = match value {
+            Value::Long(n) if n >= 0 => n as u64,
+            Value::Nil => continue,
+            _ => {
+                return Err(PyValueError::new_err(format!(
+                    "client option :{key} must be a non-negative integer"
+                )));
+            }
+        };
+        match key.as_ref() {
+            "pool-size" => config.pool_size = number as usize,
+            "time-out" => config.timeout = Duration::from_millis(number),
+            "ha-write-retry-timeout-ms" => {
+                config.ha_retry_timeout = Some(Duration::from_millis(number))
+            }
+            "ha-write-retry-delay-ms" => config.ha_retry_delay = Duration::from_millis(number),
+            _ => {}
+        }
+    }
+    Ok(config)
+}
+
+/// A connection to a Datalevin server.
+#[pyclass(module = "datalevin._rust", frozen)]
+struct RemoteConnection {
+    conn: Connection,
+}
+
+#[pymethods]
+impl RemoteConnection {
+    /// Authenticate and open a connection pool to `addr` (`host:port`).
+    #[staticmethod]
+    #[pyo3(signature = (addr, username=None, password=None, opts=None))]
+    fn connect(
+        py: Python<'_>,
+        addr: String,
+        username: Option<String>,
+        password: Option<String>,
+        opts: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Self> {
+        let opts = match opts {
+            Some(opts) => to_value(opts)?,
+            None => Value::Nil,
+        };
+        let config = client_config(addr, username, password, &opts)?;
+        let conn = py
+            .detach(|| Connection::connect_with_config(config))
+            .map_err(|e| py_error(py, e))?;
+        Ok(Self { conn })
+    }
+
+    /// Send a server command with already-shaped arguments.
+    fn request(&self, py: Python<'_>, op: &str, args: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        let args = sequence(args)?;
+        let result = py
+            .detach(|| self.conn.request(op, &args))
+            .map_err(|e| py_error(py, e))?;
+        to_python(py, &result)
+    }
+
+    /// `query-system`: a query, as EDN text or data, over the server's
+    /// system database, with its inputs.
+    fn query_system(
+        &self,
+        py: Python<'_>,
+        query: &Bound<'_, PyAny>,
+        inputs: &Bound<'_, PyAny>,
+    ) -> PyResult<Py<PyAny>> {
+        let text = forms::query_text(to_value(query)?);
+        let form = forms::read_edn(&text).map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let inputs: Vec<Value> = sequence(inputs)?
+            .into_iter()
+            .map(forms::query_input)
+            .collect();
+        let args = [form, Value::Vector(inputs)];
+        let result = py
+            .detach(|| self.conn.request("query-system", &args))
+            .map_err(|e| py_error(py, e))?;
+        to_python(py, &result)
+    }
+
+    fn client_id(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let id = self.conn.client_id().map_err(|e| py_error(py, e))?;
+        to_python(py, &id)
+    }
+
+    fn close(&self, py: Python<'_>) {
+        py.detach(|| self.conn.close());
+    }
+
+    fn closed(&self) -> bool {
+        self.conn.is_closed()
+    }
+
+    /// Open or create a Datalog database, with an optional schema and
+    /// open options.
+    #[pyo3(signature = (name, schema=None, opts=None))]
+    fn open_database(
+        &self,
+        py: Python<'_>,
+        name: String,
+        schema: Option<&Bound<'_, PyAny>>,
+        opts: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<RemoteDatabase> {
+        let schema = schema.map(to_value).transpose()?.map(forms::schema);
+        let opts = opts.map(to_value).transpose()?.map(forms::options);
+        let db = py
+            .detach(|| {
+                self.conn
+                    .database_with_schema(&name, schema.as_ref(), opts.as_ref())
+            })
+            .map_err(|e| py_error(py, e))?;
+        Ok(RemoteDatabase { db })
+    }
+}
+
+/// One remote Datalog database.
+#[pyclass(module = "datalevin._rust", frozen)]
+struct RemoteDatabase {
+    db: Database,
+}
+
+#[pymethods]
+impl RemoteDatabase {
+    fn name(&self) -> &str {
+        self.db.name()
+    }
+
+    /// Run a query, given as EDN text or as data, with its inputs.
+    fn query(
+        &self,
+        py: Python<'_>,
+        query: &Bound<'_, PyAny>,
+        inputs: &Bound<'_, PyAny>,
+    ) -> PyResult<Py<PyAny>> {
+        let text = forms::query_text(to_value(query)?);
+        let inputs: Vec<Value> = sequence(inputs)?
+            .into_iter()
+            .map(forms::query_input)
+            .collect();
+        let result = py
+            .detach(|| self.db.query_with_inputs(&text, &inputs))
+            .map_err(|e| py_error(py, e))?;
+        to_python(py, &result)
+    }
+
+    fn pull(
+        &self,
+        py: Python<'_>,
+        selector: &Bound<'_, PyAny>,
+        eid: &Bound<'_, PyAny>,
+    ) -> PyResult<Py<PyAny>> {
+        let selector = forms::pull_selector(to_value(selector)?).map_err(invalid)?;
+        let eid = forms::lookup_ref(to_value(eid)?);
+        let result = py
+            .detach(|| self.db.pull_value(&selector, &eid))
+            .map_err(|e| py_error(py, e))?;
+        to_python(py, &result)
+    }
+
+    fn transact(&self, py: Python<'_>, tx_data: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        let tx_data = forms::tx_data(to_value(tx_data)?).map_err(invalid)?;
+        let report = py
+            .detach(|| self.db.transact(&tx_data))
+            .map_err(|e| py_error(py, e))?;
+        to_python(py, &report)
+    }
+
+    /// Bulk-load datoms without transaction processing. With `atomic`,
+    /// all of them commit together or none do, as `init_db` loads.
+    #[pyo3(signature = (datoms, atomic=false))]
+    fn load_datoms(&self, py: Python<'_>, datoms: &Bound<'_, PyAny>, atomic: bool) -> PyResult<()> {
+        let datoms = forms::datoms(to_value(datoms)?).map_err(invalid)?;
+        py.detach(|| {
+            if !atomic {
+                return self.db.load_datoms(&datoms);
+            }
+            let tx = self.db.open_transaction()?;
+            match tx.load_datoms(&datoms) {
+                Ok(()) => tx.commit(),
+                Err(error) => {
+                    // The load's error is the one to report.
+                    let _ = tx.abort();
+                    Err(error)
+                }
+            }
+        })
+        .map_err(|e| py_error(py, e))
+    }
+
+    fn info(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let info = py.detach(|| self.db.info()).map_err(|e| py_error(py, e))?;
+        to_python(py, &info)
+    }
+}
+
+/// Apply the binding's input rules, for arguments the Python layer
+/// shapes itself.
+#[pyfunction]
+fn database_type(name: &str) -> PyResult<Py<PyAny>> {
+    let value = forms::database_type(name).map_err(invalid)?;
+    Python::attach(|py| to_keyword_object(py, &value))
+}
+
+/// A keyword `Value` as the binding's `Keyword` object, so it converts
+/// back to a keyword when sent.
+fn to_keyword_object(py: Python<'_>, value: &Value) -> PyResult<Py<PyAny>> {
+    match value {
+        Value::Keyword(k) => Ok(host(py)?.keyword.bind(py).call1((k.to_string(),))?.unbind()),
+        other => to_python(py, other),
+    }
+}
+
+#[pyfunction]
+fn permission_target(
+    py: Python<'_>,
+    object: &str,
+    target: &Bound<'_, PyAny>,
+) -> PyResult<Py<PyAny>> {
+    let value = forms::permission_target(object, to_value(target)?);
+    to_keyword_object(py, &value)
+}
+
+#[pymodule]
+fn _rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<RemoteConnection>()?;
+    m.add_class::<RemoteDatabase>()?;
+    m.add_function(wrap_pyfunction!(database_type, m)?)?;
+    m.add_function(wrap_pyfunction!(permission_target, m)?)?;
+    Ok(())
+}

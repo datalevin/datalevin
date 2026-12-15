@@ -119,6 +119,25 @@
           (is (= [[1 10 false] [1 11 true] [2 21 true]]
                  (mapv (juxt :e :v datom/datom-added) datoms))))))))
 
+(deftest compiled-scalar-transitions-preserve-value-and-stamp-semantics
+  (let [stored {:bytes (byte-array [1 2]) :count (int 9) :zero -0.0
+                :flag false :name "old" :text (String. "same")}
+        db     {:store (reify i/IStore (ea-first-v [_ _ a] (stored a)))}
+        rows   [[1 :bytes (byte-array [1 2])] [1 :count 9] [1 :zero 0.0]
+                [1 :flag true] [1 :text "same"] [1 :name "new"] [1 :new false]]
+        values (juxt :a :v :tx datom/datom-added meta)]
+    (doseq [specialize? [true false]]
+      (let [entries (if specialize? rows
+                      (assoc rows 5 [1 :name "new" 19 {:source :test}]))
+            tx      (if specialize? 12 19)
+            data    (execute/execute-scalar-region db entries nil 12
+                                                   specialize?)]
+        (is (= [[:flag false 12 false nil] [:flag true 12 true nil]
+                [:name "old" tx false nil]
+                [:name "new" tx true (when-not specialize? {:source :test})]
+                [:new false 12 true nil]]
+               (mapv values data)))))))
+
 (deftest generic-instant-index-values-preserve-nanoseconds-and-full-range
   (let [a    (java.time.Instant/ofEpochSecond 1 1)
         b    (java.time.Instant/ofEpochSecond 1 2)

@@ -121,8 +121,8 @@
   (if (instance? PreparedTxInput input)
     (force (.-forms ^PreparedTxInput input)) input))
 
-;; Instruction layouts carry the destination of each physical column in the
-;; bound operand vector. Homogeneous row layouts already have row-aligned reads.
+;; Each physical column may have a destination in an instruction vector
+;; or, for homogeneous map updates, in one row's field array.
 (deftype ScalarEntityRead [^objects names ^longs aids ^ints operand-slots])
 
 ;; Repeated entities share a contiguous range of slots in field order.

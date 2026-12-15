@@ -11,7 +11,7 @@ from ._convert import to_java, to_python
 from ._java import call_java, classes
 from ._jvm import jvm_started, start_jvm
 from ._native import native_scope, registry_from_opts
-from .errors import DatalevinError
+from .errors import DatalevinConfigurationError, DatalevinError
 
 _TIMEOUT_MISSING = object()
 
@@ -878,6 +878,15 @@ def exec_json(op: str, args=None):
 def connect(dir=None, schema=None, opts=None, *, shared: bool = False) -> Connection:
     """Create or open a Datalevin Datalog connection."""
 
+    from . import _rust_backend
+
+    if _rust_backend.selected(opts):
+        if shared:
+            raise DatalevinConfigurationError(
+                "Shared connections are not available on the native backend."
+            )
+        return _rust_backend.connect(dir, schema, opts)
+
     from .connection import Connection
 
     with native_scope(registry_from_opts(opts, dir)):
@@ -886,6 +895,11 @@ def connect(dir=None, schema=None, opts=None, *, shared: bool = False) -> Connec
 
 def init_db(datoms, dir=None, schema=None, opts=None) -> Connection:
     """Create a Datalevin Datalog connection by bulk-loading datoms."""
+
+    from . import _rust_backend
+
+    if _rust_backend.selected(opts):
+        return _rust_backend.init_db(datoms, dir, schema, opts)
 
     from .connection import Connection
 
@@ -896,6 +910,10 @@ def init_db(datoms, dir=None, schema=None, opts=None) -> Connection:
 def fill_db(conn: Connection, datoms) -> Connection:
     """Bulk-load datoms into an existing Datalevin Datalog connection."""
 
+    from . import _rust_backend
+
+    if isinstance(conn, _rust_backend.Connection):
+        return _rust_backend.fill_db(conn, datoms)
     with native_scope(getattr(conn, "_native_registry", None)):
         _BINDINGS.fill_db(conn, datoms)
     return conn
@@ -1470,6 +1488,13 @@ def _keyword_value(value):
 def open_kv(dir, opts=None) -> KV:
     """Open a Datalevin KV store."""
 
+    from . import _rust_backend
+
+    if _rust_backend.selected(opts):
+        raise DatalevinConfigurationError(
+            "open_kv is not available on the native backend yet."
+        )
+
     from .kv import KV
 
     with native_scope(registry_from_opts(opts, dir)):
@@ -1502,6 +1527,11 @@ def search_index_writer(kv: KV, opts=None):
 
 def new_client(uri, opts=None) -> Client:
     """Open a remote Datalevin admin client."""
+
+    from . import _rust_backend
+
+    if _rust_backend.selected(opts):
+        return _rust_backend.new_client(uri, opts)
 
     from .client import Client
 

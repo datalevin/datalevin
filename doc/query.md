@@ -490,6 +490,12 @@ count directly from the AVE index (`:access :ave`) or reuse complete
 columns (`:access :columns`). The index path also works with projections
 disabled.
 
+When either operator consumes a join directly, look for
+`:access :column-join` under `:column-top-k` or `:fused-aggregation`.
+`:attributes` lists the projected scan columns and `:build-path` lists
+the attributes read on the lookup side. Only rows with a complete
+match contribute to the result.
+
 [counts]: query-optimization.md#distinct-and-grouped-counts
 
 When a query counts messages and distinct threads by author, it can

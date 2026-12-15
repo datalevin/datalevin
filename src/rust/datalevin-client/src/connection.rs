@@ -605,6 +605,36 @@ impl Connection {
             Ok(())
         };
         let mut reader = DeadlineReader::new(&stream, deadline, "request");
+        if let Some(batches) = &req.copy_in {
+            let first =
+                match next_value(&mut reader, &self.wire_opts, &mut before_read, &mut poison)? {
+                    Some(first) => first,
+                    None => {
+                        return Err(Error::new(
+                            ErrorKind::Transport("connection closed by peer".into()),
+                            "Socket channel is closed.",
+                        ));
+                    }
+                };
+            if type_name(&first).as_deref() != Some("copy-in-response") {
+                // Refused, or to be sent again after a reopen or
+                // reconnect: the server took none of the payload.
+                return Response::from_nippy(&first);
+            }
+            // A failed write leaves a partial frame; the pool discards
+            // the connection on the transport error.
+            let mut writer = DeadlineWriter::new(&stream, deadline, "copy-in");
+            for batch in batches.iter() {
+                frame::write_frame(&mut writer, batch, &self.wire_opts)
+                    .inspect_err(|_| poison())?;
+            }
+            frame::write_frame(
+                &mut writer,
+                &Request::new("copy-done").to_nippy(),
+                &self.wire_opts,
+            )
+            .inspect_err(|_| poison())?;
+        }
         read_response(
             &mut reader,
             &self.wire_opts,

@@ -128,6 +128,7 @@
           (is (identical? (.-eids first-batch) (.-read-ids first-batch)))
           (is (= [9 8 nil nil 7] (vec (.-read-ids repeated))))
           (is (= attrs (vec (.-names layout))))
+          (is (= (reverse (range width)) (vec (.-operand-slots layout))))
           (is (= aids (vec (.-aids layout)))))))))
 
 (deftest repeated-rows-retain-their-layout-and-invocation-local-dependencies

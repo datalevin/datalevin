@@ -29,6 +29,8 @@ pub use datalevin_codec::value::{
 pub use datalevin_codec::value::{ValueError, fast_freeze, fast_thaw};
 
 #[cfg(feature = "client")]
+mod correct;
+#[cfg(feature = "client")]
 mod kv_range;
 #[cfg(feature = "client")]
 mod listen;
@@ -847,6 +849,26 @@ impl Database {
         self.transact_with_op(tx_data, new_uuid_bytes())
     }
 
+    /// Load datoms without transaction processing (`:load-datoms`), as
+    /// the JVM's `fill-db` does: each value is corrected against the
+    /// schema, then 1000 datoms or more go through copy-in, in batches
+    /// of 1000. Each load commits on its own; load inside
+    /// [`Database::open_transaction`] to commit several together.
+    ///
+    /// The load carries no operation id: if its reply is lost, the
+    /// result is `WriteIndeterminate`, and loading again may load twice.
+    pub fn load_datoms(&self, datoms: &[Datom]) -> Result<()> {
+        #[cfg(feature = "client")]
+        {
+            load_datoms(&self.name, self.conn.client()?, datoms, false)
+        }
+        #[cfg(not(feature = "client"))]
+        {
+            let _ = datoms;
+            Err(Error::unsupported_feature("client feature disabled"))
+        }
+    }
+
     /// Transact with a caller-preserved client operation id. Reusing
     /// the id of an indeterminate attempt with the same tx data
     /// returns the server's recorded outcome exactly once; reusing
@@ -905,6 +927,20 @@ pub struct Transaction {
 }
 
 impl Transaction {
+    /// Load datoms into this transaction, as [`Database::load_datoms`]
+    /// does; they commit with it.
+    pub fn load_datoms(&self, datoms: &[Datom]) -> Result<()> {
+        #[cfg(feature = "client")]
+        {
+            load_datoms(&self.db.name, &self.client, datoms, true)
+        }
+        #[cfg(not(feature = "client"))]
+        {
+            let _ = datoms;
+            Err(Error::unsupported_feature("client feature disabled"))
+        }
+    }
+
     /// Query with this transaction's database as the only source.
     pub fn query(&self, query: &str) -> Result<Value> {
         self.query_with_inputs(query, &[])
@@ -1071,6 +1107,51 @@ fn list_dbi_opts() -> Value {
 /// :args [db-name <rest...>] :writing? false}`. Every store handler
 /// reads the db name from `args[0]`.
 #[cfg(feature = "client")]
+#[cfg(feature = "client")]
+fn load_datoms(
+    db: &str,
+    client: &datalevin_client::Client,
+    datoms: &[Datom],
+    writing: bool,
+) -> Result<()> {
+    if datoms.is_empty() {
+        return Ok(());
+    }
+    let fetch = |op: &str| -> Result<Value> {
+        client
+            .call(&client_request(op, db, None).writing(writing))
+            .map_err(Error::from)
+    };
+    correct::check_opts(&fetch("opts")?)?;
+    let schema = fetch("schema")?;
+    let datoms = datoms
+        .iter()
+        .map(|datom| {
+            let value = correct::value(&schema, &datom.attribute, datom.value.clone())?;
+            to_nippy(&Value::Datom(Box::new(Datom {
+                value,
+                ..datom.clone()
+            })))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let req = if datoms.len() < WIRE_DATOM_BATCH_SIZE {
+        client_request(
+            "load-datoms",
+            db,
+            Some(NippyValue::Vector(vec![NippyValue::Vector(datoms)])),
+        )
+        .with("mode", NippyValue::Keyword(Keyword::from("request")))
+    } else {
+        client_request("load-datoms", db, None).copy_in(datoms, WIRE_DATOM_BATCH_SIZE)
+    };
+    client.call(&req.writing(writing)).map_err(Error::from)?;
+    Ok(())
+}
+
+/// Datoms per copy-in batch, as the JVM's `+wire-datom-batch-size+`.
+#[cfg(feature = "client")]
+const WIRE_DATOM_BATCH_SIZE: usize = 1000;
+
 fn client_request(ty: &str, db: &str, args: Option<NippyValue>) -> datalevin_client::Request {
     let argv = match args {
         Some(NippyValue::Vector(items)) => {
@@ -1341,11 +1422,6 @@ impl Connection {
     }
 
     #[cfg(feature = "client")]
-    fn is_closed(&self) -> bool {
-        self.inner.closed.load(std::sync::atomic::Ordering::SeqCst)
-    }
-
-    #[cfg(feature = "client")]
     fn check_open(&self) -> Result<()> {
         if self.is_closed() {
             return Err(Error::new(ErrorKind::Closed, "This client is closed"));
@@ -1444,6 +1520,53 @@ impl Connection {
             let closed = &self.inner.closed;
             closed.store(true, std::sync::atomic::Ordering::SeqCst);
             client.close();
+        }
+    }
+
+    /// Whether [`close`](Self::close) was called on this connection or
+    /// a clone of it.
+    pub fn is_closed(&self) -> bool {
+        #[cfg(feature = "client")]
+        {
+            self.inner.closed.load(std::sync::atomic::Ordering::SeqCst)
+        }
+        #[cfg(not(feature = "client"))]
+        {
+            false
+        }
+    }
+
+    /// The server's id for this connection's session. It changes when
+    /// the session is renewed.
+    pub fn client_id(&self) -> Result<Value> {
+        #[cfg(feature = "client")]
+        {
+            match self.client()?.client_id() {
+                Some(id) => Value::try_from(id).map_err(Error::from),
+                None => Ok(Value::Nil),
+            }
+        }
+        #[cfg(not(feature = "client"))]
+        {
+            Err(Error::unsupported_feature("client feature disabled"))
+        }
+    }
+
+    /// Send a server command this API has no method for, such as the
+    /// administration commands (`create-user`, `list-databases`), as
+    /// `{:type op :args args}`, and return its result.
+    pub fn request(&self, op: &str, args: &[Value]) -> Result<Value> {
+        #[cfg(feature = "client")]
+        {
+            self.check_open()?;
+            let args = args.iter().map(to_nippy).collect::<Result<Vec<_>>>()?;
+            let req = datalevin_client::Request::new(op).with("args", NippyValue::Vector(args));
+            self.client()?.call(&req).map_err(Error::from)
+        }
+        #[cfg(not(feature = "client"))]
+        {
+            let _ = (op, args);
+            Err(Error::unsupported_feature("client feature disabled"))
         }
     }
 }

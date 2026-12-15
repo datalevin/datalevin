@@ -1376,7 +1376,9 @@
   ([^Store store ids names aids id?]
    (entity/select-entities (.-lmdb store) ids names aids id?))
   ([^Store store ids names aids id? decode]
-   (entity/select-entities (.-lmdb store) ids names aids id? decode)))
+   (entity/select-entities (.-lmdb store) ids names aids id? decode))
+  ([^Store store ids names aids id? decode slots]
+   (entity/select-entities (.-lmdb store) ids names aids id? decode slots)))
 
 (defn ^:no-doc ea-first-v-reader
   "Prepare repeated scalar reads inside the currently owned native writer.

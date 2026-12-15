@@ -1190,7 +1190,8 @@
     (failed error)))
 
 (defn- append-record-under-lock!
-  [state ^ByteBuffer body {:keys [throw-if-fatal! before-append! mark-fatal!]}]
+  [state ^ByteBuffer body
+   {:keys [throw-if-fatal! before-append! mark-fatal! replay-tx-time]}]
   (when-let [check (:check-admission! (control state))]
     (check))
   (when-let [failure (some-> (:fatal-error state) deref)]
@@ -1220,7 +1221,10 @@
         append-start-ms now
         near-roll?      (near-roll-append? state offset)
         _
-        (tcodec/patch-commit-row-payload-buffer-header! body lsn now)
+        ;; The source time participates in the WAL checksum. Keep local time
+        ;; for durability tracking even when mirroring an older record.
+        (tcodec/patch-commit-row-payload-buffer-header!
+          body lsn (long (or replay-tx-time now)))
         append-res
         (try
           (tseg/write-record-at! ch offset body)

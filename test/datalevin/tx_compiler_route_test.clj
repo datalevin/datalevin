@@ -142,6 +142,26 @@
           (is (= expected (mapv (juxt :e :a :v datom/datom-added)
                                 (:tx-data report)))))))))
 
+(deftest scalar-map-fields-follow-input-order-across-sparse-projections
+  (let [attrs  (mapv #(keyword (str "field" %)) (range 9))
+        schema (zipmap attrs (repeat {:db/valueType :db.type/long}))]
+    (with-open [cn (d/create-conn nil schema {:background-sampling? false})]
+      (let [physical (sort-by #(:db/aid ((i/schema (:store @cn)) %)) attrs)
+            fields   (vec (reverse physical))
+            row      (fn [e start]
+                       (apply array-map :db/id e
+                              (mapcat (fn [i a] [a (+ start i)])
+                                      (range) fields)))
+            seed     (select-keys (row 1 100) [:db/id (fields 0) (fields 7)])]
+        (d/transact! cn [seed (row 2 200)])
+        (let [input  [(assoc (row 1 300) (fields 7) 107) (row 2 200)]
+              report (d/transact! cn input)]
+          (is (= (concat [[1 (fields 0) 100 false]]
+                         (for [i (range 9) :when (not= 7 i)]
+                           [1 (fields i) (+ 300 i) true]))
+                 (mapv (juxt :e :a :v datom/datom-added) (:tx-data report))))
+          (is (empty? (:tx-data (d/transact! cn input)))))))))
+
 (deftest repeated-wide-map-rows-forward-pending-and-redundant-values
   (let [attrs  (mapv #(keyword (str "field" %)) (range 8))
         schema (zipmap attrs (repeat {:db/valueType :db.type/string}))

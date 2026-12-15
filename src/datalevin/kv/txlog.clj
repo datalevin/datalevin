@@ -2888,7 +2888,9 @@
                        (txlog/append-durable!
                          state (tcodec/compact-replay-rows record-rows)
                          (assoc txlog-append-hooks
-                                :ha-term (some-> (:ha-term record) long)))]
+                                :ha-term (some-> (:ha-term record) long)
+                                :replay-tx-time (or (:tx-time record)
+                                                    (:ts record))))]
                    (when-not (= record-lsn (long (:lsn append-res)))
                      (raise "Follower replay appended unexpected txn-log LSN"
                             {:type         :txlog/ha-replay-lsn-mismatch

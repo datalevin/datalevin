@@ -28,6 +28,9 @@ pub struct Request {
     pub writing: bool,
     /// Local prepared handle id, when this request is prepared.
     pub prepared_id: Option<i64>,
+    /// Batches to send after the server accepts a `:mode :copy-in`
+    /// request with `:copy-in-response`, before `:copy-done`.
+    pub copy_in: Option<std::sync::Arc<Vec<N>>>,
 }
 
 impl Request {
@@ -37,6 +40,7 @@ impl Request {
             fields: Vec::new(),
             writing: false,
             prepared_id: None,
+            copy_in: None,
         }
     }
 
@@ -47,6 +51,20 @@ impl Request {
 
     pub fn writing(mut self, writing: bool) -> Self {
         self.writing = writing;
+        self
+    }
+
+    /// Send `items` in batches of `batch_size` after the server accepts
+    /// the request, as the JVM client's `copy-in` does. The request
+    /// carries `:mode :copy-in`.
+    pub fn copy_in(mut self, items: Vec<N>, batch_size: usize) -> Self {
+        let batches = items
+            .chunks(batch_size.max(1))
+            .map(|batch| N::Vector(batch.to_vec()))
+            .collect();
+        self.fields.retain(|(k, _)| k.as_ref() != "mode");
+        self.fields.push((Keyword::from("mode"), kw("copy-in")));
+        self.copy_in = Some(std::sync::Arc::new(batches));
         self
     }
 

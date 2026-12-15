@@ -33,6 +33,7 @@
    [datalevin.db.tx.plan AttrInfo BlindEntity BlindField BlindRows
     ScalarEidBound ScalarEntityRead
     ScalarMapRows ScalarSequence]
+   [datalevin.storage Store]
    [datalevin.utl QueryKey$EquivSet]
    [clojure.lang LazilyPersistentVector]
    [org.eclipse.collections.impl.list.mutable FastList]
@@ -200,12 +201,8 @@
         slots      (when slots (with-meta slots {:tag 'objects}))
         [opcode match raw-value default-tx]
         instruction
-        emit       (if annotations
-                     `(txcommon/emit-transition
-                        ~append ~out ~e ~attr ~old-value ~value ~tx-id
-                        ~annotations)
-                     `(txcommon/emit-transition
-                        ~append ~out ~e ~attr ~old-value ~value ~tx-id))]
+        emit       `(txcommon/emit-scalar ~append ~out ~e ~attr ~old-value
+                                          ~value ~tx-id nil ~annotations)]
     `(let [~slot-index
            ~(when slots `(int ~slot))
            ~old    ~(if slots
@@ -454,11 +451,25 @@
                  value# (.valAt ^clojure.lang.ILookup row# attr#)]
              (recur ~row-index (unchecked-inc ~column) row# e# projected# ~base
                     (stamp-scalar conj! out# [e# attr# value# ~tx-id nil]
-                      (if projected# (get projected# attr#)
+                      (if projected#
+                        (if (instance? clojure.lang.ILookup projected#)
+                          (.valAt ^clojure.lang.ILookup projected# attr#)
+                          (aget ^"[Ljava.lang.Object;" projected# ~column))
                         (~read-old ~db e# attr#))
                       ~(when slots
                          `{:slots ~slots :slot (+ ~base ~column)
                            :forward? (>= ~base 0)})))))))))
+
+(defn- scalar-map-projection
+  "Use the compiled column positions for direct reads. Pending changes
+  require the overlay reader to merge missing and forwarded attributes."
+  [db ids ^ScalarEntityRead layout]
+  (let [store (:store db)]
+    (if-let [overlay (projection-overlay db)]
+      (read-overlay-rows (partial select-scalar-rows store) ids layout overlay)
+      (s/select-entities store ids (.-names layout) (.-aids layout) false
+                         idx/avg-buffer->prepared-value
+                         (.-operand-slots layout)))))
 
 (defn execute-scalar-map-report
   "Stamp homogeneous map rows using their field order and shared read layout."
@@ -473,11 +484,20 @@
             size        (count rows)
             layout      (.-read-layout operands)
             projected   (when layout
-                          ((projection-reader db) (.-read-ids operands) layout))
-            read-old    (if (and (< 1 size)
-                                 (nil? projected))
-                          (txcommon/scalar-value-reader db)
-                          txcommon/preparation-first-v)
+                          (scalar-map-projection db (.-read-ids operands)
+                                                 layout))
+            read-old
+            (if (and (< 1 size)
+                     (nil? projected))
+              ;; Automatic scalar maps prove built-in, callback-free fields.
+              ;; Reuse the writer's cursor only for this region's point reads.
+              (let [store (:store db)]
+                (txcommon/scalar-value-reader
+                  db txcommon/*batch-prepare*
+                  (when (instance? Store store)
+                    (s/ea-first-v-reader
+                      store idx/avg-buffer->prepared-value))))
+              txcommon/preparation-first-v)
             ^ints bases (.-slot-bases operands)]
         (txcommon/stamped-report report db tx-id
           (if bases
@@ -613,8 +633,8 @@
                               (get old-values attr)
                               (txcommon/preparation-first-v db eid attr))]
               (recur (+ i 2)
-                     (txcommon/emit-transition
-                       conj! tx-data eid attr old-value value tx-id)))))
+                     (txcommon/emit-scalar
+                       conj! tx-data eid attr old-value value tx-id nil nil)))))
         tx-data))))
 
 (defn execute-blind-identity-upsert

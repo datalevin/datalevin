@@ -11,6 +11,7 @@ package datalevin.cpp;
 
 import clojure.lang.IFn;
 import datalevin.cpp.EavProjection.DoubleCell;
+import java.util.Arrays;
 import java.util.Date;
 import java.util.Objects;
 
@@ -34,6 +35,13 @@ public interface ColumnInput {
     int kind(int slot);
     String dictionaryValue(int slot, int code);
 
+    /**
+     * Selected rows of a block passed between operators. Only the first
+     * size offsets are live. Consume offsets synchronously. A retained
+     * row location may borrow its immutable block until the lease ends.
+     */
+    record Batch(Block block, int[] rows, int size) {}
+
     /** Borrow vectors without exposing writable arrays or unused capacity. */
     final class Block {
         private final int[] layout;
@@ -51,6 +59,18 @@ public interface ColumnInput {
             this.vectors = vectors;
             this.first = first;
             this.size = size;
+        }
+
+        public int width() { return layout.length; }
+
+        /** Append a newly owned vector without copying the input columns. */
+        Block appendLong(long[] values) {
+            int n = width();
+            int[] kinds = Arrays.copyOf(layout, n + 1);
+            Object[] columns = Arrays.copyOf(vectors, n + 1);
+            kinds[n] = LONG;
+            columns[n] = values;
+            return new Block(kinds, strings, columns, dense, first, size);
         }
 
         /** Integer, reference or epoch millisecond value. */

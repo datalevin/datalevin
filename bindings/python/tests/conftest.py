@@ -119,3 +119,17 @@ def live_server(require_runtime, require_clojure_cli, tmp_path_factory, request)
                 except subprocess.TimeoutExpired:
                     proc.kill()
                     proc.wait(timeout=SERVER_STOP_TIMEOUT_SECONDS)
+
+
+@pytest.fixture(autouse=True)
+def native_backend_runs_without_jvm(request):
+    """With DATALEVIN_BACKEND=native, a test that reaches the server must
+    not start the JVM: the native backend has no fallback to it."""
+
+    from datalevin._rust_backend import selected
+
+    yield
+    if selected() and "live_server" in request.fixturenames:
+        from datalevin import jvm_started
+
+        assert not jvm_started(), "the native backend started the JVM"

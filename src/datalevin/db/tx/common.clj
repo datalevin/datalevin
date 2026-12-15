@@ -19,6 +19,7 @@
    [datalevin.validate :as vld])
   (:import
    [datalevin.datom Datom]
+   [datalevin.utl QueryKey]
    [java.util HashMap SortedSet]
    [org.eclipse.collections.impl.map.mutable.primitive LongObjectHashMap]
    [org.eclipse.collections.impl.set.sorted.mutable TreeSortedSet]))
@@ -51,6 +52,30 @@
        (d/value-equal? (idx/logical-value old#) value#) :same
        :else :replace)))
 
+(defmacro emit-scalar
+  "Inline one normalized add using the caller's append operation and locals.
+  A nil addition or annotation form removes that choice from the field loop."
+  [append out e attr old value tx-id addition annotations]
+  (let [add `(Datom. (long ~e) ~attr ~value (long ~tx-id) 0 nil)
+        add (if annotations
+              `(cond-> ~add ~annotations (with-meta ~annotations))
+              add)
+        add (if addition `(or ~addition ~add) add)]
+    `(let [logical# (idx/logical-value ~old)]
+       (if (and (some? ~old)
+                (if (instance? String logical#)
+                  (.equals ^String logical# ~value)
+                  (QueryKey/equiv logical# ~value)))
+         ~out
+         ;; A resolved giant needs its physical reference on the retraction.
+         (~append (if (nil? ~old)
+                    ~out
+                    (~append ~out
+                      (if (identical? logical# ~old)
+                        (Datom. (long ~e) ~attr ~old (- (long ~tx-id)) 0 nil)
+                        (idx/retraction ~e ~attr ~old ~tx-id))))
+                  ~add)))))
+
 (defn emit-transition
   "Append a normalized, non-nil cardinality-one value and return the output
   state.
@@ -67,15 +92,7 @@
   ([append out e attr old-value value tx-id annotations]
    (emit-transition append out e attr old-value value tx-id nil annotations))
   ([append out e attr old-value value tx-id addition annotations]
-   (let [transition (addition-transition old-value value)]
-     (if (identical? :same transition)
-       out
-       (append (if (identical? :replace transition)
-                 (append out (idx/retraction e attr old-value tx-id))
-                 out)
-               (or addition
-                   (cond-> (datom e attr value tx-id)
-                     annotations (with-meta annotations))))))))
+   (emit-scalar append out e attr old-value value tx-id addition annotations)))
 
 (def ^:dynamic *batch-prepare* nil)
 
@@ -294,11 +311,12 @@
 (defn scalar-value-reader
   "Capture the pending view for one callback-free scalar region."
   ([db] (scalar-value-reader db *batch-prepare*))
-  ([db preparation]
+  ([db preparation] (scalar-value-reader db preparation nil))
+  ([db preparation read-stored]
    (let [pending   (scalar-pending-index preparation)
          resolver? (when-not pending (resolver-index-active? db preparation))]
      (fn [db e a]
-       (preparation-first-v db e a nil pending resolver?)))))
+       (preparation-first-v db e a read-stored pending resolver?)))))
 
 (defn- pending-scalar-datom
   [^LongObjectHashMap pending e a]
