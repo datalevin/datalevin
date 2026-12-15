@@ -148,6 +148,29 @@
                                   '[(customer-key ?t ?k)
                                     (customer-key ?t2 ?k)])))))
 
+(deftest negated-multi-body-calls-inline-as-one-negation-per-body
+  (let [program '[[(retailer-of ?v ?r) [$s ?v :channel "A"]
+                   [(ground "AMAZON") ?r]]
+                  [(retailer-of ?v ?r) [$s ?v :channel "W"]
+                   [(ground "WALMART") ?r]]
+                  [(linked ?x ?y) [$s ?x :a ?y] [$s ?z :b ?y]]]
+        out     (rules/inline-calls
+                  program '[[$s ?v :type "R"] (not (retailer-of ?v _))])
+        outputs (map #(second (last %)) (rest out))]
+    ;; No row matches the union when none matches a body.
+    (is (= 3 (count out)))
+    (is (every? #(= 'not (first %)) (rest out)))
+    ;; Each body's `_` is its own fresh variable.
+    (is (= 2 (count (set outputs))))
+    (is (not-any? #{'_ '?r} outputs))
+    ;; One `_` keeps joining the clauses of its body.
+    (let [[_ [op & body]] (rules/inline-calls
+                            program '[[$s ?v :type "R"] (not (linked ?v _))])
+          [[_ _ _ y] [_ _ _ y']] body]
+      (is (= 'not op))
+      (is (= y y'))
+      (is (not= '_ y)))))
+
 (deftest multi-body-rules-inline-only-as-a-capture-free-whole-union
   (let [program '[[(named ?e ?v) [?e :value ?v]]
                   [(named ?e ?v) [?e :label ?v]]]]

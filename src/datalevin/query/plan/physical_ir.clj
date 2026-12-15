@@ -473,6 +473,29 @@
       {:kernel (if probe :joined-counts :counts)
        :groups groups :distinct distinct})))
 
+(defn- reference-counts
+  "A complete entity-ordered scan supplies both sides of the window.
+  Each qualifying root with incoming facts defines one frequency."
+  [columns types {:keys [entity reference window slot type]} outputs]
+  (let [{date :slot :keys [lower upper]} window
+        owner (second (first outputs))
+        attrs (map :attribute columns)]
+    (when (and (= 4 (count columns))
+               (nil? (first attrs))
+               (apply distinct? attrs)
+               (= entity (:slot (first columns)))
+               (distinct? entity date reference owner)
+               (= :long (types entity) (types reference) (types owner) type)
+               (#{:instant :long} (types date))
+               (int? lower)
+               (int? upper)
+               (<= lower upper)
+               (nat-int? slot)
+               (not (contains? types slot))
+               (= [[:key owner] [:count] [:sum slot]] outputs))
+      {:kernel :reference-counts :slots [entity date reference owner]
+       :lower lower :upper upper})))
+
 (defn- rank
   "Rank only scan fields. A projected unique tie key proves total order
   in the optimizer. The probe payload may be decoded on the final page."
@@ -616,8 +639,12 @@
                      (when simple? (rank types probe sink))
                      :group-aggregate
                      (when (every? vector? outputs)
-                       (or (when simple? (counts types probe outputs))
-                           (aggregate types columns base body outputs)))
+                       (if (= :reference-frequency (:op head))
+                         (when (and (= 1 (count operators))
+                                    (nil? weight))
+                           (reference-counts columns types head outputs))
+                         (or (when simple? (counts types probe outputs))
+                             (aggregate types columns base body outputs))))
                      nil)]
           (merge base kernel))))))
 

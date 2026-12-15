@@ -15,6 +15,7 @@
    [datalevin.db :as db]
    [datalevin.interface :as i]
    [datalevin.lmdb :as lmdb]
+   [datalevin.query.execute.pipeline :as pipeline]
    [datalevin.query.optimizer.grouped-reference :as optimizer]
    [datalevin.query.parallel :as parallel]
    [datalevin.scan :as scan]
@@ -23,7 +24,6 @@
    [datalevin.storage.metadata :as metadata]
    [datalevin.storage.scan :as index-scan])
   (:import
-   [datalevin.cpp ReferenceCounts]
    [datalevin.db DB]
    [datalevin.storage Store]
    [java.lang AutoCloseable]
@@ -390,12 +390,22 @@
       (second (columns/run pool store snapshot ranges
                            (assoc columns :full-rows population) run)))))
 
-(defn- endpoint ^long [value]
-  (if (instance? Date value) (.getTime ^Date value) (long value)))
+(defn- reduce-columns
+  [{:keys [columns estimated-window root-keys summary]} parts slots rows report]
+  (when-let [kernel (pipeline/prepare (:physical-ir columns) slots parts)]
+    (let [estimate (* root-keys (/ (double estimated-window) rows))
+          capacity (max 16 (min 1048576 estimate))
+          counts   (owner-counts)
+          matched  (pipeline/reference-counts kernel parts capacity counts)
+          grouped  (owner-result [counts])]
+      {:grouped grouped
+       :summary (merge summary (dissoc grouped :rows)
+                       {:access :columns :readers 1 :window-size matched
+                        :columnar (merge (or report {:mode :reuse :rows rows})
+                                         (:report kernel))})})))
 
 (defn- column-grouping
-  [{:keys [^DB database lmdb columns date-attr window estimated-window
-           root-keys summary] :as plan} snapshot]
+  [{:keys [^DB database lmdb columns date-attr] :as plan} snapshot]
   (when (and columns
              (not (lmdb/writing? lmdb))
              (not (db/pending-tx-cache? database)))
@@ -415,23 +425,7 @@
             (when (and (= version snapshot)
                        (= rows population)
                        (pos? rows))
-              (let [estimate (min 1048576
-                                  (* root-keys (/ (double estimated-window)
-                                                  rows)))
-                    counts   (owner-counts)
-                    matched  (ReferenceCounts/reduce
-                               parts slots (endpoint (second (first window)))
-                               (endpoint (second (second window)))
-                               (int (max 16 estimate))
-                               (:threads counts) (:messages counts)
-                               parallel/check!)
-                    grouped  (owner-result [counts])]
-                {:grouped grouped
-                 :summary (merge summary (dissoc grouped :rows)
-                                 {:access :columns :readers 1
-                                  :window-size matched
-                                  :columnar (or report {:mode :reuse
-                                                        :rows rows})})}))))
+              (reduce-columns plan parts slots rows report))))
         (when report {:report report})))))
 
 (defn- group-input [plan snapshot]

@@ -183,6 +183,35 @@
           (assoc clause :kind :absence :source-symbol source :terms
                  [entity attribute [:ignore]]))))))
 
+(defn anti-clause
+  "The :anti clause for a negation site whose body is facts alone, on
+  sources that delegate anti-joins, sharing with the root only variables the
+  root's facts bind; or nil. The provider tests that no body row matches the
+  shared values, as NOT EXISTS would."
+  [compiled sources root-vars site]
+  (let [child    (get-in compiled [:regions (first (:branches site))])
+        patterns (:patterns child)
+        shared   (:exports site)
+        body     (into #{} (mapcat #(contract/variables (:clause %))) patterns)
+        anti-flag :datalevin.query.source/anti-join-relational?]
+    (when (and (= 1 (count (:branches site)))
+               (<= 1 (count patterns) 16)
+               (empty? (:core-clauses child))
+               (not-any? #(= (:region-id child) (:parent-region %))
+                         (:sites compiled))
+               (seq shared)
+               (set/subset? shared root-vars)
+               ;; A body variable spelled like a root one is shared.
+               (set/subset? (set/intersection body root-vars) shared)
+               (every? (fn [{:keys [source-symbol clause]}]
+                         (and (true? (get (sources source-symbol) anti-flag))
+                              (= :const (first (second (:terms clause))))))
+                       patterns))
+      {:kind :anti
+       :clauses (mapv #(assoc (:clause %) :kind :pattern
+                              :source-symbol (:source-symbol %))
+                      patterns)})))
+
 (defn- grounds-nil? [region variable]
   (let [[clause :as clauses] (:core-clauses region)
         ground               (:node clause)]
@@ -300,7 +329,8 @@
         (:ignore-nil-extrema prepared)
         unions    (filterv #(= :union (:kind %)) sites)
         negatives (filterv #(= :negation (:kind %)) sites)
-        absences  (mapv #(absence-clause compiled sources root-entity? %)
+        absences  (mapv #(or (absence-clause compiled sources root-entity? %)
+                             (anti-clause compiled sources root-vars %))
                         negatives)
         pure-unions?
         (and (seq unions)
@@ -375,8 +405,7 @@
                                (rest patterns))
                          ;; A projection without the entity can repeat
                          ;; rows: the provider's DISTINCT returns fewer.
-                         ;; The driver asks for it after fact access ran
-                         ;; out of memory.
+                         ;; The driver asks for it before fact access.
                          (let [[kind entity] (first terms)]
                            (and (:distinct? input)
                                 (= :var kind)

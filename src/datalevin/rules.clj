@@ -1494,7 +1494,11 @@
                   branch
 
                   head-vars    (rest head-clause)
-                  mapping      (zipmap head-vars args)
+                  ;; For inlining, a `_` argument is a fresh variable in
+                  ;; each body, an existential as `_` is.
+                  mapping      (cond->> (zipmap head-vars args)
+                                 (::fresh-ignored? context)
+                                 (into {} (remove #(= '_ (val %)))))
                   body-vars    (into
                                  #{}
                                  (mapcat #(u/walk-collect % shape/free-var?))
@@ -1502,7 +1506,10 @@
                   head-var-set (set head-vars)
                   full-map     (reduce
                                  (fn [mapping v]
-                                   (if (contains? head-var-set v)
+                                   (if (or (contains? mapping v)
+                                           (and (contains? head-var-set v)
+                                                (not (::fresh-ignored?
+                                                       context))))
                                      mapping
                                      (assoc mapping v (gensym (name v)))))
                                  mapping body-vars)
@@ -1736,6 +1743,29 @@
                                         (rest after))))
                        branches))])))))
 
+(defn- distribute-negations
+  "Rewrite `(not (or-join v b1 b2))` as `(not b1) (not b2)`: no row
+  matches the union when none matches a branch. Expansion gives each
+  branch its own variables beyond v, so each negation keeps its own."
+  [where]
+  (into []
+        (mapcat
+          (fn [clause]
+            (let [[op union & more] (when (seq? clause) clause)]
+              (if (and (= 'not op)
+                       (nil? more)
+                       (seq? union)
+                       (= 'or-join (first union)))
+                (map (fn [branch]
+                       (apply list 'not
+                              (if (and (seq? branch)
+                                       (= 'and (first branch)))
+                                (rest branch)
+                                [branch])))
+                     (drop 2 union))
+                [clause]))))
+        where))
+
 (defn inline-calls
   "Expand rule calls in raw `where` clauses as `rewrite` does before native
    planning, and return the result only when it calls no rule, else nil.
@@ -1743,11 +1773,12 @@
    calls of such rules. A rule with several bodies inlines only as the
    whole `where`: one `or-join` with the other clauses in every branch. No
    function or union in a body can bind a value a rule boundary would treat
-   differently. Calls must pass variables: a constant would replace a
+   differently. A negated call distributes over the bodies, one negation
+   each. Calls must pass variables or `_`: a constant would replace a
    variable the body binds."
   [rules where]
   (let [parsed  (parse-rules rules)
-        context {:rules parsed}
+        context {:rules parsed ::fresh-ignored? true}
         calls   #(filter (fn [x] (rule-call? context x))
                          (tree-seq sequential? seq %))
         heads   (loop [heads #{} pending (map shape/clause-head (calls where))]
@@ -1761,15 +1792,20 @@
                     heads))
         bodies  (mapcat #(map rest (parsed %)) heads)]
     (when (and (every? #(every? (partial inlinable-clause? context) %) bodies)
-               (every? #(every? shape/free-var? (shape/clause-args %))
+               (every? #(every? (fn [arg]
+                                  (or (shape/free-var? arg) (= '_ arg)))
+                                (shape/clause-args %))
                        (concat (calls where) (mapcat calls bodies))))
-      (let [out (expand-clauses context parsed (dependency-graph parsed)
-                                where false)]
+      (let [out (distribute-negations
+                  (expand-clauses context parsed (dependency-graph parsed)
+                                  where false))
+            union? #(and (seq? %) (= 'or-join (first %)))]
         ;; A rule with several bodies inlines only when its union distributes:
         ;; an or-join left among other clauses can plan worse than the call.
         (when (and (empty? (calls out))
                    (fresh-outputs? where out))
-          (some-> (if (some #(next (parsed %)) heads)
+          (some-> (if (and (some #(next (parsed %)) heads)
+                           (some union? (tree-seq sequential? seq out)))
                     (distribute-union context out)
                     out)
                   plain-lists))))))

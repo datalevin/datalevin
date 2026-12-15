@@ -54,6 +54,39 @@
         (instance? datalevin.parser.Placeholder x) [:ignore]
         :else (fail! :query-source/unsupported :clauses)))
 
+(defn- constant-projection?
+  "A `[(ground c) ?x]` with a non-nil constant binds one value, so a body
+  holding it matches as it would without it, when no other clause and no
+  input mentions ?x."
+  [node others inputs]
+  (and (instance? Function node)
+       (= 'ground (get-in node [:fn :symbol]))
+       (let [[arg :as args] (:args node)
+             binding        (:binding node)]
+         (and (= 1 (count args))
+              (instance? Constant arg)
+              (some? (:value arg))
+              (or (instance? datalevin.parser.BindIgnore binding)
+                  (and (instance? datalevin.parser.BindScalar binding)
+                       (let [v (get-in binding [:variable :symbol])]
+                         (and (instance? Variable (:variable binding))
+                              (not (contains? inputs v))
+                              (not-any? #(contains? (vars % (fn []) (fn [_]))
+                                                    v)
+                                        others)))))))))
+
+(defn- without-constant-projections [clauses inputs]
+  (let [clauses (vec clauses)]
+    (into []
+          (keep-indexed
+            (fn [i node]
+              (when-not (constant-projection?
+                          node
+                          (into (subvec clauses 0 i) (subvec clauses (inc i)))
+                          inputs)
+                node)))
+          clauses)))
+
 (defn- head-vars [branch]
   (mapv :symbol (concat (get-in branch [:vars :required])
                         (get-in branch [:vars :free]))))
@@ -612,9 +645,12 @@
                                                      Predicate
                                                      %)
                                                    (expression/flat-scalar? %)))
-                                              (:clauses node))
+                                              (without-constant-projections
+                                                (:clauses node) inputs))
                                     (fail! :query-source/unsupported :clauses))
-                                  (let [child (body! (:clauses node)
+                                  (let [kept  (without-constant-projections
+                                                (:clauses node) inputs)
+                                        child (body! kept
                                                      (conj location :negative)
                                                     source inputs inputs
                                                      (select-keys

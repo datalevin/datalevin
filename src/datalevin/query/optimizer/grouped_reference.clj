@@ -17,6 +17,7 @@
    [datalevin.lmdb :as lmdb]
    [datalevin.parser :as dp]
    [datalevin.query.optimizer.parallel :as parallel]
+   [datalevin.query.plan.physical-ir :as ir]
    [datalevin.storage.columns :as columns])
   (:import
    [datalevin.binding.cpp CppLMDB]
@@ -187,10 +188,22 @@
        :aids (int-array (map #(:db/aid (schema %)) fields))
        :scan-columns (int-array [1 2 3])})))
 
+(defn- endpoint ^long [[_ value]]
+  (if (instance? Date value) (.getTime ^Date value) (long value)))
+
+(defn- column-program [schema attrs [lower upper]]
+  ;; Count once per matching root, then sum its incoming facts by owner.
+  (ir/terminal-plan
+    schema attrs true
+    [{:op :reference-frequency :entity 0 :reference 2
+      :window {:slot 1 :lower (endpoint lower) :upper (endpoint upper)}
+      :slot 4 :type :long}]
+    nil {:op :group-aggregate :outputs [[:key 3] [:count] [:sum 4]]}))
+
 (defn- column-plan
   "BI9 window sweeps favored borrowing above 2% coverage. Only consider
   building for broad scans already priced for grouped execution."
-  [^DB database {:keys [date-attr ref-attr owner-attr]} schema
+  [^DB database {:keys [date-attr ref-attr owner-attr window]} schema
    population fraction refs grouped?]
   (let [store (.-store database)
         attrs [date-attr ref-attr owner-attr]]
@@ -200,15 +213,18 @@
                (>= fraction 0.02)
                (distinct? date-attr ref-attr owner-attr))
       (let [pool (.-column-pool ^Store store)
-            lmdb (.-lmdb ^Store store)]
-        (cond
-          (columns/available? pool lmdb attrs 1.0) {:attrs attrs}
-          (and grouped?
-               (>= fraction 0.2)
-               (>= refs population)
-               (pos? (get @pool :limit 0))
-               (EavProjection/selectiveAvailable))
-          (build-plan store attrs schema population fraction))))))
+            lmdb (.-lmdb ^Store store)
+            plan
+            (cond
+              (columns/available? pool lmdb attrs 1.0) {:attrs attrs}
+              (and grouped?
+                   (>= fraction 0.2)
+                   (>= refs population)
+                   (pos? (get @pool :limit 0))
+                   (EavProjection/selectiveAvailable))
+              (build-plan store attrs schema population fraction))]
+        (when plan
+          (assoc plan :physical-ir (column-program schema attrs window)))))))
 
 (defn- price-plan [database shape incumbent schema]
   (let [{:keys [date-attr window ref-attr]} shape

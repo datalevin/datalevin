@@ -11,7 +11,51 @@
    [datalevin.cpp ColumnAggregate ColumnBuild ColumnExpansion ColumnInput
     ColumnLookupJoin EavColumns]
    [datalevin.utl GroupedAggregate]
-   [java.util.concurrent.atomic AtomicLong]))
+   [java.util.concurrent.atomic AtomicLong]
+   [org.eclipse.collections.impl.map.mutable.primitive LongLongHashMap]))
+
+(deftest reference-frequency
+  (let [schema {:date {:db/valueType :db.type/long}
+                :ref  {:db/valueType :db.type/ref}
+                :by   {:db/valueType :db.type/ref}}
+        freq   {:op :reference-frequency :entity 0 :reference 1
+                :window {:slot 3 :lower 5 :upper 6} :slot 4 :type :long}
+        sink   {:op :group-aggregate :outputs [[:key 2] [:count] [:sum 4]]}
+        plan   (ir/terminal-plan schema [:ref :by :date] true [freq] nil sink)
+        part   (fn [kind rows]
+                 (let [layout (int-array [kind ColumnInput/LONG
+                                          ColumnInput/LONG])
+                       p      (EavColumns. layout (AtomicLong. 1048576))
+                       add    (.recorder p (int-array [1 2 3]) identity)]
+                   (doseq [row rows] (add (object-array row)))
+                   (is (.seal p))
+                   p))
+        roots  (part ColumnInput/LONG [[10 5 7 10] [11 4 8 10]])
+        facts  (part ColumnInput/LONG [[20 6 8 10] [21 5 8 11]])
+        parts  (into-array ColumnInput [roots facts])
+        slots  (int-array [ColumnInput/ENTITY 2 1 0])
+        kernel (pipeline/prepare plan slots parts)
+        counts {:threads (LongLongHashMap.) :messages (LongLongHashMap.)}]
+    (testing "dense IDs, reordered fields and references across partitions"
+      (is (= 3 (pipeline/reference-counts kernel parts 16 counts)))
+      (is (= 1 (.get ^LongLongHashMap (:threads counts) 7)))
+      (is (= 2 (.get ^LongLongHashMap (:messages counts) 7)))
+      (is (zero? (.get ^LongLongHashMap (:messages counts) 8))))
+    (testing "every partition must agree on types and implicit IDs"
+      (doseq [bad [(part ColumnInput/DOUBLE [[20 6.0 8 10]])
+                   (part ColumnInput/LONG [[20 6 8 10] [22 5 8 11]])]]
+        (is (nil? (pipeline/prepare plan slots [roots bad])))))
+    (testing "the kernel must implement the entire plan"
+      (doseq [bad [(assoc-in plan [:operators 0 :slot] 3)
+                   (assoc-in plan [:operators 0 :reference] 0)
+                   (assoc-in plan [:operators 0 :window :lower] 7)
+                   (assoc-in plan [:operators 0 :window :upper] 6.0)
+                   (assoc-in plan [:sink :outputs 2] [:sum 1])
+                   (assoc-in plan [:sink :weight] 4)
+                   (assoc plan :operators
+                          [{:op :select :slot 1 :comparison '> :bound 0}
+                           freq])]]
+        (is (nil? (ir/analyze bad)))))))
 
 (deftest grouped-pipeline
   (with-scans [conn {}]

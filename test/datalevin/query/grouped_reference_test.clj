@@ -1,5 +1,6 @@
 (ns datalevin.query.grouped-reference-test
   (:require
+   [clojure.edn :as edn]
    [clojure.test :refer [deftest is testing]]
    [datalevin.core :as d]
    [datalevin.interface :as i]
@@ -9,7 +10,8 @@
    [datalevin.query.optimizer.grouped-reference :as grouped]
    [datalevin.query.optimizer.parallel :as parallel]
    [datalevin.query.parallel :as read]
-   [datalevin.query.plan.grouped-reference :as plan])
+   [datalevin.query.plan.grouped-reference :as plan]
+   [datalevin.query.plan.physical-ir :as ir])
   (:import
    [datalevin.storage Store]
    [java.util Date]))
@@ -244,10 +246,14 @@
                 check (fn [lo hi]
                         (let [expected (binding [grouped/*enabled?* false]
                                          (:result (run lo hi)))
-                              actual   (run lo hi)]
+                              actual   (run lo hi)
+                              summary  (:fused-aggregation actual)
+                              physical (:physical-ir (:columnar summary))]
                           (is (= (set expected) (set (:result actual))))
                           (is (zero? (:users @pool)))
-                          (:fused-aggregation actual)))]
+                          (is (= (= :columns (:access summary))
+                                 (some? physical)))
+                          summary))]
             (i/assoc-opt store :columnar-memory-mib 1)
             (is (nil? (:columnar (check 0 99))))
             (i/assoc-opt store :columnar-memory-mib 4)
@@ -258,7 +264,16 @@
               (is (= :columns (:access built)))
               (is (= 66000 (:window-size built)))
               (is (= 1 (:readers built))))
-            (is (= :reuse (get-in (check 25 62) [:columnar :mode])))
+            (let [col      (:columnar (check 25 62))
+                  physical (:physical-ir col)
+                  freq     (first (:operators physical))]
+              (is (= :reuse (:mode col)))
+              (is (= physical (edn/read-string (pr-str physical))))
+              (is (= :reference-counts (:kernel (ir/analyze physical))))
+              (is (= :reference-frequency (:op freq)))
+              (is (= {:slot 1 :lower 25 :upper 62} (:window freq)))
+              (is (= [[:key 3] [:count] [:sum 4]]
+                     (get-in physical [:sink :outputs]))))
             (is (not= :columns (:access (check 26 26))))
             (testing "a changed snapshot invalidates the projected values"
               (d/transact! conn [{:db/id 5000000011 :record/day (day 88)}])

@@ -15,7 +15,7 @@
   (:import
    [clojure.lang Util]
    [datalevin.cpp ColumnAggregate ColumnAggregate$Loop ColumnExpansion
-    ColumnFilter ColumnHashJoin ColumnInput ColumnScan]
+    ColumnFilter ColumnHashJoin ColumnInput ColumnScan ReferenceCounts]
    [datalevin.utl GroupedAggregate QueryKey$KeyAccumulator]
    [java.util List]
    [org.roaringbitmap.longlong Roaring64Bitmap]))
@@ -205,6 +205,15 @@
      :second-key (physical (second groups) -1)
      :distinct (physical distinct -1)}
     :joined-counts {}
+    :reference-counts
+    (let [[entity & attrs :as slots] (mapv physical (:slots analysis))]
+      (when (and (apply distinct? slots)
+                 (every? nat-int? attrs)
+                 (or (nat-int? entity)
+                     (and (= ColumnInput/ENTITY entity)
+                          (every? #(.dense ^ColumnInput %) parts))))
+        {:slots (int-array slots)
+         :lower (:lower analysis) :upper (:upper analysis)}))
     :aggregate (reduction analysis physical parts outputs)))
 
 (defn- bound-test? [domains {:keys [op domain]}]
@@ -261,6 +270,12 @@
     (doseq [part parts]
       (ColumnScan/addKeys part sources filters key keys parallel/check!))
     keys))
+
+(defn reference-counts
+  "Count in-window entities and add their root and fact totals by owner."
+  [{:keys [slots lower upper]} parts estimate {:keys [threads messages]}]
+  (ReferenceCounts/reduce parts slots lower upper (int estimate)
+                          threads messages parallel/check!))
 
 (defn scan
   "Consume one partition, keeping its dictionary codes private."
