@@ -1534,9 +1534,8 @@ By default, core considers this path for a flat conjunction whose sources all
 belong to one physical session group, with no rules, scoped branches, or host
 functions. A native database passed in but never named by the query does
 not count as a source. A query over a single entity, without aggregates,
-runs as fact access; when its projection drops the entity and fact access
-runs out of memory, it reruns here, so that the source's DISTINCT returns
-the repeated rows once. A `:having` predicate can run in core when all its
+runs as fact access, unless its projection drops the entity: then it runs
+here, so that the source's DISTINCT returns the repeated rows once. A `:having` predicate can run in core when all its
 arguments are constants or projected aggregates and its operator is a
 supported scalar call.
 The opt-in scalar Boolean extension described below

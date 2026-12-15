@@ -257,9 +257,9 @@
       rels)))
 
 (defn- stage-loop
-  [limit prior facts ops]
+  [limit prior facts ops names]
   (let [ops (when *compile-updates?* ops)]
-    {:suffix (fusion/loop-planner limit ops facts)
+    {:suffix (fusion/loop-planner limit ops facts names)
      :facts  facts
      :prior  prior
      :join   (volatile! nil)
@@ -280,10 +280,15 @@
               joint (when (and *fuse-reductions?*
                                (clause/aggregate-plan (:initial right)))
                       (paired/combine-reductions rules same stage right))
-              code  #(stage-loop limit prior facts (:ops %))
-              stage (cond-> (assoc stage :rule-loop (code plan))
-                      joint (assoc :joint (assoc joint :next (:name right)
-                                                 :loop (code joint))))]
+              names [(:name stage)]
+              code  (stage-loop limit prior facts (:ops plan) names)
+              stage (cond-> (assoc stage :rule-loop code)
+                      joint
+                      (assoc :joint
+                             (assoc joint :next (:name right)
+                                    :loop (stage-loop
+                                            limit prior facts (:ops joint)
+                                            (conj names (:name right))))))]
           (recur (next todo) (conj prior facts) (conj out stage)))
         (recur (next todo) prior (conj out stage)))
       out)))

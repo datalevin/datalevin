@@ -1,7 +1,10 @@
 (ns datalevin.rules.suffix-jvm-test
   (:require
+   [clojure.edn :as edn]
    [clojure.test :refer [deftest is testing]]
    [datalevin.built-ins :as built-ins]
+   [datalevin.query.execute.pipeline :as pipeline]
+   [datalevin.query.plan.physical-ir :as ir]
    [datalevin.query.resolve :as resolve]
    [datalevin.relation :as r]
    [datalevin.rules.fusion :as fusion]
@@ -13,6 +16,55 @@
 (defn- sum-by-key []
   (GroupedAggregate. (int-array [0 1])
                      (int-array [GroupedAggregate/KEY GroupedAggregate/SUM])))
+
+(deftest typed-rule-plan
+  (let [forms '[[(< ?x ?cut) ?low]
+                [(get {true false} ?low) ?key]
+                [(* ?scale ?x 2) ?v]]
+        plan  (ir/rule-plan '[[?id 101] [?x 3]]
+                            '[[?cut 9] [?scale 1.5]]
+                            forms '[?key ?v ?id] '[nil sum] true)
+        {:keys [kernel loads guards]} (ir/analyze plan)]
+    (is (= plan (edn/read-string (pr-str plan))))
+    (is (= plan (ir/rule-plan '[[?id 40] [?x 7]]
+                              '[[?cut 11] [?scale 3.0]]
+                              forms '[?key ?v ?id] '[nil sum] true)))
+    (is (= :rule-loop kernel))
+    (is (= [1] (mapv :slot loads)))
+    (is (= [1 2 3] (mapv :slot guards)))
+    (is (= [4 5 6 7] (mapv :slot (:operators plan))))
+    (is (= {:op :group-aggregate
+            :outputs [[:key 5] [:sum 7]] :witnesses [0]}
+           (:sink plan)))
+    (doseq [bad [(assoc-in plan [:input :parameters 0 :slot] 0)
+                 (assoc-in plan [:input :columns 0 :variable] '?cut)
+                 (assoc-in plan [:operators 0 :expr 2] [:long :slot 6])
+                 (assoc-in plan [:operators 1 :expr 2] [:boolean :slot 3])
+                 (assoc-in plan [:operators 2 :expr 1] '/)
+                 (assoc-in plan [:operators 3 :expr 2] [:long :slot 1])
+                 (assoc-in plan [:sink :outputs 1] [:avg 8])
+                 (assoc-in plan [:sink :witnesses] [9])]]
+      (is (nil? (ir/analyze bad))))
+    (testing "the same serialized plan drives both backends"
+      (doseq [backend [:interpreter :jvm]]
+        (let [attrs '{?id 1 ?x 0}
+              rows  (mapv object-array [[2 1] [6 2] [10 3]])
+              sink  (sum-by-key)
+              slow  (volatile! [])
+              step  #(vswap! slow conj (vec %))
+              run   (binding [pipeline/*backend* backend]
+                      (jvm/bind-rule (edn/read-string (pr-str plan))
+                                     attrs rows nil nil))]
+          (run rows attrs (constantly nil) sink step '{?cut 7 ?scale 1.5})
+          (run rows attrs (constantly nil) sink step '{?cut 4 ?scale 2.0})
+          (is (= [[false 32.0]] (mapv vec (.results sink))))
+          (is (empty? @slow))
+          (run rows attrs (constantly nil) sink step '{?cut 4 ?scale 2})
+          (is (= (mapv vec rows) @slow))
+          (is (= 3 (.inputCount sink)))
+          (is (thrown? InterruptedException
+                       (run rows attrs #(throw (InterruptedException.))
+                            sink step '{?cut 4 ?scale 1.0}))))))))
 
 (deftest primitive-comparisons
   (let [attrs '{?x 0 ?y 1}

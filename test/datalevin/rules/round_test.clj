@@ -4,6 +4,7 @@
    [datalevin.core :as d]
    [datalevin.interface :as i]
    [datalevin.query :as query]
+   [datalevin.query.execute.pipeline :as pipeline]
    [datalevin.rules :as rules]
    [datalevin.rules.edge :as edge]
    [datalevin.rules.fusion :as fusion]
@@ -196,6 +197,22 @@
           (is (= 10 (count @runs)))
           (is (every? #(identical? (ffirst @runs) (first %)) @runs))
           (is (zero? (:reserved @pool))))
+        (testing "explain shows the one compiled stage without sample values"
+          (let [report (d/explain {:run? true} q @conn gradients)
+                [stage & more] (:rule-pipelines report)
+                {:keys [input operators sink]} (:physical-ir stage)]
+            (is (empty? more))
+            (is (= '#{slope bias} (set (:rules stage))))
+            (is (= :packed (:layout stage)))
+            (is (= :jvm (:pipeline stage)))
+            (is (= :rule-input (:op input)))
+            (is (:invariant? input))
+            (is (= '#{?t ?p ?b} (set (map :variable (:parameters input)))))
+            (is (= 6 (count operators)))
+            (is (= [:key :avg :avg] (mapv first (:outputs sink))))
+            (is (= 1 (count (:witnesses sink)))))
+          (binding [pipeline/*backend* :interpreter]
+            (is (= (oracle gradients) (run gradients)))))
         (testing "the last round may need just one of the two rules"
           (doseq [query ['[:find ?t ?v :in $ % :where (bias ?t ?v)]
                          '[:find ?t ?v :in $ % :where (slope ?t ?v)]]]

@@ -172,7 +172,7 @@
   evaluations across rounds, crediting at most eight per row so even long
   chains have enough loop iterations for JVM warmup. Check binding identity
   since equal literals can have different numeric types."
-  [limit ops & [facts]]
+  [limit ops & [facts rules]]
   (let [stage (volatile! nil)]
     (fn [rel forms outputs captures]
       (let [attrs (:attrs rel)]
@@ -193,7 +193,8 @@
                        :run      (@compiler attrs forms outputs
                                             (first (:tuples rel))
                                             ops captures (:tuples input)
-                                            (when input (:arrays @facts)))}))]
+                                            (when input (:arrays @facts))
+                                            rules)}))]
             (when (and (identical? input (:input plan))
                        (every? attrs (:inputs plan))
                        (= (:captures plan) names)

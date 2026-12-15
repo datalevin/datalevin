@@ -122,24 +122,49 @@
        (identical? (aget ops start) (aget ops (+ start 4)))
        (identical? (aget ops start) (aget ops (+ start 6)))))
 
+(defn- delete-eav!
+  "Keep space only for an adjacent put in the same physical EAV run."
+  [^DBI eav txn ^bytes replacement]
+  (if replacement
+    (.delWithHint eav txn (alength replacement))
+    (.del eav txn false))
+  ;; A missing duplicate can overwrite the native key pointer.
+  (.reset ^BufVal (.-kp eav)))
+
+(defn- eav-replacement
+  "Return the raw bytes of the next put at this entity, if any."
+  [^long e tx]
+  (cond
+    (instance? FrozenEAV tx)
+    (let [^FrozenEAV tx tx]
+      (when (and (.-added? tx)
+                 (== e (.-e tx)))
+        (.-avg tx)))
+
+    (eav-kv-row? tx)
+    (let [^KVTxData tx tx]
+      (when (and (= :put (.-op tx))
+                 (== e (long (.-k tx))))
+        (.-v tx)))))
+
 (defn- put-eav-row!
   "Apply one validated EAV-only row, sharing a cursor for longer runs."
-  [^DBI eav txn ^Cursor cur tx]
+  [^DBI eav txn ^Cursor cur tx following]
   (let [compact? (instance? FrozenEAV tx)
+        e        (if compact?
+                   (.-e ^FrozenEAV tx)
+                   (long (.-k ^KVTxData tx)))
         added?   (if compact?
                    (.-added? ^FrozenEAV tx)
                    (= :put (.-op ^KVTxData tx)))]
+    (.putKeyId eav e)
     (if compact?
-      (do (.putKeyId eav (.-e ^FrozenEAV tx))
-          (.put-val eav (.-avg ^FrozenEAV tx) :raw))
+      (.put-val eav (.-avg ^FrozenEAV tx) :raw)
       (let [^KVTxData tx tx]
-        (.putKeyId eav (long (.-k tx)))
         (.put-val eav (if added? (.-v tx) (nth (.-v tx) 0)) :raw)))
     (if added?
       (if cur (.put cur (int 0)) (.put eav txn))
-      (do (.del eav txn false)
-          ;; A missing duplicate can overwrite the native key pointer.
-          (.reset ^BufVal (.-kp eav))))))
+      (delete-eav! eav txn (eav-replacement e following)))))
 
 (defn- put-eav-rows!
   "Apply a contiguous run of validated EAV-only rows with one write cursor.
@@ -151,7 +176,9 @@
        (if (and (< i (.size rows))
                 (eav-row? (.get rows i)))
          (do
-           (put-eav-row! eav txn cur (.get rows i))
+           (put-eav-row! eav txn cur (.get rows i)
+                         (when (< (inc i) (.size rows))
+                           (.get rows (inc i))))
            (recur (unchecked-inc i)))
          i))))
   ([^objects ops start ^DBI eav txn n]
@@ -162,7 +189,10 @@
                   (identical? eav (aget ops i))
                   (eav-kv-row? (aget ops (inc i))))
            (do
-             (put-eav-row! eav txn cur (aget ops (inc i)))
+             (put-eav-row! eav txn cur (aget ops (inc i))
+                           (when (and (< (+ i 2) n)
+                                      (identical? eav (aget ops (+ i 2))))
+                             (aget ops (+ i 3))))
              (recur (+ i 2)))
            i))))))
 
@@ -182,7 +212,11 @@
              (eav-row-run? rows i))
       (put-eav-rows! rows i dbi txn)
       (do
-        (if compact? (put-eav-row! dbi txn nil tx) (put-tx dbi txn tx))
+        (if (or compact? (and (not validate?) (eav-kv-row? tx)))
+          (put-eav-row! dbi txn nil tx
+                        (when (< (inc i) (.size rows))
+                          (.get rows (inc i))))
+          (put-tx dbi txn tx))
         (unchecked-inc i)))))
 
 (defn- transact-kv-rows*
@@ -279,8 +313,19 @@
         (.put-val dbi (.array slot) :bytes)
         (.put dbi txn)))))
 
+(defn- datom-replacement
+  "Pair only consecutive, unconditional rows in execution order."
+  [^DatomKVTxData tx following]
+  (when (and (not (.-no-overwrite? tx))
+             (instance? DatomKVTxData following))
+    (let [^DatomKVTxData following following]
+      (when (and (.-added? following)
+                 (not (.-no-overwrite? following))
+                 (== (.-e tx) (.-e following)))
+        (.-avg following)))))
+
 (defn- put-datom-tx
-  [^DBI ave ^DBI eav txn ^DatomKVTxData tx]
+  [^DBI ave ^DBI eav txn ^DatomKVTxData tx following]
   (let [e   (.-e tx)
         avg (.-avg tx)]
     (if (.-added? tx)
@@ -298,11 +343,9 @@
           (.del ave txn false)
           ;; mdb_del may mutate the native key if value is missing
           (.reset kp))
-        (let [^BufVal kp (.-kp eav)]
-          (.putKeyId eav e)
-          (.put-val eav avg :raw)
-          (.del eav txn false)
-          (.reset kp))))))
+        (.putKeyId eav e)
+        (.put-val eav avg :raw)
+        (delete-eav! eav txn (datom-replacement tx following))))))
 
 (defn- put-ave-datom-tx
   [^DBI ave txn ^DatomKVTxData tx]
@@ -317,16 +360,14 @@
         (.reset kp)))))
 
 (defn- put-eav-datom-tx
-  [^DBI eav txn ^DatomKVTxData tx]
+  [^DBI eav txn ^DatomKVTxData tx following]
   (let [e   (.-e tx)
         avg (.-avg tx)]
     (.putKeyId eav e)
     (.put-val eav avg :raw)
     (if (.-added? tx)
       (.put eav txn)
-      (let [^BufVal kp (.-kp eav)]
-        (.del eav txn false)
-        (.reset kp)))))
+      (delete-eav! eav txn (datom-replacement tx following)))))
 
 (defn- put-eav-datom-append-tx
   [^DBI eav ^Cursor cur ^DatomKVTxData tx ^long flags]
@@ -553,7 +594,7 @@
                               (raise c/ave " is not open" {}))
                 ^DBI eav* (or eav (.get dbis c/eav)
                               (raise c/eav " is not open" {}))]
-            (put-datom-tx ave* eav* txn t)
+            (put-datom-tx ave* eav* txn t nil)
             (recur (next xs) ave* eav*))
           (let [^KVTxData tx (l/->kv-tx-data t)
                 dbi-name     (.-dbi-name tx)
@@ -683,7 +724,9 @@
                         (.putKeyId eav (.-e tx))
                         (.put-val eav (.-avg tx) :raw)
                         (.put cur (int 0)))
-                      (put-eav-datom-tx eav txn tx)))))
+                      (put-eav-datom-tx eav txn tx
+                                        (when (< (inc i) n)
+                                          (aget eav-datoms (inc i))))))))
               append?))
           observer            (write-observer)
           flags-observer      (write-flags-observer)]
@@ -775,7 +818,10 @@
          (transact-datom-index-passes* datoms n dbis txn false))
        (let [^DBI ave (or (.get dbis c/ave) (raise c/ave " is not open" {}))
              ^DBI eav (or (.get dbis c/eav) (raise c/eav " is not open" {}))]
-         (dotimes [j n] (put-datom-tx ave eav txn (.get rows (+ start j))))))
+         (dotimes [j n]
+           (let [i (+ start j)]
+             (put-datom-tx ave eav txn (.get rows i)
+                           (when (< (inc i) end) (.get rows (inc i))))))))
      end))
   ([^objects ops start ^HashMap dbis txn n]
    (let [start (long start)
@@ -791,7 +837,9 @@
        (let [^DBI ave (or (.get dbis c/ave) (raise c/ave " is not open" {}))
              ^DBI eav (or (.get dbis c/eav) (raise c/eav " is not open" {}))]
          (dotimes [j count]
-           (put-datom-tx ave eav txn (aget ops (+ start (* 2 j) 1))))))
+           (let [i (+ start (* 2 j) 1)]
+             (put-datom-tx ave eav txn (aget ops i)
+                           (when (< (+ i 2) end) (aget ops (+ i 2))))))))
      end)))
 
 (defn- transact-datom-rows-scalar*
@@ -819,7 +867,8 @@
                                     (raise c/ave " is not open" {}))
                       ^DBI eav* (or eav (.get dbis c/eav)
                                     (raise c/eav " is not open" {}))]
-                  (put-datom-tx ave* eav* txn t)
+                  (put-datom-tx ave* eav* txn t
+                                (when (< (inc i) n) (.get txs (inc i))))
                   (recur (unchecked-inc i) ave* eav*)))
               (recur (long (apply-kv-run! txs i dbis txn validate? t))
                      ave eav))))))))
@@ -905,6 +954,18 @@
             (recur (+ i 2) j)))
         [out j]))))
 
+(defn- put-prepared-kv!
+  "Use the same hint for short EAV pairs outside a cursor run."
+  [^objects ops ^long i txn]
+  (let [^DBI dbi     (aget ops i)
+        ^KVTxData tx (aget ops (inc i))]
+    (if (and (= :del-list (.-op tx))
+             (< (+ i 2) (alength ops))
+             (identical? dbi (aget ops (+ i 2)))
+             (eav-kv-row? tx))
+      (put-eav-row! dbi txn nil tx (aget ops (+ i 3)))
+      (put-tx dbi txn tx))))
+
 (defn- transact-prepared-datom-ops-scalar!*
   [^objects ops ^HashMap dbis txn]
   (let [n (alength ops)]
@@ -922,13 +983,14 @@
                                   (raise c/ave " is not open" {}))
                     ^DBI eav* (or eav (.get dbis c/eav)
                                   (raise c/eav " is not open" {}))]
-                (put-datom-tx ave* eav* txn tx)
+                (put-datom-tx ave* eav* txn tx
+                              (when (< (+ i 2) n) (aget ops (+ i 3))))
                 (recur (+ i 2) ave* eav*)))
             (if (and (<= (+ i 8) n)
                      (eav-op-run? ops i))
               (recur (long (put-eav-rows! ops i dbi txn n)) ave eav)
               (do
-                (put-tx dbi txn ^KVTxData tx)
+                (put-prepared-kv! ops i txn)
                 (recur (+ i 2) ave eav)))))))))
 
 (defn- transact-prepared-datom-ops*
@@ -942,7 +1004,7 @@
           (when (< i (alength ops))
             (let [tx (aget ops (unchecked-inc i))]
               (when-not (instance? DatomKVTxData tx)
-                (put-tx ^DBI (aget ops i) txn ^KVTxData tx))
+                (put-prepared-kv! ops i txn))
               (recur (+ i 2))))))
       (transact-prepared-datom-ops-scalar!* ops dbis txn))))
 
@@ -954,8 +1016,7 @@
       (transact-prepared-datom-ops* ops dbis txn)
       (loop [i 0]
         (when (< i n)
-          (put-tx ^DBI (aget ops i) txn
-                  ^KVTxData (aget ops (unchecked-inc i)))
+          (put-prepared-kv! ops i txn)
           (recur (+ i 2)))))))
 
 (defn prepare-kvtx-ops

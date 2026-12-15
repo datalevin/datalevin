@@ -17,6 +17,7 @@
    [datalevin.cpp ColumnAggregate ColumnAggregate$Loop ColumnExpansion
     ColumnFilter ColumnHashJoin ColumnInput ColumnScan]
    [datalevin.utl GroupedAggregate QueryKey$KeyAccumulator]
+   [java.util List]
    [org.roaringbitmap.longlong Roaring64Bitmap]))
 
 (def ^:dynamic *backend*
@@ -40,6 +41,8 @@
   (case op
     :slot    (aget values (int x))
     :literal x
+    :lookup  (get y (evaluate values x))
+    (< <= > >=) (accepts? op (evaluate values x) (evaluate values y))
     :choice
     (let [[cmp a b] x]
       (get y (accepts? cmp (evaluate values a) (evaluate values b))))
@@ -52,13 +55,39 @@
     (if-let [{:keys [op slot expr comparison left right]} (first steps)]
       (case op
         :compute
-        (do (aset values (int slot) (evaluate values expr))
-            (recur (next steps)))
+        (when-some [v (evaluate values expr)]
+          (aset values (int slot) v)
+          (recur (next steps)))
         :filter
         (and (accepts? comparison (evaluate values left)
                        (evaluate values right))
              (recur (next steps))))
       true)))
+
+(defn interpret-rule
+  "Reference execution uses the original rows, including for packed
+  plans. Test all speculative types before updating the group."
+  [{:keys [columns parameters]} {:keys [steps loads outputs]} guards]
+  (let [width (+ (count columns) (count parameters) (count steps))]
+    (fn [^List rows attrs check ^GroupedAggregate sink slow & [params]]
+      (let [values (object-array width)
+            row    (object-array (count outputs))]
+        (doseq [{:keys [slot variable]} parameters]
+          (aset values (int slot) (get params variable)))
+        (dotimes [i (.size rows)]
+          (check)
+          (let [^objects tuple (.get rows i)]
+            (doseq [{:keys [slot variable]} loads]
+              (aset values (int slot) (aget tuple (int (attrs variable)))))
+            (if (every? (fn [[slot ^Class t]]
+                          (.isInstance t (aget values (int slot))))
+                        guards)
+              (when (run-steps values steps)
+                (dotimes [j (count outputs)]
+                  (when-let [slot (outputs j)]
+                    (aset row j (aget values (int slot)))))
+                (.add sink row))
+              (slow tuple))))))))
 
 (defn- interpret
   [{:keys [physical probe build-slots steps loads adds long-key weight]}]
@@ -194,7 +223,8 @@
      (let [slots    (mapv :slot columns)
            physical (zipmap slots sources)
            logical  (zipmap slots (range))]
-       (when (and (= (count columns) (count sources))
+       (when (and (seq columns)
+                  (= (count columns) (count sources))
                   (every? (fn [part]
                             (every? #(compatible? part physical %) columns))
                           parts)

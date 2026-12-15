@@ -1,5 +1,8 @@
 package datalevin.cpp;
 
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
 import org.bytedeco.javacpp.*;
 import datalevin.dtlvnative.DTLV;
 
@@ -91,6 +94,39 @@ public class Dbi {
     public void put(Txn txn, BufVal k, BufVal v, int mask) {
         noteWrite(txn);
         Util.checkRc(DTLV.mdb_put(txn.get(), handle, k.ptr(), v.ptr(), mask));
+    }
+
+    // Older platform jars only expose mdb_del. Resolve once per class loader.
+    private static final MethodHandle DELETE_WITH_HINT = findDeleteWithHint();
+
+    private static MethodHandle findDeleteWithHint() {
+        try {
+            return MethodHandles.publicLookup().findStatic(DTLV.class,
+                "dtlv_del_with_hint", MethodType.methodType(int.class,
+                    DTLV.MDB_txn.class, int.class, DTLV.MDB_val.class,
+                    DTLV.MDB_val.class, long.class));
+        } catch (NoSuchMethodException e) {
+            return null;
+        } catch (IllegalAccessException e) {
+            throw new ExceptionInInitializerError(e);
+        }
+    }
+
+    /** Delete a duplicate that will be followed by a put at the same key. */
+    public void delWithHint(Txn txn, BufVal k, BufVal v, long replacementSize) {
+        if (DELETE_WITH_HINT == null) {
+            del(txn, k, v);
+            return;
+        }
+        noteWrite(txn);
+        try {
+            Util.checkRc((int) DELETE_WITH_HINT.invokeExact(
+                txn.get(), handle, k.ptr(), v.ptr(), replacementSize));
+        } catch (RuntimeException | Error e) {
+            throw e;
+        } catch (Throwable e) {
+            throw new IllegalStateException("Native duplicate deletion failed", e);
+        }
     }
 
     public void del(Txn txn, BufVal k, BufVal v) {

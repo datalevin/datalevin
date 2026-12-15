@@ -272,6 +272,109 @@
        :sink (cond-> {:op :group-aggregate :outputs outputs}
                weighted (assoc :weight (:slot weighted)))})))
 
+(defn- rule-type [v]
+  (cond
+    (instance? Double v) :double
+    (or (instance? Long v) (instance? Integer v)) :long
+    :else :object))
+
+(defn- rule-column [slot [variable value]]
+  (cond-> {:slot slot :variable variable :type (rule-type value)}
+    (instance? Integer value) (assoc :boxed :int)))
+
+(defn- rule-table?
+  "Keep opaque objects and user lookups out of compiled plans."
+  [table]
+  (and (or (instance? clojure.lang.PersistentArrayMap table)
+           (instance? clojure.lang.PersistentHashMap table))
+       (every? boolean? (keys table))
+       (every? #(or (nil? %)
+                    (boolean? %)
+                    (keyword? %)
+                    (string? %)
+                    (instance? Long %)
+                    (instance? Double %))
+               (vals table))))
+
+(defn- lookup-type [table]
+  (let [a (get table true)
+        b (get table false)]
+    (if (= (class a) (class b)) (rule-type a) :object)))
+
+(defn- rule-steps
+  "Expand a variadic double operation into a left fold. Each intermediate
+  gets its own slot. In particular, a later double cannot authorize
+  rounding an initial integer operation."
+  [env slot [[op & args] out]]
+  (let [operand (fn [x]
+                  (cond
+                    (symbol? x) (env x)
+                    (instance? Integer x) [:long :literal (long x)]
+                    :else (expression env x)))
+        [a b]   args
+        compute (fn [i expr] {:op :compute :slot i :expr expr})]
+    (when (and (shape/binding-var? out)
+               (not (contains? env out)))
+      (cond
+        (and (arithmetic op)
+             (<= 2 (count args) 8))
+        (loop [left (operand a)
+               more (next args)
+               i    slot
+               acc  []]
+          (if (seq more)
+            (recur [:double :slot i] (next more) (inc i)
+                   (conj acc (compute i [:double op left
+                                         (operand (first more))])))
+            acc))
+
+        (and (comparisons op)
+             (= 2 (count args)))
+        [(compute slot [:boolean op (operand a) (operand b)])]
+
+        (and (= 'get op)
+             (= 2 (count args))
+             (rule-table? a)
+             (= :boolean (first (env b))))
+        [(compute slot [(lookup-type a) :lookup (env b) a])]))))
+
+(defn rule-plan
+  "Lower a bounded aggregate suffix to logical slots. Row and parameter
+  pairs supply names and sample types only. Witnesses remain visible to
+  the planner but need no loads after the distinctness proof."
+  [rows parameters forms outputs ops invariant?]
+  (let [fields (mapv rule-column (range) (concat rows parameters))
+        input  {:op :rule-input
+                :columns (subvec fields 0 (count rows))
+                :parameters (subvec fields (count rows))
+                :invariant? invariant?}]
+    (loop [env   (into {} (map (fn [{:keys [slot type variable]}]
+                                 [variable [type :slot slot]])) fields)
+           steps []
+           todo  (seq forms)]
+      (if-let [[_ var :as form] (first todo)]
+        (when-let [more (rule-steps env (+ (count fields) (count steps)) form)]
+          (let [{:keys [slot expr]} (peek more)]
+            (recur (assoc env var [(first expr) :slot slot])
+                   (into steps more) (next todo))))
+        (let [slots (mapv #(get-in env [% 2]) outputs)]
+          (when (and (every? some? slots)
+                     (<= (count ops) (count slots)))
+            {:input input :operators steps
+             :sink
+             (if ops
+               {:op :group-aggregate
+                :outputs (mapv (fn [op slot]
+                                 (case op
+                                   nil [:key slot]
+                                   sum [:sum slot]
+                                   avg [:avg slot]
+                                   count [:count]
+                                   nil))
+                               ops slots)
+                :witnesses (subvec slots (count ops))}
+               {:op :project :format :contributions :outputs slots})}))))))
+
 (defn- literal? [type value]
   (case type
     :long   (instance? Long value)
@@ -518,11 +621,96 @@
                      nil)]
           (merge base kernel))))))
 
+(defn- rule-operand? [operand]
+  (and (vector? operand)
+       (= 3 (count operand))
+       (#{:literal :slot} (second operand))))
+
+(defn- check-rule-step
+  "Only comparisons can define boolean slots. A missing lookup arm
+  drops the contribution. Arithmetic uses the shared typed validator."
+  [[types live :as state] {:keys [op slot expr] :as step}]
+  (or (when (and (= op :compute)
+                 (= slot (count types))
+                 (vector? expr)
+                 (= 4 (count expr)))
+        (let [[kind action a b] expr]
+          (cond
+            (= action :lookup)
+            (when (and (rule-operand? a)
+                       (= [:boolean :slot (last a)] a)
+                       (= :boolean (types (last a)))
+                       (rule-table? b)
+                       (= kind (lookup-type b)))
+              [(assoc types slot kind) live])
+
+            (and (rule-operand? a)
+                 (rule-operand? b))
+            (cond
+              (and (= kind :boolean)
+                   (comparisons action))
+              (when-let [left (reads types a)]
+                (when-let [right (reads types b)]
+                  [(assoc types slot kind) (into (into live left) right)]))
+
+              (and (= kind :double)
+                   (arithmetic action))
+              (check-step state step)))))
+      (reduced nil)))
+
+(defn- rule-output? [types output]
+  (and (vector? output)
+       (or (= output [:count])
+           (and (= 2 (count output))
+                (#{:key :sum :avg} (first output))
+                (contains? types (second output))))))
+
+(defn- analyze-rule
+  [{:keys [input operators sink]}]
+  (let [{:keys [columns parameters]} input
+        fields (into columns parameters)
+        types  (into {} (map (juxt :slot :type)) fields)
+        {:keys [outputs witnesses]} sink
+        group? (= :group-aggregate (:op sink))]
+    (when (and (seq columns)
+               (boolean? (:invariant? input))
+               (every? shape/binding-var? (map :variable fields))
+               (= (count fields) (count (set (map :variable fields))))
+               (= (map :slot fields) (range (count fields)))
+               (every? #(#{:long :double :object} (:type %)) fields)
+               (every? #(or (nil? (:boxed %))
+                            (and (= :int (:boxed %))
+                                 (= :long (:type %)))) fields)
+               (vector? operators)
+               (vector? outputs)
+               (seq outputs)
+               (nil? (:weight sink)))
+      (let [[final live] (reduce check-rule-step [types #{}] operators)
+            guards (when final (filterv #(live (:slot %)) fields))]
+        (when (and final
+                   (seq guards)
+                   (if group?
+                     (and (every? #(rule-output? final %) outputs)
+                          (every? final witnesses))
+                     (and (= :project (:op sink))
+                          (= :contributions (:format sink))
+                          (every? final outputs))))
+          (let [slots  (if group? (mapv second outputs) outputs)
+                needed (into live slots)]
+            {:kernel :rule-loop :steps operators :guards guards
+             :loads (filterv #(needed (:slot %)) columns)
+             :outputs slots
+             :ops (when group?
+                    (mapv (comp {:sum 'sum :avg 'avg :count 'count} first)
+                          outputs))}))))))
+
 (defn analyze
   "Validate the input and sink together. A batch edge carries the scan
   slots unchanged and supports only synchronous selection consumers."
   [{:keys [input operators sink] :as plan}]
-  (if (= :batch-input (:op input))
+  (case (:op input)
+    :rule-input (analyze-rule plan)
+    :batch-input
     (let [source (:source input)]
       (when (and (= {:op :emit-batch :layout :selection} (:sink source))
                  (empty? operators)

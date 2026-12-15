@@ -52,6 +52,9 @@
   (^java.nio.ByteBuffer encodedKeyInput [])
   (^java.nio.ByteBuffer encodedValueInput []))
 
+(definterface ^:private IDuplicateDelete
+  (^void delWithHint [^datalevin.cpp.Txn txn ^long size]))
+
 (definterface ^:private IWriteCursor
   (^datalevin.cpp.Cursor writeCursor [^datalevin.cpp.Txn txn]))
 
@@ -362,6 +365,15 @@
       (catch Exception e
         (raise "Error putting r/w value buffer of "
                (.dbi-name this) ": " e {:value id :type :id}))))
+
+  IDuplicateDelete
+  (delWithHint
+    [this txn size]
+    ;; Only raw values have a known encoded size before serialization.
+    (if value-codec
+      (.del this txn false)
+      (try (.delWithHint db txn kp vp size)
+           (finally (trim-value-scratch! this)))))
 
   IWriteCursor
   (writeCursor [_ txn] (Cursor/create txn db kp vp))

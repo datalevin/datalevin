@@ -236,8 +236,9 @@
            ;; Rule bodies can plan better alone: rerun once per body.
            (some? unions)
            (fallback #(unioned % unions options explain-options))
-           ;; A projection without its entity can repeat rows: rerun with
-           ;; the provider's DISTINCT.
+           ;; A projection without its entity can repeat rows: ask for the
+           ;; provider's DISTINCT up front. Fact access, which keeps every
+           ;; repeat, runs only when the provider declines.
            (pre-aggregate/drops-entity? query)
-           (fallback #(whole (assoc % :delegate-distinct? true)))
+           (attempt #(whole (assoc % :delegate-distinct? true)))
            :else           (attempt whole)))))))

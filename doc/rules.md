@@ -176,6 +176,13 @@ select a value from a literal Boolean map. For example, K-means uses
 compiled branch selects center 0 on a tie. A missing or nil map value
 discards the row, while `false` is a valid result.
 
+Use `(:rule-pipelines (d/explain {:run? true} query db rules))` to see
+the [physical IR][rule-ir] for compiled aggregate loops.
+Each entry identifies the rules sharing a loop and whether it reads
+packed columns or tuples. The evaluator chooses the layout at runtime.
+
+[rule-ir]: query-optimization.md#recursive-aggregate-loops
+
 For graph queries such as PageRank, the JVM can also look up each source's
 rank and outdegree while iterating over the edges. It sends each quotient
 straight to the destination's sum. This requires one row at most per source
