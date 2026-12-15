@@ -100,12 +100,66 @@ def test_remote_prepared_apis(live_server):
     with connect(live_server.database_uri("prepared"), schema=schema()) as conn:
         assert conn.transact_ack([{":db/id": 1, ":key": 1, ":name": "remote", ":body": "body"}]) == ":transacted"
         pull = conn.prepare_pull("[:name]")
-        query = conn.prepare_query("[:find ?name . :in $ ?key :where [?e :key ?key] [?e :name ?name]]")
+        query = prepare_query(
+            conn,
+            "[:find ?name . :in $ ?key :where [?e :key ?key] [?e :name ?name]]",
+        )
+        assert isinstance(query, PreparedRead)
         assert pull([":key", 1]) == {":name": "remote"}
         assert query([1]) == "remote"
+        assert query([2]) is None
+        with pytest.raises(TypeError, match="list or tuple"):
+            query(1)
         conn.transact_ack([[":db/add", 1, ":name", "updated"]])
         assert query([1]) == "updated"
         assert pull(1) == {":name": "updated"}
+        with pytest.raises(Exception, match="explicit view"):
+            pull(conn, 1)
+        update = [[":db/add", 1, ":name", ":literal"]]
+        assert transact_ack(conn, update) == ":transacted"
+        entity, name = q.var("e"), q.var("name")
+        typed = q.query(find=q.scalar(entity), inputs=[q.DB, name],
+                        where=[q.datom(entity, "name", name)])
+        assert conn.prepare_query(typed)([":literal"]) == 1
+        assert prepare_pull(conn, [":name"], {":timeout": 1000})(1) == {
+            ":name": ":literal",
+        }
+        bulk = [{":db/id": key, ":key": key} for key in range(2, 1005)]
+        assert conn.transact_ack(bulk) == ":transacted"
+        assert conn.query("[:find (count ?e) . :where [?e :key]]") == 1004
+
+    with open_kv(live_server.database_uri("prepared-kv")) as kv:
+        kv.open_dbi("data")
+        kv.transact([[":put", "data", "key", ":literal"]])
+        assert kv.prepare_get_value("data")("key") == ":literal"
+        kv.open_dbi("typed")
+        kv.transact([
+            [":put", "typed", q.kw("key"), b"abc", ":keyword", ":bytes"],
+        ])
+        read = prepare_get_value(
+            kv, "typed", ":keyword", ":bytes", ignore_key=False,
+        )
+        assert execute_prepared(read, q.kw("key")) == [":key", b"abc"]
+        assert read(q.kw("missing")) is None
+        kv.transact(
+            [[":put", q.kw("key"), b"new"]], "typed", ":keyword", ":bytes",
+        )
+        assert read(q.kw("key")) == [":key", b"new"]
+        assert kv.get_value("typed", q.kw("key"), ":keyword", ":bytes") == [
+            ":key", b"new",
+        ]
+        assert kv.entries("typed") == 1
+        assert set(kv.list_dbis()) == {"data", "typed"}
+    with pytest.raises(Exception, match="closed"):
+        read(q.kw("key"))
+
+
+def test_remote_prepared_query_on_simulated_view(live_server):
+    uri = live_server.database_uri("prepared-simulation")
+    with connect(uri, schema=schema()) as conn:
+        conn.transact_ack([
+            {":db/id": 1, ":key": 1, ":name": "updated", ":body": "body"},
+        ])
         conn.index_attr(":body")
         assert conn.query("[:find ?e . :where [?e :body \"body\"]]") == 1
         simulated = conn.tx_data_to_simulated_report(
@@ -113,9 +167,3 @@ def test_remote_prepared_apis(live_server):
         simulated_query = "[:find ?name . :where [1 :name ?name]]"
         assert simulated.prepare_query(simulated_query)([]) == "simulated"
         assert conn.query(simulated_query) == "updated"
-        with pytest.raises(Exception, match="explicit view"):
-            pull(conn, 1)
-    with open_kv(live_server.database_uri("prepared-kv")) as kv:
-        kv.open_dbi("data")
-        kv.transact([[":put", "data", "key", "value"]])
-        assert kv.prepare_get_value("data")("key") == "value"

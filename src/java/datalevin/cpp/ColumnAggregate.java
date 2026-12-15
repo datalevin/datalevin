@@ -1,0 +1,114 @@
+/*
+ * Copyright (c) Huahai Yang. All rights reserved.
+ * The use and distribution terms for this software are covered by the
+ * Eclipse Public License 2.0 (https://opensource.org/license/epl-2-0)
+ * which can be found in the file LICENSE at the root of this distribution.
+ * By using this software in any fashion, you are agreeing to be bound by
+ * the terms of this license.
+ * You must not remove this notice.
+ */
+package datalevin.cpp;
+
+import clojure.lang.IFn;
+import datalevin.cpp.ColumnInput.Batch;
+import datalevin.cpp.ColumnInput.Block;
+import datalevin.utl.GroupedAggregate;
+import datalevin.utl.GroupedAggregate.Group;
+
+/** Partition-local output for a generated loop over selected columns. */
+public final class ColumnAggregate {
+    public interface Loop {
+        void reduce(Batch batch, ColumnAggregate output);
+    }
+
+    private final GroupedAggregate output;
+    private final ColumnLookupJoin lookup;
+    private final Group[] groups;
+    private final Object[] keys;
+    private final int first, second, stride, a, b;
+
+    private ColumnAggregate(GroupedAggregate output, int[] keyColumns,
+                            int[] keySlots, int size, int stride,
+                            ColumnLookupJoin lookup) {
+        this.output = output;
+        this.lookup = lookup;
+        this.stride = stride;
+        groups = new Group[size];
+        a = keyColumns.length > 0 ? keyColumns[0] : -1;
+        b = keyColumns.length > 1 ? keyColumns[1] : -1;
+        first = a < 0 || keySlots == null ? -1 : keySlots[0];
+        second = b < 0 ? -1 : keySlots[1];
+        keys = new Object[Math.max(a, b) + 1];
+    }
+
+    public Long probe(long key) { return lookup.lookup(key); }
+
+    /** A numeric key may come from either input. */
+    public Group beginKey(Long payload) {
+        keys[a] = payload;
+        return output.beginRow(keys);
+    }
+
+    /** Decode group keys only on first use. Codes are local to this input. */
+    public Group begin(Block block, int row) {
+        int id = first < 0 ? 0 : block.code(first, row);
+        if (second >= 0) id = id * stride + block.code(second, row);
+        Group group = groups[id];
+        if (group != null) {
+            group.countRow();
+            return group;
+        }
+        if (first >= 0) keys[a] = block.value(first, row);
+        if (second >= 0) keys[b] = block.value(second, row);
+        return groups[id] = output.beginRow(keys);
+    }
+
+    /** Check the dictionary workspace before generating the loop. */
+    public static boolean supported(ColumnInput part, int[] keySlots) {
+        if (keySlots.length > 2) return false;
+        int width = keySlots.length > 0 ? part.kind(keySlots[0]) : 1;
+        int stride = keySlots.length > 1 ? part.kind(keySlots[1]) : 1;
+        return width > 0 && stride > 0 && (long) width * stride <= 65536;
+    }
+
+    public static void scan(Loop loop, ColumnInput part, int[] slots,
+            ColumnFilter[] tests, int[] keyColumns, int[] keySlots,
+            GroupedAggregate output, IFn check) {
+        partition(part, keyColumns, keySlots, output, null)
+            .run(loop, part, slots, tests, check);
+    }
+
+    static ColumnAggregate partition(ColumnInput part, int[] keyColumns,
+            int[] keySlots, GroupedAggregate output, ColumnLookupJoin lookup) {
+        // Only dictionary keys require physical slots in the scan block.
+        if (keySlots == null && keyColumns.length == 1)
+            return new ColumnAggregate(output, keyColumns, null, 0, 1, lookup);
+        if (keyColumns.length != keySlots.length || !supported(part, keySlots))
+            throw new IllegalArgumentException("Invalid column reduction");
+        int width = keySlots.length > 0 ? part.kind(keySlots[0]) : 1;
+        int stride = keySlots.length > 1 ? part.kind(keySlots[1]) : 1;
+        return new ColumnAggregate(output, keyColumns, keySlots,
+                                   width * stride, stride, lookup);
+    }
+
+    /** Reuse the same build and aggregate across all fact partitions. */
+    public static void join(Loop loop, ColumnInput[] parts, int[] slots,
+            ColumnFilter[] tests, ColumnLookupJoin lookup, int[] keys,
+            int[] keySlots,
+            GroupedAggregate output, IFn check) {
+        for (ColumnInput part : parts)
+            partition(part, keys, keySlots, output, lookup)
+                .run(loop, part, slots, tests, check);
+    }
+
+    private void run(Loop loop, ColumnInput part, int[] slots,
+                     ColumnFilter[] tests, IFn check) {
+        var filter = new ColumnFilter.Selection(part, slots, tests);
+        for (int i = 0; i < part.blockCount(); i++) {
+            check.invoke();
+            Batch batch = filter.batch(part.block(i));
+            if (batch != null) loop.reduce(batch, this);
+        }
+        check.invoke();
+    }
+}

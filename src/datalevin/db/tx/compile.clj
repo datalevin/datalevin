@@ -1572,6 +1572,24 @@
         (.add entries entry)
         info))))
 
+(defn direct-mixed?
+  "Independent scalar updates and inserts can emit into the same report.
+  The update proof excludes references, tuples, tuple sources and unique
+  attributes. Other plans must finish resolving additions before reads."
+  [^MixedOperands operands]
+  (let [^HashMap infos (.-infos operands)]
+    (and (pos? (.-required-eid operands))
+         (not (ordinary-unique-attrs-present? infos))
+         (let [it (.iterator (.values infos))]
+           (loop []
+             (if (.hasNext it)
+               (let [info (.next it)]
+                 (and (instance? AttrInfo info)
+                      (.-typed? ^AttrInfo info)
+                      (.-update? ^AttrInfo info)
+                      (recur)))
+               true))))))
+
 (defn finish-mixed-plan
   "Finish one owned mixed stream after all eligibility checks. The same
   correction and read/storage decisions serve raw and reusable programs."
@@ -2564,6 +2582,15 @@
                                  (:db/cardinality (.-props info))))))
          fields)))
 
+(defn scalar-map-layout
+  "Compile the permutation from EAV scan order to report field order."
+  [schema attributes]
+  (when-let [^ScalarEntityRead layout
+             (prepare-scalar-entity-read schema attributes)]
+    (let [names (.-names layout)
+          slots (zipmap attributes (range))]
+      (ScalarEntityRead. names (.-aids layout) (int-array (map slots names))))))
+
 (defn- inline-column?
   [[_ _ ^AttrInfo info]]
   (let [props (.-props info)]
@@ -2593,7 +2620,12 @@
   Every execution still checks its actual unique AVs and current writer state."
   [ctx fields]
   (when (and (not (:auto-entity-time? (:opts ctx)))
-             (canonical-binding-fields? fields))
+             (canonical-binding-fields? fields)
+             ;; The upsert reader may hold a cursor across scalar comparisons.
+             (every? (fn [[_ _ ^AttrInfo info]]
+                       (contains? plan/ordinary-scalar-types
+                                  (.-value-type info)))
+                     fields))
     (let [unique-fields
           (filter (fn [[_ _ ^AttrInfo info]] (:db/unique (.-props info)))
                   fields)
@@ -2606,9 +2638,14 @@
        :inline?       (and identity-attr
                            (every? inline-column? fields))
        :identity-attr identity-attr
+       :upsert-columns
+       (when identity-attr
+         (int-array (keep-indexed (fn [i [a]]
+                                    (when (not= a identity-attr) i))
+                                  fields)))
        :entity-read
        (when identity-attr
-         (prepare-scalar-entity-read
+         (scalar-map-layout
            (:schema ctx)
            (into [] (comp (map first) (remove #{identity-attr})) fields)))})))
 
@@ -2637,8 +2674,8 @@
         attrs))))
 
 (defn bind-flat-blind-rows
-  "Bind single-operation blind rows, checking each tempid and correcting only
-  proven inert scalars as they are appended to the final entity operands."
+  "Bind fixed-shape inserts into one value list per batch. Keep explicit
+  tempids in row order after checking each normalized key for duplicates."
   [template rows layout match-row?]
   (let [ctx       (:ctx template)
         op        (first (:operations template))
@@ -2649,13 +2686,16 @@
         n         (count rows)
         ;; Reserve two slots for storage metadata after the encoded rows.
         cells     (* n (alength ^objects fields))
-        flat      (when (and (:inline? layout)
-                             (not explicit?)
-                             (>= n 8)
+        flat      (when (and (>= n 8)
                              (<= cells (- Integer/MAX_VALUE 2)))
                     (FastList. (int cells)))
+        ids       (when (and flat
+                             explicit?)
+                    (FastList. n))
         entities  (when-not flat (FastList. n))
-        avs       (if flat (FastList. n) (FastList.))
+        avs       (if (and flat
+                           (:identity-attrs layout))
+                    (FastList. n) (FastList.))
         fuse?     (volatile! (:fuse? template))]
     (when (reduce
             (fn [_ row]
@@ -2667,12 +2707,18 @@
                               (bound-blind-attrs ctx row fields avs
                                                  fuse? flat))]
                   (if attrs
-                    (or flat (.add ^FastList entities (BlindEntity. e attrs)))
+                    (if flat
+                      (do (when ids (.add ^FastList ids e)) true)
+                      (.add ^FastList entities (BlindEntity. e attrs)))
                     (reduced false)))
                 (reduced false)))
             true rows)
       (finish-blind-plan
-        ctx (:infos template) (if flat (BlindRows. fields flat n) entities)
+        ctx (:infos template)
+        (if flat
+          (BlindRows. fields flat n ids (boolean (:inline? layout))
+                      (:upsert-columns layout))
+          entities)
         (when-not (.isEmpty avs) avs) false @fuse? layout))))
 
 (defn bind-prepared-blind-rows

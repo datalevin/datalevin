@@ -844,6 +844,15 @@
         #(scan/write-range! raw dbi-name k-range k-type v-type ignore-key?
                             c/+wire-datom-batch-size+ %)))))
 
+(defn read-custom-range-page
+  "Resume a custom DBI range using a position from its previous page."
+  [db dbi-name n k-range k-type v-type position]
+  (let [raw (raw-lmdb db)]
+    (when-not (custom-kv/custom-dbi? raw dbi-name)
+      (raise "Custom range pagination requires a custom DBI"
+             {:error :range/not-custom :dbi dbi-name}))
+    (custom-kv/range-page db raw dbi-name n k-range k-type v-type position)))
+
 (deftype ^:no-doc ValueReaderState [raw dbis dbi custom?])
 
 (defn value-reader

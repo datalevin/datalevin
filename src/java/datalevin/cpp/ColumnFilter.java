@@ -58,6 +58,9 @@ public record ColumnFilter(int position, String op, Object bound) {
 
         Selection(ColumnInput input, int[] sources, ColumnFilter[] tests) {
             this.tests = tests;
+            // An unfiltered batch borrows the identity selection.
+            if (tests.length == 0)
+                for (int i = 0; i < rows.length; i++) rows[i] = i;
             slots = new int[tests.length];
             masks = new boolean[tests.length][];
             for (int j = 0; j < tests.length; j++) {
@@ -74,6 +77,12 @@ public record ColumnFilter(int position, String op, Object bound) {
                     mask[k] = test.accepts(cmp);
                 }
             }
+        }
+
+        /** Borrow matching offsets until the next block, skipping misses. */
+        Batch batch(Block block) {
+            int size = select(block);
+            return size == 0 ? null : new Batch(block, rows, size);
         }
 
         int select(Block block) {

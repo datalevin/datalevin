@@ -8,24 +8,30 @@
 ;; You must not remove this notice, or any other, from this software.
 ;;
 (ns ^:no-doc datalevin.query.execute.column-join
-  "Join a projected fact scan to a unique scalar lookup path."
+  "Join a projected fact scan to a unique path or a numeric relation."
   (:require
    [datalevin.constants :as c]
    [datalevin.db :as db]
    [datalevin.interface :as i]
    [datalevin.parser :as dp]
    [datalevin.query.execute.column-scan :as scan]
+   [datalevin.query.optimizer.parallel :as workers]
    [datalevin.query.parallel :as parallel]
    [datalevin.query.resolve :as resolve]
-   [datalevin.storage.columns :as columns])
+   [datalevin.storage.columns :as columns]
+   [datalevin.storage.scan :as storage])
   (:import
-   [datalevin.cpp ColumnFilter ColumnLookupJoin]
+   [datalevin.cpp ColumnBuild ColumnExpansion ColumnFilter ColumnInput
+    ColumnLookupJoin]
    [datalevin.parser Pattern Variable]
    [datalevin.storage Store]
    [java.util List]))
 
 (def ^:dynamic *enabled?* true)
 (def ^:dynamic *min-rows* 65536)
+(def ^:dynamic *build-sources*
+  "Restrict direct inputs for differential tests. Tuples remain available."
+  #{:columns :ave})
 (def ^:private max-build 1048576)
 
 (defn- path
@@ -80,11 +86,64 @@
                 kinds {:db.type/long :long :db.type/double :double
                        :db.type/string :string}]
             {:attrs attrs :entity root :join join
+             :pattern-vars (set vars)
              :vars (conj (into [root] names) (:payload join))
              :types (zipmap names
                             (map #(kinds (:db/valueType (schema %))) attrs))
              :clauses (remove #(instance? Pattern %) qwhere)
              :output (mapv :symbol (dp/find-elements qfind))}))))))
+
+(defn- expansion
+  [schema clauses shared facts build]
+  (let [kind    (fn [field]
+                  (case (:db/valueType (schema (:attr field)))
+                    (:db.type/long :db.type/ref) :long
+                    :db.type/double :double
+                    :db.type/string :string
+                    nil))
+        key?    #(= shared (:variable %))
+        key     (first (filter key? build))
+        payload (sort-by :aid (remove key? build))
+        entity  (:entity (first facts))
+        other   (:entity key)
+        outputs (into [[other :long]]
+                      (map (juxt :variable kind)) payload)
+        vars    (into (into [entity] (map :variable facts)) (map first outputs))
+        path    (into [(:attr key)] (map :attr payload))]
+    (when (and (= :long (kind key) (kind (first (filter key? facts))))
+               (every? #(#{:long :double} (second %)) outputs)
+               (apply distinct? vars)
+               (or (resolve/server-safe-resolver?)
+                   (not-any? #(some? (resolve/resolve-sym %)) vars)))
+      {:entity entity :vars vars :pattern-vars (set vars)
+       :attrs (mapv :attr facts) :clauses clauses
+       :types (into (into {} (map (juxt :variable kind)) facts) outputs)
+       :join {:multi? true :key shared :path path :outputs outputs
+              :limit (min max-build (quot 4194304 (count outputs)))}})))
+
+(defn expansions
+  "Two scalar relations sharing exactly one value. Retaining both entity
+  IDs proves every matching pair survives Datalog tuple deduplication."
+  [{:keys [qwhere qfind qwith]} schema]
+  (let [fields (mapv #(scan/scan-field schema %)
+                     (filter #(instance? Pattern %) qwhere))
+        nodes  (group-by :entity fields)
+        keep?  (set (concat (dp/find-vars qfind) (map :symbol qwith)))]
+    (when (and (<= 2 (count fields) 32)
+               (= 2 (count nodes))
+               (every? some? fields)
+               (every? keep? (keys nodes))
+               (not-any? nodes (map :variable fields))
+               (every? #(and (apply distinct? (map :attr %))
+                             (apply distinct? (map :variable %)))
+                       (vals nodes)))
+      (let [[a b]   (vals nodes)
+            common  (filter (set (map :variable a)) (map :variable b))
+            clauses (remove #(instance? Pattern %) qwhere)]
+        (when (= 1 (count common))
+          (keep (fn [[facts build]]
+                  (expansion schema clauses (first common) facts build))
+                [[a b] [b a]]))))))
 
 (defn worthwhile?
   "Keep small or selective scans and large build relations on index plans."
@@ -93,27 +152,117 @@
        (<= 1 (i/a-size (:store database) (first path))
            (min limit (quot rows (max 2 (count path)))))))
 
-(defn build
+(defn- build-rows [database path rows many?]
+  (cond
+    (= 1 (count path)) rows
+    many?
+    (db/-eav-scan-v-list database rows 0
+                         (mapv #(vector % {:skip? false}) (rest path)))
+    :else
+    (reduce (fn [rows [idx attr]]
+              (parallel/check!)
+              (db/-eav-scan-v-list database rows idx [[attr {:skip? false}]]))
+            rows (rest (map-indexed vector path)))))
+
+(defn- tuple-build
   "Read the smaller input without holding onto cached row containers.
   Recheck the native snapshot after the last lookup before probing."
-  [database version {:keys [path limit]}]
+  [database version {:keys [path limit op columns]}]
   (parallel/check!)
   (let [store ^Store (:store database)
         lmdb  (.-lmdb store)
         full  [[[:closed c/v0] [:closed c/vmax]]]
         out   ^List (i/ave-tuples-list store (first path) full nil true)]
     (when (<= (.size out) limit)
-      (let [rows (reduce (fn [rows [idx attr]]
-                           (parallel/check!)
-                           (db/-eav-scan-v-list database rows idx
-                                               [[attr {:skip? false}]]))
-                         out (rest (map-indexed vector path)))
-            rtx  (i/get-rtx lmdb)]
+      (let [many? (#{:multi-hash-build :frequency-hash-build} op)
+            rows  (build-rows database path out many?)
+            rtx   (i/get-rtx lmdb)]
         (try
           (when (= version (parallel/snapshot-id rtx))
-            (ColumnLookupJoin/build rows 0 (count path) limit
-                                    parallel/check!))
+            (case op
+              :frequency-hash-build
+              (ColumnLookupJoin/frequencies rows limit parallel/check!)
+              :multi-hash-build
+              (let [kinds {:long ColumnInput/LONG :double ColumnInput/DOUBLE}
+                    types (int-array (map (comp kinds :type) columns))]
+                (ColumnExpansion/build rows types limit parallel/check!))
+              (ColumnLookupJoin/build rows 0 (count path) limit
+                                      parallel/check!)))
           (finally (i/return-rtx lmdb rtx)))))))
+
+(defn- with-numeric-input
+  "Keep borrowed blocks leased through the last probe. Index builds use
+  only invocation-local storage and verify the snapshot after reading."
+  [^Store store version schema attrs entity? limit consume]
+  (let [lmdb   (.-lmdb store)
+        pool   (.-column-pool store)
+        types  (columns/layout schema attrs nil true)
+        n      (i/a-size store (first attrs))]
+    (when (and types
+               (<= n limit))
+      (or
+        (when (*build-sources* :columns)
+          (columns/with-input
+            pool store lmdb attrs entity?
+            (fn [parts slots _ snapshot]
+              (when (= snapshot version)
+                (let [src (if entity?
+                            slots
+                            (int-array (cons ColumnInput/ENTITY slots)))]
+                  (when-let [input (ColumnBuild/borrow
+                                     parts src types limit parallel/check!)]
+                    (consume input :columns)))))))
+        ;; Prefer indexed entity lookups over scanning a much wider payload.
+        (when (*build-sources* :ave)
+          (let [sizes (into [n] (map #(i/a-size store %)) (rest attrs))
+                jobs  (workers/participants n workers/*scan-rows-per-worker*)]
+            (when (every? #(<= % (* 2 n)) (rest sizes))
+              (when-let [input (storage/numeric-build
+                                 lmdb version (mapv schema attrs)
+                                 types sizes jobs)]
+                (let [rtx (i/get-rtx lmdb)]
+                  (try
+                    (when (= version (parallel/snapshot-id rtx))
+                      (consume input :ave))
+                    (finally (i/return-rtx lmdb rtx))))))))))))
+
+(defn- direct-build
+  [^Store store version schema {:keys [path limit op entity?]} consume]
+  (if (#{:multi-hash-build :frequency-hash-build} op)
+    (let [expand? (= op :multi-hash-build)]
+      (with-numeric-input
+        store version schema path entity? limit
+        (fn [^ColumnBuild input mode]
+          (consume (if expand?
+                     (.expand input parallel/check!)
+                     (.lookup input nil true parallel/check!))
+                   mode))))
+    ;; Only invert a reference chain if its suffix is also a small build.
+    (let [n (i/a-size store (first path))]
+      (when (<= (reduce + 0 (map #(i/a-size store %) (rest path))) n)
+        (loop [attrs  (rseq path)
+               suffix nil
+               source nil]
+          (if-let [attr (first attrs)]
+            (when-let [[index mode]
+                       (with-numeric-input
+                         store version schema [attr] true limit
+                         (fn [^ColumnBuild input mode]
+                           (when-let [table (.lookup input suffix false
+                                                     parallel/check!)]
+                             [table mode])))]
+              (recur (next attrs) index
+                     (if (or (nil? source) (= source mode)) mode :mixed)))
+            (consume suffix source)))))))
+
+(defn with-hash
+  "Consume the hash within the lease, including any borrowed payloads.
+  A declined consumer must not retry a different build after probing."
+  [database version schema join consume]
+  (let [run (fn [lookup mode] [(consume lookup mode)])]
+    (first (or (direct-build (:store database) version schema join run)
+               (when-let [lookup (tuple-build database version join)]
+                 (run lookup :tuples))))))
 
 (defn count-plan
   [database schema parsed elements limit]
@@ -149,18 +298,24 @@
                             :attributes attrs :build-path (:path join)
                             :estimated-input rows})))))))))))
 
-(defn count-rows
-  [{:keys [database attrs schema join filters key]}]
+(defn with-build
+  "Borrow complete fact columns and a hash build from the same snapshot."
+  [{:keys [database attrs schema join]} consume]
   (let [store ^Store (:store database)]
     (columns/with-input
       (.-column-pool store) store (.-lmdb store) attrs false
       (fn [parts ^ints slots rows version]
         (when (and (worthwhile? database join rows)
                    (= schema (:schema (i/schema-snapshot store))))
-          (when-let [^ColumnLookupJoin lookup
-                     (build database version join)]
-            (let [result (.count lookup parts slots (aget slots (int key))
-                                 filters parallel/check!)]
-              {:rows (mapv vec result) :group-count (count result)
-               :input-tuples (.matches lookup)
-               :columnar {:mode :reuse :rows rows}})))))))
+          (with-hash database version schema join
+            (fn [lookup mode] (consume lookup parts slots rows mode))))))))
+
+(defn count-rows
+  [{:keys [filters key] :as plan}]
+  (with-build plan
+    (fn [^ColumnLookupJoin lookup parts ^ints slots rows mode]
+      (let [result (.count lookup parts slots (aget slots (int key))
+                           filters parallel/check!)]
+        {:rows (mapv vec result) :group-count (count result)
+         :input-tuples (.matches lookup)
+         :columnar {:mode :reuse :rows rows :build-source mode}}))))

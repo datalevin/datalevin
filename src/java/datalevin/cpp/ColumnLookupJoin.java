@@ -19,31 +19,56 @@ import org.eclipse.collections.impl.map.mutable.primitive.LongObjectHashMap;
 
 /** Probe a unique long-key build relation with a borrowed fact projection. */
 public final class ColumnLookupJoin {
-    private final LongObjectHashMap<Object[]> index;
-    private final int value;
+    private final LongObjectHashMap<Long> index;
     private long matches;
 
-    private ColumnLookupJoin(int n, int value) {
+    ColumnLookupJoin(int n) {
         index = new LongObjectHashMap<>(n);
-        this.value = value;
+    }
+
+    boolean insert(long key, Long value) {
+        return index.put(key, value) == null;
+    }
+
+    void increment(long key) {
+        Long count = index.get(key);
+        index.put(key, count == null ? 1L : count + 1L);
     }
 
     /** A duplicate key invalidates the one-output-per-fact proof. */
     public static ColumnLookupJoin build(List<Object[]> rows, int key,
                                          int value, int limit, IFn check) {
         if (rows.size() > limit) return null;
-        var join = new ColumnLookupJoin(rows.size(), value);
+        var join = new ColumnLookupJoin(rows.size());
         for (int i = 0; i < rows.size(); i++) {
             if (i % ColumnInput.ROWS == 0) check.invoke();
             Object[] row = rows.get(i);
             if (!(row[key] instanceof Long id) ||
-                !(row[value] instanceof Long) ||
-                join.index.put(id.longValue(), row) != null) return null;
+                !(row[value] instanceof Long v) || !join.insert(id, v))
+                return null;
+        }
+        return join;
+    }
+
+    /** Preaggregate a build whose only live output is the match count. */
+    public static ColumnLookupJoin frequencies(List<Object[]> rows,
+                                               int limit, IFn check) {
+        if (rows.size() > limit) return null;
+        var join = new ColumnLookupJoin(rows.size());
+        for (int i = 0; i < rows.size(); i++) {
+            if (i % ColumnInput.ROWS == 0) check.invoke();
+            if (!(rows.get(i)[1] instanceof Long key)) return null;
+            join.increment(key);
         }
         return join;
     }
 
     public long matches() { return matches; }
+
+    /** Borrow the build payload. Null is a miss, all long values are valid. */
+    public Long lookup(long key) {
+        return index.get(key);
+    }
 
     /** Keep one accumulator across every block and partition. */
     public List<Object[]> count(ColumnInput[] parts, int[] slots, int key,
@@ -83,9 +108,8 @@ public final class ColumnLookupJoin {
                 int hits = 0;
                 for (int j = 0; j < n; j++) {
                     int i = select == null ? j : select.rows[j];
-                    Object[] row = index.get(block.longValue(key, i));
-                    if (row == null) continue;
-                    long v = (long) row[value];
+                    Long v = lookup(block.longValue(key, i));
+                    if (v == null) continue;
                     if (totals != null) totals.addToValue(v, 1);
                     else {
                         if (payload == null) payload = new long[block.size];

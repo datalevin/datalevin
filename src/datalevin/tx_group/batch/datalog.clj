@@ -261,7 +261,8 @@
                                   (s/take-group-storage-rows! group native))))
              :storage-tail! (fn [native]
                               (when-let [group @(:group @context)]
-                                (s/freeze-group-storage-datoms! group native)))
+                                (s/freeze-group-storage-datoms!
+                                  group native true)))
              :before-batch! (fn [b]
                               (dotimes [idx (batch/batch-count b)]
                                 (check-isolation! b (batch/batch-at b idx))))

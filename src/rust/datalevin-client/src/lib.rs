@@ -122,10 +122,11 @@ impl Client {
         &self.pool
     }
 
-    /// The HA member writes go to first, when it is not this client's
-    /// own server: the one that last admitted a write.
-    pub fn preferred_write_endpoint(&self) -> Option<String> {
-        self.router.write_endpoint()
+    /// The HA member writes to a database go to first, when it is not
+    /// this client's own server: the one that last admitted a write to
+    /// that database.
+    pub fn preferred_write_endpoint(&self, db_name: &str) -> Option<String> {
+        self.router.write_endpoint(db_name)
     }
 
     /// The HA members this client knows of for a database.

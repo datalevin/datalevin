@@ -1480,27 +1480,32 @@
          (blind-keys-distinct? prepared))))
 
 (defn- stamp-blind-inserts
-  [db prepared tx-meta]
-  (let [report (txexec/execute-blind-inserts
-                 (->TxReport db db [] {} tx-meta)
-                 (txplan/blind-entities (:entries prepared))
-                 (:auto-entity-time? prepared))]
-    (observe-tx-compiler! :execute-blind prepared)
-    report))
+  ([db prepared tx-meta] (stamp-blind-inserts db prepared tx-meta false))
+  ([db prepared tx-meta fused?]
+   (let [entries (:entries prepared)
+         initial (->TxReport db db [] {} tx-meta)
+         report  (if (instance? BlindRows entries)
+                   (txexec/execute-flat-inserts
+                     initial entries (when fused? (:schema (:ctx prepared))))
+                   (txexec/execute-blind-inserts
+                     initial entries (:auto-entity-time? prepared)))]
+     (observe-tx-compiler! :execute-blind prepared)
+     report)))
 
 (defn- stamp-blind-upserts
   [^DB db prepared tx-meta first-owner]
-  (let [^FastList entities (txplan/blind-entities (:entries prepared))
-        bound?             (::bound-operands? prepared)
-        identity-avs       (when (:independent-identity-upserts? prepared)
-                             (:unique-avs prepared))]
+  (let [entries      (:entries prepared)
+        bound?       (::bound-operands? prepared)
+        identity-avs (when (:independent-identity-upserts? prepared)
+                       (:unique-avs prepared))]
     (when (and (not (:auto-entity-time? prepared))
                (not (:has-many? prepared))
                (:has-unique? prepared)
-               (= (.size entities) (.size ^List (:unique-avs prepared)))
+               (= (count entries) (.size ^List (:unique-avs prepared)))
                (or bound? identity-avs))
       (when-let [report (txexec/execute-blind-upserts
-                          (->TxReport db db [] {} tx-meta) entities
+                          (->TxReport db db [] {} tx-meta)
+                          entries
                           identity-avs (:schema (:ctx prepared))
                           (:identity-upsert-reads prepared)
                           (::txcompile/unique-av-proof prepared)
@@ -1665,14 +1670,7 @@
   (when (and (blind-local-tx-valid? db prepared)
              (or fused?
                  (nil? (txexec/first-blind-owner db (:unique-avs prepared)))))
-    (or (when (and fused?
-                   (instance? BlindRows (:entries prepared)))
-          (when-let [report (txexec/execute-inline-inserts
-                              (->TxReport db db [] {} tx-meta)
-                              (:entries prepared) (:schema (:ctx prepared)))]
-            (observe-tx-compiler! :execute-blind prepared)
-            report))
-        (stamp-blind-inserts db prepared tx-meta))))
+    (stamp-blind-inserts db prepared tx-meta fused?)))
 
 (defn ^:no-doc stamp-prepared-request
   "Execute shared scalar/blind/patch operands against the current writer

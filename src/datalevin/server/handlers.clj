@@ -2427,7 +2427,8 @@
    :list-range           i/list-range
    :list-range-count     i/list-range-count
    :list-range-first     i/list-range-first
-   :list-range-first-n   i/list-range-first-n})
+   :list-range-first-n   i/list-range-first-n
+   :custom-range-page    kv/read-custom-range-page})
 
 (def ^:private copying-kv-ops
   "Ops whose direct wire handler streams large results via copy."

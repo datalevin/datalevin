@@ -22,7 +22,7 @@
    [datalevin.dtlvnative DTLV]
    [datalevin.cpp BufVal Cursor Dbi Txn Util]
    [datalevin.binding.cpp.buffer DBI IEncodedInput IMultipleBuffer IWriteCursor]
-   [datalevin.kv.encoding CommitMetadata WriteBatch StorageRows]
+   [datalevin.kv.encoding CommitMetadata FrozenEAV WriteBatch StorageRows]
    [datalevin.lmdb DatomKVTxData KVTxData]
    [datalevin.utl BitOps ByteKeySort RowRegions]
    [java.nio ByteBuffer]
@@ -84,7 +84,7 @@
 
 (declare transact-datom-list*)
 
-(defn- eav-row?
+(defn- eav-kv-row?
   [tx]
   (and (instance? KVTxData tx)
        (let [^KVTxData tx tx]
@@ -100,6 +100,10 @@
                                  (bytes? (nth vs 0))))
                 false)))))
 
+(defn- eav-row?
+  [tx]
+  (or (instance? FrozenEAV tx) (eav-kv-row? tx)))
+
 (defn- eav-row-run?
   [^List rows ^long start]
   (and (eav-row? (.get rows start))
@@ -109,14 +113,33 @@
 
 (defn- eav-op-run?
   [^objects ops ^long start]
-  (and (eav-row? (aget ops (inc start)))
-       (eav-row? (aget ops (+ start 3)))
-       (eav-row? (aget ops (+ start 5)))
-       (eav-row? (aget ops (+ start 7)))
+  (and (eav-kv-row? (aget ops (inc start)))
+       (eav-kv-row? (aget ops (+ start 3)))
+       (eav-kv-row? (aget ops (+ start 5)))
+       (eav-kv-row? (aget ops (+ start 7)))
        ;; Prepared operations retain their resolved DBI, not just its name.
        (identical? (aget ops start) (aget ops (+ start 2)))
        (identical? (aget ops start) (aget ops (+ start 4)))
        (identical? (aget ops start) (aget ops (+ start 6)))))
+
+(defn- put-eav-row!
+  "Apply one validated EAV-only row, sharing a cursor for longer runs."
+  [^DBI eav txn ^Cursor cur tx]
+  (let [compact? (instance? FrozenEAV tx)
+        added?   (if compact?
+                   (.-added? ^FrozenEAV tx)
+                   (= :put (.-op ^KVTxData tx)))]
+    (if compact?
+      (do (.putKeyId eav (.-e ^FrozenEAV tx))
+          (.put-val eav (.-avg ^FrozenEAV tx) :raw))
+      (let [^KVTxData tx tx]
+        (.putKeyId eav (long (.-k tx)))
+        (.put-val eav (if added? (.-v tx) (nth (.-v tx) 0)) :raw)))
+    (if added?
+      (if cur (.put cur (int 0)) (.put eav txn))
+      (do (.del eav txn false)
+          ;; A missing duplicate can overwrite the native key pointer.
+          (.reset ^BufVal (.-kp eav))))))
 
 (defn- put-eav-rows!
   "Apply a contiguous run of validated EAV-only rows with one write cursor.
@@ -127,15 +150,8 @@
      (loop [i (long start)]
        (if (and (< i (.size rows))
                 (eav-row? (.get rows i)))
-         (let [^KVTxData tx (.get rows i)
-               added?       (= :put (.-op tx))]
-           (.putKeyId eav (long (.-k tx)))
-           (.put-val eav (if added? (.-v tx) (nth (.-v tx) 0)) :raw)
-           (if added?
-             (.put cur (int 0))
-             (do (.del eav txn false)
-                 ;; A missing duplicate can overwrite the native key pointer.
-                 (.reset ^BufVal (.-kp eav))))
+         (do
+           (put-eav-row! eav txn cur (.get rows i))
            (recur (unchecked-inc i)))
          i))))
   ([^objects ops start ^DBI eav txn n]
@@ -144,17 +160,30 @@
        (loop [i (long start)]
          (if (and (< i n)
                   (identical? eav (aget ops i))
-                  (eav-row? (aget ops (inc i))))
-           (let [^KVTxData tx (aget ops (inc i))
-                 added?       (= :put (.-op tx))]
-             (.putKeyId eav (long (.-k tx)))
-             (.put-val eav (if added? (.-v tx) (nth (.-v tx) 0)) :raw)
-             (if added?
-               (.put cur (int 0))
-               (do (.del eav txn false)
-                   (.reset ^BufVal (.-kp eav))))
+                  (eav-kv-row? (aget ops (inc i))))
+           (do
+             (put-eav-row! eav txn cur (aget ops (inc i)))
              (recur (+ i 2)))
            i))))))
+
+(defn- apply-kv-run!
+  "Consume a KV row or a contiguous run of owned EAV-only writes. These
+  rows are barriers between indexed datom runs, including in scalar order."
+  [^List rows i ^HashMap dbis txn validate? row]
+  (let [i        (long i)
+        tx       (if validate? (l/->kv-tx-data row) row)
+        compact? (instance? FrozenEAV tx)
+        name     (if compact? c/eav (.-dbi-name ^KVTxData tx))
+        ^DBI dbi (or (.get dbis name) (raise name " is not open" {}))]
+    (when validate?
+      (vld/validate-kv-tx-data tx (.-validate-data? dbi)))
+    (if (and (not validate?)
+             (<= (+ i 4) (.size rows))
+             (eav-row-run? rows i))
+      (put-eav-rows! rows i dbi txn)
+      (do
+        (if compact? (put-eav-row! dbi txn nil tx) (put-tx dbi txn tx))
+        (unchecked-inc i)))))
 
 (defn- transact-kv-rows*
   "Apply the KV portion of a row list after any datom index passes. Only
@@ -173,26 +202,10 @@
           (let [t (.get rows i)]
             (if (instance? DatomKVTxData t)
               (recur (unchecked-inc i))
-              (let [^KVTxData tx (if validate? (l/->kv-tx-data t) t)
-                    name         (.-dbi-name tx)
-                    ^DBI dbi     (or (.get dbis name)
-                                     (raise name " is not open" {}))]
-                (when validate?
-                  (vld/validate-kv-tx-data tx (.-validate-data? dbi)))
-                ;; Keep short tails on the ordinary path before calling out.
-                (if (and (not validate?)
-                         (<= (+ i 4) n)
-                         (eav-row? tx)
-                         (eav-row? (.get rows (inc i)))
-                         (eav-row? (.get rows (+ i 2)))
-                         (eav-row? (.get rows (+ i 3))))
-                  (recur (long (put-eav-rows! rows i dbi txn)))
-                  (do (put-tx dbi txn tx)
-                      (recur (unchecked-inc i))))))))))))
+              (recur (long (apply-kv-run! rows i dbis txn validate? t))))))))))
 
 (defn apply-frozen-rows*
-  "Apply preparation-validated KVTxData or DatomKVTxData rows in an owned
-  transaction.
+  "Apply validated KV and datom rows in an owned transaction.
   Reuse native operation semantics without generic row conversion or
   validation."
   [^List rows ^HashMap dbis ^Txn txn]
@@ -808,18 +821,8 @@
                                     (raise c/eav " is not open" {}))]
                   (put-datom-tx ave* eav* txn t)
                   (recur (unchecked-inc i) ave* eav*)))
-              (let [^KVTxData tx (if validate? (l/->kv-tx-data t) t)
-                    dbi-name     (.-dbi-name tx)
-                    ^DBI dbi     (or (.get dbis dbi-name)
-                                     (raise dbi-name " is not open" {}))]
-                (when validate?
-                  (vld/validate-kv-tx-data tx (.-validate-data? dbi)))
-                (if (and (not validate?)
-                         (<= (+ i 4) n)
-                         (eav-row-run? txs i))
-                  (recur (long (put-eav-rows! txs i dbi txn)) ave eav)
-                  (do (put-tx dbi txn tx)
-                      (recur (unchecked-inc i) ave eav)))))))))))
+              (recur (long (apply-kv-run! txs i dbis txn validate? t))
+                     ave eav))))))))
 
 (defn- transact-datom-list*
   ([txs dbis txn] (transact-datom-list* txs dbis txn true))

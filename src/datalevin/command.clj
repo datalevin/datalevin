@@ -257,7 +257,8 @@
    :list-range unguarded
    :list-range-count unguarded
    :list-range-first unguarded
-   :list-range-first-n unguarded})
+   :list-range-first-n unguarded
+   :custom-range-page unguarded})
 
 (defn ha-write?
   "Whether a command requires HA write admission and commit guards."

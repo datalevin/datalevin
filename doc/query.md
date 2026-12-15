@@ -479,6 +479,12 @@ execution report. The `:mode` field can be `:observe`, `:build`, `:reuse`
 or `:bypass`. For a build or reuse, `:rows` counts stored entities.
 The build report also gives the number of complete entities before
 filtering in `:total` and the charge against the budget in `:bytes`.
+For scalar or grouped aggregates, `:pipeline :jvm` in the columnar report
+means a generated loop reads matching column positions directly. The
+`:filters` field counts the comparisons applied to each block.
+With `:run? true`, inspect `[:fused-aggregation :columnar :physical-ir]`
+for the [typed pipeline](query-optimization.md#physical-pipeline-ir)
+that ran. This diagnostic format is internal and may change.
 
 For a top-k query using existing projections, look for `:column-top-k`
 in the execution report. With `:run? true`, `:matched` counts rows passing
@@ -490,11 +496,21 @@ count directly from the AVE index (`:access :ave`) or reuse complete
 columns (`:access :columns`). The index path also works with projections
 disabled.
 
-When either operator consumes a join directly, look for
+When top-k, counts, sums or averages consume a join directly, look for
 `:access :column-join` under `:column-top-k` or `:fused-aggregation`.
 `:attributes` lists the projected scan columns and `:build-path` lists
 the attributes read on the lookup side. Only rows with a complete
-match contribute to the result.
+match contribute to the result. For a compiled sum or average, the
+columnar report also shows `:pipeline :jvm`. For a join with multiple
+matches per key, `:hash-expand` passes batches of matching row positions
+to the loop. A count can use `:frequency-hash-build` to add the number
+of matches in one step when the query retains both entity IDs.
+
+With `:run? true`, check `:build-source` under `:fused-aggregation` →
+`:columnar` or directly under `:column-top-k`. The value identifies
+borrowed projections (`:columns`), temporary arrays read from the index
+(`:ave`), a reference path using both (`:mixed`) or the tuple fallback
+(`:tuples`).
 
 [counts]: query-optimization.md#distinct-and-grouped-counts
 

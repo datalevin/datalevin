@@ -122,6 +122,49 @@ pub fn pull_selector(value: Value) -> Result<Value> {
     }
 }
 
+/// A KV type name or a tuple of KV types.
+pub fn kv_type(value: Value) -> Value {
+    match value {
+        Value::String(name) => keyword(&name),
+        Value::Vector(items) | Value::List(items) => {
+            Value::Vector(items.into_iter().map(kv_type).collect())
+        }
+        other => other,
+    }
+}
+
+/// KV transactions preserve data strings and interpret operation names and
+/// type positions as keywords.
+pub fn kv_txs(value: Value, named_dbi: bool) -> Result<Value> {
+    let rows = match value {
+        Value::Vector(rows) | Value::List(rows) | Value::Set(rows) => rows,
+        Value::Nil => return Ok(Value::Vector(Vec::new())),
+        _ => {
+            return Err(invalid("Expected a KV transaction collection.".into()));
+        }
+    };
+    let mut txs = Vec::with_capacity(rows.len());
+    for row in rows {
+        let (Value::Vector(mut row) | Value::List(mut row)) = row else {
+            return Err(invalid("Expected a KV transaction sequence.".into()));
+        };
+        let Some(op) = row.first_mut() else {
+            return Err(invalid("Missing KV transaction operation.".into()));
+        };
+        *op = kv_type(std::mem::replace(op, Value::Nil));
+        let delete = colon_keyword(op) == Some("del");
+        if !named_dbi {
+            let first_type = if delete { 3 } else { 4 };
+            let type_count = if delete { 1 } else { 2 };
+            for ty in row.iter_mut().skip(first_type).take(type_count) {
+                *ty = kv_type(std::mem::replace(ty, Value::Nil));
+            }
+        }
+        txs.push(Value::Vector(row));
+    }
+    Ok(Value::Vector(txs))
+}
+
 /// Schema: attribute names and property names are keywords, and so are
 /// property values that start with a colon (`":db.type/string"`).
 pub fn schema(value: Value) -> Value {

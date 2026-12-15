@@ -11,12 +11,13 @@
   "Specialize scheduled filters and arithmetic on the scan's borrowed row."
   (:require
    [datalevin.query.jvm :as jvm]
-   [datalevin.query.shape :as shape])
+   [datalevin.query.plan.physical-ir :as ir])
   (:import
    [clojure.asm ClassWriter Opcodes Type]
    [clojure.asm.commons GeneratorAdapter Method]
    [clojure.lang Numbers Util]
-   [datalevin.cpp EavProjection$DoubleCell]
+   [datalevin.cpp ColumnAggregate ColumnAggregate$Loop ColumnBuild
+    ColumnInput$Batch ColumnInput$Block EavProjection$DoubleCell]
    [datalevin.utl GroupedAggregate GroupedAggregate$Group]
    [java.util.function ToIntBiFunction ToIntFunction]))
 
@@ -24,58 +25,6 @@
 (def ^:private primitive {:long Type/LONG_TYPE :double Type/DOUBLE_TYPE})
 (def ^:private boxed {:long Long :double Double :string String})
 (def ^:private object-type (Type/getType Object))
-
-(defn- expression
-  "Return a typed operand or nil for any unsupported subtree."
-  [env x]
-  (cond
-    (symbol? x) (get env x)
-    (instance? Long x) [:long :literal x]
-    (instance? Double x) [:double :literal x]
-    (and (string? x)
-         (<= (count x) 256)) [:string :literal x]
-    (and (list? x)
-         (= 2 (count x))
-         (#{'inc 'dec} (first x)))
-    (expression env (list (if (= 'inc (first x)) '+ '-) (second x) 1))
-    (and (list? x)
-         (shape/numeric-choice? (first x) (rest x)))
-    (let [[_ table [op a b]] x
-          left  (expression env a)
-          right (expression env b)]
-      (when (and (primitive (first left))
-                 (primitive (first right)))
-        [(if (double? (get table true)) :double :long)
-         :choice [op left right] table]))
-    (and (list? x)
-         (= 3 (count x))
-         (contains? arithmetic (first x)))
-    (let [[op a b] x
-          left     (expression env a)
-          right    (expression env b)]
-      (when (and (primitive (first left))
-                 (primitive (first right)))
-        [(if (= :long (first left) (first right)) :long :double)
-         op left right]))))
-
-(defn- lower [env forms]
-  (loop [env   env
-         forms (seq forms)
-         ops   []]
-    (if-let [[out index [op & args :as call]] (first forms)]
-      (if out
-        (when-let [expr (expression env call)]
-          (recur (assoc env out [(first expr) :slot index])
-                 (next forms) (conj ops [:store index expr])))
-        (when (and (jvm/reject-when op)
-                   (= 2 (count args)))
-          (let [[a b] (mapv #(expression env %) args)]
-            (when (and a
-                       (or (= (first a) (first b))
-                           (and (primitive (first a))
-                                (primitive (first b)))))
-              (recur env (next forms) (conj ops [:filter op a b]))))))
-      ops)))
 
 (defn- load-slot [^GeneratorAdapter gen index]
   (.loadArg gen 0)
@@ -143,40 +92,8 @@
   (.push gen (int n))
   (.returnValue gen))
 
-(defn- updates
-  "Unroll a bounded set of numeric sums with at least one computed input.
-   Keys must be available before any computed value is materialized."
-  [env ops {:keys [aggregate-columns aggregate-operations]}]
-  (when (and aggregate-columns
-             (<= (count aggregate-columns) 32))
-    (let [computed (into {} (for [[action index expr] ops
-                                  :when (= :store action)]
-                              [index (first expr)]))
-          kinds    (into computed (for [[kind _ index] (vals env)]
-                                    [index kind]))
-          pairs    (map vector aggregate-columns aggregate-operations)
-          adds     (keep-indexed
-                     (fn [i [col op]]
-                       (when (or (= op GroupedAggregate/SUM)
-                                 (= op GroupedAggregate/AVG))
-                         [i col (kinds col)]))
-                     pairs)]
-      (when (and (some #(contains? computed (second %)) adds)
-                 (every? #(primitive (last %)) adds)
-                 (not-any? (fn [[col op]]
-                             (and (= op GroupedAggregate/KEY)
-                                  (contains? computed col)))
-                           pairs))
-        adds))))
-
-(defn- emit-updates [^GeneratorAdapter gen locals adds]
-  (let [acc   (Type/getType GroupedAggregate)
-        group (Type/getType GroupedAggregate$Group)]
-    (.loadArg gen 1)
-    (.checkCast gen acc)
-    (.loadArg gen 0)
-    (.invokeVirtual gen acc
-                    (Method. "beginRow" (str "([Ljava/lang/Object;)" group)))
+(defn- emit-adds [^GeneratorAdapter gen locals adds]
+  (let [group (Type/getType GroupedAggregate$Group)]
     (doseq [[i col kind] adds]
       (.dup gen)
       (.push gen (int i))
@@ -186,6 +103,16 @@
                         (Method. "addDouble" "(ID)V")
                         (Method. "addValue" "(ILjava/lang/Object;)V"))))
     (.pop gen)))
+
+(defn- emit-updates [^GeneratorAdapter gen locals adds]
+  (let [acc   (Type/getType GroupedAggregate)
+        group (Type/getType GroupedAggregate$Group)]
+    (.loadArg gen 1)
+    (.checkCast gen acc)
+    (.loadArg gen 0)
+    (.invokeVirtual gen acc
+                    (Method. "beginRow" (str "([Ljava/lang/Object;)" group)))
+    (emit-adds gen locals adds)))
 
 (defn- emit-program [^ClassWriter writer guards ops adds inputs]
   (let [method (Method. "applyAsInt" (if adds
@@ -239,28 +166,136 @@
     (return-code gen -1)
     (.endMethod gen)))
 
+(defn compile-row
+  "Compile the row fallback once, shared by all workers that need it."
+  [{:keys [guards ops adds double-inputs]}]
+  (jvm/implementation
+    (if adds ToIntBiFunction ToIntFunction)
+    #(emit-program % guards ops adds double-inputs)))
+
 (defn compile-program
-  "Compile a bounded program once for all partitions. Only fixed engine
-   methods are emitted. A unary program writes tuple slots. A binary
-   program consumes the row directly into its second argument."
+  "A unary program writes tuple slots. A binary program consumes the row
+  directly into its second argument."
   [columns types forms & [plan]]
-  (when (<= (count (take 129 (tree-seq sequential? seq forms))) 128)
-    (let [env (into {} (keep (fn [[sym index]]
-                               (when-let [kind (get types sym)]
-                                 [sym [kind :slot index]])))
-                    columns)]
-      (when-let [ops (lower env forms)]
-        (let [used   (into #{} (filter symbol?)
-                           (tree-seq sequential? seq forms))
-              adds   (updates env ops plan)
-              inputs (when adds (:double-inputs plan))
-              ;; Also guard SUM/AVG inputs outside the expressions.
-              slots  (into #{} (map second) adds)
-              guards (for [[sym [_ _ col :as input]] env
-                           :when (or (used sym)
-                                     (slots col)
-                                     (contains? inputs col))]
-                       input)]
-          (jvm/implementation
-            (if adds ToIntBiFunction ToIntFunction)
-            #(emit-program % guards ops adds inputs)))))))
+  (some-> (ir/row-plan columns types forms plan) compile-row))
+
+(defn- emit-probe
+  "Probe before evaluating any arithmetic. Keep the borrowed payload for
+  grouping and unbox it only if the expressions need it."
+  [^GeneratorAdapter gen block data row key skip]
+  (.loadArg gen 1)
+  (.loadLocal gen (int data))
+  (.push gen (int key))
+  (.loadLocal gen (int row))
+  (.invokeVirtual gen block (Method. "longValue" "(II)J"))
+  (.invokeVirtual gen (Type/getType ColumnAggregate)
+                  (Method. "probe" "(J)Ljava/lang/Long;"))
+  (let [value (jvm/local gen (Type/getType Long))]
+    (.loadLocal gen (int value))
+    (.ifNull gen skip)
+    value))
+
+(defn- emit-inputs
+  [^GeneratorAdapter gen {:keys [loads physical probe use-payload? build-slots]}
+   block data row value build hit]
+  (let [initial (if use-payload?
+                  (do (.loadLocal gen (int value))
+                      (.unbox gen Type/LONG_TYPE)
+                      {(:slot probe) (jvm/local gen Type/LONG_TYPE)})
+                  {})]
+    (into initial
+          (for [{:keys [slot type]} loads]
+            (let [column (build-slots slot)]
+              (.loadLocal gen (int (if column build data)))
+              (.push gen (int (or column (physical slot))))
+              (.loadLocal gen (int (if column hit row)))
+              (.invokeVirtual
+                gen (if column (Type/getType ColumnBuild) block)
+                (if (= type :double)
+                  (Method. "doubleValue" "(II)D")
+                  (Method. "longValue" "(II)J")))
+              [slot (jvm/local gen (primitive type))])))))
+
+(defn- emit-steps
+  [^GeneratorAdapter gen inputs steps skip]
+  (reduce (fn [locals {:keys [op slot expr comparison left right]}]
+            (case op
+              :compute
+              (do (emit-expr gen locals expr false)
+                  (assoc locals slot (jvm/local gen (primitive (first expr)))))
+              :filter
+              (do (emit-filter gen locals comparison left right skip)
+                  locals)))
+          inputs steps))
+
+(defn- emit-loop
+  "Generate a counted loop over selected offsets, loading only live inputs."
+  [^ClassWriter writer
+   {:keys [probe expand physical steps adds long-key weight] :as pipeline}]
+  (let [batch (Type/getType ColumnInput$Batch)
+        block (Type/getType ColumnInput$Block)
+        state (Type/getType ColumnAggregate)
+        group (Type/getType GroupedAggregate$Group)
+        sig   (Method. "reduce" (str "(" batch state ")V"))
+        gen   (GeneratorAdapter. Opcodes/ACC_PUBLIC sig nil nil writer)
+        field (fn [name t]
+                (.loadArg gen 0)
+                (.invokeVirtual gen batch (Method. name (str "()" t)))
+                (jvm/local gen t))]
+    (.visitCode gen)
+    (let [data    (field "block" block)
+          offsets (field "rows" (Type/getType "[I"))
+          size    (field "size" Type/INT_TYPE)
+          build   (when expand (field "build" (Type/getType ColumnBuild)))
+          hits    (when expand (field "hits" (Type/getType "[I")))
+          i       (.newLocal gen Type/INT_TYPE)
+          done    (.newLabel gen)]
+      (.push gen (int 0))
+      (.storeLocal gen i)
+      (let [top  (.mark gen)
+            skip (.newLabel gen)]
+        (.loadLocal gen i)
+        (.loadLocal gen (int size))
+        (.ifICmp gen GeneratorAdapter/GE done)
+        (.loadLocal gen (int offsets))
+        (.loadLocal gen i)
+        (.arrayLoad gen Type/INT_TYPE)
+        (let [row    (jvm/local gen Type/INT_TYPE)
+              value  (when probe
+                       (emit-probe gen block data row
+                                   (physical (:key probe)) skip))
+              hit    (when expand
+                       (.loadLocal gen (int hits))
+                       (.loadLocal gen i)
+                       (.arrayLoad gen Type/INT_TYPE)
+                       (jvm/local gen Type/INT_TYPE))
+              inputs (emit-inputs gen pipeline block data row value build hit)
+              locals (emit-steps gen inputs steps skip)]
+          (.loadArg gen 1)
+          (if long-key
+            (do (if (= long-key (:slot probe))
+                  (.loadLocal gen (int value))
+                  (emit-expr gen locals [:long :slot long-key] true))
+                (.invokeVirtual gen state
+                                (Method. "beginKey"
+                                         (str "(Ljava/lang/Long;)" group))))
+            (do (.loadLocal gen (int data))
+                (.loadLocal gen (int row))
+                (.invokeVirtual gen state
+                                (Method. "begin" (str "(" block "I)" group)))))
+          (if weight
+            (do (.loadLocal gen (int value))
+                (.unbox gen Type/LONG_TYPE)
+                (.invokeVirtual gen group (Method. "countMatches" "(J)V")))
+            (emit-adds gen locals adds)))
+        (.mark gen skip)
+        (.iinc gen i 1)
+        (.goTo gen top))
+      (.mark gen done)
+      (.returnValue gen)
+      (.endMethod gen))))
+
+(defn compile-block
+  "Specialize a validated pipeline for the current lease's physical slots."
+  [pipeline]
+  (jvm/implementation ColumnAggregate$Loop #(emit-loop % pipeline)))

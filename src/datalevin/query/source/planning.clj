@@ -231,11 +231,10 @@
             ;; The root region's input row count, when several: reads that
             ;; share none of its variables then wait for keys. A negation's
             ;; body is tested against all of its parent's rows, so it waits
-            ;; for keys too, unless it runs once, seeded by parameters.
+            ;; for keys too.
             rows           (:root-input-rows compilation)
             negated        (into {}
-                                 (comp (filter #(and (= :negation (:kind %))
-                                                     (not (:once? %))))
+                                 (comp (filter #(= :negation (:kind %)))
                                        (mapcat :branches)
                                        (map #(vector % 2)))
                                  (:sites compiled))

@@ -16,7 +16,7 @@
    [datalevin.prepared :as prepared])
   (:import
    [datalevin.db.tx.plan AttrInfo BlindSource BoundMap BoundOperation
-    MixedInsert ScalarEntityRead
+    MixedInsert
     ScalarMapRows ScalarSequence TxParam WriteOp]
    [java.util ArrayList HashMap HashSet LinkedHashSet]
    [org.eclipse.collections.api.block.procedure.primitive LongIntProcedure]
@@ -536,6 +536,7 @@
       (assoc ::direct-blind-layout
              {:inline? (and (= 1 (count operations))
                             (:inline? (first blind-layouts)))
+              :upsert-columns (:upsert-columns (first blind-layouts))
               :fields (mapv :fields blind-layouts)
               :identity-attrs (when (every? :identity-attr blind-layouts)
                                 (mapv :identity-attr blind-layouts))
@@ -927,15 +928,6 @@
   [ctx strategy fields entity field-count attributes canonical-step same-keys?
    read-layout])
 
-(defn- scalar-map-layout
-  "Compile the permutation from EAV scan order to report field order."
-  [schema attributes]
-  (when-let [^ScalarEntityRead layout
-             (compile/prepare-scalar-entity-read schema attributes)]
-    (let [names (.-names layout)
-          slots (zipmap attributes (range))]
-      (ScalarEntityRead. names (.-aids layout) (int-array (map slots names))))))
-
 (defn- prepare-automatic-scalar-map
   [ctx names]
   (let [columns (mapv (fn [attr]
@@ -962,7 +954,7 @@
           ctx :scalar-map fields :db/id (count fields) (object-array attributes)
           canonical-step
           (automatic-map-key-matcher names)
-          (scalar-map-layout (:schema ctx) attributes))))))
+          (compile/scalar-map-layout (:schema ctx) attributes))))))
 
 (defn- bind-scalar-map-row
   [^ScalarMapTemplate template ^long width row]

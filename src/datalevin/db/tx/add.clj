@@ -189,6 +189,56 @@
                                datoms (assoc (:tempids plan) :db/current-tx
                                              tx))))))
 
+(defn- emit-insert!
+  "Stamp the normalized attributes of one independent new entity."
+  [out ^long eid ^long tx ^MixedInsert entry]
+  (let [^objects attrs (.-attrs entry)]
+    (loop [offset 0
+           out    out]
+      (if (< offset (alength attrs))
+        (recur (+ offset 3)
+               (conj! out (Datom. eid (aget attrs offset)
+                                  (aget attrs (inc offset)) tx 0 nil)))
+        out))))
+
+(defn- execute-direct-mixed
+  "Compile scalar transitions into the operand loop. Updates address only
+  existing entities, so inserts need neither old-value reads nor staging."
+  [report db before tx ^MixedOperands operands]
+  (let [^ArrayList entries (.-entries operands)
+        tx                 (long tx)
+        read-old           (when (.-prepare-reader? operands)
+                             (storage/ea-first-v-reader
+                               (:store db) idx/avg-buffer->prepared-value))
+        pending?           (and read-old
+                                (pending-values? db))]
+    (loop [i       0
+           eid     (long before)
+           tempids (transient {})
+           out     (transient [])]
+      (if (< i (.size entries))
+        (let [entry (.get entries i)]
+          (if (instance? MixedInsert entry)
+            (let [id  (.-tempid ^MixedInsert entry)
+                  eid (inc eid)]
+              (recur (unchecked-inc i) eid
+                     (if id (assoc! tempids id eid) tempids)
+                     (emit-insert! out eid tx entry)))
+            (let [^MixedUpdate update entry
+                  e                   (.-e update)
+                  a                   (.-attr update)
+                  value               (.-value update)
+                  old                 (if (and read-old
+                                               (not pending?))
+                                        (read-old e a)
+                                        (common/preparation-first-v
+                                          db e a read-old))]
+              (recur (unchecked-inc i) eid tempids
+                     (common/emit-scalar conj! out e a old value tx nil nil)))))
+        (common/stamped-report
+          report (assoc db :max-eid eid) tx (persistent! out)
+          (persistent! (assoc! tempids :db/current-tx tx)))))))
+
 (defn execute-current-additions
   "Execute mixed operands after the caller has established the plan epoch."
   [report plan owned-max-eid]
@@ -201,9 +251,11 @@
                                                  (i/init-max-eid store))))
           tx                      (inc (long (:max-tx db)))]
       (when (<= (.-required-eid operands) before)
-        (when-let [bound (bind-mixed-additions
-                           operands (:ctx plan) before tx (.-infos operands))]
-          (finish-mixed-report report db store before tx bound))))))
+        (if (compile/direct-mixed? operands)
+          (execute-direct-mixed report db before tx operands)
+          (when-let [bound (bind-mixed-additions
+                             operands (:ctx plan) before tx (.-infos operands))]
+            (finish-mixed-report report db store before tx bound)))))))
 
 (defn execute-additions
   "Validate a compiler mixed plan supplied directly to the executor."

@@ -39,8 +39,21 @@ public interface ColumnInput {
      * Selected rows of a block passed between operators. Only the first
      * size offsets are live. Consume offsets synchronously. A retained
      * row location may borrow its immutable block until the lease ends.
+     * A joined batch pairs rows[i] in block with hits[i] in build. Both
+     * position vectors can repeat and are borrowed for the same interval.
      */
-    record Batch(Block block, int[] rows, int size) {}
+    record Batch(Block block, int[] rows, int size, ColumnBuild build,
+                 int[] hits) {
+        public Batch(Block block, int[] rows, int size) {
+            this(block, rows, size, null, null);
+        }
+
+        /** Keep live offsets across the next selection under the same lease. */
+        Batch retain() {
+            return new Batch(block, Arrays.copyOf(rows, size), size, build,
+                             hits == null ? null : Arrays.copyOf(hits, size));
+        }
+    }
 
     /** Borrow vectors without exposing writable arrays or unused capacity. */
     final class Block {

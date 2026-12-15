@@ -25,6 +25,10 @@
 (deftype OwnedKVTxData
   [op ^String dbi ^bytes key ^bytes value kt vt flags])
 
+;; Shared by the native and WAL consumers of a validated storage region.
+;; Unlike DatomKVTxData, this row never participates in an AVE pass.
+(deftype FrozenEAV [^long e ^bytes avg ^boolean added?])
+
 (deftype WriteBatch [^List rows ^FastList encoded arena])
 
 (deftype StorageRows [rows])

@@ -628,12 +628,7 @@ regions. Predicate inputs must be supplied by the declared outer interface or
 facts in that negative body. Absence means no complete qualifying match;
 incomplete reads and qualification errors propagate. Negative bodies share the
 parent's captured sessions and use bounded subtraction to preserve surviving
-outer witnesses. A body is tested against each distinct value of the
-variables it shares with its parent, except when the shared variables no
-fact in it binds are all single-valued inputs, such as a window's bounds,
-and those facts bind the rest. Then it runs once, seeded by those inputs,
-and its rows are subtracted on all shared variables. Recursive external
-rules, nested external negative operators,
+outer witnesses. Recursive external rules, nested external negative operators,
 binding-producing functions inside external negation, and broader delegation
 require capabilities beyond this contract. Unsupported queries fail rather
 than being approximated.
@@ -1807,6 +1802,16 @@ bodies, runs as one fragment per branch. In a query without aggregates, a
 branch that is not a fragment, because it has no native join key, can run as
 one whole relational query on the same session instead. If some branch can do
 neither, the whole union keeps the core path.
+
+A relation without aggregates whose `where` holds one top-level `not` or
+`not-join` runs as two queries on the same session: the negated body, once,
+returning the variables it shares with the rest, and the rest of the query,
+returning its result and those variables. Shared single-valued inputs, such
+as a window's bounds, are the same in both; every other shared variable must
+be bound by a fact of the body. A row of the rest survives when the body did
+not return its shared values. Each query runs as a fragment or as one whole
+relational query, else the query keeps the core path, where a negative body
+is tested against each distinct value of its shared variables.
 
 All fragment opens use one authorized session group/snapshot. Native and external
 stores still have independent snapshots. Empty prefixes produce no groups; they

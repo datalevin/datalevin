@@ -50,15 +50,16 @@ namespace. The attribute names follow Clojure convention.
 
 Run this command from `JOB-bench` with a fresh `db/` directory. It checks
 that every CSV primary key fits its table's entity ID range, loads the data,
-and runs analyze. If you have a database built with the old `movie_info_idx`
-offset of 40,000,000, move it aside before rebuilding. Loading over it would
-retain the old entities' attributes.
+and runs analyze. The loader uses an offset of 45,000,000 for `movie_info_idx`
+to keep its entity IDs separate from those of `movie_info`. If you built a
+database with the old offset of 40,000,000, move it aside before rebuilding.
+Loading over it would retain the old entities' attributes.
 
 ```bash
 clj -Xdb
 ```
 
-This loads 277,878,411 datoms into Datalevin. Datalevin creates indexes for
+This loads 277,878,454 datoms into Datalevin. Datalevin creates indexes for
 everything by default, so there is no separate indexing step.
 
 On the benchmark machine described below, a clean build with the JVM's

@@ -1379,6 +1379,17 @@
   (.position bf 4)
   (get-value bf 2))
 
+(defn inline-long?
+  "Recognize a fixed-width AVG containing an integer or a reference."
+  [^ByteBuffer bf]
+  (and (== 15 (.limit bf))
+       (let [tag (.get bf 4)]
+         (or (== tag c/type-ref)
+             (== tag c/type-long-neg)
+             (== tag c/type-long-pos)))
+       (== c/separator (.get bf 13))
+       (== c/false-value (.get bf 14))))
+
 (defn inline-double?
   "Recognize an AVG with four aid bytes, a tag, a double and a trailer."
   [^ByteBuffer bf]

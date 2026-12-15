@@ -22,6 +22,7 @@
    [datalevin.interface :as i
     :refer [visit-list-sample visit-list-key-range near-list get-list attrs]]
    [datalevin.lmdb :as lmdb]
+   [datalevin.query.parallel :as parallel]
    [datalevin.query.predicate :as qpred]
    [datalevin.relation :as r]
    [datalevin.scan :as scan :refer [visit-list*]]
@@ -37,7 +38,8 @@
    [org.eclipse.collections.impl.list.mutable FastList]
    [org.eclipse.collections.impl.map.mutable.primitive LongObjectHashMap]
    [datalevin.bits Indexable Retrieved]
-   [datalevin.cpp Cursor EavProjection EavProjection$DoubleCell
+   [datalevin.cpp ColumnBuild$Writer Cursor EavProjection
+    EavProjection$DoubleCell
     EavProjection$EntityCell EavStringCache]))
 
 (defn e-aid-v->datom
@@ -569,6 +571,74 @@
                          (and (== j (dec n)) stop?))
                (.get bounds j) (.get bounds (inc j))])
             (range n)))))
+
+(defn- read-build-range
+  "Borrow a cursor view for a disjoint AVE slice. Reject the whole build
+  if any value is not inline or the observed range size changes."
+  [lmdb ^ColumnBuild$Writer writer column double? [bounds start end]]
+  (scan/scan lmdb c/ave
+    (with-open [^AutoCloseable it
+                (.iterator ^Iterable
+                  (lmdb/iterate-list-key-range-val-full
+                    dbi rtx cur bounds :raw))]
+      (let [^Iterator iter it
+            kv   (when (instance? datalevin.lmdb.IBorrowedKVIterator iter)
+                   (lmdb/current-kv iter))
+            slot (int column)
+            stop (long end)]
+        (loop [i (long start)]
+          (when (zero? (bit-and i 4095)) (parallel/check!))
+          (if (.hasNext iter)
+            (when (< i stop)
+              (let [pair (or kv (.next iter))
+                    eid  (.getLong ^ByteBuffer (lmdb/v pair) 0)
+                    buf  ^ByteBuffer (lmdb/k pair)]
+                (cond
+                  double?
+                  (when (b/inline-double? buf)
+                    (.putDouble writer slot eid (b/avg->double buf))
+                    (recur (inc i)))
+                  (b/inline-long? buf)
+                  (do (if (== 1 slot)
+                        (.putKey writer (int i) eid (.getLong buf 5))
+                        (.putLong writer slot eid (.getLong buf 5)))
+                      (recur (inc i))))))
+            (== i stop)))))
+    (throw e)))
+
+(defn- build-ranges [lmdb spec n workers]
+  (let [bounds (ave-key-range (:db/aid spec) (:db/valueType spec)
+                              [[:closed c/v0] [:closed c/vmax]])
+        ranges (ave-range-chunks lmdb bounds n (min n workers))
+        sizes  (if (= 1 (count ranges))
+                 [n]
+                 (mapv #(i/key-range-list-count lmdb c/ave % :raw) ranges))
+        starts (reductions + 0 sizes)]
+    (when (= n (last starts))
+      (mapv vector ranges starts (next starts)))))
+
+(defn numeric-build
+  "Read the key first, then fill payload vectors by entity ID. A scalar
+  attribute has one value per entity, so each payload row has one writer.
+  Finish all workers for one attribute before reading the next."
+  [lmdb snapshot specs types sizes workers]
+  (let [writer (ColumnBuild$Writer. types (first sizes))
+        read!  (fn [i]
+                 (let [spec    (specs i)
+                       double? (= :db.type/double (:db/valueType spec))
+                       scan!   #(read-build-range
+                                  lmdb writer (inc i) double? %)]
+                   (when-let [ranges (build-ranges lmdb spec (sizes i) workers)]
+                     (if (next ranges)
+                       (every? true?
+                               (parallel/map-read lmdb snapshot scan! ranges))
+                       (scan! (first ranges))))))]
+    (parallel/check!)
+    (when (read! 0)
+      (.index writer parallel/check!)
+      (when (every? read! (range 1 (count specs)))
+        (parallel/check!)
+        (.finish writer)))))
 
 (defn- point-range?
   [[[cl lv] [ch hv]]]

@@ -1491,9 +1491,7 @@ def open_kv(dir, opts=None) -> KV:
     from . import _rust_backend
 
     if _rust_backend.selected(opts):
-        raise DatalevinConfigurationError(
-            "open_kv is not available on the native backend yet."
-        )
+        return _rust_backend.open_kv(dir, opts)
 
     from .kv import KV
 

@@ -2,11 +2,15 @@
 
 ## WIP
 
-## Added
+### Added
 - [Rule] aggregation in rule head, with `:with` for identity. Now Datalevin
   can run nested recursive algorithms as rules, e.g. gradient descent, PageRank,
   k-means, etc.
 - [Federation] `q-reducible` for streaming results.
+
+### Changed
+- [Storage] disable prefix compression on EAV by default to improve write/read
+  performance, with around 5% storage increase. Existing DB is not changed.
 
 ### Fixed
 - [CLI] missing *out* and *in* regression for `exec`.
@@ -17,9 +21,11 @@
 - [Planner] remote `explain` containing compiled predicates.
 
 ### Improved
-- [Datalog] compile eligible physical operations into JVM byte code.
-- [Datalog] budgeted in memory columnar projection replacing eligible repeated
-  EAV/AVE scans.
+- [Datalog] planner compiles to a physical IR, which shows in `explain`.
+- [Datalog] compile eligible physical operations into JVM byte code or typed
+  loops.
+- [Datalog] use budgeted in memory columnar projection for eligible physical
+  operations.
 - [Planner] support multi-way joins for eligible cases.
 - [Planner] costed choice between scan or lookup of index.
 - [Federation] reduce wasted work in core and adapters.

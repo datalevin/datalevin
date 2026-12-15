@@ -20,7 +20,8 @@
    [datalevin.util :refer [raise]])
   (:import
    [datalevin.lmdb RangeContext KVTxData DatomKVTxData]
-   [java.nio ByteBuffer]))
+   [java.nio ByteBuffer]
+   [java.util Arrays]))
 
 (defn custom-dbi?
   [kv dbi]
@@ -375,6 +376,89 @@
 (defn- raw-pair
   [entry]
   [(b/read-buffer (l/k entry) :raw) (b/read-buffer (l/v entry) :raw)])
+
+(defn- check-range-position!
+  [position ^RangeContext context dupsort?]
+  (let [valid-bytes? (fn [x]
+                       (and (bytes? x)
+                            (<= 1 (alength ^bytes x) c/+max-key-size+)))]
+    (when-not (and (vector? position)
+                   (= (count position) (if dupsort? 2 1))
+                   (every? valid-bytes? position))
+      (raise "Invalid custom range position" {:error :range/invalid-position})))
+  (let [key   (first position)
+        start (.-start-bf context)
+        stop  (.-stop-bf context)
+        cmp   (if (.-forward? context)
+                #(Arrays/compareUnsigned ^bytes %1 ^bytes %2)
+                #(Arrays/compareUnsigned ^bytes %2 ^bytes %1))]
+    (when (or (and start
+                   (let [order (long (cmp key start))]
+                     (or (neg? order)
+                         (and (zero? order)
+                              (not (.-include-start? context))))))
+              (and stop
+                   (let [order (long (cmp key stop))]
+                     (or (pos? order)
+                         (and (zero? order)
+                              (not (.-include-stop? context)))))))
+      (raise "Custom range position is outside the range"
+             {:error :range/invalid-position}))))
+
+(defn- range-after-key
+  [^RangeContext context key]
+  (let [stop     (.-stop-bf context)
+        forward? (.-forward? context)]
+    (if stop
+      [(if (.-include-stop? context)
+         (if forward? :open-closed :open-closed-back)
+         (if forward? :open :open-back))
+       key stop]
+      [(if forward? :greater-than :less-than-back) key])))
+
+(defn range-page
+  "Read a custom DBI page and return [pairs position]. The position holds
+  the last physical key and, for a list, its last physical item."
+  [kv raw dbi n kr kt vt position]
+  (when-not (pos-int? n)
+    (raise "Custom range page size must be a positive integer"
+           {:error :range/invalid-page-size}))
+  (let [opts     (i/dbi-opts raw dbi)
+        dupsort? (contains? (set (:flags opts)) :dupsort)]
+    (with-snapshot kv raw
+      (fn [current-rtx]
+        (let [[kr]               (physical-range kv opts :key-type kt kr)
+              [kind start stop]  kr
+              context            (l/range-table kind start stop)
+              [key value]        (when (some? position)
+                                   (check-range-position!
+                                     position context dupsort?)
+                                   position)
+              decode             (pair-decoder kv opts kt vt false current-rtx)
+              value-type         (if (and (not dupsort?)
+                                          (= vt :ignore))
+                                   :ignore :raw)
+              ;; Items ascend within a key even in a backward key range.
+              same-key           (if (and key
+                                          dupsort?)
+                                   (vec (i/list-range-first-n
+                                          raw dbi n [:closed key key] :raw
+                                          [:greater-than value] :raw))
+                                   [])
+              remaining          (- (long n) (count same-key))
+              pairs              (if (pos? remaining)
+                                   (let [kr (if key
+                                              (range-after-key context key)
+                                              kr)]
+                                     (into same-key
+                                           (i/get-first-n raw dbi remaining kr
+                                                          :raw value-type
+                                                          false)))
+                                   same-key)
+              next-position      (when (= (count pairs) n)
+                                   (let [[k v] (peek pairs)]
+                                     (if dupsort? [k v] [k])))]
+          [(mapv decode pairs) next-position])))))
 
 (defn- scan-callback
   [kv raw dbi opts op pred kr kt vr vt ignore-key? raw? current-rtx]

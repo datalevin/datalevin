@@ -450,12 +450,11 @@
                                (throw (IllegalArgumentException.
                                         "invalid search bound")))]
          ;; Each root also starts ahead of the leading native reads, which
-         ;; then join its rows by their keys. The baseline already starts
-         ;; with those reads, so that order is tried first.
-         (loop [pending     (seq (mapcat #(if (seq early)
-                                            [[% true] [% false]]
-                                            [[% false]])
-                                         roots))
+         ;; then join its rows by their keys: after the usual orders.
+         (loop [pending     (seq (concat
+                                   (map #(vector % false) roots)
+                                   (when (seq early)
+                                     (map #(vector % true) roots))))
                 best        baseline
                 best-price  initial
                 best-prefix initial-prefix

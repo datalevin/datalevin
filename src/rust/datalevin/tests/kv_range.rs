@@ -24,6 +24,22 @@ fn open(prefix: &str) -> KvDatabase {
         .expect("open kv")
 }
 
+fn with_small_wire_limit(store: &KvDatabase) -> KvDatabase {
+    Connection::connect_with_config(ClientConfig {
+        addr: std::env::var("DATALEVIN_TEST_SERVER").expect("address"),
+        username: Some("datalevin".into()),
+        password: Some("datalevin".into()),
+        wire: WireOpts {
+            max_message_size: 4096,
+            ..WireOpts::default()
+        },
+        ..ClientConfig::default()
+    })
+    .expect("connect")
+    .kv_database(store.name(), None)
+    .expect("open kv with a small limit")
+}
+
 fn edn(text: &str) -> Value {
     datalevin_codec::edn::read_string(text).expect("edn")
 }
@@ -334,20 +350,7 @@ fn pages_of_a_long_list_stay_within_the_message_limit() {
             .put_list_items("l", &key.into(), &values, &string, &long())
             .expect("put list");
     }
-    let small = Connection::connect_with_config(ClientConfig {
-        addr: std::env::var("DATALEVIN_TEST_SERVER").expect("address"),
-        username: Some("datalevin".into()),
-        password: Some("datalevin".into()),
-        wire: WireOpts {
-            max_message_size: 4096,
-            ..WireOpts::default()
-        },
-        ..ClientConfig::default()
-    })
-    .expect("connect");
-    let small = small
-        .kv_database(store.name(), None)
-        .expect("open kv with a small limit");
+    let small = with_small_wire_limit(&store);
     let range = KvRange::all();
     assert!(small.range("l", &range, &string, &long()).is_err());
     for range in [range.clone(), range.backward()] {
@@ -377,22 +380,59 @@ const TENS: &str = "63816a05696e64657863826a04747970656a046c6f6e676a086f72646572
     52d63424033802666e618138017624033811636c6f6a7572652e636f72652f71756f7438\
     0176578a";
 
+fn register_tens(store: &KvDatabase) -> Value {
+    let definition = (0..TENS.len())
+        .step_by(2)
+        .map(|at| u8::from_str_radix(&TENS[at..at + 2], 16).expect("hex"))
+        .collect();
+    wire_call(
+        store,
+        "register-type",
+        vec![kw("app/tens"), Nippy::Bytes(definition)],
+    );
+    edn(":app/tens")
+}
+
+#[test]
+#[ignore = "live JVM server required: DATALEVIN_TEST_SERVER"]
+fn pages_of_a_long_custom_key_list_stay_within_the_message_limit() {
+    let store = open("range-custom-long-list");
+    let custom = register_tens(&store);
+    let string = edn(":string");
+    let opts = edn("{:key-type :app/tens :flags #{:create :counted :dupsort}}");
+    store.open_dbi("l", Some(&opts)).expect("open list dbi");
+    for (key, count) in [(5, 1), (10, 3), (13, 850), (15, 9), (20, 1)] {
+        let values: Vec<_> = (0..count)
+            .map(|n| Value::String(format!("{n:04}{}", "x".repeat(64))))
+            .collect();
+        store
+            .put_list_items("l", &Value::Long(key), &values, &custom, &string)
+            .expect("put list");
+    }
+
+    let small = with_small_wire_limit(&store);
+    let range = KvRange::only(Value::Long(13));
+    for range in [range.clone(), range.backward()] {
+        let whole = store.range("l", &range, &custom, &string).expect("range");
+        assert_eq!(whole.len(), 862);
+        let paged = small
+            .range_iter("l", range, &custom, &string)
+            .expect("iterator")
+            .batch_size(8)
+            .take(863)
+            .collect::<datalevin::Result<Vec<_>>>()
+            .expect("pages fit in 4 KiB replies");
+        assert!(paged == whole);
+    }
+}
+
 /// A custom type orders these keys by tens, so 10 to 14 tie: no range
 /// starts between them.
 #[test]
 #[ignore = "live JVM server required: DATALEVIN_TEST_SERVER"]
 fn pages_cross_custom_keys_and_values_that_tie() {
     let store = open("range-ties");
-    let definition = (0..TENS.len())
-        .step_by(2)
-        .map(|at| u8::from_str_radix(&TENS[at..at + 2], 16).expect("hex"))
-        .collect();
-    wire_call(
-        &store,
-        "register-type",
-        vec![kw("app/tens"), Nippy::Bytes(definition)],
-    );
-    let custom = edn(":app/tens");
+    let custom = register_tens(&store);
     store
         .open_dbi("k", Some(&edn("{:key-type :app/tens}")))
         .expect("open dbi");

@@ -454,6 +454,16 @@ impl Pool {
     /// opened with. No schema is sent on reopen; the server opens the
     /// existing store.
     pub fn open_database(&self, db_name: &str, db_type: &str, deadline: Instant) -> Result<()> {
+        self.open_database_with_replay(db_name, db_type, deadline, true)
+    }
+
+    fn open_database_with_replay(
+        &self,
+        db_name: &str,
+        db_type: &str,
+        deadline: Instant,
+        retry_transport: bool,
+    ) -> Result<()> {
         let req = match db_type {
             "kv" => Request::new("open-kv").with("db-name", N::Text(db_name.to_string())),
             "index" => Request::new("new-vector-index").with(
@@ -526,6 +536,9 @@ impl Pool {
                 Err(e) if is_transport_failure(&e) => {
                     conn.close();
                     self.release(conn);
+                    if !retry_transport {
+                        return Err(e);
+                    }
                     continue;
                 }
                 Err(e) => {
@@ -549,6 +562,16 @@ impl Pool {
     /// transport error. A fresh invocation with a new operation id
     /// is not a safe retry; reuse the preserved id.
     pub fn request(&self, req: &Request, deadline: Instant) -> Result<Response> {
+        self.request_with_replay(req, deadline, true)
+    }
+
+    /// The HA router can handle transport replay across members.
+    pub(crate) fn request_with_replay(
+        &self,
+        req: &Request,
+        deadline: Instant,
+        retry_transport: bool,
+    ) -> Result<Response> {
         let mut busy_delay = Duration::from_millis(25);
         // Snapshot of the original request while its outcome is
         // unknown (sent, no definitive response yet).
@@ -643,7 +666,12 @@ impl Pool {
                             "Server requested reopen without a database",
                         ));
                     }
-                    match self.open_database(&db_name, &db_type, deadline) {
+                    match self.open_database_with_replay(
+                        &db_name,
+                        &db_type,
+                        deadline,
+                        retry_transport,
+                    ) {
                         Ok(()) => continue,
                         Err(e) => {
                             if let Some(u) = &uncertain {
@@ -744,16 +772,22 @@ impl Pool {
                     if !is_read_only_type(&req.ty) && uncertain.is_none() {
                         uncertain = Some(req.clone());
                     }
-                    if req.transport_replay_safe() {
+                    let replay_safe = req.transport_replay_safe();
+                    if retry_transport && replay_safe {
                         // Same request object: same client-op id.
                         continue;
                     }
                     if let Some(u) = &uncertain {
+                        let message = if replay_safe {
+                            BUDGET_INDETERMINATE_MESSAGE
+                        } else {
+                            UNSAFE_REPLAY_MESSAGE
+                        };
                         return Err(indeterminate_error(
                             u,
                             &self.addr,
                             "transport-failure",
-                            UNSAFE_REPLAY_MESSAGE,
+                            message,
                         ));
                     }
                     return Err(e);

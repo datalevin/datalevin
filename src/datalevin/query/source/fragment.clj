@@ -1207,3 +1207,175 @@
                     (vreset! primary e))))
               (when-let [e @primary]
                 (throw e)))))))))
+
+(defn- anti-shape
+  "For a relation whose `where` holds one top-level `not`, the negated body
+  as a query of the variables it shares with the rest, and the rest as a
+  query of the result and those variables, else nil. Shared single-valued
+  inputs are the same in both and need no join; every other shared
+  variable must be bound by a fact of the body. Then a row of the rest
+  survives exactly when its shared values are not a row of the body."
+  [compilation input]
+  (let [parsed   (get-in compilation [:compiled :parsed])
+        where    (:qorig-where parsed)
+        negated? #(and (seq? %) (#{'not 'not-join} (first %)))
+        [clause] (filter negated? where)
+        others   (vec (remove #(identical? clause %) where))
+        found    (parser/find-elements (:qfind parsed))
+        elements (mapv relational/projection found)
+        used     #(into #{} (filter query-var?) (flatten (seq %)))
+        join?    (= 'not-join (first clause))
+        body     (vec (if join? (drop 2 clause) (rest clause)))
+        facts    (into #{}
+                       (comp (filter #(and (vector? %)
+                                           (not (seq? (first %)))))
+                             (mapcat used))
+                       body)
+        inputs   (into (set (keys (:bindings input)))
+                       (map :variable) (:columns input))
+        scalars  (set (keys (:bindings input)))
+        shared   (if join?
+                   (set (second clause))
+                   (set/intersection (used body)
+                                     (into inputs (used others))))
+        keys     (vec (sort (set/difference shared scalars)))]
+    (when (and clause
+               (= 1 (count (filter negated? where)))
+               ;; Each part runs as a fragment or a relational query; other
+               ;; sources may not even capture a part alone.
+               (every? #(or (:native %)
+                            (inl/implements-protocol?
+                              source/IRelationalQuerySource (:source %)))
+                       (:entries compilation))
+               (seq others)
+               (or (not join?) (vector? (second clause)))
+               (seq keys)
+               (set/subset? (set keys) facts)
+               ;; A join variable the rest leaves unbound is not shared.
+               (set/subset? (set keys) (into inputs (used others)))
+               (instance? FindRel (:qfind parsed))
+               (every? #(= :variable (:kind %)) elements)
+               (empty? (:qwith parsed))
+               (empty? (:qhaving parsed))
+               (empty? (:qorder parsed))
+               (nil? (:qlimit parsed))
+               (nil? (:qoffset parsed))
+               (nil? (:qreturn-map parsed))
+               (nil? *math-context*)
+               (empty? (get-in compilation [:compiled :rules]))
+               (= 1 (count (get-in compilation [:prepared :groups]))))
+      (let [result (mapv :variable elements)
+            extra  (vec (remove (set result) keys))
+            query  (assoc parsed :qwith nil :qlimit nil :qoffset nil
+                          :qreturn-map nil)]
+        {:keys  keys
+         :width (count result)
+         :key-positions
+         (mapv #(.indexOf ^java.util.List (into result extra) %) keys)
+         :body  (assoc query
+                       :qfind (parser/->FindRel (mapv parser/->Variable keys))
+                       :qorig-where body
+                       :qwhere (parser/parse-where body))
+         :rest  (assoc query
+                       :qfind (parser/->FindRel
+                                (mapv parser/->Variable (into result extra)))
+                       :qorig-where others
+                       :qwhere (parser/parse-where others))}))))
+
+(defn try-anti!
+  "Run a relation with one top-level `not` as two queries on sessions
+  acquired once: the negated body alone, once, and the rest of the query
+  with the variables they share; then keep the rows of the rest whose
+  shared values the body did not return. Each runs as a fragment or as one
+  whole relational query. Return nil before acquisition otherwise."
+  [runtime compilation input execute? compile-prefix compile-branch]
+  (when-let [{:keys [width key-positions body rest]}
+             (anti-shape compilation input)]
+    (let [compilations (mapv #(assoc compilation :compiled
+                                     (:compiled (compile-branch %)))
+                             [body rest])
+          shapes       (mapv #(plan! runtime % input) compilations)
+          plans        (mapv (fn [shape branch]
+                               (when (nil? shape)
+                                 (relational/branch-plan! runtime branch
+                                                          input)))
+                             shapes compilations)]
+      (when (every? some? (map #(or %1 %2) shapes plans))
+        (let [readies (volatile! [])
+              primary (volatile! nil)]
+          (try
+            (when-let [prepared
+                       (reduce
+                         (fn [out shape]
+                           (if (nil? shape)
+                             (conj out nil)
+                             (if-let [ready (prepare-run! runtime shape input
+                                                          execute?
+                                                          compile-prefix)]
+                               (do (vswap! readies conj ready)
+                                   (conj out ready))
+                               (reduced nil))))
+                         [] shapes)]
+              (let [groups   (session/acquire! runtime
+                                               (:prepared compilation))
+                    parsed   (get-in compilation [:compiled :parsed])
+                    ;; Both parts' rows are internal; only the surviving
+                    ;; rows are results, charged by the result itself.
+                    branches (volatile! [])
+                    releases (volatile! [])
+                    release! (fn []
+                               (release-stage! branches)
+                               (run! #(%) @releases)
+                               (vreset! releases []))]
+                (try
+                  (let [hold!   #(vswap! branches conj %)
+                        [absent rows]
+                        (mapv (fn [branch ready plan]
+                                (if ready
+                                  (:result (run-prepared!
+                                             runtime branch ready groups
+                                             execute? nil true hold!))
+                                  (do (describe! runtime branch plan groups
+                                                 :relational-v1 :relational)
+                                      (when execute?
+                                        (relational/rows!
+                                          runtime
+                                          (assoc plan
+                                                 :group (first groups)
+                                                 :row-releases releases))))))
+                              compilations prepared plans)]
+                    (if-not execute?
+                      {:result nil :fragment? true}
+                      (let [seen      (QueryKey$KeySet.)
+                            ctl       (:control runtime)
+                            collected (spill/new-spillable-set
+                                        nil {:spill-threshold
+                                             Long/MAX_VALUE})]
+                        (doseq [row absent]
+                          (control/check-active! ctl)
+                          (.add seen (vec row)))
+                        (doseq [row rows]
+                          (control/check-active! ctl)
+                          (let [row (vec row)]
+                            (when-not (.contains seen
+                                                 (mapv row key-positions))
+                              (.cons ^clojure.lang.IPersistentCollection
+                                     collected
+                                     (subvec row 0 width)))))
+                        ;; The result charges the surviving rows next.
+                        (release!)
+                        {:fragment? true
+                         :result    (relational/finish! runtime parsed nil
+                                                        collected false)})))
+                  (finally (release!)))))
+            (catch Throwable e
+              (vreset! primary e)
+              (throw e))
+            (finally
+              (doseq [ready (reverse @readies)]
+                (try
+                  (close-after! @primary (:close ready))
+                  (catch Throwable e
+                    (vreset! primary e))))
+              (when-let [e @primary]
+                (throw e)))))))))

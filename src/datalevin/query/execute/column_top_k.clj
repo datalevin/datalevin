@@ -106,31 +106,32 @@
                :result (mapv result/tuple->persistent-vector page))))))
 
 (defn- execute-join
-  [database version parts ^ints slots
+  [database version schema parts ^ints slots
    {:keys [join primary tie desc reverse output filters]} summary offset]
-  (when-let [^ColumnLookupJoin lookup
-             (join/build database version join)]
-    (let [heap     (ColumnTopKHeap. (:window summary))
-          physical #(aget slots (int %))
-          key-slot (physical primary)
-          tie-slot (physical tie)
-          double?  (= ColumnInput/DOUBLE
-                      (.kind ^ColumnInput (first parts) key-slot))
-          width    (some (fn [^ColumnInput part]
-                           (when (pos? (.blockCount part))
-                             (.width (.block part 0))))
-                         parts)
-          sink     (reify Predicate
-                     (test [_ batch]
-                       (.scan heap ^ColumnInput$Batch batch key-slot tie-slot
-                              double? desc reverse)))]
-      (when (.batches lookup parts slots (physical (:slot join)) filters
-                      sink parallel/check!)
-        (let [slot #(if (= % (alength slots)) width (physical %))
-              dest (int-array (map slot output))
-              page (ColumnTopKHeap/finish [heap] dest offset parallel/check!)]
-          (assoc summary :matched (.matches lookup) :decoded (alength page)
-                 :result (mapv result/tuple->persistent-vector page)))))))
+  (join/with-hash database version schema join
+    (fn [^ColumnLookupJoin lookup mode]
+      (let [heap     (ColumnTopKHeap. (:window summary))
+            physical #(aget slots (int %))
+            key-slot (physical primary)
+            tie-slot (physical tie)
+            double?  (= ColumnInput/DOUBLE
+                        (.kind ^ColumnInput (first parts) key-slot))
+            width    (some (fn [^ColumnInput part]
+                             (when (pos? (.blockCount part))
+                               (.width (.block part 0))))
+                           parts)
+            sink     (reify Predicate
+                       (test [_ batch]
+                         (.scan heap ^ColumnInput$Batch batch key-slot tie-slot
+                                double? desc reverse)))]
+        (when (.batches lookup parts slots (physical (:slot join)) filters
+                        sink parallel/check!)
+          (let [slot #(if (= % (alength slots)) width (physical %))
+                dest (int-array (map slot output))
+                page (ColumnTopKHeap/finish [heap] dest offset parallel/check!)]
+            (assoc summary :matched (.matches lookup) :decoded (alength page)
+                   :build-source mode
+                   :result (mapv result/tuple->persistent-vector page))))))))
 
 (defn- attempt-local
   [database parsed window offset run? planned!]
@@ -159,8 +160,8 @@
                 (when planned! (planned!))
                 (cond
                   (not run?) summary
-                  join (execute-join database version parts slots plan
-                                     summary offset)
+                  join (execute-join database version schema parts slots
+                                     plan summary offset)
                   :else (execute lmdb version parts slots plan
                                  summary offset))))))))))
 

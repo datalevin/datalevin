@@ -1,5 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
-from queue import Queue
+from queue import Empty, Queue
 import time
 
 import pytest
@@ -85,3 +85,37 @@ def test_remote_updates_and_database_subscriptions(live_server):
         writer.transact([{":db/id": -4, ":name": "fourth"}])
         time.sleep(0.2)
         assert events.empty()
+
+
+def test_remote_subscription_can_query_and_stop_itself(live_server):
+    name = "python-subscription-view"
+    uri = live_server.database_uri(name)
+    opts = {":client-opts": {":pool-size": 1}}
+    with connect(uri, opts=opts) as reader, connect(uri, opts=opts) as writer:
+        events = Queue()
+        old_events = Queue()
+        assert listen_db(reader, old_events.put, key="watch") == "watch"
+
+        def refresh(event):
+            with reader.datalog_kv() as view:
+                value = view.get_value("app", "item")
+            unlisten_db(reader, "watch")
+            events.put((event, value))
+
+        with writer.datalog_kv() as view:
+            view.open_dbi("app")
+            assert listen_db(reader, refresh, key="watch") == "watch"
+            view.transact([[":put", "app", "item", "value"]])
+        assert events.get(timeout=5) == (
+            {":type": ":db-changed", ":db-name": name}, "value",
+        )
+        assert old_events.empty()
+
+        assert reader.listen_db(events.put) is not None
+        writer.transact([{":db/id": -1, ":name": "first"}])
+        assert events.get(timeout=5)[":type"] == ":db-changed"
+        reader.close()
+        assert not reader._db_listeners
+        writer.transact([{":db/id": -2, ":name": "second"}])
+        with pytest.raises(Empty):
+            events.get(timeout=0.2)

@@ -910,6 +910,17 @@ pip install -e '.[dev]'
 pytest
 ```
 
+For native remote development, build `datalevin-python` from the Rust
+workspace with `PYO3_PYTHON` pointed at the Python interpreter in `.venv`.
+Stage the extension as `datalevin._rust` alongside the Python package and
+set `DATALEVIN_BACKEND=native` when running remote tests. This backend supports
+prepared queries, pulls and KV point reads, acknowledgement-only writes,
+remote KV stores, Datalog KV views, and database change subscriptions.
+Use `with_transaction` for a Datalog or KV callback, or `kv.transaction()`
+for manual KV commit and abort. Prepare reads on the transaction handle to
+see staged writes. Open DBIs before starting a transaction. Native transaction
+callbacks currently require `timeout_ms=None`.
+
 The test suite also executes every case selected by the active release in the
 sibling `dtlvtest` golden spec. It discovers `../dtlvtest` automatically; set
 `DTLVTEST_ROOT=/path/to/dtlvtest` for a checkout elsewhere. The conformance

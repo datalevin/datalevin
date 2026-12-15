@@ -220,10 +220,10 @@ public final class GroupedAggregate {
                 Object[] row = group.values.clone();
                 for (int i = 0; i < operations.length; i++) {
                     row[i] = group.value(i);
-                    if (operations[i] == COUNT) row[i] = Math.toIntExact(group.count);
+                    if (operations[i] == COUNT) row[i] = group.cardinality();
                     else if (operations[i] == AVG) {
                         row[i] = ((Number) Numbers.divide(row[i],
-                                (Object) Integer.valueOf(Math.toIntExact(group.count)))).doubleValue();
+                                group.cardinality())).doubleValue();
                     }
                 }
                 return row;
@@ -239,6 +239,20 @@ public final class GroupedAggregate {
         private long count;
         private Group(int width) {
             values = new Object[width];
+        }
+
+        /** Count another row after a compiled lookup resolved this group. */
+        public void countRow() { count++; }
+
+        /** The initial group lookup already counted the first match. */
+        public void countMatches(long matches) {
+            count = Math.addExact(count, matches - 1);
+        }
+
+        // A streaming join can exceed the size of a JVM collection.
+        private Object cardinality() {
+            if (count <= Integer.MAX_VALUE) return Integer.valueOf((int) count);
+            return Long.valueOf(count);
         }
 
         // Keep a checked total in the existing value slot. No extra

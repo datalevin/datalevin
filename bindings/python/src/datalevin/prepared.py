@@ -5,6 +5,7 @@ from ._forms import Form
 from ._interop import _BINDINGS
 from ._java import call_java
 from ._native import current_registry, native_methods, native_scope
+from .errors import DatalevinConfigurationError
 
 
 def _view(view):
@@ -28,10 +29,11 @@ class PreparedRead:
     of the remaining :in values, excluding the prepared database source.
     """
 
-    def __init__(self, handle, *, query=False, typed=False):
+    def __init__(self, handle, *, query=False, typed=False, native=False):
         self._handle = handle
         self._query = query
         self._typed = typed
+        self._native = native
         self._native_registry = current_registry()
 
     def raw_handle(self):
@@ -40,6 +42,12 @@ class PreparedRead:
     def execute(self, *args):
         if len(args) not in (1, 2):
             raise TypeError("execute expects input or view, input")
+        if self._native:
+            if len(args) == 2:
+                raise DatalevinConfigurationError(
+                    "Remote prepared reads reject an explicit view."
+                )
+            return self._handle.execute(args[0])
         value = args[-1]
         if self._query:
             from .connection import Connection
@@ -58,12 +66,20 @@ class PreparedRead:
 
 def prepare_pull(database, selector, opts=None):
     """Prepare a pull against a Connection or Database, with optional pull opts."""
+    from ._rust_backend import Connection as NativeConnection
+
+    if isinstance(database, NativeConnection):
+        return database.prepare_pull(selector, opts)
     with native_scope(database._native_registry):
         return PreparedRead(_BINDINGS.prepare_pull(_view(database), _form(selector), opts))
 
 
 def prepare_query(database, query):
     """Prepare a query; execute with the remaining input values as one sequence."""
+    from ._rust_backend import Connection as NativeConnection
+
+    if isinstance(database, NativeConnection):
+        return database.prepare_query(query)
     with native_scope(database._native_registry):
         return PreparedRead(
             _BINDINGS.prepare_query(_view(database), _form(query)),
@@ -73,6 +89,10 @@ def prepare_query(database, query):
 
 def prepare_get_value(kv, dbi_name, k_type=None, v_type=None, ignore_key=True):
     """Prepare a KV point read. Types default to data; results default to values."""
+    from ._rust_backend import KV as NativeKV
+
+    if isinstance(kv, NativeKV):
+        return kv.prepare_get_value(dbi_name, k_type, v_type, ignore_key)
     with native_scope(kv._native_registry):
         return PreparedRead(_BINDINGS.prepare_get_value(
             kv.raw_handle(), dbi_name, k_type, v_type, ignore_key,

@@ -403,10 +403,12 @@
                  (tgt-steps merge-index) bm join-attr))
         tgt-steps))))
 
-(defn column-sip-relation
-  "A merge puts the target in entity order. Filter its primitive join key
-  before projecting payloads. Preserve narrow AVE ranges and small probes."
-  [{:keys [^Store store attrs right-key]} steps attr bitmap cardinality]
+(def ^:dynamic *stream-sip?* true)
+
+(defn- with-column-sip
+  "A merge puts the target in entity order. Preserve narrow AVE ranges
+  and small probes. Consume selected offsets under the projection lease."
+  [{:keys [^Store store attrs right-key]} attr bitmap cardinality consume]
   (when (and store
              (< 1 (count attrs))
              (pos? right-key)
@@ -430,35 +432,70 @@
                          (or (not= attr (first attrs))
                              (cols/broad-scan?
                                rows (i/av-range-size store attr low high))))
-                (let [test  (ColumnFilter/member right-key bitmap
-                                                 parallel/check!)
-                      tests (into-array ColumnFilter [test])
-                      cols  (cols/cols->attrs (:cols (peek steps)))
-                      out   (int-array (range (count cols)))]
-                  (when-let [tuples (columns/project lmdb snapshot parts slots
-                                                     tests out)]
-                    (r/relation! cols tuples)))))))))))
+                (let [test (ColumnFilter/member right-key bitmap
+                                                parallel/check!)]
+                  (consume lmdb snapshot parts slots
+                           (into-array ColumnFilter [test])))))))))))
 
-(defn- sip-target-relation
-  [database steps bitmap cardinality attr step-type execute-steps target]
-  (let [init (first steps)
-        indexed
-        (when (and (:sip-lookup init)
-                   (<= (long cardinality) (long c/hash-join-max-probe-keys))
-                   (not (db/pending-tx-cache? database)))
-          (let [domain {:bitmap bitmap :domain-size cardinality}
-                target {:attr attr :initial-rows (:mcount init)}]
-            (when-let [keys (:keys (hash-probe-cost database target domain))]
-              (indexed-sip-init database init attr keys (:sip-lookup init)))))]
-    ;; The postings already enforce bitmap membership. Keep the original merge
-    ;; (including its own predicates) when replacing the initialization.
-    (or (when-not indexed
-          (column-sip-relation target steps attr bitmap cardinality))
-        (execute-steps nil database
+(defn column-sip-relation
+  "Return the filtered target, or ::joined after streaming to a supplied
+  sink. A rejected input has emitted nothing and can use ordinary tuples."
+  ([target steps attr bitmap cardinality]
+   (column-sip-relation target steps attr bitmap cardinality nil nil))
+  ([{:keys [width left-key right-key] :as target} steps attr bitmap
+    cardinality input sink]
+   (with-column-sip
+     target attr bitmap cardinality
+     (fn [lmdb snapshot parts slots tests]
+       (if (and *stream-sip?*
+                (instance? Collection sink)
+                (ColumnHashJoin/join input width left-key parts slots right-key
+                                     tests sink parallel/check!))
+         ::joined
+         (let [cols (cols/cols->attrs (:cols (peek steps)))
+               out  (int-array (range (count cols)))]
+           (when-let [ts (columns/project lmdb snapshot parts slots tests out)]
+             (r/relation! cols ts))))))))
+
+(defn- indexed-sip
+  [database steps attr bitmap cardinality]
+  (let [init (first steps)]
+    (when (and (:sip-lookup init)
+               (<= (long cardinality) (long c/hash-join-max-probe-keys))
+               (not (db/pending-tx-cache? database)))
+      (let [domain {:bitmap bitmap :domain-size cardinality}
+            target {:attr attr :initial-rows (:mcount init)}]
+        (when-let [keys (:keys (hash-probe-cost database target domain))]
+          (indexed-sip-init database init attr keys (:sip-lookup init)))))))
+
+(defn- sip-join-into
+  [database steps bitmap cardinality attr step-type execute-steps target
+   in-cols input sink src]
+  (let [indexed (indexed-sip database steps attr bitmap cardinality)
+        target  (when-not indexed target)
+        ;; Overlap the ordinary target scan with the upstream expansion.
+        ;; Only wait first when we can probe a resident projection.
+        wait?   (and src
+                     target
+                     *stream-sip?*
+                     (instance? Collection sink)
+                     (< (long c/sip-range-threshold) (long cardinality))
+                     (let [store ^Store (:store target)]
+                       (columns/available? (.-column-pool store) (.-lmdb store)
+                                           (:attrs target) 1.0)))]
+    (when wait? (p/drain-to src input))
+    (let [ready? (or (nil? src) wait?)
+          rel    (or (column-sip-relation target steps attr bitmap cardinality
+                                          input (when ready? sink))
+                     (execute-steps nil database
                        (if indexed
                          (assoc steps 0 indexed)
                          (apply-sip-to-tgt-steps
-                           steps bitmap attr step-type))))))
+                           steps bitmap attr step-type))))]
+      (when-not ready? (p/drain-to src input))
+      (when-not (identical? ::joined rel)
+        (hash-join-execute-into in-cols rel input sink))
+      sink)))
 
 (defn sip-execute-pipe
   "Execute hash join with SIP (Sideways Information Passing) optimization.
@@ -470,9 +507,8 @@
         bm          (build-sip-bitmap input col-idx)
         cardinality (b/bitmap64-cardinality bm)]
     (when (pos? cardinality)
-      (let [tgt-rel (sip-target-relation db tgt-steps bm cardinality join-attr
-                                         step-type execute-steps target)]
-        (hash-join-execute-into in-cols tgt-rel input sink)))))
+      (sip-join-into db tgt-steps bm cardinality join-attr step-type
+                     execute-steps target in-cols input sink nil))))
 
 (defn sip-hash-join-execute
   "Execute hash join with SIP optimization (for -execute path)"
@@ -484,11 +520,9 @@
           bm          (build-sip-bitmap input col-idx)
           cardinality (b/bitmap64-cardinality bm)]
       (if (pos? cardinality)
-        (let [tgt-rel (sip-target-relation db tgt-steps bm cardinality join-attr
-                                           step-type execute-steps target)
-              out     (FastList. cardinality)]
-          (hash-join-execute-into in-cols tgt-rel input out)
-          out)
+        (sip-join-into db tgt-steps bm cardinality join-attr step-type
+                       execute-steps target in-cols input
+                       (FastList. cardinality) nil)
         (FastList.)))))
 
 (defn reusable-sip-hash-join-execute
@@ -497,28 +531,15 @@
    step-type execute-steps & [target]]
   (if (and input
            (pos? (.size ^List input)))
-    (let [tgt-rel (sip-target-relation db tgt-steps bitmap
-                                       (b/bitmap64-cardinality bitmap)
-                                       target-attr step-type execute-steps
-                                       target)
-          out     (FastList. (.size ^List input))]
-      (hash-join-execute-into in-cols tgt-rel input out)
-      out)
+    (sip-join-into db tgt-steps bitmap (b/bitmap64-cardinality bitmap)
+                   target-attr step-type execute-steps target in-cols
+                   input (FastList. (.size ^List input)) nil)
     (FastList.)))
 
 (defn reusable-sip-hash-join-execute-pipe
-  "Push a captured domain into the target scan before draining expanded input."
+  "Join with a captured domain while overlapping independent storage scans."
   [db target-attr in-cols tgt-steps src sink bitmap
    step-type execute-steps & [target]]
-  ;; The or-join publishes its domain before the expanded AVE scan.
-  ;; Keep both storage scans concurrent.
-  (let [tgt-rel (sip-target-relation db tgt-steps bitmap
-                                     (b/bitmap64-cardinality bitmap)
-                                     target-attr step-type execute-steps target)
-        input   (FastList.)]
-    (when src
-      (loop []
-        (when-let [tuple (p/produce src)]
-          (.add input tuple)
-          (recur))))
-    (hash-join-execute-into in-cols tgt-rel input sink)))
+  (sip-join-into db tgt-steps bitmap (b/bitmap64-cardinality bitmap)
+                 target-attr step-type execute-steps target in-cols
+                 (FastList.) sink src))

@@ -19,7 +19,8 @@
    [datalevin.cpp ColumnFilter ColumnInput EavColumns]
    [datalevin.storage Store]
    [java.util ArrayList Date]
-   [java.util.concurrent.atomic AtomicLong]))
+   [java.util.concurrent.atomic AtomicLong]
+   [org.eclipse.collections.impl.list.mutable FastList]))
 
 (def schema
   {:group {:db/valueType :db.type/string}
@@ -131,6 +132,7 @@
     (is (= :build (:mode (run @conn wide))))
     (let [plan (:fused-aggregation (d/explain {:run? true} scalar @conn))]
       (is (= :reuse (get-in plan [:columnar :mode])))
+      (is (= :jvm (get-in plan [:columnar :pipeline])))
       (is (= :jvm (:row-execution plan)))
       (is (= 6.0 (d/q scalar @conn))))
     (let [average (assoc scalar 1 '(avg ?x))]
@@ -251,7 +253,9 @@
               '[:find ?g (sum ?x) (count ?e)
                 :where [?e :group ?g] [?e :v ?v] [?e :price ?p]
                 [(>= ?v 2)] [(< ?p 1.0)] [(* ?p ?v) ?x]]]
-          (is (= 2 (:filters (run @conn filtered))))
+          (let [report (run @conn filtered)]
+            (is (= 2 (:filters report)))
+            (is (nil? (:pipeline report))))
           (is (= #{["a" (double n) n]} (set (d/q filtered @conn))))
           (is (nil? (columns/with-input
                       (.-column-pool store) store (.-lmdb store)
@@ -560,6 +564,36 @@
             (is (nil? (hash-join/column-sip-relation
                         target target-steps :v (b/bitmap64 keys) 2))))
           (is (= expected (mapv vec (join))))
+          (let [stream #(hash-join/column-sip-relation
+                          target target-steps :v domain 2 %1 %2)
+                out    (ArrayList.)
+                left   (FastList. ^java.util.Collection input)]
+            (is (= ::hash-join/joined (stream input out)))
+            (is (= expected (mapv vec out)))
+            (.clear out)
+            (plan/sip-execute-pipe db link '?v cols target-steps left out)
+            (is (= expected (mapv vec out)))
+            (testing "a mixed key input preserves the tuple fallback"
+              (.clear out)
+              (let [mixed (conj input (object-array [:z 1.5]))]
+                (is (= 2 (count (:tuples (stream mixed out))))))
+              (is (.isEmpty out)))
+            (testing "the count sink retains its cardinality-only path"
+              (let [total (volatile! 0)]
+                (plan/sip-execute-pipe db link '?v cols target-steps left
+                                       (hash-join/->HashJoinCountSink total))
+                (is (= 4 @total))))
+            (testing "never retry a sink failure"
+              (let [sink (proxy [ArrayList] []
+                           (add [row]
+                             (if (.isEmpty out)
+                               (.add out row)
+                               (throw (IllegalStateException. "stop")))))]
+                (is (thrown-with-msg? IllegalStateException #"stop"
+                                      (plan/sip-execute-pipe
+                                        db link '?v cols target-steps
+                                        left sink)))
+                (is (= [(first expected)] (mapv vec out))))))
           (is (= expected (mapv vec (plan/reusable-sip-hash-join-execute
                                       db :v cols target-steps input domain))))
           (let [out (ArrayList.)]

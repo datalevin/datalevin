@@ -81,9 +81,11 @@ pub(crate) struct Router {
 #[derive(Default)]
 struct RouterState {
     pools: HashMap<String, Arc<Pool>>,
-    /// Where writes go first.
-    write_endpoint: Option<String>,
-    /// Where reads of a database go first, before `write_endpoint`.
+    /// Where writes to a database go first. Each database has its
+    /// own: databases on one server can have leaders on different
+    /// members.
+    write_endpoints: HashMap<String, String>,
+    /// Where reads of a database go first, before its write endpoint.
     read_endpoints: HashMap<String, String>,
     /// The members of each database, from its open or a rejection.
     members: HashMap<String, Vec<String>>,
@@ -183,9 +185,10 @@ impl Router {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// The endpoint writes go to first, if not the client's own.
-    pub(crate) fn write_endpoint(&self) -> Option<String> {
-        self.lock().write_endpoint.clone()
+    /// The endpoint writes to a database go to first, if not the
+    /// client's own.
+    pub(crate) fn write_endpoint(&self, db_name: &str) -> Option<String> {
+        self.lock().write_endpoints.get(db_name).cloned()
     }
 
     /// The members the client knows of for a database.
@@ -232,7 +235,18 @@ impl Router {
             rounds: 1,
             ..Outcome::default()
         };
-        match home.request(req, deadline) {
+        // Keep local retries when there is no alternate to try.
+        let retry_transport = self.retry_timeout.is_zero()
+            || route == Route::Other
+            || !req.transport_replay_safe()
+            || !db_name.is_some_and(|db| {
+                let state = self.lock();
+                let Some(members) = state.members.get(db) else {
+                    return false;
+                };
+                members.iter().any(|endpoint| endpoint != &self.home)
+            });
+        match home.request_with_replay(req, deadline, retry_transport) {
             Ok(Response::Error(error)) => self.after_refusal(home, req, error, outcome, deadline),
             Ok(response) => {
                 self.after_success(&self.home, req, &response);
@@ -318,7 +332,9 @@ impl Router {
             };
             &*other
         };
-        match pool.request(req, deadline) {
+        let replay_safe = req.transport_replay_safe();
+        let retry_transport = self.retry_timeout.is_zero() || !replay_safe;
+        match pool.request_with_replay(req, deadline, retry_transport) {
             Ok(Response::Error(error)) => Ok(Attempt::Refused(error)),
             Ok(response) => {
                 self.after_success(endpoint, req, &response);
@@ -348,6 +364,23 @@ impl Router {
         }
     }
 
+    /// The endpoint, other than home, a request goes to first: the one
+    /// that last served its database. A read of a database without one
+    /// goes where its writes go.
+    fn preferred_endpoint(&self, route: Route, db_name: Option<&str>) -> Option<String> {
+        let db = db_name?;
+        let state = self.lock();
+        let endpoint = match route {
+            Route::Read => state
+                .read_endpoints
+                .get(db)
+                .or(state.write_endpoints.get(db)),
+            Route::Write => state.write_endpoints.get(db),
+            Route::Other => None,
+        };
+        endpoint.filter(|endpoint| **endpoint != self.home).cloned()
+    }
+
     /// Try the endpoint the client prefers for this request. `Err`
     /// sends the request on through the client's own pool, with the
     /// unknown outcome of a write the preferred endpoint lost.
@@ -360,18 +393,7 @@ impl Router {
         req: &Request,
         deadline: Instant,
     ) -> Result<std::result::Result<Response, Option<Error>>> {
-        let endpoint = {
-            let state = self.lock();
-            match route {
-                Route::Read => db_name
-                    .and_then(|db| state.read_endpoints.get(db))
-                    .or(state.write_endpoint.as_ref())
-                    .cloned(),
-                Route::Write => state.write_endpoint.clone(),
-                Route::Other => None,
-            }
-        };
-        let Some(endpoint) = endpoint.filter(|endpoint| *endpoint != self.home) else {
+        let Some(endpoint) = self.preferred_endpoint(route, db_name) else {
             return Ok(Err(None));
         };
         match self.attempt(home, &endpoint, req, deadline)? {
@@ -400,14 +422,10 @@ impl Router {
     }
 
     fn forget(&self, route: Route, db_name: Option<&str>) {
+        let Some(db) = db_name else { return };
         let mut state = self.lock();
-        match (route, db_name) {
-            (Route::Read, Some(db)) => {
-                if state.read_endpoints.remove(db).is_none() {
-                    state.write_endpoint = None;
-                }
-            }
-            _ => state.write_endpoint = None,
+        if route != Route::Read || state.read_endpoints.remove(db).is_none() {
+            state.write_endpoints.remove(db);
         }
     }
 
@@ -512,16 +530,16 @@ impl Router {
                 }
                 let endpoint = pending[index].clone();
                 index += 1;
-                match self.attempt(home, &endpoint, req, deadline)? {
-                    Attempt::Done(response) => {
+                match self.attempt(home, &endpoint, req, deadline) {
+                    Ok(Attempt::Done(response)) => {
                         self.prefer(route, db_name.as_deref(), &endpoint);
                         return Ok(response);
                     }
-                    Attempt::Failed(error) => {
+                    Ok(Attempt::Failed(error)) => {
                         outcome.record(&endpoint, "exception", &error);
                         outcome.fail(error);
                     }
-                    Attempt::Refused(error)
+                    Ok(Attempt::Refused(error))
                         if is_retryable_write_reject(&error)
                             || is_retryable_read_reject(&error) =>
                     {
@@ -536,11 +554,16 @@ impl Router {
                         wait = wait.max(retry_after(&error));
                         outcome.refusal = Some(error);
                     }
-                    Attempt::Refused(error) => {
+                    Ok(Attempt::Refused(error)) => {
                         outcome.record(&endpoint, "error-response", &error);
                         outcome.refusal = Some(error);
                         return outcome.end(false);
                     }
+                    Err(error) if outcome.uncertain.is_some() => {
+                        outcome.record(&endpoint, "exception", &error);
+                        return outcome.end(false);
+                    }
+                    Err(error) => return Err(error),
                 }
             }
             let now = Instant::now();
@@ -558,16 +581,14 @@ impl Router {
     }
 
     fn prefer(&self, route: Route, db_name: Option<&str>, endpoint: &str) {
+        let Some(db) = db_name else { return };
         let mut state = self.lock();
-        match (route, db_name) {
-            (Route::Read, Some(db)) => {
-                state
-                    .read_endpoints
-                    .insert(db.to_string(), endpoint.to_string());
-            }
-            (Route::Read, None) | (Route::Other, _) => {}
-            (Route::Write, _) => state.write_endpoint = Some(endpoint.to_string()),
-        }
+        let endpoints = match route {
+            Route::Read => &mut state.read_endpoints,
+            Route::Write => &mut state.write_endpoints,
+            Route::Other => return,
+        };
+        endpoints.insert(db.to_string(), endpoint.to_string());
     }
 
     fn learn(&self, db_name: &str, endpoints: &[String]) {
@@ -855,6 +876,55 @@ mod tests {
             error_endpoints(&error),
             ["10.0.0.11:8898", "10.0.0.13:8898", "10.0.0.12:8898"]
         );
+    }
+
+    #[test]
+    fn each_database_keeps_its_own_preferred_endpoints() {
+        let router = Router::new(
+            "home:8898".into(),
+            None,
+            None,
+            WireOpts::default(),
+            1,
+            Duration::from_secs(1),
+            DEFAULT_RETRY_DELAY,
+        );
+        // A write to "a" was redirected to a's leader.
+        router.prefer(Route::Write, Some("a"), "leader-a:8898");
+        let preferred = |route, db| router.preferred_endpoint(route, Some(db));
+        assert_eq!(
+            preferred(Route::Write, "a").as_deref(),
+            Some("leader-a:8898")
+        );
+        assert_eq!(
+            preferred(Route::Read, "a").as_deref(),
+            Some("leader-a:8898")
+        );
+        // "b" has its own leader, possibly home: a's must not apply.
+        assert_eq!(preferred(Route::Write, "b"), None);
+        assert_eq!(preferred(Route::Read, "b"), None);
+        assert_eq!(router.write_endpoint("b"), None);
+        // A request with no database prefers nothing.
+        assert_eq!(router.preferred_endpoint(Route::Write, None), None);
+
+        router.prefer(Route::Write, Some("b"), "leader-b:8898");
+        router.prefer(Route::Read, Some("b"), "reader-b:8898");
+        // Forgetting b's read endpoint leaves its write endpoint, and a's.
+        router.forget(Route::Read, Some("b"));
+        assert_eq!(
+            preferred(Route::Read, "b").as_deref(),
+            Some("leader-b:8898")
+        );
+        // Forgetting b's write endpoint leaves a's.
+        router.forget(Route::Write, Some("b"));
+        assert_eq!(preferred(Route::Write, "b"), None);
+        assert_eq!(
+            preferred(Route::Write, "a").as_deref(),
+            Some("leader-a:8898")
+        );
+        // The client's own server is never a preferred endpoint.
+        router.prefer(Route::Write, Some("c"), "home:8898");
+        assert_eq!(preferred(Route::Write, "c"), None);
     }
 
     #[test]

@@ -51,6 +51,7 @@ pub use search::SearchEngine;
 
 use datalevin_codec::nippy::Value as NippyValue;
 use std::fmt;
+#[cfg(feature = "client")]
 use std::time::Duration;
 
 /// Facade error: kind mirrors the JVM `:error` key; message is the JVM
@@ -207,6 +208,8 @@ pub(crate) fn to_nippy(value: &Value) -> Result<NippyValue> {
 pub struct KvDatabase {
     conn: Connection,
     pub name: String,
+    #[cfg(feature = "client")]
+    owned: bool,
 }
 
 fn check_dbi_name(dbi: &str) -> Result<()> {
@@ -255,21 +258,7 @@ impl KvDatabase {
     /// Names of the DBIs in this store.
     #[cfg(feature = "client")]
     pub fn list_dbis(&self) -> Result<Vec<String>> {
-        let req = client_request("list-dbis", &self.name, None);
-        let names = match self.conn.client()?.call(&req).map_err(Error::from)? {
-            Value::Nil => Vec::new(),
-            Value::Vector(names) | Value::List(names) | Value::Set(names) => names,
-            other => {
-                return Err(Error::new(
-                    ErrorKind::Protocol(format!("unexpected list-dbis result {other:?}")),
-                    "Unexpected list-dbis result",
-                ));
-            }
-        };
-        names
-            .iter()
-            .map(|name| String::try_from(name).map_err(Error::from))
-            .collect()
+        kv_list_dbis(self.conn.client()?, &self.name, false)
     }
 
     /// Remove every pair of a DBI.
@@ -381,11 +370,14 @@ impl KvDatabase {
         }
     }
 
-    /// Close this remote KV store (`:close-kv`). The underlying
-    /// connection stays open for other handles.
+    /// Close a store opened through [`Connection::kv_database`].
+    /// The underlying connection remains available to other stores.
     pub fn close(&self) -> Result<Value> {
         #[cfg(feature = "client")]
         {
+            if !self.owned {
+                return Ok(Value::Nil);
+            }
             let req = client_request("close-kv", &self.name, None);
             self.conn.client()?.call(&req).map_err(Error::from)
         }
@@ -435,6 +427,16 @@ pub struct KvTransaction {
 }
 
 impl KvTransaction {
+    /// Borrow this transaction's KV operations without owning its lifecycle.
+    #[cfg(feature = "client")]
+    pub fn kv_view(&self) -> KvTransactionView<'_> {
+        KvTransactionView {
+            db: &self.store.name,
+            conn: &self.store.conn,
+            client: &self.client,
+        }
+    }
+
     /// Always refused, without contacting the server: open every DBI
     /// with [`KvDatabase::open_dbi`] before starting the transaction.
     /// The server opens a DBI under the database's write slot, which
@@ -464,22 +466,13 @@ impl KvTransaction {
         v_type: &Value,
         ignore_key: bool,
     ) -> Result<Option<Value>> {
-        check_dbi_name(dbi)?;
         #[cfg(feature = "client")]
         {
-            kv_get_value(
-                &self.client,
-                &self.store.name,
-                dbi,
-                key,
-                k_type,
-                v_type,
-                ignore_key,
-                true,
-            )
+            self.kv_view().get_value(dbi, key, k_type, v_type, ignore_key)
         }
         #[cfg(not(feature = "client"))]
         {
+            check_dbi_name(dbi)?;
             let _ = (dbi, key, k_type, v_type, ignore_key);
             Err(Error::unsupported_feature("client feature disabled"))
         }
@@ -493,23 +486,15 @@ impl KvTransaction {
         k_type: &Value,
         v_type: &Value,
     ) -> Result<Value> {
-        if let Some(dbi) = dbi {
-            check_dbi_name(dbi)?;
-        }
         #[cfg(feature = "client")]
         {
-            kv_transact(
-                &self.client,
-                &self.store.name,
-                dbi,
-                txs,
-                k_type,
-                v_type,
-                true,
-            )
+            self.kv_view().transact(dbi, txs, k_type, v_type)
         }
         #[cfg(not(feature = "client"))]
         {
+            if let Some(dbi) = dbi {
+                check_dbi_name(dbi)?;
+            }
             let _ = (dbi, txs, k_type, v_type);
             Err(Error::unsupported_feature("client feature disabled"))
         }
@@ -542,6 +527,81 @@ impl KvTransaction {
     }
 }
 
+/// A KV view borrowing an open KV or Datalog transaction.
+#[cfg(feature = "client")]
+pub struct KvTransactionView<'a> {
+    db: &'a str,
+    conn: &'a Connection,
+    client: &'a datalevin_client::Client,
+}
+
+#[cfg(feature = "client")]
+impl KvTransactionView<'_> {
+    /// Read a key through the transaction's client.
+    pub fn get_value(
+        &self,
+        dbi: &str,
+        key: &Value,
+        k_type: &Value,
+        v_type: &Value,
+        ignore_key: bool,
+    ) -> Result<Option<Value>> {
+        check_dbi_name(dbi)?;
+        kv_get_value(
+            self.client,
+            self.db,
+            dbi,
+            key,
+            k_type,
+            v_type,
+            ignore_key,
+            true,
+        )
+    }
+
+    /// Stage KV writes in the owning transaction.
+    pub fn transact(
+        &self,
+        dbi: Option<&str>,
+        txs: &Value,
+        k_type: &Value,
+        v_type: &Value,
+    ) -> Result<Value> {
+        if let Some(dbi) = dbi {
+            check_dbi_name(dbi)?;
+        }
+        kv_transact(self.client, self.db, dbi, txs, k_type, v_type, true)
+    }
+
+    /// Names of the DBIs visible inside the transaction.
+    pub fn list_dbis(&self) -> Result<Vec<String>> {
+        kv_list_dbis(self.client, self.db, true)
+    }
+}
+
+#[cfg(feature = "client")]
+fn kv_list_dbis(
+    client: &datalevin_client::Client,
+    db: &str,
+    writing: bool,
+) -> Result<Vec<String>> {
+    let req = client_request("list-dbis", db, None).writing(writing);
+    let names = match client.call(&req).map_err(Error::from)? {
+        Value::Nil => Vec::new(),
+        Value::Vector(names) | Value::List(names) | Value::Set(names) => names,
+        other => {
+            let detail = format!("unexpected list-dbis result {other:?}");
+            return Err(Error::new(
+                ErrorKind::Protocol(detail),
+                "Unexpected list-dbis result",
+            ));
+        }
+    };
+    names.iter()
+        .map(|name| String::try_from(name).map_err(Error::from))
+        .collect()
+}
+
 #[cfg(feature = "client")]
 fn kv_get_value(
     client: &datalevin_client::Client,
@@ -553,6 +613,22 @@ fn kv_get_value(
     ignore_key: bool,
     writing: bool,
 ) -> Result<Option<Value>> {
+    let req = kv_get_request(db, dbi, key, k_type, v_type, ignore_key)?;
+    match client.call(&req.writing(writing)).map_err(Error::from)? {
+        Value::Nil => Ok(None),
+        value => Ok(Some(value)),
+    }
+}
+
+#[cfg(feature = "client")]
+fn kv_get_request(
+    db: &str,
+    dbi: &str,
+    key: &Value,
+    k_type: &Value,
+    v_type: &Value,
+    ignore_key: bool,
+) -> Result<datalevin_client::Request> {
     let args = NippyValue::Vector(vec![
         NippyValue::Text(dbi.to_string()),
         to_nippy(key)?,
@@ -560,11 +636,7 @@ fn kv_get_value(
         to_nippy(v_type)?,
         NippyValue::Bool(ignore_key),
     ]);
-    let req = client_request("get-value", db, Some(args)).writing(writing);
-    match client.call(&req).map_err(Error::from)? {
-        Value::Nil => Ok(None),
-        value => Ok(Some(value)),
-    }
+    Ok(client_request("get-value", db, Some(args)))
 }
 
 #[cfg(feature = "client")]
@@ -603,6 +675,17 @@ pub struct Database {
 impl Database {
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// Access application DBIs through this Datalog database's session.
+    #[cfg(feature = "client")]
+    pub fn datalog_kv(&self) -> Result<KvDatabase> {
+        self.conn.check_open()?;
+        Ok(KvDatabase {
+            conn: self.conn.clone(),
+            name: self.name.clone(),
+            owned: false,
+        })
     }
 
     /// Open-time info (`:db-info`): schema, counts, last-modified.
@@ -823,7 +906,7 @@ impl Database {
     /// number, matching the JVM `:pull` wire shape.
     #[cfg(feature = "client")]
     pub fn pull_value(&self, pattern: &Value, entity: &Value) -> Result<Value> {
-        let args = pull_args(pattern, entity)?;
+        let args = pull_args(pattern, entity, None)?;
         let req = client_request("pull", &self.name, Some(args));
         self.conn.client()?.call(&req).map_err(Error::from)
     }
@@ -877,7 +960,9 @@ impl Database {
     pub fn transact_with_op(&self, tx_data: &Value, client_op_id: [u8; 16]) -> Result<Value> {
         #[cfg(feature = "client")]
         {
-            let req = build_tx_request(&self.name, tx_data, client_op_id, false)?;
+            let req = build_tx_request(
+                "tx-data+db-info", &self.name, tx_data, client_op_id, false,
+            )?;
             let report = self.conn.client()?.call(&req).map_err(Error::from)?;
             Ok(normalize_tx_report(report))
         }
@@ -886,6 +971,22 @@ impl Database {
             let _ = (tx_data, client_op_id);
             Err(Error::unsupported_feature("client feature disabled"))
         }
+    }
+
+    /// Commit a transaction and return after the server acknowledges it.
+    #[cfg(feature = "client")]
+    pub fn transact_ack(&self, tx_data: &Value) -> Result<()> {
+        self.transact_ack_with_op(tx_data, new_uuid_bytes())
+    }
+
+    /// Retry an acknowledgement-only transaction with its original ID.
+    #[cfg(feature = "client")]
+    pub fn transact_ack_with_op(
+        &self,
+        tx_data: &Value,
+        client_op_id: [u8; 16],
+    ) -> Result<()> {
+        tx_ack(self.conn.client()?, &self.name, tx_data, client_op_id, false)
     }
 
     /// Open one explicit Datalog transaction (`:open-transact`) on a
@@ -927,6 +1028,29 @@ pub struct Transaction {
 }
 
 impl Transaction {
+    /// Borrow the application DBIs using the Datalog transaction's client.
+    #[cfg(feature = "client")]
+    pub fn datalog_kv(&self) -> KvTransactionView<'_> {
+        KvTransactionView {
+            db: &self.db.name,
+            conn: &self.db.conn,
+            client: &self.client,
+        }
+    }
+
+    /// Database metadata visible inside this transaction.
+    #[cfg(feature = "client")]
+    pub fn info(&self) -> Result<Value> {
+        let req = tx_client_request("db-info", &self.db.name, None);
+        self.client.call(&req).map_err(Error::from)
+    }
+
+    /// Stage Datalog changes and acknowledge them inside this transaction.
+    #[cfg(feature = "client")]
+    pub fn transact_ack(&self, tx_data: &Value) -> Result<()> {
+        tx_ack(&self.client, &self.db.name, tx_data, new_uuid_bytes(), true)
+    }
+
     /// Load datoms into this transaction, as [`Database::load_datoms`]
     /// does; they commit with it.
     pub fn load_datoms(&self, datoms: &[Datom]) -> Result<()> {
@@ -981,7 +1105,7 @@ impl Transaction {
     pub fn pull_value(&self, pattern: &Value, entity: &Value) -> Result<Value> {
         #[cfg(feature = "client")]
         {
-            let args = pull_args(pattern, entity)?;
+            let args = pull_args(pattern, entity, None)?;
             let req = tx_client_request("pull", &self.db.name, Some(args));
             self.client.call(&req).map_err(Error::from)
         }
@@ -998,8 +1122,14 @@ impl Transaction {
     pub fn transact(&self, tx_data: &Value) -> Result<Value> {
         #[cfg(feature = "client")]
         {
-            let req =
-                build_tx_request(&self.db.name, tx_data, new_uuid_bytes(), false)?.writing(true);
+            let req = build_tx_request(
+                "tx-data+db-info",
+                &self.db.name,
+                tx_data,
+                new_uuid_bytes(),
+                false,
+            )?
+            .writing(true);
             let report = self.client.call(&req).map_err(Error::from)?;
             Ok(normalize_tx_report(report))
         }
@@ -1152,6 +1282,7 @@ fn load_datoms(
 #[cfg(feature = "client")]
 const WIRE_DATOM_BATCH_SIZE: usize = 1000;
 
+#[cfg(feature = "client")]
 fn client_request(ty: &str, db: &str, args: Option<NippyValue>) -> datalevin_client::Request {
     let argv = match args {
         Some(NippyValue::Vector(items)) => {
@@ -1219,11 +1350,15 @@ fn records_as_maps(value: NippyValue) -> NippyValue {
 
 /// Pull arguments in the JVM `:pull` wire shape.
 #[cfg(feature = "client")]
-fn pull_args(pattern: &Value, entity: &Value) -> Result<NippyValue> {
+fn pull_args(
+    pattern: &Value,
+    entity: &Value,
+    opts: Option<&Value>,
+) -> Result<NippyValue> {
     Ok(NippyValue::Vector(vec![
         to_nippy(pattern)?,
         to_nippy(entity)?,
-        NippyValue::Null,
+        opts.map(to_nippy).transpose()?.unwrap_or(NippyValue::Null),
     ]))
 }
 
@@ -1235,6 +1370,30 @@ fn finish_transaction(client: &datalevin_client::Client, ty: &str, db: &str) -> 
     let req = tx_client_request(ty, db, None);
     client.call(&req).map_err(Error::from)?;
     Ok(())
+}
+
+#[cfg(feature = "client")]
+fn tx_ack(
+    client: &datalevin_client::Client,
+    db: &str,
+    tx_data: &Value,
+    client_op_id: [u8; 16],
+    writing: bool,
+) -> Result<()> {
+    let req = build_tx_request("tx-data-ack", db, tx_data, client_op_id, false)?;
+    let response = client.call(&req.writing(writing)).map_err(Error::from)?;
+    let result = Value::Keyword(Keyword::from("result"));
+    let transacted = Value::Keyword(Keyword::from("transacted"));
+    if let Value::Map(entries) = &response
+        && entries.iter().any(|(k, v)| k == &result && v == &transacted)
+    {
+        return Ok(());
+    }
+    let detail = format!("unexpected tx-data-ack result {response:?}");
+    Err(Error::new(
+        ErrorKind::Protocol(detail),
+        "Expected a transaction acknowledgement",
+    ))
 }
 
 /// Mirror the JVM client's `db/remote-tx-result`: the server puts
@@ -1277,13 +1436,14 @@ fn map_entry<'a>(entries: &'a mut [(Value, Value)], key: &Value) -> Option<&'a m
         .map(|(_, value)| value)
 }
 
-/// Build a `:tx-data+db-info` write request with the idempotent-client
+/// Build a Datalog write request with the idempotent-client
 /// metadata the JVM store uses to deduplicate retries. The wire shape
 /// mirrors `remote.clj`'s `call-with-request` and the hash mirrors
 /// `client_op.clj/request-hash`: the upper-case hex SHA-256 of the
-/// Nippy freeze of `[:tx-data+db-info db-name simulated? txs]`.
+/// Nippy freeze of `[request-type db-name simulated? txs]`.
 #[cfg(feature = "client")]
 fn build_tx_request(
+    op: &str,
     db: &str,
     tx_data: &Value,
     client_op_id: [u8; 16],
@@ -1291,12 +1451,11 @@ fn build_tx_request(
 ) -> Result<datalevin_client::Request> {
     let nippy_tx = to_nippy(tx_data)?;
     let simulated = NippyValue::Bool(simulated);
-    let args = NippyValue::Vector(vec![nippy_tx.clone(), simulated.clone()]);
     let payload = NippyValue::Vector(vec![
-        NippyValue::Keyword(Keyword::from("tx-data+db-info")),
+        NippyValue::Keyword(Keyword::from(op)),
         NippyValue::Text(db.to_string()),
-        simulated,
-        nippy_tx,
+        simulated.clone(),
+        nippy_tx.clone(),
     ]);
     let frozen = datalevin_codec::nippy::fast_freeze(&payload)
         .map_err(|e| Error::new(ErrorKind::Protocol(e.to_string()), e.to_string()))?;
@@ -1305,13 +1464,23 @@ fn build_tx_request(
         let digest = sha2::Sha256::digest(&frozen);
         format!("{digest:X}")
     };
-    Ok(client_request("tx-data+db-info", db, Some(args))
-        .with("mode", NippyValue::Keyword(Keyword::from("request")))
+    let request = match nippy_tx {
+        NippyValue::Vector(txs) if txs.len() >= WIRE_DATOM_BATCH_SIZE => {
+            client_request(op, db, Some(NippyValue::Vector(vec![simulated])))
+                .copy_in(txs, WIRE_DATOM_BATCH_SIZE)
+        }
+        txs => {
+            let args = NippyValue::Vector(vec![txs, simulated]);
+            client_request(op, db, Some(args))
+                .with("mode", NippyValue::Keyword(Keyword::from("request")))
+        }
+    };
+    Ok(request
         .with("client-op-id", NippyValue::Uuid(client_op_id))
         .with("client-op-hash", NippyValue::Text(hash))
         .with(
             "client-op-response-kind",
-            NippyValue::Keyword(Keyword::from("tx-data+db-info")),
+            NippyValue::Keyword(Keyword::from(op)),
         ))
 }
 
@@ -1495,6 +1664,7 @@ impl Connection {
                 datalevin_client::Response::Complete(_) => Ok(KvDatabase {
                     conn: self.clone(),
                     name: name.to_string(),
+                    owned: true,
                 }),
                 datalevin_client::Response::Error(e) => Err(e.into()),
                 other => Err(Error::new(
@@ -1620,6 +1790,30 @@ impl PreparedQuery {
     /// integer tags (see `Database::query_wire`).
     #[cfg(feature = "client")]
     pub fn execute_wire(&self, inputs: &[Value]) -> Result<NippyValue> {
+        self.execute_on(self.db.conn.client()?, inputs, false)
+    }
+
+    /// Execute on a transaction opened through the prepared database.
+    #[cfg(feature = "client")]
+    pub fn execute_in(
+        &self,
+        tx: &Transaction,
+        inputs: &[Value],
+    ) -> Result<Value> {
+        check_prepared_target(
+            &self.db.conn, &self.db.name, &tx.db.conn, &tx.db.name,
+        )?;
+        let wire = self.execute_on(&tx.client, inputs, true)?;
+        Value::try_from(wire).map_err(Error::from)
+    }
+
+    #[cfg(feature = "client")]
+    fn execute_on(
+        &self,
+        client: &datalevin_client::Client,
+        inputs: &[Value],
+        writing: bool,
+    ) -> Result<NippyValue> {
         // The server replaces args[2] wholesale on execute, so the
         // bound inputs must start with the db placeholder (the
         // registered args[2] shape), followed by caller inputs.
@@ -1632,8 +1826,9 @@ impl PreparedQuery {
         let args = NippyValue::Vector(vec![self.query_form.clone(), bound_vec.clone()]);
         let req = client_request("q", &self.db.name, Some(args))
             .with("value", bound_vec)
-            .prepared(self.id);
-        match self.db.conn.client()?.request(&req).map_err(Error::from)? {
+            .prepared(self.id)
+            .writing(writing);
+        match client.request(&req).map_err(Error::from)? {
             datalevin_client::Response::Complete(value) => Ok(value),
             datalevin_client::Response::Error(error) => Err(error.into()),
             other => Err(Error::new(
@@ -1661,15 +1856,39 @@ pub struct PreparedPull {
     id: i64,
     db: Database,
     pattern: Value,
+    opts: Option<Value>,
 }
 
 #[cfg(feature = "client")]
 impl PreparedPull {
     /// Pull one entity, given its id or a lookup ref.
     pub fn execute(&self, entity: &Value) -> Result<Value> {
-        let args = pull_args(&self.pattern, entity)?;
-        let req = client_request("pull", &self.db.name, Some(args)).prepared(self.id);
-        self.db.conn.client()?.call(&req).map_err(Error::from)
+        self.execute_on(self.db.conn.client()?, entity, false)
+    }
+
+    /// Pull through a transaction opened on the prepared database.
+    pub fn execute_in(
+        &self,
+        tx: &Transaction,
+        entity: &Value,
+    ) -> Result<Value> {
+        check_prepared_target(
+            &self.db.conn, &self.db.name, &tx.db.conn, &tx.db.name,
+        )?;
+        self.execute_on(&tx.client, entity, true)
+    }
+
+    fn execute_on(
+        &self,
+        client: &datalevin_client::Client,
+        entity: &Value,
+        writing: bool,
+    ) -> Result<Value> {
+        let args = pull_args(&self.pattern, entity, self.opts.as_ref())?;
+        let req = client_request("pull", &self.db.name, Some(args))
+            .prepared(self.id)
+            .writing(writing);
+        client.call(&req).map_err(Error::from)
     }
 }
 
@@ -1677,11 +1896,35 @@ impl Database {
     /// Prepare a pull pattern for repeated execution.
     #[cfg(feature = "client")]
     pub fn prepare_pull(&self, pattern: &Value) -> Result<PreparedPull> {
+        self.prepare_pull_with_opts(pattern, None)
+    }
+
+    /// Prepare a pull pattern and its options for repeated execution.
+    #[cfg(feature = "client")]
+    pub fn prepare_pull_with_opts(
+        &self,
+        pattern: &Value,
+        opts: Option<&Value>,
+    ) -> Result<PreparedPull> {
         to_nippy(pattern)?;
+        if let Some(opts) = opts {
+            to_nippy(opts)?;
+        }
         Ok(PreparedPull {
             id: next_prepared_id(),
             db: self.clone(),
             pattern: pattern.clone(),
+            opts: opts.cloned(),
+        })
+    }
+
+    /// Prepare a structured query form for repeated execution.
+    #[cfg(feature = "client")]
+    pub fn prepare_query(&self, query: &Value) -> Result<PreparedQuery> {
+        Ok(PreparedQuery {
+            id: next_prepared_id(),
+            db: self.clone(),
+            query_form: to_nippy(query)?,
         })
     }
 
@@ -1691,17 +1934,103 @@ impl Database {
         {
             let parsed = datalevin_codec::edn::read_string(query)
                 .map_err(|e| Error::new(ErrorKind::Protocol(e.to_string()), e.to_string()))?;
-            Ok(PreparedQuery {
-                id: next_prepared_id(),
-                db: self.clone(),
-                query_form: to_nippy(&parsed)?,
-            })
+            self.prepare_query(&parsed)
         }
         #[cfg(not(feature = "client"))]
         {
             let _ = query;
             Err(Error::unsupported_feature("client feature disabled"))
         }
+    }
+}
+
+/// A prepared point read bound to one KV store and DBI.
+#[cfg(feature = "client")]
+pub struct PreparedGetValue {
+    id: i64,
+    store: KvDatabase,
+    dbi: String,
+    k_type: Value,
+    v_type: Value,
+    ignore_key: bool,
+}
+
+#[cfg(feature = "client")]
+impl PreparedGetValue {
+    /// Look up `key` using the prepared DBI and types.
+    pub fn execute(&self, key: &Value) -> Result<Value> {
+        self.execute_on(self.store.conn.client()?, key, false)
+    }
+
+    /// Look up a key through a transaction on the prepared store.
+    pub fn execute_in(
+        &self,
+        tx: &KvTransactionView<'_>,
+        key: &Value,
+    ) -> Result<Value> {
+        check_prepared_target(
+            &self.store.conn, &self.store.name, tx.conn, tx.db,
+        )?;
+        self.execute_on(tx.client, key, true)
+    }
+
+    fn execute_on(
+        &self,
+        client: &datalevin_client::Client,
+        key: &Value,
+        writing: bool,
+    ) -> Result<Value> {
+        let req = kv_get_request(
+            &self.store.name,
+            &self.dbi,
+            key,
+            &self.k_type,
+            &self.v_type,
+            self.ignore_key,
+        )?
+        .prepared(self.id)
+        .writing(writing);
+        client.call(&req).map_err(Error::from)
+    }
+}
+
+#[cfg(feature = "client")]
+fn check_prepared_target(
+    conn: &Connection,
+    db: &str,
+    tx_conn: &Connection,
+    tx_db: &str,
+) -> Result<()> {
+    if db == tx_db && std::sync::Arc::ptr_eq(&conn.inner, &tx_conn.inner) {
+        return Ok(());
+    }
+    Err(Error::new(
+        ErrorKind::Server(Keyword::from("prepared/database-mismatch")),
+        "Prepared read belongs to a different database or connection",
+    ))
+}
+
+#[cfg(feature = "client")]
+impl KvDatabase {
+    /// Prepare a reusable point read with fixed key and value types.
+    pub fn prepare_get_value(
+        &self,
+        dbi: &str,
+        k_type: &Value,
+        v_type: &Value,
+        ignore_key: bool,
+    ) -> Result<PreparedGetValue> {
+        check_dbi_name(dbi)?;
+        to_nippy(k_type)?;
+        to_nippy(v_type)?;
+        Ok(PreparedGetValue {
+            id: next_prepared_id(),
+            store: self.clone(),
+            dbi: dbi.to_string(),
+            k_type: k_type.clone(),
+            v_type: v_type.clone(),
+            ignore_key,
+        })
     }
 }
 
@@ -1715,7 +2044,9 @@ mod client_tests {
             Value::Keyword(Keyword::from("db/id")),
             Value::Long(-1),
         )])]);
-        let req = build_tx_request("mydb", &tx, [7u8; 16], false).expect("request");
+        let op = "tx-data+db-info";
+        let req = build_tx_request(op, "mydb", &tx, [7u8; 16], false)
+            .expect("request");
         let field = |name: &str| req.field(name).expect(name).clone();
         assert!(matches!(
             field("client-op-id"),

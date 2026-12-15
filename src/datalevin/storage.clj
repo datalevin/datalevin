@@ -112,6 +112,7 @@
    [datalevin.cpp Cursor]
    [datalevin.datom Datom]
    [datalevin.db.tx.plan AttrInfo]
+   [datalevin.kv.encoding FrozenEAV]
    [datalevin.storage.scan EavScanDimensions]
    [datalevin.interface IStore]
    [datalevin.async IAsyncWork]
@@ -3100,17 +3101,22 @@
 
 (defn ^:no-doc ^:redef encode-group-storage-datoms
   "Encode ordinary frozen datoms using immutable schema metadata only.
-   The caller has checked grouping eligibility; no native transaction is used."
+  The caller has checked grouping eligibility. Only the embedded writer
+  can consume compact EAV rows directly in both WAL and native passes."
   ([store-schema datoms] (encode-group-storage-datoms store-schema datoms nil))
-  ([store-schema datoms ^HashMap attrs]
+  ([store-schema datoms attrs]
+   (encode-group-storage-datoms store-schema datoms attrs false))
+  ([store-schema datoms ^HashMap attrs compact-eav?]
    (let [n                  (count datoms)
+         it                 (clojure.lang.RT/iter datoms)
          txs                (FastList. n)
          unindexed          (FastList.)
          utf8-context       (when (>= n 32) (object-array 1))
          ^ByteBuffer buffer (bf/get-array-buffer)]
      (try
-       (doseq [^Datom datom datoms]
-         (let [^objects info
+       (while (.hasNext it)
+         (let [^Datom datom (.next it)
+               ^objects info
                (when attrs (.get attrs (.-a datom)))
                props   (when-not info (store-schema (.-a datom)))
                aid     (if info (aget info 0) (:db/aid props))
@@ -3126,8 +3132,12 @@
                              (b/indexable nil aid (.-v datom) vt c/g0
                                           (.-bytes ^EncodedGiant encoded))
                              (b/indexable nil aid (.-v datom) vt c/g0)) buffer))
-               row     (lmdb/datom-kv-tx (.-e datom) avg
-                                         (d/datom-added datom) false noindex?)]
+               added?  (d/datom-added datom)
+               row     (if (and noindex?
+                                compact-eav?)
+                         (FrozenEAV. (.-e datom) avg added?)
+                         (lmdb/datom-kv-tx (.-e datom) avg added? false
+                                           noindex?))]
            (.add ^FastList (if noindex? unindexed txs) row)))
        (.addAll txs ^FastList unindexed)
        txs
@@ -3165,9 +3175,10 @@
 
 (defn ^:no-doc freeze-group-storage-datoms!
   "Detach bounded ordinary datoms for encoding after dispatch. Schema refresh
-  stays on the native owner; the returned encoder uses immutable metadata only."
+  stays on the native owner. The encoder uses immutable metadata only."
   ([group] (freeze-group-storage-datoms! group nil))
-  ([^WriteGroup group lmdb]
+  ([group lmdb] (freeze-group-storage-datoms! group lmdb false))
+  ([^WriteGroup group lmdb compact-eav?]
    (let [^objects context (.-storage-context group)
          ^FastList datoms (or (aget context 1) (.-storage-datoms group))]
      (when-not (.isEmpty datoms)
@@ -3187,8 +3198,9 @@
          (aset context 4 nil)
          (aset context 5 nil)
          {:row-count (.size ^FastList compacted) :native-tail-bytes bytes
-          :encode (fn [] (encode-group-storage-datoms store-schema compacted
-                                                      attrs))})))))
+          :encode (fn []
+                    (encode-group-storage-datoms store-schema compacted attrs
+                                                 compact-eav?))})))))
 
 (defn ^:no-doc commit-empty-tx!
   "Consume a Datalog transaction ID without preparing any datom/index work.
@@ -3941,8 +3953,13 @@
   (open-list-dbi lmdb c/ave {:key-size c/+max-key-size+
                              :val-size c/+id-bytes+
                              :flags (conj c/default-dbi-flags :dupfixed)})
-  (open-list-dbi lmdb c/eav {:key-size c/+id-bytes+
-                             :val-size c/+max-key-size+})
+  ;; Prefix compression is fixed at DBI creation. Keep the catalog flags
+  ;; when reopening an existing EAV tree.
+  (let [flags (or (:flags (i/dbi-opts lmdb c/eav))
+                  (disj c/default-dbi-flags :prefix-compression))]
+    (open-list-dbi lmdb c/eav {:key-size c/+id-bytes+
+                               :val-size c/+max-key-size+
+                               :flags flags}))
   (open-dbi lmdb c/giants {:key-size c/+id-bytes+})
   (open-dbi lmdb c/ha-client-ops)
   (open-dbi lmdb c/meta {:key-size c/+max-key-size+})

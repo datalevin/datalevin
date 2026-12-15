@@ -16,11 +16,14 @@
    [datalevin.lmdb :as lmdb]
    [datalevin.parser :as parser]
    [datalevin.query.aggregate :as aggregate]
+   [datalevin.query.execute.column-join :as join]
    [datalevin.query.execute.column-scan :as column-scan]
+   [datalevin.query.execute.pipeline :as pipeline]
    [datalevin.query.optimizer.ordered-aggregate :as ordered-plan]
    [datalevin.query.optimizer.sampling :as sampling]
    [datalevin.query.optimizer.parallel :as parallel-plan]
    [datalevin.query.parallel :as parallel]
+   [datalevin.query.plan.physical-ir :as ir]
    [datalevin.query.resolve :as resolve]
    [datalevin.query.resolve.binding :refer [project-row!]]
    [datalevin.query.shape :as shape]
@@ -30,7 +33,7 @@
    [datalevin.storage.scan :as scan]
    [datalevin.util :as u])
   (:import
-   [datalevin.cpp EavProjection$DoubleCell]
+   [datalevin.cpp EavColumns EavProjection$DoubleCell]
    [datalevin.db DB]
    [datalevin.storage Store]
    [datalevin.parser Aggregate BindScalar Constant FindRel FindScalar
@@ -53,6 +56,10 @@
 
 (def ^:dynamic *compile-rows?*
   "Specialize filters and arithmetic for large fused hash aggregations."
+  true)
+
+(def ^:dynamic *compile-columns?*
+  "Specialize the scan loop when a complete projection is available."
   true)
 
 (def ^:dynamic *compile-min-input*
@@ -166,7 +173,7 @@
       {:columns columns :operations operations :program-clauses scheduled})))
 
 (def ^:private row-compiler
-  (delay (requiring-resolve 'datalevin.query.execute.row-jvm/compile-program)))
+  (delay (requiring-resolve 'datalevin.query.execute.row-jvm/compile-row)))
 
 (defn- double-inputs
   [{:keys [scan-columns program-columns program-types aggregate-columns
@@ -182,12 +189,13 @@
                                             (eligible col))]
                              col))))))
 
-(defn- compile-rows
+(defn- lower-rows
   [{:keys [summary program-columns program-clauses program-types columns]
     :as plan}
    context]
   (when (and *compile-rows?*
-             (pos? (long (:expressions summary)))
+             (or (:join plan) (:column-only? plan)
+                 (pos? (long (:expressions summary))))
              (<= (long *compile-min-input*) (long (:estimated-input summary)))
              (nil? (:prepare-call context))
              (not (u/graal?)))
@@ -202,10 +210,9 @@
       (when (or (resolve/server-safe-resolver?)
                 (not-any? #(some? (resolve/resolve-sym %))
                           (shape/collect-vars (mapv last forms))))
-        (let [inputs (double-inputs plan)
-              direct (when *direct-updates?* (assoc plan :double-inputs inputs))
-              prog   (@row-compiler program-columns program-types forms direct)]
-          [prog (when (instance? ToIntBiFunction prog) inputs)])))))
+        (let [direct (when *direct-updates?*
+                       (assoc plan :double-inputs (double-inputs plan)))]
+          (ir/row-plan program-columns program-types forms direct))))))
 
 (defn- column-filters
   [{:keys [program-clauses program-columns program-types entity-value?
@@ -351,7 +358,8 @@
         input-set  (set input-vars)
         fields
         (into [] (comp (filter #(instance? Pattern %))
-                       (map #(column-scan/scan-field schema %))) (:qwhere parsed-q))]
+                       (map #(column-scan/scan-field schema %)))
+                 (:qwhere parsed-q))]
     (when (and (<= 1 (count fields) 32)
                (every? some? fields)
                (apply = (map :entity fields))
@@ -425,6 +433,7 @@
                           (merge
                             aggregate program
                             {:database                database
+                             :schema                  schema
                              :aids                    (int-array aids)
                              :ordered-aggregation     ordered
                              :materialization         materialization
@@ -465,8 +474,96 @@
                               :scratch-width
                               (count (:columns program))}}))))))))))))))
 
+(defn- join-program
+  "Price fact comparisons against the index. The IR keeps residual filters
+  in scheduled order and validates their operands after the join."
+  [{:keys [parsed-q] :as context} database schema
+   {:keys [attrs vars types join entity clauses pattern-vars]} rows]
+  (let [columns   (zipmap vars (range))
+        slots     (zipmap (take (count attrs) (rest vars)) (range))
+        scheduled (schedule-row-clauses clauses vars)
+        tests     (keep #(column-scan/comparison slots types %) scheduled)
+        stores    (filter #(instance? Function %) scheduled)
+        kinds     (if (:multi? join) types (assoc types (:payload join) :long))]
+    (when (and (not-any? pattern-vars (keep clause-output stores))
+               (column-scan/broad? database {:attrs attrs :filters tests} rows))
+      (when-let [program (row-program scheduled columns context)]
+        (when-let [aggregate (aggregate-plan parsed-q (:columns program)
+                                             entity)]
+          (let [plan (merge program aggregate
+                            {:database database :schema schema
+                             :join join
+                             :program-columns columns
+                             :program-types kinds
+                             :summary
+                             {:operator :fused-aggregate :access :column-join
+                              :aggregation :hash :attributes attrs
+                              :build-path (:path join) :estimated-input rows
+                              :expressions (count stores)
+                              :retained-input-tuples 0}})
+                row  (lower-rows plan context)]
+            (when-let [physical (ir/physical-plan row plan)]
+              (when-let [{:keys [loads build-slots]} (ir/analyze physical)]
+                {:database database :schema schema :physical-ir physical
+                 ;; :with preserves pair identity without reading its value.
+                 :build-entity? (boolean
+                                  (some #(= 0 (build-slots (:slot %))) loads))
+                 :summary (:summary plan)}))))))))
+
+(defn- join-groups?
+  "Limit the product of key domains before allocating aggregate state.
+  Build entity IDs have no attribute cardinality bound here."
+  [lmdb schema groups {:keys [join attrs vars]}]
+  (let [{:keys [outputs path payload]} join
+        fields (into (zipmap (rest vars) attrs)
+                     (if outputs
+                       (map vector (map first (rest outputs)) (rest path))
+                       [[payload (peek path)]]))]
+    (and (<= (count groups) 2)
+         (loop [[group & more] groups
+                budget         *max-groups*]
+           (if group
+             (when-let [attr (fields group)]
+               (let [n (scan/bounded-attribute-cardinality
+                         lmdb schema attr budget)]
+                 (and (<= 1 n budget)
+                      (recur more (quot budget n)))))
+             true)))))
+
+(defn- plan-join
+  "Use a unique lookup path or expand a proven-distinct pair of entities."
+  [{:keys [parsed-q rels prepare-call] :as context} database ^Store store
+   elements]
+  (when (and *compile-columns?*
+             *compile-rows?*
+             *direct-updates?*
+             join/*enabled?*
+             (nil? prepare-call)
+             (empty? rels)
+             (= 1 (count (:qin parsed-q)))
+             (seq (:entries @(.-column-pool store)))
+             (or (some #(#{'sum 'avg} (get-in % [:fn :symbol])) elements)
+                 (seq (:qwith parsed-q)))
+             (db/standalone-local-kv database))
+    (let [schema (db/-schema database)
+          lmdb   (.-lmdb store)
+          groups (mapv :symbol (filter #(instance? Variable %) elements))
+          path   (join/input parsed-q schema)
+          inputs (if path [path] (join/expansions parsed-q schema))]
+      (some
+        (fn [{:keys [attrs join] :as input}]
+          (columns/with-input
+            (.-column-pool store) store lmdb attrs false
+            (fn [_ _ rows _]
+              (when (and (<= *min-input* rows)
+                         (<= *compile-min-input* rows)
+                         (join/worthwhile? database join rows)
+                         (join-groups? lmdb schema groups input))
+                (join-program context database schema input rows)))))
+        inputs))))
+
 (defn plan
-  "Admit a broad grouped scan or a scalar sum over existing columns."
+  "Admit a broad scan or a column join feeding a reduction."
   [{:keys [parsed-q sources rules access-plans] :as context}]
   (let [find-spec (:qfind parsed-q)
         scalar    (instance? FindScalar find-spec)]
@@ -480,20 +577,17 @@
         (when (and (instance? DB database)
                    (some parser/aggregate? elements)
                    (if scalar
-                     (#{'sum 'avg} (get-in (first elements) [:fn :symbol]))
+                     (#{'sum 'avg 'count}
+                      (get-in (first elements) [:fn :symbol]))
                      (some #(instance? Variable %) elements)))
           (let [anchor (some #(first (:steps %))
                              (ffirst (vals (:plan context))))
                 size   (:mcount anchor)
                 store  (.-store ^DB database)
                 inputs (:qin parsed-q)]
-            (when (and (number? size)
-                       (<= (double *min-input*) (double size))
-                       (instance? Store store)
+            (when (and (instance? Store store)
                        (or (not scalar)
-                           (and (:attr anchor)
-                                (seq (:entries
-                                       @(.-column-pool ^Store store))))))
+                           (seq (:entries @(.-column-pool ^Store store)))))
               (let [source   (first inputs)
                     variable (:variable source)]
                 (when (and (instance? BindScalar source)
@@ -504,7 +598,11 @@
                                    (next inputs))
                            (not (db/pending-tx-cache? database))
                            (not (lmdb/writing? (.-lmdb ^Store store))))
-                  (plan-scan context database store anchor size))))))))))
+                  (or (when (and (number? size)
+                                 (<= (double *min-input*) (double size))
+                                 (or (not scalar) (:attr anchor)))
+                        (plan-scan context database store anchor size))
+                      (plan-join context database store elements)))))))))))
 
 (defn- fold-range
   [{:keys [database aids scan-columns schema-revision entity-value?
@@ -525,10 +623,12 @@
 
 (defn- reduce-range
   [{:keys [columns input-columns input-values aggregate-columns
-           aggregate-operations operations projector double-inputs]
+           aggregate-operations operations row-plan projector]
     :as plan}
    entity-range]
-  (let [accumulator (GroupedAggregate. aggregate-columns aggregate-operations)
+  (let [projector   (force projector)
+        inputs      (:double-inputs row-plan)
+        accumulator (GroupedAggregate. aggregate-columns aggregate-operations)
         row         (object-array (count columns))
         operations  (object-array operations)
         fallback    (fn [^objects row]
@@ -541,7 +641,7 @@
             (when (neg? (.applyAsInt ^ToIntBiFunction projector row
                                      accumulator))
               ;; Only a guard miss needs boxed cells for the evaluator.
-              (doseq [col double-inputs]
+              (doseq [col inputs]
                 (let [cell (aget row (int col))]
                   (when (instance? EavProjection$DoubleCell cell)
                     (aset row (int col)
@@ -554,7 +654,7 @@
               0 nil
               (fallback row)))
           :else fallback)]
-    (doseq [col double-inputs]
+    (doseq [col inputs]
       (aset row (int col) (EavProjection$DoubleCell.)))
     (dotimes [i (count input-values)]
       (aset row (aget ^ints input-columns i) (nth input-values i)))
@@ -653,9 +753,45 @@
       (catch OrderedAggregate$OrderViolation _ {:fallback :unordered-input})
       (finally (i/return-rtx lmdb rtx)))))
 
+(defn- block-plan
+  "Only a complete, leased projection can replace the row program."
+  [context {:keys [row-plan] :as plan} {:keys [sources parts]}]
+  (when (and *compile-columns?*
+             sources
+             (every? (fn [^EavColumns part] (= (.size part) (.count part)))
+                     (vals parts)))
+    (let [row (or row-plan
+                  (lower-rows (assoc plan :column-only? true) context))]
+      (when-let [physical (ir/physical-plan row plan)]
+        (pipeline/prepare physical sources (vals parts))))))
+
+(defn- run-partitions
+  "Choose the loop once per lease. Only the row evaluator needs private
+  expression scratch space in each worker."
+  [context {:keys [program-clauses program-columns projection] :as plan}
+   lmdb snapshot ranges parallel?]
+  (let [kernel (block-plan context plan projection)
+        read!  (cond
+                 kernel
+                 #(pipeline/scan kernel (get (:parts projection) %)
+                                 parallel/check!)
+                 parallel?
+                 (fn [bounds]
+                   (let [prog (row-program program-clauses program-columns
+                                           context)]
+                     (reduce-range (assoc plan :operations (:operations prog))
+                                   bounds)))
+                 :else #(reduce-range plan %))
+        rows   (if parallel?
+                 (parallel/map-read lmdb snapshot read! ranges)
+                 [(read! nil)])]
+    (if (and kernel rows)
+      (with-meta rows (:report kernel))
+      rows)))
+
 (defn- scan-ranges
-  [context {:keys [database program-clauses program-columns min-coverage
-                   schema-revision] :as plan} participants]
+  [context {:keys [database min-coverage schema-revision] :as plan}
+   participants]
   (let [store    (.-store ^DB database)
         lmdb     (.-lmdb ^Store store)
         pool     (.-column-pool ^Store store)
@@ -671,20 +807,8 @@
                 ranges   (if parallel?
                            (scan/entity-ranges lmdb participants)
                            [nil])
-                run
-                (fn [projection]
-                  (let [plan (assoc plan :projection projection)]
-                    (if parallel?
-                      (parallel/map-read
-                        lmdb snapshot
-                        (fn [bounds]
-                          (let [program (row-program program-clauses
-                                                     program-columns context)]
-                            (reduce-range
-                              (assoc plan :operations (:operations program))
-                              bounds)))
-                        ranges)
-                      [(reduce-range plan nil)])))
+                run      #(run-partitions context (assoc plan :projection %)
+                                          lmdb snapshot ranges parallel?)
                 [partials report]
                 (if (and enabled?
                          (= schema-revision (metadata/schema-revision lmdb)))
@@ -692,12 +816,26 @@
                   (when-not min-coverage [(run nil)]))]
             (cond
               (and (seq partials)
-                   (every? some? partials)) [partials report]
+                   (every? some? partials))
+              [partials (merge report (meta partials))]
               ;; A scalar miss must return to the indexed plan.
               min-coverage nil
               :else [[(reduce-range plan nil)]]))
           (finally (i/return-rtx lmdb rtx))))
       :else [[(reduce-range plan nil)]])))
+
+(defn- join-ranges
+  [{:keys [physical-ir] :as plan}]
+  (let [attrs (mapv :attribute (get-in physical-ir [:input :columns]))
+        probe (some #(when (#{:hash-probe :hash-expand} (:op %)) %)
+                    (:operators physical-ir))
+        build (assoc (:build probe) :entity? (:build-entity? plan))]
+    (join/with-build (assoc plan :attrs attrs :join build)
+      (fn [lookup parts slots rows mode]
+        (when-let [kernel (pipeline/prepare physical-ir slots parts)]
+          (let [out (pipeline/join kernel parts lookup parallel/check!)]
+            [[out] (assoc (:report kernel) :mode :reuse :rows rows
+                        :build-source mode)]))))))
 
 (defn execute
   "Consume borrowed rows into private aggregate states, then combine them.
@@ -706,27 +844,36 @@
             :as   plan}]
   (if (:ordered-aggregation plan)
     (execute-ordered context plan)
-    (let [[projector inputs] (compile-rows plan context)
-          plan      (cond-> (assoc plan :projector projector
-                                   :double-inputs inputs)
-                      (and projector
+    (let [joined?   (some? (:physical-ir plan))
+          {:keys [adds double-inputs] :as row}
+          (when-not joined? (lower-rows plan context))
+          plan      (cond-> plan
+                      row
+                      (assoc :row-plan row
+                             :projector (delay (@row-compiler row)))
+                      (and row
                            (:column-layout plan))
                       (assoc :column-filters (column-filters plan)))
           summary   (cond-> summary
-                      projector (assoc :row-execution :jvm)
-                      inputs (assoc :primitive-inputs (count inputs))
-                      (instance? ToIntBiFunction projector)
-                      (assoc :direct-updates true))
+                      (or row joined?) (assoc :row-execution :jvm)
+                      double-inputs
+                      (assoc :primitive-inputs (count double-inputs))
+                      (or adds joined?) (assoc :direct-updates true))
           participants
           (if parallel?
             (parallel-plan/participants
               (:estimated-input summary) parallel-plan/*scan-rows-per-worker*)
             1)
           [partials report]
-          (when (or (nil? (:min-coverage plan))
-                    (instance? ToIntBiFunction projector))
-            (scan-ranges context plan participants))
-          summary (cond-> summary report (assoc :columnar report))]
+          (if joined?
+            (join-ranges plan)
+            (when (or (nil? (:min-coverage plan)) adds)
+              (scan-ranges context plan participants)))
+          summary (cond-> summary
+                    report (assoc :columnar report)
+                    (:pipeline report)
+                    (assoc :row-execution (:pipeline report)
+                           :direct-updates true))]
       (when (and (seq partials)
                  (every? some? partials))
         (let [^GroupedAggregate accumulator (first partials)

@@ -6,6 +6,17 @@ better cache locality and reduced workload in general, provided that the
 computational overhead of compression and decompression is comparatively low
 enough.
 
+## Index prefix compression
+
+New Datalog databases disable LMDB prefix compression on the EAV index
+and keep it enabled on AVE. Existing databases retain their index flags
+when reopened. No migration is required. The default flags for ordinary
+KV databases are unchanged.
+
+See the [write measurements](measurements/prefix-writes.md) and
+[query measurements](measurements/prefix-queries.md) for the speed and
+space tradeoffs.
+
 ## Key Compression
 
 For keys, we use an order preserving compression method, so that range queries

@@ -1,8 +1,8 @@
 //! Range and list reads over a remote KV store.
 
 use crate::{
-    Error, ErrorKind, Keyword, KvDatabase, KvTransaction, Result, Value, check_dbi_name,
-    client_request, to_nippy,
+    Error, ErrorKind, Keyword, KvDatabase, KvTransaction, KvTransactionView,
+    Result, Value, check_dbi_name, client_request, to_nippy,
 };
 use datalevin_client::Client;
 use datalevin_codec::nippy::Value as NippyValue;
@@ -258,9 +258,8 @@ type WirePair = (NippyValue, NippyValue);
 enum NextPage {
     /// Keys between `low` and `high`, which exclude the keys read.
     Keys,
-    /// Keys from the last one on, less these pairs, returned before.
-    /// For a DBI where pairs can tie; see `positions_tie`.
-    Tied(Vec<WirePair>),
+    /// The physical position after a page from a custom DBI.
+    Position(NippyValue),
     /// The rest of a list: this key's values after this one.
     Values(WirePair),
     /// The rest of a list whose values are ignored: this many more
@@ -281,7 +280,7 @@ impl RangeIter<'_> {
         let page = match std::mem::replace(&mut self.next, NextPage::Done) {
             NextPage::Done => return Ok(()),
             NextPage::Keys => self.key_page()?,
-            NextPage::Tied(returned) => self.tied_page(returned)?,
+            NextPage::Position(position) => self.custom_page(position)?,
             NextPage::Values(last) => self.value_page(last)?,
             NextPage::Repeats(pair, left) => self.repeat_page(pair, left),
         };
@@ -292,19 +291,20 @@ impl RangeIter<'_> {
     /// Read one pair more than a page holds. It shows whether the last
     /// key of the page has more values, which only a list DBI can have.
     fn key_page(&mut self) -> Result<Vec<WirePair>> {
-        let mut page = self.first_pairs(self.page_limit(0))?;
+        let mut page = self.first_pairs(self.page_limit())?;
         if let (Some((key, _)), Bound::Excluded(bound)) = (page.first(), self.start()) {
             check_progress(key, bound)?;
         }
         let Some((extra, _)) = page.get(self.batch_size) else {
             return Ok(page);
         };
+        if self.positions_tie()? {
+            // Start at the original bounds to get a physical position.
+            // None of the probe's rows have been returned to the caller.
+            return self.custom_page(NippyValue::Null);
+        }
         let last = page[self.batch_size - 1].clone();
-        self.next = if self.positions_tie()? {
-            page.truncate(self.batch_size);
-            self.start_at(Bound::Included(last.0));
-            NextPage::Tied(page.clone())
-        } else if *extra != last.0 {
+        self.next = if *extra != last.0 {
             self.skip_key(last.0);
             NextPage::Keys
         } else if self.v_type == NippyValue::Keyword(Keyword::from("ignore")) {
@@ -330,18 +330,29 @@ impl RangeIter<'_> {
         Ok(page)
     }
 
-    /// The request grows with the pairs that tie with the last key, and
-    /// with the values that it has.
-    fn tied_page(&mut self, returned: Vec<WirePair>) -> Result<Vec<WirePair>> {
-        let page = self.first_pairs(self.page_limit(returned.len()))?;
-        let (mut old, mut new) = split_returned(page, &returned);
-        if new.len() > self.batch_size {
-            new.truncate(self.batch_size);
-            self.start_at(Bound::Included(new[self.batch_size - 1].0.clone()));
-            old.extend(new.iter().cloned());
-            self.next = NextPage::Tied(old);
+    fn custom_page(&mut self, position: NippyValue) -> Result<Vec<WirePair>> {
+        const OP: &str = "custom-range-page";
+        let page = self.reader.call_wire(
+            OP,
+            vec![
+                NippyValue::Text(self.dbi.clone()),
+                NippyValue::Long(i64::try_from(self.batch_size).unwrap_or(i64::MAX)),
+                wire_range(&self.low, &self.high, self.backward),
+                self.k_type.clone(),
+                self.v_type.clone(),
+                position.clone(),
+            ],
+        )?;
+        let [pairs, next] =
+            <[_; 2]>::try_from(wire_items(page)?).map_err(|items| unexpected(OP, &items))?;
+        let pairs = wire_pairs(pairs)?;
+        if next != NippyValue::Null {
+            if pairs.is_empty() || next == position {
+                return Err(unexpected(OP, &next));
+            }
+            self.next = NextPage::Position(next);
         }
-        Ok(new)
+        Ok(pairs)
     }
 
     fn first_pairs(&self, limit: NippyValue) -> Result<Vec<WirePair>> {
@@ -405,7 +416,7 @@ impl RangeIter<'_> {
             "list-range-first-n",
             vec![
                 NippyValue::Text(self.dbi.clone()),
-                self.page_limit(0),
+                self.page_limit(),
                 wire_range(&only_key, &only_key, false),
                 self.k_type.clone(),
                 // A key's values ascend in a backward range too.
@@ -439,9 +450,9 @@ impl RangeIter<'_> {
         page
     }
 
-    /// A page, one pair more, and the pairs `returned` before.
-    fn page_limit(&self, returned: usize) -> NippyValue {
-        let limit = self.batch_size.saturating_add(1).saturating_add(returned);
+    /// A page and one pair of lookahead.
+    fn page_limit(&self) -> NippyValue {
+        let limit = self.batch_size.saturating_add(1);
         NippyValue::Long(i64::try_from(limit).unwrap_or(i64::MAX))
     }
 
@@ -451,29 +462,12 @@ impl RangeIter<'_> {
     }
 
     fn skip_key(&mut self, key: NippyValue) {
-        self.start_at(Bound::Excluded(key));
-    }
-
-    fn start_at(&mut self, bound: Bound<NippyValue>) {
         if self.backward {
-            self.high = bound;
+            self.high = Bound::Excluded(key);
         } else {
-            self.low = bound;
+            self.low = Bound::Excluded(key);
         }
     }
-}
-
-/// Split a page into the pairs already `returned` and the new ones. Both
-/// are in the order of the DBI.
-fn split_returned(page: Vec<WirePair>, returned: &[WirePair]) -> (Vec<WirePair>, Vec<WirePair>) {
-    let mut left = returned;
-    page.into_iter().partition(|pair| {
-        let found = left.iter().position(|old| old == pair);
-        if let Some(at) = found {
-            left = &left[at + 1..];
-        }
-        found.is_some()
-    })
 }
 
 /// A page starts after `last`. Reading it again means the server stored
@@ -856,6 +850,18 @@ impl KvTransaction {
             db: &self.store.name,
             writing: true,
         })
+    }
+}
+
+impl KvTransactionView<'_> {
+    /// Number of pairs visible through the transaction.
+    pub fn entries(&self, dbi: &str) -> Result<u64> {
+        let reader = Reader {
+            client: self.client,
+            db: self.db,
+            writing: true,
+        };
+        count_result("entries", reader.call("entries", dbi, &[])?)
     }
 }
 

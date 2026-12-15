@@ -22,7 +22,8 @@
    [java.util.zip CRC32C]
    [datalevin.lmdb DatomKVTxData]
    [datalevin.utl RowRegions]
-   [datalevin.kv.encoding CommitMetadata EncodedKVTxData OwnedKVTxData]
+   [datalevin.kv.encoding CommitMetadata EncodedKVTxData FrozenEAV
+    OwnedKVTxData]
    [org.eclipse.collections.impl.list.mutable FastList]))
 
 (def ^:const record-header-size 14)
@@ -986,6 +987,22 @@
                                    (bb-put-u32! tl (alength value))
                                  (bb-put-bytes! tl value)))]
        (bb-write-flags! out tl (.-flags row)))
+
+     (instance? FrozenEAV row)
+     ;; Match freeze-owned-eav-row without allocating a key or value list.
+     (let [^FrozenEAV tx row
+           added?        (.-added? tx)
+           ^bytes name   (dbi-name-bytes c/eav dbi-cache)]
+       (-> bf
+           (bb-put-byte! tl (int (if added? op-kv-put op-kv-del-raw-pair)))
+           (bb-put-u16! tl (alength name))
+           (bb-put-bytes! tl name)
+           (bb-write-type! tl (if added? :id :raw))
+           (bb-put-u16! tl Long/BYTES)
+           (bb-put-long! tl (.-e tx))
+           (bb-write-type! tl :raw)
+           (bb-write-payload! tl (.-avg tx) :raw false)
+           (bb-write-flags! tl nil)))
 
      (instance? EncodedKVTxData row)
      (write-encoded-kv-row! tl bf row dbi-cache)

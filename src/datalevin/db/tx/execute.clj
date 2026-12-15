@@ -471,6 +471,15 @@
                          idx/avg-buffer->prepared-value
                          (.-operand-slots layout)))))
 
+(defn- scalar-point-reader
+  "Reuse the writer cursor within a callback-free scalar region."
+  [db]
+  (let [store (:store db)]
+    (txcommon/scalar-value-reader
+      db txcommon/*batch-prepare*
+      (when (instance? Store store)
+        (s/ea-first-v-reader store idx/avg-buffer->prepared-value)))))
+
 (defn execute-scalar-map-report
   "Stamp homogeneous map rows using their field order and shared read layout."
   [report ^ScalarMapRows operands tx-id]
@@ -489,14 +498,7 @@
             read-old
             (if (and (< 1 size)
                      (nil? projected))
-              ;; Automatic scalar maps prove built-in, callback-free fields.
-              ;; Reuse the writer's cursor only for this region's point reads.
-              (let [store (:store db)]
-                (txcommon/scalar-value-reader
-                  db txcommon/*batch-prepare*
-                  (when (instance? Store store)
-                    (s/ea-first-v-reader
-                      store idx/avg-buffer->prepared-value))))
+              (scalar-point-reader db)
               txcommon/preparation-first-v)
             ^ints bases (.-slot-bases operands)]
         (txcommon/stamped-report report db tx-id
@@ -507,9 +509,22 @@
             (scalar-map-datoms db rows eids attributes size projected read-old
                                tx-id nil nil)))))))
 
-(defn execute-inline-inserts
-  "After writer validation, stamp the report and conditional index rows in
-  one pass. An oversized value declines before publishing either result."
+(defn- insert-tempids
+  "Map retained literal tempids to the writer's contiguous allocation."
+  [^FastList ids ^long base ^long tx-id]
+  (if ids
+    (loop [i   0
+           out (transient {:db/current-tx tx-id})]
+      (if (< i (.size ids))
+        (recur (unchecked-inc i)
+               (assoc! out (.get ids i) (+ base i 1)))
+        (persistent! out)))
+    {:db/current-tx tx-id}))
+
+(defn execute-flat-inserts
+  "Stamp corrected values directly into report datoms. Only proven layouts
+  with native uniqueness enforcement also build index rows. A giant drops
+  the partial index plan while report emission continues."
   [report ^BlindRows rows schema]
   (let [db               (:db-after report)
         base             (long (:max-eid db))
@@ -518,32 +533,46 @@
         width            (alength fields)
         ^FastList values (.-values rows)
         n                (.size values)
-        txs              (FastList. (int (+ n 2)))
-        context          (when (>= n 32) (object-array 1))
-        buffer           (bf/get-array-buffer)]
+        buffer           (when (and schema
+                                    (.-inline? rows))
+                           (bf/get-array-buffer))
+        context          (when (and buffer
+                                    (>= n 32))
+                           (object-array 1))]
     (try
-      (loop [i    0
-             col  0
-             eid  (unchecked-inc base)
-             out  (transient [])]
+      (loop [i             0
+             col           0
+             eid           (unchecked-inc base)
+             out           (transient [])
+             ^FastList txs (when buffer (FastList. (int (+ n 2))))]
         (if (< i n)
           (let [^BlindField field (aget fields col)
-                ^AttrInfo info    (.-info field)
                 v                 (.get values i)
-                avg               (b/encode-storage-avg
-                                    (.-aid field) v (.-storage-type info)
-                                    buffer context)
-                end?              (== width (unchecked-inc col))]
-            (when (bytes? avg)
-              (.add txs (lmdb/datom-kv-tx eid avg true (.-unique? field) false))
-              (recur (unchecked-inc i) (if end? 0 (unchecked-inc col))
-                     (if end? (unchecked-inc eid) eid)
-                     (conj! out (Datom. eid (.-attr field) v tx-id 0 nil)))))
-          (let [datoms (persistent! out)
-                after  (assoc db :max-eid (unchecked-dec eid))]
-            (assoc (txcommon/stamped-report report after tx-id datoms)
-                   ::encoded-inserts (s/->EncodedInserts schema datoms txs)))))
-      (finally (bf/return-array-buffer buffer)))))
+                end?              (== width (unchecked-inc col))
+                txs
+                (when txs
+                  (let [^AttrInfo info (.-info field)
+                        avg
+                        (b/encode-storage-avg (.-aid field) v
+                                              (.-storage-type info)
+                                              buffer context)]
+                    (when (bytes? avg)
+                      (.add txs (lmdb/datom-kv-tx
+                                  eid avg true (.-unique? field) false))
+                      txs)))]
+            (recur (unchecked-inc i) (if end? 0 (unchecked-inc col))
+                   (if end? (unchecked-inc eid) eid)
+                   (conj! out (Datom. eid (.-attr field) v tx-id 0 nil))
+                   txs))
+          (let [datoms  (persistent! out)
+                after   (assoc db :max-eid (unchecked-dec eid))
+                tempids (insert-tempids (.-tempids rows) base tx-id)
+                stamped (txcommon/stamped-report
+                          report after tx-id datoms tempids)]
+            (cond-> stamped
+              txs (assoc ::encoded-inserts
+                         (s/->EncodedInserts schema datoms txs))))))
+      (finally (when buffer (bf/return-array-buffer buffer))))))
 
 (defn execute-blind-inserts
   "Bind normalized new-entity operands and emit datoms without reading raw
@@ -663,6 +692,15 @@
                     (> (long eid) (long (:max-eid db))) (assoc :max-eid eid))]
       (txcommon/stamped-report report db tx-id tx-data tempids))))
 
+(deftype ^:private IdentityOwner [attr ^long eid ^boolean stored?])
+
+(defn- stored-owner-ids
+  "Preserve row alignment while omitting native reads for new entities."
+  [resolutions]
+  (mapv (fn [^IdentityOwner owner]
+          (when (.-stored? owner) (.-eid owner)))
+        resolutions))
+
 (defn- blind-upsert-projections
   "Read only confirmed owners. A fixed layout repeats with its template's
   operation count. Raw programs derive layouts from the actual stored rows."
@@ -670,7 +708,7 @@
   (when (and (instance? datalevin.storage.Store (:store db))
              (or (nil? layouts) (seq layouts)))
     (if (= 1 (count layouts))
-      (let [ids (mapv (fn [[_ eid stored?]] (when stored? eid)) resolutions)]
+      (let [ids (stored-owner-ids resolutions)]
         (when (some some? ids)
           (let [rows ((projection-reader db) ids (first layouts))]
             (fn [i _] (or (nth rows i) {})))))
@@ -678,13 +716,14 @@
             (loop [i   0
                    out (transient {})]
               (if (< i (.size entities))
-                (let [[attr eid stored?]
-                      (.get resolutions i)
-                      layout (when stored?
-                               (if layouts
-                                 (nth layouts (mod i (count layouts)))
-                                 (compile/blind-projection-attrs
-                                   (.get entities i) attr)))]
+                (let [^IdentityOwner owner (.get resolutions i)
+                      eid                  (.-eid owner)
+                      layout
+                      (when (.-stored? owner)
+                        (if layouts
+                          (nth layouts (mod i (count layouts)))
+                          (compile/blind-projection-attrs
+                            (.get entities i) (.-attr owner))))]
                   (recur (inc i) (if layout (assoc! out eid layout) out)))
                 (persistent! out)))]
         (when (seq entity-layouts)
@@ -699,6 +738,137 @@
                     (transient {})))]
             (fn [_ eid] (get values eid))))))))
 
+(defn- emit-entity-upserts
+  [db ^FastList entities ^FastList resolutions projected tx-id]
+  (loop [i       0
+         tx-data (transient [])
+         tempids (transient {})]
+    (if (< i (.size entities))
+      (let [^BlindEntity entity  (.get entities i)
+            ^IdentityOwner owner (.get resolutions i)
+            eid                  (.-eid owner)
+            ^FastList attrs      (.-attrs entity)
+            tx-data
+            (if (.-stored? owner)
+              (append-blind-identity-upsert!
+                db entity (.-attr owner) eid tx-id
+                (when projected (projected i eid)) tx-data)
+              (loop [j       0
+                     tx-data tx-data]
+                (if (< j (.size attrs))
+                  (recur (+ j 2)
+                         (conj! tx-data
+                                (d/datom eid (.get attrs j)
+                                         (.get attrs (inc j))
+                                         tx-id)))
+                  tx-data)))
+            tempid               (.-tempid entity)]
+        (recur (inc i) tx-data
+               (if (and tempid
+                        (not (txprep/auto-tempid? tempid)))
+                 (assoc! tempids tempid eid) tempids)))
+      [(persistent! tx-data)
+       (assoc! tempids :db/current-tx tx-id)])))
+
+(defn- append-flat-upsert!
+  "Consume one normalized row using the template's non-identity offsets.
+  New owners emit every column in input order, including the identity."
+  [db ^BlindRows rows i ^IdentityOwner owner row read-old tx-id out]
+  (let [^objects fields  (.-fields rows)
+        ^FastList values (.-values rows)
+        ^ints columns    (.-upsert-columns rows)
+        width            (alength fields)
+        base             (* width (long i))
+        eid              (.-eid owner)
+        tx-id            (long tx-id)]
+    (if (.-stored? owner)
+      (loop [j   0
+             out out]
+        (if (< j (alength columns))
+          (let [slot  (aget columns j)
+                attr  (.-attr ^BlindField (aget fields slot))
+                value (.get values (+ base slot))
+                old   (cond
+                        (nil? row) (read-old db eid attr)
+                        (instance? clojure.lang.ILookup row)
+                        (.valAt ^clojure.lang.ILookup row attr)
+                        :else (aget ^objects row j))]
+            (recur (unchecked-inc j)
+                   (txcommon/emit-scalar
+                     conj! out eid attr old value tx-id nil nil)))
+          out))
+      (loop [j   0
+             out out]
+        (if (< j width)
+          (let [attr  (.-attr ^BlindField (aget fields j))
+                value (.get values (+ base j))]
+            (recur (unchecked-inc j)
+                   (conj! out (Datom. eid attr value tx-id 0 nil))))
+          out)))))
+
+(defn- emit-flat-upserts
+  [db ^BlindRows rows ^FastList resolutions layouts tx-id]
+  (let [^FastList ids (.-tempids rows)
+        store         (:store db)
+        projected
+        (when (and (first layouts)
+                   (instance? Store store))
+          (scalar-map-projection db (stored-owner-ids resolutions)
+                                 (first layouts)))
+        read-old
+        (when (and (nil? projected)
+                   (pos? (alength ^ints (.-upsert-columns rows))))
+          (scalar-point-reader db))]
+    (loop [i       0
+           out     (transient [])
+           tempids (transient {})]
+      (if (< i (.size resolutions))
+        (let [^IdentityOwner owner (.get resolutions i)
+              row                  (when projected (or (nth projected i) {}))]
+          (recur (unchecked-inc i)
+                 (append-flat-upsert! db rows i owner row read-old tx-id out)
+                 (if ids (assoc! tempids (.get ids i) (.-eid owner)) tempids)))
+        [(persistent! out) (assoc! tempids :db/current-tx tx-id)]))))
+
+(defn- resolve-upsert-owners!
+  "Fill row-aligned owners and return the allocation frontier. Reject a
+  repeated identity or owner before reading any old attribute values."
+  [db entities ^List identity-avs store-schema proof ^BlindOwnerHit first-owner
+   ^FastList resolutions]
+  (let [n         (count entities)
+        seen-avs  (when-not (compile/proven-unique-avs? identity-avs proof)
+                    (QueryKey$EquivSet.))
+        ;; Only immutable, row-aligned AVs can reuse the absence scan.
+        hit-row   (if (and first-owner
+                           (nil? seen-avs)
+                           (identical? db (.-db first-owner))
+                           (identical? identity-avs (.-avs first-owner)))
+                    (.-row first-owner) -1)
+        seen-eids (HashSet.)
+        read-owner
+        (if (and identity-avs
+                 (< 1 n))
+          (txcommon/av-owner-reader db)
+          txcommon/av-first-e)]
+    (loop [i       0
+           max-eid (long (:max-eid db))]
+      (if (< i n)
+        (when-let [[a v :as av]
+                   (if identity-avs
+                     (.get identity-avs i)
+                     (compile/blind-identity-upsert-av
+                       store-schema (.get ^FastList entities i)))]
+          (when (or (nil? seen-avs)
+                    (.add seen-avs (plan/unique-av-key av)))
+            (let [stored-eid (cond
+                               (> i hit-row) (read-owner db a v)
+                               (= i hit-row) (.-eid first-owner))
+                  eid        (if stored-eid (long stored-eid) (inc max-eid))]
+              (when (.add seen-eids eid)
+                (.add resolutions (IdentityOwner. a eid (some? stored-eid)))
+                (recur (inc i) (if stored-eid max-eid eid))))))
+        max-eid))))
+
 (defn execute-blind-upserts
   "Bind every independent identity owner before old-value reads or emission.
   Consume shared normalized operands and optional preproven identity AVs. Return
@@ -712,82 +882,36 @@
   ([report entities identity-avs store-schema layouts proof]
    (execute-blind-upserts report entities identity-avs store-schema layouts
                           proof nil))
-  ([report ^FastList entities ^List identity-avs store-schema layouts proof
+  ([report entities ^List identity-avs store-schema layouts proof
     ^BlindOwnerHit first-owner]
    (when (txcommon/fresh-report? report)
-     (let [db                    (:db-after report)
-           seen-avs              (when-not (compile/proven-unique-avs?
-                                             identity-avs proof)
-                                   (QueryKey$EquivSet.))
-           ;; Only immutable, row-aligned AVs can reuse the absence scan.
-           hit-row               (if (and first-owner
-                                          (nil? seen-avs)
-                                          (identical? db (.-db first-owner))
-                                          (identical? identity-avs
-                                                      (.-avs first-owner)))
-                                   (.-row first-owner) -1)
-           seen-eids             (HashSet.)
-           ^FastList resolutions (FastList. (.size entities))
-           read-owner            (if (and identity-avs
-                                          (< 1 (.size entities)))
-                                   (txcommon/av-owner-reader db)
-                                   txcommon/av-first-e)
-           max-eid
-           (loop [i       0
-                  max-eid (long (:max-eid db))]
-             (if (< i (.size entities))
-               (when-let [[a v :as av]
-                          (if identity-avs
-                            (.get identity-avs i)
-                            (compile/blind-identity-upsert-av
-                              store-schema (.get entities i)))]
-                 (when (or (nil? seen-avs)
-                           (.add seen-avs (plan/unique-av-key av)))
-                   (let [stored-eid (cond
-                                      (> i hit-row) (read-owner db a v)
-                                      (= i hit-row) (.-eid first-owner))
-                         eid        (if stored-eid
-                                      (long stored-eid)
-                                      (inc max-eid))]
-                     (when (.add seen-eids eid)
-                       (.add resolutions [a eid (some? stored-eid)])
-                       (recur (inc i) (if stored-eid max-eid eid))))))
-               max-eid))]
-       (when max-eid
-         (let [tx-id     (inc (long (:max-tx db)))
-               projected (blind-upsert-projections db entities resolutions
-                                                   store-schema layouts)
-               [tx-data tempids]
-               (loop [i       0
-                      tx-data (transient [])
-                      tempids (transient {})]
-                 (if (< i (.size entities))
-                   (let [^BlindEntity entity         (.get entities i)
-                         [identity-attr eid stored?] (.get resolutions i)
-                         ^FastList attrs             (.-attrs entity)
-                         tx-data
-                         (if stored?
-                           (append-blind-identity-upsert!
-                             db entity identity-attr eid tx-id
-                             (when projected (projected i eid)) tx-data)
-                           (loop [j       0
-                                  tx-data tx-data]
-                             (if (< j (.size attrs))
-                               (recur (+ j 2)
-                                      (conj! tx-data
-                                             (d/datom eid (.get attrs j)
-                                                      (.get attrs (inc j))
-                                                      tx-id)))
-                               tx-data)))
-                         tempid                      (.-tempid entity)]
-                     (recur (inc i) tx-data
-                            (if (and tempid
-                                     (not (txprep/auto-tempid? tempid)))
-                              (assoc! tempids tempid eid) tempids)))
-                   [(persistent! tx-data)
-                    (assoc! tempids :db/current-tx tx-id)]))]
-           (txcommon/stamped-report report (assoc db :max-eid max-eid) tx-id
-                                    tx-data (persistent! tempids))))))))
+     (let [db          (:db-after report)
+           flat?       (instance? BlindRows entities)
+           n           (count entities)
+           resolutions (FastList. (int n))]
+       (when (or (not flat?)
+                 (and (.-upsert-columns ^BlindRows entities)
+                      identity-avs
+                      (= n (.size identity-avs))))
+         (when-let [max-eid (resolve-upsert-owners!
+                              db entities identity-avs store-schema proof
+                              first-owner resolutions)]
+           ;; Only new owners advance the allocation frontier.
+           (if (and flat?
+                    (== n (- (long max-eid) (long (:max-eid db)))))
+             (execute-flat-inserts report entities nil)
+             (let [tx-id (inc (long (:max-tx db)))
+                   [tx-data tempids]
+                   (if flat?
+                     (emit-flat-upserts db entities resolutions layouts tx-id)
+                     (let [projected
+                           (blind-upsert-projections
+                             db entities resolutions store-schema layouts)]
+                       (emit-entity-upserts
+                         db entities resolutions projected tx-id)))]
+               (txcommon/stamped-report
+                 report (assoc db :max-eid max-eid) tx-id
+                 tx-data (persistent! tempids))))))))))
 
 (defn prepare-patch-addition
   "Apply one eligible nonempty patch to its known old document. Return the

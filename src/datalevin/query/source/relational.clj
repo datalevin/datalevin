@@ -365,7 +365,9 @@
                (not-any? #{::mixed} (vals types))
                ;; A reduction streams a delegated cursor, even over one
                ;; entity, which fact access would otherwise read as well.
-               (or (:reduce? input) (seq absences) (seq optionals)
+               ;; A branch has no fact access to fall back on.
+               (or (:reduce? input) (:branch? input) (seq absences)
+                   (seq optionals)
                    (some #(= :aggregate (:kind %)) elements)
                    (let [{:keys [source-symbol terms]} (first patterns)]
                      (or (some #(or (not= source-symbol (:source-symbol %))
@@ -922,7 +924,7 @@
         group       (get-in compilation [:prepared :groups 0])]
     (when (and group
                (empty? (get-in compilation [:prepared :native-extrema])))
-      (when-let [request (request compilation input)]
+      (when-let [request (request compilation (assoc input :branch? true))]
         (local-plan! runtime group provider request
                      (get-in compilation [:compiled :parsed]))))))
 

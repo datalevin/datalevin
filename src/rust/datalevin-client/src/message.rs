@@ -261,6 +261,7 @@ pub static READ_ONLY_COMMANDS: &[&str] = &[
     "list-range-count",
     "list-range-first",
     "list-range-first-n",
+    "custom-range-page",
     "fulltext-datoms",
     "doc-indexed?",
     "doc-count",
