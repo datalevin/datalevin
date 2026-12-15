@@ -1,6 +1,9 @@
 package datalevin.utl;
 
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.CharBuffer;
 import java.nio.charset.CharsetEncoder;
 import java.nio.charset.CodingErrorAction;
@@ -42,17 +45,22 @@ public class BufOps {
             int available = Math.min(maxBytes, target.remaining());
             int length = value.length();
             if (length > available) return false;
-            if (length <= 32) {
-                int bits = 0;
-                for (int i = 0; i < length; i++) bits |= value.charAt(i);
-                if (bits < 0x80) {
-                    // The JDK range copy is UTF-8 for this verified ASCII span.
-                    value.getBytes(0, length, target.array(),
-                                   target.arrayOffset() + target.position());
-                    target.position(target.position() + length);
-                    return true;
-                }
+            if (length <= 32 && ascii(value)) {
+                // The JDK range copy is UTF-8 for this verified ASCII span.
+                value.getBytes(0, length, target.array(),
+                               target.arrayOffset() + target.position());
+                target.position(target.position() + length);
+                return true;
             }
+            return putEncoded(target, value, available);
+        }
+
+        /** Encode after the caller has excluded a direct ASCII copy. */
+        public boolean putEncoded(ByteBuffer target, String value,
+                                  int maxBytes) {
+            int length = value.length();
+            int available = Math.min(maxBytes, target.remaining());
+            if (length > available) return false;
             if (chars == null) {
                 chars = CharBuffer.allocate(Math.max(64, length));
                 encoder = StandardCharsets.UTF_8.newEncoder()
@@ -79,18 +87,65 @@ public class BufOps {
         }
     }
 
+    private static final VarHandle INTS = MethodHandles.byteArrayViewVarHandle(
+        int[].class, ByteOrder.BIG_ENDIAN);
+    private static final VarHandle LONGS = MethodHandles.byteArrayViewVarHandle(
+        long[].class, ByteOrder.BIG_ENDIAN);
+
+    private static byte[] frame(int aid, int size, byte separator,
+                                byte nonGiant) {
+        byte[] row = new byte[size + 6];
+        INTS.set(row, 0, aid);
+        row[size + 4] = separator;
+        row[size + 5] = nonGiant;
+        return row;
+    }
+
+    /** Store a typed eight-byte index payload in its final AVG array. */
+    public static byte[] longAvg(int aid, byte header, long value,
+                                 byte separator, byte nonGiant) {
+        byte[] row = frame(aid, 9, separator, nonGiant);
+        row[4] = header;
+        LONGS.set(row, 5, value);
+        return row;
+    }
+
+    private static boolean ascii(String value) {
+        for (int i = 0; i < value.length(); i++) {
+            if (value.charAt(i) >= 0x80) return false;
+        }
+        return true;
+    }
+
+    /**
+     * Short strings always fit inline. Copy ASCII directly and let batches
+     * reuse their UTF-8 scratch for other strings.
+     */
+    public static byte[] stringAvg(int aid, byte header, String value,
+                                   byte separator, byte nonGiant,
+                                   boolean batch) {
+        int length = value.length();
+        if (length > 100) return null;
+        if (ascii(value)) {
+            byte[] row = frame(aid, length + 1, separator, nonGiant);
+            row[4] = header;
+            value.getBytes(0, length, row, 5);
+            return row;
+        }
+        if (batch) return null;
+        byte[] bytes = value.getBytes(StandardCharsets.UTF_8);
+        byte[] row = frame(aid, bytes.length + 1, separator, nonGiant);
+        row[4] = header;
+        System.arraycopy(bytes, 0, row, 5, bytes.length);
+        return row;
+    }
+
     /** Frame a settled Nippy payload as an owned, non-giant AVG row. */
     public static byte[] avgBytes(int aid, ByteBuffer payload,
                                   byte separator, byte nonGiant) {
         int size = payload.position();
-        byte[] row = new byte[size + 6];
-        row[0] = (byte) (aid >>> 24);
-        row[1] = (byte) (aid >>> 16);
-        row[2] = (byte) (aid >>> 8);
-        row[3] = (byte) aid;
+        byte[] row = frame(aid, size, separator, nonGiant);
         System.arraycopy(payload.array(), payload.arrayOffset(), row, 4, size);
-        row[size + 4] = separator;
-        row[size + 5] = nonGiant;
         return row;
     }
 

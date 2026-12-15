@@ -50,7 +50,9 @@
           {:entity (:symbol entity) :attr attribute :aid (:db/aid spec)
            :variable (:symbol value)})))))
 
-(defn- comparison [slot types clause]
+(defn comparison
+  "Translate a supported variable-to-literal comparison into a block test."
+  [slot types clause]
   (let [op             (get-in clause [:fn :symbol])
         [x y :as args] (:args clause)
         v              (:symbol x)

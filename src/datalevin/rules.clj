@@ -1594,15 +1594,12 @@
                      (expand-clauses context rules deps sub-clauses
                                      nested-rule?)))])
 
-          ;; (not ...)
-          (and (sequential? head)
-               (= 'not (first head)))
-          (let [[_ & sub-clauses] head]
-            [(ensure-src
-               src
-               (cons 'not
-                     (expand-clauses context rules deps sub-clauses
-                                     nested-rule?)))])
+          ;; (not ...): its head is the symbol, as for not-join.
+          (= 'not head)
+          [(ensure-src
+             src
+             (cons 'not
+                   (expand-clauses context rules deps args nested-rule?)))]
 
           ;; not-join
           (= 'not-join head)

@@ -153,7 +153,7 @@
                 error)]
           (control/cancel!
             (:control runtime)
-            (select-keys (ex-data error) [:error :phase]))
+            (control/reason (ex-data error)))
           (throw error))))))
 
 (defn- read-open!
@@ -200,7 +200,7 @@
                       runtime (or (:phase (ex-data e)) :execution) e)]
           (vreset! primary error)
           (control/cancel!
-            ctl (select-keys (ex-data error) [:error :phase]))
+            ctl (control/reason (ex-data error)))
           (throw error)))
       (finally (finish! runtime @primary @close)))))
 

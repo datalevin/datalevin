@@ -950,6 +950,86 @@
              alternatives  #(or (:scope-alternatives %) (:union-alternatives %))
              conditional   (filterv alternatives ordered-core)
              ordinary      (remove alternatives ordered-core)
+             ;; With many input rows, native reads leading to a key that a
+             ;; provider access requires run right after the lookups that,
+             ;; keyed by the inputs alone, bind their own keys. Otherwise a
+             ;; lookup by a weaker key, runnable sooner, runs first, once per
+             ;; row.
+             [providers enabling]
+             (if-not (< 1 (long (get-in planning [:seed-rows region-id] 1)))
+               [[] []]
+               (let [natives   (filterv deferred? ordinary)
+                     outputs   #(set (map :variable (:columns %)))
+                     keys-of   #(set (:binding-inputs (:step %)))
+                     required  (into #{}
+                                     (comp (mapcat #(:requires (options %)))
+                                           (map :variable))
+                                     candidates)
+                     leading   (loop [want required
+                                      ids  #{}]
+                                 (let [more (remove
+                                              #(or (ids (:id %))
+                                                   (empty?
+                                                     (set/intersection
+                                                       want (outputs %))))
+                                              natives)]
+                                   (if (empty? more)
+                                     ids
+                                     (recur (into want (mapcat keys-of) more)
+                                            (into ids (map :id) more)))))
+                     wanted    (into #{}
+                                     (comp (filter #(leading (:id %)))
+                                           (mapcat keys-of))
+                                     natives)
+                     providers (filterv
+                                 #(let [o (options %)]
+                                    (and (seq (:requires o))
+                                         (every? (comp seeded :variable)
+                                                 (:requires o))
+                                         (some (comp wanted :variable)
+                                               (:columns o))))
+                                 ranked)]
+                 [providers
+                  ;; In the order their keys become known.
+                  (loop [known   (into seeded
+                                       (comp (mapcat #(:columns (options %)))
+                                             (map :variable))
+                                       providers)
+                         pending (filterv #(leading (:id %)) natives)
+                         out     []]
+                    (let [ready (filterv #(seq (set/intersection
+                                                 known (keys-of %)))
+                                         pending)
+                          ids   (set (map :id ready))]
+                      (if (empty? ready)
+                        out
+                        (recur (into known (mapcat outputs) ready)
+                               (filterv #(not (ids (:id %))) pending)
+                               (into out ready)))))]))
+             [providers enabling]
+             (if (and (seq providers) (seq enabling))
+               [providers enabling]
+               [[] []])
+             enabled?      (set (map :id enabling))
+             access-choice
+             (fn [plan]
+               (let [o (options plan)
+                     p (:permission o)]
+                 {:kind         :access
+                  :value        plan
+                  :covers       (work-keys plan)
+                  :filtered?
+                  (boolean
+                    (seq (get-in o [:capture :alternative :prefilters])))
+                  :requires     (:requires o)
+                  :columns      (:columns o)
+                  :after        #{}
+                  :resources    (if (= :once (:opens p))
+                                  #{(:resource p)}
+                                  #{})
+                  :unavailable? (and
+                                  (= :once (:opens p))
+                                  (:spent? p))}))
              choices
              (into
                (into (mapv core-choice
@@ -967,26 +1047,12 @@
                                     (comp seq :requires)
                                     (alternatives %))))
                    conditional)
-                 (map
-                   (fn [plan]
-                     (let [o (options plan)
-                           p (:permission o)]
-                       {:kind         :access
-                        :value        plan
-                        :covers       (work-keys plan)
-                        :filtered?
-                        (boolean
-                          (seq (get-in o [:capture :alternative :prefilters])))
-                        :requires     (:requires o)
-                        :columns      (:columns o)
-                        :after        #{}
-                        :resources    (if (= :once (:opens p))
-                                        #{(:resource p)}
-                                        #{})
-                        :unavailable? (and
-                                        (= :once (:opens p))
-                                        (:spent? p))}))
-                   ranked)
+                 (if (seq enabling)
+                   (concat (map access-choice providers)
+                           (map core-choice enabling)
+                           (map access-choice
+                                (remove (set providers) ranked)))
+                   (map access-choice ranked))
                  (mapcat
                    #(map core-choice
                          (remove (comp seq :requires) (alternatives %)))
@@ -994,7 +1060,9 @@
                  (map
                    core-choice
                    (sort-by #(get ranks (:id %))
-                            (filter deferred? ordinary)))))
+                            (filter #(and (deferred? %)
+                                          (not (enabled? (:id %))))
+                                    ordinary)))))
              choices
              (if driver
                (let [[before after]

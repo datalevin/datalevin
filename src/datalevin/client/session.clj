@@ -37,6 +37,21 @@
   (cr/check! :server-busy)
   (min 200 (* 2 delay-ms)))
 
+(defn- reopen-after-transport-failure
+  "Run a reopen. The server answered the request with `:reopen`, so it did not
+  run it. If the open loses its connection, the request is sent again and gets
+  `:reopen` again, until the deadline: an open that did happen is harmless to
+  repeat, and a lost one has to be repeated."
+  [open!]
+  (try
+    (open!)
+    (catch Exception e
+      (cr/rethrow-interrupted! e)
+      (when (or (nv/decoding-error? e)
+                (ha/write-indeterminate? e)
+                (not (contains? (ex-data e) :msg)))
+        (throw e)))))
+
 (defn request-bound!
   [client req host port
    {:keys [get-pool checkout release-connection send-n-receive close copy-out
@@ -123,14 +138,16 @@
 
               :reopen
               (let [{:keys [db-name db-type]} res]
-                (if (:admin-required-capabilities req)
-                  (open-database client db-name db-type nil nil false
-                                 (assoc (select-keys
-                                          req
-                                          [:expected-db-id :expected-db-type
-                                           :admin-required-capabilities])
-                                        :existing-only? true))
-                  (open-database client db-name db-type))
+                (reopen-after-transport-failure
+                  #(if (:admin-required-capabilities req)
+                     (open-database client db-name db-type nil nil false
+                                    (assoc (select-keys
+                                             req
+                                             [:expected-db-id
+                                              :expected-db-type
+                                              :admin-required-capabilities])
+                                           :existing-only? true))
+                     (open-database client db-name db-type)))
                 nil)
 
               res)]

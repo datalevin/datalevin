@@ -534,7 +534,8 @@
       (and (seq blind-layouts)
            (every? some? blind-layouts))
       (assoc ::direct-blind-layout
-             {:identity-attrs (when (every? :identity-attr blind-layouts)
+             {:fields (mapv :fields blind-layouts)
+              :identity-attrs (when (every? :identity-attr blind-layouts)
                                 (mapv :identity-attr blind-layouts))
               :entity-reads (if (some :entity-read blind-layouts)
                               (mapv :entity-read blind-layouts) [])}))))

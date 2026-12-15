@@ -1,0 +1,221 @@
+;;
+;; Copyright (c) Huahai Yang. All rights reserved.
+;; The use and distribution terms for this software are covered by the
+;; Eclipse Public License 2.0 (https://opensource.org/license/epl-2-0)
+;; which can be found in the file LICENSE at the root of this distribution.
+;; By using this software in any fashion, you are agreeing to be bound by
+;; the terms of this license.
+;; You must not remove this notice, or any other, from this software.
+;;
+(ns ^:no-doc datalevin.query.execute.counts
+  "Count scalar keys directly from AVE or a complete retained projection."
+  (:require
+   [datalevin.constants :as c]
+   [datalevin.datom :as d]
+   [datalevin.db :as db]
+   [datalevin.index :as idx]
+   [datalevin.interface :as i]
+   [datalevin.parser :as dp]
+   [datalevin.query.execute.column-scan :as scan]
+   [datalevin.query.parallel :as parallel]
+   [datalevin.query.plan.columns :as cols]
+   [datalevin.query.resolve :as resolve]
+   [datalevin.storage.columns :as columns]
+   [datalevin.storage.metadata :as metadata])
+  (:import
+   [datalevin.bits Retrieved]
+   [datalevin.cpp ColumnCounts ColumnFilter]
+   [datalevin.db DB]
+   [datalevin.parser Aggregate BindScalar FindRel FindScalar Pattern
+    PlainSymbol SrcVar Variable]
+   [datalevin.storage Store]
+   [java.util ArrayList]))
+
+(def ^:dynamic *enabled?* true)
+
+(def ^:dynamic *max-entries*
+  "Bound the sum of worker-local group or distinct entries across a query."
+  2097152)
+
+(def ^:private kinds
+  {:db.type/long :long :db.type/ref :ref :db.type/string :string})
+
+(defn- shape
+  "A row count must retain entity identity. A distinct count can discard
+  duplicate contributions only within its group. Admit exact domains."
+  [{:keys [qfind qwhere]} elements schema]
+  (let [fields   (mapv #(scan/scan-field schema %)
+                       (filter #(instance? Pattern %) qwhere))
+        attrs    (mapv :attr fields)
+        entity   (:entity (first fields))
+        vars     (mapv :variable fields)
+        slots    (zipmap vars (range))
+        types    (zipmap vars (map #(kinds (:db/valueType (schema %))) attrs))
+        agg      (peek elements)
+        target   (get-in agg [:args 0 :symbol])
+        groups   (mapv :symbol (butlast elements))
+        distinct (when (= 'count-distinct (get-in agg [:fn :symbol]))
+                   (slots target))
+        clauses  (remove #(instance? Pattern %) qwhere)]
+    (when (and (<= 1 (count fields) 32)
+               (every? some? fields)
+               (every? #(= entity (:entity %)) fields)
+               (apply distinct? attrs)
+               (apply distinct? entity vars)
+               (every? #(instance? Variable %) (butlast elements))
+               (apply distinct? target groups)
+               (or (instance? FindScalar qfind)
+                   (instance? FindRel qfind))
+               (or (seq groups) distinct)
+               (or (every? #(= :string (types %)) groups)
+                   (and (= 1 (count groups))
+                        (#{:long :ref} (types (first groups)))
+                        (nil? distinct)))
+               (or (= target entity)
+                   (and distinct
+                        (types target)))
+               (or (resolve/server-safe-resolver?)
+                   (not-any? #(some? (resolve/resolve-sym %))
+                             (cons entity vars))))
+      (let [tests (mapv #(scan/comparison slots types %) clauses)]
+        (when (every? some? tests)
+          {:attrs attrs :groups (mapv slots groups) :distinct distinct
+           :tests (into-array ColumnFilter tests)})))))
+
+(defn- access
+  "For few groups, seek once per AVE key. A wide domain can cost more
+  seeks than a single scan of warm columns. Fixed-width distinct keys
+  need only one range count."
+  [^Store store schema {:keys [attrs groups tests]} estimate]
+  (let [attr (first attrs)
+        pool (.-column-pool store)]
+    (cond
+      (and (= 1 (count attrs))
+           (zero? (alength ^objects tests))
+           (or (and (empty? groups)
+                    (not= :db.type/string (:db/valueType (schema attr))))
+               (<= (i/cardinality store attr)
+                   (min 4096 (quot estimate 256)))))
+      :ave
+
+      (and (columns/available? pool (.-lmdb store) attrs 1.0)
+           (some #(and (every? (:slots %) attrs)
+                       (cols/broad-scan? (:rows %) estimate))
+                 (:entries @pool)))
+      :columns)))
+
+(defn plan
+  [{:keys [sources parsed-q rules rels access-plans plan prepare-call]}]
+  (let [{:keys [qfind qin qwith]} parsed-q
+        database (get sources '$)
+        elements (dp/find-elements qfind)
+        agg      (last elements)]
+    (when (and *enabled?*
+               (instance? Aggregate agg)
+               (instance? PlainSymbol (:fn agg))
+               (#{'count 'count-distinct} (get-in agg [:fn :symbol]))
+               (= 1 (count (:args agg)))
+               (instance? Variable (first (:args agg)))
+               (<= (count elements) 3)
+               (instance? DB database)
+               (= 1 (count sources) (count qin))
+               (instance? BindScalar (first qin))
+               (instance? SrcVar (:variable (first qin)))
+               (empty? qwith)
+               (empty? rules)
+               (empty? rels)
+               (empty? access-plans)
+               (nil? prepare-call)
+               (not (db/pending-tx-cache? database)))
+      (let [anchor   (some #(first (:steps %)) (ffirst (vals plan)))
+            estimate (:mcount anchor)]
+        (when (and (number? estimate)
+                   (<= 4096 estimate)
+                   (db/standalone-local-kv database))
+          (let [store  ^Store (:store database)
+                schema (db/-schema database)]
+            (when-let [p (shape parsed-q (vec elements) schema)]
+              (when-let [path (access store schema p estimate)]
+                (let [snapshot (i/schema-snapshot store)]
+                  (when (= schema (:schema snapshot))
+                    (assoc p :database database :schema schema
+                           :revision (:revision snapshot)
+                           :summary {:operator :counts :access path
+                                     :attributes (:attrs p)
+                                     :estimated-input estimate})))))))))))
+
+(defn- projected
+  [^Store store lmdb {:keys [attrs groups distinct tests revision summary]}]
+  (columns/with-input
+    (.-column-pool store) store lmdb attrs false
+    (fn [parts ^ints slots n snapshot]
+      (when (and (= revision (metadata/schema-revision lmdb))
+                 (cols/broad-scan? n (:estimated-input summary)))
+        (let [slot  #(if % (aget slots (int %)) -1)
+              a     (slot (first groups))
+              b     (slot (second groups))
+              v     (slot distinct)
+              limit (quot *max-entries* (count parts))
+              read! #(ColumnCounts/scan % slots a b v limit tests
+                                        parallel/check!)
+              local (parallel/map-read lmdb snapshot read! parts)]
+          (when (every? some? local)
+            (let [rows (ColumnCounts/finish local parallel/check!)]
+              {:rows (mapv vec rows) :group-count (count rows)
+               :input-tuples (reduce + (map #(.matched ^ColumnCounts %) local))
+               :partitions (count local)
+               :columnar {:mode :reuse :rows n}})))))))
+
+(defn- small-keys
+  "A giant AVE key contains a datom ID. Two keys can denote the same
+  string, so abandon the shortcut before returning any counts."
+  [lmdb schema attr]
+  (let [bound  #(idx/datom->indexable lmdb schema (d/datom %1 attr nil) %2)
+        bounds [:closed (bound c/e0 false) (bound c/emax true)]
+        keys   (ArrayList.)
+        valid? (volatile! true)]
+    (i/visit-key-range lmdb c/ave
+      (fn [^Retrieved k]
+        (parallel/check!)
+        (if (and (= c/normal (.-g k))
+                 (< (.size keys) 4096))
+          (.add keys (.-v k))
+          (do (vreset! valid? false) :datalevin/terminate-visit)))
+      bounds :avg false)
+    (when @valid? keys)))
+
+(defn- indexed
+  [store lmdb {:keys [attrs distinct revision schema]}]
+  (let [attr (first attrs)
+        rtx  (i/get-rtx lmdb)]
+    (try
+      (when (= revision (metadata/schema-revision lmdb))
+        (let [kind   (:db/valueType (schema attr))
+              fixed? (and distinct
+                          (not= :db.type/string kind))
+              keys   (when-not fixed? (small-keys lmdb schema attr))]
+          (when (or fixed? keys)
+            (let [n    (i/a-size store attr)
+                  rows (cond
+                         (zero? n) []
+                         fixed? [[(i/cardinality store attr)]]
+                         distinct [[(long (count keys))]]
+                         :else (mapv (fn [k]
+                                       (parallel/check!)
+                                       [k (i/av-size store attr k)])
+                                     keys))]
+              {:rows rows :group-count (count rows) :input-tuples n}))))
+      (finally (i/return-rtx lmdb rtx)))))
+
+(defn execute
+  [context {:keys [database summary] :as plan}]
+  (when-not (db/pending-tx-cache? database)
+    (when-let [lmdb (db/standalone-local-kv database)]
+      (let [store (:store database)]
+        (when-let [result (case (:access summary)
+                            :ave (indexed store lmdb plan)
+                            :columns (projected store lmdb plan))]
+          (assoc context :rels [] :late-clauses []
+                 :fused-aggregation result
+                 :fused-aggregation-plan
+                 (merge summary (dissoc result :rows))))))))

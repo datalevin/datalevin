@@ -91,7 +91,7 @@
                   error)]
     (control/cancel!
       (:control runtime)
-      (select-keys (ex-data primary) [:error :phase]))
+      (control/reason (ex-data primary)))
     (try
       (close)
       (catch Throwable secondary
@@ -229,13 +229,23 @@
     (try
       (let [live           (filterv :live? (:regions compiled))
             ;; The root region's input row count, when several: reads that
-            ;; share none of its variables then wait for keys.
+            ;; share none of its variables then wait for keys. A negation's
+            ;; body is tested against all of its parent's rows, so it waits
+            ;; for keys too.
             rows           (:root-input-rows compilation)
+            negated        (into {}
+                                 (comp (filter #(= :negation (:kind %)))
+                                       (mapcat :branches)
+                                       (map #(vector % 2)))
+                                 (:sites compiled))
             planning       (cond-> (:planning prepared)
                              (and rows (< 1 (long rows)))
-                             (assoc :seed-rows
-                                    {(:region-id (first (:regions compiled)))
-                                     rows}))
+                             (assoc-in [:seed-rows
+                                        (:region-id
+                                          (first (:regions compiled)))]
+                                       rows)
+                             (seq negated)
+                             (update :seed-rows #(merge negated %)))
             interfaces     (interfaces! runtime compiled)
 
             _              (ensure!

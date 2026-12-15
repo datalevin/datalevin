@@ -445,7 +445,7 @@
 (defn- put-float [^ByteBuffer bb x] (.putInt bb (encode-float (float x))))
 
 (defn- encode-double
-  [^double x]
+  ^long [^double x]
   (assert (not (Double/isNaN x)) "Cannot index NaN")
   (let [x (if (= x -0.0) 0.0 x)]
     (if (neg? x)
@@ -1111,66 +1111,113 @@
         (binding [nippy/*freeze-serializable-allowlist* allowlist]
           (nippy-io/with-bb 512 write finish))))))
 
+(defn- utf8-encoder
+  ^BufOps$Utf8Encoder [^objects context]
+  (or (aget context 0)
+      (let [encoder (BufOps$Utf8Encoder.)]
+        (aset context 0 encoder)
+        encoder)))
+
+(defn- start-avg [^ByteBuffer buffer aid header]
+  (put-int (.clear buffer) aid)
+  (put-byte buffer header))
+
+(defn- finish-avg
+  ^bytes [^ByteBuffer buffer]
+  (put-byte buffer c/separator)
+  (put-byte buffer c/false-value)
+  (Arrays/copyOfRange (.array buffer) 0 (.position buffer)))
+
+(defn- string-avg
+  [aid ^String value ^ByteBuffer buffer context]
+  (or (when (identical? ByteOrder/BIG_ENDIAN (.order buffer))
+        (BufOps/stringAvg (int aid) c/type-string value c/separator
+                          c/false-value (some? context)))
+      (when (and context
+                 (<= (.length value) c/+val-bytes-wo-hdr+))
+        (start-avg buffer aid c/type-string)
+        (when (.putEncoded (utf8-encoder context) buffer value
+                           c/+val-bytes-wo-hdr+)
+          (finish-avg buffer)))))
+
+(defn- name-avg
+  [aid value vt ^ByteBuffer buffer context]
+  (let [n  (namespace value)
+        nm (name value)]
+    (when (<= (+ (count n) (count nm) 1) c/+val-bytes-wo-hdr+)
+      (start-avg buffer aid (val-header value vt))
+      (let [encoder (utf8-encoder context)
+            start   (.position buffer)]
+        (when (or (nil? n)
+                  (.put encoder buffer n (dec c/+val-bytes-wo-hdr+)))
+          (put-byte buffer c/separator)
+          (when (.put encoder buffer nm
+                      (int (- c/+val-bytes-wo-hdr+
+                              (- (.position buffer) start))))
+            (finish-avg buffer)))))))
+
 (defn ^:no-doc encode-avg
   "Return owned inline AVG bytes, an EncodedGiant holding complete variable
   payload bytes, or nil for ordinary Indexable encoding. Pooled buffers never
   escape. A rejected typed encoding may modify the supplied heap buffer."
   ([aid value vt buffer] (encode-avg aid value vt buffer nil))
-  ([aid value vt ^ByteBuffer buffer ^objects utf8-context]
-   (let [kind (case vt
-                :db.type/string
-                (when (and utf8-context
-                           (string? value)) :string)
-                :db.type/keyword
-                (when (and utf8-context
-                           (keyword? value)) :name)
-                :db.type/symbol
-                (when (and utf8-context
-                           (symbol? value)) :name)
-                (when (and (or (nil? vt) (identical? vt :data))
-                           (identical? ByteOrder/BIG_ENDIAN (.order buffer)))
-                  :data))]
-     (when (and kind
-                (not (and (keyword? value)
-                          (case value
-                            (:db.value/sysMin :db.value/sysMax) true
-                            false))))
-       (if (identical? kind :data)
-         (data-avg aid value)
-         (when (<= (long (if (identical? kind :string)
-                           (count value)
-                           (+ (count (namespace value))
-                              (count (name value)) 1)))
-                   c/+val-bytes-wo-hdr+)
-           (.clear buffer)
-           (put-int buffer aid)
-           (put-byte buffer (val-header value vt))
-           (let [^BufOps$Utf8Encoder encoder
-                 (or (aget utf8-context 0)
-                     (let [encoder (BufOps$Utf8Encoder.)]
-                       (aset utf8-context 0 encoder)
-                       encoder))
-                 start (.position buffer)
-                 encoded?
-                 (case kind
-                   :string
-                   (.put encoder buffer value c/+val-bytes-wo-hdr+)
-                   :name
-                   (let [n  (namespace value)
-                         nm (name value)]
-                     (and (<= (+ (count n) (count nm) 1) c/+val-bytes-wo-hdr+)
-                          (or (nil? n)
-                              (.put encoder buffer n
-                                    (dec c/+val-bytes-wo-hdr+)))
-                          (do
-                            (put-byte buffer c/separator)
-                            (.put encoder buffer nm
-                                  (int (- c/+val-bytes-wo-hdr+
-                                          (- (.position buffer) start))))))))]
-             (when encoded?
-               (put-byte buffer c/separator)
-               (put-byte buffer c/false-value)
-               (Arrays/copyOfRange (.array buffer) 0 (.position buffer))))))))))
+  ([aid value vt ^ByteBuffer buffer utf8-context]
+   (when-not (and (keyword? value)
+                  (case value
+                    (:db.value/sysMin :db.value/sysMax) true
+                    false))
+     (case vt
+       :db.type/string
+       (when (and utf8-context
+                  (string? value))
+         (string-avg aid value buffer utf8-context))
+       :db.type/keyword
+       (when (and utf8-context
+                  (keyword? value))
+         (name-avg aid value vt buffer utf8-context))
+       :db.type/symbol
+       (when (and utf8-context
+                  (symbol? value))
+         (name-avg aid value vt buffer utf8-context))
+       (nil :data)
+       (when (identical? ByteOrder/BIG_ENDIAN (.order buffer))
+         (data-avg aid value))
+       nil))))
+
+(defn- fixed-avg
+  [aid value vt ^ByteBuffer buffer]
+  (let [header (val-header value vt)]
+    (start-avg buffer aid header)
+    (put-fixed buffer value header)
+    (finish-avg buffer)))
+
+(defn ^:no-doc encode-storage-avg
+  "Write common typed storage values directly into an owned AVG row.
+  Preserve the ordinary inline, giant and Indexable fallback protocol."
+  [aid value vt ^ByteBuffer buffer utf8-context]
+  (case vt
+    :db.type/string
+    (when (string? value) (string-avg aid value buffer utf8-context))
+
+    (:db.type/long :db.type/ref)
+    (if (and (instance? Long value)
+             (identical? ByteOrder/BIG_ENDIAN (.order buffer)))
+      (BufOps/longAvg (int aid) (if (identical? vt :db.type/ref)
+                                  c/type-ref (long-header value))
+                      (long value) c/separator c/false-value)
+      (fixed-avg aid value vt buffer))
+
+    :db.type/double
+    (if (and (instance? Double value)
+             (identical? ByteOrder/BIG_ENDIAN (.order buffer)))
+      (BufOps/longAvg (int aid) c/type-double (encode-double value)
+                      c/separator c/false-value)
+      (fixed-avg aid value vt buffer))
+
+    (:db.type/instant :db.type/uuid :db.type/boolean :db.type/float)
+    (fixed-avg aid value vt buffer)
+
+    (encode-avg aid value vt buffer utf8-context)))
 
 (defn- put-utf8-prefix
   [^ByteBuffer buffer ^String value]

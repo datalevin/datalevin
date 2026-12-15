@@ -43,6 +43,39 @@
         (is (= [[:key "second" :value 2] [:key "third" :value 3]]
                (mapv #(vec (.-attrs ^BlindEntity %)) (:entries two))))))))
 
+(deftest typed-inserts-check-unique-values-and-correct-each-binding
+  (let [registry (prepared/handle-cache)
+        row      (array-map :key "first" :value 1 :text "a")
+        other    (array-map :key "next" :value (int 2) :text "b")
+        bind     #(select-plan registry context [row %])
+        plan     (bind other)
+        values   (.-attrs ^BlindEntity (second (:entries plan)))]
+    (is (= :blind (:strategy plan)))
+    (is (= [[:key "first"] [:key "next"]] (vec (:unique-avs plan))))
+    (is (= [:key "next" :value 2 :text "b"] (vec values)))
+    (is (instance? Long (.get ^FastList values 3)))
+    (is (nil? (bind (assoc other :key "first"))))
+    (is (nil? (bind (assoc other :key (apply str (repeat 101 "x"))))))
+    (is (nil? (bind (assoc other :value "bad"))))
+    (is (= :blind (:strategy (bind other))))))
+
+(deftest prepared-insert-operations-bind-their-own-fields-in-order
+  (let [ctx  (update context :schema assoc
+                     :flag {:db/aid 6 :db/valueType :db.type/boolean}
+                     :rate {:db/aid 7 :db/valueType :db.type/double})
+        p    template/parameter
+        tx   (template/prepare-template
+               ctx [(array-map :text (p :label) :value (p :n))
+                    (array-map :flag false :rate (p :factor))]
+               {:batch? true})
+        row  {:label "a" :n (int 4) :factor 2.5}
+        plan (template/bind-template tx [row (assoc row :label "b")])]
+    (is (= :blind (:strategy plan)))
+    (is (= [[:text "a" :value 4] [:flag false :rate 2.5]
+            [:text "b" :value 4] [:flag false :rate 2.5]]
+           (mapv #(vec (.-attrs ^BlindEntity %)) (:entries plan))))
+    (is (nil? (template/bind-template tx [row (assoc row :factor ##Inf)])))))
+
 (deftest automatic-scalar-maps-retain-owned-rows-and-detect-dependencies
   (let [registry                (prepared/handle-cache)
         forms                   [(array-map :text "two" :db/id 2 :value 8)

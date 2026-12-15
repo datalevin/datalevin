@@ -28,6 +28,7 @@
    [datalevin.query.execute.bound-limit :as bound-limit]
    [datalevin.query.execute.bound-top-k :as bound-top-k]
    [datalevin.query.execute.column-scan :as column-scan]
+   [datalevin.query.execute.counts :as counts]
    [datalevin.query.execute.factored-count :as factored]
    [datalevin.query.execute.fused-aggregate :as fused]
    [datalevin.query.execute.enrichment :as enrichment
@@ -577,9 +578,12 @@
             aggregate-plan/plan-local-minima
             execute-materialized-plan)))
 
-    (::fused/plan context)
-    (let [plan (::fused/plan context)
-          executed (fused/execute context plan)]
+    (or (::counts/plan context) (::fused/plan context))
+    (let [count-plan (::counts/plan context)
+          plan       (or count-plan (::fused/plan context))
+          executed   (if count-plan
+                       (counts/execute context plan)
+                       (fused/execute context plan))]
       (if (and executed
                (nil? (:fallback executed))) executed
           ;; A schema commit after admission invalidates both the fusion proof
@@ -587,7 +591,8 @@
           ;; the current schema, with the conventional executor in control.
           ;; Ordered reduction also reverts here if its runtime checks disprove
           ;; the sampled order. No partially aggregated output is reused.
-          (binding [fused/*enabled?* false]
+          (binding [fused/*enabled?*  false
+                    counts/*enabled?* false]
             (cond-> (execute-materialized-plan
                       (assoc (prepare-context
                                (:parsed-q context)
@@ -787,7 +792,8 @@
   (letfn [(choose [k plan]
             (when plan
               (assoc context k plan :fused-aggregation-plan (:summary plan))))]
-    (or (choose ::fused/plan (fused/plan context))
+    (or (choose ::counts/plan (counts/plan context))
+        (choose ::fused/plan (fused/plan context))
         (choose ::plan-grouped-reference/plan (grouped-reference/plan context))
         (choose ::factored/plan (factored/plan context))
         (choose ::shared-neighbor/plan (shared-neighbor/plan context)))))

@@ -2561,6 +2561,22 @@
                                  (:db/cardinality (.-props info))))))
          fields)))
 
+(deftype ^:private BlindField [attr read info ^Class guard ^boolean unique?])
+
+(defn- blind-field
+  "Compile the canonical case once. Only a sufficient type proof can skip
+  prepared-scalar-value. All corrections and rejections still go through it."
+  [[attr read ^AttrInfo info]]
+  (let [guard (case (.-value-type info)
+                :db.type/long    Long
+                :db.type/string  String
+                :db.type/keyword clojure.lang.Keyword
+                :db.type/boolean Boolean
+                :db.type/uuid    java.util.UUID
+                :db.type/bytes   (class (byte-array 0))
+                nil)]
+    (BlindField. attr read info guard (some? (:db/unique (.-props info))))))
+
 (defn canonical-blind-layout
   "Prove a fixed row's identity and read layout once, independently of values.
   Every execution still checks its actual unique AVs and current writer state."
@@ -2575,7 +2591,8 @@
             (let [[attr _ ^AttrInfo info] (first unique-fields)]
               (when (identical? :db.unique/identity (:db/unique (.-props info)))
                 attr)))]
-      {:identity-attr identity-attr
+      {:fields        (object-array (map blind-field fields))
+       :identity-attr identity-attr
        :entity-read
        (when identity-attr
          (prepare-scalar-entity-read
@@ -2583,16 +2600,24 @@
            (into [] (comp (map first) (remove #{identity-attr})) fields)))})))
 
 (defn- bound-blind-attrs
-  [ctx row fields avs fuse?]
-  (let [size  (count fields)
+  [ctx row ^objects fields avs fuse?]
+  (let [size  (alength fields)
         attrs (FastList. (int (* 2 size)))]
     (loop [i 0]
       (if (< i size)
-        (let [[attr value info] (nth fields i)
-              value             (prepared-scalar-value ctx info (value row))]
+        (let [^BlindField field (aget fields i)
+              attr               (.-attr field)
+              info               (.-info field)
+              ^Class guard       (.-guard field)
+              raw                ((.-read field) row)
+              value              (if (and guard
+                                          (.isInstance guard raw))
+                                   raw
+                                   (prepared-scalar-value ctx info raw))]
           (when (and (not (identical? operand-decline value))
-                     (collect-blind-unique-value! avs nil 0 fuse? info attr
-                                                  value))
+                     (or (not (.-unique? field))
+                         (collect-blind-unique-value!
+                           avs nil 0 fuse? info attr value)))
             (.add attrs attr)
             (.add attrs value)
             (recur (unchecked-inc i))))
@@ -2604,7 +2629,7 @@
   [template rows layout match-row?]
   (let [ctx       (:ctx template)
         op        (first (:operations template))
-        fields    (:fields op)
+        fields    (first (:fields layout))
         entity    (:entity op)
         explicit? (contains? (:source op) :db/id)
         tempids   (when explicit? (HashSet.))
@@ -2634,6 +2659,7 @@
   [template rows layout]
   (let [ctx        (:ctx template)
         operations (:operations template)
+        fields     (:fields layout)
         row-count  (count rows)
         op-count   (count operations)
         entities   (FastList. (int (* row-count op-count)))
@@ -2656,7 +2682,7 @@
                                                      (and key
                                                           (.add tempids key)))
                                              (bound-blind-attrs
-                                               ctx row (:fields operation)
+                                               ctx row (nth fields op-index)
                                                avs fuse?))]
                             (.add entities (BlindEntity. e attrs))
                             (recur (unchecked-inc op-index))))

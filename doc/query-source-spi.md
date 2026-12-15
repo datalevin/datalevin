@@ -941,7 +941,12 @@ when it is smaller than every counted native read. A dependent lookup with
 an unknown count whose keys all come from native reads that run first ranks
 as if it returned one row per key of the smallest counted read. When the
 query's input relation has several rows, a native read that shares none of
-its variables waits for keys rather than multiplying the rows. Native reads
+its variables waits for keys rather than multiplying the rows. A negation's
+body is tested against every row of its parent, so its native reads wait in
+the same way; there, and with such an input relation, native reads that
+lead to a key a provider access requires run right after the lookups that,
+keyed by the inputs alone, bind their own keys. A call to a rule inside
+`not` is inlined like any other call. Native reads
 keyed by input values run in order of the attribute's rows per value,
 fewest first. A read of an untyped attribute keyed by bound values scans
 the attribute once and joins it by hash, since such values have no index

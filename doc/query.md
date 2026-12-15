@@ -480,6 +480,14 @@ or `:bypass`. For a build or reuse, `:rows` counts stored entities.
 The build report also gives the number of complete entities before
 filtering in `:total` and the charge against the budget in `:bytes`.
 
+For [distinct and grouped counts][counts],
+look for `:operator :counts` under `:fused-aggregation`. The engine can
+count directly from the AVE index (`:access :ave`) or reuse complete
+columns (`:access :columns`). The index path also works with projections
+disabled.
+
+[counts]: query-optimization.md#distinct-and-grouped-counts
+
 When a query counts messages and distinct threads by author, it can
 use columns if the same date window applies to messages and threads.
 The engine counts messages per thread, then groups the qualifying

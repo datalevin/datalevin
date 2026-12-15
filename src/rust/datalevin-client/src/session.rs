@@ -15,7 +15,7 @@ use crate::frame::WireOpts;
 use crate::message::{Request, Response};
 use datalevin_codec::nippy::Value as N;
 use datalevin_codec::value::Keyword;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -47,6 +47,11 @@ pub struct Pool {
     condvar: Condvar,
     renewal: Mutex<RenewalState>,
     renewal_condvar: Condvar,
+    /// Options of the search engines and vector indexes opened through
+    /// this pool, by store and kind, sent again when the server asks
+    /// for a store to be reopened. The server refuses to open an engine
+    /// with options that differ from those of the live one.
+    index_opts: Mutex<HashMap<(String, &'static str), N>>,
 }
 
 /// Single-flight renewal coordination (guards no pool state; the
@@ -82,7 +87,37 @@ impl Pool {
             condvar: Condvar::new(),
             renewal: Mutex::new(RenewalState::default()),
             renewal_condvar: Condvar::new(),
+            index_opts: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Keep the options of an engine or index that `req` opened.
+    fn remember_index_opts(&self, req: &Request) {
+        let kind = match req.ty.as_ref() {
+            "new-search-engine" | "search-re-index" => "engine",
+            "new-vector-index" | "vec-re-index" => "index",
+            _ => return,
+        };
+        let (Some(db_name), Some(N::Vector(args))) = (req.db_name(), req.field("args")) else {
+            return;
+        };
+        let opts = match args.get(1) {
+            None | Some(N::Null) => N::Map(Vec::new()),
+            Some(opts) => opts.clone(),
+        };
+        self.index_opts
+            .lock()
+            .expect("index options lock")
+            .insert((db_name, kind), opts);
+    }
+
+    fn index_opts(&self, db_name: &str, kind: &'static str) -> N {
+        self.index_opts
+            .lock()
+            .expect("index options lock")
+            .get(&(db_name.to_string(), kind))
+            .cloned()
+            .unwrap_or(N::Null)
     }
 
     fn lock_state(&self) -> std::sync::MutexGuard<'_, PoolState> {
@@ -401,18 +436,25 @@ impl Pool {
     /// Open (or reopen) one store on the pool session, mirroring
     /// `client.session/open-database!` shapes: `:open` for datalog
     /// (with `:opts {:db-name ...}`), `:open-kv` for KV, and the
-    /// index/engine commands otherwise. No schema is sent on reopen;
-    /// the server opens the existing store.
+    /// index/engine commands otherwise, with the options they were
+    /// opened with. No schema is sent on reopen; the server opens the
+    /// existing store.
     pub fn open_database(&self, db_name: &str, db_type: &str, deadline: Instant) -> Result<()> {
         let req = match db_type {
             "kv" => Request::new("open-kv").with("db-name", N::Text(db_name.to_string())),
             "index" => Request::new("new-vector-index").with(
                 "args",
-                N::Vector(vec![N::Text(db_name.to_string()), N::Null]),
+                N::Vector(vec![
+                    N::Text(db_name.to_string()),
+                    self.index_opts(db_name, "index"),
+                ]),
             ),
             "engine" => Request::new("new-search-engine").with(
                 "args",
-                N::Vector(vec![N::Text(db_name.to_string()), N::Null]),
+                N::Vector(vec![
+                    N::Text(db_name.to_string()),
+                    self.index_opts(db_name, "engine"),
+                ]),
             ),
             _ => Request::new("open")
                 .with("db-name", N::Text(db_name.to_string()))
@@ -645,6 +687,9 @@ impl Pool {
                                 &server_error.data,
                             ));
                         }
+                    }
+                    if matches!(response, Response::Complete(_)) {
+                        self.remember_index_opts(req);
                     }
                     self.release(conn);
                     return Ok(response);

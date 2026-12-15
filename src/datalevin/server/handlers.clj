@@ -3160,13 +3160,15 @@
       #(sapi/fulltext-datoms deps server skey message))))
 
 (defn new-search-engine
+  "Open the store's shared engine for this session. A session that is gone
+  must reconnect first: the engine would be recorded for nobody, and every
+  later call would ask for it to be reopened again."
   [deps server ^SelectionKey skey message]
-  (sapi/new-search-engine
-   deps
-   server
-   skey
-   (:client-id @(skey-state skey))
-   message))
+  (with-client-permissions!
+    deps server skey
+    (fn [_]
+      (sapi/new-search-engine deps server skey (:client-id @(skey-state skey))
+                       message))))
 
 (defn add-doc
   [deps server skey {:keys [args] :as _message}]
@@ -3207,13 +3209,14 @@
         (sapi/search-re-index deps server skey {:args args})))))
 
 (defn new-vector-index
+  "Open the store's shared index for this session, which must still exist.
+  See `new-search-engine`."
   [deps server ^SelectionKey skey message]
-  (sapi/new-vector-index
-   deps
-   server
-   skey
-   (:client-id @(skey-state skey))
-   message))
+  (with-client-permissions!
+    deps server skey
+    (fn [_]
+      (sapi/new-vector-index deps server skey (:client-id @(skey-state skey))
+                       message))))
 
 (defn add-vec
   [deps server skey {:keys [args] :as _message}]

@@ -74,7 +74,7 @@
                             :execution)
                 error)]
     (control/cancel!
-      (:control runtime) (select-keys (ex-data error) [:error :phase]))
+      (:control runtime) (control/reason (ex-data error)))
     (try
       ((:close compilation))
       (catch Throwable secondary
@@ -2065,7 +2065,7 @@
                                        e)]
           (vreset! primary error)
           (control/cancel! (:control child)
-                           (select-keys (ex-data error) [:error :phase]))
+                           (control/reason (ex-data error)))
           (throw error)))
       (finally
         (try (close)

@@ -357,8 +357,7 @@
   info)
 
 (defn- close-after-error! [runtime primary closers]
-  (control/cancel! (:control runtime) (select-keys (ex-data primary)
-                                                   [:error :phase]))
+  (control/cancel! (:control runtime) (control/reason (ex-data primary)))
   (doseq [close (reverse closers)]
     (try (close)
          (catch Throwable e

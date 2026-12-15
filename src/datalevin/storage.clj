@@ -3115,7 +3115,8 @@
                vt      (if info (aget info 1) (idx/value-type props))
                noindex?
                (if info (aget info 2) (:db/noindex props))
-               encoded (b/encode-avg aid (.-v datom) vt buffer utf8-context)
+               encoded (b/encode-storage-avg aid (.-v datom) vt buffer
+                                             utf8-context)
                avg     (if (bytes? encoded)
                          encoded
                          (b/indexable-bytes
@@ -3348,7 +3349,7 @@
         embedding-domains (when embedding-work? (aget ai 3))
         fulltext-domains  (when embedding-work? (aget ai 4))
         noindex?          (aget ai 5)
-        encoded           (b/encode-avg aid v vt avg-bf utf8-context)
+        encoded           (b/encode-storage-avg aid v vt avg-bf utf8-context)
         avg               (when (bytes? encoded) encoded)
         vb                (if (instance? EncodedGiant encoded)
                             (.-bytes ^EncodedGiant encoded)
@@ -3479,7 +3480,7 @@
         prefix-key        (when-not retained-key
                             (b/retraction-indexable aid v vt avg-bf))
         encoded           (when-not (or retained-key prefix-key)
-                            (b/encode-avg aid v vt avg-bf utf8-context))
+                            (b/encode-storage-avg aid v vt avg-bf utf8-context))
         inline-avg        (when (bytes? encoded) encoded)
         ^Indexable i      (when-not (or retained-key inline-avg)
                             (or prefix-key

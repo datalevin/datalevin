@@ -148,3 +148,27 @@
            '[[(named ?e ?v) [?e :value ?v]]]
            '[(or-join [?tag] (and [$seed ?id _] [(ground :a) ?tag]))
              ($s named ?id ?v)]))))
+
+(deftest rule-calls-inside-not-inline-with-private-variables
+  (let [program '[[(used ?k) [$txn ?t :card ?k] [?u :code ?k]]]
+        out     (rules/inline-calls
+                  program '[[$cards ?k :user ?r] (not (used ?k))])
+        [_ negation] out
+        [op & body] negation
+        private  (into #{} (comp (mapcat #(filter symbol? %))
+                                 (filter #(.startsWith (name %) "?")))
+                       body)]
+    (is (= 'not op))
+    (is (= 2 (count body)))
+    ;; ?k is the caller's; ?t and ?u are fresh inside the negation.
+    (is (contains? private '?k))
+    (is (not-any? '#{?t ?u} private))
+    (is (= 3 (count private))))
+  (with-open [conn (d/create-conn nil {} {:background-sampling? false})]
+    (d/transact! conn [{:db/id 1 :card 7} {:db/id 2 :card 8}
+                       {:db/id 3 :code 7}])
+    ;; Card 7 is used and has a code; card 8 has none; card 9 is unused.
+    (is (= #{[8] [9]}
+           (d/q '[:find ?k :in $ [?k ...] % :where (not (used ?k))]
+                (d/db conn) [7 8 9]
+                '[[(used ?k) [?t :card ?k] [?u :code ?k]]])))))

@@ -417,8 +417,7 @@
                 error (redacted-error runtime (or (:phase (ex-data e))
                                                   :execution) e)]
             (reset! primary error)
-            (control/cancel! control (select-keys (ex-data error)
-                                                  [:error :phase]))
+            (control/cancel! control (control/reason (ex-data error)))
             (throw error)))
         (finally
           (let [cleanup-error (atom nil)]
@@ -441,9 +440,8 @@
                            ;; cleanup. Its category still precedes cleanup
                            ;; errors.
                            (reset! cleanup-error error)
-                           (control/cancel! control
-                                            (select-keys (ex-data error)
-                                                         [:error :phase]))))))))
+                           (control/cancel!
+                             control (control/reason (ex-data error)))))))))
             (reset! (:cleanup runtime) [])
             (if (or @primary @cleanup-error)
               (control/close! control)

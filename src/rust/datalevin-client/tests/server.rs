@@ -2041,3 +2041,65 @@ fn standalone_close_and_drop_remove_server_session() {
 
     admin.close();
 }
+
+/// After the server forgets a session, a search engine and a vector
+/// index reopen with the options they were opened with: the server
+/// refuses different ones while another session keeps them live.
+#[test]
+#[ignore = "live JVM server required: DATALEVIN_TEST_SERVER"]
+fn reopening_keeps_engine_and_index_options() {
+    let addr = server_addr();
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let db = format!("reopen-engine-{unique}");
+    let engine_opts = N::Map(vec![
+        (kw("domain"), txt("custom")),
+        (kw("index-position?"), N::Bool(true)),
+    ]);
+    let index_opts = N::Map(vec![
+        (kw("domain"), txt("vectors")),
+        (kw("dimensions"), N::Long(3)),
+    ]);
+    let args = |items: Vec<N>| {
+        let mut all = vec![txt(&db)];
+        all.extend(items);
+        N::Vector(all)
+    };
+    let open = |client: &datalevin_client::Client| {
+        client
+            .call(&Request::new("open-kv").with("db-name", txt(&db)))
+            .expect("open-kv");
+        client
+            .call(&Request::new("new-search-engine").with("args", args(vec![engine_opts.clone()])))
+            .expect("new-search-engine");
+        client
+            .call(&Request::new("new-vector-index").with("args", args(vec![index_opts.clone()])))
+            .expect("new-vector-index");
+    };
+    let victim = datalevin_client::Client::connect(client_config(&addr)).expect("victim");
+    let other = datalevin_client::Client::connect(client_config(&addr)).expect("other");
+    open(&victim);
+    open(&other);
+    victim
+        .call(&Request::new("add-doc").with("args", args(vec![N::Long(1), txt("hello world")])))
+        .expect("add-doc");
+    let victim_id = victim.client_id().expect("client id");
+    other
+        .call(&Request::new("disconnect-client").with("args", N::Vector(vec![victim_id])))
+        .expect("disconnect-client");
+
+    let count = victim
+        .call(&Request::new("doc-count").with("args", args(Vec::new())))
+        .expect("doc-count after reopening");
+    assert_eq!(count, datalevin_codec::value::Value::Long(1));
+    let info = victim
+        .call(&Request::new("vecs-info").with("args", args(Vec::new())))
+        .expect("vecs-info after reopening");
+    assert!(format!("{info:?}").contains("dimensions"), "{info:?}");
+    let count = other
+        .call(&Request::new("doc-count").with("args", args(Vec::new())))
+        .expect("doc-count on the other session");
+    assert_eq!(count, datalevin_codec::value::Value::Long(1));
+}

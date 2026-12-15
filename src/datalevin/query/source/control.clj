@@ -150,10 +150,16 @@
   (or @(.-closed control)
       (when-let [parent (.-parent control)] (closed? parent))))
 
+(defn reason
+  "The cancellation reason for a failure's redacted ex-data: its error and
+  phase, and a limit's category, maximum and attempted size."
+  [data]
+  (select-keys data [:error :phase :category :maximum :attempted]))
+
 (defn cancel!
-  [^Control control reason]
+  [^Control control cause]
   (let [state  (.-state control)
-        reason (select-keys reason [:error :phase])
+        reason (reason cause)
         registrations
         (locking state
           (when-not (or (:reason @state)
@@ -173,7 +179,8 @@
     (when (or (:closed? @state) (closed? control))
       (fail! :query-source/invalid :context {:state :closed}))
     (when-let [reason (:reason @state)]
-      (fail! (:error reason) (:phase reason)))))
+      (fail! (:error reason) (:phase reason)
+             (dissoc reason :error :phase)))))
 
 (defn check-active!
   [^Control control]
