@@ -707,14 +707,13 @@
   (delay (requiring-resolve 'datalevin.query.join-jvm/project!)))
 
 (defn- compile-projection?
-  "The hash table proves uniqueness on the actual join keys, including
-  resolved references. A scan-only output needs just a membership test."
-  [^List rows plan build-side key-count build-count]
+  "Use grouped pruning for high fanout. Scan-only projections always
+  need just the existence of a bucket."
+  [^List rows plan many? key-count build-count]
   (and *projection-compile-threshold*
        (>= (.size rows) (long *projection-compile-threshold*))
        (<= 1 (count plan) 32)
-       (or (= key-count build-count)
-           (not-any? #(= build-side (first %)) plan))
+       (or (not many?) (<= build-count (* 2 key-count)))
        (not (u/graal?))))
 
 (defn hash-join-project-distinct
@@ -777,6 +776,10 @@
                                     vars)
                   output-width    (count output-plan)
                   build-side      (if hash-first? 0 1)
+                  key-count       (if lhash (.size lhash) (.size hash))
+                  many?           (and (< key-count (.size hash-input-tuples))
+                                       (some #(= build-side (first %))
+                                             output-plan))
                   output-scratch  (object-array output-width)
                   emit!
                   (fn [^objects tuple1 ^objects tuple2]
@@ -792,14 +795,13 @@
                 (and (or (not composition?)
                          (every? output-attrs common-attrs))
                      (compile-projection?
-                       scan-tuples output-plan build-side
-                       (if lhash (.size lhash) (.size hash))
+                       scan-tuples output-plan many? key-count
                        (.size hash-input-tuples)))
                 (@project! scan-tuples
                            (if lhash
                              #(long-bucket lhash (scan-key-fn %))
                              #(.get hash (scan-key-fn %)))
-                           output-plan build-side output)
+                           output-plan build-side output many?)
 
                 composition?
                 (let [value-key    (projection-key-fn hash-attrs value-vars)

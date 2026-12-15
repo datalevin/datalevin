@@ -14,9 +14,10 @@
    [datalevin.query.parallel :as parallel]
    [datalevin.query.predicate :as pred])
   (:import
-   [datalevin.cpp ColumnInput EavColumns EavProjection$EntityCell]
+   [datalevin.cpp ColumnInput ColumnScan EavColumns EavProjection$EntityCell]
    [java.util List]
-   [java.util.concurrent.atomic AtomicLong]))
+   [java.util.concurrent.atomic AtomicLong]
+   [org.eclipse.collections.impl.list.mutable FastList]))
 
 (def ^:dynamic *observe-lookup*
   "Before a join miss, return the current query's recorder for this pool."
@@ -66,6 +67,7 @@
           (fn [j attr]
             (case (:db/valueType (schema attr))
               (:db.type/ref :db.type/long) EavColumns/LONG
+              :db.type/instant EavColumns/INSTANT
               :db.type/double EavColumns/DOUBLE
               :db.type/string (when (and capacities
                                          (pos? (aget capacities (int j))))
@@ -122,7 +124,7 @@
       {:limit limit :users 0 :version snapshot :reserved reserved})))
 
 (defn- acquire!
-  [pool snapshot shape hit minimum]
+  [pool snapshot shape hit {:keys [minimum weight]}]
   (locking pool
     (let [{:keys [limit users reserved] :as state}
           (for-snapshot @pool snapshot)
@@ -142,10 +144,13 @@
           ;; Readers only take leases. The planner admits builds separately.
           (nil? shape) nil
 
-          (not (some #{shape} seen))
-          (do (reset! pool (assoc state :seen
-                                  (vec (take 32 (cons shape seen)))))
-              {:mode :observe})
+          ;; A scan that already reads these columns contributes a full
+          ;; observation. Dedicated builds can require more prior work.
+          (< (reduce + 0.0 (keep (fn [[k w]] (when (= k shape) w)) seen))
+             1.0)
+          (let [recent (take 32 (cons [shape weight] seen))]
+            (reset! pool (assoc state :seen (vec recent)))
+            {:mode :observe})
 
           (and (zero? users)
                (<= minimum space)
@@ -188,31 +193,51 @@
     (assoc (select-keys entry [:rows :total :bytes]) :mode mode)
     {:mode :bypass}))
 
-(defn- full-input? [{:keys [rows total slots ordered-parts]}]
+(defn- full-input? [entity? {:keys [rows total slots ordered-parts]}]
   (and (= rows total)
-       (or (contains? slots nil)
+       (or (not entity?)
+           (contains? slots nil)
            (every? #(.dense ^ColumnInput %) ordered-parts))))
 
 (defn with-input
-  "Borrow a complete entity-ordered input for the current read snapshot.
-  Pass partitions, physical slots (entity first) and row count. A miss
-  returns nil without invoking consume or triggering a build."
-  [pool store lmdb attrs consume]
-  (let [{:keys [version entries]} @pool
-        rtx (i/get-rtx lmdb)]
-    (try
-      (when (= version (parallel/snapshot-id rtx))
-        (when-let [hit (covering (filter full-input? entries)
-                                 store attrs attrs)]
-          (when (acquire! pool version nil hit nil)
-            (try
-              (let [slots (:slots hit)
-                    id    (get slots nil ColumnInput/ENTITY)]
-                (consume (:ordered-parts hit)
-                         (int-array (cons id (map slots attrs)))
-                         (:rows hit)))
-              (finally (release! pool version nil))))))
-      (finally (i/return-rtx lmdb rtx)))))
+  "Borrow a complete input for the current read snapshot. Pass partitions,
+  physical slots in requested order, row count and snapshot. If requested,
+  the entity precedes the attributes. A miss never calls the consumer."
+  ([pool store lmdb attrs consume]
+   (with-input pool store lmdb attrs true
+     (fn [parts slots rows _] (consume parts slots rows))))
+  ([pool store lmdb attrs entity? consume]
+   (let [{:keys [version entries]} @pool
+         rtx (i/get-rtx lmdb)]
+     (try
+       (when (= version (parallel/snapshot-id rtx))
+         (when-let [hit (covering (filter #(full-input? entity? %) entries)
+                                  store attrs attrs)]
+           (when (acquire! pool version nil hit nil)
+             (try
+               (let [slots (:slots hit)
+                     cols  (map slots attrs)
+                     cols  (if entity?
+                             (cons (get slots nil ColumnInput/ENTITY) cols)
+                             cols)]
+                 (consume (:ordered-parts hit) (int-array cols)
+                          (:rows hit) version))
+               (finally (release! pool version nil))))))
+       (finally (i/return-rtx lmdb rtx))))))
+
+(defn project
+  "Assemble matching tuples or a flat entity vector in partition order.
+  Discard all private output if any worker sees a different snapshot."
+  [lmdb snapshot parts slots filters projection]
+  (let [read-part
+        #(ColumnScan/project % slots filters projection parallel/check!)
+        results (parallel/map-read lmdb snapshot read-part parts)]
+    (when (every? some? results)
+      (if projection
+        (let [out (FastList.)]
+          (doseq [rows results] (.addAll out rows))
+          out)
+        (into [] cat results)))))
 
 (defn lookup
   "Serve a sorted batch only if every requested ID has every column.
@@ -288,12 +313,19 @@
       (second (build! pool snapshot nil attrs attrs ranges layout
                       columns bytes execute [low high])))))
 
+(defn full-bytes
+  "Bound the cost of a complete input, including a partial last block
+  for every additional partition."
+  [layout rows partitions]
+  (+ (EavColumns/denseBytes layout rows)
+     (* (dec partitions) (EavColumns/minimumBytes layout))))
+
 (defn run
   "Run all partitions under one lease. Publish only complete matching
   snapshots. A failed worker, timeout or concurrent commit discards a build."
   [pool store snapshot ranges
    {:keys [column-layout scan-columns entity-value? summary min-coverage
-           column-filters]}
+           column-filters full-rows observation-weight]}
    execute]
   (let [attrs   (:attributes summary)
         ;; The entity slot cannot collide with any attribute keyword.
@@ -308,9 +340,12 @@
                                       (enough? % min-coverage)))
                             entries)
                     store attrs fields))
-        minimum (* (count ranges) (EavColumns/minimumBytes column-layout))
+        minimum (if full-rows
+                  (full-bytes column-layout full-rows (count ranges))
+                  (* (count ranges) (EavColumns/minimumBytes column-layout)))
         {:keys [mode entry available]}
-        (acquire! pool snapshot (when-not min-coverage shape) hit minimum)
+        (acquire! pool snapshot (when-not min-coverage shape) hit
+                  {:minimum minimum :weight (or observation-weight 1.0)})
         columns (if entity-value?
                   (int-array (cons 0 scan-columns))
                   scan-columns)]

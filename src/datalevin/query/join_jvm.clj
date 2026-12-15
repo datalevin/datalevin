@@ -8,7 +8,7 @@
 ;; You must not remove this notice, or any other, from this software.
 ;;
 (ns ^:no-doc datalevin.query.join-jvm
-  "Compile distinct projections with at most one output per probe."
+  "Compile distinct projections over single and duplicate buckets."
   (:require
    [datalevin.query.jvm :as jvm :refer [argument local]])
   (:import
@@ -26,10 +26,37 @@
 (def ^:private fn-type (Type/getType IFn))
 (def ^:private add (Method. "add" "(Ljava/lang/Object;)Z"))
 
+(defn- emit-matches
+  "Visit the single tuple or each element of a duplicate bucket."
+  [^GeneratorAdapter gen bucket many? skip emit]
+  (if-not many?
+    (emit bucket skip)
+    (let [single (.newLabel gen)
+          next   (.newLabel gen)
+          i      (.newLocal gen Type/INT_TYPE)]
+      (.loadLocal gen (int bucket))
+      (.instanceOf gen array-type)
+      (.ifZCmp gen GeneratorAdapter/NE single)
+      (.loadLocal gen (int bucket))
+      (.checkCast gen list-type)
+      (let [rows (local gen list-type)]
+        (.push gen (int 0))
+        (.storeLocal gen i)
+        (let [top (.mark gen)]
+          (.loadLocal gen i)
+          (.loadLocal gen (int rows))
+          (.invokeInterface gen list-type (Method. "size" "()I"))
+          (.ifICmp gen GeneratorAdapter/GE skip)
+          (jvm/load-tuple gen rows i)
+          (emit (local gen array-type) next)
+          (.mark gen next)
+          (.iinc gen i 1)
+          (.goTo gen top)))
+      (.mark gen single)
+      (emit bucket skip))))
+
 (defn- emit-loop
-  "A scan-only projection needs only the existence of a bucket. Otherwise
-  the planner has proved that each bucket holds a single tuple."
-  [^ClassWriter writer plan build-side]
+  [^ClassWriter writer plan build-side many?]
   (let [gen    (jvm/batch-method writer)
         probe  (argument gen 0 fn-type)
         seen   (argument gen 1 set-type)
@@ -49,32 +76,37 @@
         (let [bucket (local gen object-type)]
           (.loadLocal gen (int bucket))
           (.ifNull gen skip)
-          (doseq [[j [side idx]] (map-indexed vector plan)]
-            (.loadLocal gen row)
-            (.push gen (int j))
-            (if (= side build-side)
-              (do (.loadLocal gen (int bucket))
-                  (.checkCast gen array-type))
-              (.loadLocal gen (int scan)))
-            (.push gen (int idx))
-            (.arrayLoad gen object-type)
-            (.arrayStore gen object-type)))
-        (.loadLocal gen (int seen))
-        (.loadLocal gen row)
-        (.invokeVirtual gen set-type (Method. "add" "([Ljava/lang/Object;)Z"))
-        (.ifZCmp gen GeneratorAdapter/EQ skip)
-        (.loadLocal gen (int output))
-        (.loadLocal gen row)
-        (.invokeInterface gen list-type add)
-        (.pop gen)
-        ;; The set and the result share this row. Only misses reuse it.
-        (.push gen (int (count plan)))
-        (.newArray gen object-type)
-        (.storeLocal gen row)))))
+          (emit-matches
+            gen bucket many? skip
+            (fn [match next]
+              (doseq [[j [side idx]] (map-indexed vector plan)]
+                (.loadLocal gen row)
+                (.push gen (int j))
+                (if (= side build-side)
+                  (do (.loadLocal gen (int match))
+                      (.checkCast gen array-type))
+                  (.loadLocal gen (int scan)))
+                (.push gen (int idx))
+                (.arrayLoad gen object-type)
+                (.arrayStore gen object-type))
+              (.loadLocal gen (int seen))
+              (.loadLocal gen row)
+              (.invokeVirtual gen set-type
+                              (Method. "add" "([Ljava/lang/Object;)Z"))
+              (.ifZCmp gen GeneratorAdapter/EQ next)
+              (.loadLocal gen (int output))
+              (.loadLocal gen row)
+              (.invokeInterface gen list-type add)
+              (.pop gen)
+              ;; The set and the result share this row. Only misses reuse it.
+              (.push gen (int (count plan)))
+              (.newArray gen object-type)
+              (.storeLocal gen row))))))))
 
 (defn project!
   "Compile the physical column layout and emit each distinct match once."
-  [^List rows probe plan build-side output]
-  (let [loop-fn (jvm/implementation BiConsumer #(emit-loop % plan build-side))
+  [^List rows probe plan build-side output & [many?]]
+  (let [loop-fn (jvm/implementation
+                  BiConsumer #(emit-loop % plan build-side many?))
         seen    (QueryKey$RowSet. (int (min 262144 (.size rows))))]
     (.accept ^BiConsumer loop-fn rows (object-array [probe seen output]))))

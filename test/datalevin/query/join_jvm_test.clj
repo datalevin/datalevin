@@ -66,3 +66,16 @@
                                         a b '[?k ?x ?v]))))]
         (is (= [[[:code "one"] 3 :a] [[:code "one"] 5 :a]] (rows refs ids)))
         (is (= [[1 3 :a] [1 5 :a]] (rows ids refs)))))))
+
+(deftest mixed-bucket-projection
+  (let [left  (relation '{?k 0 ?v 1}
+                        [[1 :a] [1 :a] [1 :b] [2 :c] [3 :d]])
+        right (relation '{?x 0 ?k 1}
+                        [[0 2] [1 1] [1 1] [2 8] [3 2] [4 1] [5 3]])]
+    (doseq [[a b] [[left right] [right left]]
+            vars ['[?k ?x ?v] '[?x ?k] '[?x ?v] '[?x]]]
+      (let [run (fn [limit]
+                  (binding [j/*projection-compile-threshold* limit]
+                    (mapv vec (:tuples (j/hash-join-project-distinct
+                                         a b vars)))))]
+        (is (= (run nil) (run 0)))))))

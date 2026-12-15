@@ -258,13 +258,15 @@
             post-top-k-enrichment aggregate-enrichment access-path-execution
             explain-actual-result-size keyed-group-reduction
             terminal-result-collection unique-group-aggregation
-            triangle-join-plan fused-aggregation-plan fused-aggregation-fallback]
+            column-scan-plan triangle-join-plan fused-aggregation-plan
+            fused-aggregation-fallback]
      :as   context}]
    (when qplan/*explain*
      (let [{:keys [^long planning-time ^long parsing-time ^long building-time]}
            @qplan/*explain*
            memo-summary     (some-> property-memo qo/property-memo-summary)
-           special-plan     (or triangle-join-plan fused-aggregation-plan)
+           special-plan     (or column-scan-plan triangle-join-plan
+                                fused-aggregation-plan)
            selected-summary (if special-plan
                               {:kind (:operator special-plan)}
                               (:selected memo-summary))
@@ -333,6 +335,7 @@
                :keyed-group-reduction keyed-group-reduction
                :terminal-result-collection terminal-result-collection
                :unique-group-aggregation unique-group-aggregation
+               :column-scan column-scan-plan
                :fused-aggregation fused-aggregation-plan
                :fused-aggregation-fallback fused-aggregation-fallback
                :late-clauses late-clauses
@@ -348,9 +351,17 @@
                :recommended-plan-alternative selected-summary
                :executed-plan-alternative executed-summary)))))
 
+(def ^:dynamic *compile-order-min*
+  "Minimum materialized rows for a generated comparator. Nil disables it."
+  65536)
+
+(def ^:private compile-order
+  (delay (requiring-resolve 'datalevin.query.compare-jvm/ordering)))
+
 (defn order-comps
   ([tg find-vars order] (order-comps tg find-vars order nil))
-  ([tg find-vars order check!]
+  ([tg find-vars order check!] (order-comps tg find-vars order check! false))
+  ([tg find-vars order check! compile?]
    (let [pairs     (vec (partition-all 2 order))
          n         (count pairs)
          idxs      (long-array n)
@@ -361,20 +372,23 @@
                               v
                               (u/index-of #(= v %) find-vars))))
          (aset ascending i (identical? direction :asc))))
-     (reify Comparator
-       (compare [_ t1 t2]
-         (loop [i 0]
-           (if (< i n)
-             (let [idx (aget idxs i)
-                   _   (when check! (check!))
-                   res (if (aget ascending i)
-                         (compare (tg t1 idx) (tg t2 idx))
-                         (compare (tg t2 idx) (tg t1 idx)))]
-               (when check! (check!))
-               (if (zero? res)
-                 (recur (unchecked-inc-int i))
-                 res))
-             0)))))))
+     (if (and compile?
+              (<= 1 n 16))
+       (@compile-order (identical? tg typed-aget) idxs ascending)
+       (reify Comparator
+         (compare [_ t1 t2]
+           (loop [i 0]
+             (if (< i n)
+               (let [idx (aget idxs i)
+                     _   (when check! (check!))
+                     res (if (aget ascending i)
+                           (compare (tg t1 idx) (tg t2 idx))
+                           (compare (tg t2 idx) (tg t1 idx)))]
+                 (when check! (check!))
+                 (if (zero? res)
+                   (recur (unchecked-inc-int i))
+                   res))
+               0))))))))
 
 (defn- finite-limit?
   [limit]
@@ -418,10 +432,21 @@
               (.add heap tuple))))
         (result-window (sort cmp (seq heap)) limit offset)))))
 
+(defn- compile-order? [result limit offset]
+  ;; Small heaps usually do just one comparison per incoming tuple.
+  (and *compile-order-min*
+       (or (not (finite-limit? limit))
+           (>= (+' limit (or offset 0)) 8192))
+       (or (counted? result)
+           (instance? UniqueVectorSet result))
+       (>= (count result) (long *compile-order-min*))
+       (not (u/graal?))))
+
 (defn order-result
   [find-vars result order limit offset]
   (if (seq result)
-    (let [cmp (order-comps (tuple-get (first result)) find-vars order)]
+    (let [cmp (order-comps (tuple-get (first result)) find-vars order nil
+                           (compile-order? result limit offset))]
       (if (finite-limit? limit)
         (top-k-result cmp result limit offset)
         (result-window (sort cmp result) limit offset)))
@@ -440,7 +465,12 @@
      (fn [result limit offset]
        (when check! (check!))
        (if (seq result)
-         (let [cmp (if (u/array? (first result)) @array-cmp @vector-cmp)]
+         (let [cmp (if (and (nil? check!)
+                            (nil? return-map)
+                            (compile-order? result limit offset))
+                     (order-comps (tuple-get (first result)) find-vars order
+                                  nil true)
+                     (if (u/array? (first result)) @array-cmp @vector-cmp))]
            (if (finite-limit? limit)
              (top-k-result cmp result limit offset)
              (result-window (sort cmp result) limit offset)))

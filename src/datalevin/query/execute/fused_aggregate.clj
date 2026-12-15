@@ -16,6 +16,7 @@
    [datalevin.lmdb :as lmdb]
    [datalevin.parser :as parser]
    [datalevin.query.aggregate :as aggregate]
+   [datalevin.query.execute.column-scan :as column-scan]
    [datalevin.query.optimizer.ordered-aggregate :as ordered-plan]
    [datalevin.query.optimizer.sampling :as sampling]
    [datalevin.query.optimizer.parallel :as parallel-plan]
@@ -29,10 +30,10 @@
    [datalevin.storage.scan :as scan]
    [datalevin.util :as u])
   (:import
-   [datalevin.cpp ColumnFilter EavProjection$DoubleCell]
+   [datalevin.cpp EavProjection$DoubleCell]
    [datalevin.db DB]
    [datalevin.storage Store]
-   [datalevin.parser Aggregate BindScalar Constant DefaultSrc FindRel FindScalar
+   [datalevin.parser Aggregate BindScalar Constant FindRel FindScalar
     Function Pattern PlainSymbol Predicate SrcVar Variable]
    [datalevin.utl GroupedAggregate OrderedAggregate
     OrderedAggregate$OrderViolation]
@@ -78,11 +79,6 @@
   '#{+ - * / inc dec = == not= < <= > >= and or})
 
 (def ^:private total-comparisons '#{= not= < <= > >=})
-
-(def ^:private value-types
-  #{:db.type/long :db.type/double :db.type/float :db.type/string
-    :db.type/keyword :db.type/symbol :db.type/boolean :db.type/instant
-    :db.type/uuid :db.type/ref})
 
 (defn- scalar?
   [x]
@@ -155,8 +151,10 @@
             args   (expression-arguments clause)
             output (clause-output clause)]
         (when (and (or (instance? Predicate clause) output)
-                   (contains? pure-functions f)
-                   (every? #(pure-expression? (set (keys columns)) %) args)
+                   (or (contains? pure-functions f)
+                       (shape/numeric-choice? f args))
+                   (every? #(pure-expression? (set (keys columns)) %)
+                           (if (= f 'get) (rest args) args))
                    (or (nil? output) (not (contains? columns output))))
           (let [call  (resolve/-call-fn
                         context
@@ -209,36 +207,14 @@
               prog   (@row-compiler program-columns program-types forms direct)]
           [prog (when (instance? ToIntBiFunction prog) inputs)])))))
 
-(defn- column-comparison
-  [{:keys [program-columns program-types entity-value? scan-columns]} clause]
-  (let [op                   (get-in clause [:fn :symbol])
-        [v literal :as args] (expression-arguments clause)
-        index                (program-columns v)]
-    (when (and (instance? Predicate clause)
-               (#{'< '<= '> '>=} op)
-               (= 2 (count args))
-               index
-               (<= 1 index (alength ^ints scan-columns)))
-      (when-some [bound
-                  (case (program-types v)
-                    :long   (when (int? literal) (long literal))
-                    :double (when (or (double? literal) (int? literal))
-                              (double literal))
-                    :string (when (string? literal) literal)
-                    nil)]
-        (ColumnFilter. (if entity-value? index (dec index)) (name op) bound)))))
-
 (defn- column-filters
-  "Only prefilter a total prefix of a compiled program. Leave single-column
-  scans alone and check cheap dictionary codes before numeric bounds."
-  [{:keys [program-clauses] :as plan}]
-  (let [tests (->> program-clauses
-                   (map #(column-comparison plan %))
-                   (take-while some?))]
-    (when (< 1 (count (set (map #(.position ^ColumnFilter %) tests))))
-      (into-array ColumnFilter
-                  (sort-by #(if (string? (.bound ^ColumnFilter %)) 0 1)
-                           tests)))))
+  [{:keys [program-clauses program-columns program-types entity-value?
+           scan-columns]}]
+  (let [slot (fn [v]
+               (when-let [index (program-columns v)]
+                 (when (<= 1 index (alength ^ints scan-columns))
+                   (if entity-value? index (dec index)))))]
+    (column-scan/filters slot program-types program-clauses false)))
 
 (defn- aggregate-plan
   [parsed columns entity]
@@ -281,19 +257,29 @@
 (defn- small-group-domain?
   [parsed fields database schema]
   (let [attributes (into {} (map (juxt :variable :attr)) fields)
+        choices    (into #{}
+                         (keep (fn [clause]
+                                 (when (and (instance? Function clause)
+                                            (shape/numeric-choice?
+                                              (get-in clause [:fn :symbol])
+                                              (expression-arguments clause)))
+                                   (clause-output clause))))
+                         (:qwhere parsed))
         groups     (filter #(instance? Variable %)
                            (parser/find-elements (:qfind parsed)))
         lmdb       (.-lmdb ^Store (.-store ^DB database))]
     (loop [groups  (seq groups)
            product (long 1)]
       (if-let [group (first groups)]
-        (when-let [attr (attributes (:symbol group))]
-          (let [budget      (quot (long *max-groups*) product)
-                cardinality (long (scan/bounded-attribute-cardinality
-                                    lmdb schema attr budget))]
-            (when (and (pos? cardinality)
-                       (<= cardinality budget))
-              (recur (next groups) (* product cardinality)))))
+        (let [v      (:symbol group)
+              budget (quot (long *max-groups*) product)
+              n      (if-let [attr (attributes v)]
+                       (scan/bounded-attribute-cardinality
+                         lmdb schema attr budget)
+                       (if (choices v) 2 0))]
+          (when (and (pos? n)
+                     (<= n budget))
+            (recur (next groups) (* product (long n)))))
         true))))
 
 (defn- numeric-type
@@ -340,24 +326,6 @@
                  (= :double (types (get-in % [:args 0 :symbol]))))
             (parser/find-elements (:qfind parsed)))))
 
-(defn- scan-field [schema pattern]
-  (let [[entity attr value :as terms] (:pattern pattern)
-        source                        (:source pattern)]
-    (when (and (= 3 (count terms))
-               (or (instance? DefaultSrc source) (= '$ (:symbol source)))
-               (instance? Variable entity)
-               (instance? Variable value)
-               (instance? Constant attr)
-               (keyword? (:value attr)))
-      (let [attribute (:value attr)
-            spec      (get schema attribute)]
-        (when (and (value-types (:db/valueType spec))
-                   (not= :db.cardinality/many (:db/cardinality spec))
-                   (not (:db/noindex spec))
-                   (integer? (:db/aid spec)))
-          {:entity (:symbol entity) :attr attribute :aid (:db/aid spec)
-           :variable (:symbol value)})))))
-
 (defn- scalar-coverage
   "Minimum retained fraction for a compiled scalar scan. Indexed plans can
   use dense lookups too. SF1 range trials favored the index below 15%,
@@ -383,7 +351,7 @@
         input-set  (set input-vars)
         fields
         (into [] (comp (filter #(instance? Pattern %))
-                       (map #(scan-field schema %))) (:qwhere parsed-q))]
+                       (map #(column-scan/scan-field schema %))) (:qwhere parsed-q))]
     (when (and (<= 1 (count fields) 32)
                (every? some? fields)
                (apply = (map :entity fields))

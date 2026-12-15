@@ -8,7 +8,14 @@
 ;; You must not remove this notice, or any other, from this software.
 ;;
 (ns ^:no-doc datalevin.query.plan.columns
-  "Resolve variables and attribute aliases in plan tuple layouts.")
+  "Plan column layouts and decide when to scan retained columns.")
+
+(defn broad-scan?
+  "Keep the index when it would visit under 5% of a projected input.
+  Use the size of the candidate group, which can be smaller than the
+  anchor population when some entities lack required attributes."
+  [rows visits]
+  (>= (double visits) (* 0.05 (double rows))))
 
 (defn column-var
   "Return the relation key used for a plan column."

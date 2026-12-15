@@ -4,12 +4,17 @@
    [datalevin.constants :as c]
    [datalevin.core :as d]
    [datalevin.parser :as dp]
+   [datalevin.query :as q]
+   [datalevin.query.cache :as cache]
+   [datalevin.query.execute.fused-aggregate :as fused]
    [datalevin.pipe :as pipe]
    [datalevin.query.optimizer.early-witness :as witness]
    [datalevin.query.optimizer.plan-build.filters :as filters]
    [datalevin.query.plan :as p]
+   [datalevin.query.plan.semi-join :as semi-join]
    [datalevin.storage :as storage])
   (:import
+   [datalevin.utl QueryKey$KeyAccumulator]
    [java.util Collection]
    [org.eclipse.collections.impl.list.mutable FastList]))
 
@@ -113,3 +118,35 @@
         (p/step-execute-pipe semi *database* (pipe/list-tuple-pipe input)
                              output)
         (is (= (mapv vec (take 2 input)) (mapv vec output)))))))
+
+(deftest column-witness-membership
+  (binding [q/*cache?* false
+            cache/*cache?* false
+            fused/*min-input* 0
+            fused/*min-scan-fraction* 0
+            fused/*columnar-min-input* 0
+            c/hash-join-min-input-size 1
+            c/magic-cost-hash-join 10.0]
+    (let [db     *database*
+          plan   (placement db stages query)
+          semi   (some #(when (= :semi-join (p/step-type %)) %)
+                       (mapcat :steps plan))
+          init   (first (:join-steps semi))
+          refs   (:column-refs semi)
+          input  (mapv object-array [[1 :a] [2 :b] [1 :c] [3 :d]])
+          expect [[1 :a] [1 :c]]]
+      (is (= [:w/ref :w/key] refs))
+      ;; Sparse witness IDs are irrelevant when only values are consumed.
+      (dotimes [_ 2]
+        (d/q '[:find ?r (count ?e) :with ?k
+               :where [?e :w/ref ?r] [?e :w/key ?k]] db))
+      (let [^QueryKey$KeyAccumulator keys (semi-join/column-keys db init refs)]
+        (is (some? keys))
+        (is (= 1 (.size keys)))
+        (is (.contains keys 1)))
+      (is (= expect (mapv vec (p/step-execute semi db input))))
+      (is (= expect (mapv vec (p/step-execute
+                                (dissoc semi :column-refs) db input))))
+      (let [out (FastList.)]
+        (p/step-execute-pipe semi db (pipe/list-tuple-pipe input) out)
+        (is (= expect (mapv vec out)))))))

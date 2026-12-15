@@ -9,7 +9,10 @@
    [datalevin.query.optimizer.grouped-reference :as grouped]
    [datalevin.query.optimizer.parallel :as parallel]
    [datalevin.query.parallel :as read]
-   [datalevin.query.plan.grouped-reference :as plan]))
+   [datalevin.query.plan.grouped-reference :as plan])
+  (:import
+   [datalevin.storage Store]
+   [java.util Date]))
 
 (def ^:private schema
   {:record/day     {:db/valueType :db.type/long}
@@ -126,6 +129,59 @@
                 (is (= expected (set (:rows grouped)))))))
           (finally (i/return-rtx lmdb rtx)))))))
 
+(deftest grouped-reference-scheduling-threshold
+  (let [ranges (#'plan/half-open-ranges [[:closed 1] [:closed 5]] [2 2 3 4])
+        choose (fn [size]
+                 (grouped/dynamic-ranges?
+                   2 ranges {:roots [1 2 2 3 4 4]
+                             :sizes {1 1 2 size 3 1 4 size}}))]
+    ;; The two singleton roots belong to reader zero. Repeated samples
+    ;; of long lists contribute only their inverse length per observation.
+    (is (false? (choose 2)))
+    (is (false? (choose 8)) "Exactly 1.6 times the mean stays static")
+    (is (true? (choose 16)))
+    (is (false? (grouped/dynamic-ranges? 2 ranges nil)))
+    (is (false? (grouped/dynamic-ranges? 2 ranges {:roots []})))
+    (let [samples {:roots [1 3] :sizes {1 1 3 1}}]
+      (is (false? (grouped/dynamic-ranges? 1 ranges samples)))
+      (is (false? (grouped/dynamic-ranges? 4 ranges samples))))))
+
+(deftest grouped-reference-schedules-skewed-ranges
+  (with-open [^java.lang.AutoCloseable conn
+              (d/create-conn nil schema {:background-sampling? false})]
+    ;; Alternate posting lengths across 32 equal bands. Round-robin
+    ;; would give each reader half the facts but one 16 times the roots.
+    (d/fill-db
+      @conn
+      (mapcat
+        (fn [i]
+          (let [id    (+ 10 i)
+                size  (if (even? (quot i 1024)) 2 32)
+                root  (- id (mod i size))]
+            (cond-> [(d/datom id :record/day 20)
+                     (d/datom id :record/root root)]
+              (= root id) (conj (d/datom id :record/owner 1)))))
+        (range 32768)))
+    (binding [q/*cache?* false
+              parallel/*max-workers* 2
+              parallel/*scan-rows-per-worker* 128]
+      (let [context   (execute/plan-context* (cache/parsed-q query)
+                                             [@conn 19 21])
+            candidate (::plan/plan context)
+            lmdb      (:lmdb candidate)
+            rtx       (i/get-rtx lmdb)]
+        (try
+          (let [snapshot (read/snapshot-id rtx)
+                workers  (parallel/participants 32768 128)]
+            (doseq [[id n] [[snapshot workers] [(inc snapshot) 1]]]
+              (let [{:keys [grouped summary]}
+                    (#'plan/execute-grouping candidate id)]
+                (is (= :scan (:access summary)))
+                (is (= n (:readers summary)))
+                (is (= (< 1 n) (:dynamic-ranges? summary)))
+                (is (= [[1 8704 32768]] (:rows grouped))))))
+          (finally (i/return-rtx lmdb rtx)))))))
+
 (deftest grouped-reference-prunes-the-ordered-scan-to-the-date-domain
   (with-open [^java.lang.AutoCloseable conn
               (d/create-conn nil schema {:background-sampling? false})]
@@ -159,3 +215,56 @@
                (get-in summary [:scan-range :window])))
         (is (= 3 (get-in summary [:scan-range :root-keys])))
         (is (= 3601 (get-in summary [:scan-range :reference-rows])))))))
+
+(defn- dated-records [day]
+  (let [id #(+ 5000000000 (* 11 %))]
+    (into []
+          (mapcat
+            (fn [j]
+              (let [e    (id j)
+                    root (if (zero? (mod j 17)) 100000 (mod j 2000))
+                    t    (mod (+ j (quot j 2000)) 100)]
+                [(d/datom e :record/day (day t))
+                 (d/datom e :record/root (id root))
+                 (d/datom e :record/owner (inc (mod j 31)))])))
+          (range 66000))))
+
+(deftest grouped-reference-columns
+  (doseq [[type day] [[:db.type/instant #(Date. (long %))]
+                      [:db.type/long long]]]
+    (let [spec (assoc-in schema [:record/day :db/valueType] type)]
+      (with-open [conn (d/create-conn nil spec {:background-sampling? false})]
+        (d/fill-db @conn (dated-records day))
+        (binding [q/*cache?* false
+                  cache/*cache?* false]
+          (let [store ^Store (:store @conn)
+                pool  (.-column-pool store)
+                run   (fn [lo hi]
+                        (d/explain {:run? true} query @conn (day lo) (day hi)))
+                check (fn [lo hi]
+                        (let [expected (binding [grouped/*enabled?* false]
+                                         (:result (run lo hi)))
+                              actual   (run lo hi)]
+                          (is (= (set expected) (set (:result actual))))
+                          (is (zero? (:users @pool)))
+                          (:fused-aggregation actual)))]
+            (i/assoc-opt store :columnar-memory-mib 1)
+            (is (nil? (:columnar (check 0 99))))
+            (i/assoc-opt store :columnar-memory-mib 4)
+            (dotimes [_ 2]
+              (is (= :observe (get-in (check 0 99) [:columnar :mode]))))
+            (let [built (check 0 99)]
+              (is (= :build (get-in built [:columnar :mode])))
+              (is (= :columns (:access built)))
+              (is (= 66000 (:window-size built)))
+              (is (= 1 (:readers built))))
+            (is (= :reuse (get-in (check 25 62) [:columnar :mode])))
+            (is (not= :columns (:access (check 26 26))))
+            (testing "a changed snapshot invalidates the projected values"
+              (d/transact! conn [{:db/id 5000000011 :record/day (day 88)}])
+              (is (not= :columns (:access (check 0 50)))))
+            (testing "equal attribute counts do not prove complete coverage"
+              (d/transact! conn [[:db/retract 5000000011 :record/owner 2]
+                                 {:db/id 44000 :record/owner 2}])
+              (dotimes [_ 3]
+                (is (not= :columns (:access (check 0 99))))))))))))

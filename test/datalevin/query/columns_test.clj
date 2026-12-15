@@ -1,11 +1,14 @@
 (ns datalevin.query.columns-test
   (:require
    [clojure.test :refer [deftest is testing]]
+   [datalevin.bits :as b]
+   [datalevin.constants :as c]
    [datalevin.core :as d]
    [datalevin.interface :as i]
    [datalevin.pipe :as pipe]
    [datalevin.query :as q]
    [datalevin.query.cache :as cache]
+   [datalevin.query.execute.column-scan :as column-scan]
    [datalevin.query.execute.fused-aggregate :as fused]
    [datalevin.query.optimizer.parallel :as parallel]
    [datalevin.query.plan :as plan]
@@ -15,7 +18,7 @@
   (:import
    [datalevin.cpp ColumnFilter ColumnInput EavColumns]
    [datalevin.storage Store]
-   [java.util ArrayList]
+   [java.util ArrayList Date]
    [java.util.concurrent.atomic AtomicLong]))
 
 (def schema
@@ -329,6 +332,29 @@
     (columns/unreserve! pool 2097152)
     (is (nil? @pool))))
 
+(deftest instant-column
+  (let [spec   {:date {:db/valueType :db.type/instant}}
+        layout (columns/layout spec [:date] nil false)
+        part   (EavColumns. layout (AtomicLong. 1048576))
+        record (.recorder part (int-array [1]) identity)
+        source (Date. -1234)
+        slots  (int-array [0])
+        row    (object-array 1)]
+    (record (object-array [9 source]))
+    (is (.seal part))
+    (.setTime source 0)
+    (is (= ColumnInput/INSTANT (.kind part 0)))
+    (is (= -1234 (.longValue (.block part 0) 0 0)))
+    (.fold part slots slots row identity (fn []))
+    (is (= (Date. -1234) (aget row 0)))
+    (.setTime ^Date (aget row 0) 1)
+    (is (= (Date. -1234) (.value (.block part 0) 0 0)))
+    (let [joined (EavColumns/join
+                   (into-array EavColumns [part]) [(object-array [9])] 0
+                   slots (object-array 1) (object-array 1) (boolean-array 1)
+                   1 (fn []))]
+      (is (= [9 (Date. -1234)] (vec (first joined)))))))
+
 (deftest sealed-column-input
   (let [part   (EavColumns. (int-array [300 ColumnInput/LONG
                                         ColumnInput/DOUBLE])
@@ -470,3 +496,74 @@
       (d/with-transaction [tx conn]
         (is (nil? (plan/column-hash-target @tx '[?e] target-steps)))
         (d/abort-transact tx)))))
+
+(def ^:private id-query
+  '[:find [?e ...] :where [?e :price ?p] [?e :group ?g] [?e :v ?v]
+    [(>= ?g "b")] [(> ?v 1)] [(<= ?p 2.0)]])
+
+(deftest filtered-column-results
+  (with-scans [conn {}]
+    (d/transact! conn [{:db/id 1 :group "b" :v 2 :price 2.0}
+                       {:db/id 2 :group "a" :v 3 :price 1.5}
+                       {:db/id 3 :group "b" :v 2 :price 2.0}
+                       {:db/id 4 :group "c" :v 1 :price 2.5}])
+    (let [db       @conn
+          prep     (d/prepare-q db id-query)
+          rows     (into '[:find ?g ?e ?p ?v] (drop 2 id-query))
+          selected #(get-in (d/explain {:run? true} % db)
+                            [:executed-plan-alternative :kind])]
+      (is (not= :column-scan (selected id-query)))
+      (dotimes [_ 2] (run db wide))
+      (is (= :column-scan (selected id-query) (selected rows)))
+      (is (= [1 3] (sort (d/q id-query db))
+             (sort (d/execute-prepared prep []))))
+      (is (= #{["b" 1 2.0 2] ["b" 3 2.0 2]} (set (d/q rows db))))
+      (is (= (binding [column-scan/*enabled?* false] (d/q rows db))
+             (d/q rows db)))
+      (doseq [query [(assoc id-query 1 '[?g ...])
+                     (conj id-query '[(even? ?e)])
+                     (into id-query '[:order-by [?e :desc]])
+                     (into id-query [:limit 1])]]
+        (is (not= :column-scan (selected query))))
+      (is (= ["b"] (vec (d/q (assoc id-query 1 '[?g ...]) db))))
+      (is (empty? (d/q (conj id-query '[(even? ?e)]) db)))
+      (d/with-transaction [tx conn]
+        (d/transact! tx [[:db/add 1 :v 1]])
+        (is (= [3] (vec (d/q id-query @tx))))
+        (d/abort-transact tx))
+      (d/transact! conn [[:db/add 2 :group "b"]])
+      (is (= [1 2 3] (sort (d/q id-query @conn)))))))
+
+(deftest column-sip
+  (with-scans [conn {}]
+    (d/transact! conn [{:db/id 1 :group "a" :v 3 :price 1.5}
+                       {:db/id 2 :group "b" :v 2 :price 2.0}
+                       {:db/id 3 :group "c" :v 3 :price 3.0}])
+    (let [db       @conn
+          cols     '[?label ?v]
+          link     {:type :_ref :attr :v}
+          input    (mapv object-array [[:x 3] [:y 3] [:a 4]])
+          domain   (b/bitmap64 [3 4])
+          join     #(plan/sip-hash-join-execute db link '?v cols
+                                                target-steps input)
+          expected (mapv vec (join))]
+      (is (= [[:x 3 1 "a"] [:x 3 3 "c"] [:y 3 1 "a"] [:y 3 3 "c"]]
+             expected))
+      (dotimes [_ 2] (run db wide))
+      (let [target (plan/column-hash-target db cols target-steps)
+            scan   #(hash-join/column-sip-relation
+                      target target-steps :v domain 2)]
+        (is (nil? (scan)))
+        (binding [c/sip-range-threshold 1]
+          (is (= [[1 3 "a"] [3 3 "c"]] (mapv vec (:tuples (scan)))))
+          (doseq [keys [[-1 3] [1 Long/MAX_VALUE] [4 5]]]
+            (is (nil? (hash-join/column-sip-relation
+                        target target-steps :v (b/bitmap64 keys) 2))))
+          (is (= expected (mapv vec (join))))
+          (is (= expected (mapv vec (plan/reusable-sip-hash-join-execute
+                                      db :v cols target-steps input domain))))
+          (let [out (ArrayList.)]
+            (plan/reusable-sip-hash-join-execute-pipe
+              db :v cols target-steps (pipe/list-tuple-pipe input) out domain)
+            (is (= expected (mapv vec out)))))
+        (is (zero? (:users @(.-column-pool ^Store (:store db)))))))))

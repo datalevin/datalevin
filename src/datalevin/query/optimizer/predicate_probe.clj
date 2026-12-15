@@ -115,9 +115,10 @@
 (defn annotate-target
   "After join ordering, offer a posting lookup on a shared scalar column.
   Compare its actual domain with the filtered initialization at execution."
-  [database {:keys [link tgt-steps in-size tgt-size] :as step}]
-  (if (hj/late-sip? link in-size tgt-size)
-    (if-let [lookup (posting-lookup database tgt-steps (:attr link))]
+  [database {:keys [link tgt-steps in-size tgt-size sip-target-attr] :as step}]
+  (if (or sip-target-attr (hj/late-sip? link in-size tgt-size))
+    (if-let [lookup (posting-lookup database tgt-steps
+                                   (or sip-target-attr (:attr link)))]
       (assoc-in step [:tgt-steps 0 :sip-lookup] lookup)
       step)
     (if-let [target (filtered-posting-target database step)]

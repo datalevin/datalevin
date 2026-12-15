@@ -376,8 +376,12 @@ public final class QueryKey {
 
         public int size() { return general == null ? longs.size() : general.size(); }
 
+        public boolean addLong(long key) {
+            return general == null ? longs.add(key) : general.add(key);
+        }
+
         public boolean add(Object key) {
-            if (general == null && key instanceof Long number) return longs.add(number.longValue());
+            if (key instanceof Long number) return addLong(number);
             return general().add(key);
         }
 

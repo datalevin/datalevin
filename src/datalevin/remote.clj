@@ -35,7 +35,8 @@
     IRemotePrepared IRemotePreparedUpdate IRemotePreparedWrite]
    [clojure.lang Seqable IReduceInit]
    [java.lang AutoCloseable]
-   [java.util Collections WeakHashMap Map]
+   [java.nio ByteBuffer]
+   [java.util Arrays Collections WeakHashMap Map]
    [java.util.concurrent ConcurrentHashMap]
    [java.util.concurrent.atomic AtomicBoolean AtomicLong]
    [java.nio.file CopyOption Files LinkOption Paths StandardCopyOption]
@@ -1209,14 +1210,12 @@
       [range-type (:v lower) (:v upper)])))
 
 (defn- advance-k-range
-  [k-range next-key]
-  (let [{:keys [back?] :as interval} (k-range->interval k-range)
-        interval'                    (if back?
-                                       (assoc interval :upper
-                                              {:v next-key :incl? true})
-                                       (assoc interval :lower
-                                              {:v next-key :incl? true}))]
-    (interval->k-range interval')))
+  "The part of `k-range` after `last-key`, in scan order."
+  [k-range last-key incl?]
+  (let [{:keys [back?] :as interval} (k-range->interval k-range)]
+    (interval->k-range (assoc interval
+                              (if back? :upper :lower)
+                              {:v last-key :incl? incl?}))))
 
 (defn- project-range-item
   [item ignore-key? v-type]
@@ -1238,91 +1237,173 @@
               chunk))
     chunk))
 
-(defn- find-index
-  [item coll]
-  (second (u/some-indexed #(= item %) coll)))
+(defn- same-item?
+  "Compare keys or values by their serialized form. `=` never matches two
+  byte arrays, and takes `(int 1)` for `1`, which are different `:data` keys."
+  [a b]
+  (Arrays/equals (b/serialize a) (b/serialize b)))
 
 (defn- trailing-run-count
-  [chunk]
-  (if (seq chunk)
-    (let [last-k (first (peek chunk))]
-      (loop [i (dec (count chunk))
-             n 0]
-        (if (and (>= i 0)
-                 (= last-k (first (nth chunk i))))
-          (recur (dec i) (unchecked-inc n))
-          n)))
-    0))
+  "How many items at the end of the page have the same key."
+  [page]
+  (let [last-k (first (peek page))]
+    (count (take-while #(same-item? last-k (first %)) (rseq page)))))
+
+(defn- check-progress
+  "A page starts after `last-item`. Reading it again means it is stored in a
+  form that it does not encode to, so paging on could skip items or not end."
+  [first-item last-item]
+  (when (same-item? first-item last-item)
+    (raise "Unable to page over this range, use get-range instead"
+           {:item last-item})))
+
+(defn- read-key-page
+  "Read one item more than a page holds. It shows whether the last key of the
+  page has more values, which only a list DBI can have."
+  [read-kv dbi-name batch-size k-range k-type v-type tie? {:keys [last-key]}]
+  (let [size    (long batch-size)
+        k-range (if last-key
+                  (advance-k-range k-range (first last-key) false)
+                  k-range)
+        page    (range-page (read-kv :get-first-n dbi-name (inc size) k-range
+                                     k-type v-type false))]
+    (when (and last-key
+               (seq page))
+      (check-progress (ffirst page) (first last-key)))
+    (if (<= (count page) size)
+      {:chunk page}
+      (let [chunk   (subvec page 0 size)
+            [k v]   (peek chunk)
+            [k']    (peek page)]
+        {:chunk chunk
+         :next  (cond
+                  @tie?
+                  {:returned chunk}
+
+                  (not (same-item? k k'))
+                  {:last-key [k]}
+
+                  (= v-type :ignore)
+                  {:last-key [k]
+                   :repeats  (- (long (read-kv :list-count dbi-name k k-type))
+                                (long (trailing-run-count chunk)))}
+
+                  :else
+                  {:last-key [k] :last-value [v]})}))))
+
+(defn- read-value-page
+  "Read the values of a list after the last one returned. They ascend in a
+  backward key range too."
+  [read-kv dbi-name batch-size k-type v-type {:keys [last-key last-value]}]
+  (let [size (long batch-size)
+        [k]  last-key
+        [v]  last-value
+        page (range-page (read-kv :list-range-first-n dbi-name (inc size)
+                                  [:closed k k] k-type
+                                  [:greater-than v] v-type))]
+    (when (seq page)
+      (check-progress (second (first page)) v))
+    (if (<= (count page) size)
+      {:chunk page
+       :next  {:last-key last-key}}
+      (let [chunk (subvec page 0 size)]
+        {:chunk chunk
+         :next  {:last-key last-key :last-value [(second (peek chunk))]}}))))
+
+(defn- repeat-page
+  "The rest of a list whose values are ignored, `repeats` equal items."
+  [batch-size {:keys [last-key repeats]}]
+  (let [n    (max 0 (min (long batch-size) (long repeats)))
+        left (- (long repeats) n)]
+    {:chunk (vec (repeat n [(first last-key) nil]))
+     :next  (cond-> {:last-key last-key}
+              (pos? left) (assoc :repeats left))}))
+
+(defn- positions-tie?
+  "Whether different items of the DBI can have the same place in a range.
+  Custom types are ordered by what their order function returns, so a range
+  after one item also leaves out the others that it returns the same for."
+  [read-kv dbi-name]
+  (let [{:keys [key-type value-type flags]}
+        (read-kv :get-value c/kv-info [:dbis dbi-name] [:keyword :string]
+                 :data true)]
+    (boolean (or key-type
+                 (and value-type
+                      (some #{:dupsort} flags))))))
+
+(defn- split-returned
+  "Split a page into the items already in `returned` and the new ones."
+  [page returned]
+  (let [item-key #(ByteBuffer/wrap (b/serialize %))]
+    (loop [items  (seq page)
+           counts (frequencies (map item-key returned))
+           old    []
+           new    []]
+      (if items
+        (let [item (first items)
+              k    (item-key item)
+              n    (long (get counts k 0))]
+          (if (pos? n)
+            (recur (next items) (assoc counts k (dec n)) (conj old item) new)
+            (recur (next items) counts old (conj new item))))
+        [old new]))))
+
+(defn- read-tied-page
+  "Read again from the last key on, and leave out the items returned before.
+  The request grows with the items that tie with the last key, and with the
+  values that it has."
+  [read-kv dbi-name batch-size k-range k-type v-type {:keys [returned]}]
+  (let [size      (long batch-size)
+        k-range   (advance-k-range k-range (first (peek returned)) true)
+        page      (range-page
+                    (read-kv :get-first-n dbi-name
+                             (+ size 1 (count returned)) k-range k-type v-type
+                             false))
+        [old new] (split-returned page returned)]
+    (if (<= (count new) size)
+      {:chunk new}
+      (let [chunk (subvec new 0 size)]
+        {:chunk chunk
+         :next  {:returned (into old chunk)}}))))
 
 (defn- remote-range-seq*
-  [fetch-first-n dbi-name k-range k-type v-type ignore-key? opts]
+  "Page over a key range. `read-kv` takes a KV operation and its arguments.
+  Unless the DBI is ordered by a custom type, no request asks for more than
+  `:batch-size` items and one, however many values a key has.
+
+  `:last-key` and `:last-value` of a page's state are in vectors, so that nil
+  and false items are not taken for missing ones."
+  [read-kv dbi-name k-range k-type v-type ignore-key? opts]
   (let [batch-size (max 1 (long (or (:batch-size opts) 100)))
-        fetch      (fn [{:keys [k-range resume resume-run-count]}]
-                     (loop [request-n (unchecked-inc
-                                       (unchecked-add batch-size
-                                                      (long resume-run-count)))]
-                       (let [raw       (range-page
-                                         (fetch-first-n dbi-name request-n
-                                                        k-range k-type v-type))
-                             raw-count (count raw)]
-                         (if resume
-                           (if-some [idx (find-index resume raw)]
-                             (let [idx*       (long idx)
-                                   tail-count (- raw-count
-                                                 (unchecked-inc idx*))]
-                               (if (and (= raw-count request-n)
-                                        (<= tail-count batch-size))
-                                 ;; The current page still ends inside the
-                                 ;; duplicate-key run anchored at `resume`.
-                                 ;; Grow the bounded fetch and retry instead
-                                 ;; of materializing the entire remaining range.
-                                 (recur (unchecked-add request-n batch-size))
-                                 (let [tail   (subvec raw
-                                                      (int
-                                                        (unchecked-inc idx*)))
-                                       chunk  (if (> tail-count batch-size)
-                                                (subvec tail 0 batch-size)
-                                                tail)
-                                       prefix (subvec raw 0
-                                                      (int (unchecked-add
-                                                             (unchecked-inc
-                                                               idx*)
-                                                             (count chunk))))
-                                       batch  (project-range-batch
-                                                chunk ignore-key? v-type)
-                                       more?  (> tail-count batch-size)
-                                       next-k (when more?
-                                                (first (peek chunk)))]
-                                   {:batch      batch
-                                    :next-state (when next-k
-                                                  {:k-range
-                                                     (advance-k-range
-                                                       k-range
-                                                       next-k)
-                                                   :resume
-                                                     (peek chunk)
-                                                   :resume-run-count
-                                                     (trailing-run-count
-                                                       prefix)})})))
-                             (if (= raw-count request-n)
-                               (recur (unchecked-add request-n batch-size))
-                               {:batch [] :next-state nil}))
-                           (let [chunk  (if (> raw-count batch-size)
-                                          (subvec raw 0 batch-size)
-                                          raw)
-                                 batch  (project-range-batch chunk ignore-key?
-                                                             v-type)
-                                 more?  (> raw-count batch-size)
-                                 next-k (when more? (first (peek chunk)))]
-                             {:batch      batch
-                              :next-state (when next-k
-                                            {:k-range          (advance-k-range
-                                                                 k-range next-k)
-                                             :resume           (peek chunk)
-                                             :resume-run-count
-                                               (trailing-run-count
-                                                 chunk)})})))))
-        init-state {:k-range k-range :resume nil :resume-run-count 0}]
+        ;; Asked only when there is a second page.
+        tie?       (delay (positions-tie? read-kv dbi-name))
+        read-page  (fn [state]
+                     (cond
+                       (:returned state)
+                       (read-tied-page read-kv dbi-name batch-size k-range
+                                       k-type v-type state)
+
+                       (:repeats state)
+                       (repeat-page batch-size state)
+
+                       (:last-value state)
+                       (read-value-page read-kv dbi-name batch-size k-type
+                                        v-type state)
+
+                       :else
+                       (read-key-page read-kv dbi-name batch-size k-range
+                                      k-type v-type tie? state)))
+        fetch      (fn [state]
+                     (let [{:keys [chunk next]} (read-page state)]
+                       ;; The rest of a list can be gone by now. The keys
+                       ;; after it are still to be read.
+                       (if (and (empty? chunk)
+                                next)
+                         (recur next)
+                         {:batch      (project-range-batch chunk ignore-key?
+                                                           v-type)
+                          :next-state next})))
+        init-state {}]
     (reify
       Seqable
       (seq [_]
@@ -1682,14 +1763,9 @@
     (.range-seq db dbi-name k-range k-type v-type ignore-key? nil))
   (range-seq [_ dbi-name k-range k-type v-type ignore-key? opts]
     (remote-range-seq*
-      (fn [dbi-name n k-range k-type v-type]
-        (let [[res]
-              (cl/normal-request
-                client :batch-kv
-                [db-name [[:get-first-n dbi-name n k-range k-type v-type
-                           false]]]
-                writing?)]
-          res))
+      (fn [& call]
+        (first (cl/normal-request client :batch-kv [db-name [(vec call)]]
+                                  writing?)))
       dbi-name k-range k-type v-type ignore-key? opts))
 
   (range-count [db dbi-name k-range]

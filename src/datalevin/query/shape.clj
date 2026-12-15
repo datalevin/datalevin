@@ -128,6 +128,20 @@
     (when (variable-eav-pattern? pattern)
       (pattern-parts clause default-source pattern))))
 
+(defn numeric-choice?
+  "A total boolean lookup with two numeric literals and one comparison."
+  [op args]
+  (when (and (= op 'get)
+             (= 2 (count args)))
+    (let [[table condition] args]
+      (and (map? table)
+           (= #{true false} (set (keys table)))
+           (or (every? #(instance? Long %) (vals table))
+               (every? #(instance? Double %) (vals table)))
+           (list? condition)
+           (= 3 (count condition))
+           (#{'< '<= '> '>=} (first condition))))))
+
 (defn scalar-comparison-predicate?
   "Pure scalar comparisons whose operands require no nested evaluation."
   [clause]

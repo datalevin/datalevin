@@ -1,6 +1,7 @@
 (ns datalevin.query.predicate-probe-test
   (:require
    [clojure.test :refer [deftest is testing use-fixtures]]
+   [datalevin.bits :as bits]
    [datalevin.constants :as c]
    [datalevin.core :as d]
    [datalevin.pipe :as pipe]
@@ -113,13 +114,12 @@
         (let [reference (execute *database* plain rows pipeline?)]
           (is (= expected (reduce + (vals reference))))
           (is (= reference (execute *database* indexed rows pipeline?))))))
-    (testing (clojure.core/str
-               "an eligible cached plan still respects the current domain "
-               "and input limits")
+    (testing "the actual domain controls a cached plan after expansion"
       (binding [c/hash-join-max-probe-keys 1]
         (is (not (indexed-init-used? *database* indexed [[1 7] [999 7]]))))
       (binding [c/hash-join-min-input-size 2]
-        (is (not (indexed-init-used? *database* indexed [[1 7] [1 7]])))))
+        (is (indexed-init-used? *database* indexed [[1 7] [1 7]]))
+        (is (not (indexed-init-used? *database* indexed [[2 7] [2 7]])))))
     (testing "the indexed initialization retains predicates on the reference"
       (let [reject (assoc-in plain [:tgt-steps 1 :attrs-v 0 1 :pred] even?)]
         (is (empty? (execute *database* (planned reject) [[1 7]] false)))))
@@ -129,6 +129,58 @@
         (is (not (indexed-init-used? view indexed [[999 7]])))
         (is (= (execute view plain [[999 7]] false)
                (execute view indexed [[999 7]] false)))))))
+
+(deftest materialized-key-domain
+  (let [plain   (assoc-in (hash-step :target/key)
+                          [:tgt-steps 0 :mcount] 20000)
+        indexed (planned plain)
+        rows    (into (vec (repeat 20000 [1 7]))
+                      (map #(vector % 7)) (range 1000 2100))
+        dense   (conj rows [2 7])]
+    (testing "keys across a native batch and a short tail retain all rows"
+      (is (indexed-init-used? *database* indexed rows))
+      (doseq [pipe? [true false]]
+        (is (= (execute *database* plain rows pipe?)
+               (execute *database* indexed rows pipe?)
+               {[1 7 11] 20000}))))
+    (testing "a high-degree key can change the decision"
+      (let [step (assoc-in indexed [:tgt-steps 0 :mcount] 12000)]
+        (is (indexed-init-used? *database* step rows))
+        (is (not (indexed-init-used? *database* step dense)))
+        (is (= (execute *database* plain dense false)
+               (execute *database* step dense false)))))))
+
+(deftest captured-key-domain
+  (let [source (p/map->OrJoinStep {:free-vars '[?k]})
+        target (assoc (hash-step :target/key)
+                      :link {:type :val-eq :var '?v :tgt '?t
+                             :attrs {'?t :target/value}})
+        marked (get-in (join/annotate-sip-targets
+                         *database* [{:steps [source target]}])
+                       [0 :steps 1])
+        rows   (FastList. ^java.util.Collection
+                          (mapv object-array [[1 7] [1 9] [1 7]]))
+        domain (bits/bitmap64 [1 999])
+        used?  (volatile! false)
+        run    (fn [ctx db steps]
+                 (vreset! used? (some? (:result (first steps))))
+                 (p/execute-steps ctx db steps))]
+    (is (= :target/key (:sip-target-attr marked)))
+    (is (get-in marked [:tgt-steps 0 :sip-lookup]))
+    (doseq [pipe? [true false]]
+      (vreset! used? false)
+      (let [out (if pipe?
+                  (let [sink (FastList.)]
+                    (hj/reusable-sip-hash-join-execute-pipe
+                      *database* :target/key (:in-cols marked)
+                      (:tgt-steps marked) (pipe/list-tuple-pipe rows)
+                      sink domain p/step-type run)
+                    sink)
+                  (hj/reusable-sip-hash-join-execute
+                    *database* :target/key (:in-cols marked)
+                    (:tgt-steps marked) rows domain p/step-type run))]
+        (is @used?)
+        (is (= {[1 7 11] 2} (frequencies (map vec out))))))))
 
 (defn- point-ranges [values]
   (mapv (fn [v] [[:closed v] [:closed v]]) values))

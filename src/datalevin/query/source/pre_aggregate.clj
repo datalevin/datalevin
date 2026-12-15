@@ -96,9 +96,11 @@
           (conj '$))))
 
 (defn- inputs
-  "Argument positions of the :in bindings: sources and scalars."
+  "Argument positions of the :in bindings: sources and scalars. Nil for a
+  collection that is not sequential: only the invocation may consume it."
   [in arguments]
-  (when (= (count in) (count arguments))
+  (when (and (sequential? arguments)
+             (= (count in) (count arguments)))
     (reduce (fn [m [binding argument]]
               (cond
                 (src? binding)  (assoc-in m [:sources binding] argument)

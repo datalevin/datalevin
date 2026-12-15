@@ -282,7 +282,14 @@
         stage   (nth prefix site)
         indexed (witness-step (peek (:steps stage)) chain)
         semi    (if (= access :scan)
-                  (assoc indexed :join-steps scan-steps :scan-key-index 2)
+                  (let [[_ link projection] scan-steps
+                        ref-attr (:attr link)
+                        key-attr (ffirst (:attrs-v projection))]
+                    (cond-> (assoc indexed :join-steps scan-steps
+                                   :scan-key-index 2)
+                      (and (not (:posting-guard link))
+                           (not= ref-attr key-attr))
+                      (assoc :column-refs [ref-attr key-attr])))
                   indexed)]
     (when qplan/*explain*
       (vswap! qplan/*explain* update :witness-semijoin (fnil conj [])

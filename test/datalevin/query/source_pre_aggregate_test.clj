@@ -240,3 +240,14 @@
       (is (nil? (pre/rule-unions (assoc q :with '[?c]) [txn crm rules])))
       (is (nil? (pre/rule-unions (assoc q :limit 5) [txn crm rules])))
       (is (nil? (pre/rule-unions q [txn crm [(first rules)]]))))))
+
+(deftest unread-argument-collections-stay-unread
+  ;; The invocation validates the query before it consumes such arguments.
+  (let [arguments (reify Iterable
+                    (iterator [_] (throw (ex-info "consumed" {}))))
+        relation  '{:find  [?t]
+                    :in    [$txn %]
+                    :where [(home ?t)]}]
+    (is (nil? (pre/split spend arguments)))
+    (is (nil? (pre/variants spend arguments)))
+    (is (nil? (pre/rule-unions relation arguments)))))

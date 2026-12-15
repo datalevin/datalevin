@@ -589,7 +589,8 @@
         (cond-> out (seq pending) (conj (pack pending)))))))
 
 (defn- describe!
-  [runtime compilation shape groups]
+  "Describe a shape with a :request as one region of its own program."
+  [runtime compilation shape groups policy kind]
   (when (:diagnostics runtime)
     (let [descriptors (into {}
                             (map (juxt :symbol :descriptor))
@@ -607,14 +608,14 @@
         runtime
         {:program-id         (diagnostics/program! runtime)
          :region-id          0
-         :policy             :relational-fragment-v1
+         :policy             policy
          :selection          :provider
          :conditional-inputs true
          :steps
          [{:source-symbol  (get-in shape [:request :sources 0 :symbol])
-           :alternative-id "relational-fragment"
+           :alternative-id (name kind)
            :covers         (set (map :id (get-in shape [:request :clauses])))
-           :access         {:kind :relational-fragment}
+           :access         {:kind kind}
            :columns        (get-in shape [:request :columns])}]
          :operators          []}))))
 
@@ -832,7 +833,8 @@
      (ensure!
        (inl/implements-protocol? source/IRelationalFragmentSession
                    (:session session)))
-     (describe! runtime compilation shape sessions)
+     (describe! runtime compilation shape sessions
+                :relational-fragment-v1 :relational-fragment)
      (cond
        (not execute?)
        {:result nil :fragment? true}
@@ -1110,50 +1112,47 @@
                          [] shapes)]
               (let [groups  (session/acquire! runtime (:prepared compilation))
                     parsed  (get-in compilation [:compiled :parsed])
-                    ;; A plain relation is the set union of its branches'
-                    ;; rows: each branch charges its rows as results, a row
-                    ;; two branches return twice.
+                    ;; The result of a plain relation is the merged rows
+                    ;; themselves.
                     direct? (and (not aggregate?)
                                  (instance? FindRel (:qfind parsed))
                                  (empty? (:qwith parsed))
                                  (nil? (:qlimit parsed))
                                  (nil? (:qoffset parsed))
                                  (nil? (:qreturn-map parsed)))
-                    ;; Otherwise branch rows are internal, charged until the
-                    ;; result holds them. Plain rows are merged as they
-                    ;; are; tagged partials are charged until merged.
+                    ;; Branch rows feed the merged result, the only one
+                    ;; charged as a result: a row two branches return is one
+                    ;; result. Plain rows are merged as they are, under
+                    ;; their branches' charges; tagged partials are charged
+                    ;; until the result holds them.
                     branches (volatile! [])
+                    releases (volatile! [])
+                    release! (fn []
+                               (release-stage! branches)
+                               (run! #(%) @releases)
+                               (vreset! releases []))
                     merged   (volatile! [])]
                 (try
-                  (let [hold!   (when-not direct?
-                                  (fn [token] (vswap! branches conj token)))
+                  (let [hold!   #(vswap! branches conj %)
                         results
                         (mapv (fn [branch ready plan]
-                                (cond
-                                  ready
+                                (if ready
                                   (:result (run-prepared!
                                              runtime branch ready groups
-                                             execute? nil (not direct?)
-                                             hold!))
-                                  execute?
-                                  ((if direct? relational/run! relational/rows!)
-                                   runtime (assoc plan :group (first groups)))))
-                              compilations prepared plans)
-                        new-set #(spill/new-spillable-set
-                                   nil {:spill-threshold Long/MAX_VALUE})]
-                    (cond
-                      (not execute?)
+                                             execute? nil true hold!))
+                                  (do (describe! runtime branch plan groups
+                                                 :relational-v1 :relational)
+                                      (when execute?
+                                        (relational/rows!
+                                          runtime
+                                          (assoc plan
+                                                 :group (first groups)
+                                                 :row-releases releases))))))
+                              compilations prepared plans)]
+                    (if-not execute?
                       {:result nil :fragment? true}
-                      direct?
-                      (let [collected (new-set)]
-                        (doseq [result results
-                                row    result]
-                          (control/check-active! (:control runtime))
-                          (.cons ^clojure.lang.IPersistentCollection collected
-                                 row))
-                        {:fragment? true :result collected})
-                      :else
-                      (let [collected (new-set)
+                      (let [collected (spill/new-spillable-set
+                                        nil {:spill-threshold Long/MAX_VALUE})
                             taken     (into (set (:qwith query))
                                             (map :variable) elements)
                             tag       (fresh taken "branch")]
@@ -1164,7 +1163,9 @@
                                  (if aggregate?
                                    (staged! runtime merged (conj (vec row) i))
                                    (vec row))))
-                        (when aggregate? (release-stage! branches))
+                        ;; The result charges these rows itself next, or
+                        ;; the stage holds their tagged copies.
+                        (when (or aggregate? direct?) (release!))
                         {:fragment? true
                          :result
                          (if aggregate?
@@ -1192,7 +1193,7 @@
                            (relational/finish! runtime parsed nil collected
                                                false))})))
                 (finally
-                  (release-stage! branches)
+                  (release!)
                   (release-stage! merged)))))
             (catch Throwable e
               (vreset! primary e)

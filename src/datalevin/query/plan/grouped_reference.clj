@@ -19,13 +19,17 @@
    [datalevin.query.parallel :as parallel]
    [datalevin.scan :as scan]
    [datalevin.storage :as storage]
+   [datalevin.storage.columns :as columns]
    [datalevin.storage.metadata :as metadata]
    [datalevin.storage.scan :as index-scan])
   (:import
+   [datalevin.cpp ReferenceCounts]
    [datalevin.db DB]
+   [datalevin.storage Store]
    [java.lang AutoCloseable]
    [java.nio ByteBuffer]
    [java.util Date Iterator List]
+   [java.util.concurrent.atomic AtomicInteger]
    [org.eclipse.collections.api.block.procedure.primitive LongLongProcedure]
    [org.eclipse.collections.impl.list.mutable FastList]
    [org.eclipse.collections.impl.list.mutable.primitive LongArrayList]
@@ -113,19 +117,21 @@
         store (.-store ^DB database)
         sizes (into {} (map #(vector % (max 1 (i/av-size store ref-attr %))))
                     (distinct keys))
-        [live total-weight live-weight]
-        (reduce (fn [[live total-weight live-weight] root]
+        hits  (FastList.)
+        [total-weight live-weight]
+        (reduce (fn [[total-weight live-weight] root]
                   (let [weight (/ 1.0 (double (sizes root)))
                         hit?   (.contains ids (long root))]
-                    [(if hit? (inc (long live)) live)
-                     (+ (double total-weight) weight)
+                    (when hit? (.add hits root))
+                    [(+ (double total-weight) weight)
                      (if hit? (+ (double live-weight) weight) live-weight)]))
-                [0 0.0 0.0] keys)]
+                [0.0 0.0] keys)]
     ;; Ranks sample postings. Inverse list length weights each observation
     ;; for the distinct-key estimate. Use plain weights for posting work.
     (if (pos? (count keys))
       [(* root-keys (/ (double live-weight) (double total-weight)))
-       (* rows (/ (double live) (count keys)))]
+       (* rows (/ (double (.size hits)) (count keys)))
+       {:roots hits :sizes sizes}]
       [0.0 0.0])))
 
 (defn- choose-access [plan ^Roaring64Bitmap ids]
@@ -136,11 +142,14 @@
         optimistic  (optimizer/scan-costs full bounded n 0.0 0.0)]
     (if (or (zero? n) (zero? (:reference-rows plan))
             (<= (:lookup-upper-bound optimistic) (:scan optimistic)))
-      (assoc optimistic :access :lookup :scan-lower-bound? true)
-      (let [[keys postings] (posting-work plan ids (or bounded full))
-            costs          (optimizer/scan-costs full bounded n keys postings)]
-        (assoc costs :estimated-live-keys keys :estimated-postings postings
-               :access (if (< (:scan costs) (:lookup costs)) :scan :lookup))))))
+      [(assoc optimistic :access :lookup :scan-lower-bound? true)]
+      (let [sampled (or bounded full)
+            [keys postings samples]
+            (posting-work plan ids sampled)
+            costs   (optimizer/scan-costs full bounded n keys postings)]
+        [(assoc costs :estimated-live-keys keys :estimated-postings postings
+                :access (if (< (:scan costs) (:lookup costs)) :scan :lookup))
+         (when (= sampled (:scan-range costs)) samples)]))))
 
 (defn- read-batches [database schema attr more? next-row consume!]
   (let [attrs  [[attr {:skip? false :cache-eids? false}]]
@@ -288,8 +297,18 @@
     (when (more?) (flush!))
     counts))
 
+(defn- reader-ranges [workers ranges dynamic?]
+  (let [n (min workers (count ranges))]
+    (if dynamic?
+      ;; Each lazy sequence claims one whole range at a time. A snapshot
+      ;; retry uses the original window independently of this counter.
+      (let [index (AtomicInteger.)
+            claim #(get ranges (.getAndIncrement index))]
+        (vec (repeatedly n #(take-while some? (repeatedly claim)))))
+      (mapv #(take-nth workers (drop % ranges)) (range n)))))
+
 (defn- scan-owners
-  [{:keys [lmdb reference] :as plan} snapshot ids choice ordered?]
+  [{:keys [lmdb reference] :as plan} snapshot ids choice samples ordered?]
   (let [{:keys [window reference-rows]} (:scan-range choice)
         workers (long (:scan-workers choice))
         split?  (and ordered?
@@ -301,15 +320,15 @@
         cuts    (sample-refs lmdb reference window ranks)
         ranges  (half-open-ranges window cuts)]
     (if ordered?
-      ;; Assign whole roots round-robin, in increasing key order per reader.
-      ;; Repeated cuts can leave fewer ranges than readers.
-      (let [parts (mapv #(take-nth workers (drop % ranges))
-                        (range (min workers (count ranges))))]
-        (scan-parts lmdb snapshot #(scan-ordered-owners plan ids % split?)
-                    parts [window]))
-      (scan-parts lmdb snapshot
-                  #(count-owners plan (scan-counts lmdb reference ids %))
-                  ranges window))))
+      (let [dynamic? (optimizer/dynamic-ranges? workers ranges samples)
+            parts    (reader-ranges workers ranges dynamic?)]
+        [(scan-parts lmdb snapshot #(scan-ordered-owners plan ids % split?)
+                     parts [window])
+         dynamic?])
+      [(scan-parts lmdb snapshot
+                   #(count-owners plan (scan-counts lmdb reference ids %))
+                   ranges window)
+       false])))
 
 (defn- owner-result [parts]
   (let [threads  (merge-counts (map :threads parts))
@@ -328,23 +347,101 @@
 
 (defn- execute-grouping
   [{:keys [summary] :as plan} snapshot]
-  (let [ids      (window-ids plan snapshot)
-        choice   (choose-access plan ids)
-        ordered? (and (= :scan (:access choice))
-                      optimizer/*ordered-owner-lookup?*)
-        [parts readers]
+  (let [ids              (window-ids plan snapshot)
+        [choice samples] (choose-access plan ids)
+        ordered?         (and (= :scan (:access choice))
+                              optimizer/*ordered-owner-lookup?*)
+        [parts readers dynamic?]
         (if (= :scan (:access choice))
-          (let [parts (scan-owners plan snapshot ids choice ordered?)]
-            [parts (count parts)])
+          (let [[parts dynamic?]
+                (scan-owners plan snapshot ids choice samples ordered?)]
+            [parts (count parts) dynamic?])
           (let [[counts readers]
                 (lookup-counts plan snapshot ids (:lookup-workers choice))]
-            [[(count-owners plan counts)] readers]))
+            [[(count-owners plan counts)] readers false]))
         grouped (owner-result parts)]
     {:grouped grouped
      :summary (merge summary choice (dissoc grouped :rows)
                      {:window-size (.getLongCardinality ids)
                       :ordered-owner-lookup? ordered?
+                      :dynamic-ranges? (and dynamic? (< 1 readers))
                       :readers readers})}))
+
+(defn- build-input
+  "Use the shared observation and admission policy. Only start a scan if
+  the entire date population can fit, including explicit sparse IDs."
+  [pool store {:keys [lmdb schema-revision columns]} snapshot population]
+  (let [{:keys [workers aids scan-columns]} columns
+        ranges (index-scan/entity-ranges lmdb workers)
+        read!  (fn [projection bounds]
+                 (let [row (object-array 4)]
+                   (columns/fold
+                     projection bounds row (constantly nil) parallel/check!
+                     true
+                     (fn [interval consume ids?]
+                       (index-scan/fold-entity-rows
+                         lmdb aids scan-columns row consume parallel/check!
+                         schema-revision ids? nil interval)))))
+        run    (fn [projection]
+                 (when projection
+                   (parallel/map-read lmdb snapshot (partial read! projection)
+                                      ranges)))]
+    (binding [index-scan/*selective-materialization?* true]
+      (second (columns/run pool store snapshot ranges
+                           (assoc columns :full-rows population) run)))))
+
+(defn- endpoint ^long [value]
+  (if (instance? Date value) (.getTime ^Date value) (long value)))
+
+(defn- column-grouping
+  [{:keys [^DB database lmdb columns date-attr window estimated-window
+           root-keys summary] :as plan} snapshot]
+  (when (and columns
+             (not (lmdb/writing? lmdb))
+             (not (db/pending-tx-cache? database)))
+    (let [store      ^Store (.-store database)
+          pool       (.-column-pool store)
+          attrs      (:attrs columns)
+          population (i/a-size store date-attr)
+          report     (when (and (:workers columns)
+                                (not (columns/available? pool lmdb attrs 1.0)))
+                       (build-input pool store plan snapshot population))]
+      (or
+        (columns/with-input
+          pool store lmdb attrs true
+          (fn [parts slots rows version]
+            ;; A conjunction can omit dated entities without a reference
+            ;; or owner. Such entities may still participate on one side.
+            (when (and (= version snapshot)
+                       (= rows population)
+                       (pos? rows))
+              (let [estimate (min 1048576
+                                  (* root-keys (/ (double estimated-window)
+                                                  rows)))
+                    counts   (owner-counts)
+                    matched  (ReferenceCounts/reduce
+                               parts slots (endpoint (second (first window)))
+                               (endpoint (second (second window)))
+                               (int (max 16 estimate))
+                               (:threads counts) (:messages counts)
+                               parallel/check!)
+                    grouped  (owner-result [counts])]
+                {:grouped grouped
+                 :summary (merge summary (dissoc grouped :rows)
+                                 {:access :columns :readers 1
+                                  :window-size matched
+                                  :columnar (or report {:mode :reuse
+                                                        :rows rows})})}))))
+        (when report {:report report})))))
+
+(defn- group-input [plan snapshot]
+  (let [{:keys [grouped report] :as result} (column-grouping plan snapshot)]
+    (cond
+      grouped result
+      (:requires-columns? plan) nil
+      :else
+      (cond-> (execute-grouping plan snapshot)
+        report (assoc-in [:summary :columnar] report)))))
 
 (defn execute
   "Aggregate within the caller's read snapshot. A schema change invalidates
@@ -353,9 +450,9 @@
   (let [rtx (i/get-rtx lmdb)]
     (try
       (when (= (long schema-revision) (metadata/schema-revision lmdb))
-        (let [{:keys [grouped summary]}
-              (binding [storage/*parallel-list-scan?* false]
-                (execute-grouping plan (parallel/snapshot-id rtx)))]
+        (when-let [{:keys [grouped summary]}
+                   (binding [storage/*parallel-list-scan?* false]
+                     (group-input plan (parallel/snapshot-id rtx)))]
           (assoc context :rels [] :late-clauses []
                  :fused-aggregation grouped
                  :fused-aggregation-plan summary)))

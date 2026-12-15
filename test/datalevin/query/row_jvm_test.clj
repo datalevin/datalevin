@@ -71,7 +71,7 @@
     (aset row 1 1.0)
     (is (thrown? ArithmeticException (.applyAsInt program row))))
   (doseq [expr '[(+ ?x 1N) (/ ?x 2) (* ?x ?unknown) (identity ?x)
-                 (+ ?x (* ?x (inc ?x)))]]
+                 (+ ?x (* ?x (identity ?x)))]]
     (is (nil? (row-jvm/compile-program
                 '{?x 0} '{?x :long} [['?a 1 expr]])))))
 
@@ -171,11 +171,21 @@
           (when (#{0 1 5 6 31 32 42 64} i)
             (is (= (mapv vec (.results ref)) (mapv vec (.results acc)))))))
       (is (= [:untouched :untouched] (subvec (vec row) 3))))
-    (testing "computed keys, long sums and wide results stay boxed"
-      (doseq [columns [[3 4 4 2 3] [0 4 4 1 3] [0 4 4 3 3]]]
-        (is (instance? ToIntFunction
-                       (run (assoc plan :aggregate-columns
-                                   (int-array columns))))))
+    (testing "mixed direct updates can consume raw and computed longs"
+      (doseq [columns [[0 4 4 1 3] [0 4 4 3 3]]]
+        (let [cols (int-array columns)
+              ^ToIntBiFunction f (run (assoc plan :aggregate-columns cols))
+              acc (GroupedAggregate. cols ops)
+              ref (GroupedAggregate. cols ops)]
+          (doseq [v [3 5 9]]
+            (let [row (object-array ["x" v 0.5 (inc v) (* 0.5 (inc v))])]
+              (.add ref row)
+              (is (= 1 (.applyAsInt f row acc)))))
+          (is (= (mapv vec (.results ref)) (mapv vec (.results acc)))))))
+    (testing "computed keys and wide results stay boxed"
+      (is (instance? ToIntFunction
+                     (run (assoc plan :aggregate-columns
+                                 (int-array [3 4 4 2 3])))))
       (is (instance? ToIntFunction
                      (run {:aggregate-columns (int-array 33 4)
                            :aggregate-operations
@@ -284,3 +294,49 @@
               (is (= expected (set (d/q form db))))
               (binding [fused/*primitive-inputs?* false]
                 (is (= expected (set (d/q form db))))))))))))
+
+(deftest compiled-numeric-choices
+  (let [^ToIntFunction p
+        (row-jvm/compile-program
+          '{?v 0} '{?v :long}
+          '[[?a 1 (dec ?v)] [?b 2 (inc ?a)]
+            [?c 3 (get {true 2 false -2} (<= ?a 0))]
+            [?d 4 (get {true 0.5 false 1.5} (> ?b 1))]])]
+    (doseq [v [-5 1 2 Long/MAX_VALUE]]
+      (let [row (object-array [v nil nil nil nil])]
+        (is (= 1 (.applyAsInt p row)))
+        (is (= [v (dec v) v (if (<= v 1) 2 -2) (if (> v 1) 0.5 1.5)]
+               (vec row)))))
+    (let [row (object-array [Long/MIN_VALUE nil nil nil nil])]
+      (is (thrown? ArithmeticException (.applyAsInt p row))))
+    (is (nil? (row-jvm/compile-program
+                '{?v 0} '{?v :long} '[[?c 1 (get {true 1} (< ?v 1))]])))))
+
+(deftest long-sum-overflow
+  (let [cols (int-array [1])
+        ops  (int-array [GroupedAggregate/SUM])
+        plan {:aggregate-columns cols :aggregate-operations ops}
+        acc  (GroupedAggregate. cols ops)
+        ^ToIntBiFunction p
+        (row-jvm/compile-program '{?v 0} '{?v :long}
+                                 '[[?a 1 (+ ?v 0)]] plan)]
+    (is (= 1 (.applyAsInt p (object-array [Long/MAX_VALUE nil]) acc)))
+    (is (thrown? ArithmeticException
+                 (.applyAsInt p (object-array [1 nil]) acc)))))
+
+(deftest conditional-grouping
+  (with-open [conn (d/create-conn nil schema {:background-sampling? false})]
+    (d/transact! conn [{:v 1} {:v 2} {:v 3} {:v 4}])
+    (let [query '[:find ?g (sum ?n) (count ?e) :with ?v
+                  :where [?e :v ?v]
+                  [(get {true 1 false 0} (< ?v 3)) ?g]
+                  [(get {true 1 false 0} (>= ?v 2)) ?n]]]
+      (binding [q/*cache?* false
+                fused/*min-input* 0
+                fused/*min-scan-fraction* 0
+                fused/*compile-min-input* 0]
+        (let [ex (d/explain {:run? true} query @conn)]
+          (is (= :jvm (get-in ex [:fused-aggregation :row-execution])))
+          (is (= #{[1 1 2] [0 2 2]} (set (:result ex))))
+          (is (= (:result ex)
+                 (binding [fused/*enabled?* false] (d/q query @conn)))))))))

@@ -10,7 +10,8 @@
 (ns ^:no-doc datalevin.query.execute.row-jvm
   "Specialize scheduled filters and arithmetic on the scan's borrowed row."
   (:require
-   [datalevin.query.jvm :as jvm])
+   [datalevin.query.jvm :as jvm]
+   [datalevin.query.shape :as shape])
   (:import
    [clojure.asm ClassWriter Opcodes Type]
    [clojure.asm.commons GeneratorAdapter Method]
@@ -33,6 +34,19 @@
     (instance? Double x) [:double :literal x]
     (and (string? x)
          (<= (count x) 256)) [:string :literal x]
+    (and (list? x)
+         (= 2 (count x))
+         (#{'inc 'dec} (first x)))
+    (expression env (list (if (= 'inc (first x)) '+ '-) (second x) 1))
+    (and (list? x)
+         (shape/numeric-choice? (first x) (rest x)))
+    (let [[_ table [op a b]] x
+          left  (expression env a)
+          right (expression env b)]
+      (when (and (primitive (first left))
+                 (primitive (first right)))
+        [(if (double? (get table true)) :double :long)
+         :choice [op left right] table]))
     (and (list? x)
          (= 3 (count x))
          (contains? arithmetic (first x)))
@@ -68,10 +82,22 @@
   (.push gen (int index))
   (.arrayLoad gen object-type))
 
+(declare emit-filter)
+
 (defn- emit-expr
   [^GeneratorAdapter gen locals [kind op x y] box?]
   (let [^Type t (primitive kind)]
     (case op
+      :choice
+      (let [[cmp left right] x
+            other (.newLabel gen)
+            done  (.newLabel gen)]
+        (emit-filter gen locals cmp left right other)
+        (emit-expr gen locals [kind :literal (get y true)] box?)
+        (.goTo gen done)
+        (.mark gen other)
+        (emit-expr gen locals [kind :literal (get y false)] box?)
+        (.mark gen done))
       :slot
       (if-some [slot (get locals x)]
         (do (.loadLocal gen (int slot))
@@ -118,7 +144,7 @@
   (.returnValue gen))
 
 (defn- updates
-  "Unroll a bounded set of double sums with at least one computed input.
+  "Unroll a bounded set of numeric sums with at least one computed input.
    Keys must be available before any computed value is materialized."
   [env ops {:keys [aggregate-columns aggregate-operations]}]
   (when (and aggregate-columns
@@ -133,10 +159,10 @@
                      (fn [i [col op]]
                        (when (or (= op GroupedAggregate/SUM)
                                  (= op GroupedAggregate/AVG))
-                         [i col]))
+                         [i col (kinds col)]))
                      pairs)]
       (when (and (some #(contains? computed (second %)) adds)
-                 (every? #(= :double (kinds (second %))) adds)
+                 (every? #(primitive (last %)) adds)
                  (not-any? (fn [[col op]]
                              (and (= op GroupedAggregate/KEY)
                                   (contains? computed col)))
@@ -151,11 +177,14 @@
     (.loadArg gen 0)
     (.invokeVirtual gen acc
                     (Method. "beginRow" (str "([Ljava/lang/Object;)" group)))
-    (doseq [[i col] adds]
+    (doseq [[i col kind] adds]
       (.dup gen)
       (.push gen (int i))
-      (emit-expr gen locals [:double :slot col] false)
-      (.invokeVirtual gen group (Method. "addDouble" "(ID)V")))
+      (emit-expr gen locals [kind :slot col] (= kind :long))
+      (.invokeVirtual gen group
+                      (if (= kind :double)
+                        (Method. "addDouble" "(ID)V")
+                        (Method. "addValue" "(ILjava/lang/Object;)V"))))
     (.pop gen)))
 
 (defn- emit-program [^ClassWriter writer guards ops adds inputs]

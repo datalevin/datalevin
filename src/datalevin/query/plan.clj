@@ -528,25 +528,29 @@
    Called when SIP is determined to be beneficial."
   [db link link-e in-cols tgt-steps ^FastList input sink]
   (hash-join/sip-execute-pipe
-    db link link-e in-cols tgt-steps input sink -type execute-steps))
+    db link link-e in-cols tgt-steps input sink -type execute-steps
+    (column-hash-target db in-cols tgt-steps)))
 
 (defn sip-hash-join-execute
   "Execute hash join with SIP optimization (for -execute path)"
   [db link link-e in-cols tgt-steps input]
   (hash-join/sip-hash-join-execute
-    db link link-e in-cols tgt-steps input -type execute-steps))
+    db link link-e in-cols tgt-steps input -type execute-steps
+    (column-hash-target db in-cols tgt-steps)))
 
 (defn reusable-sip-hash-join-execute
   "Execute a hash join using a domain captured before input expansion."
   [db target-attr in-cols tgt-steps input bitmap]
   (hash-join/reusable-sip-hash-join-execute
-    db target-attr in-cols tgt-steps input bitmap -type execute-steps))
+    db target-attr in-cols tgt-steps input bitmap -type execute-steps
+    (column-hash-target db in-cols tgt-steps)))
 
 (defn reusable-sip-hash-join-execute-pipe
   "Push a captured domain into the target scan before draining expanded input."
   [db target-attr in-cols tgt-steps src sink bitmap]
   (hash-join/reusable-sip-hash-join-execute-pipe
-    db target-attr in-cols tgt-steps src sink bitmap -type execute-steps))
+    db target-attr in-cols tgt-steps src sink bitmap -type execute-steps
+    (column-hash-target db in-cols tgt-steps)))
 
 (defn index-semi-join-execute-into
   [db key-indices join-steps tuples sink]
@@ -616,7 +620,8 @@
     (if-let [target (:scan-key-index this)]
       (semi-join/scan-semi-join-execute-into
         db join-steps (first (:key-indices this)) target
-        (when src (p/list-tuple-pipe src)) (FastList.) step-execute-pipe)
+        (when src (p/list-tuple-pipe src)) (FastList.) step-execute-pipe
+        (:column-refs this))
       (index-semi-join-execute db (or (:key-indices this)
                                       (range (count in-cols)))
                               join-steps src)))
@@ -624,8 +629,8 @@
   (-execute-pipe [this db src sink]
     (if-let [target (:scan-key-index this)]
       (semi-join/scan-semi-join-execute-into
-        db join-steps (first (:key-indices this)) target src sink
-        step-execute-pipe)
+        db join-steps (first (:key-indices this)) target
+        src sink step-execute-pipe (:column-refs this))
       (let [input (FastList.)]
         (when src (p/drain-to src input))
         (index-semi-join-execute-into

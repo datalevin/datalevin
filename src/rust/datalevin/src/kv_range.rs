@@ -6,6 +6,7 @@ use crate::{
 };
 use datalevin_client::Client;
 use datalevin_codec::nippy::Value as NippyValue;
+use std::cell::OnceCell;
 use std::ops::{Bound, RangeBounds};
 
 /// Keys a `get_values` round trip carries, the JVM's wire batch size.
@@ -247,6 +248,8 @@ pub struct RangeIter<'a> {
     batch_size: usize,
     page: std::vec::IntoIter<WirePair>,
     next: NextPage,
+    /// What `positions_tie` found.
+    tie: OnceCell<bool>,
 }
 
 type WirePair = (NippyValue, NippyValue);
@@ -255,6 +258,9 @@ type WirePair = (NippyValue, NippyValue);
 enum NextPage {
     /// Keys between `low` and `high`, which exclude the keys read.
     Keys,
+    /// Keys from the last one on, less these pairs, returned before.
+    /// For a DBI where pairs can tie; see `positions_tie`.
+    Tied(Vec<WirePair>),
     /// The rest of a list: this key's values after this one.
     Values(WirePair),
     /// The rest of a list whose values are ignored: this many more
@@ -275,6 +281,7 @@ impl RangeIter<'_> {
         let page = match std::mem::replace(&mut self.next, NextPage::Done) {
             NextPage::Done => return Ok(()),
             NextPage::Keys => self.key_page()?,
+            NextPage::Tied(returned) => self.tied_page(returned)?,
             NextPage::Values(last) => self.value_page(last)?,
             NextPage::Repeats(pair, left) => self.repeat_page(pair, left),
         };
@@ -285,18 +292,7 @@ impl RangeIter<'_> {
     /// Read one pair more than a page holds. It shows whether the last
     /// key of the page has more values, which only a list DBI can have.
     fn key_page(&mut self) -> Result<Vec<WirePair>> {
-        let range = wire_range(&self.low, &self.high, self.backward);
-        let mut page = wire_pairs(self.reader.call_wire(
-            "get-first-n",
-            vec![
-                NippyValue::Text(self.dbi.clone()),
-                self.page_limit(),
-                range,
-                self.k_type.clone(),
-                self.v_type.clone(),
-                NippyValue::Bool(false),
-            ],
-        )?)?;
+        let mut page = self.first_pairs(self.page_limit(0))?;
         if let (Some((key, _)), Bound::Excluded(bound)) = (page.first(), self.start()) {
             check_progress(key, bound)?;
         }
@@ -304,7 +300,11 @@ impl RangeIter<'_> {
             return Ok(page);
         };
         let last = page[self.batch_size - 1].clone();
-        self.next = if *extra != last.0 {
+        self.next = if self.positions_tie()? {
+            page.truncate(self.batch_size);
+            self.start_at(Bound::Included(last.0));
+            NextPage::Tied(page.clone())
+        } else if *extra != last.0 {
             self.skip_key(last.0);
             NextPage::Keys
         } else if self.v_type == NippyValue::Keyword(Keyword::from("ignore")) {
@@ -330,6 +330,74 @@ impl RangeIter<'_> {
         Ok(page)
     }
 
+    /// The request grows with the pairs that tie with the last key, and
+    /// with the values that it has.
+    fn tied_page(&mut self, returned: Vec<WirePair>) -> Result<Vec<WirePair>> {
+        let page = self.first_pairs(self.page_limit(returned.len()))?;
+        let (mut old, mut new) = split_returned(page, &returned);
+        if new.len() > self.batch_size {
+            new.truncate(self.batch_size);
+            self.start_at(Bound::Included(new[self.batch_size - 1].0.clone()));
+            old.extend(new.iter().cloned());
+            self.next = NextPage::Tied(old);
+        }
+        Ok(new)
+    }
+
+    fn first_pairs(&self, limit: NippyValue) -> Result<Vec<WirePair>> {
+        wire_pairs(self.reader.call_wire(
+            "get-first-n",
+            vec![
+                NippyValue::Text(self.dbi.clone()),
+                limit,
+                wire_range(&self.low, &self.high, self.backward),
+                self.k_type.clone(),
+                self.v_type.clone(),
+                NippyValue::Bool(false),
+            ],
+        )?)
+    }
+
+    /// Whether different pairs of the DBI can have the same place in a
+    /// range. Custom types are ordered by what their order function
+    /// returns, so a range after one item also leaves out the others
+    /// that it returns the same for.
+    fn positions_tie(&self) -> Result<bool> {
+        if let Some(tie) = self.tie.get() {
+            return Ok(*tie);
+        }
+        let keyword = |name: &str| NippyValue::Keyword(Keyword::from(name));
+        let options = self.reader.call_wire(
+            "get-value",
+            vec![
+                NippyValue::Text("datalevin/kv-info".into()),
+                NippyValue::Vector(vec![keyword("dbis"), NippyValue::Text(self.dbi.clone())]),
+                NippyValue::Vector(vec![keyword("keyword"), keyword("string")]),
+                keyword("data"),
+                NippyValue::Bool(true),
+            ],
+        )?;
+        let options = match Value::try_from(options)? {
+            Value::Map(options) => options,
+            _ => Vec::new(),
+        };
+        let option = |name: &str| {
+            let name = Value::Keyword(Keyword::from(name));
+            options
+                .iter()
+                .find(|(key, value)| *key == name && *value != Value::Nil)
+                .map(|(_, value)| value)
+        };
+        let list = match option("flags") {
+            Some(Value::Set(flags) | Value::Vector(flags) | Value::List(flags)) => {
+                flags.contains(&Value::Keyword(Keyword::from("dupsort")))
+            }
+            _ => false,
+        };
+        let tie = option("key-type").is_some() || (list && option("value-type").is_some());
+        Ok(*self.tie.get_or_init(|| tie))
+    }
+
     fn value_page(&mut self, (key, value): WirePair) -> Result<Vec<WirePair>> {
         let only_key = Bound::Included(key.clone());
         let after = Bound::Excluded(value);
@@ -337,7 +405,7 @@ impl RangeIter<'_> {
             "list-range-first-n",
             vec![
                 NippyValue::Text(self.dbi.clone()),
-                self.page_limit(),
+                self.page_limit(0),
                 wire_range(&only_key, &only_key, false),
                 self.k_type.clone(),
                 // A key's values ascend in a backward range too.
@@ -371,8 +439,10 @@ impl RangeIter<'_> {
         page
     }
 
-    fn page_limit(&self) -> NippyValue {
-        NippyValue::Long(i64::try_from(self.batch_size).map_or(i64::MAX, |n| n.saturating_add(1)))
+    /// A page, one pair more, and the pairs `returned` before.
+    fn page_limit(&self, returned: usize) -> NippyValue {
+        let limit = self.batch_size.saturating_add(1).saturating_add(returned);
+        NippyValue::Long(i64::try_from(limit).unwrap_or(i64::MAX))
     }
 
     /// The bound the next page of keys starts from.
@@ -381,13 +451,29 @@ impl RangeIter<'_> {
     }
 
     fn skip_key(&mut self, key: NippyValue) {
-        let start = if self.backward {
-            &mut self.high
-        } else {
-            &mut self.low
-        };
-        *start = Bound::Excluded(key);
+        self.start_at(Bound::Excluded(key));
     }
+
+    fn start_at(&mut self, bound: Bound<NippyValue>) {
+        if self.backward {
+            self.high = bound;
+        } else {
+            self.low = bound;
+        }
+    }
+}
+
+/// Split a page into the pairs already `returned` and the new ones. Both
+/// are in the order of the DBI.
+fn split_returned(page: Vec<WirePair>, returned: &[WirePair]) -> (Vec<WirePair>, Vec<WirePair>) {
+    let mut left = returned;
+    page.into_iter().partition(|pair| {
+        let found = left.iter().position(|old| old == pair);
+        if let Some(at) = found {
+            left = &left[at + 1..];
+        }
+        found.is_some()
+    })
 }
 
 /// A page starts after `last`. Reading it again means the server stored
@@ -578,6 +664,7 @@ macro_rules! range_reads {
                     batch_size: 100,
                     page: Vec::new().into_iter(),
                     next: NextPage::Keys,
+                    tie: OnceCell::new(),
                 })
             }
 

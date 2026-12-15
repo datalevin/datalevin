@@ -1382,12 +1382,12 @@ residuals, and final results. Each charge lasts as long as what it pays for:
 rows staged for a later step, such as a delegated fragment's rows before
 they are shaped, or union branches before they are merged, release their
 charges once the next step holds its own charged copy, or as its result
-charges those same rows. A plain union of delegated branches keeps their
-rows, charged as results, as its own. A result processor's workspace is
-released after it runs. Rows bound into a lookup
-borrow the immutable values (numbers, strings, keywords, time values and
-custom values) of an earlier step's owned rows without charging them again,
-and a native lookup's keys are charged only while its scan runs. Nested
+charges those same rows. Only the merged rows of a union count as results,
+so a row two branches return counts once. A result processor's workspace is
+released after it runs. Rows bound into a lookup borrow the immutable values
+(numbers, strings, keywords, time values and custom values) of an earlier
+step's owned rows without charging them again, and a native lookup's keys
+are charged only while its scan runs. Nested
 work shares the ledger and deadline; it
 cannot reset spent requests or extend its parent. `:external-requests` is
 cumulative and is not refunded. Other ledger categories count live usage.
@@ -1791,6 +1791,12 @@ attributes, so no source tuple contributes to two keys of a native group. A
 provider without whole-query relational planning keeps keyed batches.
 Disjoint inputs alone do not prove that partial sums or extrema can merge
 under the [numeric aggregate contract](query.md#numeric-aggregate-contract).
+
+A `where` that is one `or-join`, such as an inlined rule with several
+bodies, runs as one fragment per branch. In a query without aggregates, a
+branch that is not a fragment, because it has no native join key, can run as
+one whole relational query on the same session instead. If some branch can do
+neither, the whole union keeps the core path.
 
 All fragment opens use one authorized session group/snapshot. Native and external
 stores still have independent snapshots. Empty prefixes produce no groups; they

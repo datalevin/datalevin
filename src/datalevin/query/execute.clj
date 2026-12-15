@@ -27,6 +27,7 @@
    [datalevin.query.aggregate :as qagg]
    [datalevin.query.execute.bound-limit :as bound-limit]
    [datalevin.query.execute.bound-top-k :as bound-top-k]
+   [datalevin.query.execute.column-scan :as column-scan]
    [datalevin.query.execute.factored-count :as factored]
    [datalevin.query.execute.fused-aggregate :as fused]
    [datalevin.query.execute.enrichment :as enrichment
@@ -67,6 +68,7 @@
    [datalevin.query.optimizer.ordered-minimum :as minimum-plan]
    [datalevin.query.optimizer.or-branches :as or-branches]
    [datalevin.query.optimizer.existence :as existence]
+   [datalevin.query.parallel :as parallel]
    [datalevin.query.plan :as qplan]
    [datalevin.query.plan.count :as plan-count]
    [datalevin.query.plan.count-bitmap :as plan-count-bitmap]
@@ -561,6 +563,20 @@
                                     [] false)
                    :run? true)))))
 
+    (::column-scan/plan context)
+    (let [{:keys [projection symbols] :as plan} (::column-scan/plan context)]
+      (if-let [rows (column-scan/execute plan)]
+        (assoc context :rels [] :late-clauses []
+               :terminal-collected-symbols symbols
+               :column-values? (nil? projection)
+               :result-set
+               (if projection (indexed-unique-result-set rows) rows))
+        (-> context
+            (dissoc ::column-scan/plan :column-scan-plan)
+            live-projection/plan
+            aggregate-plan/plan-local-minima
+            execute-materialized-plan)))
+
     (::fused/plan context)
     (let [plan (::fused/plan context)
           executed (fused/execute context plan)]
@@ -610,6 +626,82 @@
         {:idxs [0 1]
          :context (update context :rels qresolve/collapse-rels pair)}))))
 
+(def ^:dynamic *scalar-compile-min*
+  "Minimum rows for compiling a run of ordinary scalar clauses."
+  65536)
+
+(def ^:private scalar-compiler
+  (delay (requiring-resolve 'datalevin.query.execute.row-jvm/compile-program)))
+
+(defn- scalar-clause? [form]
+  (and (or (shape/predicate-clause? form)
+           (and (shape/function-clause? form)
+                (= 2 (count form))
+                (shape/binding-var? (second form))))
+       (list? (first form))
+       (seq (shape/collect-vars (first form)))
+       (#{'+ '- '* 'inc 'dec '< '<= '> '>=} (ffirst form))))
+
+(defn- scalar-rows
+  "Run only pure expressions. A type miss discards this private result
+  and lets ordinary clause evaluation handle the original relation."
+  [^List tuples width size ^java.util.function.ToIntFunction program]
+  (let [out     (FastList.)
+        scratch (object-array size)
+        n       (.size tuples)]
+    (loop [i 0]
+      (if (= i n)
+        out
+        (let [^objects row (.get tuples i)]
+          (when (zero? (bit-and i 4095)) (parallel/check!))
+          (System/arraycopy row 0 scratch 0 width)
+          (case (.applyAsInt program scratch)
+            0 (recur (inc i))
+            1 (do (.add out (if (= width size) row (aclone scratch)))
+                  (recur (inc i)))
+            nil))))))
+
+(defn- scalar-run
+  [{:keys [rels prepare-call] :as context} pending]
+  (when (and *scalar-compile-min*
+             (< 1 (count pending))
+             (nil? prepare-call)
+             (= 1 (count rels))
+             (shape/call-clause? (first pending))
+             (not (u/graal?)))
+    (let [{:keys [attrs tuples] :as rel} (first rels)
+          width (count attrs)]
+      (when (and (instance? List tuples)
+                 (pos? (.size ^List tuples))
+                 (>= (.size ^List tuples) (long *scalar-compile-min*))
+                 (= (set (vals attrs)) (set (range width))))
+        (let [forms (vec (take 16 (take-while scalar-clause? pending)))
+              outs  (keep second forms)
+              cols  (into attrs (zipmap outs (iterate inc width)))]
+          (when (and (< 1 (count forms))
+                     (= (count cols) (+ width (count outs)))
+                     (or (qresolve/server-safe-resolver?)
+                         (not-any? qresolve/resolve-sym
+                                   (shape/collect-vars forms))))
+            (let [^objects row (.get ^List tuples 0)
+                  kinds        {Long :long Double :double String :string}
+                  types        (into {} (for [[v col] attrs]
+                                          [v (kinds (class (aget row col)))]))
+                  ops
+                  (mapv (fn [[call out]] [out (cols out) call]) forms)]
+              (when-let [program (@scalar-compiler attrs types ops)]
+                (when-let [rows (scalar-rows tuples width (count cols) program)]
+                  (when qplan/*explain*
+                    (vswap! qplan/*explain* update :late-clause-decisions
+                            (fnil conj []) {:strategy :compiled-scalar
+                                            :clauses forms}))
+                  {:idxs (range (count forms))
+                   :context
+                   (assoc context
+                          :rels-bound-cache (volatile! {})
+                          :rels [(r/with-unique-keys-from
+                                   (r/relation! cols rows) rel)])})))))))))
+
 (defn- resolve-late-clauses
   [context clauses]
   (loop [context           context
@@ -639,6 +731,7 @@
                            (= :bound-pattern-first strategy)))
               (or
                 (resolve-recursive-pair context pending)
+                (scalar-run context pending)
                 (qresolve/resolve-bound-value-presence-prefix context pending 0)
                 (when (seq candidate-values)
                   (qresolve/resolve-singleton-domain-scan
@@ -726,6 +819,11 @@
           context    (or (when (and ordinary?
                                     qagg/*unique-group-aggregation?*)
                            (plan-aggregation context))
+                         (when (and ordinary?
+                                    (nil? result-set))
+                           (when-let [choice (column-scan/plan context)]
+                             (assoc context ::column-scan/plan choice
+                                    :column-scan-plan (:summary choice))))
                          (when ordinary?
                            (plan-triangle context triangle/plan))
                          (when (and ordinary?
@@ -1329,7 +1427,7 @@
                pull?
                (pull find-elements context)
 
-               true
+               (not (:column-values? context))
                (post-process-results
                  find return-map context
                  (boolean (and select-before-projection?

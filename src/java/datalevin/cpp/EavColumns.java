@@ -16,6 +16,7 @@ import datalevin.cpp.EavProjection.DoubleCell;
 import datalevin.utl.QueryKey;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Date;
 import java.util.HashMap;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicLong;
@@ -110,7 +111,7 @@ public final class EavColumns implements ColumnInput {
         for (int c = 0; c < layout.length; c++) {
             int kind = layout[c];
             block[c] = switch (kind) {
-                case LONG -> new long[ROWS];
+                case LONG, INSTANT -> new long[ROWS];
                 case DOUBLE -> new double[ROWS];
                 default -> kind <= 256 ? new byte[ROWS] : new short[ROWS];
             };
@@ -135,6 +136,9 @@ public final class EavColumns implements ColumnInput {
             if (kind == LONG) {
                 if (!(value instanceof Long v)) return false;
                 ((long[]) block[c])[i] = v;
+            } else if (kind == INSTANT) {
+                if (!(value instanceof Date date)) return false;
+                ((long[]) block[c])[i] = date.getTime();
             } else if (kind == DOUBLE) {
                 if (value instanceof DoubleCell cell) {
                     ((double[]) block[c])[i] = cell.value;
@@ -205,6 +209,7 @@ public final class EavColumns implements ColumnInput {
         int kind = layout[c];
         if (kind == DOUBLE) return ((double[]) vector)[i];
         if (kind == LONG) return ((long[]) vector)[i];
+        if (kind == INSTANT) return new Date(((long[]) vector)[i]);
         int code = kind <= 256
             ? ((byte[]) vector)[i] & 255 : ((short[]) vector)[i] & 65535;
         return strings[c][code];
@@ -293,6 +298,8 @@ public final class EavColumns implements ColumnInput {
                         }
                     } else if (kind == LONG) {
                         row[dest] = ((long[]) block[c])[i];
+                    } else if (kind == INSTANT) {
+                        row[dest] = new Date(((long[]) block[c])[i]);
                     } else {
                         int code = kind <= 256
                             ? ((byte[]) block[c])[i] & 255

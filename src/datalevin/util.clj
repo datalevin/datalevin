@@ -567,17 +567,6 @@
               [res (inc idx)])))
         [init 0] xs))))
 
-(defn some-indexed
-  "Similar to some, but return [res idx]"
-  [pred coll]
-  (loop [idx 0
-         s   coll]
-    (when (seq s)
-      (let [val (first s)]
-        (if-let [res (pred val)]
-          [res idx]
-          (recur (inc idx) (rest s)))))))
-
 (defn distinct-by
   [f coll]
   (peek (reduce (fn [[seen ^FastList res :as acc] el]

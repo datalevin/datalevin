@@ -19,7 +19,8 @@
    [datalevin.query.resolve :as resolve]
    [datalevin.query.shape :as shape]
    [datalevin.relation :as r]
-   [datalevin.spill :as sp])
+   [datalevin.spill :as sp]
+   [datalevin.util :as u])
   (:import
    [clojure.lang IPersistentCollection]
    [datalevin.parser FindRel Variable]
@@ -435,17 +436,31 @@
                        (resolve/-call-fn context rel f args))]
     (apply every-pred (map compile-pred checks))))
 
+(def ^:dynamic *compile-paths?* true)
+
+(def ^:private compile-path
+  (delay (requiring-resolve 'datalevin.query.compare-jvm/path-predicate)))
+
 (defn- path-test [context order checks]
   (when (seq checks)
-    (let [cols   (zipmap order (range))
-          depth  (apply max (map cols (shape/collect-vars checks)))
-          accept (comparisons context (r/relation! cols []) checks)
-          row    (object-array (inc depth))]
-      [depth (reify Predicate
+    (let [cols  (zipmap order (range))
+          vars  (shape/collect-vars checks)
+          depth (apply max (map cols vars))
+          pred  (when (and *compile-paths?*
+                           (not (u/graal?))
+                           (nil? (:prepare-call context))
+                           (or (resolve/server-safe-resolver?)
+                               (not-any? resolve/resolve-sym vars)))
+                  (@compile-path cols checks))]
+      [depth
+       (or pred
+           (let [accept (comparisons context (r/relation! cols []) checks)
+                 row    (object-array (inc depth))]
+             (reify Predicate
                (test [_ values]
                  (dotimes [i (alength row)]
-                   (aset row i (aget ^longs values i)))
-                 (boolean (accept row))))])))
+                   (aset row i (Long/valueOf (aget ^longs values i))))
+                 (boolean (accept row))))))])))
 
 (defn- execute-generic
   [context {:keys [directions symbols summary domain pair?] :as choice}]

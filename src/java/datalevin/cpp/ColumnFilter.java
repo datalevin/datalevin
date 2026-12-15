@@ -10,11 +10,37 @@
 package datalevin.cpp;
 
 import static datalevin.cpp.ColumnInput.*;
+import clojure.lang.IFn;
+import java.util.BitSet;
+import org.roaringbitmap.longlong.Roaring64Bitmap;
 
-/** A total comparison against a literal, indexed by logical input position. */
+/** A literal comparison or domain test on one logical input position. */
 public record ColumnFilter(int position, String op, Object bound) {
+    private record Domain(long first, long last, BitSet bits) {
+        boolean contains(long value) {
+            return value >= first && value <= last
+                && bits.get((int) (value - first));
+        }
+    }
+
+    /** Expand a compact, bounded domain once for all scan workers. */
+    public static ColumnFilter member(int position, Roaring64Bitmap domain,
+                                      IFn check) {
+        long first = domain.first();
+        long last = domain.last();
+        BitSet bits = new BitSet(Math.toIntExact(last - first + 1));
+        var keys = domain.getLongIterator();
+        int n = 0;
+        while (keys.hasNext()) {
+            if (n++ % ROWS == 0) check.invoke();
+            bits.set(Math.toIntExact(keys.next() - first));
+        }
+        return new ColumnFilter(position, "in", new Domain(first, last, bits));
+    }
+
     private boolean accepts(int order) {
         return switch (op) {
+            case "=" -> order == 0;
             case "<" -> order < 0;
             case "<=" -> order <= 0;
             case ">" -> order > 0;
@@ -62,6 +88,12 @@ public record ColumnFilter(int position, String op, Object bound) {
                         int i = j == 0 ? k : rows[k];
                         rows[m] = i;
                         m += mask[block.code(slot, i)] ? 1 : 0;
+                    }
+                } else if (test.bound instanceof Domain domain) {
+                    for (int k = 0; k < n; k++) {
+                        int i = j == 0 ? k : rows[k];
+                        rows[m] = i;
+                        m += domain.contains(block.longValue(slot, i)) ? 1 : 0;
                     }
                 } else if (test.bound instanceof Long v) {
                     for (int k = 0; k < n; k++) {

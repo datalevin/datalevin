@@ -11,6 +11,7 @@ package datalevin.cpp;
 
 import clojure.lang.IFn;
 import datalevin.cpp.EavProjection.DoubleCell;
+import java.util.Date;
 import java.util.Objects;
 
 /**
@@ -22,13 +23,14 @@ public interface ColumnInput {
     int ROWS = 4096;
     int LONG = -1;
     int DOUBLE = -2;
+    int INSTANT = -3;
     int ENTITY = -1;
 
     long size();
     boolean dense();
     int blockCount();
     Block block(int index);
-    /** LONG, DOUBLE, or the capacity of a string dictionary. */
+    /** LONG, DOUBLE, INSTANT, or the capacity of a string dictionary. */
     int kind(int slot);
     String dictionaryValue(int slot, int code);
 
@@ -51,6 +53,7 @@ public interface ColumnInput {
             this.size = size;
         }
 
+        /** Integer, reference or epoch millisecond value. */
         public long longValue(int slot, int row) {
             Objects.checkIndex(row, size);
             if (slot != ENTITY) return ((long[]) vectors[slot])[row];
@@ -72,6 +75,7 @@ public interface ColumnInput {
         public Object value(int slot, int row) {
             return switch (slot == ENTITY ? LONG : layout[slot]) {
                 case LONG -> longValue(slot, row);
+                case INSTANT -> new Date(longValue(slot, row));
                 case DOUBLE -> doubleValue(slot, row);
                 default -> strings[slot][code(slot, row)];
             };

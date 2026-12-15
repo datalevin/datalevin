@@ -24,15 +24,18 @@
    [datalevin.query.plan.columns :as cols]
    [datalevin.query.predicate :as qpred]
    [datalevin.relation :as r]
+   [datalevin.storage :as storage]
    [datalevin.storage.columns :as columns]
+   [datalevin.storage.scan :as scan]
    [datalevin.timeout :as timeout])
   (:import
-   [datalevin.cpp ColumnHashJoin]
+   [datalevin.cpp ColumnFilter ColumnHashJoin ColumnInput]
    [datalevin.storage Store]
    [java.util Collection List]
    [java.util.concurrent CompletableFuture ConcurrentHashMap]
    [datalevin.db DB]
-   [org.eclipse.collections.impl.list.mutable FastList]))
+   [org.eclipse.collections.impl.list.mutable FastList]
+   [org.roaringbitmap.longlong Roaring64Bitmap]))
 
 (defn- sip-domain-future
   ^CompletableFuture [^ConcurrentHashMap domains domain-id]
@@ -164,62 +167,86 @@
           (if (int? v)
             (do
               (b/bitmap64-add bitmap (long v))
-              (if (<= (b/bitmap64-cardinality bitmap) limit)
+              ;; The number of rows seen also bounds the distinct keys.
+              (if (or (< n limit)
+                      (<= (b/bitmap64-cardinality bitmap) limit))
                 (recur (inc n))
                 {:reason :domain-limit}))
             {:reason :unsupported-key}))
-        {:keys (b/bitmap64->longs bitmap)
+        {:bitmap bitmap
          :domain-size (b/bitmap64-cardinality bitmap)}))))
 
+(defn- posting-count
+  "Count a bounded slice of the distinct keys. Scalar reads cover short
+  tails and stores where the packed native operation is unavailable."
+  ^long [store attr ^List keys]
+  (if-let [degrees (storage/long-key-batch-counts store attr keys 0)]
+    (areduce degrees i n 0 (+ n (aget degrees i)))
+    (loop [i 0
+           n 0]
+      (if (< i (.size keys))
+        (let [k (aget ^objects (.get keys i) 0)]
+          (timeout/assert-time-left)
+          (recur (inc i) (+ n (long (i/av-size store attr k)))))
+        n))))
+
 (defn- hash-probe-cost
-  [database {:keys [attr initial-rows]} domain]
-  (let [keys       (:keys domain)
-        probe-cost (* (double (:domain-size domain))
-                      (double c/magic-cost-link-probe))
+  "Use the existing bitmap size to reject expensive seeks before unpacking
+  keys. Keep the priced key rows for the winning lookup."
+  [^DB database {:keys [attr initial-rows]} {:keys [bitmap domain-size]}]
+  (let [n          (long domain-size)
+        probe-cost (* (double n) (double c/magic-cost-link-probe))
         row-cost   (double c/magic-cost-link-retrieval)
         limit      (/ (* (double initial-rows) row-cost)
-                      (double c/sip-ratio-threshold))]
-    (loop [remaining (seq keys)
-           rows      0]
+                      (double c/sip-ratio-threshold))
+        keys       (FastList.)
+        values     (.getLongIterator ^Roaring64Bitmap bitmap)]
+    (loop [i    0
+           rows 0]
+      (timeout/assert-time-left)
       (let [cost (+ probe-cost (* (double rows) row-cost))]
         (cond
-          (> cost limit) (assoc domain :reason :dense-domain
-                               :candidate-rows rows :probe-cost cost)
-          remaining
-          (do
-            (timeout/assert-time-left)
-            ;; Counts decide which physical path to take, never which keys
-            ;; exist. Every domain key is still probed if this path is used.
-            (recur (next remaining)
-                   (+ rows (long (i/av-size (.-store ^DB database)
-                                           attr (first remaining))))))
-          :else (assoc domain :candidate-rows rows :probe-cost cost))))))
+          (> cost limit)
+          {:reason :dense-domain :domain-size n :candidate-rows rows
+           :probe-cost cost}
+
+          (= i n)
+          {:keys keys :domain-size n :candidate-rows rows :probe-cost cost}
+
+          :else
+          (let [end (min n (+ i 1024))]
+            (dotimes [_ (- end i)]
+              (.add keys (object-array [(.next values)])))
+            (recur end (+ rows (posting-count (.-store database) attr
+                                              (.subList keys i end))))))))))
+
+(defn- posting-tuples
+  "The keys are already distinct. Stream the requested columns without
+  sorting or grouping the same keys again."
+  [^DB database attr keys include-key?]
+  (let [store ^Store (.-store database)
+        props (get (db/-schema database) attr)
+        out   (FastList.)]
+    (scan/visit-ave-entities
+      (.-lmdb store) (:db/aid props) (:db/valueType props) keys
+      timeout/assert-time-left
+      (if include-key?
+        (fn [k e] (.add out (object-array [e k])))
+        (fn [_ e] (.add out (object-array [e])))))
+    out))
 
 (defn- probe-hash-target
   [database tgt-steps attr keys step-execute]
-  (let [input (FastList.)]
-    (doseq [key keys] (.add input (object-array [key])))
-    (let [matches (db/-val-eq-scan-e-list database input 0 attr)
-          tuples  (FastList. (.size ^List matches))]
-      ;; The batched lookup emits [key entity]; InitStep emits [entity key].
-      (doseq [^objects tuple matches]
-        (.add tuples (object-array [(aget tuple 1) (aget tuple 0)])))
-      (r/relation! (cols/cols->attrs (:cols (peek tgt-steps)))
-                   (reduce #(step-execute %2 database %1)
-                           tuples (rest tgt-steps))))))
+  (let [tuples (posting-tuples database attr keys true)]
+    (r/relation! (cols/cols->attrs (:cols (peek tgt-steps)))
+                 (reduce #(step-execute %2 database %1)
+                         tuples (rest tgt-steps)))))
 
 (defn- indexed-sip-init
-  "Fetch the original [entity value] initialization via a scalar posting key.
-  Each entity belongs to at most one posting among the distinct bitmap keys."
+  "Each entity occurs in at most one posting for a scalar attribute."
   [database init attr keys lookup]
-  (let [key-rows (FastList.)]
-    (doseq [k keys] (.add key-rows (object-array [k])))
-    (let [matches  (db/-val-eq-scan-e-list database key-rows 0 attr)
-          entities (FastList. (.size ^List matches))]
-      (doseq [^objects tuple matches]
-        (.add entities (object-array [(aget tuple 1)])))
-      (assoc init :result
-             (db/-eav-scan-v-list database entities 0 lookup)))))
+  (let [entities (posting-tuples database attr keys false)]
+    (assoc init :result (db/-eav-scan-v-list database entities 0 lookup))))
 
 (defn- batched-target-relation
   [database steps target decision step-execute execute-steps]
@@ -376,44 +403,80 @@
                  (tgt-steps merge-index) bm join-attr))
         tgt-steps))))
 
+(defn column-sip-relation
+  "A merge puts the target in entity order. Filter its primitive join key
+  before projecting payloads. Preserve narrow AVE ranges and small probes."
+  [{:keys [^Store store attrs right-key]} steps attr bitmap cardinality]
+  (when (and store
+             (< 1 (count attrs))
+             (pos? right-key)
+             (= attr (nth attrs (dec right-key)))
+             (< (long c/sip-range-threshold) (long cardinality)))
+    (let [lmdb (.-lmdb store)
+          low  (b/bitmap64-min bitmap)
+          high (b/bitmap64-max bitmap)]
+      ;; Roaring orders longs unsigned. Keep signed and widely spaced
+      ;; domains on the existing path. Spend at most one word per key
+      ;; and one bit per target row on the temporary membership bitmap.
+      (when (and (<= 0 low high)
+                 (< (- high low) (min Integer/MAX_VALUE (* 64 cardinality))))
+        (columns/with-input
+          (.-column-pool store) store lmdb attrs true
+          (fn [parts ^ints slots rows snapshot]
+            (let [key (aget slots (int right-key))
+                  ^ColumnInput part (first parts)]
+              (when (and (= ColumnInput/LONG (.kind part key))
+                         (< (- high low) rows)
+                         (or (not= attr (first attrs))
+                             (cols/broad-scan?
+                               rows (i/av-range-size store attr low high))))
+                (let [test  (ColumnFilter/member right-key bitmap
+                                                 parallel/check!)
+                      tests (into-array ColumnFilter [test])
+                      cols  (cols/cols->attrs (:cols (peek steps)))
+                      out   (int-array (range (count cols)))]
+                  (when-let [tuples (columns/project lmdb snapshot parts slots
+                                                     tests out)]
+                    (r/relation! cols tuples)))))))))))
+
 (defn- sip-target-relation
-  [database steps bitmap cardinality attr ^List input step-type execute-steps]
+  [database steps bitmap cardinality attr step-type execute-steps target]
   (let [init (first steps)
         indexed
         (when (and (:sip-lookup init)
-                   (< (.size input) (long c/hash-join-min-input-size))
                    (<= (long cardinality) (long c/hash-join-max-probe-keys))
                    (not (db/pending-tx-cache? database)))
-          (let [domain {:keys        (b/bitmap64->longs bitmap)
-                        :domain-size cardinality}
+          (let [domain {:bitmap bitmap :domain-size cardinality}
                 target {:attr attr :initial-rows (:mcount init)}]
-            (when-not (:reason (hash-probe-cost database target domain))
-              (indexed-sip-init
-                database init attr (:keys domain) (:sip-lookup init)))))]
+            (when-let [keys (:keys (hash-probe-cost database target domain))]
+              (indexed-sip-init database init attr keys (:sip-lookup init)))))]
     ;; The postings already enforce bitmap membership. Keep the original merge
     ;; (including its own predicates) when replacing the initialization.
-    (execute-steps nil database
-                   (if indexed
-                     (assoc steps 0 indexed)
-                     (apply-sip-to-tgt-steps steps bitmap attr step-type)))))
+    (or (when-not indexed
+          (column-sip-relation target steps attr bitmap cardinality))
+        (execute-steps nil database
+                       (if indexed
+                         (assoc steps 0 indexed)
+                         (apply-sip-to-tgt-steps
+                           steps bitmap attr step-type))))))
 
 (defn sip-execute-pipe
   "Execute hash join with SIP (Sideways Information Passing) optimization.
    Called when SIP is determined to be beneficial."
   [db link link-e in-cols tgt-steps ^FastList input sink
-   step-type execute-steps]
+   step-type execute-steps & [target]]
   (let [join-attr   (sip-target-attr link)
         col-idx     (cols/find-index (sip-input-var link link-e) in-cols)
         bm          (build-sip-bitmap input col-idx)
         cardinality (b/bitmap64-cardinality bm)]
     (when (pos? cardinality)
       (let [tgt-rel (sip-target-relation db tgt-steps bm cardinality join-attr
-                                         input step-type execute-steps)]
+                                         step-type execute-steps target)]
         (hash-join-execute-into in-cols tgt-rel input sink)))))
 
 (defn sip-hash-join-execute
   "Execute hash join with SIP optimization (for -execute path)"
-  [db link link-e in-cols tgt-steps input step-type execute-steps]
+  [db link link-e in-cols tgt-steps input step-type execute-steps & [target]]
   (when (and input
              (pos? (.size ^List input)))
     (let [join-attr   (sip-target-attr link)
@@ -422,7 +485,7 @@
           cardinality (b/bitmap64-cardinality bm)]
       (if (pos? cardinality)
         (let [tgt-rel (sip-target-relation db tgt-steps bm cardinality join-attr
-                                           input step-type execute-steps)
+                                           step-type execute-steps target)
               out     (FastList. cardinality)]
           (hash-join-execute-into in-cols tgt-rel input out)
           out)
@@ -430,12 +493,14 @@
 
 (defn reusable-sip-hash-join-execute
   "Execute a hash join using a domain captured before input expansion."
-  [db target-attr in-cols tgt-steps input bitmap step-type execute-steps]
+  [db target-attr in-cols tgt-steps input bitmap
+   step-type execute-steps & [target]]
   (if (and input
            (pos? (.size ^List input)))
-    (let [modified-tgt-steps
-          (apply-sip-to-tgt-steps tgt-steps bitmap target-attr step-type)
-          tgt-rel (execute-steps nil db modified-tgt-steps)
+    (let [tgt-rel (sip-target-relation db tgt-steps bitmap
+                                       (b/bitmap64-cardinality bitmap)
+                                       target-attr step-type execute-steps
+                                       target)
           out     (FastList. (.size ^List input))]
       (hash-join-execute-into in-cols tgt-rel input out)
       out)
@@ -444,12 +509,12 @@
 (defn reusable-sip-hash-join-execute-pipe
   "Push a captured domain into the target scan before draining expanded input."
   [db target-attr in-cols tgt-steps src sink bitmap
-   step-type execute-steps]
-  (let [modified-tgt-steps
-        (apply-sip-to-tgt-steps tgt-steps bitmap target-attr step-type)
-        ;; The or-join publishes its domain before beginning the expanded AVE
-        ;; scan. Starting the target here lets both storage scans overlap.
-        tgt-rel (execute-steps nil db modified-tgt-steps)
+   step-type execute-steps & [target]]
+  ;; The or-join publishes its domain before the expanded AVE scan.
+  ;; Keep both storage scans concurrent.
+  (let [tgt-rel (sip-target-relation db tgt-steps bitmap
+                                     (b/bitmap64-cardinality bitmap)
+                                     target-attr step-type execute-steps target)
         input   (FastList.)]
     (when src
       (loop []

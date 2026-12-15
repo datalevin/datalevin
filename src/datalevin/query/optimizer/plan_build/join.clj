@@ -784,7 +784,8 @@
                                               (:step-index source)]
                                              capture-step)
                                    (assoc-in [plan-index :steps step-index]
-                                             hash-step))
+                                             (predicate-probe/annotate-target
+                                               database hash-step)))
                          :sources sources
                          :used (conj used source-id)})
                       (assoc-in state [:plan plan-index :steps step-index]

@@ -215,10 +215,12 @@ fn a_kv_transaction_refuses_to_open_a_dbi_and_stays_usable() {
     assert_eq!(store.list_dbis().expect("list dbis"), ["n"]);
 }
 
-/// Write `[key value]` pairs with the key types the JVM would send,
-/// which the facade's `Value` cannot express.
-fn put_wire_keys(store: &KvDatabase, keys: &[Nippy]) {
-    let kw = |name: &str| Nippy::Keyword(datalevin::Keyword::from(name));
+fn kw(name: &str) -> Nippy {
+    Nippy::Keyword(datalevin::Keyword::from(name))
+}
+
+/// Send a request that the facade has no method for.
+fn wire_call(store: &KvDatabase, op: &str, args: Vec<Nippy>) {
     let client = datalevin_client::Client::connect(datalevin::ClientConfig {
         addr: std::env::var("DATALEVIN_TEST_SERVER").expect("address"),
         username: Some("datalevin".into()),
@@ -226,24 +228,32 @@ fn put_wire_keys(store: &KvDatabase, keys: &[Nippy]) {
         ..datalevin::ClientConfig::default()
     })
     .expect("client");
+    let mut all = vec![Nippy::Text(store.name().to_string())];
+    all.extend(args);
+    let request = datalevin_client::Request::new(op)
+        .with("mode", kw("request"))
+        .with("args", Nippy::Vector(all));
+    client.call(&request).expect(op);
+}
+
+/// Write `[key value]` pairs with the key types the JVM would send,
+/// which the facade's `Value` cannot express.
+fn put_wire_keys(store: &KvDatabase, keys: &[Nippy]) {
     let txs = keys
         .iter()
         .enumerate()
         .map(|(i, key)| Nippy::Vector(vec![kw("put"), key.clone(), Nippy::Long(i as i64)]))
         .collect();
-    let request = datalevin_client::Request::new("transact-kv")
-        .with("mode", kw("request"))
-        .with(
-            "args",
-            Nippy::Vector(vec![
-                Nippy::Text(store.name().to_string()),
-                Nippy::Text("d".into()),
-                Nippy::Vector(txs),
-                kw("data"),
-                kw("data"),
-            ]),
-        );
-    client.call(&request).expect("write keys");
+    wire_call(
+        store,
+        "transact-kv",
+        vec![
+            Nippy::Text("d".into()),
+            Nippy::Vector(txs),
+            kw("data"),
+            kw("data"),
+        ],
+    );
 }
 
 #[test]
@@ -331,6 +341,79 @@ fn pages_of_a_long_list_stay_within_the_message_limit() {
                     .collect::<datalevin::Result<Vec<_>>>()
                     .expect("pages");
                 assert!(paged == whole, "{range:?} {v_type:?} by {size}");
+            }
+        }
+    }
+}
+
+/// What the JVM freezes this type definition to:
+/// `{:index {:type :long :order-fn (inter-fn [v] (quot v 10))}}`.
+const TENS: &str = "63816a05696e64657863826a04747970656a046c6f6e676a086f726465722d666e196382\
+    3b6a04747970656a12646174616c6576696e2f696e7465722d666e6a06736f7572636524\
+    033802666e618138017624033811636c6f6a7572652e636f72652f71756f74380176578a\
+    52d63424033802666e618138017624033811636c6f6a7572652e636f72652f71756f7438\
+    0176578a";
+
+/// A custom type orders these keys by tens, so 10 to 14 tie: no range
+/// starts between them.
+#[test]
+#[ignore = "live JVM server required: DATALEVIN_TEST_SERVER"]
+fn pages_cross_custom_keys_and_values_that_tie() {
+    let store = open("range-ties");
+    let definition = (0..TENS.len())
+        .step_by(2)
+        .map(|at| u8::from_str_radix(&TENS[at..at + 2], 16).expect("hex"))
+        .collect();
+    wire_call(
+        &store,
+        "register-type",
+        vec![kw("app/tens"), Nippy::Bytes(definition)],
+    );
+    let custom = edn(":app/tens");
+    store
+        .open_dbi("k", Some(&edn("{:key-type :app/tens}")))
+        .expect("open dbi");
+    store
+        .open_dbi(
+            "l",
+            Some(&edn(
+                "{:value-type :app/tens :flags #{:create :counted :dupsort}}",
+            )),
+        )
+        .expect("open list dbi");
+    let items: Vec<Value> = [10, 11, 12, 13, 14, 20, 21, 22, 23, 24, 30, 31, 32, 33, 34]
+        .map(Value::Long)
+        .to_vec();
+    let puts = items
+        .iter()
+        .map(|item| Value::Vector(vec![edn(":put"), item.clone(), Value::Long(1)]))
+        .collect();
+    store
+        .transact(Some("k"), &Value::Vector(puts), &custom, &long())
+        .expect("put keys");
+    for key in 1..=2 {
+        store
+            .put_list_items("l", &Value::Long(key), &items, &long(), &custom)
+            .expect("put list");
+    }
+    let ignore = edn(":ignore");
+    for (dbi, k_type, v_type, len) in [
+        ("k", &custom, &long(), 15),
+        ("l", &long(), &custom, 30),
+        ("l", &long(), &ignore, 30),
+    ] {
+        for range in [KvRange::all(), KvRange::all().backward()] {
+            let whole = store.range(dbi, &range, k_type, v_type).expect("range");
+            assert_eq!(whole.len(), len);
+            for size in [1, 2, 5, 7] {
+                let paged = store
+                    .range_iter(dbi, range.clone(), k_type, v_type)
+                    .expect("iterator")
+                    .batch_size(size)
+                    .take(100)
+                    .collect::<datalevin::Result<Vec<_>>>()
+                    .expect("pages");
+                assert!(paged == whole, "{dbi} {range:?} {v_type:?} by {size}");
             }
         }
     }
